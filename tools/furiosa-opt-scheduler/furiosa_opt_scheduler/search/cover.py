@@ -8,7 +8,7 @@ from itertools import product
 
 from ..ir.schedule import Branch, CountLe, ScheduleIr, Step
 from .program import AxisRange, Envelope
-from .realize import Violation, Violations, check_realization
+from .proof import Violation, Violations, check_realization
 from .solver import RegimeProof
 
 __all__ = [

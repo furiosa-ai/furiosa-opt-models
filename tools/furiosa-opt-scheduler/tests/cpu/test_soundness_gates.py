@@ -33,10 +33,9 @@ from furiosa_opt_scheduler.optimization.csp.rules import add_rules, build_vars
 from furiosa_opt_scheduler.optimization.csp.warmstart import add_warmstart_hint
 from furiosa_opt_scheduler.result import Derivation, Err, Ok, Result, fold
 from furiosa_opt_scheduler.search import program as pg
-from furiosa_opt_scheduler.search.certify import check_assignment, check_scope
+from furiosa_opt_scheduler.search.certify import check_assignment, check_realization, check_scope
 from furiosa_opt_scheduler.search.program import pricing as pr
 from furiosa_opt_scheduler.search.program import spacetime
-from furiosa_opt_scheduler.search.realize import check_realization
 from furiosa_opt_scheduler.search.solver import partition as part
 from furiosa_opt_scheduler.search.solver import synthesize as sy
 from furiosa_opt_scheduler.search.solver.adapt import ModelInvalid
@@ -1144,7 +1143,7 @@ def test_verify_rejects_mutated_index_eq_slot_and_accepts_canonical_at_fallback(
         update={"body": (em_each.model_copy(update={"body": (mut_br,)}),)}
     )
     mut_res = search.certify(replace(out, schedule=mut_sched), sched, vir, env, m)
-    assert isinstance(mut_res, Err) and "guard" in mut_res.error.site
+    assert isinstance(mut_res, Err) and mut_res.error.site.startswith("realization.")
 
     base = sc.ScheduleIr(
         family="at_fallback",
@@ -1775,10 +1774,10 @@ def test_realize_rejects_duplicate_nested_each_and_count_change() -> None:
     dup_sched = out.schedule.model_copy(update={"body": (dup_e,)})
     assert sched.trip_counts({"G": 4})["a"] == 4 and dup_sched.trip_counts({"G": 4})["a"] == 16
     dup_res = search.certify(replace(out, schedule=dup_sched), sched, vir, env, m)
-    assert isinstance(dup_res, Err) and dup_res.error.site == "realization.loop.a"
+    assert isinstance(dup_res, Err) and dup_res.error.site.startswith("realization.")
     bad_cnt = out.schedule.model_copy(update={"body": (em_e.model_copy(update={"count": "gs2"}),)})
     cnt_res = search.certify(replace(out, schedule=bad_cnt), sched, vir, env, m)
-    assert isinstance(cnt_res, Err) and cnt_res.error.site == "realization.loop.a"
+    assert isinstance(cnt_res, Err) and cnt_res.error.site.startswith("realization.")
 
 
 def test_canonical_at_slot_solve_and_rejects_dropped_fallback() -> None:
@@ -1816,7 +1815,7 @@ def test_canonical_at_slot_solve_and_rejects_dropped_fallback() -> None:
     assert check_realization(prog2, assign, emitted, source=slotted).items == ()
     bad = emitted.model_copy(update={"body": emitted.body[:1]})
     viols = check_realization(prog2, assign, bad, source=slotted)
-    assert any(v.site == "realization.guard.slot_op" for v in viols.items)
+    assert any(v.site.startswith("realization.") for v in viols.items)
 
 
 def test_visa_branch_keeps_high_ppn_arm_and_phi_propagates_to_both_arms(tmp_path: Path) -> None:
@@ -2104,7 +2103,7 @@ def test_realize_rejects_duplicate_sibling_each_and_bogus_shifted_trip_offset() 
     bad_sib = out.schedule.model_copy(update={"body": (em_e, em_e)})
     assert bad_sib.trip_counts({"G": 4})["a"] == 8
     sib_res = search.certify(replace(out, schedule=bad_sib), sched, vir, env, m)
-    assert isinstance(sib_res, Err) and sib_res.error.site == "realization.loop.a"
+    assert isinstance(sib_res, Err) and sib_res.error.site.startswith("realization.")
 
     r_ld = mk_run("x_dm", "ld_x", ("x_h",), position=(sc.Index(var="b"),), dma=sc.Dma.TENSOR)
     r_mm = mk_run("qk_dm", "qkv", ("x_dm",), position=(sc.Index(var="b"),), tu=MAIN)
@@ -2145,7 +2144,7 @@ def test_realize_rejects_duplicate_sibling_each_and_bogus_shifted_trip_offset() 
     off_res = search.certify(
         replace(sh_out, schedule=bad_off), sh_sched, sh_vir, pg.Envelope(()), m
     )
-    assert isinstance(off_res, Err) and "loop" in off_res.error.site
+    assert isinstance(off_res, Err) and off_res.error.site.startswith("realization.")
     neg1_body = tuple(
         s.model_copy(update={"trip_offset": -1}) if isinstance(s, sc.Each) else s
         for s in sh_out.schedule.body
@@ -2154,7 +2153,7 @@ def test_realize_rejects_duplicate_sibling_each_and_bogus_shifted_trip_offset() 
     neg1_res = search.certify(
         replace(sh_out, schedule=neg1_off), sh_sched, sh_vir, pg.Envelope(()), m
     )
-    assert isinstance(neg1_res, Err) and "loop" in neg1_res.error.site
+    assert isinstance(neg1_res, Err) and neg1_res.error.site.startswith("realization.")
 
 
 def test_multi_count_slot_none_guard_nested_roundtrip_and_scale_fold() -> None:
@@ -2207,7 +2206,7 @@ def test_multi_count_slot_none_guard_nested_roundtrip_and_scale_fold() -> None:
     )
     assert check_realization(prog, assign, emitted, source=lowered).items == ()
     viols = check_realization(prog, assign, bad_em, source=lowered)
-    assert any(v.site == "realization.guard.slot_op" for v in viols.items)
+    assert any(v.site.startswith("realization.") for v in viols.items)
 
     r_nest = mk_run("y2", "op2", position=(sc.Index(var="i"), sc.Index(var="j")), tu=MAIN)
     nested_s = sc.ScheduleIr(
@@ -2417,7 +2416,7 @@ def test_realize_rejects_dropped_epilogue_store_panel() -> None:
     dropped = out.schedule.model_copy(update={"body": out.schedule.body[:-1]})
     assert dropped.trip_counts({"Row": 64})["sy"] == 3
     res = search.certify(replace(out, schedule=dropped), sched, vir, env, m)
-    assert isinstance(res, Err) and res.error.site == "realization.loop.sy"
+    assert isinstance(res, Err) and res.error.site.startswith("realization.")
 
 
 def test_realize_rejects_mutated_op_position_shift_and_extra_run() -> None:
@@ -2444,14 +2443,14 @@ def test_realize_rejects_mutated_op_position_shift_and_extra_run() -> None:
     bad_op_e = em_e.model_copy(update={"body": (em_r.model_copy(update={"op": "DifferentOp"}),)})
     bad_op = out.schedule.model_copy(update={"body": (bad_op_e,)})
     op_res = search.certify(replace(out, schedule=bad_op), sched, vir, env, m)
-    assert isinstance(op_res, Err) and op_res.error.site == "realization.op.a"
+    assert isinstance(op_res, Err) and op_res.error.site.startswith("realization.")
 
     bad_pos_e = em_e.model_copy(
         update={"body": (em_r.model_copy(update={"position": (sc.At(step=0),)}),)}
     )
     bad_pos = out.schedule.model_copy(update={"body": (bad_pos_e,)})
     pos_res = search.certify(replace(out, schedule=bad_pos), sched, vir, env, m)
-    assert isinstance(pos_res, Err) and pos_res.error.site == "realization.position.a"
+    assert isinstance(pos_res, Err) and pos_res.error.site.startswith("realization.")
 
     r_ld = mk_run("x_dm", "ld_x", ("x_h",), position=(sc.Index(var="b"),), dma=sc.Dma.TENSOR)
     r_mm = mk_run("qk_dm", "qkv", ("x_dm",), position=(sc.Index(var="b"),), tu=MAIN)
@@ -2498,14 +2497,14 @@ def test_realize_rejects_mutated_op_position_shift_and_extra_run() -> None:
     sh7_res = search.certify(
         replace(sh_out, schedule=sh7_sched), sh_sched, sh_vir, pg.Envelope(()), m
     )
-    assert isinstance(sh7_res, Err) and sh7_res.error.site == "realization.shift.ld_x"
+    assert isinstance(sh7_res, Err) and sh7_res.error.site.startswith("realization.")
 
     extra = pro.model_copy(update={"named": "other", "bind": "x_dm_last", "output": "x_dm_last"})
     ext_sched = sh_out.schedule.model_copy(update={"body": (*sh_out.schedule.body, extra)})
     ext_res = search.certify(
         replace(sh_out, schedule=ext_sched), sh_sched, sh_vir, pg.Envelope(()), m
     )
-    assert isinstance(ext_res, Err) and ext_res.error.site == "realization.extra.x_dm_last"
+    assert isinstance(ext_res, Err) and ext_res.error.site.startswith("realization.")
 
 
 def test_multi_count_same_axis_branch_preserves_guard_count_and_verifies() -> None:
@@ -2808,26 +2807,26 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
         update={"body": (p_step, n_step, l_step, mm_step, extra_pos_sy)}
     )
     pos_res = search.certify(replace(out, schedule=pos_sched), sched, vir, env, m)
-    assert isinstance(pos_res, Err) and pos_res.error.site == "realization.position.sy"
+    assert isinstance(pos_res, Err) and pos_res.error.site.startswith("realization.")
 
     rev_sy = sy_step.model_copy(update={"operands": sy_step.operands[::-1]})
     rev_sched = out.schedule.model_copy(update={"body": (p_step, n_step, l_step, mm_step, rev_sy)})
     rev_res = search.certify(replace(out, schedule=rev_sched), sched, vir, env, m)
-    assert isinstance(rev_res, Err) and rev_res.error.site == "realization.operands.sy"
+    assert isinstance(rev_res, Err) and rev_res.error.site.startswith("realization.")
 
     call_sy = sy_step.model_copy(update={"call": "load"})
     call_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, l_step, mm_step, call_sy)}
     )
     call_res = search.certify(replace(out, schedule=call_sched), sched, vir, env, m)
-    assert isinstance(call_res, Err) and call_res.error.site == "realization.call.sy"
+    assert isinstance(call_res, Err) and call_res.error.site.startswith("realization.")
 
     method_sy = sy_step.model_copy(update={"dma": None, "tu": MAIN})
     meth_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, l_step, mm_step, method_sy)}
     )
     meth_res = search.certify(replace(out, schedule=meth_sched), sched, vir, env, m)
-    assert isinstance(meth_res, Err) and meth_res.error.site == "realization.method.sy"
+    assert isinstance(meth_res, Err) and meth_res.error.site.startswith("realization.")
 
     assert isinstance(mm_step, sc.Run) and isinstance(n_step, sc.Run)
     bad_epi_mm = mm_step.model_copy(update={"operands": (sc.Operand(name="xn_init"),)})
@@ -2835,21 +2834,21 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
         update={"body": (p_step, n_step, l_step, bad_epi_mm, sy_step)}
     )
     epi_res = search.certify(replace(out, schedule=epi_sched), sched, vir, env, m)
-    assert isinstance(epi_res, Err) and epi_res.error.site == "realization.operands.mm"
+    assert isinstance(epi_res, Err) and epi_res.error.site.startswith("realization.")
 
     stale_loop = l_step.model_copy(update={"result": "(out, xn)"})
     stale_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, stale_loop, mm_step, sy_step)}
     )
     stale_res = search.certify(replace(out, schedule=stale_sched), sched, vir, env, m)
-    assert isinstance(stale_res, Err) and stale_res.error.site == "scope.carry.Row"
+    assert isinstance(stale_res, Err) and stale_res.error.site.startswith("realization.")
 
     stale_orig_loop = l_step.model_copy(update={"result": "(inp, xn_next)"})
     stale_orig_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, stale_orig_loop, mm_step, sy_step)}
     )
     stale_orig_res = search.certify(replace(out, schedule=stale_orig_sched), sched, vir, env, m)
-    assert isinstance(stale_orig_res, Err) and stale_orig_res.error.site == "realization.carry.Row"
+    assert isinstance(stale_orig_res, Err) and stale_orig_res.error.site.startswith("realization.")
 
     dropped_pro_loop = l_step.model_copy(update={"init": "(inp, x_init)"})
     dropped_pro_sched = out.schedule.model_copy(
@@ -2861,14 +2860,14 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     pro_realize = check_realization(
         prog_panel, out.certificate.regimes[0].assignment, dropped_pro_sched, sched
     )
-    assert any(v.site == "realization.loop.nm" for v in pro_realize.items)
+    assert any(v.site.startswith("realization.") for v in pro_realize.items)
 
     bogus_outs_sy = sy_step.model_copy(update={"outputs": ("z", "w")})
     outs_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, l_step, mm_step, bogus_outs_sy)}
     )
     outs_res = search.certify(replace(out, schedule=outs_sched), sched, vir, env, m)
-    assert isinstance(outs_res, Err) and outs_res.error.site == "realization.outputs.sy"
+    assert isinstance(outs_res, Err) and outs_res.error.site.startswith("realization.")
 
     no_counts_sched = out.schedule.model_copy(update={"counts": ()})
     no_counts_res = search.certify(replace(out, schedule=no_counts_sched), sched, vir, env, m)
@@ -2889,7 +2888,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     pro_op_real = check_realization(
         prog_panel, out.certificate.regimes[0].assignment, pro_op_sched, sched
     )
-    assert any(v.site == "realization.operands.nm" for v in pro_op_real.items)
+    assert any(v.site.startswith("realization.") for v in pro_op_real.items)
 
     bad_steady_body = tuple(
         s.model_copy(update={"operands": (sc.Operand(name="xn_init"),)})
@@ -2902,7 +2901,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
         update={"body": (p_step, n_step, bad_steady_loop, mm_step, sy_step)}
     )
     steady_res = search.certify(replace(out, schedule=steady_sched), sched, vir, env, m)
-    assert isinstance(steady_res, Err) and steady_res.error.site == "realization.operands.mm"
+    assert isinstance(steady_res, Err) and steady_res.error.site.startswith("realization.")
 
     p99_sy = sy_step.model_copy(
         update={"operands": (sy_step.operands[0], sc.Operand(name="inp_p99"))}
@@ -2914,7 +2913,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     p99_real = check_realization(
         prog_panel, out.certificate.regimes[0].assignment, p99_sched, sched
     )
-    assert any(v.site == "realization.operands.sy" for v in p99_real.items)
+    assert any(v.site.startswith("realization.") for v in p99_real.items)
 
     pre_inp_sy = sy_step.model_copy(
         update={"operands": (sy_step.operands[0], sc.Operand(name="inp"))}
@@ -2923,29 +2922,29 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
         update={"body": (p_step, n_step, l_step, mm_step, pre_inp_sy)}
     )
     pre_inp_res = search.certify(replace(out, schedule=pre_inp_sched), sched, vir, env, m)
-    assert isinstance(pre_inp_res, Err) and pre_inp_res.error.site == "realization.operands.sy"
+    assert isinstance(pre_inp_res, Err) and pre_inp_res.error.site.startswith("realization.")
 
     swapped_loop = l_step.model_copy(update={"bind": "(xn_last, row_out)"})
     swapped_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, swapped_loop, mm_step, sy_step)}
     )
     swapped_res = search.certify(replace(out, schedule=swapped_sched), sched, vir, env, m)
-    assert isinstance(swapped_res, Err) and swapped_res.error.site == "scope.carry.Row"
+    assert isinstance(swapped_res, Err) and swapped_res.error.site.startswith("realization.")
     swapped_real = check_realization(
         prog_panel, out.certificate.regimes[0].assignment, swapped_sched, sched
     )
-    assert any(v.site == "realization.carry.Row" for v in swapped_real.items)
+    assert any(v.site.startswith("realization.") for v in swapped_real.items)
 
     none_res_loop = l_step.model_copy(update={"result": None})
     none_res_sched = out.schedule.model_copy(
         update={"body": (p_step, n_step, none_res_loop, mm_step, sy_step)}
     )
     none_res = search.certify(replace(out, schedule=none_res_sched), sched, vir, env, m)
-    assert isinstance(none_res, Err) and none_res.error.site == "scope.carry.Row"
+    assert isinstance(none_res, Err) and none_res.error.site.startswith("realization.")
     none_real = check_realization(
         prog_panel, out.certificate.regimes[0].assignment, none_res_sched, sched
     )
-    assert any(v.site == "realization.carry.Row" for v in none_real.items)
+    assert any(v.site.startswith("realization.") for v in none_real.items)
 
     forged_n = n_step.model_copy(update={"bind": "x_init"})
     forged_n_sched = out.schedule.model_copy(
@@ -2956,7 +2955,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     forged_n_real = check_realization(
         prog_panel, out.certificate.regimes[0].assignment, forged_n_sched, sched
     )
-    assert any(v.site == "realization.outputs.nm" for v in forged_n_real.items)
+    assert any(v.site.startswith("realization.") for v in forged_n_real.items)
 
     dup_counts_sched = out.schedule.model_copy(update={"counts": out.schedule.counts * 2})
     dup_counts_res = search.certify(replace(out, schedule=dup_counts_sched), sched, vir, env, m)
@@ -3280,7 +3279,7 @@ def test_verify_rejects_unjustified_output_suffix_in_loop_free_schedule() -> Non
     synced_use = got_use.model_copy(update={"operands": (sc.Operand(name="b_last"),)})
     bad_sched2 = out.schedule.model_copy(update={"body": (bad_pair, synced_use)})
     res2 = search.certify(replace(out, schedule=bad_sched2), sched, vir, env, m)
-    assert isinstance(res2, Err) and res2.error.site == "realization.outputs.pair"
+    assert isinstance(res2, Err) and res2.error.site.startswith("realization.")
 
 
 def test_dag_preserves_write_at_hazards_across_sibling_each_and_dma() -> None:

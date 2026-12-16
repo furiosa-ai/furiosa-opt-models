@@ -7,6 +7,8 @@ from collections.abc import Callable, Sequence
 from ...machine import Machine
 from ...result import Err, Ok, Result, fold
 from . import rules as rw
+from . import space_rules as sp
+from . import temporal as tp
 from .rules import (
     CaseSplit,
     Elide,
@@ -215,10 +217,28 @@ def apply(
                 return None
 
             return finish(edit_block(ir.body, on_elide), done[0], err, "Elide", f"no Each {ax!r}")
+        case SplitAxis():
+            return sp.split_axis(ir, rule)
+        case SubTile():
+            return sp.sub_tile(ir, rule)
         case Residency():
-            return rw.rewrite_residency(ir, rule, target)
-        case _:
-            return Err(Violation(type(rule).__name__, "rewrite not lowered"))
+            return rw.residency(ir, rule, target)
+        case SliceFactor():
+            return sp.slice_factor(ir, rule, target)
+        case HbmLayout():
+            return sp.hbm_layout(ir, rule)
+        case Route():
+            return tp.route(ir, rule)
+        case Reorder():
+            return tp.reorder(ir, rule)
+        case Hoist():
+            return tp.hoist(ir, rule)
+        case ModuloShift():
+            return tp.modulo_shift(ir, rule)
+        case PingPong():
+            return tp.ping_pong(ir, rule, target)
+        case CaseSplit():
+            return sp.case_split(ir, rule)
 
 
 def replay(

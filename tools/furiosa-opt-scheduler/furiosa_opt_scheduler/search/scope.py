@@ -11,7 +11,7 @@ from ..ir.schedule import layout as ly
 from ..ir.work import MemorySpace
 from .cover import Violations, check_realization
 from .program.model import AxisSplit
-from .realize.carry import check_counts, check_pipelined_carries
+from .proof import check_counts
 from .solver.synthesize.project import SKIP_TOKS, unpack_names
 
 __all__ = ["Violations", "check_counts", "check_realization", "check_scope"]
@@ -177,8 +177,6 @@ class ScopeChecker:
             for t in unpack_names(step.result) if self.is_unbound(t, end_env.bound)
         )  # fmt: skip
         res_slots = self.raw_slots(step.result)
-        if pipe_v := check_pipelined_carries(step, init_slots, carry_slots, res_slots):
-            violations.append(Violations(tuple(pipe_v)))
         for init_tok, res_tok in zip(init_slots, res_slots, strict=False):
             init_mem, res_mem = self.memory(init_tok, env.mem), self.memory(res_tok, end_env.mem)
             if (

@@ -33,7 +33,7 @@ __all__ = [
     "Tile",
     "Violation",
     "check_capacity",
-    "rewrite_residency",
+    "residency",
 ]
 
 
@@ -178,7 +178,7 @@ def check_capacity(tensor: ly.Tensor, rule_name: str, target: Machine | None) ->
     return None
 
 
-def rewrite_residency(
+def residency(
     ir: ScheduleIr, rule: Residency, target: Machine | None
 ) -> Result[ScheduleIr, Violation]:
     """Rewrites residency of one named tensor in `ir.tensors`, checking hardware limits."""

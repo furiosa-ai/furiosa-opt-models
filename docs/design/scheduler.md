@@ -133,32 +133,30 @@ Schedules stay ordinary Rust, and the design follows two lines of prior work:
 
 | Boundary | Role | Contract |
 | --- | --- | --- |
-| `Quote` | Schedule extraction | Evaluates `forward<S>` in under 1 ms via `--bin quote` to emit `ScheduleIr` JSON |
-| `Schedule` | Global search | Solves `Program` over `Envelope` and returns an `Optimal` or `Bounded` `Outcome` with a `Certificate` |
-| `Certify` | Independent proof check | Checks all `Law`s and realization equivalence on the `Outcome`, and issues a `Certified` schedule |
-| `Unquote` | Verbatim Rust emission | `unquote(certified)` emits `forward<S>` Rust directly from `Certified` (dual of `Quote`) |
-| `Eval` | Device compilation | Compiles and runs `forward<S>` directly on the RNGD Device through `furiosa-opt-std` |
-| vISA IR | Leaf work source | `--dump-visa` supplies lowered leaf commands by `origin`; Stage 2 diffs catch expansion drift |
+| `Device::scope` | Structured op attribution (`npu-tools`) | `device.scope(name, f)` propagates op boundaries through vISA, LIR, RLIR, and silicon trace with zero codegen impact |
+| `Quote` | Schedule extraction | Evaluates `forward<S>` in under 1 ms on host CPU to emit `ScheduleIr` JSON conforming to `schema/schedule-ir.schema.json` |
+| `visa.Profile` | Leaf hardware work (`visa.load`) | Projects `--dump-visa` commands and internal scratch (`DM`/`VRF`/`TRF`) keyed directly by `StepId` (`"op:{id}"`), zero stack-span guessing |
+| `Schedule` | Global search | Builds `Program(parameters, variables, constraints, objective)`, solves via CP-SAT, and emits a typed `Derivation` (`tuple[Rewrite, ...]`) |
+| `Certify` | Independent proof check | Imports zero `search/solver` code; verifies all `constraints`, replays `Derivation` forward (`replay(source, derivation) == emitted`), and checks SSA scope |
+| `Unquote` | Verbatim Rust emission | `unquote(certified)` emits `forward<S>` Rust directly from `Certified` over the 4-method `Sequencer` |
+| `Eval` | Device compilation | Runs `forward<S>` on `Device`, wrapping `Eval::op` in `device.scope("op:{id}", ...)` (zero `scope` lines in model code) |
 
 ### Schedule IR and the Sequencer DSL
 
-Schedule IR and the Rust `Sequencer` DSL form a 1:1 dual over three primitives: `Run`, `Each`, and `Branch`.
+The Rust `Sequencer` DSL and Python `ScheduleIr` form a strict 1:1 dual with zero string-encoded state:
 
-- **Scaled values:** each logical `Scaled<Codes, Scales, Format>` value is one logical SSA handle.
-    - It carries two physical allocations (`codes` and `scales`) in `tensors`.
-    - Pipelining and contractions therefore never drop scales.
-- **Branch guards:** `Branch` carries a typed guard with two forms.
-    - Runtime extent splits: `count <= threshold`.
-    - Rolled-loop slot guards: `index == k` and `count <= k`, lowered from mixed `At(k)` coordinates on dynamic axes.
-- **Degenerate branches:** `unquote(certified)` emits direct `src/ops/` calls on `S: Sequencer` (zero `*_ops.rs`).
-    - It elides `Branch` nodes whose `then_body == else_body`.
-    - `Run`, `Each`, and `CountLe` regime branches satisfy `quote(unquote(certified)) == certified.schedule`, and pass `cargo furiosa-opt check` on the `furiosa-opt-models` side.
-    - `IndexEq` `branch_slot` is a design target for the Rust `Sequencer` trait.
-- **Analytic projection:** during Stage 1 search, each discrete `Choice` projects duration and per-chip on-chip memory footprint from dumped vISA IR leaf commands.
-    - After recompilation, Stage 2 validates the realized vISA IR against those projections.
-- **Schema ownership:** each producer owns its schema.
-    - `furiosa-opt-models` owns Schedule IR. It is parsed strictly via `StrictModel` (`extra="forbid"`).
-    - The `furiosa-opt` compiler owns vISA IR and RL IR. External dumps use forward-compatible `InputModel` (`extra="allow"`).
+- **Minimal Rust `Sequencer` surface** (reusing `crate::Op<I>` unchanged):
+    - `Index<Axis>` (`+ usize`, `- usize`) and `Range<Axis>` (`start`, `end`) — zero `ValidCount`, `First`, `Last`, `At`, `Shift`, or `RangeExt` wrappers.
+    - `Handle<S, T>` — zero methods (`Eval` is bare `T`, `Quote` is `ValId`; `&Handle` reads, by-value `Handle` updates in-place with zero `&mut Handle`).
+    - Four `Sequencer` methods: `empty<T>()` (storage declaration only, no `SequenceMapping`), `op(op, args)` (no `pos`; indexed operands pass `(&tensor, idx)` directly), `fold(range, init, body)`, and `branch(range, threshold, input, then_arm, else_arm)` (scheduler output only).
+- **Typed SSA `ScheduleIr` (SoT: `schema/schedule-ir.schema.json`, `schema_version = 1`, `extra = "forbid"` / `deny_unknown_fields`):**
+    - Shares externally-tagged JSON encoding and the exact `Mapping` AST (`Symbol`, `Broadcast`, `Stride`, `Modulo`, `Padding`, `Pair`, `Shift`) with vISA IR.
+    - `tensors` maps `ValId` to structured `Hbm | Dm | Trf | Vrf | Spm | Scaled` layouts (no `_scales` suffix convention, no string `type_args`, no `ranges`/`counts` signature leak, no `BranchReason` in IR).
+    - `Step` has three variants: `OpStep(id, op, const_args, method, args, outs)` with open `op: str` (never branched on by the scheduler), `FoldStep(axis, tile, start, end, var, carries, body)` with typed `CarryEdge(init, param, result, out)` (`ValId` tuples, no string carry parsing), and `BranchStep(axis, threshold, inputs, merges, then_body, else_body)` with typed `MergeEdge(then_val, else_val, out)`.
+    - `Operand = Tensor(ValId) | Index(Index)` where `Index = Start(axis, off) | Loop(var, off) | End(axis, off)`.
+- **Direct `StepId` attribution (`visa.Profile`):**
+    - `Eval::op` and `Quote::op` issue identical monotonic `StepId`s (`0, 1, 2, ...`).
+    - `Eval::op` wraps execution in `device.scope("op:{id}", ...)`, so both `--dump-visa` (`visa.load`) and silicon `FURIOSA_OPT_PROFILE=trace` (`refine.diff`) join directly by `StepId` with zero `caller_spans` heuristics or `.rs` source scraping.
 
 ## 4. Hardware physics and compiler debt
 
@@ -283,31 +281,28 @@ Prose, equations, and code share one vocabulary: seven canonical terms, one `Dem
 
 | Term | Role |
 | --- | --- |
-| `Operation` | One schedulable leaf `Run` |
-| `Choice` | One legal realization (unit, bus, memory, tile, slice-factoring, hoisting, shift cap) |
-| `ResourceId` | One bounded hardware pool (`Main`, `Sub`, `Dpe`, `Ve`, `Tdma`, `Pdma`, `Pcie`, `HbmBus`, `Dm`, `DmPpn`, `DmPort`, `Switch`, `DmaFifo`, `Trf`, `Vrf`) |
+| `Program` | Mathematical program `(parameters, variables, constraints, objective)` built from `(ScheduleIr, visa.Profile, Envelope, Target)` |
+| `Operation` | One schedulable leaf `OpStep` |
+| `Choice` | One legal realization (unit, bus, memory, tile, slice-factoring, hoisting, shift cap, `TensorMapping`) |
+| `ResourceId` | One bounded hardware pool (`Main`, `Sub`, `Dpe`, `Ve`, `Tdma`, `Pdma`, `Pcie`, `HbmBus`, `Dm`, `DmPpn`, `DmPort`, `Switch`, `DmaFifo`, `Trf`, `Vrf`, `SliceDm`) |
 | `Shape` | One runtime extent point $s$ inside an `Envelope` |
 | `Demand` | Resource occupation over its active interval (see Resource capacity below) |
-| `Law` | Four-variant constraint union: `Duration`, `Precedence`, `Capacity`, `Allowed` |
-| `Assignment` | Witness mapping each operation to $(\mathrm{choice}, \mathrm{shift})$, and each shape to timing and modulo bounds |
+| `Constraint` | Four-variant constraint union: `Duration`, `Precedence`, `Capacity`, `Allowed` |
+| `Assignment` | Witness mapping each operation to $(\mathrm{choice}, \mathrm{shift})$, each layout boundary to a `Transfer`, and each shape to timing and modulo bounds |
 
 ### Operational semantics and the 5-axis rewrite calculus
 
-- External schedules keep readable `Each`, `Branch`, and `Run` blocks.
-- Every transformation preserves the operational semantics of the Schedule IR DAG:
-    - exact value-producing dependencies,
-    - reduction order, and
-    - carried state across all valid runtime extents.
-- Rewrites factor along five orthogonal axes.
-- All five axes are built over one `Mapping` algebra: `Symbol`, `Stride`, `Modulo`, `Pair`, `Broadcast`, `At`, and `Shift`.
+- External schedules keep readable `Op`, `Fold`, and `Branch` blocks.
+- Every transformation executes through `ir/schedule/rewrite.py` (`apply` / `replay`) — never via an uncertified imperative synthesizer — and preserves value-producing dependencies, reduction order, and carried state across all valid runtime extents.
+- Rewrites factor along five orthogonal axes over one shared `Mapping` algebra (`Symbol`, `Stride`, `Modulo`, `Padding`, `Pair`, `Broadcast`, `Shift`):
 
-| Axis | Domain | Soundness invariant |
+| Axis | Primitives | Soundness invariant |
 | --- | --- | --- |
-| **1. Iteration** | `SequenceMapping` (`Each`, axis split, loop interchange, loop fission, `At(k)` slot placement) | Preserves loop-carried reductions and SSA def-before-use across all iterations. `Parallel` loops commute, and `Reduction` loops never swap. |
-| **2. Space** | `TensorMapping` (5-level per-chip residency `HbmTensor`, `DmTensor`, `TrfTensor`, `VrfTensor`; `tile`, `cluster_mode`, `trf_operand`, power-of-2 `slice_factor`, `reduce_pass`) | Per-chip DM, per-slice DM, `TRF <= 64 KiB`, `VRF <= 7 KiB`, `256 B` HBM alignment, and the per-slice reduction row cap (`te.reduce_rows`) all hold on every shape. |
-| **3. Movement** | Algebraic `(SrcMapping, DstMapping)` delta that derives `Direct`, `DmaCopy`, `Switch`, `HbmMulticast`, or `ClusterSwap` | Exact byte conservation and fabric legality, derived from mapping deltas without ad-hoc adapters. |
-| **4. Temporal** | Modulo software pipelining (`Shift(axis, offset)`), invariant hoisting, carry hoisting, and topological statement ordering (`order_bundles`) | Precedence (display below), exact $(q, r)$ periodic wrap occupancy, and `1+n+1` prologue and epilogue drain. |
-| **5. Piecewise** | Parametric `Branch` regime partitioning over `Envelope` (`CountLe` or `IndexEq`) | Disjoint, complete cover of `Envelope`, split at legal `tile_domains` and capacity thresholds. Degenerate `then_body == else_body` arms collapse. |
+| **1. Iteration** | `Tile`, `SplitAxis`, `Fission`, `Fuse`, `SubTile`, `Interchange`, `Elide` | Preserves loop-carried reductions and SSA def-before-use across all iterations. `Parallel` loops commute; `Reduction` loops never swap. |
+| **2. Space** | `Residency`, `SliceFactor`, `HbmLayout` | Per-chip DM, per-slice DM (`<= 512 KiB`), `TRF <= 32 KiB`, `VRF <= 7 KiB`, `256 B` HBM alignment, and per-slice reduction row cap (`te.reduce_rows`) hold on every shape. |
+| **3. Movement** | `Route`, `InsertTransfer`, `RemoveTransfer` | Automatically inserts minimal `Transfer<Dst, Method>` on any `u -> v` edge where `out_mapping(u) != in_mapping(v)` and removes redundant transfers when layouts match, deriving `Direct`, `Switch`, `ClusterSwap`, `HbmMulticast`, `Tdma`, or `Pdma` algebraically. |
+| **4. Temporal** | `Reorder`, `Hoist`, `ModuloShift`, `PingPong` | Precedence (display below), exact $(q, r)$ periodic wrap occupancy, and prologue/steady/epilogue peeling via `Range<Axis>` (`start`, `end`, `+`, `-`). |
+| **5. Piecewise** | `CaseSplit` | Disjoint, complete cover of `Envelope`, split at legal `tile_domains` and capacity thresholds. Degenerate `then_body == else_body` arms collapse. |
 
 Temporal precedence (axis 4):
 

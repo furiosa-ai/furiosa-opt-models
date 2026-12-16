@@ -79,6 +79,7 @@ from furiosa_opt_scheduler.search.program import (
 )
 from furiosa_opt_scheduler.search.program.assignment import modulo_bounds
 from furiosa_opt_scheduler.search.solver import apply_assignment
+from furiosa_opt_scheduler.search.solver.synthesize.tensors import merge_regime_tensors
 
 ONE, MIB = Broadcast(size=1), 1024 * 1024
 READ, WRITE = work.HbmDirection.READ, work.HbmDirection.WRITE
@@ -654,7 +655,15 @@ def test_sota_inclusion() -> None:
         ),
     )
     a_h, r_h = make_witness(p_h, picks_h, ("lx", "lw1", "p1", "lw2", "p2", "sy"))
-    assert_admitted(s_base, s_base, v_base, env_h, m, (RegimeProof(env_h, a_h),), r_h)
+    assert_admitted(
+        apply_assignment(s_base, p_h, a_h),
+        s_base,
+        v_base,
+        env_h,
+        m,
+        (RegimeProof(env_h, a_h),),
+        r_h,
+    )
 
     s_fiss = fission.apply_fission(s_base, ("mid",))
     assert s_fiss is not None
@@ -761,7 +770,7 @@ def test_sota_inclusion() -> None:
     )
     a_ic, r_ic_v = make_witness(p_ic, picks_ic, ("lw", "lx", "mm"))
     assert_admitted(
-        swapped,
+        apply_assignment(swapped, p_ic, a_ic),
         s_ic,
         v_ic,
         env_ic,
@@ -824,15 +833,18 @@ def test_sota_inclusion() -> None:
         ("a", "b"),
         (("a", "b"),),
     )
+    s_lo = apply_assignment(s_br, p_lo, a_lo)
+    s_hi = apply_assignment(s_br, p_hi, a_hi)
+    merged_t, (s_lo_m, s_hi_m) = merge_regime_tensors(s_br, (s_lo, s_hi))
     br = Branch(
         axis="Row",
         threshold=64,
         reason=CapacityReason(resource=work.MemorySpace.DM, limit=sm.chip.dm),
-        then_body=apply_assignment(s_br, p_lo, a_lo).body,
-        else_body=apply_assignment(s_br, p_hi, a_hi).body,
+        then_body=s_lo_m.body,
+        else_body=s_hi_m.body,
     )
     assert_admitted(
-        s_br.model_copy(update={"body": (br,)}),
+        s_br.model_copy(update={"body": (br,), "tensors": merged_t}),
         s_br,
         v_br,
         env_all,

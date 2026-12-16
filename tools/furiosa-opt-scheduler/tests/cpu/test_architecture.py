@@ -375,3 +375,82 @@ def test_zero_tile_prefix_or_compat_shims() -> None:
                     if isinstance(val, ast.Constant) and val.value == "Tile":
                         offenders.append((rel, f"line {node.lineno}: f'Tile{{...}}'"))
     assert not offenders, f"stringly-typed tile/op-dispatch violations: {offenders}"
+
+
+def test_design_lock_invariants() -> None:
+    """Enforces locked 5-layer architecture: zero realize/, exhaustive Rewrite, style & ratchets."""
+    assert not (PKG_DIR / "search/realize").exists(), "legacy search/realize/ must stay deleted"
+    rewrite_tree = parse_ast(PKG_DIR / "ir/schedule/rewrite.py")
+    wildcards = [
+        node.lineno
+        for node in ast.walk(rewrite_tree)
+        if isinstance(node, ast.MatchAs) and node.name is None and node.pattern is None
+    ]
+    assert not wildcards, f"rewrite.py must match all Rewrite variants exhaustively: {wildcards}"
+
+    banned_defs = frozenset(
+        {
+            "named_scope",
+            "VisaTable",
+            "load_visa_table",
+            "IdxExpr",
+            "IdxArg",
+            "ValArg",
+            "RangeExt",
+            "OpTag",
+        }
+    )
+    rw_mods = frozenset(
+        {
+            "ir/schedule/rules.py",
+            "ir/schedule/space_rules.py",
+            "ir/schedule/temporal.py",
+            "ir/schedule/rewrite.py",
+        }
+    )
+    suffix_allow = frozenset(
+        {
+            "ir/schedule/format.py",
+            "ir/schedule/tile.py",
+            "ir/schedule/unquote.py",
+            "search/scope.py",
+            "search/solver/synthesize/dag.py",
+            "search/solver/synthesize/epilogue.py",
+            "search/solver/synthesize/pingpong.py",
+            "search/solver/synthesize/pipeline.py",
+            "search/solver/synthesize/project.py",
+            "search/solver/synthesize/shift.py",
+        }
+    )
+    offenders: list[tuple[str, str]] = []
+    for path in package_files():
+        rel = str(path.relative_to(PKG_DIR))
+        tree = parse_ast(path)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                if stmt.name in banned_defs:
+                    offenders.append((rel, f"banned design name {stmt.name!r}"))
+                if rel in rw_mods and stmt.name.startswith("rewrite_"):
+                    offenders.append((rel, f"redundant rewrite_ prefix {stmt.name!r}"))
+        for node in ast.walk(tree):
+            if (
+                rel.startswith("ir/visa/")
+                and rel != "ir/visa/span.py"
+                and isinstance(node, ast.Attribute)
+                and node.attr == "read_text"
+                and rel != "ir/visa/__init__.py"
+            ):
+                offenders.append((rel, f"line {node.lineno}: forbidden .rs read_text in ir/visa/"))
+            if (
+                rel not in suffix_allow
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("removesuffix", "endswith")
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value in ("_next", "_init", "_last", "_a", "_b", "_at")
+            ):
+                offenders.append(
+                    (rel, f"line {node.lineno}: new string-suffix hack {node.args[0].value!r}")
+                )
+    assert not offenders, f"design-lock invariant violations: {offenders}"
