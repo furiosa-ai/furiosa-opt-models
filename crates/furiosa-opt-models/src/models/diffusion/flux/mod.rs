@@ -30,6 +30,7 @@ pub use super::dit::Width;
 use crate::{Each, Layers, Unrolled};
 
 pub mod pipeline;
+pub mod transformer;
 
 /// Latent velocity predictor with learned-guidance embedding `G`, or `()` without one.
 pub type Model<I, T, G> = diffusion::Transformer<

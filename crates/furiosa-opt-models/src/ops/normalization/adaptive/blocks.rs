@@ -208,17 +208,20 @@ impl<R: AxisName, W: AxisName, X: M> Op<HbmTensorView<'_, bf16, X, m![W]>> for B
     }
 }
 impl<R: AxisName> Block<R> {
-    /// Table row `index`.
+    /// Table row `index`, named as a vector without copying.
+    ///
+    /// An alias, not a reshape: the one-row tile is padded to the table's rows, so a reshape to the
+    /// row's features would not preserve its element size.
     pub(crate) fn row<W: AxisName, X: M>(
         table: &Table<W, X>,
         index: usize,
-    ) -> HbmTensorView<'_, bf16, X, m![W]> {
-        // SAFETY: a table row is its features, contiguous.
+    ) -> HbmTensor<bf16, X, m![W]> {
+        // SAFETY: a table row is its features, contiguous, and a table is not written while read.
         unsafe {
             table
                 .view()
                 .tile::<m![Group], 1, m![Group = 1 # Group, W]>(index)
-                .reshape::<X, m![W]>()
+                .alias::<X, m![W]>()
         }
     }
 }
@@ -373,7 +376,7 @@ where
                                 .to_vrf(&mut device.sub)
                         };
                         let shift = B::<T, A, V>::new()
-                            .forward(&mut *device, B::<T, A, V>::row(shift, index));
+                            .forward(&mut *device, B::<T, A, V>::row(shift, index).view());
                         let last = first + count - 1;
                         let (mut current, mut next): (
                             Part<bf16, R<T, A, V>, Width, Chips>,
@@ -474,8 +477,8 @@ where
                                 .vector_final()
                                 .to_vrf(&mut device.sub)
                         };
-                        let shift =
-                            Block::<R>::new().forward(&mut *device, Block::<R>::row(shift, index));
+                        let shift = Block::<R>::new()
+                            .forward(&mut *device, Block::<R>::row(shift, index).view());
                         let last = first + count - 1;
                         let (mut current, mut next): (
                             Part<bf16, R, Width, Chips>,

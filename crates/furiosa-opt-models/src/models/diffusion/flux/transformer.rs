@@ -1,0 +1,944 @@
+//! FLUX.1's transformer on one chip in BF16, block by block: the weight trees under diffusers'
+//! names and the passes of a step over them.
+//!
+//! - Text rows (`T`) come before image rows (`I`) wherever the two streams meet; the joint rows of
+//!   a single-stream block, and the joint query, key and value rows of every attention, are
+//!   `Sum<T, I>`.
+//! - A block's modulation is a table of BF16 rows of the hidden width: shift, scale and gate of
+//!   the attention branch, then of the feed-forward branch (paired blocks); shift, scale and gate
+//!   (joint blocks); scale, then shift (the output norm).
+//! - Each adaptive norm is a LayerNorm whose gain is `1 + scale` and whose bias is `shift`, so the
+//!   norm and its modulation round once.
+//! - FLUX rotates adjacent feature pairs. The query and key projections and their head norms load
+//!   with each head's features reordered, even ones first, so the half-split rotation of
+//!   [`Rotary`] rotates the checkpoint's pairs; attention scores do not depend on the order.
+//!
+//! Source: diffusers `src/diffusers/models/transformers/transformer_flux.py` (v0.40.0).
+
+use crate::Op;
+use crate::load::{Checkpoint, Context, Load, LoadError};
+use crate::ops::attention::full::{HeadNorm, PackInputs, PackKeys, PackPlan};
+use crate::ops::attention::geometry;
+use crate::ops::attention::{Attention, flash};
+use crate::ops::index::packed::{self, Span};
+use crate::ops::index::sequence::Sum;
+use crate::ops::linear::Affine;
+use crate::ops::normalization::LayerNorm;
+use crate::ops::normalization::adaptive::blocks::Block;
+use crate::ops::pointwise::activation::{NewGelu, Silu};
+use crate::ops::pointwise::add::Add;
+use crate::ops::pointwise::gated;
+use crate::ops::rotary::{Rotary, Rotation};
+use crate::specialize::attention::{Flash, Strategy};
+use crate::tensor::live::Live;
+use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::scalar::F32;
+use furiosa_opt_std::prelude::*;
+use safetensors::Dtype;
+use std::marker::PhantomData;
+
+/// An axis of its own name: two axes of one name in a kernel cannot be told apart.
+macro_rules! axis {
+    ($(#[$doc:meta])* $axis:ident = $size:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug)]
+        pub struct $axis;
+
+        impl AxisName for $axis {
+            const NAME: Ident = Ident::new(concat!("Flux", stringify!($axis)));
+            const SIZE: usize = $size;
+        }
+    };
+}
+
+axis!(
+    /// Hidden features: `num_attention_heads * attention_head_dim`.
+    Hidden = 3072
+);
+axis!(
+    /// Feed-forward features: four times the hidden width.
+    Expanded = 12288
+);
+axis!(
+    /// A joint block's attention and feed-forward features, joined before its output projection.
+    Fused = 15360
+);
+axis!(
+    /// Outputs of a projection from the hidden width back to it: a projection's input and output
+    /// axes must differ, so its outputs are renamed hidden features only once projected.
+    Projected = 3072
+);
+axis!(
+    /// Features of a packed latent row: 16 channels of a 2 by 2 patch.
+    Latent = 64
+);
+axis!(
+    /// The output projection's outputs: the latent features, then zeros, as a row projection
+    /// computes no fewer than 128.
+    Widened = 128
+);
+axis!(
+    /// Features of a T5 encoder row.
+    Encoded = 4096
+);
+axis!(
+    /// Features of a sinusoidal embedding of a timestep or guidance scale.
+    Frequencies = 256
+);
+axis!(
+    /// Features of CLIP's pooled prompt embedding.
+    Pooled = 768
+);
+axis!(
+    /// Key spans of 2,048 the joint rows fill.
+    KeySpans = 3
+);
+axis!(
+    /// Heads of the hidden width.
+    Heads = 24
+);
+axis!(
+    /// Rows a modulation projects: the projection's least row tile, every row the conditioning.
+    Batch = 128
+);
+/// Rows of a modulation table.
+pub type Group = packed::Group;
+
+/// Rows of a stream or of the joint sequence.
+pub type Rows<R, W = Hidden> = HbmTensor<bf16, m![1], m![R, W]>;
+/// One modulation row per chunk, six rows.
+pub type Table = packed::Table<Hidden>;
+/// One hidden-width vector.
+pub type Vector<D = bf16> = HbmTensor<D, m![1], m![Hidden]>;
+/// The joint rotation of text then image rows.
+pub type Rotations<R> = Rotation<flash::Head, m![1], R>;
+/// Keys and values head-major in spans of 2,048, the joint rows a prefix of them.
+pub type Keys<S> = flash::Tokens<S, flash::HeadPairs<Hidden>, m![1]>;
+
+/// BF16 `[Out, In]` coefficients with an FP32 bias, under `weight` and `bias`.
+pub type Dense<I, O, X = Hbm> =
+    Affine<<X as Memory>::Tensor<bf16, m![1], m![O, I]>, <X as Memory>::Tensor<f32, m![1], m![O]>>;
+
+/// A projection from the hidden width back to it.
+pub type Square<X = Hbm> = Dense<Hidden, Projected, X>;
+
+/// `rows` projected by `dense`, its outputs renamed hidden features.
+fn square<R: AxisName>(device: &mut Device, dense: &Square, rows: &Rows<R>) -> Rows<R> {
+    let projected: Rows<R, Projected> = dense.forward(device, rows);
+    // SAFETY: the projected features are the hidden features; only the axis is renamed.
+    unsafe { projected.reshape::<m![1], m![R, Hidden]>() }
+}
+
+/// The feed-forward branch: `net.0.proj`, tanh-approximated GELU, `net.2`.
+#[derive(DeviceSend, Load)]
+pub struct FeedForward<X: Memory = Hbm> {
+    #[load(rename = "net.0.proj")]
+    pub up: Dense<Hidden, Expanded, X>,
+    #[load(rename = "net.2")]
+    pub down: Dense<Expanded, Hidden, X>,
+}
+
+/// A query or key projection, each head's features reordered even ones first.
+#[derive(DeviceSend, Load)]
+#[load(tree)]
+pub struct Rotated<X: Memory = Hbm>(pub Square<X>);
+
+/// A query or key head norm's gain, reordered as its projection, with FLUX's epsilon.
+#[derive(DeviceSend, Load)]
+#[load(tree)]
+pub struct Norm<X: Memory = Hbm>(
+    pub  HeadNorm<
+        flash::Head,
+        m![1],
+        <X as Memory>::Tensor<f32, m![1], m![{ Symbol<flash::Head> }]>,
+        <X as Memory>::Tensor<f32, m![1], m![1]>,
+        EPSILON,
+    >,
+);
+
+/// A stream's projections into its query, key and value rows and their head norms, under the
+/// image stream's names.
+#[derive(DeviceSend, Load)]
+pub struct Projections<X: Memory = Hbm> {
+    #[load(rename = "to_q")]
+    pub query: Rotated<X>,
+    #[load(rename = "to_k")]
+    pub key: Rotated<X>,
+    #[load(rename = "to_v")]
+    pub value: Square<X>,
+    #[load(rename = "norm_q")]
+    pub query_norm: Norm<X>,
+    #[load(rename = "norm_k")]
+    pub key_norm: Norm<X>,
+}
+
+/// The text stream's projections of a paired block, under their added names.
+#[derive(DeviceSend, Load)]
+pub struct Added<X: Memory = Hbm> {
+    #[load(rename = "add_q_proj")]
+    pub query: Rotated<X>,
+    #[load(rename = "add_k_proj")]
+    pub key: Rotated<X>,
+    #[load(rename = "add_v_proj")]
+    pub value: Square<X>,
+    #[load(rename = "norm_added_q")]
+    pub query_norm: Norm<X>,
+    #[load(rename = "norm_added_k")]
+    pub key_norm: Norm<X>,
+}
+
+/// Joint attention of a paired block: each stream's projections and output projection.
+#[derive(DeviceSend, Load)]
+pub struct PairedAttention<X: Memory = Hbm> {
+    #[load(rename = "")]
+    pub image: Projections<X>,
+    #[load(rename = "")]
+    pub text: Added<X>,
+    #[load(rename = "to_out.0")]
+    pub image_out: Square<X>,
+    #[load(rename = "to_add_out")]
+    pub text_out: Square<X>,
+}
+
+/// The modulation projection of an adaptive norm, `linear`, of the SiLU of the conditioning:
+/// `N` chunks of the hidden width.
+#[derive(DeviceSend, Load)]
+pub struct Modulation<const N: usize, X: Memory = Hbm> {
+    pub linear: Dense<Hidden, Chunked<N>, X>,
+}
+
+/// `N` chunks of the hidden width, one modulation projection's outputs.
+#[derive(Clone, Debug)]
+pub struct Chunked<const N: usize>;
+
+impl<const N: usize> AxisName for Chunked<N> {
+    const NAME: Ident = Ident::new("Chunked");
+    const SIZE: usize = N * Hidden::SIZE;
+}
+
+/// `N` rows of a modulation table.
+#[derive(Clone, Debug)]
+pub struct Chunks<const N: usize>;
+
+impl<const N: usize> AxisName for Chunks<N> {
+    const NAME: Ident = Ident::new("Chunks");
+    const SIZE: usize = {
+        assert!(N <= 6);
+        N
+    };
+}
+
+/// A paired block: text and image streams with their own weights, meeting in joint attention.
+#[derive(DeviceSend, Load)]
+pub struct Paired<X: Memory = Hbm> {
+    pub norm1: Modulation<6, X>,
+    pub norm1_context: Modulation<6, X>,
+    pub attn: PairedAttention<X>,
+    pub ff: FeedForward<X>,
+    pub ff_context: FeedForward<X>,
+}
+
+/// A joint block: one stream of text then image rows, attention and feed-forward in parallel.
+#[derive(DeviceSend, Load)]
+pub struct Joint<X: Memory = Hbm> {
+    pub norm: Modulation<3, X>,
+    #[load(rename = "attn")]
+    pub attention: Projections<X>,
+    pub proj_mlp: Dense<Hidden, Expanded, X>,
+    pub proj_out: Dense<Fused, Hidden, X>,
+}
+
+/// Epsilon of every FLUX norm, as FP32 bits.
+pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
+/// `1 / sqrt(128)`, the score multiplier of FLUX's heads.
+pub const SCALE: usize = geometry::scale(flash::Head::SIZE);
+
+/// The attention of FLUX: every query row over every joint key, scores scaled by `SCALE`.
+pub type Attend =
+    Attention<PhantomData<Heads>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>;
+
+/// What every block of a step reads beside its weights: the joint rotation, key visibility and
+/// packing, a ones vector and the norms' epsilon.
+#[derive(DeviceSend)]
+pub struct Step<R: AxisName, S: AxisName> {
+    pub rotation: Rotations<R>,
+    pub visible: flash::Visible<S, m![1]>,
+    pub keys: PackInputs<R, S, m![1], 1, { flash::MULTI_SPAN_MIN_KEYS }>,
+    pub ones: Vector,
+    pub epsilon: HbmTensor<f32, m![1], m![1]>,
+}
+
+impl<R: AxisName, S: AxisName> Step<R, S> {
+    /// Upload a step's operands for joint rows with `positions` (stream, row, column) each.
+    pub async fn upload(
+        device: &mut Device,
+        positions: &[[f32; 3]],
+        theta: f32,
+    ) -> std::io::Result<Self> {
+        let invalid = |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, reason);
+        if positions.len() != R::SIZE {
+            return Err(invalid("one position for every joint row"));
+        }
+        let (low, high) = rotation_tables(positions, theta);
+        let table = async |device: &mut Device, values: Vec<bf16>| {
+            HostTensor::<bf16, m![R, { Symbol<flash::Head> }]>::from_vec(values)
+                .to_hbm::<m![1], m![R, { Symbol<flash::Head> }]>(&mut device.pdma)
+                .await
+                .map_err(std::io::Error::other)
+        };
+        let rotation = Rotation {
+            low: table(device, low).await?,
+            high: table(device, high).await?,
+        };
+        let keys = S::SIZE * flash::Span::SIZE;
+        let visible = (0..keys)
+            .map(|key| bf16::from_f32(if key < R::SIZE { 1.0 } else { 0.0 }))
+            .collect::<Vec<_>>();
+        let visible = HostTensor::<bf16, m![S, { Symbol<flash::Span> }]>::from_vec(visible)
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(std::io::Error::other)?;
+        let plan = PackPlan::<R, S, 1>::try_from_runs(0..R::SIZE, [(0..R::SIZE, 0..R::SIZE)])?;
+        let keys = PackInputs::upload(device, &plan).await?;
+        let ones =
+            HostTensor::<bf16, m![Hidden]>::from_vec(vec![bf16::from_f32(1.0); Hidden::SIZE])
+                .to_hbm(&mut device.pdma)
+                .await
+                .map_err(std::io::Error::other)?;
+        let epsilon = HostTensor::<f32, m![1]>::from_vec(vec![1e-6_f32])
+            .to_hbm(&mut device.pdma)
+            .await
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            rotation,
+            visible,
+            keys,
+            ones,
+            epsilon,
+        })
+    }
+}
+
+/// The rotation of joint rows at `positions`: `low` holds `[cos | sin]`, `high` `[-sin | cos]` of
+/// each of a head's 64 pairs, the pairs of the stream, row and column axes 8, 28 and 28 of them,
+/// each axis's pair `j` of `d` features turning at `theta^(-2j/d)`. Each phase is FP64, then
+/// rounded to BF16.
+pub fn rotation_tables(positions: &[[f32; 3]], theta: f32) -> (Vec<bf16>, Vec<bf16>) {
+    const HEAD: usize = 128;
+    const HALF: usize = HEAD / 2;
+    let mut frequencies = Vec::with_capacity(HALF);
+    for (axis, dimension) in AXES.iter().enumerate() {
+        for pair in 0..dimension / 2 {
+            let exponent = (2 * pair) as f64 / *dimension as f64;
+            frequencies.push((axis, 1.0 / f64::from(theta).powf(exponent)));
+        }
+    }
+    assert_eq!(frequencies.len(), HALF);
+    let mut low = vec![bf16::from_f32(0.0); positions.len() * HEAD];
+    let mut high = vec![bf16::from_f32(0.0); positions.len() * HEAD];
+    for (row, position) in positions.iter().enumerate() {
+        for (pair, (axis, frequency)) in frequencies.iter().enumerate() {
+            let angle = f64::from(position[*axis]) * frequency;
+            let (cos, sin) = (
+                bf16::from_f32(angle.cos() as f32),
+                bf16::from_f32(angle.sin() as f32),
+            );
+            low[row * HEAD + pair] = cos;
+            low[row * HEAD + HALF + pair] = sin;
+            high[row * HEAD + pair] = bf16::from_f32(-(angle.sin() as f32));
+            high[row * HEAD + HALF + pair] = cos;
+        }
+    }
+    (low, high)
+}
+
+/// Features of a head that the stream, row and column coordinates rotate: `axes_dims_rope`.
+pub const AXES: [usize; 3] = [16, 56, 56];
+
+/// The position of feature `d` of a head once its pairs are split into halves: `2p` to `p`,
+/// `2p + 1` to `64 + p`.
+pub const fn split(d: usize) -> usize {
+    (d % 2) * (flash::Head::SIZE / 2) + d / 2
+}
+
+// # Passes
+
+/// Text rows: the padded T5 sequence.
+pub type Text = Span<512, 512>;
+/// Image rows: a 64 by 64 grid of packed 2 by 2 latent patches, a 1024 by 1024 image.
+pub type Image = Span<4096, 4096>;
+/// Text rows, then image rows.
+pub type Sequence = Sum<Text, Image>;
+/// The step operands of the joint sequence.
+pub type Operands = Step<Sequence, KeySpans>;
+/// A step's conditioning, `temb`, in BF16, in every row of the batch a modulation projects.
+pub type Conditioning = Rows<Batch>;
+
+impl<const N: usize> Modulation<N> {
+    /// The table of `silu(temb) · W + b`, its first `N` rows the chunks, in order.
+    pub fn forward(&self, device: &mut Device, conditioning: &Conditioning) -> Table {
+        let activated = Silu.forward(&mut *device, conditioning);
+        let packed: Rows<Batch, Chunked<N>> = self.linear.forward(&mut *device, &activated);
+        let mut table: Table = HbmTensor::new();
+        // SAFETY: a projected row is its chunks in order, each the hidden width.
+        let source = unsafe {
+            packed
+                .view()
+                .reshape::<m![1], m![Batch, { Symbol<Chunks<N>> }, Hidden]>()
+        }
+        .tile::<m![Batch], 1, m![Batch = 1 # Batch, { Symbol<Chunks<N>> }, Hidden]>(0);
+        let target = table
+            .view_mut()
+            .tile::<m![Group], N, m![Group = ({ Symbol<Chunks<N>> }) #{!} Group, Hidden]>(0);
+        // SAFETY: the tile's rows are the table's first rows in order.
+        let target =
+            unsafe { target.reshape::<m![1], m![{ Symbol<Chunks<N>> } #{!} Group, Hidden]>() };
+        source.to_hbm_view(&mut device.tdma, target);
+        table
+    }
+}
+
+/// Row `index` of `table`, copied.
+fn row(table: &Table, index: usize) -> Vector {
+    Block::<Hidden>::row(table, index)
+}
+
+/// `LayerNorm(x) * (1 + scale) + shift` of every row, the scale and shift rows `at` and `at - 1`
+/// of `table`... in the order each table holds them: `(shift, scale)` at `(at, at + 1)`.
+fn modulate<R: AxisName>(
+    device: &mut Device,
+    step: &Operands,
+    (table, shift, scale): (&Table, usize, usize),
+    rows: &Rows<R>,
+) -> Rows<R> {
+    let shift = row(table, shift);
+    let scale = row(table, scale);
+    let gain = Add.forward(&mut *device, (&scale, &step.ones));
+    LayerNorm::<_, _, EPSILON>::new(&gain, &shift, &step.epsilon).forward(device, rows)
+}
+
+/// `x + gate * branch` of every row, the gate row `gate` of `table`.
+fn gated<R: AxisName, const GATE: usize>(
+    device: &mut Device,
+    table: &Table,
+    (rows, branch): (&Rows<R>, &Rows<R>),
+) -> Rows<R> {
+    let mut output = HbmTensor::new();
+    // One span of whole 64-row strips, planned at compile time as a kernel needs.
+    let plan = const {
+        let strips = R::SIZE / 64;
+        Block::<R>::plan(
+            [(0, strips, GATE), (strips, 0, GATE), (strips, 0, GATE)],
+            64,
+        )
+    };
+    gated::Add.apply_spans::<R, Hidden, m![1], 64>(device, rows, branch, &mut output, table, plan);
+    output
+}
+
+/// `rows` written as rows `at..` of `sequence`.
+fn place<const N: usize, R: AxisName, W: AxisName>(
+    device: &mut Device,
+    rows: &Rows<Span<N, N>, W>,
+    sequence: &mut Rows<R, W>,
+    at: usize,
+) {
+    Span::<N, N>::new().forward(device, (rows, (sequence, at)));
+}
+
+/// The rows `at..` of `sequence`, copied.
+fn take<const N: usize, R: AxisName, W: AxisName>(
+    device: &mut Device,
+    sequence: &Rows<R, W>,
+    at: usize,
+) -> Rows<Span<N, N>, W> {
+    Span::<N, N>::new().forward(device, (sequence, at))
+}
+
+/// The query, key and value rows of one stream: projected, the query and key head-normed.
+fn project<R: AxisName>(
+    device: &mut Device,
+    (query, key, value, query_norm, key_norm): (&Rotated, &Rotated, &Square, &Norm, &Norm),
+    rows: &Rows<R>,
+) -> (Rows<R>, Rows<R>, Rows<R>) {
+    let q = square(&mut *device, &query.0, rows);
+    let k = square(&mut *device, &key.0, rows);
+    let v = square(&mut *device, value, rows);
+    let all = Live::<(), R>::all();
+    let q = query_norm
+        .0
+        .forward(&mut *device, all.with(&q))
+        .into_value();
+    let k = key_norm.0.forward(device, all.with(&k)).into_value();
+    (q, k, v)
+}
+
+/// Attention of the joint query, key and value rows: queries and keys rotated, keys and values
+/// packed head-major, every query over every key.
+fn attend(
+    device: &mut Device,
+    step: &Operands,
+    (query, key, value): (&Rows<Sequence>, &Rows<Sequence>, &Rows<Sequence>),
+) -> Rows<Sequence> {
+    let (query, key) = Rotary::<flash::Head, flash::Head, bf16, m![1]>::new()
+        .forward(&mut *device, ((query, key), &step.rotation));
+    let plan = step.keys.read();
+    let all = Live::<(), Sequence>::all();
+    let pack = PackKeys::<KeySpans>::default();
+    let keys: Keys<KeySpans> = pack.forward(&mut *device, (all.with(&key), &plan));
+    let values: Keys<KeySpans> = pack.forward(&mut *device, (all.with(value), &plan));
+    // SAFETY: a row's features are its head pairs, each two heads, in order.
+    let query: flash::Queries<Sequence, flash::HeadPairs<Hidden>, m![1]> =
+        unsafe { query.reshape() };
+    let attended = Attend::default().forward(
+        device,
+        (
+            &query,
+            &keys,
+            &values,
+            (&step.visible, step.keys.flash_key_count()),
+        ),
+    );
+    // SAFETY: the inverse of the query view.
+    unsafe { attended.reshape() }
+}
+
+/// `up`, the tanh-approximated GELU, then `down`.
+impl FeedForward {
+    pub fn forward<R: AxisName>(&self, device: &mut Device, rows: &Rows<R>) -> Rows<R> {
+        let expanded: Rows<R, Expanded> = self.up.forward(&mut *device, rows);
+        let activated = NewGelu.forward(&mut *device, &expanded);
+        self.down.forward(device, &activated)
+    }
+}
+
+impl Paired {
+    /// The text and image rows after this block, its modulation from `conditioning`.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        step: &Operands,
+        conditioning: &Conditioning,
+        (text, image): (&Rows<Text>, &Rows<Image>),
+    ) -> (Rows<Text>, Rows<Image>) {
+        let image_table = self.norm1.forward(&mut *device, conditioning);
+        let text_table = self.norm1_context.forward(&mut *device, conditioning);
+        let image_normed = modulate(&mut *device, step, (&image_table, 0, 1), image);
+        let text_normed = modulate(&mut *device, step, (&text_table, 0, 1), text);
+        let a = &self.attn;
+        let (iq, ik, iv) = project(
+            &mut *device,
+            (
+                &a.image.query,
+                &a.image.key,
+                &a.image.value,
+                &a.image.query_norm,
+                &a.image.key_norm,
+            ),
+            &image_normed,
+        );
+        let (tq, tk, tv) = project(
+            &mut *device,
+            (
+                &a.text.query,
+                &a.text.key,
+                &a.text.value,
+                &a.text.query_norm,
+                &a.text.key_norm,
+            ),
+            &text_normed,
+        );
+        let joined = |device: &mut Device, text: &Rows<Text>, image: &Rows<Image>| {
+            let mut sequence: Rows<Sequence> = HbmTensor::new();
+            place(&mut *device, text, &mut sequence, 0);
+            place(device, image, &mut sequence, Text::SIZE);
+            sequence
+        };
+        let query = joined(&mut *device, &tq, &iq);
+        let key = joined(&mut *device, &tk, &ik);
+        let value = joined(&mut *device, &tv, &iv);
+        let attended = attend(&mut *device, step, (&query, &key, &value));
+        let text_attended: Rows<Text> = take(&mut *device, &attended, 0);
+        let image_attended: Rows<Image> = take(&mut *device, &attended, Text::SIZE);
+        let image_branch = square(&mut *device, &a.image_out, &image_attended);
+        let text_branch = square(&mut *device, &a.text_out, &text_attended);
+        let image = gated::<_, 2>(&mut *device, &image_table, (image, &image_branch));
+        let text = gated::<_, 2>(&mut *device, &text_table, (text, &text_branch));
+        let image_normed = modulate(&mut *device, step, (&image_table, 3, 4), &image);
+        let text_normed = modulate(&mut *device, step, (&text_table, 3, 4), &text);
+        let image_branch = self.ff.forward(&mut *device, &image_normed);
+        let text_branch = self.ff_context.forward(&mut *device, &text_normed);
+        let image = gated::<_, 5>(&mut *device, &image_table, (&image, &image_branch));
+        let text = gated::<_, 5>(device, &text_table, (&text, &text_branch));
+        (text, image)
+    }
+}
+
+impl Joint {
+    /// The joint rows after this block, its modulation from `conditioning`.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        step: &Operands,
+        conditioning: &Conditioning,
+        rows: &Rows<Sequence>,
+    ) -> Rows<Sequence> {
+        let table = self.norm.forward(&mut *device, conditioning);
+        let normed = modulate(&mut *device, step, (&table, 0, 1), rows);
+        let a = &self.attention;
+        let (query, key, value) = project(
+            &mut *device,
+            (&a.query, &a.key, &a.value, &a.query_norm, &a.key_norm),
+            &normed,
+        );
+        let attended = attend(&mut *device, step, (&query, &key, &value));
+        let expanded: Rows<Sequence, Expanded> = self.proj_mlp.forward(&mut *device, &normed);
+        let activated = NewGelu.forward(&mut *device, &expanded);
+        let mut fused: Rows<Sequence, Fused> = HbmTensor::new();
+        {
+            let target = fused
+                .view_mut()
+                .tile::<m![Fused], { Hidden::SIZE }, m![Sequence, Fused = Hidden #{!} Fused]>(0);
+            // SAFETY: the tile is every row's first hidden-width features.
+            let target = unsafe { target.reshape::<m![1], m![Sequence, Hidden #{!} Fused]>() };
+            attended.view().to_hbm_view(&mut device.tdma, target);
+        }
+        {
+            let target = fused
+                .view_mut()
+                .tile::<m![Fused], { Expanded::SIZE }, m![Sequence, Fused = Expanded #{!} Fused]>(
+                    Hidden::SIZE,
+                );
+            // SAFETY: the tile is every row's features after its first hidden width.
+            let target = unsafe { target.reshape::<m![1], m![Sequence, Expanded #{!} Fused]>() };
+            activated.view().to_hbm_view(&mut device.tdma, target);
+        }
+        let branch = self.proj_out.forward(&mut *device, &fused);
+        gated::<_, 2>(device, &table, (rows, &branch))
+    }
+}
+
+/// A two-layer embedding: `linear_1`, SiLU, `linear_2`.
+#[derive(DeviceSend, Load)]
+pub struct Embedder<I: AxisName, X: Memory = Hbm> {
+    pub linear_1: Dense<I, Hidden, X>,
+    pub linear_2: Square<X>,
+}
+
+impl<I: AxisName> Embedder<I> {
+    fn forward(&self, device: &mut Device, rows: &Rows<Batch, I>) -> Rows<Batch> {
+        let hidden = self.linear_1.forward(&mut *device, rows);
+        let activated = Silu.forward(&mut *device, &hidden);
+        square(device, &self.linear_2, &activated)
+    }
+}
+
+/// The conditioning embedding: the timestep's, the guidance scale's and the pooled prompt's, summed.
+#[derive(DeviceSend, Load)]
+pub struct TimeTextEmbed<X: Memory = Hbm> {
+    pub timestep_embedder: Embedder<Frequencies, X>,
+    pub guidance_embedder: Embedder<Frequencies, X>,
+    pub text_embedder: Embedder<Pooled, X>,
+}
+
+/// The input projections: latent rows, T5 rows and the conditioning into the hidden width.
+#[derive(DeviceSend, Load)]
+pub struct Embeddings<X: Memory = Hbm> {
+    pub x_embedder: Dense<Latent, Hidden, X>,
+    pub context_embedder: Dense<Encoded, Hidden, X>,
+    pub time_text_embed: TimeTextEmbed<X>,
+}
+
+/// A step's inputs to the embeddings: packed latent rows, T5 rows, and in every batch row the
+/// sinusoids of the timestep and guidance scale (each times 1,000) and CLIP's pooled embedding.
+pub type Embedded<'a> = (
+    &'a Rows<Image, Latent>,
+    &'a Rows<Text, Encoded>,
+    &'a Rows<Batch, Frequencies>,
+    &'a Rows<Batch, Frequencies>,
+    &'a Rows<Batch, Pooled>,
+);
+
+impl Embeddings {
+    /// The text rows, the image rows and the step's conditioning.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        (latents, encoded, timestep, guidance, pooled): Embedded<'_>,
+    ) -> (Rows<Text>, Rows<Image>, Conditioning) {
+        let image = self.x_embedder.forward(&mut *device, latents);
+        let text = self.context_embedder.forward(&mut *device, encoded);
+        let t = &self.time_text_embed;
+        let timestep = t.timestep_embedder.forward(&mut *device, timestep);
+        let guidance = t.guidance_embedder.forward(&mut *device, guidance);
+        let pooled = t.text_embedder.forward(&mut *device, pooled);
+        let conditioning = Add.forward(&mut *device, (&timestep, &guidance));
+        let conditioning = Add.forward(device, (&conditioning, &pooled));
+        (text, image, conditioning)
+    }
+}
+
+/// `[cos | sin]` of `value` turning at `10000^(-j / 128)` for `j < 128`: diffusers' `Timesteps`
+/// with `flip_sin_to_cos` and no frequency shift.
+pub fn sinusoid(value: f32) -> Vec<f32> {
+    let half = Frequencies::SIZE / 2;
+    let angles: Vec<f64> = (0..half)
+        .map(|j| f64::from(value) * (-(10000f64.ln()) * j as f64 / half as f64).exp())
+        .collect();
+    angles
+        .iter()
+        .map(|a| a.cos() as f32)
+        .chain(angles.iter().map(|a| a.sin() as f32))
+        .collect()
+}
+
+/// The text rows, then the image rows: the joint blocks' sequence.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Join;
+
+impl Join {
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        (text, image): (&Rows<Text>, &Rows<Image>),
+    ) -> Rows<Sequence> {
+        let mut sequence: Rows<Sequence> = HbmTensor::new();
+        place(&mut *device, text, &mut sequence, 0);
+        place(device, image, &mut sequence, Text::SIZE);
+        sequence
+    }
+}
+
+/// The output projection to latent features, its outputs widened with zeros to [`Widened`].
+#[derive(DeviceSend, Load)]
+#[load(tree)]
+pub struct Widen<X: Memory = Hbm>(pub Dense<Hidden, Widened, X>);
+
+/// The output: the image rows normed by `norm_out` (scale, then shift) and projected to latents.
+#[derive(DeviceSend, Load)]
+pub struct Output<X: Memory = Hbm> {
+    pub norm_out: Modulation<2, X>,
+    pub proj_out: Widen<X>,
+}
+
+impl Output {
+    /// The velocity of every packed latent row.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        step: &Operands,
+        conditioning: &Conditioning,
+        sequence: &Rows<Sequence>,
+    ) -> Rows<Image, Latent> {
+        let table = self.norm_out.forward(&mut *device, conditioning);
+        let image: Rows<Image> = take(&mut *device, sequence, Text::SIZE);
+        let normed = modulate(&mut *device, step, (&table, 1, 0), &image);
+        let widened: Rows<Image, Widened> = self.proj_out.0.forward(&mut *device, &normed);
+        let source = widened
+            .view()
+            .tile::<m![Widened], { Latent::SIZE }, m![Image, Widened = Latent # Widened]>(0);
+        // SAFETY: the tile is every row's latent features; only the axis is renamed.
+        let source = unsafe { source.reshape::<m![1], m![Image, Latent # Widened]>() };
+        let mut velocity: Rows<Image, Latent> = HbmTensor::new();
+        source.to_hbm_view(&mut device.tdma, velocity.view_mut());
+        velocity
+    }
+}
+
+/// The blocks run as modules of the engine's entry: the step's operands and conditioning the env.
+impl<I, X: Memory> !Op<I> for Paired<X> {}
+impl<I, X: Memory> !Op<I> for Joint<X> {}
+impl<I, X: Memory> !Op<I> for Embeddings<X> {}
+impl<I> !Op<I> for Join {}
+impl<I, X: Memory> !Op<I> for Output<X> {}
+
+impl<'i> crate::Module<Embedded<'i>, (), &mut ()> for Embeddings {
+    type Output = (Rows<Text>, Rows<Image>, Conditioning);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        inputs: Embedded<'i>,
+    ) -> Self::Output {
+        Embeddings::forward(self, device, inputs)
+    }
+}
+
+impl<'i> crate::Module<(&'i Rows<Text>, &'i Rows<Image>), (), &mut ()> for Join {
+    type Output = Rows<Sequence>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        rows: (&'i Rows<Text>, &'i Rows<Image>),
+    ) -> Self::Output {
+        Join::forward(self, device, rows)
+    }
+}
+
+impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Conditioning), &mut ()>
+    for Output
+{
+    type Output = Rows<Image, Latent>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (step, conditioning): (&'e Operands, &'e Conditioning),
+        _: &mut (),
+        rows: &'i Rows<Sequence>,
+    ) -> Self::Output {
+        Output::forward(self, device, step, conditioning, rows)
+    }
+}
+
+impl<'i, 'e>
+    crate::Module<(&'i Rows<Text>, &'i Rows<Image>), (&'e Operands, &'e Conditioning), &mut ()>
+    for Paired
+{
+    type Output = (Rows<Text>, Rows<Image>);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (step, conditioning): (&'e Operands, &'e Conditioning),
+        _: &mut (),
+        rows: (&'i Rows<Text>, &'i Rows<Image>),
+    ) -> Self::Output {
+        Paired::forward(self, device, step, conditioning, rows)
+    }
+}
+
+impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Conditioning), &mut ()>
+    for Joint
+{
+    type Output = Rows<Sequence>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (step, conditioning): (&'e Operands, &'e Conditioning),
+        _: &mut (),
+        rows: &'i Rows<Sequence>,
+    ) -> Self::Output {
+        Joint::forward(self, device, step, conditioning, rows)
+    }
+}
+
+// # Loading
+
+/// The query and key rows of a head, reordered as [`split`] reorders them.
+fn reordered<T: Copy>(values: &[T], width: usize) -> Vec<T> {
+    let head = flash::Head::SIZE;
+    let mut reordered = values.to_vec();
+    for (row, chunk) in values.chunks_exact(width).enumerate() {
+        let (heads, within) = (row / head, row % head);
+        let to = heads * head + split(within);
+        reordered[to * width..][..width].copy_from_slice(chunk);
+    }
+    reordered
+}
+
+/// The tensor at the context's name as FP32, checked against `shape`.
+fn read(
+    source: &Checkpoint,
+    context: &mut Context<'_>,
+    shape: &[usize],
+) -> Result<Vec<f32>, LoadError> {
+    let (name, view) = context.tensor(source)?;
+    let invalid = |reason: String| LoadError::InvalidData {
+        name: name.clone(),
+        reason,
+    };
+    if view.shape() != shape {
+        return Err(invalid(format!(
+            "shape {:?}, the leaf holds {shape:?}",
+            view.shape()
+        )));
+    }
+    let dtype = view.dtype();
+    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
+        return Err(invalid(format!("stored as {dtype:?}, the leaf holds BF16")));
+    }
+    let mut bytes = vec![0; view.data().len() / dtype.size() * Dtype::F32.size()];
+    crate::load::tensor::convert(&mut bytes, view.data(), dtype, Dtype::F32);
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
+}
+
+impl<'a> Load<&'a Checkpoint> for Rotated<Hbm> {
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let width = Hidden::SIZE;
+            let weight = cx.field("weight", "weight", |cx| read(from, cx, &[width, width]))?;
+            let bias = cx.field("bias", "bias", |cx| read(from, cx, &[width]))?;
+            let weight: Vec<bf16> = reordered(&weight, width)
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
+            let bias = reordered(&bias, 1);
+            let weight = cx.field("weight", "", |cx| {
+                Load::load(
+                    cx,
+                    HostTensor::<bf16, m![Projected, Hidden]>::from_vec(weight),
+                )
+            })?;
+            let bias = cx.field("bias", "", |cx| {
+                Load::load(cx, HostTensor::<f32, m![Projected]>::from_vec(bias))
+            })?;
+            Ok(Self(Affine::new(weight, bias)))
+        })
+    }
+}
+
+impl<'a> Load<&'a Checkpoint> for Widen<Hbm> {
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let (width, latent) = (Hidden::SIZE, Latent::SIZE);
+            let mut weight = cx.field("weight", "weight", |cx| read(from, cx, &[latent, width]))?;
+            let mut bias = cx.field("bias", "bias", |cx| read(from, cx, &[latent]))?;
+            weight.resize(Widened::SIZE * width, 0.0);
+            bias.resize(Widened::SIZE, 0.0);
+            let weight: Vec<bf16> = weight.into_iter().map(bf16::from_f32).collect();
+            let weight = cx.field("weight", "", |cx| {
+                Load::load(
+                    cx,
+                    HostTensor::<bf16, m![Widened, Hidden]>::from_vec(weight),
+                )
+            })?;
+            let bias = cx.field("bias", "", |cx| {
+                Load::load(cx, HostTensor::<f32, m![Widened]>::from_vec(bias))
+            })?;
+            Ok(Self(Affine::new(weight, bias)))
+        })
+    }
+}
+
+impl<'a> Load<&'a Checkpoint> for Norm<Hbm> {
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let head = flash::Head::SIZE;
+            let weight = cx.field("weight", "weight", |cx| read(from, cx, &[head]))?;
+            let weight = cx.field("weight", "", |cx| {
+                Load::load(
+                    cx,
+                    HostTensor::<f32, m![{ Symbol<flash::Head> }]>::from_vec(reordered(&weight, 1)),
+                )
+            })?;
+            let epsilon = cx.field("epsilon", "", |cx| {
+                Load::load(cx, F32::<EPSILON>::host::<m![1], m![1]>())
+            })?;
+            Ok(Self(HeadNorm {
+                weight,
+                epsilon,
+                head: PhantomData,
+            }))
+        })
+    }
+}

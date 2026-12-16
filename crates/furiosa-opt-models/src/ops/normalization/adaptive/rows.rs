@@ -78,17 +78,17 @@ impl<E, const ROWS: usize, const SLICES: usize> Lines<E, ROWS, SLICES> {
         Self(PhantomData)
     }
 
-    /// Table row `index`.
+    /// Table row `index`, named as a vector without copying (see `Block::row`).
     fn table_row<W: AxisName, X: M>(
         table: &Table<W, X>,
         index: usize,
-    ) -> HbmTensorView<'_, bf16, X, m![W]> {
-        // SAFETY: a table row is its features, contiguous.
+    ) -> HbmTensor<bf16, X, m![W]> {
+        // SAFETY: a table row is its features, contiguous, and a table is not written while read.
         unsafe {
             table
                 .view()
                 .tile::<m![Group], 1, m![Group = 1 # Group, W]>(index)
-                .reshape::<X, m![W]>()
+                .alias::<X, m![W]>()
         }
     }
 }
@@ -343,7 +343,7 @@ where
                 .vector_final()
                 .to_vrf(&mut device.sub)
         };
-        let shift = self.forward(&mut *device, Self::table_row(shift, index));
+        let shift = self.forward(&mut *device, Self::table_row(shift, index).view());
         let last = first + tiles - 1;
         let (mut current, mut next): (
             Part<bf16, W, X, E, ROWS, SLICES>,
@@ -453,7 +453,7 @@ impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICE
             (usize, usize, usize),
         ),
     ) {
-        let gate = self.forward(&mut *device, Self::table_row(gate, index));
+        let gate = self.forward(&mut *device, Self::table_row(gate, index).view());
         let last = first + tiles - 1;
         let mut current: (
             Part<bf16, W, X, E, ROWS, SLICES>,
