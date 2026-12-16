@@ -5915,3 +5915,121 @@ def test_monad_primitives_space_pipeline_and_rewrite_roundtrip() -> None:
         Machine(),
     )
     assert isinstance(bad_vrf, Err)
+
+
+def test_step2_join_o1_fold_pair_parens_broadcast_local_pdma_barrier_det_and_ssa_ids() -> None:
+    """Locks fail-closed join, O(1) 100k fold, right-assoc Pair, local proj, PDMA, det, SSA IDs."""
+    m = Machine()
+    seq_sp = CallerSpan("src/sequencer.rs", 10, 4)
+    raw = visa.VisaIr(
+        "f",
+        1,
+        wk.Graph((wk.Dpe("m.rs:1", 10**6, FP8, MAIN), wk.Dpe("m.rs:2", 10**6, FP8, MAIN)), ()),
+        caller_spans=((CallerSpan("m.rs", 1, 0), seq_sp), (CallerSpan("m.rs", 2, 0), seq_sp)),
+    )
+    r0, r1, r2 = mk_run("a", "op_a"), mk_run("b", "op_b"), mk_run("c", "op_c")
+    unjoined = raw.join((r0, r1, r2))
+    assert {it.origin for it in unjoined.graph.items} == {"m.rs:1", "m.rs:2"}
+    exact = raw.join((r1, r2))
+    assert {it.origin for it in exact.graph.items} == {"op_b", "op_c"}
+
+    loop_100k = mk_each(
+        "Outer",
+        "outers",
+        "o",
+        (mk_each("Inner", "inners", "i", (r1,), carry="x", init="x", bind="in_o", result="b"),),
+        carry="x",
+        init="x",
+        bind="out",
+        result="in_o",
+    )
+    sched_100k = sc.ScheduleIr(
+        family="u::fold100k",
+        chips=1,
+        counts=(("Outer", "outers", 100), ("Inner", "inners", 1000)),
+        tensors=(dm_t("x", 4096), dm_t("b", 4096)),
+        body=(loop_100k,),
+    )
+    v_one = visa.VisaIr("f", 1, wk.Graph((wk.Dpe("op_b", 10**8, FP8, MAIN),), ()))
+    sh_100k = cost.Shape((("Outer", 100), ("Inner", 1000)))
+    tl_100k = cost.estimate(sched_100k, sh_100k, m, visa=v_one)
+    one_us = cost.duration(wk.Dpe("op_b", 10**8, FP8, MAIN), MemoryContention.UNCONTENDED, m)
+    assert tl_100k.total.midpoint.microseconds == pytest.approx(
+        100_000 * one_us.midpoint.microseconds, rel=1e-4
+    )
+
+    a, b, c = mapping.Symbol(symbol="A"), mapping.Symbol(symbol="B"), mapping.Symbol(symbol="C")
+    right_n = mapping.Pair(left=a, right=mapping.Pair(left=b, right=c))
+    left_n = mapping.Pair(left=mapping.Pair(left=a, right=b), right=c)
+    assert mapping.render(right_n) == "m![A, B, C]"
+    assert mapping.render(left_n) == "m![(A, B), C]"
+    assert mapping.parse(mapping.render(right_n)) == right_n
+    assert mapping.parse(mapping.render(left_n)) == left_n
+
+    src_b2 = ly.DmTensor(
+        name="s",
+        scalar=FP8,
+        chip=ONE,
+        cluster=mapping.Broadcast(size=2),
+        slice=mapping.Broadcast(size=8),
+        element=mapping.Symbol(symbol="H", size=64),
+    )
+    dst_sh = ly.DmTensor(
+        name="d",
+        scalar=FP8,
+        chip=ONE,
+        cluster=mapping.Symbol(symbol="Cl", size=2),
+        slice=mapping.Broadcast(size=8),
+        element=mapping.Symbol(symbol="H", size=64),
+    )
+    plans_lp = Transfer(src_b2, dst_sh, "t").alternatives({"H": 64, "Cl": 2}, m).items
+    assert all(p.kind is not TransferKind.CLUSTER_SWAP for p in plans_lp)
+    dst_trf = ly.TrfTensor(
+        name="dt",
+        scalar=FP8,
+        chip=ONE,
+        cluster=mapping.Symbol(symbol="Cl", size=2),
+        slice=mapping.Broadcast(size=8),
+        lane=mapping.Broadcast(size=8),
+        element=mapping.Symbol(symbol="H", size=64),
+    )
+    src_sh1 = src_b2.model_copy(update={"cluster": mapping.Symbol(symbol="Other", size=2)})
+    plans_trf = (
+        Transfer(src_sh1, dst_trf, "t").alternatives({"H": 64, "Cl": 2, "Other": 2}, m).items
+    )
+    assert all(p.kind is not TransferKind.CLUSTER_SWAP for p in plans_trf)
+
+    r_sw = sc.Run(
+        bind="sw",
+        op="Transfer",
+        named="sw",
+        position=(),
+        operands=(sc.Operand(name="x"),),
+        output="sw",
+        exec_method=sm.ClusterSwapMethod(),
+    )
+    r_post = sc.Run(
+        bind="z",
+        op="Add",
+        named="post",
+        position=(),
+        operands=(sc.Operand(name="sw"),),
+        output="z",
+        exec_method=sm.DirectMethod(tu=MAIN),
+    )
+    r_pd = sc.Run(
+        bind="p",
+        op="Transfer",
+        named="pd",
+        position=(),
+        operands=(sc.Operand(name="y"),),
+        output="p",
+        exec_method=sm.PdmaMethod(),
+    )
+    dag = sy.order.build_dag(((r_sw,), (r_post,), (r_pd,)), {}, pdma_forward_barrier=True)
+    assert 2 not in dag.adj[0] and 2 not in dag.adj[1]
+
+    solver = configure_solver(12, 1.0)
+    assert solver.parameters.interleave_search is True
+    assert solver.parameters.random_seed == 0
+    assert sc.format.strip_pipeline_suffix("gdn_q_proj_53_next") == "gdn_q_proj_53"

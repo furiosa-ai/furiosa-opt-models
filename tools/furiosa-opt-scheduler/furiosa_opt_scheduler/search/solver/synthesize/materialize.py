@@ -11,6 +11,7 @@ from ....ir.schedule import (
     ExecMethod,
     Operand,
     OpRole,
+    PdmaMethod,
     Run,
     ScheduleIr,
     Step,
@@ -70,6 +71,7 @@ def needs_hbm_multicast(run: Run, choice: Choice, layouts: PyMapping[str, Tensor
     mapping = choice.mapping
     if (
         mapping is None
+        or isinstance(run.method, PdmaMethod)
         or not mapping.replaces_base
         or len(mapping.transfers) != 1
         or mapping.transfers[0].kind is not TransferKind.HBM_MULTICAST

@@ -202,9 +202,9 @@ class VisaIr:
             if (picked := pick_callsite(sp)) is not None and picked.via_sequencer
         )  # fmt: skip
         seen = seq_seen or tuple(o for o in uniq if has_span or ":" in o)
-        if not seen:
+        if not seen or len(seen) != len(runs):
             return base
-        return base.rebind({orig: runs[min(i, len(runs) - 1)].named for i, orig in enumerate(seen)})
+        return base.rebind({orig: run.named for orig, run in zip(seen, runs, strict=True)})
 
 
 def load(

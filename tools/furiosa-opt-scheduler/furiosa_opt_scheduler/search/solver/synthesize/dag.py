@@ -107,6 +107,7 @@ def build_dag(
     priorities: list[tuple[int, int, int]] = []
     pcie_runs: list[tuple[int, int, int]] = []
     comp_runs: list[tuple[int, int, int]] = []
+    swap_runs: list[int] = []
     for i, bundle in enumerate(bundles):
         defs, uses, writes = bundle_defs_uses(bundle)
         for nm in defs:
@@ -120,11 +121,15 @@ def build_dag(
             en = plan.end if plan is not None else st
             shifts.append(plan.shift if plan is not None else 0)
             is_pcie_run = isinstance(run.method, sm.PdmaMethod)
+            is_swap_run = isinstance(run.method, sm.ClusterSwapMethod)
             is_comp_run = not isinstance(
-                run.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod
+                run.method,
+                sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod | sm.ClusterSwapMethod,
             )
             if is_pcie_run:
                 pcie_runs.append((i, st, en))
+            elif is_swap_run:
+                swap_runs.append(i)
             elif is_comp_run:
                 comp_runs.append((i, st, en))
             rank = (
@@ -199,6 +204,7 @@ def build_dag(
                     shifts[c] == shifts[p]
                     and ((cs < pe and ps < ce) or cs == ps)
                     and not reaches(p, c)
+                    and not any(reaches(sw, c) for sw in swap_runs)
                 ):
                     add_edge(c, p)
 

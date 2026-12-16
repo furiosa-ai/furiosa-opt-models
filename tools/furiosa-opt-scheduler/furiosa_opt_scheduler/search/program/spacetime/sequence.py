@@ -27,12 +27,12 @@ class StepEntry:
 
 
 def pack_sequence(coords: Sequence[Mapping]) -> Mapping:
-    """Packs ordered sequence coordinates into a left-associated `Pair` mapping."""
+    """Packs ordered sequence coordinates into a right-associated `Pair` matching Rust `m![...]`."""
     if not coords:
         return At(index=0)
-    out = coords[0]
-    for item in coords[1:]:
-        out = Pair(left=out, right=item)
+    out = coords[-1]
+    for item in reversed(coords[:-1]):
+        out = Pair(left=item, right=out)
     return out
 
 

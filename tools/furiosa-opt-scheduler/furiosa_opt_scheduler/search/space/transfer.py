@@ -175,11 +175,10 @@ class Transfer:
             )  # fmt: skip
             return TransferPlan(TransferKind.HBM_MULTICAST, None, (w_it, r_it, *reg_fill))
 
-        local_proj = (
-            isinstance(s_cl, Broadcast) and s_cl.size >= d_cl_sz
-            and d_cl.axes() <= (s_sl.axes() | s_el.axes())
-        )  # fmt: skip
+        local_proj = isinstance(s_cl, Broadcast) and s_cl.size >= d_cl_sz
         if s_cl != d_cl and not local_proj:
+            if d_sp is not MemorySpace.DM:
+                return ops.of((hbm_mc(),))
             ring = max(2, act_cl)
             cs_items: tuple[work.Item, ...] = (
                 work.Switch(origin, total_b, ring, "ClusterSwap"),

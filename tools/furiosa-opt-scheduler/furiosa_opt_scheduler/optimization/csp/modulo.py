@@ -42,6 +42,7 @@ def configure_solver(num_ops: int, seconds: float) -> cp_model.CpSolver:
     solver.parameters.random_seed = 0
     solver.parameters.num_workers = 1 if num_ops <= 6 else min(8, os.cpu_count() or 1)
     if num_ops > 6:
+        solver.parameters.interleave_search = True
         solver.parameters.cp_model_probing_level = 0
     return solver
 

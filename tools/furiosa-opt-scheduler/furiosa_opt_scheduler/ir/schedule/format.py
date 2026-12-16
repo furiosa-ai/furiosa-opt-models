@@ -31,9 +31,9 @@ PIPELINE_TAGS = frozenset({"next", "init", "last", "a", "b"})
 
 
 def strip_pipeline_suffix(name: str) -> str:
-    """Strips trailing pipeline stage tags (`_next`, `_init`, `_last`, `_a`, `_b`, `_<k>`)."""
+    """Strips trailing pipeline stage tags (`_next`, `_init`, `_last`, `_a`, `_b`), keeping IDs."""
     parts = name.split("_")
-    while len(parts) > 1 and (parts[-1] in PIPELINE_TAGS or parts[-1].isdigit()):
+    while len(parts) > 1 and parts[-1] in PIPELINE_TAGS:
         parts.pop()
     return "_".join(parts)
 

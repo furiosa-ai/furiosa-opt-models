@@ -15,6 +15,7 @@ from ..ir.work import Engine, HbmDirection, MemorySpace
 from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
 from .duration import duration
 from .events import Coord, Event, EventGraph, Shape, branch_levels, expand
+from .fold import FoldRuntime, SimCursors
 
 __all__ = [
     "Convergence", "Coord", "Event", "EventGraph", "Shape",
@@ -73,33 +74,26 @@ def simulate(
         successors[src_index].append(dst_index)
         base_indegree[dst_index] += 1
 
-    def uses_switch(item: work.Item) -> bool:
-        return isinstance(item, work.Switch) or (isinstance(item, work.Ve) and item.inter_slice)
-
     def run_pass(modes: tuple[MemoryContention, ...]) -> tuple[tuple[Span, ...], Interval]:
-        indegree = list(base_indegree)
-        dep_ready = [Interval.ZERO] * count
-        engine_end = dict.fromkeys(Engine, Interval.ZERO)
-        switch_end, ve_end, dpe_end = Interval.ZERO, Interval.ZERO, Interval.ZERO
+        indegree, dep_ready = list(base_indegree), [Interval.ZERO] * count
+        cur = SimCursors(dict.fromkeys(Engine, Interval.ZERO))
+        fold_rt = FoldRuntime.of(event_graph.folds) if event_graph.folds else None
         ready_queues: dict[Engine, list[tuple[float, float, int]]] = {e: [] for e in Engine}
         scheduled = [False] * count
         spans: list[Span | None] = [None] * count
-        total = Interval.ZERO
-
         for index in range(count):
             if indegree[index] == 0:
                 heapq.heappush(ready_queues[events[index].item.engine], (0.0, 0.0, index))
 
-        def ready_start(idx: int) -> Interval:
-            it = events[idx].item
-            st = dep_ready[idx].max(engine_end[it.engine])
-            if uses_switch(it):
-                st = st.max(switch_end)
-            if isinstance(it, work.Ve):
-                st = st.max(ve_end)
-            elif isinstance(it, work.Dpe):
-                st = st.max(dpe_end)
-            return st
+        def release_dep(dst: int, ready_at: Interval) -> None:
+            dep_ready[dst] = dep_ready[dst].max(ready_at)
+            indegree[dst] -= 1
+            if indegree[dst] == 0 and not scheduled[dst]:
+                rv = dep_ready[dst]
+                heapq.heappush(
+                    ready_queues[events[dst].item.engine],
+                    (rv.midpoint.microseconds, rv.lower.microseconds, dst),
+                )
 
         done = 0
         while done < count:
@@ -109,16 +103,18 @@ def simulate(
             for engine, queue in ready_queues.items():
                 if queue:
                     head_idx = queue[0][2]
-                    start = ready_start(head_idx)
+                    start = cur.ready(events[head_idx].item, dep_ready[head_idx])
                     key = (start.midpoint.microseconds, start.lower.microseconds, head_idx)
                     if best_key is None or key < best_key:
                         best_key, best_engine, best_start = key, engine, start
             if best_engine is None:
                 index = min(
-                    (idx for idx in range(count) if not scheduled[idx]),
-                    key=lambda idx: (indegree[idx], idx),
+                    (i for i in range(count) if not scheduled[i]), key=lambda i: (indegree[i], i)
                 )
-                engine, start = events[index].item.engine, ready_start(index)
+                engine, start = (
+                    events[index].item.engine,
+                    cur.ready(events[index].item, dep_ready[index]),
+                )
             else:
                 _, _, index = heapq.heappop(ready_queues[best_engine])
                 engine, start = best_engine, best_start
@@ -128,22 +124,18 @@ def simulate(
             done += 1
             event = events[index]
             end = start + duration(event.item, modes[index], machine, compiler) + extra_sync
-            engine_end[engine] = end
-            switch_end = end if uses_switch(event.item) else switch_end
-            ve_end = end if isinstance(event.item, work.Ve) else ve_end
-            dpe_end = end if isinstance(event.item, work.Dpe) else dpe_end
+            cur.advance(event.item, end)
             spans[index] = Span(event.origin, engine, start, end, event.coord)
-            total = total.max(end)
             for dst_index in successors[index]:
-                dep_ready[dst_index] = dep_ready[dst_index].max(end)
-                indegree[dst_index] -= 1
-                if indegree[dst_index] == 0 and not scheduled[dst_index]:
-                    ready_iv = dep_ready[dst_index]
-                    heapq.heappush(
-                        ready_queues[events[dst_index].item.engine],
-                        (ready_iv.midpoint.microseconds, ready_iv.lower.microseconds, dst_index),
-                    )
-        return tuple(span for span in spans if span is not None), total
+                if fold_rt is not None and fold_rt.hold_successor(
+                    index, dst_index, events[dst_index].item.engine
+                ):
+                    continue
+                release_dep(dst_index, end)
+            if fold_rt is not None:
+                for dst_index, rel_at in fold_rt.complete(index, event.item, end, cur):
+                    release_dep(dst_index, rel_at)
+        return tuple(span for span in spans if span is not None), cur.total
 
     def classify(
         index: int,

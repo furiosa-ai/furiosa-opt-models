@@ -8,11 +8,15 @@ from dataclasses import dataclass, replace
 from ..ir import work
 from ..ir.schedule import Branch, CountLe, Each, IndexEq, Run, ScheduleIr, Step, method_tu
 from ..ir.visa import VisaIr
+from .fold import LoopFold
 from .scale import Shape, branch_levels, scale_item, tile_ratios, tile_scales
 
-__all__ = ["Coord", "Event", "EventGraph", "Shape", "branch_levels", "expand", "tile_ratios"]
+__all__ = [
+    "Coord", "Event", "EventGraph", "LoopFold", "Shape", "branch_levels", "expand", "tile_ratios",
+]  # fmt: skip
 
 Coord = tuple[tuple[str, int], ...]
+FOLD_THRESHOLD = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +35,7 @@ class EventGraph:
     events: tuple[Event, ...]
     edges: tuple[tuple[int, int], ...]
     allocations: tuple[work.Allocation, ...] = ()
+    folds: tuple[LoopFold, ...] = ()
 
     @classmethod
     def from_work(cls, graph: work.Graph) -> EventGraph:
@@ -70,10 +75,23 @@ def expand(
     visa = visa.join(runs, allow_positional=len(runs) == 1 and len(origins) == 1)
     scales = tile_scales(schedule, visa, extents)
 
+    def has_high_slot(steps: tuple[Step, ...], var: str) -> bool:
+        for s in steps:
+            if isinstance(s, Each) and has_high_slot(s.body, var):
+                return True
+            if isinstance(s, Branch):
+                g = s.effective_guard
+                if isinstance(g, IndexEq) and g.var == var and g.slot >= 1:
+                    return True
+                if has_high_slot((*s.then_body, *s.else_body), var):
+                    return True
+        return False
+
     def resolve_ext(ax: str, cnt: str | None, default: int) -> int:
         return next((extents[k] for k in (cnt, ax, ax_cnt.get(ax)) if k and k in extents), default)
 
     events, edge_set, edges = list[Event](), set[tuple[int, int]](), list[tuple[int, int]]()
+    folds: list[LoopFold] = []
     producers: dict[str, tuple[int, ...]] = {}
     by_origin: dict[str, list[int]] = defaultdict(list)
 
@@ -144,16 +162,27 @@ def expand(
                     )
                     r_toks = unpack(step.result or step.carry)
                     acc: dict[str, list[int]] = {rt: [] for rt in r_toks}
-                    for it in range(max(0, raw + step.trip_offset)):
+                    trips = max(0, raw + step.trip_offset)
+                    do_fold = trips > FOLD_THRESHOLD and not has_high_slot(step.body, step.var)
+                    sim_trips = 3 if do_fold else trips
+                    iter_ranges: list[tuple[int, int]] = []
+                    for it in range(sim_trips):
+                        ev0 = len(events)
                         walk(
                             step.body,
                             (*coord, (step.axis, it)),
                             {**loop_vals, step.var: it},
                             in_outer or t is None,
                         )
+                        iter_ranges.append((ev0, len(events)))
                         for rt in r_toks:
                             acc[rt].extend(producers.get(rt, ()))
                         bind_toks(c_toks, r_toks, producers)
+                    if do_fold and len(iter_ranges) >= 3:
+                        i1 = tuple(range(*iter_ranges[1]))
+                        i2 = tuple(range(*iter_ranges[2]))
+                        if i1 and i2:
+                            folds.append(LoopFold(i1, i2, trips - 3))
                     rmap = {
                         rt: tuple(dict.fromkeys(acc[rt])) or producers.get(rt, ()) for rt in r_toks
                     }
@@ -187,4 +216,4 @@ def expand(
                 for si in sg:
                     for di in by_pre.get(events[si].coord[:plen], ()):
                         add_edge(si, di)
-    return EventGraph(tuple(events), tuple(edges), visa.graph.allocations)
+    return EventGraph(tuple(events), tuple(edges), visa.graph.allocations, tuple(folds))

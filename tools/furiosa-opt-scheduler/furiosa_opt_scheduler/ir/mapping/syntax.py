@@ -31,7 +31,7 @@ class MappingParser(Protocol):
 PAD_SYMBOLS = {PaddingKind.TOP: "#", PaddingKind.BOTTOM: "#{!}", PaddingKind.ZERO: "#{0}"}
 MAPPING_GRAMMAR = r"""
 ?start: MACRO_OPEN pair "]" -> unwrap | pair
-?pair: pair "," term -> pair | term
+?pair: term "," pair -> pair | term
 ?term: term "/" POS_INT -> stride | term "%" POS_INT -> modulo | term "=" POS_INT -> resize
      | term "#{!}" POS_INT -> pad_bottom | term "#{0}" POS_INT -> pad_zero
      | term "#{*}" POS_INT -> pad_top | term "#" POS_INT -> pad_top
@@ -104,7 +104,7 @@ def render(mapping: Mapping) -> str:
             case Shift(axis=ax, offset=off):
                 return f"{fmt(ax, True)} {'-' if off < 0 else '+'} Shift({abs(off)})"
             case Pair(left=left, right=right):
-                out = f"{fmt(left)}, {fmt(right, True)}"
+                out = f"{fmt(left, isinstance(left, Pair))}, {fmt(right)}"
                 return f"({out})" if parens else out
             case Stride(inner=inner, stride=n):
                 op = "/"
