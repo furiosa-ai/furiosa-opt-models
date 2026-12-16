@@ -27,7 +27,7 @@ use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::mapping::Packets;
 use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_models::tensor::parallel::Chip;
-use furiosa_opt_models::{Module, Op, Then};
+use furiosa_opt_models::{Module, Then};
 use furiosa_opt_std::prelude::{AxisName, *};
 use std::io;
 use std::marker::PhantomData;

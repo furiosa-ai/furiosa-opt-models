@@ -36,8 +36,19 @@ use std::ops::Range;
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
 
 /// A span's dynamically selected codec rows, named as a row axis for dense projection.
-#[derive(Clone, Debug)]
 struct CodedRows<S>(PhantomData<S>);
+
+impl<S> Clone for CodedRows<S> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<S> std::fmt::Debug for CodedRows<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("CodedRows")
+    }
+}
 
 impl<S: Span> AxisName for CodedRows<S> {
     const NAME: Ident = Ident::new("CodedRows");
