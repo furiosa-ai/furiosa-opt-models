@@ -440,7 +440,7 @@ mod tests {
     use crate::tensor::form::Weight;
     use crate::tests::DEVICE;
 
-    axes![Hidden = 4096, Padded = 152064];
+    axes![Hidden1024 = 1024, Hidden = 4096, Padded = 152064];
 
     type Capacity = Rows<1024>;
     type Place = HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>;
@@ -458,6 +458,12 @@ mod tests {
         Hidden,
         Padded,
         Affine<&'w HbmTensor<bf16, Chip, m![Padded, Hidden]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
+        Argmax<Padded, Chip, &'w HbmTensor<i32, Chip, m![Padded]>>,
+    >;
+    type WidthHead<'w, Width> = Greedy<
+        Width,
+        Padded,
+        Affine<&'w HbmTensor<bf16, Chip, m![Padded, Width]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
         Argmax<Padded, Chip, &'w HbmTensor<i32, Chip, m![Padded]>>,
     >;
 
@@ -804,6 +810,158 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The model-width score readout gathers a nonzero source row, projects it into an owned tile,
+    /// then publishes the tile through the dynamic live-row buffer. Check each boundary against a
+    /// sparse FP32-dot/BF16 oracle at both Qwen hidden widths and the production padded vocabulary.
+    #[tokio::test(flavor = "current_thread")]
+    async fn dynamic_logits_match_owned_projection_at_qwen_widths() {
+        let _lease = DEVICE.lock().await;
+        dynamic_logits_match_owned_projection::<Hidden1024>().await;
+        dynamic_logits_match_owned_projection::<Hidden>().await;
+    }
+
+    async fn dynamic_logits_match_owned_projection<Width: AxisName>() {
+        const SOURCE_ROW: usize = 17;
+        const WINNER: usize = 576;
+        const OTHER: usize = 140_032;
+
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let mut weights = vec![bf16::from_f32(0.0); Padded::SIZE * Width::SIZE];
+        weights[WINNER * Width::SIZE] = bf16::from_f32(5.0);
+        weights[OTHER * Width::SIZE + 1] = bf16::from_f32(0.5);
+        let weight = HostTensor::<bf16, m![Padded, Width]>::from_vec(weights)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let bias = HostTensor::<f32, m![Padded]>::from_vec(
+            (0..Padded::SIZE)
+                .map(|token| {
+                    if token < LIVE {
+                        0.0
+                    } else {
+                        lowest_padded_score()
+                    }
+                })
+                .collect(),
+        )
+        .to_hbm::<Chip, m![Padded]>(&mut device.pdma)
+        .await
+        .unwrap();
+        let ranks =
+            Argmax::<Padded>::load(&mut Context::new(&mut device), &Checkpoint::default()).unwrap();
+        let ranks = Load::load(&mut Context::new(None), &ranks).unwrap();
+        let head: WidthHead<'_, Width> = Greedy::new(Affine::new(&weight, &bias), ranks);
+
+        let mut hidden = vec![bf16::from_f32(0.0); Capacity::SIZE * Width::SIZE];
+        hidden[SOURCE_ROW * Width::SIZE] = bf16::from_f32(1.0);
+        hidden[SOURCE_ROW * Width::SIZE + 1] = bf16::from_f32(2.0);
+        let hidden = HostTensor::<bf16, Blocked<Width, Capacity>>::from_vec(blocked(
+            &hidden,
+            Width::SIZE,
+            16,
+        ))
+        .to_hbm::<Chip, Blocked<Width, Capacity>>(&mut device.pdma)
+        .await
+        .unwrap();
+        let mut offsets = vec![0; Capacity::SIZE];
+        offsets[0] = i32::try_from(SOURCE_ROW * 32).unwrap();
+        let selected = Selected {
+            live: HostTensor::<i32, m![1]>::from_vec([1])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            rows: HostTensor::<i32, m![Capacity]>::from_vec(offsets)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        };
+
+        let input = Selection {
+            hidden: &hidden,
+            rows: &selected.rows,
+        }
+        .gather::<Rows<8>>(&mut device, Live::<(), Capacity>::over(1), 0);
+        let greedy = head.to_dm(&mut device);
+        let greedy: HbmTensor<i32, Chip, m![Rows<8>]> = greedy
+            .forward(&mut device, (), &mut (), &input)
+            .to_hbm(&mut device.tdma);
+        let greedy = greedy
+            .to_host::<m![Rows<8>]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            greedy[0],
+            WINNER as i32,
+            "greedy gather width {}",
+            Width::SIZE
+        );
+
+        let projection = head.to_dm_projection(&mut device);
+        let mut owned = HbmTensor::<bf16, Chip, m![Rows<8>, Padded]>::new();
+        crate::Op::forward(&projection, &mut device, (&input, &mut owned));
+        let owned = owned
+            .to_host::<m![Rows<8>, Padded]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+
+        let buffer = HostTensor::<bf16, m![Rows<8>, Padded]>::from_vec(vec![
+            bf16::from_f32(-1000.0);
+            Rows<8>::SIZE * Padded::SIZE
+        ])
+        .to_hbm::<Chip, m![Rows<8>, Padded]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_buffer();
+        let mut output = Scores::new(buffer, 1).unwrap();
+        for _ in 0..2 {
+            head.read_scores_with_live(
+                &mut device,
+                &hidden,
+                &selected,
+                &mut output,
+                (),
+                Live::<(), Capacity>::over(1),
+            );
+        }
+        let (buffer, live_rows) = output.finish_after_launch().unwrap();
+        assert_eq!(live_rows, 1);
+        let scores = HbmTensor::<bf16, Chip, m![Rows<1>, Padded]>::try_from(buffer)
+            .unwrap()
+            .to_host::<m![Rows<1>, Padded]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+
+        for token in 0..Padded::SIZE {
+            let expected = match token {
+                WINNER => bf16::from_f32(5.0),
+                OTHER => bf16::from_f32(1.0),
+                token if token < LIVE => bf16::from_f32(0.0),
+                _ => bf16::from_f32(lowest_padded_score()),
+            };
+            assert_eq!(
+                owned[token],
+                expected,
+                "owned width {}, token {token}",
+                Width::SIZE
+            );
+            assert_eq!(
+                scores[token],
+                owned[token],
+                "dynamic width {}, token {token}",
+                Width::SIZE
+            );
+        }
+        let dense = scores[..LIVE]
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.to_f32().total_cmp(&right.1.to_f32()))
+            .map(|(token, _)| token);
+        assert_eq!(dense, Some(WINNER), "dense argmax at width {}", Width::SIZE);
     }
     #[device(chip = 1)]
     fn selected_normalized(
