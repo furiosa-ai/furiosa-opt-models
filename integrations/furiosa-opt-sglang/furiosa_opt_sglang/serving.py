@@ -116,7 +116,8 @@ async def speech(request: SpeechRequest, raw_request: Request) -> Response:
         # The worker enforces the TTS two-frame minimum before it accepts codec EOS.
         "min_new_tokens": 0,
         "max_new_tokens": request.max_new_tokens,
-        "stop_token_ids": _eos_ids(config.eos_token_id),
+        # The outer speech config has no text EOS; the worker emits the tokenizer's EOS.
+        "stop_token_ids": _eos_ids(manager.tokenizer.eos_token_id),
         "custom_params": {
             TTS: {
                 "text": request.input,

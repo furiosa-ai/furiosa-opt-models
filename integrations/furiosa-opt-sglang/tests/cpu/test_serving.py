@@ -7,12 +7,18 @@ import base64
 import io
 import wave
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 from fastapi import HTTPException
 
 from furiosa_opt_sglang.serving import SpeechRequest, speech
 from furiosa_opt_sglang.tts import Speech, _reference_wave
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from sglang.srt.managers.io_struct import GenerateReqInput
 
 pytestmark = pytest.mark.cpu
 
@@ -60,6 +66,47 @@ def test_speech_route_refuses_non_tts_model_before_config_access() -> None:
 
     assert raised.value.status_code == 400
     assert raised.value.detail == "/v1/audio/speech requires Qwen3TTSForConditionalGeneration"
+
+
+@pytest.mark.feature("Speech generation")
+def test_speech_route_uses_the_tokenizer_eos_for_the_scheduled_response() -> None:
+    """The published outer config omits EOS; the worker emits its text tokenizer's EOS."""
+    from furiosa_opt_sglang.request import validate_request
+
+    config = SimpleNamespace(
+        architectures=["Qwen3TTSForConditionalGeneration"],
+        eos_token_id=None,
+        talker_config=SimpleNamespace(codec_language_id={}),
+    )
+    manager = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=config, vocab_size=3072),
+        tokenizer=SimpleNamespace(eos_token_id=151645),
+        preferred_sampling_params=None,
+    )
+    submitted: list[GenerateReqInput] = []
+
+    async def generate(
+        request: GenerateReqInput, raw_request: object
+    ) -> AsyncIterator[dict[str, object]]:
+        validate_request(manager, request, request.input_ids)
+        submitted.append(request)
+        yield {"meta_info": {"furiosa_audio": [{"samples": [0.0, 0.25, -0.25], "rate": 24000}]}}
+
+    manager.generate_request = generate
+    raw_request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                openai_serving_completion=SimpleNamespace(tokenizer_manager=manager)
+            )
+        )
+    )
+    response = asyncio.run(
+        speech(SpeechRequest(input="hello", ref_audio="data:audio/wav;base64,AAAA"), raw_request)
+    )
+    assert response.media_type == "audio/wav"
+    assert response.body[:4] == b"RIFF"
+    assert submitted[0].sampling_params["stop_token_ids"] == [151645]
+    assert submitted[0].sampling_params["max_new_tokens"] == 512
 
 
 @pytest.mark.feature("Speech generation")
