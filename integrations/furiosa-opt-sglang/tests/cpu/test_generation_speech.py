@@ -7,7 +7,13 @@ from typing import cast
 
 import pytest
 
-from furiosa_opt_sglang.generation.speech import _next_token, _Pending, _select_round
+from furiosa_opt_sglang.generation.speech import (
+    _first_codes,
+    _next_token,
+    _Pending,
+    _publish_frames,
+    _select_round,
+)
 from furiosa_opt_sglang.tts import RequestState
 
 
@@ -53,3 +59,43 @@ def test_max_frames_returns_terminal_token() -> None:
     state = SimpleNamespace(finished=True)
 
     assert _next_token(speech, cast("RequestState", state)) == 9
+
+
+def test_completion_rows_publish_to_original_request_indices() -> None:
+    class FakeSpeech:
+        eos = 99
+        rate = 24_000
+        tokenizer = SimpleNamespace(eos_token_id=eos)
+
+        @staticmethod
+        def first_row(row: list[int], state: SimpleNamespace) -> int:
+            return row[0]
+
+        @staticmethod
+        def accept_frame(state: SimpleNamespace, first: int, frame: list[int]) -> None:
+            state.frames.append((first, frame[0]))
+            state.finished = len(state.frames) >= state.max_frames
+
+        @staticmethod
+        def audio(frames: list[tuple[int, int]]) -> list[tuple[int, int]]:
+            return list(frames)
+
+    speech = FakeSpeech()
+    terminal = SimpleNamespace(frames=[], max_frames=1, finished=False)
+    continuing = SimpleNamespace(frames=[], max_frames=4, finished=False)
+    # Completion order differs from request-batch order, as it can after chunked scheduling.
+    works = [
+        _Pending(2, 12, cast("RequestState", terminal), 4, 5, True),
+        _Pending(0, 10, cast("RequestState", continuing), 4, 5, True),
+    ]
+
+    firsts = _first_codes(speech, works, [[22], [10]])
+    token_ids = [0, 0, 0]
+    audio: list[dict[str, object] | None] = [None, None, None]
+    _publish_frames(speech, works, firsts, [[220], [100]], token_ids, audio)
+
+    assert firsts == [22, 10]
+    assert terminal.frames == [(22, 220)]
+    assert continuing.frames == [(10, 100)]
+    assert token_ids == [0, 0, speech.eos]
+    assert audio == [None, None, {"samples": [(22, 220)], "rate": 24_000}]

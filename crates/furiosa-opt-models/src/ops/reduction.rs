@@ -77,6 +77,10 @@ pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, 
 }
 
 impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
+    /// Build a first-maximum selector from reversed token ranks.
+    ///
+    /// `indices[i]` must equal `V::SIZE - 1 - i` for every `i`; this rank makes equal maxima
+    /// select the lowest token index. The constructor does not validate the supplied tensor.
     pub const fn new(indices: Indices) -> Self {
         Self {
             indices,

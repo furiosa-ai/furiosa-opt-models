@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -122,9 +122,7 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
             continue
 
         host_scores = scores.to_host().numpy()
-        firsts = [
-            speech.first_row(host_scores[at], work.state) for at, work in enumerate(completing)
-        ]
+        firsts = _first_codes(speech, completing, host_scores)
         engine_firsts = [
             0 if first == speech.eos and len(work.state.frames) >= 2 else first
             for work, first in zip(completing, firsts, strict=True)
@@ -138,18 +136,7 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
             top_k=speech.subtalker_top_k,
             top_p=speech.subtalker_top_p,
         ).tolist()
-        for work, first, frame in zip(completing, firsts, frames, strict=True):
-            if first == speech.eos and len(work.state.frames) >= 2:
-                work.state.finished = True
-                token_ids[work.index] = _stop_token(speech)
-            else:
-                speech.accept_frame(work.state, first, frame)
-                token_ids[work.index] = _next_token(speech, work.state)
-            if work.state.finished:
-                audio[work.index] = {
-                    "samples": speech.audio(work.state.frames),
-                    "rate": speech.rate,
-                }
+        _publish_frames(speech, completing, firsts, frames, token_ids, audio)
 
     return GenerationBatchResult(
         logits_output=LogitsProcessorOutput(
@@ -198,6 +185,38 @@ def _select_round(
 def _next_token(speech: Speech, state: RequestState) -> int:
     """Return the framework's stop token after completion, including a max-frame boundary."""
     return _stop_token(speech) if state.finished else 0
+
+
+def _first_codes(speech: Speech, works: list[_Pending], rows: Any) -> list[int]:
+    """Sample each returned score row against the request that kept it."""
+    if len(rows) != len(works):
+        raise RuntimeError("Qwen3-TTS score rows do not match their kept requests")
+    return [speech.first_row(rows[at], work.state) for at, work in enumerate(works)]
+
+
+def _publish_frames(
+    speech: Speech,
+    works: list[_Pending],
+    firsts: list[int],
+    frames: list[list[int]],
+    token_ids: list[int],
+    audio: list[dict[str, object] | None],
+) -> None:
+    """Publish each sampled frame and optional waveform at its original batch index."""
+    if len(works) != len(firsts) or len(works) != len(frames):
+        raise RuntimeError("Qwen3-TTS frame rows do not match their kept requests")
+    for work, first, frame in zip(works, firsts, frames, strict=True):
+        if first == speech.eos and len(work.state.frames) >= 2:
+            work.state.finished = True
+            token_ids[work.index] = _stop_token(speech)
+        else:
+            speech.accept_frame(work.state, first, frame)
+            token_ids[work.index] = _next_token(speech, work.state)
+        if work.state.finished:
+            audio[work.index] = {
+                "samples": speech.audio(work.state.frames),
+                "rate": speech.rate,
+            }
 
 
 def _stop_token(speech: Speech) -> int:

@@ -35,5 +35,5 @@ def assert_transcript(actual: str, expected: str) -> None:
 
     want = normalize(expected)
     got = normalize(actual)
-    if not want or want not in got:
-        raise AssertionError(f"transcript {actual!r} does not contain pinned text {expected!r}")
+    if not want or want != got:
+        raise AssertionError(f"transcript {actual!r} does not match pinned text {expected!r}")
