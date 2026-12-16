@@ -14,9 +14,10 @@ from typing import TYPE_CHECKING, final
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine._submission import SubmissionTracker
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
-from furiosa_opt_vllm.batch import Call, Row, operand
+from furiosa_opt_vllm.batch import Row, ScheduledInputRow, ScheduledSequence
 from furiosa_opt_vllm.decoder import PES, RELEASED, Decoder
 from furiosa_opt_vllm.device import read
 
@@ -135,7 +136,7 @@ class Plan:
 
 
 @final
-class Drafting:
+class Drafting(SubmissionTracker[engine.decoder.Submission]):
     """A drafter with a cache of `blocks` blocks, addressed by the block tables of the runner's
     `requests`."""
 
@@ -145,6 +146,7 @@ class Drafting:
         self.drafter = drafter
         self.cache = engine.decoder.Cache(drafter.model.cache, blocks)
         self.requests = requests
+        self.init_submissions(engine.decoder)
         # req_id -> how many of the request's leading positions the cache holds.
         self.cached: dict[str, int] = {}
 
@@ -166,23 +168,40 @@ class Drafting:
             start = min(self.cached.get(req_id, 0), end - 1)
             plans[index] = Plan(req_id, blocks, start, end, min(count, room - end + 1))
         drafts = self.append(batch, plans)
-        # Draft each later position from the previous draft, in calls of at most `rows` requests.
+        # Draft each later position from the previous draft in one scheduler batch.
         for step in range(1, max((plan.drafts for plan in plans.values()), default=0)):
             live = [index for index, plan in plans.items() if plan.drafts > step]
-            for first in range(0, len(live), model.rows):
-                part = live[first : first + model.rows]
-                output = model.forward(
-                    [
-                        engine.decoder.Request(
-                            [plans[index].blocks], plans[index].end + step - 1, last[row : row + 1]
-                        )
-                        for index in part
-                        for last, row in [drafts[index][-1]]
-                    ],
-                    self.cache,
+            token_sources: list[engine.HbmTensor | engine.decoder.Submission] = []
+            source_indexes: dict[int, int] = {}
+            sequences: list[ScheduledSequence] = []
+            scheduled_rows = []
+            for index in live:
+                last, row = drafts[index][-1]
+                key = id(last)
+                if key not in source_indexes:
+                    source_indexes[key] = len(token_sources)
+                    token_sources.append(last)
+                sequences.append(ScheduledSequence([plans[index].blocks], None))
+                scheduled_rows.append(
+                    ScheduledInputRow(
+                        len(sequences) - 1,
+                        plans[index].end + step - 1,
+                        True,
+                        source_indexes[key],
+                        row,
+                    )
                 )
-                for row, index in enumerate(part):
-                    drafts[index].append((output, row))
+            outputs = model.forward_scheduled_batch(
+                token_sources=token_sources,
+                scheduled_rows=scheduled_rows,
+                sequence_inputs=sequences,
+                keep_all_rows=False,
+                cache=self.cache,
+            )
+            self.retain_many([submission for submission, _, _ in outputs])
+            for output in outputs:
+                for output_row, input_row in enumerate(output.kept_rows):
+                    drafts[live[input_row]].append((output.submission, output_row))
         # Read the drafts once every call is submitted, then record what the cache now holds.
         proposed = read(drafts)
         for plan in plans.values():
@@ -195,36 +214,48 @@ class Drafting:
 
     def append(
         self, batch: InputBatch, plans: Mapping[int, Plan]
-    ) -> dict[int, list[tuple[engine.HbmTensor, int]]]:
-        """Append the known positions each planned request's cache lacks, in calls of at most
-        `rows` rows; each request's first draft is on the device, in the output of the call that
-        appends its last known position, at its row there."""
+    ) -> dict[int, list[tuple[engine.decoder.Submission, int]]]:
+        """Append every planned request's missing known positions in one batch call; each first
+        draft is the output row written at that request's last known position."""
         model = self.drafter.model
         rows = [
             Row(index, position, position + 1 == plan.end)
             for index, plan in plans.items()
             for position in range(plan.start, plan.end)
         ]
-        drafts: dict[int, list[tuple[engine.HbmTensor, int]]] = {index: [] for index in plans}
-        for first in range(0, len(rows), model.rows):
-            chunk = rows[first : first + model.rows]
-            call = Call[int].plan(chunk, every=False)
-            ids = engine.HostTensor.from_dlpack(
-                operand(
-                    [int(batch.token_ids_cpu[row.sequence, row.position]) for row in chunk],
-                    self.drafter.vocabulary,
+        drafts: dict[int, list[tuple[engine.decoder.Submission, int]]] = {
+            index: [] for index in plans
+        }
+        if not rows:
+            return drafts
+        ids = [int(batch.token_ids_cpu[row.sequence, row.position]) for row in rows]
+        sequence_indexes: dict[int, int] = {}
+        sequences: list[ScheduledSequence] = []
+        scheduled_rows = []
+        for row_index, row in enumerate(rows):
+            if row.sequence not in sequence_indexes:
+                sequence_indexes[row.sequence] = len(sequences)
+                sequences.append(ScheduledSequence([plans[row.sequence].blocks], None))
+            scheduled_rows.append(
+                ScheduledInputRow(
+                    sequence_indexes[row.sequence],
+                    row.position,
+                    row.last_in_sequence_chunk,
+                    0,
+                    row_index,
                 )
-            ).to_hbm(self.drafter.device)
-            requests = [
-                engine.decoder.Request(
-                    [plans[run.sequence].blocks],
-                    run.cached,
-                    ids[run.rows[0] : run.rows[-1] + 1],
-                    engine.decoder.Keep.LAST if run.complete else engine.decoder.Keep.NONE,
-                )
-                for run in call.requests
-            ]
-            output = model.forward(requests, self.cache)
-            for row, run in enumerate(run for run in call.requests if run.complete):
-                drafts[run.sequence].append((output, row))
+            )
+        outputs = model.forward_scheduled_batch(
+            token_sources=[],
+            scheduled_rows=scheduled_rows,
+            sequence_inputs=sequences,
+            keep_all_rows=False,
+            cache=self.cache,
+            host_token_ids=ids,
+            vocabulary_size=self.drafter.vocabulary,
+        )
+        self.retain_many([submission for submission, _, _ in outputs])
+        for output in outputs:
+            for output_row, input_row in enumerate(output.kept_rows):
+                drafts[rows[input_row].sequence].append((output.submission, output_row))
         return drafts

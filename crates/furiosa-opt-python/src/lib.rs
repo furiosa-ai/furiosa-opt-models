@@ -8,8 +8,10 @@
 //! - A load returns a `Decoder`, which serves every model alike, as an object of its model type's
 //!   class: each model type that loads has a submodule of its own for its classes, such as `qwen3`.
 //!   A load of a model's media encoder alone returns an `Encoder`, whatever its model.
-//! - The submodule `decoder` holds the requests and cache a decoder's calls take, and what they
-//!   return; `vision_language` holds the images and audio a media encoder's calls take.
+//! - The submodule `decoder` holds the requests and cache a decoder's calls take, and returns each
+//!   call's output with a `Submission` completion lease; observe completion through the batched
+//!   `read_outputs`, `prune_submissions`, and `wait_submissions` helpers before releasing its model
+//!   or cache. `vision_language` holds media inputs and exposes its own completion methods.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
 //!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
 //!   cannot be read.
@@ -31,6 +33,7 @@ use tokio::runtime::Runtime;
 
 mod decoder;
 mod model;
+mod serving;
 mod stub;
 mod tensor;
 mod vision_language;
@@ -56,6 +59,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::HbmTensor>()?;
     // Calls
     submodule(module, "decoder", decoder::register)?;
+    submodule(module, "serving", serving::register)?;
     submodule(module, "vision_language", vision_language::register)?;
     for (name, register, _) in model::FAMILIES {
         submodule(module, name, register)?;
@@ -145,6 +149,59 @@ impl Context {
 /// Lock order: the context, then the GIL; a GIL holder only try-locks it (`Context::lock`).
 type Shared = Arc<Mutex<Context>>;
 
+/// A completion lease keeps accepted inputs alive until device work ends.
+/// Returned outputs keep a lease if a caller drops their submission.
+#[derive(Clone)]
+pub(crate) struct CompletionLease {
+    completion: Arc<furiosa_opt_engine::Completion>,
+    context: Shared,
+}
+
+impl CompletionLease {
+    pub(crate) fn new(completion: furiosa_opt_engine::Completion, context: &Shared) -> Self {
+        Self {
+            completion: Arc::new(completion),
+            context: context.clone(),
+        }
+    }
+
+    pub(crate) fn shared(
+        completion: Arc<furiosa_opt_engine::Completion>,
+        context: &Shared,
+    ) -> Self {
+        Self {
+            completion,
+            context: context.clone(),
+        }
+    }
+
+    pub(crate) fn keepalive(&self) -> Arc<furiosa_opt_engine::Completion> {
+        Arc::clone(&self.completion)
+    }
+
+    pub(crate) fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        let result = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { runtime, .. } = &mut *shared;
+            runtime.block_on(async { self.completion.result() })
+        });
+        match result {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(error)) => Err(PyRuntimeError::new_err(error.to_string())),
+        }
+    }
+
+    pub(crate) fn wait(&self, py: Python<'_>) -> PyResult<()> {
+        let result = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { runtime, .. } = &mut *shared;
+            runtime.block_on(self.completion.ended())
+        });
+        result.map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+}
+
 /// An engine error, raised in Python by its cause as this module lists them, and a memory request
 /// the runtime refuses as `ValueError`; a Python error stays itself.
 #[derive(Debug)]
@@ -170,6 +227,16 @@ impl From<Error> for PyErr {
                 | LoadError::InvalidData { .. } => PyValueError::new_err(message),
                 LoadError::Unsupported { .. } => PyNotImplementedError::new_err(message),
                 LoadError::Device { .. } => PyRuntimeError::new_err(message),
+            };
+        }
+        if let Some(error) = error.downcast_ref::<furiosa_opt_engine::serving::ServingError>() {
+            return match error {
+                furiosa_opt_engine::serving::ServingError::InvalidRequest(_) => {
+                    PyValueError::new_err(message)
+                }
+                furiosa_opt_engine::serving::ServingError::Device(_) => {
+                    PyRuntimeError::new_err(message)
+                }
             };
         }
         let error = match error.downcast::<io::Error>() {

@@ -2,6 +2,7 @@
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
 use super::{ChipMap, Rows, Shard};
+use crate::load::Load;
 use crate::{
     Op,
     tensor::{
@@ -13,7 +14,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 /// Every chip's part on every chip of placement `P`, the parts in chip order.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Load)]
 pub struct AllGather<P, Strategy = Whole>(PhantomData<(P, Strategy)>);
 
 impl<P, Strategy> Default for AllGather<P, Strategy> {

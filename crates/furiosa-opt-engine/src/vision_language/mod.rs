@@ -10,8 +10,9 @@
 
 mod gemma4_unified;
 
+use crate::Submission;
 use crate::decoder::{HbmTensor, Rows};
-use furiosa_opt_std::prelude::{Device, HbmBuffer, M, bf16};
+use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, M, bf16};
 use std::io;
 use std::pin::Pin;
 
@@ -23,6 +24,22 @@ pub struct Image {
 }
 
 impl Image {
+    /// Upload finite row-major RGB patch values, one row per position, as BF16 HBM input.
+    pub async fn from_patch_values(
+        device: &mut Device,
+        values: &[f32],
+        positions: Vec<[i32; 2]>,
+    ) -> io::Result<Self> {
+        if positions.is_empty() || values.len() % positions.len() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "image patches need non-empty positions and an equal-width row for each position",
+            ));
+        }
+        let patches = upload_bf16(device, values).await?;
+        Self::new(patches, positions)
+    }
+
     /// The patches stored from the start of `patches`, one for each of `positions`; refuses a
     /// negative position, as a processor's padding patches are not an image's.
     pub fn new(patches: HbmBuffer, positions: Vec<[i32; 2]>) -> io::Result<Self> {
@@ -48,6 +65,19 @@ pub struct Audio {
 }
 
 impl Audio {
+    /// Upload finite 640-sample waveform frames as BF16 HBM input.
+    pub async fn from_sample_frames(device: &mut Device, values: &[f32]) -> io::Result<Self> {
+        const SAMPLES_PER_FRAME: usize = 640;
+        if values.is_empty() || !values.len().is_multiple_of(SAMPLES_PER_FRAME) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audio input must contain non-empty 640-sample frames",
+            ));
+        }
+        let frames = upload_bf16(device, values).await?;
+        Ok(Self::new(frames, values.len() / SAMPLES_PER_FRAME))
+    }
+
     /// The first `count` frames stored from the start of `frames`.
     pub fn new(frames: HbmBuffer, count: usize) -> Self {
         Self { frames, count }
@@ -57,6 +87,31 @@ impl Audio {
     fn frames<Row: M>(&self) -> io::Result<Rows<bf16, Row>> {
         rows(&self.frames, self.count)
     }
+}
+
+async fn upload_bf16(device: &mut Device, values: &[f32]) -> io::Result<HbmBuffer> {
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "media input values must be finite and non-empty",
+        ));
+    }
+    let byte_len = values
+        .len()
+        .checked_mul(std::mem::size_of::<bf16>())
+        .ok_or_else(|| io::Error::other("media input size overflows"))?;
+    let mut bytes = Vec::with_capacity(byte_len);
+    for &value in values {
+        bytes.extend_from_slice(&bf16::from_f32(value).to_bits().to_le_bytes());
+    }
+    let mut buffer = HbmBuffer::alloc(device, byte_len).map_err(io::Error::other)?;
+    let destination = buffer.slice_mut(.., ..).map_err(io::Error::other)?;
+    device
+        .pdma
+        .to_hbm([(HostBufferSlice::from(&bytes[..]), destination)])
+        .await
+        .map_err(io::Error::other)?;
+    Ok(buffer)
 }
 
 /// The first `count` rows of `buffer`, refused unless the buffer holds exactly them.
@@ -77,19 +132,58 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
 /// A vision-language model's media encoder as a framework serves it, one object whatever its
 /// model: each item's rows of the language model's input, `[rows, width]` BF16.
 pub trait Encoder: Send + Sync {
-    /// Each of `images`' rows, one a patch, in order.
+    /// Maximum number of patch or audio-frame rows accepted by one encoder call.
+    fn max_rows(&self) -> usize;
+
+    /// Submit each of `images`' rows, one a patch, in order. Keep the returned completion alive
+    /// through `ended()`; it retains input and output buffers until device work ends.
+    fn vision_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        images: &'a [Image],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<Vec<HbmTensor>>>> + Send + 'a>>;
+
+    /// Each of `images`' rows, one a patch, in order; waits for device completion before return.
     fn vision<'a>(
         &'a self,
         device: &'a mut Device,
         images: &'a [Image],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
+        Box::pin(async move {
+            let submission = self.vision_tracked(device, images).await?;
+            submission
+                .completion
+                .ended()
+                .await
+                .map_err(io::Error::other)?;
+            Ok(submission.output)
+        })
+    }
 
-    /// Each of `clips`' rows, one a frame, in order.
+    /// Submit each of `clips`' rows, one a frame, in order. Keep the returned completion alive
+    /// through `ended()`; it retains input and output buffers until device work ends.
+    fn audio_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        clips: &'a [Audio],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<Vec<HbmTensor>>>> + Send + 'a>>;
+
+    /// Each of `clips`' rows, one a frame, in order; waits for device completion before return.
     fn audio<'a>(
         &'a self,
         device: &'a mut Device,
         clips: &'a [Audio],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
+        Box::pin(async move {
+            let submission = self.audio_tracked(device, clips).await?;
+            submission
+                .completion
+                .ended()
+                .await
+                .map_err(io::Error::other)?;
+            Ok(submission.output)
+        })
+    }
 }
 
 /// The launches of a call of items of `rows` rows each, in order: consecutive items whose rows fit

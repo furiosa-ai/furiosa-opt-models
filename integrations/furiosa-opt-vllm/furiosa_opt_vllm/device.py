@@ -13,12 +13,26 @@ if TYPE_CHECKING:
 
 
 def read(
-    tokens: Mapping[Identity, Sequence[tuple[engine.HbmTensor, int]]],
+    tokens: Mapping[Identity, Sequence[tuple[engine.decoder.Submission, int]]],
 ) -> dict[Identity, list[int]]:
-    """Each sequence's `tokens` on the host, in order; each call output is copied once."""
-    outputs = {id(output): output for rows in tokens.values() for output, _ in rows}
-    hosts = {key: output.to_host().numpy() for key, output in outputs.items()}
+    """Each sequence's tokens on the host, in order, read from outputs in one Rust call."""
+    import furiosa_opt_engine as engine
+
+    submissions: list[engine.decoder.Submission] = []
+    source_indexes: dict[int, int] = {}
+    selected: list[tuple[int, int]] = []
+    positions: dict[Identity, list[int]] = {}
+    for sequence, rows in tokens.items():
+        positions[sequence] = []
+        for work, row in rows:
+            key = id(work)
+            if key not in source_indexes:
+                source_indexes[key] = len(submissions)
+                submissions.append(work)
+            positions[sequence].append(len(selected))
+            selected.append((source_indexes[key], row))
+    values = engine.decoder.read_tokens(submissions, selected)
     return {
-        sequence: [int(hosts[id(output)][row]) for output, row in rows]
-        for sequence, rows in tokens.items()
+        sequence: [values[position] for position in selected_positions]
+        for sequence, selected_positions in positions.items()
     }

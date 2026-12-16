@@ -2,9 +2,12 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import collections.abc
 import enum
 import typing
 
+import numpy
+import numpy.typing
 import typing_extensions
 
 import furiosa_opt_engine as engine
@@ -20,6 +23,13 @@ __all__ = [
     "Output",
     "Pool",
     "Request",
+    "ScheduledBatchResult",
+    "Submission",
+    "admit_token_ids",
+    "prune_submissions",
+    "read_outputs",
+    "read_tokens",
+    "wait_submissions",
 ]
 
 @typing.final
@@ -106,6 +116,23 @@ class CacheSpec:
         r"""
         The cached layers, a kind and a pool each; a request names its blocks of every group.
         """
+    def single_full_history_paged(self) -> tuple[Pool, range | list[int]]:
+        r"""
+        Return the block format and layer range for one full-history paged group.
+
+        Raises:
+            NotImplementedError: The cache has multiple groups, a non-paged group, a sliding
+                window, empty layers or pool, or an invalid pool reference.
+        """
+    def max_blocks_for_budget(
+        self, budget_bytes: builtins.int, others: typing.Sequence[CacheSpec]
+    ) -> builtins.int:
+        r"""
+        Maximum equal cache block count for this spec and other caches sharing one rank's memory.
+
+        Raises:
+            ValueError: The cache geometry is invalid or its size overflows.
+        """
 
 @typing.final
 class Group:
@@ -118,7 +145,7 @@ class Group:
         Index of the pool in `CacheSpec.pools`.
         """
     @property
-    def layers(self) -> range:
+    def layers(self) -> range | list[int]:
         r"""
         The model layers the group caches.
         """
@@ -185,6 +212,15 @@ class Pool:
         r"""
         Bytes one block of one layer spans: a page.
         """
+    def validate_full_attention_row_stride(
+        self, kv_heads: builtins.int, head_size: builtins.int, element_bytes: builtins.int
+    ) -> builtins.int:
+        r"""
+        Validate the model's full-attention key/value row format against this pool.
+
+        Raises:
+            ValueError: The dimensions are empty, overflow, or do not match the pool's row stride.
+        """
 
 @typing.final
 class Keep(enum.Enum):
@@ -222,6 +258,34 @@ class Output(enum.Enum):
     SCORES = ...
     r"""
     Its scores.
+    """
+    LOGITS = ...
+    r"""
+    Its complete vocabulary logits.
+    """
+
+def admit_token_ids(ids: typing.Sequence[builtins.int], vocabulary: builtins.int | None) -> None:
+    r"""
+    Validate request token IDs against their selected checkpoint vocabulary.
+    """
+
+def _validate_framing(
+    token_count: builtins.int,
+    lengths: typing.Sequence[builtins.int],
+    totals: typing.Sequence[builtins.int],
+) -> None:
+    r"""
+    Validate a framework token batch's flat token count and sequence framing.
+    """
+
+def read_tokens(
+    submissions: typing.Sequence[Submission],
+    rows: typing.Sequence[tuple[builtins.int, builtins.int]],
+) -> builtins.list[builtins.int]:
+    r"""
+    Wait for selected decoder submissions and read their I32 output rows in one Python/Rust call.
+
+    Each `(submission, row)` pair selects one output row in result order.
     """
 
 @typing.final
@@ -292,4 +356,70 @@ class Request:
         Raises:
             ValueError: `tokens` are not one-dimensional I32 IDs, or `keep` is a range with a step
                 other than 1 or a negative bound.
+        """
+
+def read_outputs(
+    submissions: collections.abc.Sequence[Submission],
+) -> builtins.list[numpy.typing.NDArray[numpy.generic]]:
+    r"""
+    Wait for the submissions and copy their outputs to host NumPy arrays in one Python/Rust call.
+    Submission order is preserved; BF16 outputs appear as lossless F32 arrays.
+
+    Raises:
+        RuntimeError: A submission or transfer failed.
+    """
+
+def prune_submissions(
+    submissions: collections.abc.Sequence[Submission],
+) -> builtins.list[Submission]:
+    r"""
+    Poll decoder submissions in one Python/Rust call and return those still in flight.
+
+    Raises:
+        RuntimeError: A completed submission failed.
+    """
+
+def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
+    r"""
+    Wait for decoder submissions in one Python/Rust call.
+
+    Raises:
+        RuntimeError: A submission failed.
+    """
+
+@typing.final
+class Submission:
+    r"""
+    Accepted device work and the tensor it writes; observe completion with batched decoder helpers.
+    """
+    @property
+    def shape(self) -> builtins.list[builtins.int]:
+        r"""
+        The output dimensions without waiting for the device call.
+        """
+    @property
+    def output(self) -> engine.HbmTensor:
+        r"""
+        The output tensor written by this call.
+        """
+
+@typing.final
+class ScheduledBatchResult:
+    r"""
+    One decoder submission and the scheduled input rows it covers and returns.
+    """
+    @property
+    def submission(self) -> Submission:
+        r"""
+        The accepted device work for this chunk.
+        """
+    @property
+    def input_rows(self) -> builtins.range:
+        r"""
+        The half-open range of scheduled input rows submitted in this chunk.
+        """
+    @property
+    def kept_rows(self) -> builtins.list[builtins.int]:
+        r"""
+        Indexes of retained output rows in the original scheduled batch.
         """

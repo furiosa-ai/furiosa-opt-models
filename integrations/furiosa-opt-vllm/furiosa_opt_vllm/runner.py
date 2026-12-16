@@ -10,6 +10,7 @@ import torch
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine._submission import SubmissionTracker
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
 
     from furiosa_opt_vllm import lora
     from furiosa_opt_vllm.admission import Speculative
-    from furiosa_opt_vllm.generation import Collected
+    from furiosa_opt_vllm.generation import Collected, DeviceLogit
     from furiosa_opt_vllm.request import TokenScores
     from furiosa_opt_vllm.selection import Sampling, Speculation
 
@@ -65,7 +66,7 @@ class Tokens:
     """The device argmax token of each request that completed its scheduled rows: the output of
     the model call that writes it and its row there."""
 
-    values: Mapping[str, tuple[engine.HbmTensor, int]]
+    values: Mapping[str, tuple[engine.decoder.Submission, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,24 +75,26 @@ class Argmax:
     row, and one more per scheduled draft; each is the output of the call that writes it and its
     row there."""
 
-    values: Mapping[str, list[tuple[engine.HbmTensor, int]]]
+    values: Mapping[str, list[tuple[engine.decoder.Submission, int]]]
 
 
 @dataclass(frozen=True, slots=True)
 class Logits:
     """The vocabulary scores `[vocab]` of each completed request's sampled rows, in position
-    order: one row, and one more per scheduled draft."""
+    order: one row, and one more per scheduled draft; held on the device until framework policy
+    needs host scores."""
 
-    values: Mapping[str, list[torch.Tensor]]
+    values: Mapping[str, list[torch.Tensor | DeviceLogit]]
 
 
-class Runner:
+class Runner(SubmissionTracker[engine.decoder.Submission]):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config: VllmConfig = vllm_config
         # The speculative method the platform admitted before the runner starts.
         self.speculative: Speculative | None = speculative(vllm_config, Section.parse(vllm_config))
         self.model: Decoder | Media | None = None
         self.cache: engine.decoder.Cache | None = None
+        self.init_submissions(engine.decoder)
         # vLLM's driver of the KV connector around each step, which does nothing without one.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         # The memory sleep mode released, by its tag, and what waking restores it from.
@@ -102,11 +105,13 @@ class Runner:
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
         self.draws: dict[str, dict[int, torch.Tensor]] = {}
+        self.rust_samplers: dict[str, engine.serving.LogitsSampler] = {}
+        self.rust_draws: dict[str, dict[int, engine.serving.LogitsSamplerSnapshot]] = {}
         self.pending: tuple[SchedulerOutput, Argmax | Logits] | None = None
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
         # req_id -> the uncollected output that selects the request's next token, and its row.
-        self.selecting: dict[str, tuple[engine.HbmTensor, int]] = {}
+        self.selecting: dict[str, tuple[engine.decoder.Submission, int]] = {}
         # Chosen once the target loads, since a draft model loads beside it.
         self.selection: Sampling | Speculation
         self.pooler: Pooler | None = None
@@ -123,16 +128,27 @@ class Runner:
         request.output_token_ids.extend(tokens)
 
     def acknowledge(self, request: CachedRequestState, count: int) -> None:
-        """Restore dropped draws and forget states before the scheduler's confirmed output."""
+        """Restore dropped framework and Rust draws; forget states before confirmed output."""
         states = self.draws.get(request.req_id, {})
-        if count < len(request.output_token_ids) and request.generator is not None:
-            if (state := states.get(count)) is not None:
+        if count < len(request.output_token_ids):
+            if request.generator is not None and (state := states.get(count)) is not None:
                 _ = request.generator.set_state(state)
+            if (state := self.rust_draws.get(request.req_id, {}).get(count)) is not None:
+                self.rust_samplers[request.req_id] = state.restore(request.output_token_ids[:count])
         remaining = {position: state for position, state in states.items() if position >= count}
         if remaining:
             self.draws[request.req_id] = remaining
         else:
             self.draws.pop(request.req_id, None)
+        rust_remaining = {
+            position: state
+            for position, state in self.rust_draws.get(request.req_id, {}).items()
+            if position >= count
+        }
+        if rust_remaining:
+            self.rust_draws[request.req_id] = rust_remaining
+        else:
+            self.rust_draws.pop(request.req_id, None)
 
     @property
     def state(self) -> Decoder:

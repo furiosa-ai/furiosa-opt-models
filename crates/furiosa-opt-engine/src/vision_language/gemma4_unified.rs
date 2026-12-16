@@ -5,7 +5,7 @@
 use super::{Audio, Encoder, Image, launches};
 use crate::decoder::{HbmTensor, Rows};
 use crate::registry::{Listed, Model};
-use crate::{AsyncModule, Function, forward};
+use crate::{Completion, Function, Submission, forward};
 use furiosa_opt_models::load::{Context, Load, LoadError, Part};
 use furiosa_opt_models::models::vision_language::gemma4_unified::{
     self, Frames, Offsets, Patch, Patches, Positions, Samples, Text, offset,
@@ -38,11 +38,15 @@ impl Listed for gemma4_unified::Encoder<Hbm> {
 }
 
 impl Encoder for gemma4_unified::Encoder<Hbm> {
-    fn vision<'a>(
+    fn max_rows(&self) -> usize {
+        Long::SIZE
+    }
+
+    fn vision_tracked<'a>(
         &'a self,
         device: &'a mut Device,
         images: &'a [Image],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<Vec<HbmTensor>>>> + Send + 'a>> {
         Box::pin(async move {
             let outside = |xy: &[i32; 2]| xy.iter().any(|&at| at as usize >= Positions::SIZE);
             if images
@@ -61,39 +65,75 @@ impl Encoder for gemma4_unified::Encoder<Hbm> {
                 .map(Image::patches::<m![Patch]>)
                 .collect::<io::Result<Vec<_>>>()?;
             let mut rows = Vec::with_capacity(images.len());
+            let mut completions = Vec::new();
             for launch in launches(patches.iter().map(Rows::len), Long::SIZE)? {
                 let items: Vec<_> = (launch.iter())
                     .map(|&at| (&patches[at], &images[at].positions[..]))
                     .collect();
                 let count: usize = items.iter().map(|(patches, _)| patches.len()).sum();
-                rows.extend(match count <= Short::SIZE {
+                let (mut embedded, completion) = match count <= Short::SIZE {
                     true => embed_patches::<Short>(self, device, &items).await?,
                     false => embed_patches::<Long>(self, device, &items).await?,
-                });
+                };
+                rows.append(&mut embedded);
+                completions.push(completion);
             }
-            rows.into_iter().map(HbmTensor::try_from).collect()
+            let rows = rows
+                .into_iter()
+                .map(HbmTensor::try_from)
+                .collect::<io::Result<Vec<_>>>()?;
+            let inputs = images
+                .iter()
+                .map(|image| image.patches.alias(..).map_err(io::Error::other))
+                .collect::<io::Result<Vec<_>>>()?;
+            let outputs = rows
+                .iter()
+                .map(|tensor| tensor.buffer.alias(..).map_err(io::Error::other))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(Submission::new(
+                rows,
+                Completion::join(completions).retain((inputs, outputs)),
+            ))
         })
     }
 
-    fn audio<'a>(
+    fn audio_tracked<'a>(
         &'a self,
         device: &'a mut Device,
         clips: &'a [Audio],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<Vec<HbmTensor>>>> + Send + 'a>> {
         Box::pin(async move {
             let frames = (clips.iter())
                 .map(Audio::frames::<m![Samples]>)
                 .collect::<io::Result<Vec<_>>>()?;
             let mut rows = Vec::with_capacity(clips.len());
+            let mut completions = Vec::new();
             for launch in launches(frames.iter().map(Rows::len), Long::SIZE)? {
                 let items: Vec<_> = launch.iter().map(|&at| &frames[at]).collect();
                 let count: usize = items.iter().map(|frames| frames.len()).sum();
-                rows.extend(match count <= Short::SIZE {
+                let (mut embedded, completion) = match count <= Short::SIZE {
                     true => embed_frames::<Short>(self, device, &items).await?,
                     false => embed_frames::<Long>(self, device, &items).await?,
-                });
+                };
+                rows.append(&mut embedded);
+                completions.push(completion);
             }
-            rows.into_iter().map(HbmTensor::try_from).collect()
+            let rows = rows
+                .into_iter()
+                .map(HbmTensor::try_from)
+                .collect::<io::Result<Vec<_>>>()?;
+            let inputs = clips
+                .iter()
+                .map(|clip| clip.frames.alias(..).map_err(io::Error::other))
+                .collect::<io::Result<Vec<_>>>()?;
+            let outputs = rows
+                .iter()
+                .map(|tensor| tensor.buffer.alias(..).map_err(io::Error::other))
+                .collect::<io::Result<Vec<_>>>()?;
+            Ok(Submission::new(
+                rows,
+                Completion::join(completions).retain((inputs, outputs)),
+            ))
         })
     }
 }
@@ -103,8 +143,8 @@ impl Encoder for gemma4_unified::Encoder<Hbm> {
 async fn launch<R: AxisName, Input: M>(
     device: &mut Device,
     items: &[&Rows<bf16, Input>],
-    run: impl AsyncFnOnce(&mut Device, HbmBuffer, &HbmBuffer) -> io::Result<()>,
-) -> io::Result<Vec<Rows<bf16, m![Text]>>> {
+    run: impl AsyncFnOnce(&mut Device, HbmBuffer, &HbmBuffer) -> io::Result<Completion>,
+) -> io::Result<(Vec<Rows<bf16, m![Text]>>, Completion)> {
     let row = Rows::<bf16, Input>::bytes();
     let starts: Vec<usize> = (items.iter())
         .scan(0, |at, rows| {
@@ -122,10 +162,20 @@ async fn launch<R: AxisName, Input: M>(
     copy(&mut *device, sources.zip(&mut targets))?;
     let output = HbmBuffer::alloc(device, R::SIZE * Rows::<bf16, m![Text]>::bytes())
         .map_err(io::Error::other)?;
-    run(device, inputs, &output).await?;
-    (items.iter().zip(&starts))
+    let input_lease = inputs.alias(..).map_err(io::Error::other)?;
+    let output_lease = output.alias(..).map_err(io::Error::other)?;
+    let source_leases = items
+        .iter()
+        .map(|rows| rows.buffer().alias(..).map_err(io::Error::other))
+        .collect::<io::Result<Vec<_>>>()?;
+    let completion =
+        run(device, inputs, &output)
+            .await?
+            .retain((input_lease, output_lease, source_leases));
+    let rows = (items.iter().zip(&starts))
         .map(|(rows, &start)| Rows::new(&output, start..start + rows.len()))
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok((rows, completion))
 }
 
 /// The rows of one launch of `R` rows of `items`' patches; a row past them reads position 0.
@@ -133,7 +183,7 @@ async fn embed_patches<R: AxisName + Send + Sync>(
     encoder: &gemma4_unified::Encoder<Hbm>,
     device: &mut Device,
     items: &[(&Rows<bf16, m![Patch]>, &[[i32; 2]])],
-) -> io::Result<Vec<Rows<bf16, m![Text]>>> {
+) -> io::Result<(Vec<Rows<bf16, m![Text]>>, Completion)> {
     let offsets = |coordinate: usize| {
         let positions = items.iter().flat_map(|(_, positions)| positions.iter());
         let mut offsets: Vec<i32> = positions
@@ -152,9 +202,10 @@ async fn embed_patches<R: AxisName + Send + Sync>(
         let model: gemma4_unified::Encoder<&Hbm> =
             Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
         let input = (&patches, &x, &y, &mut rows);
-        Function::new(&model, forward)
-            .forward(device, (), &mut Default::default(), input)
-            .await
+        let (_, completion) = Function::new(&model, forward)
+            .forward_tracked(device, (), &mut Default::default(), input)
+            .map_err(io::Error::other)?;
+        Ok(completion.retain((x, y)))
     };
     launch::<R, m![Patch]>(device, &inputs, embed).await
 }
@@ -164,15 +215,16 @@ async fn embed_frames<R: AxisName + Send + Sync>(
     encoder: &gemma4_unified::Encoder<Hbm>,
     device: &mut Device,
     items: &[&Rows<bf16, m![Samples]>],
-) -> io::Result<Vec<Rows<bf16, m![Text]>>> {
+) -> io::Result<(Vec<Rows<bf16, m![Text]>>, Completion)> {
     let embed = async move |device: &mut Device, inputs: HbmBuffer, output: &HbmBuffer| {
         let frames: Frames<R> = alias(&inputs, ..)?;
         let mut rows: gemma4_unified::Rows<R> = alias(output, ..)?;
         let model: gemma4_unified::Encoder<&Hbm> =
             Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
-        Function::new(&model, forward)
-            .forward(device, (), &mut Default::default(), (&frames, &mut rows))
-            .await
+        let (_, completion) = Function::new(&model, forward)
+            .forward_tracked(device, (), &mut Default::default(), (&frames, &mut rows))
+            .map_err(io::Error::other)?;
+        Ok(completion)
     };
     launch::<R, m![Samples]>(device, items, embed).await
 }

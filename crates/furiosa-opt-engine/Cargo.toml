@@ -13,11 +13,17 @@ readme = "README.md"
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 futures-executor = "0.3"
+metrics = "0.24"
+rand = "0.9"
+rand_chacha = "0.9"
 safetensors = "=0.4.5"
 furiosa-opt-models = { path = "../furiosa-opt-models", version = "0.1.0" }
 furiosa-opt-std = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 # Unused in code: the features the tests' tempfile and tracing enable, so the stub and the wheel
 # reuse the test build.
 rustix = "1"

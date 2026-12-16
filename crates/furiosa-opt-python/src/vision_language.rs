@@ -3,17 +3,17 @@
 //! - An `Image` is merged patches on the model's device, one row each, and each patch's (x, y)
 //!   position in its frame; a video's frames are one image each, or one image of all of them.
 //! - `Audio` is frames of samples on the model's device, one row each.
-//! - A loaded `Encoder`'s `vision(images)` and `audio(clips)` return each item's rows of the
-//!   language model's width, in order.
+//! - A loaded `Encoder`'s `vision(images)` and `audio(clips)` return a typed `Submission` whose
+//!   outputs are each item's rows of the language model's width, in order.
 
 use super::tensor::HbmTensor;
-use super::{Error, Shared};
+use super::{CompletionLease, Error, Shared};
 use furiosa_opt_engine::vision_language;
 use furiosa_opt_models::tensor::memory::Dtype;
 use furiosa_opt_std::prelude::HbmBuffer;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyModule;
+use pyo3::types::{PyAny, PyModule};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::sync::Arc;
 
@@ -21,7 +21,120 @@ use std::sync::Arc;
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Image>()?;
     module.add_class::<Audio>()?;
+    module.add_class::<Submission>()?;
     Ok(())
+}
+
+/// Accepted media encoder work and the output rows it writes.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.vision_language")]
+pub(super) struct Submission {
+    outputs: Vec<Py<HbmTensor>>,
+    completion: CompletionLease,
+}
+
+impl Submission {
+    pub(super) fn new(
+        py: Python<'_>,
+        mut outputs: Vec<HbmTensor>,
+        completion: furiosa_opt_engine::Completion,
+        context: &Shared,
+    ) -> Result<Py<Self>, Error> {
+        let completion = CompletionLease::new(completion, context);
+        let keepalive = completion.keepalive();
+        let mut wrapped = Vec::with_capacity(outputs.len());
+        for mut output in outputs.drain(..) {
+            output.completion = Some(CompletionLease::shared(Arc::clone(&keepalive), context));
+            match Py::new(py, output) {
+                Ok(output) => wrapped.push(output),
+                Err(error) => {
+                    if let Err(completion_error) = completion.wait(py) {
+                        return Err(PyRuntimeError::new_err(format!(
+                            "could not wrap vision encoder output: {error}; accepted work also failed while draining: {completion_error}"
+                        ))
+                        .into());
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        match Py::new(
+            py,
+            Self {
+                outputs: wrapped,
+                completion: completion.clone(),
+            },
+        ) {
+            Ok(submission) => Ok(submission),
+            Err(error) => {
+                if let Err(completion_error) = completion.wait(py) {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "could not wrap vision encoder submission: {error}; accepted work also failed while draining: {completion_error}"
+                    ))
+                    .into());
+                }
+                Err(error.into())
+            }
+        }
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Submission {
+    /// One HBM output tensor for each submitted image or clip, in input order.
+    #[getter]
+    fn outputs(&self, py: Python<'_>) -> Vec<Py<HbmTensor>> {
+        self.outputs
+            .iter()
+            .map(|output| output.clone_ref(py))
+            .collect()
+    }
+
+    /// Whether the accepted device work ended, without waiting.
+    ///
+    /// Raises:
+    ///     RuntimeError: The device work failed.
+    fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        self.completion.done(py)
+    }
+
+    /// Wait until the accepted device work ends.
+    ///
+    /// Raises:
+    ///     RuntimeError: The device work failed.
+    fn wait(&self, py: Python<'_>) -> PyResult<()> {
+        self.completion.wait(py)
+    }
+
+    /// Wait for this call and copy every output to a host NumPy array in one Python/Rust call.
+    #[gen_stub(override_return_type(
+        type_repr = "list[numpy.typing.NDArray[numpy.generic]]",
+        imports = ("numpy", "numpy.typing")
+    ))]
+    fn to_host_numpy(&self, py: Python<'_>) -> Result<Vec<Py<PyAny>>, Error> {
+        self.completion.wait(py)?;
+        self.outputs
+            .iter()
+            .map(|output| output.borrow(py).to_host_numpy(py))
+            .collect()
+    }
+
+    /// Wait for this call and return each BF16 output as its lossless uint16 bit pattern.
+    ///
+    /// Raises:
+    ///     ValueError: An output does not have BF16 dtype.
+    #[gen_stub(override_return_type(
+        type_repr = "list[numpy.typing.NDArray[numpy.uint16]]",
+        imports = ("numpy", "numpy.typing")
+    ))]
+    fn to_host_bfloat16_bits(&self, py: Python<'_>) -> Result<Vec<Py<PyAny>>, Error> {
+        self.completion.wait(py)?;
+        self.outputs
+            .iter()
+            .map(|output| output.borrow(py).to_host_bf16_bits(py))
+            .collect()
+    }
 }
 
 /// An image or a video's frames: `pixels`, merged patches as BF16 rows `[n, features]`, and the

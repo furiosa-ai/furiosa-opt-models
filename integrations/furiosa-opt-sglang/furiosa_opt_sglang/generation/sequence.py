@@ -6,7 +6,13 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_sglang.batch import Batch, Call, Row, operand
+from furiosa_opt_sglang.batch import (
+    ScheduledBatch,
+    ScheduledInputRow,
+    ScheduledSequence,
+    SequenceInputRows,
+    raise_framing,
+)
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation.model import Model
 
@@ -19,7 +25,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner
 
     # Each call's hidden rows or greedy tokens, with the (request, row) pairs they hold.
-    Rows = Iterator[tuple[list[tuple[int, int]], engine.HbmTensor]]
+    Rows = Iterator[tuple[list[tuple[int, int]], engine.decoder.Submission]]
 
 
 # PyTorch erases element types from integer tensor list conversion.
@@ -29,10 +35,10 @@ values = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
 def forward(
     runner: Runner,
     batch: ScheduleBatch,
-    snapshot: Batch,
+    snapshot: ScheduledBatch | SequenceInputRows,
     *,
-    every: bool,
-    feed: Mapping[int, engine.HbmTensor],
+    keep_all_rows: bool,
+    feed: Mapping[int, engine.HbmTensor | tuple[engine.decoder.Submission, int]],
 ) -> Rows:
     """Each call's rows with the request rows they hold: hidden rows, or a causal decoder's greedy
     token of each kept row; a request in `feed` takes its one row's token on the device."""
@@ -40,7 +46,11 @@ def forward(
     pool = runner.req_to_token_pool
     if pool is None:
         raise RuntimeError("cache initialization must precede scheduled generation")
-    yield from paged(model, model.core, pool, batch, snapshot, every=every, feed=feed)
+    calls = list(
+        paged(model, model.core, pool, batch, snapshot, keep_all_rows=keep_all_rows, feed=feed)
+    )
+    runner.retain_many([submission for _, submission in calls])
+    yield from calls
 
 
 def paged(
@@ -48,60 +58,91 @@ def paged(
     decoder: Decoder,
     pool: ReqToTokenPool,
     batch: ScheduleBatch,
-    snapshot: Batch,
+    snapshot: ScheduledBatch | SequenceInputRows,
     *,
-    every: bool,
-    feed: Mapping[int, engine.HbmTensor],
+    keep_all_rows: bool,
+    feed: Mapping[int, engine.HbmTensor | tuple[engine.decoder.Submission, int]],
 ) -> Rows:
-    """Causal rows over the paged cache, as many a call as the decoder runs."""
-    inputs = snapshot.tokens
+    """Submit one scheduler batch and yield its decoder-sized submissions over the paged cache."""
     positions = snapshot.cached
-    lengths = [len(tokens) for tokens in inputs]
+    lengths = snapshot.lengths
     if model.cache is None:
         raise RuntimeError("cache initialization must precede paged generation")
     storage, loaded = model.cache.storage, decoder.model
     if storage is None or loaded is None:
         raise RuntimeError(RELEASED)
     block = decoder.pool.block
-    queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
-    for start in range(0, len(queries), decoder.rows):
-        rows = queries[start : start + decoder.rows]
-        query_positions = [positions[i] + offset for i, offset in rows]
-        # Rows that take a selected token read none of the uploaded IDs.
-        ids = [0 if i in feed else inputs[i][offset] for i, offset in rows]
-        uploaded = (
-            engine.HostTensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
-            if any(i not in feed for i, _ in rows)
-            else None
+
+    def validate_framing() -> None:
+        if snapshot.token_framing is not None:
+            try:
+                engine.decoder._validate_framing(*snapshot.token_framing)
+            except ValueError as error:
+                raise_framing(error)
+
+    if any(position < 0 for position in positions):
+        validate_framing()
+        raise ValueError("cached token positions must be nonnegative")
+
+    rows = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
+    # --8<-- [start:forward]
+    token_sources: list[engine.HbmTensor | engine.decoder.Submission] = []
+    source_indexes: dict[int, int] = {}
+    for i, _ in rows:
+        tokens = feed.get(i)
+        if tokens is not None:
+            source = tokens[0] if isinstance(tokens, tuple) else tokens
+            key = id(source)
+            if key not in source_indexes:
+                source_indexes[key] = len(token_sources)
+                token_sources.append(source)
+    host_source = len(token_sources)
+    host_rows = [row_index for row_index, (i, _) in enumerate(rows) if i not in feed]
+    host_token_ids = snapshot.host_token_ids(host_rows) if host_rows else None
+    sequences: list[ScheduledSequence] = []
+    sequence_indexes: dict[int, int] = {}
+    last_positions: dict[int, int] = {}
+    for i, offset in rows:
+        last_positions[i] = positions[i] + offset
+    for i, last_position in last_positions.items():
+        blocks = (
+            pool.req_to_token[batch.reqs[i].kv.req_pool_idx, : last_position + 1 : block] // block
         )
-        # --8<-- [start:forward]
-        call = Call[int].plan(
-            [Row(i, positions[i] + offset, offset + 1 == lengths[i]) for i, offset in rows],
-            every=every,
+        sequence_indexes[i] = len(sequences)
+        sequences.append(ScheduledSequence([values(blocks)], None))
+
+    scheduled_rows = []
+    for row_index, (i, offset) in enumerate(rows):
+        tokens = feed.get(i)
+        if tokens is None:
+            token_source, source_row = host_source, row_index
+        elif isinstance(tokens, tuple):
+            submission, source_row = tokens
+            token_source = source_indexes[id(submission)]
+        else:
+            token_source, source_row = source_indexes[id(tokens)], offset
+        scheduled_rows.append(
+            ScheduledInputRow(
+                sequence_indexes[i],
+                positions[i] + offset,
+                offset + 1 == lengths[i],
+                token_source,
+                source_row,
+            )
         )
-        requests: list[engine.decoder.Request] = []
-        for request in call.requests:
-            i = request.sequence
-            run = list(request.rows)
-            blocks = (
-                pool.req_to_token[
-                    batch.reqs[i].kv.req_pool_idx, : query_positions[run[-1]] + 1 : block
-                ]
-                // block
-            )
-            last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
-            tokens = feed.get(i)
-            if tokens is None:
-                assert uploaded is not None, "a row whose token is not on the device is uploaded"
-                tokens = uploaded[run[0] : run[-1] + 1]
-            requests.append(
-                engine.decoder.Request(
-                    [values(blocks)],
-                    request.cached,
-                    tokens,
-                    engine.decoder.Keep.ALL if every else last,
-                )
-            )
-        output = loaded.forward(requests, storage)
-        # --8<-- [end:forward]
-        yield [rows[row] for row in call.kept], output
+    try:
+        outputs = loaded.forward_scheduled_batch(
+            token_sources=token_sources,
+            scheduled_rows=scheduled_rows,
+            sequence_inputs=sequences,
+            keep_all_rows=keep_all_rows,
+            cache=storage,
+            host_token_ids=host_token_ids,
+            vocabulary_size=decoder.vocabulary,
+            token_framing=snapshot.token_framing,
+        )
+    except ValueError as error:
+        raise_framing(error)
+    # --8<-- [end:forward]
+    for output in outputs:
+        yield [rows[row] for row in output.kept_rows], output.submission

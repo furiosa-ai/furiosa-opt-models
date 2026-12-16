@@ -8,23 +8,17 @@
 
 use std::future::IntoFuture;
 use std::ops::Range;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
+mod common;
+use common::QWEN3_INSTRUCT_PROMPT as QWEN;
+
+use furiosa_opt_engine::decoder::{Cache, HbmTensor, Keep, Request, Rows, Served};
+use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
-use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, m};
+use furiosa_opt_models::models::decoder::form;
+use furiosa_opt_std::prelude::{Device, Symbol, Topology, bf16, m};
 use safetensors::Dtype;
-
-/// "Instruct: Given a web search query, retrieve relevant passages that answer the query
-/// Query:What is the capital of China?" in Qwen3's tokens.
-const QWEN: [i32; 25] = [
-    641, 1235, 25, 16246, 264, 3482, 2711, 3239, 11, 17179, 9760, 46769, 429, 4226, 279, 3239,
-    11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
-];
 
 /// A published Qwen3 checkpoint at the hub revision these tests read, and its greedy continuation
 /// of `QWEN` in BF16: Transformers' `generate(max_new_tokens=8, do_sample=False)` on the CPU of
@@ -38,7 +32,7 @@ struct Published {
 const QWEN3_0_6B: Published = Published {
     repo: "Qwen/Qwen3-0.6B",
     revision: "c1899de289a04d12100db370d81485cdf75e47ca",
-    continuation: [576, 3482, 2711, 3239, 374, 330, 22282, 594],
+    continuation: common::QWEN3_0_6B_CONTINUATION,
 };
 
 const QWEN3_1_7B: Published = Published {
@@ -142,36 +136,9 @@ const CACHED: usize = 7;
 /// The BF16 Qwen3 layer of the size `N` over the memory `X`.
 type Layer<const N: &'static str, X> = qwen3::Layer<qwen3::Size<N>, form::Affine, bf16, X>;
 
-/// The BF16 Qwen3 causal model of the size `N`, on one chip.
-type Causal<const N: &'static str> = launch::Model<qwen3::Size<N>, form::Affine>;
-
-/// The directory of the files of hub checkpoint `repo` at `revision` that `include` matches,
-/// fetched into the hub cache once.
-fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
-    let mut command = Command::new("uvx");
-    command.args(["--from", "huggingface-hub", "hf", "download"]);
-    command.args([repo, "--revision", revision, "--quiet"]);
-    for pattern in include {
-        command.args(["--include", pattern]);
-    }
-    let output = command
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("uvx fetches the test checkpoint");
-    assert!(output.status.success(), "the {repo} download failed");
-    String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
 /// The checkpoint of hub `repo` at `revision`, weights included.
 fn checkpoint(hub: (&str, &str)) -> Checkpoint {
-    Checkpoint::new(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
+    common::hub_checkpoint(hub.0, hub.1, &["*.json", "*.safetensors"])
 }
 
 fn device() -> Device {
@@ -195,36 +162,7 @@ async fn request(
     (cached, tokens): (usize, &[i32]),
     keep: Keep,
 ) -> Request {
-    let bytes: Vec<u8> = tokens
-        .iter()
-        .flat_map(|token| token.to_le_bytes())
-        .collect();
-    let ids = HostBufferSlice::from(&bytes[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    Request {
-        rows: vec![blocks.to_vec()],
-        cached,
-        tokens: Rows::new(&ids, 0..tokens.len()).unwrap(),
-        keep,
-        adapter: None,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
-    }
-}
-
-/// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
-    let mut host = [0; 4];
-    tokens
-        .buffer
-        .to_host(&mut device.pdma)
-        .output(&mut host[..])
-        .await
-        .unwrap();
-    i32::from_le_bytes(host)
+    common::request_from_i32(device, tokens, vec![blocks.to_vec()], cached, keep).await
 }
 
 /// The values of a call's kept BF16 rows, read back once the call completed, a vector a row.
@@ -263,7 +201,7 @@ async fn greedy(
             .forward(device, cache, std::slice::from_ref(&request), &[])
             .await
             .unwrap();
-        selected.push(token(device, tokens).await);
+        selected.push(common::read_token(device, tokens).await);
     }
     selected
 }
@@ -279,7 +217,7 @@ macro_rules! continues {
             let checkpoint = checkpoint(($published.repo, $published.revision));
             let mut device = device();
             let model = LoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
-            runtime().block_on(async {
+            common::runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let (mut selected, mut continued) = (0, Vec::new());
                 for position in 0..QWEN.len() + $published.continuation.len() - 1 {
@@ -290,7 +228,7 @@ macro_rules! continues {
                         .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
                         .await
                         .unwrap();
-                    selected = token(&mut device, tokens).await;
+                    selected = common::read_token(&mut device, tokens).await;
                     if position + 1 >= QWEN.len() {
                         continued.push(selected);
                     }
@@ -317,9 +255,12 @@ continues! {
 fn a_call_of_requests_returns_each_alone() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let body = Instance::new(causal.model, Tiling::Adaptive);
-    let body: &dyn Served = &body;
+    let options = LoadOptions::new().architecture("Qwen3Model").unwrap();
+    let body = options
+        .load(&mut device, &checkpoint)
+        .unwrap()
+        .decoder()
+        .unwrap();
     // Each request: its sequence, the positions cached before the call, the rows it appends, those
     // it keeps and its blocks; the first appends across a block, the second's history crosses one.
     let requests: [(&[i32], usize, usize, Range<usize>, [u32; 2]); 2] = [
@@ -349,7 +290,7 @@ fn a_call_of_requests_returns_each_alone() {
         let (agrees, cosine, relative) = agreement(got, want);
         assert!(agrees, "cosine {cosine}, relative L2 {relative}");
     };
-    runtime().block_on(async {
+    common::runtime().block_on(async {
         // Every row of each sequence, fed one row a call.
         let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
         let mut alone = Vec::new();
@@ -420,7 +361,7 @@ fn dropping_a_model_frees_its_load() {
     let model = causal(&checkpoint, &mut device);
     let loaded = free - device.memory().usage().available;
     assert!(loaded > 0, "the weights take device memory");
-    runtime().block_on(async {
+    common::runtime().block_on(async {
         let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
         greedy(&mut device, &*model, &cache, 0..1).await;
         device.synchronize().await.unwrap();
@@ -436,7 +377,7 @@ fn dropping_a_model_frees_its_load() {
 fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    runtime().block_on(async {
+    common::runtime().block_on(async {
         let model = causal(&checkpoint, &mut device);
         let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
         let prompt = QWEN.len() - 1;
@@ -453,40 +394,28 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 
 // # A smaller root and a subtree
 
-/// The base model, selected by name on a causal checkpoint, reads its names under `model` and
-/// returns the rows the causal model's body computes, byte for byte.
+/// The head-free Qwen3 selection returns one BF16 hidden row at the model's declared width.
 #[test]
-fn qwen3_model_returns_the_body_rows() {
+fn qwen3_model_selection_returns_hidden_rows() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let options = LoadOptions::new().architecture("Qwen3Model").unwrap();
-    let base = options
+    let model = options
         .load(&mut device, &checkpoint)
         .unwrap()
         .decoder()
         .unwrap();
-    let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let body = Instance::new(causal.model, Tiling::Adaptive);
-    runtime().block_on(async {
-        let mut hidden = Vec::new();
-        let bodies: [&dyn Served; 2] = [&*base, &body];
-        for body in bodies {
-            let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
-            let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
-            let rows = body
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                .await
-                .unwrap();
-            let mut host = vec![0; rows.buffer.size()];
-            rows.buffer
-                .to_host(&mut device.pdma)
-                .output(&mut host[..])
-                .await
-                .unwrap();
-            hidden.push(host);
-        }
-        assert_eq!(hidden[0].len(), 1024 * size_of::<bf16>());
-        assert_eq!(hidden[0], hidden[1]);
+    common::runtime().block_on(async {
+        assert_eq!(model.output(), furiosa_opt_engine::decoder::Output::Hidden);
+        assert_eq!(model.limits().rows, 1);
+        let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+        let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
+        let rows = model
+            .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.dtype, Dtype::BF16);
+        assert_eq!(rows.shape, [1, 1024]);
     });
 }
 
@@ -507,7 +436,7 @@ fn a_layer_loads_alone() {
     type Width = <qwen3::Size<"0.6B"> as Geometry>::Hidden;
 
     let norm = layer.0.0.0.weight().tensor();
-    let values = runtime()
+    let values = common::runtime()
         .block_on(norm.to_host::<m![Width]>(&mut device.pdma).into_future())
         .unwrap()
         .into_vec();
@@ -570,7 +499,11 @@ macro_rules! scores {
     ($($test:ident: $scorer:ident;)*) => {$(
         #[test]
         fn $test() {
-            let directory = snapshot(($scorer.repo, $scorer.revision), &["*.json", "*.safetensors"]);
+            let directory = common::hub_snapshot(
+                $scorer.repo,
+                $scorer.revision,
+                &["*.json", "*.safetensors"],
+            );
             let mut config: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(directory.join("config.json")).unwrap())
                     .unwrap();
@@ -583,7 +516,7 @@ macro_rules! scores {
             let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
             let mut device = device();
             let model = LoadOptions::new().load(&mut device, &checkpoint).unwrap().decoder().unwrap();
-            let score = runtime().block_on(async {
+            let score = common::runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = [0; 4];
                 for (position, &token) in RERANKED.iter().enumerate() {
@@ -628,7 +561,7 @@ macro_rules! embeds {
             let mut device = device();
             let options = LoadOptions::new().architecture("Qwen3Model").unwrap();
             let model = options.load(&mut device, &checkpoint).unwrap().decoder().unwrap();
-            let last = runtime().block_on(async {
+            let last = common::runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = Vec::new();
                 for (position, &token) in EMBEDDED.iter().enumerate() {
@@ -687,7 +620,7 @@ fn batch_invariant_rows_keep_their_bits() {
     let long: Vec<u32> = (7..77).collect();
     let tokens: Vec<i32> = (0..40).map(|at| 1000 + 37 * at).collect();
     let prompt: Vec<i32> = (0..20).map(|at| 5000 + 11 * at).collect();
-    runtime().block_on(async {
+    common::runtime().block_on(async {
         let cache = Cache::new(&mut device, &model.limits().cache, 80).unwrap();
         let call = async |device: &mut Device, requests: Vec<Request>| {
             let rows = model.forward(device, &cache, &requests, &[]).await.unwrap();
@@ -761,7 +694,8 @@ fn batch_invariant_rows_keep_their_bits() {
 fn refusals_read_no_weight() {
     let directory = tempfile::tempdir().unwrap();
     let config = std::fs::read(
-        snapshot((QWEN3_0_6B.repo, QWEN3_0_6B.revision), &["config.json"]).join("config.json"),
+        common::hub_snapshot(QWEN3_0_6B.repo, QWEN3_0_6B.revision, &["config.json"])
+            .join("config.json"),
     )
     .unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();

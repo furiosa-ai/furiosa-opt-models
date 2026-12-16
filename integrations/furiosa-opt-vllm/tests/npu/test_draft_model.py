@@ -144,7 +144,7 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
     def continuation(prefix: list[int]) -> list[int]:
         cache = engine.decoder.Cache(model.cache, 128)
         blocks = list(range(128))
-        output: engine.HbmTensor | None = None
+        output: engine.decoder.Submission | None = None
         for position, token in enumerate(prefix):
             output = model.forward(
                 [
@@ -157,10 +157,10 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
         assert output is not None, "a reference prefix holds a token"
         tokens: list[int] = []
         for offset in range(3):
-            tokens.append(int(output.to_host().numpy()[0]))
+            tokens.append(int(output.output.to_host().numpy()[0]))
             if offset < 2:
                 output = model.forward(
-                    [engine.decoder.Request([blocks], len(prefix) + offset, output)], cache
+                    [engine.decoder.Request([blocks], len(prefix) + offset, output.output)], cache
                 )
         return tokens
 
@@ -277,7 +277,7 @@ def test_keeps_greedy(llm: LLM, _baseline: list[int]) -> None:
     assert drafted > 0 and accepted >= drafted / 2
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling and logit controls")
 def test_sampling_finishes(llm: LLM) -> None:
     """Rejection sampling finishes seeded requests drafted together."""
     _ = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=1))

@@ -9,10 +9,10 @@ use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine::{self, COLUMNS, Weights};
 use crate::ops::linear::stream::{Columns, ToDm};
 use crate::ops::linear::{Affine, Bias, Biased};
-use crate::ops::normalization::span::Span;
+use crate::ops::normalization::span::{Selection, Span};
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
-use crate::tensor::live::Live;
+use crate::tensor::live::{Fill, Live};
 use crate::tensor::{axis::Tile, parallel::Chip};
 use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
@@ -450,9 +450,65 @@ where
     }
 }
 
+/// Projects the launch-selected hidden rows onto every vocabulary row.
+///
+/// Unlike [`Greedy`], this retains the full FP32 vocabulary logits for host-side sampling. It is
+/// intentionally a separate head because its output storage scales with vocabulary size.
+#[derive(DeviceSend)]
+pub struct VocabularyScores<Hidden: AxisName, Vocabulary: AxisName, Projection> {
+    pub projection: Projection,
+    shape: PhantomData<(Hidden, Vocabulary)>,
+}
+
+impl<Hidden: AxisName, Vocabulary: AxisName, Projection>
+    VocabularyScores<Hidden, Vocabulary, Projection>
+{
+    pub const fn new(projection: Projection) -> Self {
+        Self {
+            projection,
+            shape: PhantomData,
+        }
+    }
+
+    /// Computes the full FP32 logits of selected rows into the leading output rows.
+    pub(crate) fn read<Capacity: AxisName>(
+        &self,
+        context: &mut Device,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
+        selected: &Selected<Capacity>,
+        scores: &mut HbmTensor<f32, Chip, m![Capacity, Vocabulary]>,
+    ) where
+        Projection: for<'rows, 'output> crate::Op<
+                (
+                    &'rows Spread<Hidden, Span>,
+                    &'output mut HbmTensor<f32, Chip, m![Span, Vocabulary]>,
+                ),
+                Output = (),
+            >,
+    {
+        let chosen = Live::<(), Capacity>::read(&selected.live);
+        let selection = Selection {
+            hidden,
+            rows: &selected.rows,
+        };
+        for index in 0..chosen.count::<Span>() {
+            let tile = chosen.tile::<Span>(index);
+            let rows = selection.fill(&mut *context, tile);
+            let mut span = HbmTensor::<f32, Chip, m![Span, Vocabulary]>::new();
+            crate::Op::forward(&self.projection, &mut *context, (&rows, &mut span));
+            span.view().to_hbm_view(
+                &mut context.tdma,
+                scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
+                    Capacity = { Span::SIZE } #{!} Capacity, Vocabulary
+                ]>(tile.start()),
+            );
+        }
+    }
+}
+
+#[derive(DeviceSend)]
 /// A sequence classifier's score head: one FP32 row of `H` coefficients a label, at most
 /// [`COLUMNS`] labels, whose scores of a row are its dot products with them.
-#[derive(DeviceSend)]
 pub struct Classifier<H: AxisName>(Affine<Weights<H>, Bias>);
 
 impl<H: AxisName> Classifier<H> {

@@ -5,7 +5,7 @@ use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 pub use choice::Either;
-pub use collection::{Stacked, View};
+pub use collection::{LayerRange, Stacked, StackedRange, View};
 pub use each::Each;
 pub use fork::Fork;
 use furiosa_opt_std::prelude::{Device, DeviceSend};

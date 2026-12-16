@@ -15,21 +15,23 @@ use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_std::prelude::*;
 use std::any::Any;
 use std::io;
+use std::sync::Arc;
 
 /// Adapters one call runs at most: a policy, as each adds its update to every adapted projection of
 /// every row whether a row names it or not.
 pub const SLOTS: usize = 2;
 
-/// An adapter a served decoder loaded, its tree's type erased: a call of a decoder of another type
-/// refuses it.
-pub struct Adapter(Box<dyn Any + Send + Sync>);
+/// An immutable loaded adapter with a shared tree, so an accepted call can retain its device data
+/// until completion; a decoder of another type refuses it.
+#[derive(Clone)]
+pub struct Adapter(Arc<dyn Any + Send + Sync>);
 
 /// Loads a PEFT LoRA checkpoint onto a device as an adapter of one decoder type.
 pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter, LoadError>;
 
 impl Adapter {
     pub(super) fn new<A: Send + Sync + 'static>(tree: A) -> Self {
-        Self(Box::new(tree))
+        Self(Arc::new(tree))
     }
 
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
@@ -72,15 +74,21 @@ impl<'a, A> Binding<'a, A> {
     /// the call's are zero.
     pub fn selections<R: AxisName, K: AxisName>(&self) -> [(Vec<i32>, usize); SLOTS] {
         const { assert!((R::SIZE * K::SIZE).is_multiple_of(2)) };
+        const ONE_BF16_BITS: u16 = 0x3f80;
         std::array::from_fn(|slot| {
-            let values: Vec<bf16> = (0..R::SIZE)
-                .flat_map(|row| {
-                    let selected = self.rows.get(row).copied().flatten() == Some(slot);
-                    std::iter::repeat_n(bf16::from_f32(f32::from(u8::from(selected))), K::SIZE)
+            let selected =
+                |element| self.rows.get(element / K::SIZE).copied().flatten() == Some(slot);
+            let words: Vec<i32> = (0..R::SIZE * K::SIZE / 2)
+                .map(|word| {
+                    let first = word * 2;
+                    let low = if selected(first) { ONE_BF16_BITS } else { 0 };
+                    let high = if selected(first + 1) {
+                        ONE_BF16_BITS
+                    } else {
+                        0
+                    };
+                    i32::from(low) | (i32::from(high) << 16)
                 })
-                .collect();
-            let words: Vec<i32> = (values.as_chunks::<2>().0.iter())
-                .map(|[low, high]| i32::from(low.to_bits()) | (i32::from(high.to_bits()) << 16))
                 .collect();
             let capacity = words.len();
             (words, capacity)

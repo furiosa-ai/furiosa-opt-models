@@ -52,7 +52,8 @@ def test_replicas_preserve_tokens(options: "Options") -> None:
 
 
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling and logit controls")
+@pytest.mark.feature("Logprobs and sampling masks")
 @pytest.mark.parametrize(
     "row",
     [INVENTORY.row("Qwen/Qwen3-0.6B")],

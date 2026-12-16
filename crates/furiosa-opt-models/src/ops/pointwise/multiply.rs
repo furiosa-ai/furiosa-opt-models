@@ -5,7 +5,7 @@ use super::{
 };
 use crate::Op;
 use crate::load::Load;
-use crate::ops::normalization::{Chunk, Spread};
+use crate::ops::normalization::{Chunk, FeatureSlices, Spread};
 use crate::ops::vector::Zip;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live, scalar};
@@ -159,6 +159,35 @@ impl<F: M, Chips: M + 'static> Scale<HbmTensor<f32, Chips, F>> {
         }
         // SAFETY: flattening preserves the contiguous element order.
         unsafe { result.reshape() }
+    }
+}
+
+/// Multiply every feature of a live decoder row by one FP32 factor, then round once to BF16.
+impl<'x, W: AxisName, R: AxisName, Chip: M + 'static> Op<&'x Live<Spread<W, R, Chip>, R>>
+    for Scale<HbmTensor<f32, Chip, m![1 # 8]>>
+{
+    type Output = Live<Spread<W, R, Chip>, R>;
+
+    fn forward(&self, device: &mut Device, input: &'x Live<Spread<W, R, Chip>, R>) -> Self::Output {
+        let factor: DmTensor<f32, Chip, m![2], FeatureSlices<W>, m![1 # 8]> =
+            self.0.to_dm(&mut device.tdma);
+        let factor = scalar::register(device, &factor);
+        let value = device
+            .main
+            .begin(input.value().view())
+            .fetch::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .fetch_cast::<f32>()
+            .collect::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, W % ({ Symbol<Chunk<W>> }) / 4], m![W % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor)
+            .vector_widen_concat::<SpreadTime<W, R>, SpreadPacket<W>>()
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .commit_trim::<m![W % 8]>()
+            .commit();
+        input.with(value)
     }
 }
 

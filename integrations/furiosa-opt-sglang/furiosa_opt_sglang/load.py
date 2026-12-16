@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import JsonValue, TypeAdapter
 
-from furiosa_opt_sglang.platform import CACHE_DTYPES, CacheDtype, Refused
+from furiosa_opt_sglang.platform import CACHE_DTYPES, CacheDtype, Refused, Speculations
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -24,11 +24,17 @@ if TYPE_CHECKING:
 
 
 def options(
-    model_config: ModelConfig, tensor: int, dtype: CacheDtype, *, deterministic: bool
+    model_config: ModelConfig,
+    tensor: int,
+    dtype: CacheDtype,
+    *,
+    deterministic: bool,
+    checkpoint: engine.Checkpoint | None = None,
+    prefer_logits: bool = True,
 ) -> engine.LoadOptions:
-    """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
-    cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
-    model when SGLang pools the hidden rows of a causal checkpoint."""
+    """The engine's options of `model_config`'s checkpoint: on `tensor` chips, with SGLang's cache
+    dtype and batch invariance, as its base model for pooling, and with logits when this checkpoint
+    registers that output for host-side Rust sampling."""
     from sglang.srt.configs.model_config import is_generation_model
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
@@ -46,6 +52,16 @@ def options(
         if base is None:
             raise ValueError(f"{hf_config.architectures} has no base model to embed with")
         loads = loads.architecture(base)
+    elif model_config.is_generation and checkpoint is not None and prefer_logits:
+        # Keep a token-output root when this implementation has no logits variant; config-only
+        # preflight and the actual load make the same choice.
+        candidate = loads.output(engine.decoder.Output.LOGITS)
+        try:
+            candidate.parse(checkpoint)
+        except (NotImplementedError, ValueError):
+            pass
+        else:
+            loads = candidate
     return loads
 
 
@@ -54,7 +70,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     options the platform checked at startup: its causal model to generate with, or its base model
     when SGLang pools hidden rows."""
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+    from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_server_args
 
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
@@ -80,7 +96,14 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
     try:
-        loads = options(model_config, tensor, dtype, deterministic=deterministic)
+        loads = options(
+            model_config,
+            tensor,
+            dtype,
+            deterministic=deterministic,
+            checkpoint=checkpoint.mapped(),
+            prefer_logits=Speculations.parse(get_server_args()) is None,
+        )
         loads.parse(checkpoint.mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None

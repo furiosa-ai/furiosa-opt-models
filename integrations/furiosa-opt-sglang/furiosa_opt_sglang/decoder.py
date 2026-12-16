@@ -70,24 +70,22 @@ class Decoder:
     ) -> Decoder:
         """`checkpoint` loaded with `options` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses a decoder whose calls return scores or whose cache is not one paged full-history
-        group."""
+        Refuses a decoder whose calls return unsupported values or whose cache is not one paged
+        full-history group."""
         mapped = checkpoint.mapped()
         copy = mapped.read() if backup else None
         loaded = options.load(mapped if copy is None else copy, device)
         match loaded:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
+            case engine.Decoder(
+                output=engine.decoder.Output.TOKENS
+                | engine.decoder.Output.LOGITS
+                | engine.decoder.Output.HIDDEN
+            ):
                 pass
             case _:
                 raise NotImplementedError(f"{type(loaded).__name__} is no served decoder")
-        match loaded.cache.groups:
-            case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
-                pool = loaded.cache.pools[group.pool]
-                return cls(
-                    loaded, copy, checkpoint, options, device, vocabulary, pool, group.layers
-                )
-            case _:
-                raise NotImplementedError("the plugin pages only one full-history attention group")
+        pool, layers = loaded.cache.single_full_history_paged()
+        return cls(loaded, copy, checkpoint, options, device, vocabulary, pool, layers)
 
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options: the
@@ -105,5 +103,9 @@ class Decoder:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
         their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
         decoders = (self, *others)
-        page = sum(decoder.pool.bytes * len(decoder.layers) for decoder in decoders)
-        return min(max(0, memory) // page, *(2**31 // decoder.pool.bytes for decoder in decoders))
+        caches = []
+        for decoder in decoders:
+            if decoder.model is None:
+                raise RuntimeError(RELEASED)
+            caches.append(decoder.model.cache)
+        return caches[0].max_blocks_for_budget(max(0, memory), caches[1:])

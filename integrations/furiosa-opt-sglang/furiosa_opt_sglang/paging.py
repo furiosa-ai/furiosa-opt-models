@@ -70,7 +70,7 @@ def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Ca
 
 @final
 class Requests(ReqToTokenPool):
-    """SGLang's request rows; releasing a row drops the token a greedy step left for its next step.
+    """SGLang's request rows; releasing a row drops the token a sampled step left for its next step.
 
     A released row's request runs no further step from that row, so its token has no reader."""
 

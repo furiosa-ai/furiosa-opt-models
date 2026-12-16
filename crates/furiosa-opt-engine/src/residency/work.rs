@@ -1,5 +1,6 @@
 //! Shared observation of accepted device work for parameter admission and retirement.
 
+use std::error::Error;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{self, Poll, Wake, Waker};
 use std::{future::Future, panic, pin::Pin};
@@ -11,11 +12,45 @@ pub struct Completion {
     waiters: Arc<Waiters>,
 }
 
-type Running = Pin<Box<dyn Future<Output = Result<(), furiosa_opt_std::Error>> + Send>>;
+type Running = Pin<Box<dyn Future<Output = Result<(), CompletionError>> + Send>>;
 
 enum Work {
     Running(Running),
-    Ended(Result<(), String>),
+    Ended(Result<(), CompletionError>),
+}
+
+/// A cloneable completion failure that preserves the device error as its source.
+#[derive(Clone, Debug)]
+pub struct CompletionError(Arc<dyn Error + Send + Sync>);
+
+impl CompletionError {
+    fn new(error: impl Error + Send + Sync + 'static) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl std::fmt::Display for CompletionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0)
+    }
+}
+
+impl Error for CompletionError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+impl From<furiosa_opt_std::Error> for CompletionError {
+    fn from(error: furiosa_opt_std::Error) -> Self {
+        Self::new(error)
+    }
+}
+
+impl From<std::io::Error> for CompletionError {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(error)
+    }
 }
 
 /// The tasks waiting for one piece of work, woken together whenever the work may have moved on.
@@ -23,9 +58,68 @@ enum Work {
 struct Waiters(Mutex<Vec<Waker>>);
 
 impl Completion {
+    /// A terminal failure to join with work accepted before a later submission was refused.
+    pub(crate) fn failed(error: impl Into<CompletionError>) -> Self {
+        let error = error.into();
+        Self::from_future(async move { Err(error) })
+    }
+
     /// Track accepted work. Dropping a waiter does not cancel the submitted device work.
     pub fn new(
         work: impl Future<Output = Result<(), furiosa_opt_std::Error>> + Send + 'static,
+    ) -> Self {
+        Self::from_future(async move { work.await.map_err(CompletionError::from) })
+    }
+
+    /// Join accepted work. Every completion is observed before this one ends, even if one fails.
+    pub fn join(completions: Vec<Self>) -> Self {
+        Self::from_future(async move {
+            let count = completions.len();
+            let mut completions: Vec<_> = completions.into_iter().map(Some).collect();
+            let mut results = vec![None; count];
+            std::future::poll_fn(move |context| {
+                let mut pending = false;
+                for index in 0..count {
+                    if results[index].is_some() {
+                        continue;
+                    }
+                    let result = completions[index]
+                        .as_ref()
+                        .expect("unfinished completion is retained")
+                        .poll(context);
+                    match result {
+                        Poll::Ready(result) => {
+                            completions[index] = None;
+                            results[index] = Some(result);
+                        }
+                        Poll::Pending => pending = true,
+                    }
+                }
+                if pending {
+                    return Poll::Pending;
+                }
+                let failure = results
+                    .iter()
+                    .filter_map(Option::as_ref)
+                    .find_map(|result| result.as_ref().err())
+                    .cloned();
+                Poll::Ready(failure.map_or(Ok(()), Err))
+            })
+            .await
+        })
+    }
+
+    /// Keep `lease` alive until this completion ends, including after failure.
+    pub fn retain<T: Send + 'static>(self, lease: T) -> Self {
+        Self::from_future(async move {
+            let result = self.ended().await;
+            drop(lease);
+            result
+        })
+    }
+
+    fn from_future(
+        work: impl Future<Output = Result<(), CompletionError>> + Send + 'static,
     ) -> Self {
         Self {
             work: Mutex::new(Work::Running(Box::pin(work))),
@@ -35,24 +129,24 @@ impl Completion {
 
     /// Resolves with the work's result once it ended. A device-task panic is retained as a
     /// failure too, so cleanup never polls that terminal runtime future a second time.
-    pub fn ended(&self) -> impl Future<Output = Result<(), String>> + Send + '_ {
+    pub fn ended(&self) -> impl Future<Output = Result<(), CompletionError>> + Send + '_ {
         std::future::poll_fn(|context| self.poll(context))
     }
 
     /// Blocks this thread until the work ends; the device runtime's worker wakes it.
-    pub fn wait(&self) -> Result<(), String> {
+    pub fn wait(&self) -> Result<(), CompletionError> {
         block_on(self.ended())
     }
 
     /// The work's result once it ended, without waiting.
-    pub fn result(&self) -> Option<Result<(), String>> {
+    pub fn result(&self) -> Option<Result<(), CompletionError>> {
         match self.poll(&mut task::Context::from_waker(Waker::noop())) {
             Poll::Ready(ended) => Some(ended),
             Poll::Pending => None,
         }
     }
 
-    fn poll(&self, context: &mut task::Context<'_>) -> Poll<Result<(), String>> {
+    fn poll(&self, context: &mut task::Context<'_>) -> Poll<Result<(), CompletionError>> {
         let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
         if let Work::Running(running) = &mut *work {
             // Register before polling, so a wake during the poll reaches this waiter. A cached
@@ -67,15 +161,18 @@ impl Completion {
                     .poll(&mut task::Context::from_waker(&waker))
             }));
             let polled = match polled {
-                Ok(polled) => polled.map(|result| result.map_err(|error| error.to_string())),
-                Err(payload) => Poll::Ready(Err(format!(
-                    "accepted work panicked: {}",
-                    payload
+                Ok(polled) => polled,
+                Err(payload) => {
+                    let message = payload
                         .downcast_ref::<String>()
                         .map(String::as_str)
                         .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("non-string panic payload")
-                ))),
+                        .unwrap_or("non-string panic payload");
+                    Poll::Ready(Err(std::io::Error::other(format!(
+                        "accepted work panicked: {message}"
+                    ))
+                    .into()))
+                }
             };
             let Poll::Ready(ended) = polled else {
                 return Poll::Pending;
@@ -219,7 +316,7 @@ mod tests {
             signal.store(true, Ordering::Release);
             waker.wake();
         });
-        futures_executor::block_on(async { assert_eq!(work.wait(), Ok(())) });
+        futures_executor::block_on(async { assert!(work.wait().is_ok()) });
         worker.join().unwrap();
     }
 
@@ -251,7 +348,7 @@ mod tests {
         ready.store(true, Ordering::Release);
         wakers.into_iter().next().unwrap().wake();
         for _ in 0..3 {
-            assert_eq!(ended.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+            assert!(ended.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
         }
         for waiter in waiters {
             waiter.join().unwrap();
@@ -265,9 +362,21 @@ mod tests {
             "accepted launch failed",
         ))));
         let first = work.wait().unwrap_err();
-        assert!(first.contains("accepted launch failed"));
-        assert_eq!(work.result(), Some(Err(first.clone())));
-        assert_eq!(futures_executor::block_on(work.ended()), Err(first));
+        assert!(first.to_string().contains("accepted launch failed"));
+        assert!(
+            std::error::Error::source(&first)
+                .is_some_and(|source| source.is::<furiosa_opt_std::Error>())
+        );
+        assert_eq!(
+            work.result().unwrap().unwrap_err().to_string(),
+            first.to_string()
+        );
+        assert_eq!(
+            futures_executor::block_on(work.ended())
+                .unwrap_err()
+                .to_string(),
+            first.to_string()
+        );
     }
 
     /// Cancelling a request's waiter leaves the accepted launch observable by eviction.
@@ -288,7 +397,7 @@ mod tests {
             assert!(waiter.as_mut().poll(&mut context).is_pending());
         }
         ready.store(true, Ordering::Release);
-        assert_eq!(work.wait(), Ok(()));
+        assert!(work.wait().is_ok());
     }
 
     /// Keeping the completion's cached result must not retain the executor of a finished waiter.
@@ -322,10 +431,13 @@ mod tests {
         }));
         let failure = work.wait().unwrap_err();
         assert_eq!(
-            failure,
+            failure.to_string(),
             "accepted work panicked: controlled device-task panic"
         );
-        assert_eq!(work.result(), Some(Err(failure.clone())));
-        assert_eq!(work.wait(), Err(failure));
+        assert_eq!(
+            work.result().unwrap().unwrap_err().to_string(),
+            failure.to_string()
+        );
+        assert_eq!(work.wait().unwrap_err().to_string(), failure.to_string());
     }
 }

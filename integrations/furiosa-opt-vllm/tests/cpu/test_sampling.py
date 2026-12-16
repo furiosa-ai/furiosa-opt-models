@@ -20,11 +20,69 @@ from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.generation import greedy, report, sample
 from furiosa_opt_vllm.runner import Logits, Runner
 from furiosa_opt_vllm.selection import Sampling, Speculation, accepted, choose
+
+
+def test_rust_sampler_numpy_boundary() -> None:
+    """Logits and packed masks require contiguous arrays with their declared element types."""
+    sampler = engine.serving.LogitsSampler("numpy-boundary", 0, [], temperature=0)
+    logits = np.array([0.0, 1.0], dtype=np.float32)
+    assert engine.serving.sample_batch([sampler], [logits])[0] == [1]
+    assert engine.serving.sample_batch(
+        [sampler],
+        [np.zeros(16, dtype=np.float32)],
+        allowed_token_masks=np.array([[0b00000010, 0]], dtype=np.uint8),
+    )[0] == [1]
+
+    with pytest.raises(ValueError, match="contiguous"):
+        engine.serving.sample_batch(
+            [sampler], [np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float32)[::2]]
+        )
+    with pytest.raises(TypeError):
+        engine.serving.sample_batch([sampler], [np.array([0.0, 1.0], dtype=np.float64)])
+    with pytest.raises(ValueError, match="contiguous"):
+        engine.serving.sample_batch(
+            [sampler],
+            [np.zeros(16, dtype=np.float32)],
+            allowed_token_masks=np.array([[0b10, 0, 0b10, 0]], dtype=np.uint8)[:, ::2],
+        )
+    with pytest.raises(TypeError):
+        engine.serving.sample_batch(
+            [sampler],
+            [np.zeros(16, dtype=np.float32)],
+            allowed_token_masks=np.array([[0b10, 0]], dtype=np.int8),
+        )
+
+
+def test_rust_sampler_snapshot_rebuilds_retained_history() -> None:
+    """Rollback snapshots stay compact and restore penalty history from retained output tokens."""
+    sampler = engine.serving.LogitsSampler(
+        "sampler-snapshot",
+        0,
+        [],
+        [0],
+        temperature=0,
+        frequency_penalty=2,
+    )
+    snapshots = engine.serving.sample_batch(
+        [sampler], [np.array([10.0, 9.0], dtype=np.float32)], snapshots=True
+    )[1]
+    assert snapshots is not None
+
+    assert engine.serving.sample_batch([sampler], [np.array([10.0, 9.0], dtype=np.float32)])[0] == [
+        1
+    ]
+    restored = snapshots[0].restore([0])
+    assert engine.serving.sample_batch([restored], [np.array([10.0, 9.0], dtype=np.float32)])[
+        0
+    ] == [1]
+    with pytest.raises(ValueError, match="expects 1 generated tokens"):
+        _ = snapshots[0].restore([])
 
 
 @pytest.mark.parametrize(

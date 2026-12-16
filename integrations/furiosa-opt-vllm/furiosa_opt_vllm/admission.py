@@ -23,8 +23,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, final
 
 import torch
-from typing_extensions import override
 from vllm import envs
+
+from furiosa_opt_engine._admission import OptionRefused
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -60,18 +61,8 @@ CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
 
 
 @final
-class Refused(ValueError):
-    """A server option the plugin cannot honor, and the requirement it violates."""
-
-    # A plain exception: context managers and pickling set and read exception attributes.
-    def __init__(self, option: str, requirement: str) -> None:
-        super().__init__(option, requirement)
-        self.option = option
-        self.requirement = requirement
-
-    @override
-    def __str__(self) -> str:
-        return f"furiosa-opt-vllm {self.requirement}"
+class Refused(OptionRefused):
+    framework = "furiosa-opt-vllm"
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,19 +580,46 @@ def options(config: VllmConfig) -> engine.LoadOptions:
 
 
 def verify_checkpoint(
-    model: ModelConfig, load: LoadConfig, option: str, options: engine.LoadOptions
-) -> None:
+    model: ModelConfig,
+    load: LoadConfig,
+    option: str,
+    options: engine.LoadOptions,
+    *,
+    prefer_logits: bool = False,
+) -> bool:
     """Refuse under `option` the checkpoint of `model`, where `load` finds it, if the engine cannot
     load it with `options`: an architecture the engine does not serve, a configuration that no
-    listed model matches, or a choice of `options` its model refuses. The config alone decides
-    first, so a refused checkpoint downloads no weight."""
+    listed model matches, or a choice of `options` its model refuses. Prefer a logits root when it
+    is registered for the checkpoint. The config alone decides first, so a refused checkpoint
+    downloads no weight. Return whether a logits root was selected."""
     from furiosa_opt_vllm import checkpoint
 
     try:
-        options.parse(checkpoint.configured(model, load.download_dir))
-        options.parse(checkpoint.located(model, load.download_dir).mapped())
+        configured = checkpoint.configured(model, load.download_dir)
+        options.parse(configured)
+        located = checkpoint.located(model, load.download_dir).mapped()
+        selected, logits = output_options(options, configured, prefer_logits)
+        selected.parse(located)
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
+    return logits
+
+
+def output_options(
+    options: engine.LoadOptions, checkpoint: engine.Checkpoint, prefer_logits: bool
+) -> tuple[engine.LoadOptions, bool]:
+    """Select the checkpoint's logits root when preferred and registered; otherwise keep its
+    default output root."""
+    if not prefer_logits:
+        return options, False
+    import furiosa_opt_engine as engine
+
+    candidate = options.output(engine.decoder.Output.LOGITS)
+    try:
+        candidate.parse(checkpoint)
+    except (NotImplementedError, ValueError):
+        return options, False
+    return candidate, True
 
 
 def adapters(config: VllmConfig) -> None:

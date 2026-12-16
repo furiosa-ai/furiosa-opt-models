@@ -7,8 +7,11 @@ use std::marker::PhantomData;
 pub type Chip = m![1];
 
 /// Chip coordinates shared by the tensors of a composition.
-pub trait Parallelism {
-    type Chip: M + Send;
+pub trait Parallelism: 'static {
+    /// Number of chips in the placement.
+    const CHIPS: usize = <Self::Chip as M>::SIZE;
+
+    type Chip: M + Send + 'static;
     type Local<W: AxisName>: AxisName;
 }
 

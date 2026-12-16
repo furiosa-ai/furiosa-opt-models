@@ -42,7 +42,7 @@ struct Places {
     stored: Stored,
     attended: super::Attended<S>,
 }
-type FinalNorm = super::FinalNorm<S>;
+type FinalNorm = super::FinalNorm<super::Norm<S>>;
 #[derive(Clone, Copy)]
 struct Launched<'c, 'a> {
     call: super::Launched<'c, 'a, S>,

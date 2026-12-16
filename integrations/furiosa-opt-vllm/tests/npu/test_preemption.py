@@ -143,7 +143,8 @@ def test_rejects_errors(late: bool) -> None:
 
 
 @RUNNERS
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling and logit controls")
+@pytest.mark.feature("Logprobs and sampling masks")
 def test_keeps_preempted(
     runner: Literal["0", "1"], prompts: list[list[int]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -161,7 +162,8 @@ def test_keeps_preempted(
 
 
 @RUNNERS
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling and logit controls")
+@pytest.mark.feature("Logprobs and sampling masks")
 def test_keeps_reset(
     runner: Literal["0", "1"], prompts: list[list[int]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -25,8 +25,8 @@ if TYPE_CHECKING:
 class Pages:
     """A decoder's paged keys and values as the token pool keeps them: blocks of `pool`'s format for
     each of `layers`, a part of each block on every one of `chips` chips, where a token's row holds
-    `heads` keys, then as many values, of `width` elements of `dtype` each, which the engine does
-    not report."""
+    `heads` keys, then as many values, of `width` elements of `dtype` each. `row_stride` is the
+    validated byte size of that key/value row."""
 
     pool: engine.decoder.Pool
     layers: range
@@ -34,6 +34,7 @@ class Pages:
     dtype: torch.dtype
     heads: int
     width: int
+    row_stride: int
 
     @classmethod
     def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
@@ -42,10 +43,10 @@ class Pages:
             raise RuntimeError(RELEASED)
         # PyTorch exposes its named dtypes through an untyped module lookup.
         dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
-        size = decoder.pool.block * 2 * heads * width * dtype.itemsize
-        if size != decoder.pool.bytes:
-            raise ValueError(f"the engine pages {decoder.pool.bytes} bytes a block, SGLang {size}")
-        return cls(decoder.pool, decoder.layers, decoder.model.chips, dtype, heads, width)
+        row_stride = decoder.pool.validate_full_attention_row_stride(heads, width, dtype.itemsize)
+        return cls(
+            decoder.pool, decoder.layers, decoder.model.chips, dtype, heads, width, row_stride
+        )
 
 
 @final
@@ -195,7 +196,7 @@ def copy(
         return torch.frombuffer(host, dtype=torch.uint8)
 
     data = torch.cat([read(window) for window in windows])
-    data = data.reshape(-1, page, 2 * pages.heads * pages.width * dtype.itemsize)
+    data = data.reshape(-1, page, pages.row_stride)
     offsets = indices % page
     if values is not None:
         if values.dtype != dtype or values.shape != (indices.numel(), *shape):

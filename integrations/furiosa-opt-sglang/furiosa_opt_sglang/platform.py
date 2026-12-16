@@ -21,6 +21,8 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
+from furiosa_opt_engine._admission import OptionRefused
+
 if TYPE_CHECKING:
     from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
@@ -271,18 +273,8 @@ class Recurrent(Served):
 
 
 @final
-class Refused(ValueError):
-    """A server option the plugin cannot honor, and the requirement it violates."""
-
-    # A plain exception: context managers and pickling set and read exception attributes.
-    def __init__(self, option: str, requirement: str) -> None:
-        super().__init__(option, requirement)
-        self.option = option
-        self.requirement = requirement
-
-    @override
-    def __str__(self) -> str:
-        return f"furiosa-opt-sglang {self.requirement}"
+class Refused(OptionRefused):
+    framework = "furiosa-opt-sglang"
 
 
 @final
@@ -334,13 +326,16 @@ class Platform(SRTPlatform):
         from furiosa_opt_sglang.load import options
 
         overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
+        configured_checkpoint = configured(server_args.model_path, server_args.revision, overrides)
         try:
             options(
                 model_config,
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
-            ).parse(configured(server_args.model_path, server_args.revision, overrides))
+                checkpoint=configured_checkpoint,
+                prefer_logits=not speculative,
+            ).parse(configured_checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         # SGLang leaves the checkpoint's Transformers config untyped.

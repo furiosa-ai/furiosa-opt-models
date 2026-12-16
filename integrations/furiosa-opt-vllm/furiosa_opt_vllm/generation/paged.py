@@ -1,8 +1,7 @@
-"""Submit a planned call to a paged decoder, whose cache vLLM's block tables address.
+"""Submit a scheduled batch to a paged decoder, whose cache vLLM's block tables address.
 
-A call's rows take their tokens from one operand on the device, except that the last row of a
-decoding run may take the token an uncollected call selects there; a sequence's rows run with the
-adapter of its slot in the runner's list of adapters.
+Scheduled rows take host IDs uploaded inside the Rust batch call, or a token from an uncollected
+submission; a sequence's rows run with the adapter of its slot in the runner's list of adapters.
 """
 
 from __future__ import annotations
@@ -10,83 +9,88 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
-import furiosa_opt_engine as engine
-from furiosa_opt_vllm.batch import operand
+from furiosa_opt_vllm.batch import ScheduledInputRow, ScheduledSequence
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
-    from furiosa_opt_vllm.batch import Call
-    from furiosa_opt_vllm.decoder import Decoder
+    import furiosa_opt_engine as engine
+    from furiosa_opt_vllm.batch import Row
     from furiosa_opt_vllm.runner import Runner
 
-    # A decoder's call: its hidden rows, or a causal model's greedy tokens, each request running
-    # with the adapter of its slot in the list.
     Entry: TypeAlias = Callable[
-        [
-            list[engine.decoder.Request],
-            engine.decoder.Cache,
-            list[engine.decoder.Adapter | None] | None,
-        ],
-        engine.HbmTensor,
+        ...,
+        list[engine.decoder.ScheduledBatchResult],
     ]
 
 
 @dataclass(frozen=True, slots=True)
 class Feed:
-    """What a call's rows take: the device `operand` of the rows the host knows, and each other
-    row's token, in an uncollected call's output at its row there; `every` keeps the rows before
-    such a token. A sequence's rows run with the adapter of its slot in `slots`, or none."""
+    """What a call's rows take: the host token IDs for rows the host knows, and each other
+    row's token, in an uncollected call's output at its row there; `keep_all_rows` keeps every row
+    before such a token. A sequence runs with the adapter of its slot in `slots`, or none."""
 
-    operand: engine.HbmTensor | None
-    fed: Mapping[int, tuple[engine.HbmTensor, int]]
-    every: bool
+    host_token_ids: list[int] | None
+    fed: Mapping[int, tuple[engine.decoder.Submission, int]]
+    keep_all_rows: bool
     slots: Mapping[str, int]
+    vocabulary_size: int
 
 
-def upload(
-    decoder: Decoder, ids: list[int], fed: Mapping[int, tuple[engine.HbmTensor, int]]
-) -> engine.HbmTensor | None:
-    """A call's token IDs on the decoder's device in one copy, none when every row takes a `fed`
-    token instead."""
-    if len(fed) >= len(ids):
-        return None
-    return engine.HostTensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
-
-
-def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine.HbmTensor:
-    """`entry`'s output of `call`'s rows, appended to the runner's cache with one engine request
-    per run of a sequence's rows and one more for a run's device token, each with its sequence's
-    adapter slot."""
+def forward(
+    runner: Runner, entry: Entry, rows: Sequence[Row[str]], feed: Feed
+) -> list[engine.decoder.ScheduledBatchResult]:
+    """Plan and submit scheduled rows with one Rust call, keeping each sequence's adapter slot."""
     cache = runner.cache
     if cache is None:
         raise RuntimeError("initialize_kv_cache must precede paged execution")
     # --8<-- [start:execute]
-    kept = set(call.kept)
-    requests: list[engine.decoder.Request] = []
-    for request in call.requests:
-        run = list(request.rows)
-        blocks = runner.requests[request.sequence].block_ids
-        last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
-        slot = feed.slots.get(request.sequence)
-        # Kept rows end a run, so a run kept from its first row returns every row.
-        keep = engine.decoder.Keep.ALL if run[0] in kept else last
-        # The last row of a decoding request may take its token from the device.
-        tail = feed.fed.get(run[-1])
-        head = run[:-1] if tail is not None else run
-        if head:
-            if feed.operand is None:
+    token_sources: list[engine.HbmTensor | engine.decoder.Submission] = []
+    source_indexes: dict[int, int] = {}
+    for row_index in range(len(rows)):
+        if (fed := feed.fed.get(row_index)) is None:
+            continue
+        selector, _ = fed
+        key = id(selector)
+        if key not in source_indexes:
+            source_indexes[key] = len(token_sources)
+            token_sources.append(selector)
+    host_source = len(token_sources)
+    sequence_indexes: dict[str, int] = {}
+    sequences: list[ScheduledSequence] = []
+    scheduled_rows = []
+    for row_index, row in enumerate(rows):
+        if row.sequence not in sequence_indexes:
+            sequence_indexes[row.sequence] = len(sequences)
+            request = runner.requests[row.sequence]
+            sequences.append(ScheduledSequence(request.block_ids, feed.slots.get(row.sequence)))
+        if (fed := feed.fed.get(row_index)) is not None:
+            selector, token_row = fed
+            source, source_row = source_indexes[id(selector)], token_row
+        else:
+            if feed.host_token_ids is None:
                 raise RuntimeError("rows with known tokens need the uploaded IDs")
-            head_keep = keep if tail is None or feed.every else engine.decoder.Keep.NONE
-            tokens = feed.operand[head[0] : head[-1] + 1]
-            requests.append(
-                engine.decoder.Request(blocks, request.cached, tokens, head_keep, adapter=slot)
+            source, source_row = host_source, row_index
+        scheduled_rows.append(
+            ScheduledInputRow(
+                sequence_indexes[row.sequence],
+                row.position,
+                row.last_in_sequence_chunk,
+                source,
+                source_row,
             )
-        if tail is not None:
-            selector, index = tail
-            token = selector[index : index + 1]
-            cached = request.cached + len(head)
-            requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
+        )
     adapters = runner.adapters.slots if runner.adapters is not None else None
-    return entry(requests, cache, adapters)
+    outputs = entry(
+        token_sources=token_sources,
+        scheduled_rows=scheduled_rows,
+        sequence_inputs=sequences,
+        keep_all_rows=feed.keep_all_rows,
+        cache=cache,
+        host_token_ids=feed.host_token_ids,
+        vocabulary_size=feed.vocabulary_size,
+        adapters=adapters,
+    )
+    runner.retain_many([output.submission for output in outputs])
+    return outputs
     # --8<-- [end:execute]

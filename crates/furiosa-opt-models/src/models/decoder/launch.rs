@@ -9,7 +9,9 @@
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
 use crate::load::Named;
-use crate::models::decoder::attention::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
+use crate::models::decoder::attention::qwen3::{
+    CatalogBody, LmHead, LogitsHead, QueryHeads, tiles,
+};
 use crate::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
 };
@@ -31,7 +33,9 @@ use crate::specialize::attention::Decode;
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HbmBuffer;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -93,6 +97,10 @@ pub type Ids<S> = embedding::Ids<Capacity<S>>;
 /// A launch's next tokens, one I32 for each selected row in order; rows past them are unspecified.
 pub type Tokens<S> = HbmTensor<i32, Chip, m![{ Symbol<Capacity<S>> }]>;
 
+/// A launch's full FP32 vocabulary logits, one row for each selected row in order.
+pub type Logits<S> =
+    HbmTensor<f32, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<<S as Geometry>::Vocabulary> }]>;
+
 /// A launch's hidden values, a row for each selected row in order; rows past them are unspecified.
 pub type Values<S> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<Hidden<S>> }]>;
 
@@ -100,8 +108,31 @@ pub type Values<S> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<
 /// are unspecified.
 pub type Scores<S> = HbmTensor<f32, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<Columns> }]>;
 
-/// A launch's input: its token IDs, live count and the operands its preparation reads.
-pub type Input<'a, S> = language::Input<Capacity<S>, Ids<S>, &'a Operands<S>>;
+/// A launch's input: token IDs, live count, cache operands, and stage activations.
+#[derive(DeviceSend)]
+pub struct Input<'a, S: Geometry + Decode + 'static> {
+    pub(crate) tokens: Ids<S>,
+    pub(crate) count: Value<Chip>,
+    pub(crate) cache: &'a Operands<S>,
+    pub(crate) stage_activations: HbmBuffer,
+}
+
+impl<'a, S: Geometry + Decode + 'static> Input<'a, S> {
+    /// Build a token launch with its stage-activation buffer.
+    pub fn new(
+        tokens: Ids<S>,
+        count: Value<Chip>,
+        cache: &'a Operands<S>,
+        stage_activations: HbmBuffer,
+    ) -> Self {
+        Self {
+            tokens,
+            count,
+            cache,
+            stage_activations,
+        }
+    }
+}
 
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
 /// rows it returns; its rows' rotation is gathered in tiles of the size's `Slots`.
@@ -118,7 +149,7 @@ pub type Operands<S> = key_value::Operands<
 >;
 
 /// The rotation of a launch's rows, gathered from the positions' table it loads from the config.
-type Position<S> = SplitHalf<Head, Table<Positions<S>, rotary::Row<Head>>>;
+pub(crate) type Position<S> = SplitHalf<Head, Table<Positions<S>, rotary::Row<Head>>>;
 
 /// The base model over the body `B`, with the rotary table its launches gather their rows'
 /// rotation from.
@@ -130,6 +161,9 @@ pub type Base<S, P> = Over<S, CatalogBody<S, P, bf16, Hbm>, P>;
 
 /// The catalog's causal model of size `S` in form `P`: the base model and the greedy head.
 pub type Model<S, P> = ForCausalLM<S, Base<S, P>, LmHead<S, Hbm>, P>;
+
+/// The catalog's causal model with full logits for host-side sampling.
+pub type LogitsModel<S, P> = ForCausalLM<S, Base<S, P>, LogitsHead<S, Hbm>, P>;
 
 /// The catalog's sequence classifier of size `S` in form `P`: the base model and its score head.
 pub type Classifier<S, P> =

@@ -11,7 +11,9 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
+import furiosa_opt_engine.batch
+
+from . import decoder, llama, minimax_h3, mistral, qwen3, serving, vision_language
 
 __all__ = [
     "Checkpoint",
@@ -30,6 +32,7 @@ __all__ = [
     "minimax_h3",
     "mistral",
     "qwen3",
+    "serving",
     "vision_language",
 ]
 
@@ -101,11 +104,6 @@ class Decoder:
         Rows of one call at most, across its requests.
         """
     @property
-    def prompt_slots(self) -> builtins.int | None:
-        r"""
-        Multi-row requests per call, or None when only the row budget applies.
-        """
-    @property
     def output(self) -> decoder.Output:
         r"""
         What a call returns of each kept row.
@@ -120,19 +118,49 @@ class Decoder:
         requests: typing.Sequence[decoder.Request],
         cache: decoder.Cache,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
-    ) -> HbmTensor:
+    ) -> decoder.Submission:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
         them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-        `[rows, columns]` FP32 scores with the label columns first. They are returned once the
-        device accepted the call; reading them waits for it. A request with an `adapter` runs with
-        that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
+        `[rows, columns]` FP32 scores with the label columns first. The returned `Submission` owns
+        the completion lease for this accepted call; retain it until `read_outputs`,
+        `prune_submissions`, or `wait_submissions` observes completion.
+        A request with an `adapter` runs with that slot of `adapters`, a list of at most
+        `AdapterSpec.SLOTS`.
 
         Raises:
             ValueError: A request breaks a rule of the call, names an empty slot, or a tensor or an
                 adapter lies on another device or belongs to another model.
             NotImplementedError: A request asks for what the model does not serve.
             RuntimeError: The device refuses the call.
+        """
+
+    def forward_scheduled_batch(
+        self,
+        *,
+        token_sources: collections.abc.Sequence[HbmTensor | decoder.Submission],
+        scheduled_rows: collections.abc.Sequence[furiosa_opt_engine.batch.ScheduledInputRow],
+        sequence_inputs: collections.abc.Sequence[furiosa_opt_engine.batch.ScheduledSequence],
+        keep_all_rows: builtins.bool,
+        cache: decoder.Cache,
+        host_token_ids: collections.abc.Sequence[builtins.int] | None = None,
+        vocabulary_size: builtins.int | None = None,
+        token_framing: furiosa_opt_engine.batch.TokenFraming | None = None,
+        adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
+    ) -> builtins.list[decoder.ScheduledBatchResult]:
+        r"""
+        Plan one framework batch, split it by decoder row and prompt-slot limits, and submit all
+        slices in one Python/Rust call. Each scheduled row names a local sequence index, position,
+        chunk-final marker, token-source index and source row. Each sequence input names its cache
+        blocks and adapter slot. Optional host token IDs are validated and uploaded in this call;
+        their source index follows `token_sources`. Optional framing is checked before submission.
+        Each result exposes `submission`, the half-open `input_rows` range and `kept_rows`, whose
+        indexes refer to the original framework batch.
+
+        Raises:
+            ValueError: Framing, scheduled rows, token source or adapter is invalid.
+            NotImplementedError: A row asks for what the model does not serve.
+            RuntimeError: The device refuses a call.
         """
 
 @typing.final
@@ -174,10 +202,10 @@ class Encoder:
     """
     def vision(
         self, images: collections.abc.Sequence[vision_language.Image]
-    ) -> builtins.list[HbmTensor]:
+    ) -> vision_language.Submission:
         r"""
-        The rows of each of `images`, `[patches, width]` BF16 in order, returned once the device
-        accepted the call; reading them waits for it.
+        Submit each image's `[patches, width]` BF16 rows. Keep the returned Submission until
+        `done()` or `wait()` resolves, and keep this Encoder alive through completion.
 
         Raises:
             ValueError: A patch is not of the model's features, a position is outside those the
@@ -187,10 +215,10 @@ class Encoder:
         """
     def audio(
         self, clips: collections.abc.Sequence[vision_language.Audio]
-    ) -> builtins.list[HbmTensor]:
+    ) -> vision_language.Submission:
         r"""
-        The rows of each of `clips`, `[frames, width]` BF16 in order, returned once the device
-        accepted the call; reading them waits for it.
+        Submit each clip's `[frames, width]` BF16 rows. Keep the returned Submission until
+        `done()` or `wait()` resolves, and keep this Encoder alive through completion.
 
         Raises:
             ValueError: A frame is not of the model's samples, or a tensor lies on another device.
@@ -270,6 +298,15 @@ class HbmTensor:
 
         Raises:
             ValueError: The buffer is too small for `shape` and `dtype`.
+        """
+    @staticmethod
+    def from_dlpack(value: builtins.object, device: Device) -> HbmTensor:
+        r"""
+        Copy a host tensor that exports DLPack directly to device memory.
+
+        Raises:
+            ValueError: The tensor is not on the host or its dtype is unsupported.
+            RuntimeError: The transfer fails.
         """
     def wait(self) -> None:
         r"""
@@ -411,9 +448,9 @@ class HostTensor:
 @typing.final
 class LoadOptions:
     r"""
-    A load's architecture, chips, KV cache form, layers, batch invariance, quantization and LoRA
-    adapters: a method returns new options or raises for a choice no model holds, and `parse` and
-    `load` for one its model refuses.
+    A load's architecture, chips, KV cache form, decoder output, layers, batch invariance,
+    quantization and LoRA adapters: a method returns new options or raises for a choice no model
+    holds, and `parse` and `load` for one its model refuses.
     """
     def __new__(cls) -> LoadOptions: ...
     def chips(self, chips: builtins.int) -> LoadOptions:
@@ -429,6 +466,11 @@ class LoadOptions:
 
         Raises:
             ValueError: `dtype` names no tensor dtype.
+        """
+    def output(self, output: decoder.Output) -> LoadOptions:
+        r"""
+        Select decoder output, such as full vocabulary logits for host-side sampling. `parse`
+        checks whether the checkpoint has a registered root for that output.
         """
     def architecture(self, name: builtins.str) -> LoadOptions:
         r"""

@@ -41,7 +41,8 @@ def steps(logprobs: SampleLogprobs | None, vocabulary: int) -> list[torch.Tensor
     return [torch.tensor([step[index].logprob for index in range(vocabulary)]) for step in logprobs]
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling and logit controls")
+@pytest.mark.feature("Logprobs and sampling masks")
 def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> None:
     """Trace replay returns forced tokens with the checkpoint's scores at each trace prefix."""
     # Words that no answer to the question starts with.
@@ -78,7 +79,8 @@ def test_scores_trace(tokenizer: PreTrainedTokenizerBase, prompt: list[int]) -> 
     assert all(torch.allclose(*pair, atol=1e-3) for pair in zip(measured, expected, strict=True))
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling and logit controls")
+@pytest.mark.feature("Logprobs and sampling masks")
 def test_reports_support(prompt: list[int]) -> None:
     """Each sampling mask equals processed support and includes the generated token."""
     with leased_llm(

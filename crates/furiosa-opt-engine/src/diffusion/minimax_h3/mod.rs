@@ -21,6 +21,7 @@ pub(crate) mod text;
 mod video;
 mod weights;
 
+pub use furiosa_opt_models::models::diffusion::minimax_h3::Shifts;
 pub use runtime::{
     AudioOutput, Decoded, Encoded, HostOutput, Input, Output, Pipeline, Prepared, PreparedAudio,
     PreparedStep, PreparedText, PreparedVideo, VideoDecoding,

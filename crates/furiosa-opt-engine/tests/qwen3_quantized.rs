@@ -5,10 +5,11 @@
 #![feature(adt_const_params, unsized_const_params)]
 
 use std::future::IntoFuture;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
+mod common;
+use common::QWEN3_INSTRUCT_PROMPT as QWEN;
+
+use furiosa_opt_engine::decoder::{Cache, Keep};
 use furiosa_opt_engine::{Checkpoint, Load, LoadError, LoadOptions, Quantization};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::Implements;
@@ -22,17 +23,8 @@ use safetensors::Dtype;
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
 
-/// "Instruct: Given a web search query, retrieve relevant passages that answer the query
-/// Query:What is the capital of China?" in Qwen3's tokens.
-const QWEN: [i32; 25] = [
-    641, 1235, 25, 16246, 264, 3482, 2711, 3239, 11, 17179, 9760, 46769, 429, 4226, 279, 3239,
-    11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
-];
-
-/// Qwen3-0.6B's greedy continuation of `QWEN` under either quantization: Transformers' greedy
-/// tokens with every projection restored from torch's codes and scales. At each step the second
-/// token is at most 0.69 times as likely as the first, so only the first is within 5% of it.
-const CONTINUATION: [i32; 8] = [576, 3482, 2711, 3239, 374, 330, 22282, 594];
+/// Transformers' greedy output, stable across BF16 and the tested load-time quantizations.
+const CONTINUATION: [i32; 8] = common::QWEN3_0_6B_CONTINUATION;
 
 /// The FNV-1a 64 digests of layer 0's codes and of its row scales' FP32 bytes under each
 /// granularity, as torch's quantizer of each framework gives them: of the joined query, key and
@@ -71,31 +63,8 @@ type Line<F> = launch::Model<Size, F>;
 type Projection<In, Out> =
     furiosa_opt_models::models::decoder::Projection<form::ChannelScaled, In, Out>;
 
-/// The directory of Qwen3-0.6B's files that `include` matches, fetched into the hub cache once.
-fn snapshot(include: &[&str]) -> PathBuf {
-    let mut command = Command::new("uvx");
-    command.args(["--from", "huggingface-hub", "hf", "download"]);
-    command.args(["Qwen/Qwen3-0.6B", "--revision", REVISION, "--quiet"]);
-    for pattern in include {
-        command.args(["--include", pattern]);
-    }
-    let output = command
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("uvx fetches the test checkpoint");
-    assert!(output.status.success(), "the Qwen3-0.6B download failed");
-    String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
 fn checkpoint() -> Checkpoint {
-    Checkpoint::new(snapshot(&["*.json", "*.safetensors"]), None).unwrap()
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
+    common::hub_checkpoint("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"])
 }
 
 fn device() -> Device {
@@ -128,7 +97,7 @@ where
     W: core::borrow::Borrow<HbmTensor<f8e4m3, m![1], m![Out, In]>>,
     T: core::borrow::Borrow<HbmTensor<f32, m![1], m![Out, 1 # 8]>>,
 {
-    let runtime = runtime();
+    let runtime = common::runtime();
     let codes = runtime
         .block_on(
             projection
@@ -165,36 +134,6 @@ fn joined(parts: [&[u8]; 3]) -> Vec<u8> {
         .flatten()
         .copied()
         .collect()
-}
-
-/// One request a call: the token at `position` appended after the `position` cached ones.
-async fn request(device: &mut Device, token: i32, position: usize) -> Request {
-    let ids = HostBufferSlice::from(&token.to_le_bytes()[..])
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    Request {
-        rows: vec![BLOCKS.to_vec()],
-        cached: position,
-        tokens: Rows::new(&ids, 0..1).unwrap(),
-        keep: Keep::Last,
-        adapter: None,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
-    }
-}
-
-/// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: decoder::HbmTensor) -> i32 {
-    let mut host = [0; 4];
-    tokens
-        .buffer
-        .to_host(&mut device.pdma)
-        .output(&mut host[..])
-        .await
-        .unwrap();
-    i32::from_le_bytes(host)
 }
 
 /// The projection `P` at `name` of layer 0, loaded alone from `quantized`; the names under it
@@ -276,17 +215,24 @@ fn continues_the_prompt_quantized_at_load() {
             .unwrap()
             .decoder()
             .unwrap();
-        runtime().block_on(async {
+        common::runtime().block_on(async {
             let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
-                let request = request(&mut device, input, position).await;
+                let request = common::request_from_i32(
+                    &mut device,
+                    &[input],
+                    vec![BLOCKS.to_vec()],
+                    position,
+                    Keep::Last,
+                )
+                .await;
                 let tokens = model
                     .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
                     .await
                     .unwrap();
-                selected = token(&mut device, tokens).await;
+                selected = common::read_token(&mut device, tokens).await;
                 if position + 1 >= QWEN.len() {
                     continued.push(selected);
                 }
@@ -302,7 +248,10 @@ fn continues_the_prompt_quantized_at_load() {
 #[test]
 fn selects_the_line_of_the_quantization_from_the_config() {
     let directory = tempfile::tempdir().unwrap();
-    let config = std::fs::read(snapshot(&["config.json"]).join("config.json")).unwrap();
+    let config = std::fs::read(
+        common::hub_snapshot("Qwen/Qwen3-0.6B", REVISION, &["config.json"]).join("config.json"),
+    )
+    .unwrap();
     let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
     let declaring = |declared: serde_json::Value| {
         let mut config = config.clone();

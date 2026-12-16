@@ -92,6 +92,7 @@ def reload(module: Module) -> None:
     """Load the checkpoint again, keeping the old host copy until the new weights load."""
     if "weights" in module.asleep:
         raise RuntimeError("resume the weights first")
+    module.drain()
     model, decoder, _ = served(module)
     mapped = decoder.checkpoint.mapped()
     copy = mapped.read() if decoder.copy is not None else None
@@ -111,6 +112,7 @@ def release(module: Module, tags: Collection[str] | None, flush: Callable[[], bo
     # SGLang's configuration bags leave their fields untyped.
     if not cast("bool", get_exec().features.enable_memory_saver):
         return
+    module.drain()
     model, decoder, cache = served(module)
     for tag in reversed(TAGS):
         if (tags and tag not in tags) or tag in module.asleep:

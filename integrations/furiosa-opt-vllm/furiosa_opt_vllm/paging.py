@@ -38,17 +38,23 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
         pool = cache.pools[group.pool]
         match group.kind:
             case engine.decoder.Kind.Paged() if group.window is None:
+                kv_heads = config.get_num_kv_heads(runner.vllm_config.parallel_config)
+                head_size = config.get_head_size()
+                row_stride = pool.validate_full_attention_row_stride(
+                    kv_heads, head_size, dtype.itemsize
+                )
                 spec = FullAttentionSpec(
                     block_size=pool.block,
-                    num_kv_heads=config.get_num_kv_heads(runner.vllm_config.parallel_config),
-                    head_size=config.get_head_size(),
+                    num_kv_heads=kv_heads,
+                    head_size=head_size,
                     dtype=dtype,
                 )
             case _:
                 raise NotImplementedError("the plugin pages only full-history attention groups")
-        if spec.page_size_bytes != pool.bytes:
+        expected_page_bytes = pool.block * row_stride
+        if spec.page_size_bytes != expected_page_bytes:
             raise ValueError(
-                f"the engine pages {pool.bytes} bytes a block, vLLM {spec.page_size_bytes}"
+                f"the engine pages {expected_page_bytes} bytes a block, vLLM {spec.page_size_bytes}"
             )
         specs |= {f"layers.{index}": spec for index in group.layers}
     return specs
@@ -71,14 +77,14 @@ def available(runner: Runner) -> int:
         memory = config.kv_cache_memory_bytes
     else:
         memory -= int(device.capacity * (1 - config.gpu_memory_utilization))
-    # A cache layer addresses its pages by I32 byte offsets.
-    max_blocks = min((2**31) // layer.page_size_bytes for layer in spec.values())
     match model:
-        case Decoder():
-            blocks = min(max(0, memory) // block_bytes, max_blocks)
+        case Decoder(model=loaded) if loaded is not None:
+            blocks = loaded.cache.max_blocks_for_budget(max(0, memory), [])
             return runner.selection.capacity(blocks) * block_bytes
+        case Decoder():
+            raise RuntimeError(RELEASED)
         case Media():
-            return max(0, min(memory, max_blocks * block_bytes))
+            return 0
         case _:
             assert_never(model)
 

@@ -5,11 +5,15 @@ import builtins
 import collections.abc
 import typing
 
+import numpy
+import numpy.typing
+
 import furiosa_opt_engine as engine
 
 __all__ = [
     "Audio",
     "Image",
+    "Submission",
 ]
 
 @typing.final
@@ -47,4 +51,40 @@ class Image:
 
         Raises:
             ValueError: `pixels` are not two-dimensional BF16 rows, one for each position.
+        """
+
+@typing.final
+class Submission:
+    r"""
+    Accepted media encoder work and the output rows it writes.
+    """
+    @property
+    def outputs(self) -> builtins.list[engine.HbmTensor]:
+        r"""
+        One HBM output tensor for each submitted image or clip, in input order.
+        """
+    def done(self) -> builtins.bool:
+        r"""
+        Whether the accepted device work ended, without waiting.
+
+        Raises:
+            RuntimeError: The device work failed.
+        """
+    def wait(self) -> None:
+        r"""
+        Wait until the accepted device work ends.
+
+        Raises:
+            RuntimeError: The device work failed.
+        """
+    def to_host_numpy(self) -> builtins.list[numpy.typing.NDArray[numpy.generic]]:
+        r"""
+        Wait for this call and copy every output to a host NumPy array in one Python/Rust call.
+        """
+    def to_host_bfloat16_bits(self) -> builtins.list[numpy.typing.NDArray[numpy.uint16]]:
+        r"""
+        Wait for this call and return each BF16 output as its lossless uint16 bit pattern.
+
+        Raises:
+            ValueError: An output does not have BF16 dtype.
         """

@@ -256,11 +256,30 @@ impl<D: Scalar> AxisName for Step<D> {
 type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
+/// Packet slots for the transposed layout, padded only when that variant is unreachable.
+#[derive(Clone, Debug)]
+struct PaddedPackets<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for PaddedPackets<In, Out, Rows> {
+    const NAME: Ident = Ident::new("PaddedPackets");
+    const SIZE: usize = {
+        let packets = <Chunked<In, Out> as M>::SIZE.div_ceil(<Packet<Rows> as M>::SIZE);
+        match Contraction::<In, Out>::config().routing {
+            Routing::Transposed => packets,
+            _ => packets.next_power_of_two(),
+        }
+    };
+}
+
 type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
-    m![{ Parts<In, Out> }, { Layout<Rows>::Lanes }, { Chunked<In, Out> } / ({ Packet<Rows> })],
+    m![
+        { Parts<In, Out> },
+        { Layout<Rows>::Lanes },
+        { Chunked<In, Out> } / ({ Packet<Rows> }) # ({ Symbol<PaddedPackets<In, Out, Rows>> })
+    ],
     m![1, { Groups<Rows> }, In % ({ Packet<Rows> })],
 >;
 

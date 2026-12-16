@@ -3,7 +3,7 @@
 //! The owning parameter serializes access and refuses admission when its state requires it;
 //! this gate counts successful admissions and retains their work until eviction takes it.
 
-use super::Completion;
+use super::{Completion, CompletionError};
 use std::sync::Arc;
 
 /// Calls holding a copy, its distinct running readers, and the first observed reader failure.
@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub(super) struct Gate {
     calls: usize,
     readers: Vec<Arc<Completion>>,
-    failure: Option<String>,
+    failure: Option<CompletionError>,
 }
 
 impl Gate {
@@ -68,7 +68,7 @@ impl Gate {
 
     /// Takes running readers and the first failure after admission is closed and calls release.
     /// The caller must retain the copy and wait for every returned reader before freeing it.
-    pub(super) fn take(&mut self) -> (Vec<Arc<Completion>>, Option<String>) {
+    pub(super) fn take(&mut self) -> (Vec<Arc<Completion>>, Option<CompletionError>) {
         assert!(
             !self.held(),
             "cannot take readers while calls hold the copy"
@@ -194,11 +194,14 @@ mod tests {
     fn keeps_the_first_failure_until_taken() {
         let mut gate = Gate::default();
         let first = failed("the first launch failed");
-        let first_error = first.result().unwrap().unwrap_err();
+        let first_error = first.result().unwrap().unwrap_err().to_string();
         let weak = Arc::downgrade(&first);
         gate.admit();
         gate.release(&[first]);
-        assert!(weak.upgrade().is_none(), "only the failure string remains");
+        assert!(
+            weak.upgrade().is_none(),
+            "the completion object is released"
+        );
         for _ in 0..1000 {
             gate.admit();
             gate.release(&[
@@ -211,16 +214,16 @@ mod tests {
         gate.admit();
         gate.release(std::slice::from_ref(&running));
         let (kept, failure) = gate.take();
-        assert_eq!(failure, Some(first_error));
+        assert_eq!(failure.unwrap().to_string(), first_error);
         assert_eq!(kept.len(), 1);
         assert!(Arc::ptr_eq(&kept[0], &running));
         assert!(gate.take().1.is_none(), "eviction takes the failure once");
 
         let next = failed("a new copy's launch failed");
-        let next_error = next.result().unwrap().unwrap_err();
+        let next_error = next.result().unwrap().unwrap_err().to_string();
         gate.admit();
         gate.release(&[next]);
-        assert_eq!(gate.take().1, Some(next_error));
+        assert_eq!(gate.take().1.unwrap().to_string(), next_error);
     }
 
     #[test]
@@ -246,7 +249,7 @@ mod tests {
 
         let (kept, failure) = gate.take();
         assert!(kept.is_empty());
-        assert!(failure.unwrap().contains("late launch failure"));
+        assert!(failure.unwrap().to_string().contains("late launch failure"));
     }
 
     #[test]
