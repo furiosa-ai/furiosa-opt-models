@@ -81,7 +81,9 @@ def register() -> None:
     # SGLang has no speech-generation route; its TokenizerManager remains the request transport.
     from sglang.srt.entrypoints import http_server
 
-    if not any(route.path == "/v1/audio/speech" for route in http_server.app.routes):
+    if not any(
+        getattr(route, "path", None) == "/v1/audio/speech" for route in http_server.app.routes
+    ):
         http_server.app.add_api_route(
             "/v1/audio/speech",
             speech,

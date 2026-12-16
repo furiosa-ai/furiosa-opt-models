@@ -231,6 +231,7 @@ impl Decoder for CodePredictor {
 
     fn limits(&self, tiling: Tiling) -> Limits {
         let mut limits = <Base as Decoder>::limits(&self.model.model, tiling);
+        limits.rows = limits.rows.min(ProjectionRows::SIZE);
         limits.adapters = 0;
         limits.overrides = Text::SIZE;
         limits
@@ -596,6 +597,8 @@ impl Decoder for Speaking {
 
     fn limits(&self, tiling: Tiling) -> Limits {
         let mut limits = self.talker.limits(tiling);
+        // The call writes its rows into this many reserved token-table slots.
+        limits.rows = limits.rows.min(<Talker as Decode>::Rows::SIZE);
         limits.overrides = TalkerHidden::SIZE;
         limits
     }

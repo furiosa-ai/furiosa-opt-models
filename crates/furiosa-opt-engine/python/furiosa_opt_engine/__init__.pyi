@@ -497,7 +497,6 @@ class LoadOptions:
             RuntimeError: The device fails.
         """
 
-@typing_extensions.disjoint_base
 class NoMediaEncoderError(builtins.NotImplementedError):
     r"""
     The checkpoint has no component that can load as a media encoder.

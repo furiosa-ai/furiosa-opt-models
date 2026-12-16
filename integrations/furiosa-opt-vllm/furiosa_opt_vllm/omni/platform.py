@@ -20,6 +20,10 @@ class Platform(OmniPlatform, CpuPlatform):
     @classmethod
     @override
     def get_omni_ar_worker_cls(cls) -> str:
+        # Omni builds worker configs in subprocesses, while its API input processor uses vLLM's
+        # platform here. This worker draws from scores on the host, so publish that capability
+        # when it is selected, before the API validates its sampling parameters.
+        FuriosaPlatform.host_sampled = True
         return "furiosa_opt_vllm.omni.talker.Worker"
 
     @classmethod

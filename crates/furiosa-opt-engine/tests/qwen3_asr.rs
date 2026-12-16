@@ -401,18 +401,40 @@ fn transcribes_the_clip_from_its_mel_frames() {
         let cache = Cache::new(&device, &model.limits().cache, pages).unwrap();
         let (mut selected, mut transcript) = (0, Vec::new());
         let row = width * 2;
-        for position in 0..prompt.len() + continuation.len() - 1 {
-            let input = prompt.get(position).copied().unwrap_or(selected);
-            let ids = upload(&mut device, &input.to_le_bytes()).await;
-            let overrides = match position.checked_sub(first) {
-                Some(at) if at < count => vec![(0, rows.alias(at * row..(at + 1) * row).unwrap())],
-                _ => Vec::new(),
+        let mut position = 0;
+        while position < prompt.len() + continuation.len() - 1 {
+            // Prefill at the advertised capacity: the audio span crosses its first chunk.
+            let end = if position < prompt.len() {
+                (position + model.limits().rows).min(prompt.len())
+            } else {
+                position + 1
+            };
+            let input = if position < prompt.len() {
+                prompt[position..end].to_vec()
+            } else {
+                vec![selected]
+            };
+            let ids: Vec<u8> = input.iter().flat_map(|token| token.to_le_bytes()).collect();
+            let ids = upload(&mut device, &ids).await;
+            let (start, stop) = (position.max(first), end.min(first + count));
+            let overrides = if start < stop {
+                vec![(
+                    start - position,
+                    rows.alias((start - first) * row..(stop - first) * row)
+                        .unwrap(),
+                )]
+            } else {
+                Vec::new()
             };
             let request = Request {
                 rows: vec![blocks.clone()],
                 cached: position,
-                tokens: Rows::new(&ids, 0..1).unwrap(),
-                keep: Keep::Last,
+                tokens: Rows::new(&ids, 0..end - position).unwrap(),
+                keep: if end >= prompt.len() {
+                    Keep::Last
+                } else {
+                    Keep::None
+                },
                 adapter: None,
                 positions: None,
                 mask: None,
@@ -422,10 +444,11 @@ fn transcribes_the_clip_from_its_mel_frames() {
                 .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
                 .await
                 .unwrap();
-            selected = token(&mut device, tokens).await;
-            if position + 1 >= prompt.len() {
+            if end >= prompt.len() {
+                selected = token(&mut device, tokens).await;
                 transcript.push(selected);
             }
+            position = end;
         }
         assert_eq!(transcript, continuation);
     });

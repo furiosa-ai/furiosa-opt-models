@@ -250,6 +250,10 @@ impl<D: Decoder> Decoder for Overriding<D> {
     fn limits(&self, tiling: Tiling) -> Limits {
         let mut limits = self.decoder.limits(tiling);
         limits.overrides = self.width;
+        // A call row names a slot in the unused table suffix, including rows before an override.
+        let bytes = Rows::<bf16, m![1]>::bytes() * self.width;
+        let slots = (self.table.size() / bytes).saturating_sub(self.first);
+        limits.rows = limits.rows.min(slots);
         limits
     }
 

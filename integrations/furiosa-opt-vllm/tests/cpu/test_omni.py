@@ -10,6 +10,29 @@ from furiosa_opt_vllm.omni.components import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
 
 
+@pytest.mark.feature("Speech generation")
+def test_talker_worker_publishes_sampling_support_in_the_api_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selecting the score-sampling talker admits its parameters before any worker starts."""
+    from vllm.sampling_params import SamplingParams
+
+    from furiosa_opt_vllm.admission import Refused
+    from furiosa_opt_vllm.omni.platform import Platform
+    from furiosa_opt_vllm.platform import FuriosaPlatform
+
+    monkeypatch.setattr(FuriosaPlatform, "host_sampled", False)
+    inputs = {"type": "tokens", "prompt_token_ids": [1]}
+    params = SamplingParams(temperature=0.9, top_k=50, repetition_penalty=1.05)
+    with pytest.raises(Refused, match="greedy decoding"):
+        FuriosaPlatform.validate_request(inputs, params)
+
+    assert Platform.get_omni_ar_worker_cls() == "furiosa_opt_vllm.omni.talker.Worker"
+    FuriosaPlatform.validate_request(inputs, params)
+    with pytest.raises(Refused, match="without logprobs"):
+        FuriosaPlatform.validate_request(inputs, SamplingParams(temperature=0.9, logprobs=1))
+
+
 @pytest.fixture
 def remote_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

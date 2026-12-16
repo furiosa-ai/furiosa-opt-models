@@ -18,6 +18,30 @@ pytestmark = pytest.mark.cpu
 
 
 @pytest.mark.feature("Speech generation")
+@pytest.mark.filterwarnings(
+    "ignore:Triton is not supported on current platform, roll back to CPU.:UserWarning"
+)
+def test_speech_route_registers_beside_included_routers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plugin installs its speech endpoint when FastAPI keeps included router records."""
+    from fastapi import APIRouter, FastAPI
+    from sglang.srt.entrypoints import http_server
+
+    from furiosa_opt_sglang.hooks import register
+
+    app = FastAPI()
+    router = APIRouter()
+    router.add_api_route("/existing", lambda: None)
+    app.include_router(router)
+    monkeypatch.setattr(http_server, "app", app)
+
+    register()
+
+    routes = [route for route in app.routes if getattr(route, "path", None) == "/v1/audio/speech"]
+    assert len(routes) == 1
+    assert routes[0].endpoint is speech
+
+
+@pytest.mark.feature("Speech generation")
 def test_speech_route_refuses_non_tts_model_before_config_access() -> None:
     """A speech request on ASR gets a client error instead of a talker-config server error."""
     config = SimpleNamespace(architectures=["Qwen3ASRForConditionalGeneration"])
