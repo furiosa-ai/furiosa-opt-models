@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping as PyMapping
 from typing import TYPE_CHECKING
 
+from .. import mapping as mp
 from .terms import Index
 
 if TYPE_CHECKING:
+    from ...machine.chip import Chip
     from .layout import Tensor
     from .tree import Each, Run, Step
 
@@ -18,6 +20,7 @@ __all__ = [
     "rewrite_tile_steps",
     "run_lhs_args",
     "tile_axis_keys",
+    "tile_tensor_error",
 ]
 
 
@@ -182,3 +185,59 @@ def tile_axis_keys(each: Each, layouts: PyMapping[str, Tensor] | None = None) ->
     """Returns lowercase axis keys (logical axis, count name, resolved tile axis) for `each`."""
     sym = resolve_tile_axis(each, layouts)
     return frozenset({each.axis.lower(), each.count.lower(), sym.lower()})
+
+
+def tile_tensor_error(
+    tensor: Tensor,
+    tile_ax: str,
+    chip: Chip,
+    bounds: PyMapping[str, int] | None = None,
+    *,
+    trf_half: bool = False,
+) -> str | None:
+    """Checks mapping divisibility, padding bounds, 64B flit alignment, and SRAM limits."""
+    from .layout import DmTensor, TrfTensor, VrfTensor
+
+    def valid_map(node: mp.Mapping) -> bool:
+        match node:
+            case mp.Pair(left=l, right=r):
+                return valid_map(l) and valid_map(r)
+            case mp.Stride(inner=inn, stride=k) if tile_ax in inn.axes():
+                sz = inn.allocated(bounds)
+                return valid_map(inn) and sz >= k and sz % k == 0
+            case mp.Modulo(inner=inn, modulo=k) if tile_ax in inn.axes():
+                sz = inn.allocated(bounds)
+                return valid_map(inn) and sz >= k and sz % k == 0
+            case mp.Padding(inner=inn, padding=p) if tile_ax in inn.axes():
+                return valid_map(inn) and inn.allocated(bounds) <= p
+            case mp.UnaryMapping(inner=inn):
+                return valid_map(inn)
+            case _:
+                return True
+
+    if any(not valid_map(m) for _, m in tensor.fields()):
+        return f"{tensor.name} violates Stride/Modulo/Padding on {tile_ax}"
+    sram, flit = chip.cluster.pe.sram, chip.cluster.pe.instruction_size
+    cl_slices = chip.cluster.pes * chip.cluster.pe.slices
+    if isinstance(tensor, DmTensor | TrfTensor | VrfTensor):
+        if tensor.cluster.allocated(bounds) > chip.clusters:
+            return f"{tensor.name} clusters > {chip.clusters}"
+        if tensor.slice.allocated(bounds) > cl_slices:
+            return f"{tensor.name} slices > {cl_slices}"
+    if isinstance(tensor, TrfTensor):
+        cap = sram.trf // 2 if trf_half else sram.trf
+        if tensor.slice_size(bounds) > cap:
+            return f"{tensor.name} TRF {tensor.slice_size(bounds)} > {cap}"
+        if tensor.scalar.byte_size(tensor.element.allocated(bounds)) % flit != 0:
+            return f"{tensor.name} TRF element not {flit}B flit-aligned"
+    elif isinstance(tensor, VrfTensor):
+        sz = tensor.slice_size(bounds)
+        if sz <= 0 or sz > sram.vrf_usable or sz % flit != 0:
+            return f"{tensor.name} VRF {sz} invalid"
+    elif isinstance(tensor, DmTensor):
+        sz = tensor.slice_size(bounds)
+        if sz > sram.dm or tensor.per_chip_size(bounds) > chip.dm:
+            return f"{tensor.name} DM exceeds chip capacity"
+        if tensor.name.endswith(("_scale", "_scales")) and (sz <= 0 or sz % flit != 0):
+            return f"{tensor.name} scale {sz} not {flit}B flit-aligned"
+    return None

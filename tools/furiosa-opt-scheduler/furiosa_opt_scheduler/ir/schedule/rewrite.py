@@ -34,8 +34,8 @@ from .rules import (
     Tile,
     Violation,
 )
-from .terms import Index, IteratorKind
-from .tile import rewrite_tile_steps
+from .terms import Index, IteratorKind, OpKind
+from .tile import rewrite_tile_steps, tile_tensor_error
 from .tree import Each, Run, ScheduleIr, Step
 
 __all__ = [
@@ -92,11 +92,24 @@ def apply(
                 else t.rescale(hit[1], hit[0], fac)
                 for t in ir.tensors
             )
+            trf_in = frozenset(
+                o.name
+                for r in flat_runs(ir.body)
+                if r.op_kind is OpKind.CONTRACT
+                for o in r.operands
+            )
+            t_bounds = {**(bounds or {}), hit[1]: fac}
             bad = next(
                 (
-                    v
+                    Violation("Tile", msg)
                     for orig_t, nt in zip(ir.tensors, tensors, strict=True)
-                    if nt != orig_t and (v := rw.check_capacity(nt, "Tile", target, bounds))
+                    if nt != orig_t
+                    and target is not None
+                    and (
+                        msg := tile_tensor_error(
+                            nt, hit[1], target.chip, t_bounds, trf_half=nt.name in trf_in
+                        )
+                    )
                 ),
                 None,
             )

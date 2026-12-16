@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from furiosa_opt_scheduler import cost, search
 from furiosa_opt_scheduler.ir import visa, work
-from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
+from furiosa_opt_scheduler.ir.mapping import (
+    Broadcast,
+    Modulo,
+    Padding,
+    Pair,
+    Scalar,
+    Stride,
+    Symbol,
+)
 from furiosa_opt_scheduler.ir.schedule import (
     Branch,
     CrossoverReason,
@@ -20,10 +28,12 @@ from furiosa_opt_scheduler.ir.schedule import (
     TdmaMethod,
     Tu,
     bridge,
+    rewrite,
     ssa,
     unquote_ssa,
 )
 from furiosa_opt_scheduler.ir.schedule import layout as ly
+from furiosa_opt_scheduler.ir.schedule import lower as lw
 from furiosa_opt_scheduler.ir.visa.schema import (
     RawFor,
     RawForBound,
@@ -39,7 +49,7 @@ from furiosa_opt_scheduler.ir.visa.schema import (
 )
 from furiosa_opt_scheduler.ir.visa.walk import WalkState
 from furiosa_opt_scheduler.machine import Duration, Machine, MemoryContention
-from furiosa_opt_scheduler.result import Ok
+from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search import program as pg
 from furiosa_opt_scheduler.search.program import footprint, tiling
 from furiosa_opt_scheduler.search.space import switch
@@ -222,8 +232,8 @@ def test_tile_load_store_can_rescale_and_respects_stride_divisor() -> None:
         scalar=BF16,
         chip=ONE,
         cluster=TWO,
-        slice=Pair(left=Stride(inner=h, stride=128), right=Stride(inner=r, stride=8)),
-        element=Pair(left=Modulo(inner=r, modulo=8), right=Modulo(inner=h, modulo=128)),
+        slice=Pair(left=Stride(inner=h, stride=128), right=Modulo(inner=r, modulo=8)),
+        element=Pair(left=Stride(inner=r, stride=8), right=Modulo(inner=h, modulo=128)),
     )
     out_hbm = hidden_hbm("out_hbm", cap=256, hidden=4096)
     pos = (Index(var="t"),)
@@ -497,3 +507,260 @@ def test_walk_collapses_sibling_runtime_for_arms_and_phase_unlocks_weight_shift(
         and lw.name.startswith("phase_")
     ]
     assert not phase_to_wt
+
+
+def test_tile_candidates_and_rewrite_enforce_nested_div_padding_flit_and_trf_half() -> None:
+    """Rejects tiles violating nested `Stride`, `Padding`, 64B VRF/scale flit, or 32KiB TRF half."""
+    r = Symbol(symbol="RowTile", size=64)
+    k384 = Symbol(symbol="K384", size=384)
+    pos = (Index(var="t"),)
+
+    q_dm = ly.DmTensor(
+        name="q_dm",
+        scalar=Scalar.F8E4M3,
+        chip=ONE,
+        cluster=TWO,
+        slice=Modulo(inner=r, modulo=4),
+        element=Pair(left=Stride(inner=r, stride=4), right=Symbol(symbol="K128", size=128)),
+    )
+    q_scale = ly.DmTensor(
+        name="q_dm_scale",
+        scalar=Scalar.F32,
+        chip=ONE,
+        cluster=TWO,
+        slice=Modulo(inner=r, modulo=4),
+        element=Stride(inner=r, stride=4),
+    )
+    v_sc = ly.VrfTensor(
+        name="v_sc",
+        scalar=Scalar.F32,
+        chip=ONE,
+        cluster=TWO,
+        slice=Broadcast(size=16),
+        element=Pair(
+            left=Stride(inner=Stride(inner=r, stride=4), stride=8),
+            right=Pair(
+                left=Modulo(inner=r, modulo=4),
+                right=Modulo(inner=Stride(inner=r, stride=4), modulo=8),
+            ),
+        ),
+    )
+    tbl = ly.DmTensor(
+        name="tbl",
+        scalar=BF16,
+        chip=ONE,
+        cluster=TWO,
+        slice=Pair(
+            left=Broadcast(size=16), right=Padding(inner=Stride(inner=r, stride=8), padding=16)
+        ),
+        element=Symbol(symbol="Head", size=128),
+    )
+    r_q = Run(
+        bind="q_dm",
+        op="Transfer",
+        named="op:0",
+        position=pos,
+        operands=(Operand(name="tbl"),),
+        output="q_dm",
+        role=OpRole.COMPUTE,
+        axes=(("Row", IteratorKind.PARALLEL),),
+    )
+    r_v = Run(
+        bind="v_sc",
+        op="Transfer",
+        named="op:1",
+        position=pos,
+        operands=(Operand(name="q_dm"),),
+        output="v_sc",
+        role=OpRole.COMPUTE,
+        axes=(("Row", IteratorKind.PARALLEL),),
+    )
+    loop1 = Each(
+        axis="Row",
+        tile=64,
+        count="rows",
+        var="t",
+        carry="",
+        init="",
+        bind="",
+        result="",
+        body=(r_q, r_v),
+    )
+    env = pg.Envelope((("Row", range(1, 513)),))
+    lay1: dict[str, ly.Tensor] = {"q_dm": q_dm, "q_dm_scale": q_scale, "v_sc": v_sc, "tbl": tbl}
+    cands1 = tiling.tile_candidates(loop1, env, 1, min_tile=8, layouts=lay1)
+    assert cands1 == (64, 128), f"expected (64, 128), got {cands1}"
+
+    trf_act = ly.TrfTensor(
+        name="act_trf",
+        scalar=Scalar.F8E4M3,
+        chip=ONE,
+        cluster=TWO,
+        slice=Broadcast(size=64),
+        lane=Modulo(inner=r, modulo=8),
+        element=Pair(left=Stride(inner=r, stride=8), right=k384),
+    )
+    trf_sc = ly.VrfTensor(
+        name="act_trf_scale",
+        scalar=Scalar.F32,
+        chip=ONE,
+        cluster=TWO,
+        slice=Broadcast(size=64),
+        element=Pair(left=Broadcast(size=1), right=r),
+    )
+    out_dm = uncoalesced_hidden_dm("out_dm", rows=64, hidden=4096)
+    r_fill = Run(
+        bind="act_trf",
+        op="Transfer",
+        named="op:0",
+        position=pos,
+        operands=(),
+        output="act_trf",
+        role=OpRole.COMPUTE,
+        axes=(("Row", IteratorKind.PARALLEL),),
+    )
+    r_ct = Run(
+        bind="out_dm",
+        op="Contract",
+        named="op:1",
+        position=pos,
+        operands=(Operand(name="act_trf"),),
+        output="out_dm",
+        role=OpRole.COMPUTE,
+        axes=(("Row", IteratorKind.PARALLEL),),
+    )
+    loop2 = Each(
+        axis="Row",
+        tile=64,
+        count="rows",
+        var="t",
+        carry="",
+        init="",
+        bind="",
+        result="",
+        body=(r_fill, r_ct),
+    )
+    lay2: dict[str, ly.Tensor] = {
+        "act_trf": trf_act,
+        "act_trf_scale": trf_sc,
+        "out_dm": out_dm,
+    }
+    cands2 = tiling.tile_candidates(loop2, env, 1, min_tile=8, layouts=lay2)
+    assert 8 not in cands2 and 16 in cands2 and 64 in cands2 and 128 not in cands2, cands2
+
+    sched2 = ScheduleIr(
+        family="unit::trf_half",
+        chips=1,
+        counts=(("Row", "rows", 512),),
+        tensors=(trf_act, trf_sc, out_dm),
+        body=(loop2,),
+    )
+    assert isinstance(rewrite.apply(sched2, rewrite.Tile(axis="Row", factor=128), Machine()), Err)
+    assert isinstance(rewrite.apply(sched2, rewrite.Tile(axis="Row", factor=8), Machine()), Err)
+    assert isinstance(rewrite.apply(sched2, rewrite.Tile(axis="Row", factor=16), Machine()), Ok)
+
+
+def test_hbm_tile_cap_divisibility_and_merge_regime_preserves_unchanged_regime() -> None:
+    """`HbmTile<Cap, Tile>` requires `Cap % Tile == 0`; `merge_regime_tensors` keeps base regime."""
+    reach_hbm = ly.HbmTensor(
+        name="reach_hbm",
+        scalar=BF16,
+        chip=ONE,
+        element=Pair(
+            left=Symbol(symbol="Reach", size=1280), right=Symbol(symbol="Hidden", size=4096)
+        ),
+    )
+    x64 = uncoalesced_hidden_dm("x_dm", rows=64, hidden=4096)
+    r_ld = Run(
+        bind="x_dm",
+        op="TileLoad",
+        named="op:0",
+        position=(Index(var="t"),),
+        operands=(Operand(name="reach_hbm"),),
+        output="x_dm",
+        role=OpRole.LOAD,
+        axes=(("Row", IteratorKind.PARALLEL),),
+        type_args=("HbmTile<Reach, RowTile, m![Hidden]>",),
+        exec_method=TdmaMethod(),
+    )
+    loop = Each(
+        axis="Row",
+        tile=64,
+        count="rows",
+        var="t",
+        carry="",
+        init="",
+        bind="",
+        result="",
+        body=(r_ld,),
+    )
+    env = pg.Envelope((("Row", range(1, 1025)),))
+    lay: dict[str, ly.Tensor] = {"reach_hbm": reach_hbm, "x_dm": x64}
+    cands = tiling.tile_candidates(loop, env, 1, min_tile=8, layouts=lay)
+    assert 256 in cands and 512 not in cands and 1024 not in cands, cands
+
+    base_ir = ScheduleIr(
+        family="unit::merge",
+        chips=1,
+        counts=(("Row", "rows", 1024),),
+        tensors=(reach_hbm, x64),
+        body=(loop,),
+    )
+    reg1_res = rewrite.apply(base_ir, rewrite.Tile(axis="Row", factor=256), Machine())
+    assert isinstance(reg1_res, Ok)
+    merged, rews = lw.merge_regime_tensors(base_ir, (base_ir, reg1_res.value))
+    m_map = {t.name: t for t in merged}
+    e0, e1 = rews[0].body[0], rews[1].body[0]
+    assert isinstance(e0, Each) and isinstance(e1, Each)
+    r0_run, r1_run = e0.body[0], e1.body[0]
+    assert isinstance(r0_run, Run) and isinstance(r1_run, Run)
+    assert m_map[r0_run.dst_tensor or r0_run.output].axis_sizes()["RowTile"] == 64
+    assert m_map[r1_run.dst_tensor or r1_run.output].axis_sizes()["RowTile"] == 256
+
+
+def test_unquote_ssa_branch_preserves_outer_fold_axis_parameter_order() -> None:
+    """`BranchStep(axis='Row')` wrapping `FoldStep(axis='Layer')` keeps `(layers, rows)` order."""
+    in_hbm = hidden_hbm("input", cap=256, hidden=4096)
+    out_hbm = hidden_hbm("out_hbm", cap=256, hidden=4096)
+    arm_fold = ssa.FoldStep(
+        axis="Layer",
+        tile=None,
+        start=ssa.Start(axis="Layer", off=0),
+        end=ssa.End(axis="Layer", off=0),
+        var="l",
+        carries=(
+            ssa.CarryEdge(
+                init=ssa.ValId(0),
+                param=ssa.ValId(1),
+                result=ssa.ValId(1),
+                out=ssa.ValId(2),
+            ),
+        ),
+        body=(),
+    )
+    sched = ssa.SsaSchedule(
+        family="unit::axis_order",
+        chips=1,
+        inputs=(ssa.ValId(0),),
+        outputs=(ssa.ValId(3),),
+        tensors={
+            ssa.ValId(0): in_hbm,
+            ssa.ValId(1): in_hbm.model_copy(update={"name": "l_p"}),
+            ssa.ValId(2): out_hbm,
+            ssa.ValId(3): out_hbm.model_copy(update={"name": "merged"}),
+        },
+        body=(
+            ssa.BranchStep(
+                axis="Row",
+                threshold=32,
+                inputs=(ssa.ValId(0),),
+                then_body=(arm_fold,),
+                else_body=(arm_fold,),
+                merges=(
+                    ssa.MergeEdge(then_val=ssa.ValId(2), else_val=ssa.ValId(2), out=ssa.ValId(3)),
+                ),
+            ),
+        ),
+    )
+    rs = unquote_ssa(sched)
+    assert rs.index("layers: Range<Layer>") < rs.index("rows: Range<Row>")

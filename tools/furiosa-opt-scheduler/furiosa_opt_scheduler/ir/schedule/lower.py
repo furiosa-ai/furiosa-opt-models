@@ -181,7 +181,7 @@ def merge_regime_tensors(
     orig, variants = {t.name: t for t in base.tensors}, dict[str, list[Tensor]]()
     for sched in schedules:
         for t in sched.tensors:
-            if orig.get(t.name) != t and t not in (bkt := variants.setdefault(t.name, [])):
+            if t not in (bkt := variants.setdefault(t.name, [])):
                 bkt.append(t)
     single = {nm: vs[0] for nm, vs in variants.items() if len(vs) == 1}
     multi = {nm for nm, vs in variants.items() if len(vs) > 1}

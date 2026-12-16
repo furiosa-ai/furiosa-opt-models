@@ -74,9 +74,9 @@ class SsaPrinter:
                         produced.update(v for c in st.carries for v in (c.param, c.out))
                         scan(st.body)
                     case ssa.BranchStep():
-                        note_axis(st.axis)
                         produced.update(m.out for m in st.merges)
                         scan((*st.then_body, *st.else_body))
+                        note_axis(st.axis)
 
         scan(schedule.body)
         axis_range = {ax: cls.range_name(ax) for ax in axes}

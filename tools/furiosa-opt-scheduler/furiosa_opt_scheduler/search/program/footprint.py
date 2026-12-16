@@ -15,6 +15,7 @@ from ...ir.visa import VisaIr
 __all__ = [
     "TileStep",
     "can_rescale",
+    "hbm_tile_caps",
     "invariant_axes",
     "is_dma_item",
     "known_origins",
@@ -204,6 +205,26 @@ def max_tile_divisor(
             for m_node in nodes:
                 div = max(div, walk(m_node))
     return div
+
+
+def hbm_tile_caps(runs: Sequence[Run], layouts: Mapping[str, ly.Tensor] | None) -> tuple[int, ...]:
+    """Collects static `HbmTile<Cap, ...>` capacities that tile widths must divide evenly."""
+    if not layouts:
+        return ()
+    return tuple(
+        sz
+        for r in runs
+        if r.op_kind in (OpKind.TILE_LOAD, OpKind.TILE_STORE)
+        for nm in (r.output, *(o.name for o in r.operands))
+        if isinstance(ht := layouts.get(nm), ly.HbmTensor)
+        for ax_s in (
+            next(
+                (a[8:].split(",", 1)[0].strip() for a in r.type_args if a.startswith("HbmTile<")),
+                "",
+            ),
+        )
+        if (sz := ht.axis_sizes().get(ax_s, 0)) > 0
+    )
 
 
 def known_origins(visa: VisaIr) -> frozenset[str]:

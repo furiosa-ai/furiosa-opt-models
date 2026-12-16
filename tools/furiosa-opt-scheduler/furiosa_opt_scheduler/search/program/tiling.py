@@ -7,14 +7,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...ir import work
-from ...ir.schedule import Each, Index, Run, Step, resolve_tile_axis, tile_axis_keys
+from ...ir.schedule import Each, Index, OpKind, Run, Step, resolve_tile_axis, tile_axis_keys
 from ...ir.schedule import layout as ly
+from ...ir.schedule.tile import tile_tensor_error
 from ...ir.visa import VisaIr
 from ...machine.chip import Chip
 from .branch import branch_count_error, max_extent, period_shape, prune_branches, resolve_extent
 from .footprint import (
     TileStep,
     can_rescale,
+    hbm_tile_caps,
     invariant_axes,
     max_tile_divisor,
     reg_bytes,
@@ -62,19 +64,20 @@ def work_base_tile(
     return dump_tile
 
 
+def all_body_runs(steps: tuple[Step, ...]) -> list[Run]:
+    """Collects every `Run` nested inside `steps`."""
+    return [
+        r for s in steps for r in (
+            (s,) if isinstance(s, Run) else all_body_runs(s.body) if isinstance(s, Each)
+            else (*all_body_runs(s.then_body), *all_body_runs(s.else_body))
+        )
+    ]  # fmt: skip
+
+
 def dependent_runs(each: Each) -> list[Run]:
     """Collects body `Run`s of `each` whose work or indexing depends on `each.axis`/`each.var`."""
-
-    def walk(steps: tuple[Step, ...]) -> list[Run]:
-        return [
-            r for s in steps for r in (
-                (s,) if isinstance(s, Run) else walk(s.body) if isinstance(s, Each)
-                else (*walk(s.then_body), *walk(s.else_body))
-            )
-        ]  # fmt: skip
-
     return [
-        r for r in walk(each.body)
+        r for r in all_body_runs(each.body)
         if each.axis in {ax for ax, _ in r.axes}
         or (r.operands and any(isinstance(p, Index) and p.var == each.var for p in r.position))
     ]  # fmt: skip
@@ -90,34 +93,44 @@ def tile_candidates(
     base = each.tile
     tile_ax = resolve_tile_axis(each, layouts)
 
-    dep = dependent_runs(each)
+    body, dep = all_body_runs(each.body), dependent_runs(each)
     if not dep or not all(can_rescale(r, base, tile_ax, each.axis, layouts) for r in dep):
         return (base,)
-    div = max_tile_divisor(dep, tile_ax, layouts)
-    floor_t, down, cur = max(1, min_tile, div), list[int](), base // 2
-    while cur >= floor_t and base % cur == 0 and cur % div == 0:
-        down.append(cur)
-        cur //= 2
+    div = max_tile_divisor(body, tile_ax, layouts)
     hi, chip = max_extent(each, envelope, tiled_count), Chip()
-    sram = chip.cluster.pe.sram
+    trf_in = frozenset(o.name for r in body if r.op_kind is OpKind.CONTRACT for o in r.operands)
+    touched = (
+        tuple(
+            t
+            for nm in {
+                k
+                for r in body
+                for b in (*r.all_outputs(), *(o.name for o in r.operands))
+                for k in (b, f"{b}_scale", f"{b}_scales")
+            }
+            if (t := layouts.get(nm)) is not None and tile_ax in t.axes()
+        )
+        if layouts
+        else ()
+    )
+
+    hbm_caps = hbm_tile_caps(body, layouts)
 
     def fits_hw(cand: int) -> bool:
         ext = {each.axis: cand, tile_ax: cand}
-        for run in dep if layouts else ():
-            if (t := layouts.get(run.output) if layouts else None) is None:
-                continue
-            rt = t.rescale(tile_ax, base, cand)
-            if (
-                (isinstance(rt, ly.TrfTensor) and rt.slice_size(ext) > sram.trf)
-                or (isinstance(rt, ly.VrfTensor) and rt.slice_size(ext) > sram.vrf_usable)
-                or (
-                    isinstance(rt, ly.DmTensor)
-                    and (rt.slice_size(ext) > sram.dm or rt.per_chip_size(ext) > chip.dm)
-                )
-            ):
-                return False
-        return True
+        return all(cap % cand == 0 for cap in hbm_caps) and all(
+            tile_tensor_error(
+                t.rescale(tile_ax, base, cand), tile_ax, chip, ext, trf_half=t.name in trf_in
+            )
+            is None
+            for t in touched
+        )
 
+    floor_t, down, cur = max(1, min_tile, div), list[int](), base // 2
+    while cur >= floor_t and base % cur == 0 and cur % div == 0:
+        if fits_hw(cur):
+            down.append(cur)
+        cur //= 2
     up, nxt = list[int](), base * 2
     while nxt // 2 < hi and nxt <= 4096 and fits_hw(nxt):
         up.append(nxt)
