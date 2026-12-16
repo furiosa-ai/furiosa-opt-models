@@ -620,7 +620,7 @@ fn layer_scale(
     path: &str,
 ) -> Result<HbmBuffer, LoadError> {
     let scale = floats(cx, from, path, &[Hidden::SIZE])?;
-    let rows = (0..FRAMES)
+    let rows: Vec<bf16> = (0..FRAMES)
         .flat_map(|_| scale.iter().map(|&value| bf16::from_f32(value)))
         .collect();
     let tensor: HbmTensor<bf16, Chip, m![Frames, Hidden]> =
