@@ -4,7 +4,9 @@
 the pinned `Qwen/Qwen3-ASR-1.7B-hf` checkpoint and the pinned LibriSpeech “Mr. Quilter” recording
 from `bezzam/audio_samples`. The WAV is SHA-256 checked before capture. The CPU Transformers run
 records the processor prompt, audio rows, greedy transcript, padded convolutional frontend, and
-full audio-tower rows.
+full audio-tower rows. The frontend keeps both the FP32 result and an independent BF16 run
+with BF16 weights, input frames, and intermediate activations; the BF16 reference is not a cast
+of the FP32 result.
 
 Install CPU PyTorch separately, then the pinned capture dependencies:
 

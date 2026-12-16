@@ -461,8 +461,8 @@ where
 }
 
 /// Project contiguous HBM rows directly, without staging them through per-row storage.
-impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
-    for DenseGreedy<Tree<H, V, W, B, I>>
+impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy>
+    Module<&HbmTensor<bf16, Chip, m![R, H]>, Env, &mut ()> for DenseGreedy<Tree<H, V, W, B, I>>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
@@ -475,11 +475,12 @@ where
         device: &mut Device,
         env: Env,
         _: &mut (),
-        input: &Spread<H, R>,
+        input: &HbmTensor<bf16, Chip, m![R, H]>,
     ) -> Self::Output {
+        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
         self.0
             .to_dm(&mut *device)
-            .forward(&mut *device, env, &mut (), input)
+            .forward(&mut *device, env, &mut (), &input)
             .to_hbm(&mut device.tdma)
     }
 }

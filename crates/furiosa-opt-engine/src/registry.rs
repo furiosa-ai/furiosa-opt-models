@@ -1460,15 +1460,16 @@ mod tests {
                 .size(),
             "small"
         );
-        for refused in [
-            Implementation::choose(name, encoders, &media),
-            Implementation::choose("Causal", &SIZES[..1], &small.encoder()),
-        ] {
-            assert!(
-                matches!(&refused, Err(LoadError::NoMediaEncoder)),
-                "{refused:?}"
-            );
-        }
+        let refused = Implementation::choose(name, encoders, &media);
+        assert!(
+            matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
+            "{refused:?}"
+        );
+        let refused = Implementation::choose("Causal", &SIZES[..1], &small.encoder());
+        assert!(
+            matches!(&refused, Err(LoadError::NoMediaEncoder)),
+            "{refused:?}"
+        );
     }
 
     /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type

@@ -65,22 +65,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
         }
         let file = match name.strip_prefix("engine.") {
             None => {
-                // The extension registers this exception manually because pyo3-stub-gen does
-                // not discover exceptions created by `pyo3::create_exception!`.
-                text = patch(
-                    text,
-                    "\n    \"LoadOptions\",",
-                    "\n    \"LoadOptions\",\n    \"NoMediaEncoderError\",",
-                );
-                text = patch(
-                    text,
-                    "\n@typing.final\nclass Checkpoint:",
-                    concat!(
-                        "\nclass NoMediaEncoderError(NotImplementedError):\n",
-                        "    \"\"\"The checkpoint has no component that can load as a media encoder.\"\"\"\n",
-                        "\n@typing.final\nclass Checkpoint:",
-                    ),
-                );
                 text = patch(
                     text,
                     "def __getitem__(self, rows: slice)",

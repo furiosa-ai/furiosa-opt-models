@@ -396,7 +396,13 @@ fn agree(
             (at, picked[at], expected[at], (best - device) / best.abs())
         })
         .collect();
-    let alike = 1.0 - differ.len() as f64 / expected.len() as f64;
+    // BF16 references cannot distinguish entries tied at the highest captured score.
+    // Keep the agreement threshold for distinguishable picks and the near-tie bound below.
+    let distinct = differ
+        .iter()
+        .filter(|(_, _, _, below)| *below != 0.0)
+        .count();
+    let alike = 1.0 - distinct as f64 / expected.len() as f64;
     assert!(alike >= exact, "{alike} of the picks alike: {differ:?}");
     for &(at, device, transformers, below) in &differ {
         assert!(
@@ -640,6 +646,8 @@ fn speaks_each_frame_as_transformers() {
     assert_eq!(first_scores.shape()[0], frames);
     let fp32_first_scores = outputs.tensor("first_scores").unwrap();
     assert_eq!(fp32_first_scores.shape(), first_scores.shape());
+    assert_eq!(fp32_first_scores.dtype(), Dtype::F32);
+    assert_eq!(first_scores.dtype(), Dtype::BF16);
 
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let model = speaker(&mut device);
@@ -698,8 +706,19 @@ fn speaks_each_frame_as_transformers() {
                         decode_fp32(fp32_first_scores.data()),
                         decode_bf16(first_scores.data()),
                     );
-                    let reference_rounding = relative_rms(&fp32_reference, &bf16_reference);
-                    let device_error = relative_rms(&scores, &bf16_reference);
+                    // The serving head suppresses control tokens; captured module hooks hold
+                    // raw logits. Compare the allowed entries and verify suppression separately.
+                    let allowed = |entry: usize| entry < 2048 || entry == 2150;
+                    for (entry, score) in scores.iter().enumerate() {
+                        if !allowed(entry) {
+                            assert_eq!(*score, f32::MIN, "control entry {entry} is suppressed");
+                        }
+                    }
+                    let live = |values: &[f32]| values.iter().enumerate()
+                        .filter_map(|(entry, &score)| allowed(entry).then_some(score))
+                        .collect::<Vec<_>>();
+                    let reference_rounding = relative_rms(&live(&fp32_reference), &live(&bf16_reference));
+                    let device_error = relative_rms(&live(&scores), &live(&bf16_reference));
                     assert!(
                         device_error <= 2.0 * reference_rounding,
                         "talker score row relative RMS {device_error} exceeds twice the captured FP32-to-BF16 rounding error {reference_rounding}"
@@ -1342,7 +1361,7 @@ fn stage(file: &SafeTensors<'_>, name: &str) -> (Vec<f32>, Vec<usize>) {
 
 #[cfg(test)]
 mod reference_stage_tests {
-    use super::{bf16, compare_waveform, stage};
+    use super::{agree, bf16, compare_waveform, stage};
     use safetensors::tensor::{Dtype, SafeTensors, TensorView, serialize};
 
     #[test]
@@ -1357,6 +1376,17 @@ mod reference_stage_tests {
 
         assert_eq!(shape, [2]);
         assert_eq!(values, [1.0, -2.0]);
+    }
+
+    #[test]
+    fn accepts_equally_high_reference_picks() {
+        agree(&[1], &[0], |_, entry| [2.0, 2.0][entry as usize], 1.0, 0.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "0 of the picks alike")]
+    fn refuses_distinguishably_lower_reference_picks() {
+        agree(&[1], &[0], |_, entry| [2.0, 1.0][entry as usize], 1.0, 1.0);
     }
 
     #[test]
@@ -1429,8 +1459,8 @@ fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
     (error / norm.max(f64::MIN_POSITIVE)).sqrt()
 }
 
-/// The reference is almost silent, so cosine magnifies harmless BF16 accumulation error. Keep a
-/// fixture-quality and activity guard, then bound its waveform error by twice the fixture's peak.
+/// A finite, nonzero reference waveform checks synthesis activity, absolute error and the same
+/// independently calibrated FP32/BF16 error bound as the decoder's intermediate stages.
 fn compare_waveform(codec: &SafeTensors<'_>, name: &str, got: &[bf16]) {
     let (want, shape) = stage(codec, name);
     assert_eq!(shape[1], 1, "wav is one channel");
@@ -1443,12 +1473,8 @@ fn compare_waveform(codec: &SafeTensors<'_>, name: &str, got: &[bf16]) {
         / want.len() as f64)
         .sqrt();
     assert!(
-        peak <= 1e-4,
-        "the deterministic waveform fixture is no longer near-silent: {peak}"
-    );
-    assert!(
-        rms <= 2e-5,
-        "the deterministic waveform fixture RMS changed: {rms}"
+        want.iter().all(|value| value.is_finite()) && peak > 0.0 && rms > 0.0,
+        "the reference waveform must be finite and nonzero: peak {peak}, RMS {rms}"
     );
     assert!(
         got.len() >= want.len(),
@@ -1482,4 +1508,6 @@ fn compare_waveform(codec: &SafeTensors<'_>, name: &str, got: &[bf16]) {
         worst <= tolerance,
         "wav max error {worst} exceeds {tolerance}"
     );
+    let agreement = compare(codec, name, got, 1);
+    assert!(agreement >= 0.99, "wav cosine {agreement}");
 }

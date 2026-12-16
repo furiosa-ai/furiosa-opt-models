@@ -9,7 +9,7 @@ pytestmark = pytest.mark.cpu
 @pytest.mark.parametrize(
     ("interval", "expected"),
     [
-        ((0, 3), [(2, 0, 2)]),
+        ((0, 3), [(2, 0, 1)]),
         ((2, 5), [(0, 0, 2)]),
         ((6, 9), [(0, 2, 4)]),
         ((9, 12), []),

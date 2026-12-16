@@ -29,7 +29,12 @@ use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use tokio::runtime::Runtime;
 
-pyo3::create_exception!(_native, NoMediaEncoderError, PyNotImplementedError);
+pyo3_stub_gen::create_exception!(
+    engine,
+    NoMediaEncoderError,
+    PyNotImplementedError,
+    "The checkpoint has no component that can load as a media encoder."
+);
 
 mod decoder;
 mod model;

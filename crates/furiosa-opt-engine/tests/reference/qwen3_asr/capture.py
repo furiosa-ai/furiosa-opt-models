@@ -139,7 +139,10 @@ def capture(cache_dir: Path, output: Path) -> None:
     continuation = generated[:, prompt.shape[1] :].cpu().to(torch.int32)
     audio_rows = encoded.cpu().to(torch.bfloat16)
     embedded_f32 = frontend_rows(model.model.audio_tower, valid_features).float()
-    embedded = embedded_f32.to(torch.bfloat16)
+    # Capture the BF16 computation, including rounded weights, inputs and intermediate rows.
+    # Casting the FP32 result alone cannot calibrate the device's BF16 accumulation error.
+    model.model.audio_tower.to(dtype=torch.bfloat16)
+    embedded = frontend_rows(model.model.audio_tower, valid_features.to(torch.bfloat16))
 
     output.mkdir(parents=True, exist_ok=True)
     save(

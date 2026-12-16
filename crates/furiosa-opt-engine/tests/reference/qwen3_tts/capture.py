@@ -362,7 +362,7 @@ def capture_talker(
         input_tensors = {"prefill": torch.tensor([prefill_text.shape[1]], dtype=torch.int32)}
         output_tensors = {
             "codes": codes.to(torch.int32),
-            "first_scores": first.to(torch.bfloat16),
+            "first_scores": first.float(),
         }
         text_tensors = {"text_ids": ids.squeeze(0).to(torch.int32)}
     save(destination / "inputs.safetensors", input_tensors, merge=bool(suffix))

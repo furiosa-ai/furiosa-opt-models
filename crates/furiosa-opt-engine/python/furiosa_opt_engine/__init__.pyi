@@ -37,9 +37,6 @@ __all__ = [
     "vision_language",
 ]
 
-class NoMediaEncoderError(NotImplementedError):
-    """The checkpoint has no component that can load as a media encoder."""
-
 @typing.final
 class Checkpoint:
     r"""
@@ -499,6 +496,14 @@ class LoadOptions:
             NotImplementedError: As `parse` does, or no class holds the model yet.
             RuntimeError: The device fails.
         """
+
+@typing_extensions.disjoint_base
+class NoMediaEncoderError(builtins.NotImplementedError):
+    r"""
+    The checkpoint has no component that can load as a media encoder.
+    """
+
+    ...
 
 @typing.final
 class Placement:
