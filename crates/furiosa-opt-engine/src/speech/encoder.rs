@@ -17,7 +17,7 @@ use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
 };
 use furiosa_opt_models::modules::language::Greedy;
 use furiosa_opt_models::ops::index::copy;
-use furiosa_opt_models::ops::index::gather::Gather;
+use furiosa_opt_models::ops::index::gather::{Gather, RowStorage, Rows};
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
@@ -619,13 +619,10 @@ async fn pick<S: Span>(
     for rows in rows {
         let buffer = rows.into_buffer();
         let bytes_per_row = Code::SIZE * size_of::<bf16>();
-        let storage: furiosa_opt_models::ops::index::gather::RowStorage<Code> = (0..CodeRows::SIZE)
+        let storage: RowStorage<Code, bf16> = (0..CodeRows::SIZE)
             .map(|row| alias(&buffer, row * bytes_per_row..(row + 1) * bytes_per_row))
             .collect::<io::Result<_>>()?;
-        let mut input = furiosa_opt_models::ops::index::gather::Rows::<bf16, Code, CodeRows>::new(
-            device, &storage,
-        )
-        .await?;
+        let mut input = Rows::<bf16, Code, CodeRows>::new(device, &storage).await?;
         let indices = Function::new(&head, forward)
             .forward(device, (), &mut (), &mut input)
             .await?;
