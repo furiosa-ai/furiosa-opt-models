@@ -268,6 +268,7 @@ pub(crate) mod tests {
         Pairs as QueryPairs, Single as QuerySingle, Sixteens as QuerySixteens,
     };
     use super::*;
+    use crate::Op;
     use crate::specialize::attention::{DECODES, HISTORY_WAVES, WAVES};
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Block, Blocks};
@@ -330,6 +331,7 @@ pub(crate) mod tests {
             .fetch::<m![LookupRows, Head / 2], m![Head % 2]>()
             .fetch_cast::<f32>()
             .collect::<m![LookupRows, Head / 2], m![Head % 2]>()
+            .commit()
             .to_hbm(&mut device.tdma)
     }
 
@@ -663,11 +665,14 @@ pub(crate) mod tests {
             Blocks::<KvHeads, Head, f8e4m3>::BLOCK_STRIDE as usize,
         )
         .unwrap();
+        let mut page: HbmTensor<f8e4m3, Chip, m![Block, KeyValue, KvHeads, Head]> =
+            alias(&buffer, ..).unwrap();
         HostTensor::<f8e4m3, m![Block, KeyValue, KvHeads, Head]>::from_vec(codes.clone())
             .to_hbm(&mut device.pdma)
-            .output(&mut buffer)
+            .output(&mut page)
             .await
             .unwrap();
+        drop(page);
         let blocks = Blocks::<KvHeads, Head, f8e4m3>::from_buffers([buffer]).unwrap();
         let indices = HostTensor::<i32, m![1]>::from_vec([0])
             .to_hbm::<m![1], m![1]>(&mut device.pdma)
