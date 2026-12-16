@@ -13,6 +13,7 @@ pub use paged::{Pages, Read};
 
 pub mod causal;
 mod paged;
+mod parallel;
 mod partition;
 pub(crate) mod shard;
 

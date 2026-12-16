@@ -1,6 +1,7 @@
 //! Indexed reductions over explicitly supplied device operands.
 
-use crate::Module;
+use crate::Op;
+use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::Groups;
 use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows, ToDm};
 use crate::ops::pointwise;
@@ -17,7 +18,7 @@ use furiosa_opt_std::runtime::HostBuffer;
 pub struct ScatterMax<Bins>(pub PhantomData<Bins>);
 
 impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<(
+    Op<(
         &HbmTensor<f32, Chips, m![Rows, Single]>,
         &HbmTensor<i32, Chips, m![Rows]>,
     )> for ScatterMax<Bins>
@@ -37,7 +38,7 @@ impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
 }
 
 impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<&(
+    Op<&(
         HbmTensor<f32, Chips, m![Rows, Single]>,
         HbmTensor<i32, Chips, m![Rows]>,
     )> for ScatterMax<Bins>
@@ -67,15 +68,16 @@ type Reduced<D, Chips = Chip> = DmTensor<D, Chips, Cluster, m![1 # 256], m![1 # 
 
 /// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
 /// passes; ties choose the lowest index. The index tensor is bound once.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Load)]
+#[load(tree)]
 pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, m![V]>> {
     /// Reversed token IDs V::SIZE - 1 - token; larger ranks choose the first tied index.
-    pub indices: Indices,
-    pub vocabulary: PhantomData<fn() -> (V, Chips)>,
+    indices: Indices,
+    vocabulary: PhantomData<fn() -> (V, Chips)>,
 }
 
 impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
-    pub const fn new(indices: Indices) -> Self {
+    pub(crate) const fn new(indices: Indices) -> Self {
         Self {
             indices,
             vocabulary: PhantomData,
@@ -93,7 +95,35 @@ impl<V: AxisName, Indices: Borrow<HbmTensor<i32, Chip, m![V]>>> Argmax<V, Chip, 
     }
 }
 
-impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip> {
+/// The ranks computed on host. By hand, with the update below: a derived `with` field would
+/// rebuild them in every update.
+impl<'a, V: AxisName, Chips: M, Indices> Load<&'a Checkpoint> for Argmax<V, Chips, Indices>
+where
+    Indices: Load<HostTensor<i32, m![{ Chips }, { m![V] }]>>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            cx.field("indices", "indices", |cx| ranks::<V, Chips, _>(from, cx))
+                .map(Self::new)
+        })
+    }
+}
+
+/// The ranks are no update target.
+impl<'t, 's, V: AxisName, Chips: M, Indices>
+    Load<(&'t mut Argmax<V, Chips, Indices>, &'s Checkpoint)>
+    for &'t mut Argmax<V, Chips, Indices>
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Argmax<V, Chips, Indices>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |_| Ok(()))?;
+        Ok(into)
+    }
+}
+
+impl<V: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip> {
     type Output = HbmTensor<i32, Chip, m![1 # 4]>;
 
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
@@ -211,25 +241,12 @@ type Index<Hidden, V> = m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> }
 type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
 type Half<Rows> = m![{ Layout<Rows>::Lanes } # 8 % 4];
 type Times<Rows> = m![{ Groups<Rows> }, { Layout<Rows>::Lanes } # 8 / 4];
-#[derive(Clone, Debug)]
-struct BatchSize<Rows>(PhantomData<Rows>);
-
-impl<Rows: AxisName> AxisName for BatchSize<Rows> {
-    const NAME: Ident = Ident::new("BatchSize");
-
-    const SIZE: usize = if Rows::SIZE <= 64 {
-        <Groups<Rows> as M>::SIZE
-    } else {
-        8
-    };
-}
-
-type Batch<Rows> = m![{ Groups<Rows> } % ({ Symbol<BatchSize<Rows>> })];
+type Batch<Rows> = m![{ Groups<Rows> } % 8];
 
 /// Takes every logit difference of at least 2^-100 in magnitude past -2^26, where the exponential
 /// is 0: a smaller nonzero difference needs logits below 2^-76.
 const SCALE: f32 = 1.0e38;
-type Batches<Rows> = m![{ Groups<Rows> } / ({ Symbol<BatchSize<Rows>> })];
+type Batches<Rows> = m![{ Groups<Rows> } / 8];
 
 /// Each row's `Count` summaries in every slice of `Slices`.
 type Summaries<Chips, D, V, Count, Slices, Rows> = DmTensor<
@@ -362,7 +379,7 @@ impl<V: AxisName, Hidden: AxisName, Chips: M + 'static>
 
 /// Each row's first maximum over every pass's candidates.
 impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
-    Module<Candidates<'_, Hidden, V, Rows, Chips>>
+    Op<Candidates<'_, Hidden, V, Rows, Chips>>
     for Argmax<V, Chips, Columns<Hidden, V, i32, Chips>>
 {
     type Output = Selected<Rows, Chips>;
@@ -372,16 +389,25 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         context: &mut Device,
         candidates: Candidates<'_, Hidden, V, Rows, Chips>,
     ) -> Self::Output {
+        let (_, rank) = candidates.winner(context);
+        Self::token::<V, Rows>(context, rank)
+    }
+}
+
+impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
+    Candidates<'_, Hidden, V, Rows, Chips>
+{
+    fn winner(
+        &self,
+        context: &mut Device,
+    ) -> (Global<Chips, f32, V, Rows>, Global<Chips, i32, V, Rows>) {
         // Tensor-unit operations run on one live slice per vocabulary group, where each group
         // settles its maximum and rank; tensor DMA gathers the summaries to fold per cluster.
         let local: Summary<Chips, f32, V, stream::Reduced<Hidden, V>, Rows> =
-            Maximum::<V, Index<Hidden, V>, Rows>::of(&mut context.main, candidates.maximum.view())
+            Maximum::<V, Index<Hidden, V>, Rows>::of(&mut context.main, self.maximum.view())
                 .commit();
         let rank = Ranks::<V, Index<Hidden, V>, stream::Reduced<Hidden, V>, Rows>(PhantomData)
-            .forward(
-                &mut *context,
-                (&candidates.rank, &candidates.maximum, &local),
-            );
+            .forward(&mut *context, (&self.rank, &self.maximum, &local));
         // The groups' maxima and ranks move to one slice of each cluster.
         let mut maxima: Gathered<Chips, f32, Hidden, V, Rows> = DmTensor::new();
         local
@@ -443,6 +469,43 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             .vector_final()
             .commit_trim::<Lanes<Rows>>()
             .commit();
+        (maximum, rank)
+    }
+}
+
+type ChipMap<const N: usize> = m![{ Symbol<crate::tensor::parallel::Shard<N>> }];
+type Across<V, const N: usize> = m![V % (V / 2) / (V / 2 / { N })];
+
+impl<Hidden: AxisName, V: AxisName, Rows: AxisName, const N: usize>
+    Candidates<'_, Hidden, V, Rows, ChipMap<N>>
+{
+    /// All shards use globally numbered reverse ranks, so ties across chips also
+    /// select the lowest token ID.
+    pub(crate) fn sharded<Whole: AxisName>(
+        &self,
+        device: &mut Device,
+    ) -> Selected<Rows, ChipMap<N>> {
+        const {
+            assert!(Whole::SIZE == V::SIZE * N && V::SIZE.is_multiple_of(2 * N));
+        }
+        let (maximum, rank) = self.winner(device);
+        let maxima = winners::<_, V, Rows, N>(device, maximum);
+        let ranks = winners::<_, V, Rows, N>(device, rank);
+        let maximum =
+            Maximum::<V, Across<V, N>, Rows>::of(&mut device.main, maxima.view()).commit();
+        let rank = Ranks::<V, Across<V, N>, m![1 # 256], Rows>(PhantomData)
+            .forward(device, (&ranks, &maxima, &maximum));
+        Argmax::<V, ChipMap<N>, Columns<Hidden, V, i32, ChipMap<N>>>::token::<Whole, Rows>(
+            device, rank,
+        )
+    }
+}
+
+impl<V: AxisName, Chips: M + 'static, Indices> Argmax<V, Chips, Indices> {
+    fn token<Whole: AxisName, Rows: AxisName>(
+        context: &mut Device,
+        rank: Global<Chips, i32, V, Rows>,
+    ) -> Selected<Rows, Chips> {
         let token: Global<Chips, i32, V, Rows> = context
             .main
             .begin(rank.view())
@@ -453,7 +516,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             .vector_fxp_with_mode(
                 FxpBinaryOp::SubFxp,
                 BinaryArgMode::Mode10,
-                V::SIZE as i32 - 1,
+                Whole::SIZE as i32 - 1,
             )
             .vector_final()
             .commit_trim::<Lanes<Rows>>()
@@ -466,7 +529,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
 /// sit in the cells the head returns.
 struct Chosen<V, Rows>(PhantomData<(V, Rows)>);
 
-impl<V: AxisName, Rows: AxisName, Chips: M + 'static> Module<Global<Chips, i32, V, Rows>>
+impl<V: AxisName, Rows: AxisName, Chips: M + 'static> Op<Global<Chips, i32, V, Rows>>
     for Chosen<V, Rows>
 {
     type Output = Selected<Rows, Chips>;
@@ -538,7 +601,7 @@ type Tied<'a, Chips, V, Count, Slices, Rows> = (
 );
 
 impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
-    Module<Tied<'a, Chips, V, Count, Slices, Rows>> for Ranks<V, Count, Slices, Rows>
+    Op<Tied<'a, Chips, V, Count, Slices, Rows>> for Ranks<V, Count, Slices, Rows>
 {
     type Output = Summary<Chips, i32, V, Slices, Rows>;
 
@@ -623,12 +686,12 @@ impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
                 .vector_reinterpret::<i32>()
                 .vector_fxp(FxpBinaryOp::AddFxpSat, &ranks)
                 .vector_narrow_split::<
-                    m![{ Batch<Rows> }, { Count }, { Layout<Rows>::Lanes } # 8 / 4],
+                    m![{ Batch<Rows> }, { Count }, { Layout<Rows>::Lanes } / 4],
                     Half<Rows>,
                 >()
                 .vector_intra_slice_reduce::<
                     V,
-                    m![{ Batch<Rows> }, { Layout<Rows>::Lanes } # 8 / 4],
+                    m![{ Batch<Rows> }, { Layout<Rows>::Lanes } / 4],
                     Half<Rows>,
                 >(IntraSliceReduceOpI32::Max)
                 .vector_widen_concat::<Batch<Rows>, Lanes<Rows>>()
@@ -744,4 +807,36 @@ mod tests {
             );
         }
     }
+}
+
+/// Exchange a single score or rank per row. Each cluster has the same winners.
+fn winners<D: MaterializableScalar, V: AxisName, R: AxisName, const N: usize>(
+    device: &mut Device,
+    values: Global<ChipMap<N>, D, V, R>,
+) -> Summaries<ChipMap<N>, D, V, Across<V, N>, m![1 # 256], R> {
+    let gathered = values.to_dm::<Broadcast<N>, stream::Cluster<V>, m![1 # 256], m![{ ChipMap<N> }, { Groups<R> }, { Lanes<R> }]>(&mut device.tdma);
+    // SAFETY: each chip has identical copies of the N summaries in chip order.
+    // Name their N positions as a vocabulary axis for the final reduction.
+    unsafe { gathered.reshape() }
+}
+
+/// `V - 1 - index` for every index of `V` on every chip, the ranks that let an integer maximum
+/// choose the lowest of tied indices; a load computes them, as no checkpoint stores them.
+pub(crate) fn ranks<V: AxisName, Chips: M, T>(
+    _: &Checkpoint,
+    context: &mut Context<'_>,
+) -> Result<T, LoadError>
+where
+    T: Load<HostTensor<i32, m![{ Chips }, { m![V] }]>>,
+{
+    let ranks = (0..V::SIZE).map(|index| (V::SIZE - 1 - index) as i32);
+    let ranks = ranks.collect::<Vec<_>>().repeat(Chips::SIZE);
+    let host =
+        HostTensor::try_from(HostBuffer::from_vec(i32::to_buf(&ranks))).map_err(|error| {
+            LoadError::InvalidData {
+                name: context.path(),
+                reason: error.to_string(),
+            }
+        })?;
+    Load::load(context, host)
 }

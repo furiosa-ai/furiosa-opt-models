@@ -1,12 +1,11 @@
 //! The weight forms a contraction reads as BF16 tiles: each decodes its stored coefficients and
 //! scales into the BF16 values the contraction multiplies.
 
-use super::sharded::Sharded;
-use super::tiling;
 use crate::ops::vector::{Restore, Scaled};
+use crate::specialize::contraction;
+use crate::tensor::form::nvfp4::{Early, Held, Scale, Scales, W4A16};
+use crate::tensor::form::{BlockScaled, sharded::Sharded};
 use crate::tensor::memory::Memory;
-use crate::tensor::quant::BlockScaled;
-use crate::tensor::quant::nvfp4::{Early, Held, Scale, Scales, W4A16};
 use crate::tensor::{parallel::Chip, scalar};
 use core::borrow::Borrow;
 use core::{fmt, marker::PhantomData};
@@ -55,10 +54,10 @@ impl<In: AxisName, Out: AxisName, X: M> Matrix<X> for HbmTensor<bf16, X, m![Out,
     }
 }
 
-impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, X: Memory> Matrix<C>
-    for Sharded<In, Out, WI, WO, C, X>
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, X: M, T> Matrix<X>
+    for Sharded<In, Out, WI, WO, X, T>
 where
-    X::Tensor<bf16, C, m![Out, In]>: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
+    T: Borrow<HbmTensor<bf16, X, m![Out, In]>>,
 {
     type In = In;
     type Out = Out;
@@ -67,17 +66,17 @@ where
         &self,
         device: &mut Device,
         at: usize,
-    ) -> DmTensor<bf16, C, S::Cluster, S::Slices, m![{ S::Rows }, { S::Inputs }]> {
+    ) -> DmTensor<bf16, X, S::Cluster, S::Slices, m![{ S::Rows }, { S::Inputs }]> {
         self.tensor().tile::<S>(device, at)
     }
 }
 
 /// E4M3 coefficients in [output, input] order with one FP32 scale per output row.
-impl<In: AxisName, Out: AxisName, X: Memory> Matrix
-    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, X>
+impl<In: AxisName, Out: AxisName, K, V> Matrix
+    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, K, V>
 where
-    X::Tensor<f8e4m3, Chip, m![Out, In]>: Borrow<HbmTensor<f8e4m3, Chip, m![Out, In]>>,
-    X::Tensor<f32, Chip, m![Out, 1 # 8]>: Borrow<HbmTensor<f32, Chip, m![Out, 1 # 8]>>,
+    K: Borrow<HbmTensor<f8e4m3, Chip, m![Out, In]>>,
+    V: Borrow<HbmTensor<f32, Chip, m![Out, 1 # 8]>>,
 {
     type In = In;
     type Out = Out;
@@ -143,11 +142,11 @@ where
 }
 
 /// E2M1 coefficients whose E4M3 block scales and early tensor scale restore them for BF16 inputs.
-impl<In: AxisName, Out: AxisName, X: Memory, Y: Memory> Matrix
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Y>, Chip, X>
+impl<In: AxisName, Out: AxisName, K, V, Y: Memory> Matrix
+    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Y>, Chip, K, V>
 where
-    X::Tensor<f4e2m1, Chip, m![Out, In]>: Borrow<HbmTensor<f4e2m1, Chip, m![Out, In]>>,
-    X::Tensor<f8e4m3, Chip, Scales<In, Out>>: Borrow<HbmTensor<f8e4m3, Chip, Scales<In, Out>>>,
+    K: Borrow<HbmTensor<f4e2m1, Chip, m![Out, In]>>,
+    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<In, Out>>>,
     Held<Y>: Borrow<Scale>,
 {
     type In = In;
@@ -182,7 +181,7 @@ where
 
 /// Rows of a tile one restoration scales: the most, up to twelve, dividing the tile's rows whose
 /// block scales fit the vector registers.
-struct Pass<T, In, Out>(PhantomData<fn() -> (T, In, Out)>);
+pub(super) struct Pass<T, In, Out>(PhantomData<fn() -> (T, In, Out)>);
 
 impl<T, In, Out> Clone for Pass<T, In, Out> {
     fn clone(&self) -> Self {
@@ -198,42 +197,42 @@ impl<T, In, Out> fmt::Debug for Pass<T, In, Out> {
 
 impl<In: AxisName, Out: AxisName, T: Tiling<In, Out>> AxisName for Pass<T, In, Out> {
     const NAME: Ident = Ident::new("Pass");
-    const SIZE: usize = tiling::height(<T::Rows as M>::SIZE, <T::Inputs as M>::SIZE);
+    const SIZE: usize = contraction::height(<T::Rows as M>::SIZE, <T::Inputs as M>::SIZE);
 }
 
 /// A tile of E2M1 codes, `Rows` rows of `Inputs` inputs in each slice of partition `(C, S)`, and
 /// the E4M3 scale of each 16 inputs of a row.
-pub(super) type Coded<C, S, Rows, Inputs> = (
-    DmTensor<f4e2m1, Chip, C, S, m![{ Rows }, { Inputs }]>,
-    DmTensor<f8e4m3, Chip, C, S, m![{ Rows }, { Inputs } / 16]>,
+pub(super) type Coded<C, S, Rows, Inputs, X = Chip> = (
+    DmTensor<f4e2m1, X, C, S, m![{ Rows }, { Inputs }]>,
+    DmTensor<f8e4m3, X, C, S, m![{ Rows }, { Inputs } / 16]>,
 );
 
 /// A [`Coded`] tile's `Rows` rows decoded to FP32 four lanes wide, times their block scales, at
 /// stage `Stage`.
-type Placed<'l, I, C, S, Rows, Inputs, Stage> =
-    Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
+type Placed<'l, I, X, C, S, Rows, Inputs, Stage> =
+    Scaled<'l, { Tu::Main }, Stage, X, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
 
-impl<In: AxisName, Out: AxisName, Contract, X: Memory>
-    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, X>
+impl<In: AxisName, Out: AxisName, Contract, X: M, K, V>
+    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, X, K, V>
 {
     /// A coded tile as BF16 code times block scale, through the tensor scale's `placement`: one
     /// pass over each of its `Parts`, `Part` rows whose block scales fit the vector registers.
     pub(super) fn restore<C: M, S: M, Rows: M, Inputs: M, Parts: Count, Part: M, Stage, P>(
         device: &mut Device,
-        (codes, scale): Coded<C, S, Rows, Inputs>,
+        (codes, scale): Coded<C, S, Rows, Inputs, X>,
         placement: P,
-    ) -> DmTensor<bf16, Chip, C, S, m![{ Rows }, { Inputs }]>
+    ) -> DmTensor<bf16, X, C, S, m![{ Rows }, { Inputs }]>
     where
         Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
         P: Copy
             + for<'l> Fn(
-                Placed<'l, In, C, S, Part, Inputs, stage::Fp>,
-            ) -> Placed<'l, In, C, S, Part, Inputs, Stage>,
+                Placed<'l, In, X, C, S, Part, Inputs, stage::Fp>,
+            ) -> Placed<'l, In, X, C, S, Part, Inputs, Stage>,
     {
         let mut restored = DmTensor::new();
         #[unroll]
         for part in 0..<Parts as M>::SIZE {
-            let scale: VrfTensor<f32, Chip, C, S, m![{ Part }, { Inputs } / 16]> = device
+            let scale: VrfTensor<f32, X, C, S, m![{ Part }, { Inputs } / 16]> = device
                 .sub
                 .begin(scale.view().tile::<Parts, 1, m![
                     { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16
@@ -266,7 +265,7 @@ impl<In: AxisName, Out: AxisName, Contract, X: Memory>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
+    use crate::Op;
     use crate::ops::attention::geometry;
     use crate::ops::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::swiglu;

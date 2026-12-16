@@ -110,7 +110,7 @@ plugins:
   - mkdocstrings:
       handlers:
         python:
-          paths: [crates/furiosa-opt-python/python]
+          paths: [crates/furiosa-opt-engine/python]
           options:
             heading_level: 3
             show_root_heading: true
@@ -133,8 +133,8 @@ nav:
       - getting-started/quickstart.md
   - User guide:
       - serving/index.md
-      - serving/diffusion.md
-      - serving/python.md
+      - serving/minimax-h3.md
+      - engine/python.md
       - concepts.md
       - reference/troubleshooting.md
   - Models:
@@ -154,15 +154,15 @@ nav:
       - Embedding:
           - Qwen3:
               - models/qwen3-embedding.md
-      - Reranking and classification:
-          - Qwen3:
-              - models/qwen3-reranker.md
+      - Rust engine examples:
+          - K-EXAONE:
+              - models/k-exaone-nvfp4.md
   - Developer guide:
       - design/architecture.md
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
-      - develop/frameworks.md
+      - engine/frameworks.md
       - develop/testing.md
       - design/testing.md
       - design/ci.md

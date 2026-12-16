@@ -7,39 +7,27 @@
 //! - Every row of the input's envelope is projected. Candidates stage the rows' lanes once a
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
-use crate::Module;
+use crate::Op;
 use crate::ops::index::gather;
 use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
 use crate::ops::normalization::{self, FeatureSlices, Spread};
 use crate::ops::reduction::Candidates;
+use crate::specialize::vocabulary;
 use crate::tensor::{axis::Tile, mapping::Rows as Layout, parallel::Chip};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 
-/// A slice's data memory is sixteen pages of 32 KiB.
-const PAGE: usize = 32 * 1024;
-
-/// Data memory two passes of BF16 weights may take: the rest holds a pass's FP32 logits, the
-/// resident per-vocabulary vectors and the staged rows.
-const WEIGHTS: usize = 9 * PAGE;
-
-/// The most vocabulary rows a pass holds.
-const ROWS: usize = 264;
-
-/// A pass's rows come eight at a time, since a per-vocabulary vector holds eight rows a word.
-const STEP: usize = 8;
-
-/// A slice's vocabulary rows one pass holds: the most rows, at most `ROWS` and whole
-/// multiples of `STEP`, that split the slice's `Block` of rows into passes.
+/// A slice's vocabulary rows one pass holds: the most rows, at most `vocabulary::ROWS` and whole
+/// multiples of `vocabulary::STEP`, that split the slice's `Block` of rows into passes.
 #[derive(Clone, Debug)]
 pub(crate) struct Pass<Block>(PhantomData<Block>);
 
 impl<Block: M + 'static> AxisName for Pass<Block> {
     const NAME: Ident = Ident::new("Pass");
 
-    const SIZE: usize = pass(<Block as M>::SIZE, ROWS, STEP);
+    const SIZE: usize = vocabulary::pass(<Block as M>::SIZE, vocabulary::ROWS, vocabulary::STEP);
 }
 
 pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Block<Hidden, V>>>;
@@ -51,10 +39,10 @@ pub(crate) struct Contraction<Hidden>(PhantomData<Hidden>);
 impl<Hidden: AxisName> AxisName for Contraction<Hidden> {
     const NAME: Ident = Ident::new("Contraction");
 
-    const SIZE: usize = chunk(Hidden::SIZE);
+    const SIZE: usize = vocabulary::chunk(Hidden::SIZE);
 }
 
-type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
+pub(crate) type Chunk<Hidden> = Symbol<Contraction<Hidden>>;
 
 /// The features of each input row that one slice of a [`Spread`] holds.
 type Feature<Hidden> = Symbol<normalization::Chunk<Hidden>>;
@@ -137,7 +125,7 @@ pub(crate) type Column<Hidden, V> = m![
 
 /// Every row's logits into `candidates`, pass by pass while each pass is live.
 impl<'c, Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Module<(
+    Op<(
         &Spread<Hidden, Rows, Chips>,
         &mut Candidates<'c, Hidden, V, Rows, Chips>,
     )> for Affine<Matrix, Offset>
@@ -173,7 +161,7 @@ where
 
 /// Every row's scores into `scores`, a pass's columns while the pass is live.
 impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Module<(
+    Op<(
         &Spread<Hidden, Rows, Chips>,
         &mut HbmTensor<f32, Chips, m![Rows, V]>,
     )> for Affine<Matrix, Offset>
@@ -249,7 +237,7 @@ where
 
 /// Each row's scores of the padded vocabulary, as a borrowed tree's head projects them; every row
 /// of the envelope is projected.
-impl<'w, H: AxisName, V: AxisName, R: AxisName> Module<&mut gather::Rows<'_, bf16, H, R>>
+impl<'w, H: AxisName, V: AxisName, R: AxisName> Op<&mut gather::Rows<'_, bf16, H, R>>
     for Affine<&'w HbmTensor<bf16, Chip, m![V, H]>, &'w HbmTensor<f32, Chip, m![V]>>
 {
     type Output = HbmTensor<f32, Chip, m![R, V]>;
@@ -272,7 +260,7 @@ impl<'w, H: AxisName, V: AxisName, R: AxisName> Module<&mut gather::Rows<'_, bf1
 pub(crate) struct ToDm<Hidden>(pub(crate) PhantomData<Hidden>);
 
 impl<Hidden: AxisName, V: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Module<&HbmTensor<D, Chips, m![V]>> for ToDm<Hidden>
+    Op<&HbmTensor<D, Chips, m![V]>> for ToDm<Hidden>
 {
     type Output = Columns<Hidden, V, D, Chips>;
 
@@ -282,7 +270,7 @@ impl<Hidden: AxisName, V: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 impl<Hidden: AxisName, R: AxisName, Chips: M + 'static>
-    Module<&gather::Rows<'_, bf16, Hidden, R, Chips>> for ToDm<Hidden>
+    Op<&gather::Rows<'_, bf16, Hidden, R, Chips>> for ToDm<Hidden>
 {
     type Output = Spread<Hidden, R, Chips>;
 
@@ -295,6 +283,107 @@ impl<Hidden: AxisName, R: AxisName, Chips: M + 'static>
         hidden.to_dm(&mut device.tdma)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::{attention::geometry::Hidden, linear::Biased};
+    use crate::tensor::axis::Rows;
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Vocabulary = 8192];
+
+    #[device(chip = 1)]
+    fn scored<H: AxisName, V: AxisName, R: AxisName>(
+        device: &mut Device,
+        head: &Biased<H, V>,
+        input: &HbmTensor<bf16, Chip, m![R, H]>,
+    ) -> HbmTensor<f32, Chip, m![R, V]> {
+        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
+        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        let mut scores = HbmTensor::new();
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+        scores
+    }
+
+    /// Each row's scores are its features' products with each token's weights plus the token's
+    /// bias, exactly, whether a slice holds sixteen features of a row or more.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scores_each_row_at_any_hidden_width() {
+        let _lease = DEVICE.lock().await;
+        scores_each_row::<Hidden<1024>>().await;
+        scores_each_row::<Hidden<5120>>().await;
+    }
+
+    /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end; weights are
+    /// sixteenths and biases carry bits BF16 drops, so every score is exact in FP32.
+    async fn scores_each_row<H: AxisName>() {
+        type R = Rows<16>;
+        let slice = <Symbol<normalization::Chunk<H>> as M>::SIZE;
+        let features = |row: usize| [row * slice + slice - 1, H::SIZE - 1 - row * (slice + 1)];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let weight: Vec<bf16> = (0..Vocabulary::SIZE * H::SIZE)
+            .map(|_| bf16::from_f32((next() >> 60) as f32 / 16.0 - 0.5))
+            .collect();
+        let bias: Vec<f32> = (0..Vocabulary::SIZE)
+            .map(|_| (next() >> 54) as f32 / 1024.0 - 0.5)
+            .collect();
+        let mut input = vec![bf16::from_f32(0.0); R::SIZE * H::SIZE];
+        for row in 0..R::SIZE {
+            let [first, second] = features(row);
+            input[row * H::SIZE + first] = bf16::from_f32(1.0);
+            input[row * H::SIZE + second] = bf16::from_f32(2.0);
+        }
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let head = Biased::<H, Vocabulary>::new(
+            HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            HostTensor::<f32, m![Vocabulary]>::from_vec(bias.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        );
+        let input = HostTensor::<bf16, m![R, H]>::from_vec(input)
+            .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let scores = launch(scored, (&mut device, &head, &input))
+            .await
+            .unwrap()
+            .to_host::<m![R, Vocabulary]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for row in 0..R::SIZE {
+            let [first, second] = features(row);
+            for token in 0..Vocabulary::SIZE {
+                let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
+                assert_eq!(
+                    scores[row * Vocabulary::SIZE + token],
+                    coefficient(first) + 2.0 * coefficient(second) + bias[token],
+                    "width {}, row {row}, token {token}",
+                    H::SIZE,
+                );
+            }
+        }
+    }
+}
+
+/// Prearranged readout weights. Each transfer moves complete slice tiles.
+pub(crate) type Ordered<H, V> = m![
+    V % ({Block<H,V>}) / ({PassRows<H,V>}),
+    V / ({Block<H,V>}), H / ({Chunk<H>}),
+    V % ({PassRows<H,V>}), H % ({Chunk<H>})
+];
 
 /// Runs `pass` on each pass's written weights, pass `p + 1`'s weights issued before pass `p` runs.
 fn stream<Hidden: AxisName, V: AxisName, Chips: M + 'static>(
@@ -493,118 +582,36 @@ fn stage<
     }
 }
 
-/// Hidden features each slice contracts.
-const fn chunk(hidden: usize) -> usize {
-    match 2 * ROWS * (hidden / 16) * 2 <= WEIGHTS {
-        true => hidden / 16,
-        false => hidden / 32,
-    }
-}
-
-/// The rows a pass holds: the most rows, at most `most` and a multiple of `step`, that split a
-/// slice's `block` of vocabulary rows into whole passes.
-const fn pass(block: usize, most: usize, step: usize) -> usize {
-    let mut rows = most - most % step;
-    while rows > 0 && !block.is_multiple_of(rows) {
-        rows -= step;
-    }
-    assert!(
-        rows > 0,
-        "no pass of whole steps splits the vocabulary block"
-    );
-    rows
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ops::{attention::geometry::Hidden, linear::Biased};
-    use crate::tensor::axis::Rows;
-    use crate::tests::DEVICE;
-    use furiosa_opt_std::runtime::launch;
-
-    axes![Vocabulary = 8192];
-
-    #[device(chip = 1)]
-    fn scored<H: AxisName, V: AxisName, R: AxisName>(
-        device: &mut Device,
-        head: &Biased<H, V>,
-        input: &HbmTensor<bf16, Chip, m![R, H]>,
-    ) -> HbmTensor<f32, Chip, m![R, V]> {
-        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
-        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut scores = HbmTensor::new();
-        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
-        scores
-    }
-
-    /// Each row's scores are its features' products with each token's weights plus the token's
-    /// bias, exactly, whether a slice holds sixteen features of a row or more.
-    #[tokio::test(flavor = "current_thread")]
-    async fn scores_each_row_at_any_hidden_width() {
-        let _lease = DEVICE.lock().await;
-        scores_each_row::<Hidden<1024>>().await;
-        scores_each_row::<Hidden<5120>>().await;
-    }
-
-    /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end; weights are
-    /// sixteenths and biases carry bits BF16 drops, so every score is exact in FP32.
-    async fn scores_each_row<H: AxisName>() {
-        type R = Rows<16>;
-        let slice = <Symbol<normalization::Chunk<H>> as M>::SIZE;
-        let features = |row: usize| [row * slice + slice - 1, H::SIZE - 1 - row * (slice + 1)];
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
+pub(crate) fn ordered<H: AxisName, V: AxisName, R: AxisName, C: M + 'static>(
+    device: &mut Device,
+    matrix: &HbmTensor<bf16, C, Ordered<H, V>>,
+    input: &Spread<H, R, C>,
+    bias: &Columns<H, V, f32, C>,
+    candidates: &mut Candidates<'_, H, V, R, C>,
+) {
+    let lanes = stage::<H, V, R, Groups<R>, _, _>(device, input.view());
+    let load = |device: &mut Device, at: usize| -> Weights<C, H, V> {
+        matrix
+            .view()
+            .tile::<m![V % ({Block<H,V>}) / ({PassRows<H,V>})], 1, m![
+                {Passes<H,V>}=1#({Passes<H,V>}),
+                V / ({Block<H,V>}), H / ({Chunk<H>}),
+                V % ({PassRows<H,V>}), H % ({Chunk<H>})
+            ]>(at)
+            .to_dm(&mut device.tdma)
+    };
+    let mut current = load(device, 0);
+    #[unroll]
+    for at in 0..<Passes<H, V> as M>::SIZE {
+        let next = if at + 1 < <Passes<H, V> as M>::SIZE {
+            load(device, at + 1)
+        } else {
+            DmTensor::new()
         };
-        let weight: Vec<bf16> = (0..Vocabulary::SIZE * H::SIZE)
-            .map(|_| bf16::from_f32((next() >> 60) as f32 / 16.0 - 0.5))
-            .collect();
-        let bias: Vec<f32> = (0..Vocabulary::SIZE)
-            .map(|_| (next() >> 54) as f32 / 1024.0 - 0.5)
-            .collect();
-        let mut input = vec![bf16::from_f32(0.0); R::SIZE * H::SIZE];
-        for row in 0..R::SIZE {
-            let [first, second] = features(row);
-            input[row * H::SIZE + first] = bf16::from_f32(1.0);
-            input[row * H::SIZE + second] = bf16::from_f32(2.0);
-        }
-        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let head = Biased::<H, Vocabulary>::new(
-            HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-            HostTensor::<f32, m![Vocabulary]>::from_vec(bias.clone())
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-        );
-        let input = HostTensor::<bf16, m![R, H]>::from_vec(input)
-            .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
-            .await
-            .unwrap();
-        let scores = launch(scored, (&mut device, &head, &input))
-            .await
-            .unwrap()
-            .to_host::<m![R, Vocabulary]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        for row in 0..R::SIZE {
-            let [first, second] = features(row);
-            for token in 0..Vocabulary::SIZE {
-                let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
-                assert_eq!(
-                    scores[row * Vocabulary::SIZE + token],
-                    coefficient(first) + 2.0 * coefficient(second) + bias[token],
-                    "width {}, row {row}, token {token}",
-                    H::SIZE,
-                );
-            }
-        }
+        let logits: Logits<H, V, R, C> = biased(device, (&current, &lanes, bias), at, |sums| {
+            sums.commit_trim::<m![{Layout<R>::Lanes} # 8]>().commit()
+        });
+        candidates.push(device, &logits, at);
+        current = next;
     }
 }

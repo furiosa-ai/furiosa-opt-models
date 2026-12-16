@@ -1,11 +1,10 @@
 //! A call's operands in device buffers of its own: its compact history, live row count and
 //! extra read arrays in one buffer and one transfer, and its token rows at the compiled envelope.
 
-use super::{Plan, Rows, compact::Table};
-use crate::tensor::alias;
-use furiosa_opt_kernels::modules::attention::key_value::History;
-use furiosa_opt_kernels::ops::index::{copy, table::FIELDS};
-use furiosa_opt_kernels::tensor::scalar::Value;
+use super::{Batch, Rows, compact::Table};
+use furiosa_opt_models::modules::attention::key_value::History;
+use furiosa_opt_models::ops::index::{copy, copy_four, table::FIELDS};
+use furiosa_opt_models::tensor::{memory::alias, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Cow, io, ops::Range};
 
@@ -27,7 +26,7 @@ impl<R: AxisName, B: AxisName, Chips: M> Staged<R, B, Chips> {
     }
 }
 
-impl<A> Plan<'_, A> {
+impl<A> Batch<'_, A> {
     /// Stages the call for at most `R` rows, a copy on every chip of `Chips`, and `reads` (values
     /// and capacities in words) in one transfer, with a view of each; `table` forms the history of
     /// cache group `group`.
@@ -59,8 +58,8 @@ impl<A> Plan<'_, A> {
             }
             _ => None,
         };
-        // The copy launch that places several requests' rows runs on one chip.
-        if lone.is_none() && Chips::SIZE > 1 {
+        // The copy launches that place several requests' rows run on one or four chips.
+        if lone.is_none() && !matches!(Chips::SIZE, 1 | 4) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "a call on several chips reads one request of the compiled rows in place",
@@ -94,7 +93,11 @@ impl<A> Plan<'_, A> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(io::Error::other)?;
                 let sources = self.tokens.iter().map(|(tokens, _)| tokens.buffer());
-                copy(&mut *device, sources.zip(&mut targets))?;
+                let pairs = sources.zip(&mut targets);
+                match Chips::SIZE {
+                    4 => copy_four(device, pairs)?,
+                    _ => copy(device, pairs)?,
+                }
                 target
             }
             None => {
@@ -186,7 +189,12 @@ impl Staging {
             .map(|range| buffer.alias(range.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
-        let zeros = vec![0; zeroed.as_ref().map_or(0, |target| target.size())];
+        let zeros = vec![
+            0;
+            zeroed
+                .as_ref()
+                .map_or(0, |target| target.size() * Chips::SIZE)
+        ];
         // A transfer to every chip of a buffer reads one copy of the bytes for each chip in turn.
         let copies: Vec<Cow<'_, [u8]>> = (self.filled.iter())
             .scan(&self.host[..], |host, range| {
@@ -224,15 +232,9 @@ impl Staging {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::cache::{Distribution, Slot, Window};
-    use super::super::super::{
-        Batch, Cache, Group, History, Input, Keep, Kind, Limits, Mask, Pool, Position, Sequence,
-        Spec,
-    };
+    use super::super::super::{Cache, CacheSpec, Group, Keep, Kind, Limits, Pool, Request};
     use super::*;
-    use crate::Hbm;
-    use crate::tensor::{Dtype, Tensor};
-    use furiosa_opt_kernels::tensor::parallel::Chip;
+    use furiosa_opt_models::tensor::parallel::Chip;
 
     axes![Envelope = 8, Tables = 64];
 
@@ -253,12 +255,12 @@ mod tests {
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+            let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
             let limits = Limits {
                 window: 64,
                 rows: Envelope::SIZE,
                 prompt_slots: None,
-                cache: Spec {
+                cache: CacheSpec {
                     pools: vec![Pool {
                         block: 16,
                         bytes: 64,
@@ -267,48 +269,33 @@ mod tests {
                         pool: 0,
                         layers: 0..1,
                         kind: Kind::Paged,
-                        window: Window::Full,
+                        window: None,
                     }],
-                    distribution: Distribution::Shared,
                 },
                 adapters: 0,
             };
             let cache = Cache::new(&device, &limits.cache, 4)?;
-            let ids = [11i32, 12, 13, 21, 22];
-            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-            let tokens = (HostBufferSlice::from(&bytes[..])
-                .to_hbm(&mut device.pdma)
-                .await)
-                .map_err(io::Error::other)?;
-            let batch = Batch {
-                input: Input::Ids(Tensor::<Hbm>::new(tokens, vec![ids.len()], Dtype::I32)),
-                position: Position::Sequential,
-                sequences: vec![
-                    Sequence {
-                        len: 3,
-                        history: History {
-                            tokens: 0,
-                            groups: vec![Slot::Paged(vec![0])],
-                        },
-                        mask: Mask::Causal,
-                        keep: Keep::Last,
-                        adapter: None,
-                    },
-                    Sequence {
-                        len: 2,
-                        history: History {
-                            tokens: 0,
-                            groups: vec![Slot::Paged(vec![1])],
-                        },
-                        mask: Mask::Causal,
-                        keep: Keep::Last,
-                        adapter: None,
-                    },
-                ],
-            };
-            let plan = Plan::<()>::new(&mut device, &batch, &limits, &cache)?;
+            let mut requests = Vec::new();
+            for (block, ids) in [[11, 12, 13].as_slice(), &[21, 22]].into_iter().enumerate() {
+                let bytes: Vec<u8> = ids.iter().flat_map(|id: &i32| id.to_le_bytes()).collect();
+                let tokens = (HostBufferSlice::from(&bytes[..])
+                    .to_hbm(&mut device.pdma)
+                    .await)
+                    .map_err(io::Error::other)?;
+                requests.push(Request {
+                    rows: vec![vec![u32::try_from(block).unwrap()]],
+                    cached: 0,
+                    tokens: Rows::new(&tokens, 0..ids.len())?,
+                    keep: Keep::Last,
+                    adapter: None,
+                    positions: None,
+                    mask: None,
+                    overrides: Vec::new(),
+                });
+            }
+            let batch = Batch::<()>::new(&requests, &limits, &cache, &[])?;
             let read = vec![5, 6, 7];
-            let (staged, views) = plan
+            let (staged, views) = batch
                 .stage::<Envelope, Tables, Chip>(
                     &mut device,
                     &[(read.clone(), 70)],

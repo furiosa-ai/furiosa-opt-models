@@ -9,9 +9,13 @@ use furiosa_opt_std::prelude::*;
 
 use crate::ops::linear::Groups;
 use crate::ops::linear::{Affine, Linear, Matrix};
+use crate::ops::pointwise::activation::Silu;
+use crate::ops::vector::Silu as _;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use crate::tensor::mapping::Rows as Layout;
+
+pub(crate) mod output;
 
 /// A projection's tiling: the measured choices and the geometry they fix.
 struct Config {
@@ -180,7 +184,7 @@ pub(crate) type Element<In, Out, Rows> =
 pub(crate) type Result<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, Reduced<In, Out>, Element<In, Out, Rows>>;
 
-type Resident<In, Out, X = m![1]> = DmTensor<
+pub(crate) type Resident<In, Out, X = m![1]> = DmTensor<
     bf16,
     X,
     Cluster<In, Out>,
@@ -211,8 +215,8 @@ impl<Rows: AxisName> AxisName for Band<Rows> {
     const NAME: Ident = Ident::new("Band");
 
     const SIZE: usize = {
-        assert!(Rows::SIZE.is_multiple_of(BAND));
-        BAND
+        assert!(Rows::SIZE > 0 && (Rows::SIZE <= BAND || Rows::SIZE.is_multiple_of(BAND)));
+        if Rows::SIZE < BAND { Rows::SIZE } else { BAND }
     };
 }
 
@@ -267,6 +271,9 @@ type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
 type Ring<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, m![In / 16 # 256], m![1, Rows, In % 16]>;
 
+pub(crate) type Paired<In, Out, Rows, X = m![1]> =
+    DmTensor<bf16, X, Cluster<In, Out>, m![In / 32 # 256], m![1, Rows, In % 32]>;
+
 type ChunkRows<In, Out, Rows, X = m![1]> = DmTensor<
     bf16,
     X,
@@ -275,17 +282,38 @@ type ChunkRows<In, Out, Rows, X = m![1]> = DmTensor<
     m![1, Rows, { Chunked<In, Out> }],
 >;
 
+/// Fill all 256 senders with disjoint row and feature packets. The
+/// switch moves the distributed row bits into register time, restoring
+/// the ordinary lane groups before the dot products. A GROUP of
+/// rows contains GROUP / 8 sets of eight lanes. Each set sends
+/// WIDTH features at a time and every STEP-th lane shares a slice.
+type Interleaved<I, O, R, X, const WIDTH: usize, const GROUP: usize, const STEP: usize> = DmTensor<
+    bf16,
+    X,
+    Cluster<I, O>,
+    m![R % { STEP }, R % { GROUP } / 8, I / { WIDTH }],
+    m![1, R / { GROUP }, R % 8 / { STEP }, I % { WIDTH }],
+>;
+
 enum Staged<In: AxisName, Out: AxisName, Rows: AxisName, X: M = m![1]> {
     Replicated(Replicated<In, Out, Rows, X>),
     Transposed(Transposed<In, Out, Rows, X>),
     Ring(Ring<In, Out, Rows, X>),
     Chunk(ChunkRows<In, Out, Rows, X>),
+    Paired(Paired<In, Out, Rows, X>),
 }
 
 /// The route a batch of `B` of the `Rows` takes. A transposed broadcast serves one lane group
 /// only, and a chunk fetch grows with the lanes, so either takes the ring past its reach.
 impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M> Staged<In, Out, Rows, X> {
     const fn route<B: AxisName>() -> Routing {
+        // Broadcast 16-feature packets for the attention output and
+        // singleton down projection rather than fetching replicas per slice.
+        if ((In::SIZE == 2048 || In::SIZE == 512) && Out::SIZE == 6144)
+            || (In::SIZE == 512 && Out::SIZE == 12288 && Rows::SIZE == 1)
+        {
+            return Routing::Ring;
+        }
         match Contraction::<In, Out>::config().routing {
             Routing::Transposed if B::SIZE > axis::Lanes::<Rows>::SIZE => Routing::Ring,
             Routing::Chunk if axis::Lanes::<Rows>::SIZE > 1 => Routing::Ring,
@@ -344,6 +372,21 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source> crate:
     type Output = Staged<In, Out, Rows, V::Chips>;
 
     fn forward(&self, device: &mut Device, input: V) -> Self::Output {
+        // Split the wide activation rows of these projections into pairs of
+        // 16-element packets so that every sender fits on one ring.
+        if const {
+            (In::SIZE == 6144
+                && (Out::SIZE == 2048
+                    || Out::SIZE == 256
+                    || Out::SIZE == 4608
+                    || Out::SIZE == 512
+                    || (Out::SIZE == 1024 && Rows::SIZE == 1)))
+                || (In::SIZE == 4608 && Out::SIZE == 6144)
+        } {
+            let mut rows = DmTensor::new();
+            input.copy(device, rows.view_mut());
+            return Staged::Paired(rows);
+        }
         match const { Staged::<In, Out, Rows, V::Chips>::route::<B>() } {
             Routing::Replicated => {
                 let mut rows = DmTensor::new();
@@ -432,6 +475,8 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usi
                     m![In % 16],
                 >()
                 .to_trf(),
+
+            Self::Paired(input) => paired::<In, Out, Rows, B, X>(device, input.view(), at),
 
             Self::Chunk(input) => device
                 .sub
@@ -945,11 +990,176 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         result: &mut E::Result,
         slab: usize,
     ) {
-        #[unroll]
-        for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
+        let mut pass = |device: &mut Device, at: usize| {
             let lanes = rows.forward(&mut *device, (at, PhantomData::<B>));
             epilogue.store(Self::sums(device, weight, &lanes), result, slab, at);
+        };
+        // Avoid duplicating the whole contraction for each verifier group.
+        if const { Rows::SIZE == 128 } {
+            for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
+                pass(device, at);
+            }
+        } else {
+            #[unroll]
+            for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
+                pass(device, at);
+            }
         }
+    }
+
+    /// Project the router against a resident slab, retaining FP32 sums.
+    pub(crate) fn prefetched_raw<R: AxisName, V: Source>(
+        device: &mut Device,
+        weight: &Resident<In, Out, V::Chips>,
+        input: V,
+    ) -> Wide<In, Out, R, V::Chips> {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let rows = Stage::<In, Out, R, Batch<In, Out, R>>(PhantomData).forward(&mut *device, input);
+        let mut result = DmTensor::new();
+        Self::batches::<R, Batch<In, Out, R>, _, _>(
+            device,
+            &rows,
+            weight,
+            &Unrounded,
+            &mut result,
+            0,
+        );
+        result
+    }
+
+    /// Execute one batch of a projection whose weights are already available in DM.
+    pub(crate) fn prefetched<R: AxisName, V: Source>(
+        device: &mut Device,
+        weight: &Resident<In, Out, V::Chips>,
+        input: V,
+    ) -> Result<In, Out, R, V::Chips> {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        // The output projection has 128 input packets per row. Two
+        // groups of eight rows fill the 256 senders on a single ring.
+        if const { R::SIZE == 16 && In::SIZE == 2048 && Out::SIZE == 6144 } {
+            let mut rows = DmTensor::new();
+            input.copy(device, rows.view_mut());
+            let lanes = interleave::<In, Out, R, R, V::Chips, 16, 16, 1>(device, &rows, 0);
+            InputBatch::<In, Out, R, V::Chips>(lanes).project_one(device, weight)
+        } else {
+            let rows = Stage::<In, Out, R, R>(PhantomData).forward(&mut *device, input);
+            let mut result = DmTensor::new();
+            Self::batches::<R, R, _, _>(device, &rows, weight, &Rounded, &mut result, 0);
+            result
+        }
+    }
+
+    /// One resident group of rows on every chip, with one final rounding to BF16.
+    pub(crate) fn rounded<Rows: AxisName, W, V: Source>(
+        device: &mut Device,
+        weight: &W,
+        input: V,
+    ) -> Result<In, Out, Rows, V::Chips>
+    where
+        W: Matrix<V::Chips, In = In, Out = Out>,
+    {
+        Self::resident(device, weight, input, |_, _| Rounded)
+    }
+
+    /// Multiply by a gate matrix, then apply SiLU to the complete FP32 sums before
+    /// storing the single BF16 rounding. The activation consumes no additional DMA.
+    pub(crate) fn silu<Rows: AxisName, W, V: Source>(
+        device: &mut Device,
+        weight: &W,
+        input: V,
+    ) -> Result<In, Out, Rows, V::Chips>
+    where
+        W: Matrix<V::Chips, In = In, Out = Out>,
+    {
+        Self::resident(device, weight, input, |_, _| Silu)
+    }
+
+    /// Apply a single resident weight tile to successive interleaved
+    /// groups of rows, preserving each reduction and the BF16 output.
+    pub(crate) fn interleaved<
+        R: AxisName,
+        W,
+        V: Source,
+        const WIDTH: usize,
+        const GROUP: usize,
+        const STEP: usize,
+    >(
+        device: &mut Device,
+        weight: &W,
+        input: V,
+    ) -> Result<In, Out, R, V::Chips>
+    where
+        W: Matrix<V::Chips, In = In, Out = Out>,
+    {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let mut rows = DmTensor::new();
+        input.copy(device, rows.view_mut());
+        let weight = weight.tile::<Self>(device, 0);
+        let mut result = DmTensor::new();
+        for at in 0..<m![R / ({ Symbol<Batch<In, Out, R>> })] as M>::SIZE {
+            let lanes = interleave::<In, Out, R, Batch<In, Out, R>, V::Chips, WIDTH, GROUP, STEP>(
+                device, &rows, at,
+            );
+            <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+                &Rounded,
+                Self::sums(device, &weight, &lanes),
+                &mut result,
+                0,
+                at,
+            );
+        }
+        result
+    }
+
+    /// Reuse each group of input rows in the tensor registers while
+    /// projecting both K/V or gate/up. Only the gate takes a SiLU.
+    /// Each 6144-wide row occupies 128 slices, as for the Q projection.
+    pub(crate) fn pair_rows<R: AxisName, W, V: Source, const GATE: bool>(
+        device: &mut Device,
+        first: &W,
+        second: &W,
+        input: V,
+    ) -> (Result<In, Out, R, V::Chips>, Result<In, Out, R, V::Chips>)
+    where
+        W: Matrix<V::Chips, In = In, Out = Out>,
+    {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let mut rows = DmTensor::new();
+        input.copy(device, rows.view_mut());
+        let lhs = first.tile::<Self>(device, 0);
+        let rhs = second.tile::<Self>(device, 0);
+        let mut a = DmTensor::new();
+        let mut b = DmTensor::new();
+        for at in 0..<m![R / ({ Symbol<Batch<In, Out, R>> })] as M>::SIZE {
+            let lanes =
+                interleave::<In, Out, R, Batch<In, Out, R>, V::Chips, 48, 16, 1>(device, &rows, at);
+            let sums = Self::sums(device, &lhs, &lanes);
+            if const { GATE } {
+                <Silu as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+                    &Silu, sums, &mut a, 0, at,
+                );
+            } else {
+                <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+                    &Rounded, sums, &mut a, 0, at,
+                );
+            }
+            <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+                &Rounded,
+                Self::sums(device, &rhs, &lanes),
+                &mut b,
+                0,
+                at,
+            );
+        }
+        (a, b)
     }
 
     /// Every row of `input`, staged once, against every slab of `weight`; `epilogue(slab)` writes
@@ -987,6 +1197,140 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             pass(device, &weight, &mut result, slab);
         }
         result
+    }
+}
+
+/// A common projection input retained in the tensor registers of each slice.
+/// Attention K/V and dense gate/up projections reuse the complete decode batch.
+pub(crate) struct InputBatch<In: AxisName, Out: AxisName, R: AxisName, X: M>(
+    Lanes<In, Out, R, R, X>,
+);
+
+impl<In: AxisName, Out: AxisName, R: AxisName, X: M> InputBatch<In, Out, R, X> {
+    pub(crate) fn stage<V: Source<Chips = X>>(device: &mut Device, input: V) -> Self {
+        const {
+            assert!(R::SIZE == Batch::<In, Out, R>::SIZE);
+        }
+        let rows = Stage::<In, Out, R, R>(PhantomData).forward(&mut *device, input);
+        Self(rows.forward(device, (0, PhantomData::<R>)))
+    }
+
+    /// RMS normalization already produces 32-element packets on the
+    /// corresponding feature slices. Both clusters hold all rows.
+    pub(crate) fn normalized(
+        device: &mut Device,
+        input: &crate::ops::normalization::Spread<In, R, X>,
+    ) -> Self {
+        const {
+            assert!(crate::ops::normalization::Chunk::<In>::SIZE == 32);
+            assert!(Batch::<In, Out, R>::SIZE == R::SIZE);
+        }
+        // SAFETY: relabel only the two cluster replicas and the unit
+        // dimension of each slice. The feature and row order is unchanged.
+        let view = unsafe { input.view().reshape() };
+        Self(paired::<In, Out, R, R, X>(device, view, 0))
+    }
+
+    /// Broadcast a previously staged 16-element activation ring into the TRF.
+    pub(crate) fn from_ring(device: &mut Device, rows: Ring<In, Out, R, X>) -> Self {
+        const {
+            assert!(R::SIZE == Batch::<In, Out, R>::SIZE);
+        }
+        Self(Staged::Ring(rows).forward(device, (0, PhantomData::<R>)))
+    }
+
+    /// Keep the router's FP32 sums when its input comes straight from RMSNorm.
+    pub(crate) fn project_raw(
+        &self,
+        device: &mut Device,
+        weight: &Resident<In, Out, X>,
+    ) -> Wide<In, Out, R, X> {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let mut result = DmTensor::new();
+        <Unrounded as Epilogue<In, Out, R, R, X>>::store(
+            &Unrounded,
+            Contraction::<In, Out>::sums(device, weight, &self.0),
+            &mut result,
+            0,
+            0,
+        );
+        result
+    }
+
+    pub(crate) fn project_one(
+        &self,
+        device: &mut Device,
+        weight: &Resident<In, Out, X>,
+    ) -> Result<In, Out, R, X> {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let mut result = DmTensor::new();
+        <Rounded as Epilogue<In, Out, R, R, X>>::store(
+            &Rounded,
+            Contraction::<In, Out>::sums(device, weight, &self.0),
+            &mut result,
+            0,
+            0,
+        );
+        result
+    }
+
+    pub(crate) fn gate_up<W: Matrix<X, In = In, Out = Out>>(
+        &self,
+        device: &mut Device,
+        gate: &W,
+        up: &W,
+    ) -> (Result<In, Out, R, X>, Result<In, Out, R, X>) {
+        let mut g = DmTensor::new();
+        let mut u = DmTensor::new();
+        #[unroll]
+        for slab in 0..<Passes<In, Out> as M>::SIZE {
+            let g_weight = gate.tile::<Contraction<In, Out>>(device, slab);
+            let u_weight = up.tile::<Contraction<In, Out>>(device, slab);
+            self.pair(device, (&g_weight, &u_weight), (&mut g, &mut u), slab);
+        }
+        (g, u)
+    }
+
+    pub(crate) fn gate_up_prefetched(
+        &self,
+        device: &mut Device,
+        gate: &Resident<In, Out, X>,
+        up: &Resident<In, Out, X>,
+    ) -> (Result<In, Out, R, X>, Result<In, Out, R, X>) {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let mut g = DmTensor::new();
+        let mut u = DmTensor::new();
+        self.pair(device, (gate, up), (&mut g, &mut u), 0);
+        (g, u)
+    }
+
+    fn pair(
+        &self,
+        device: &mut Device,
+        (g_weight, u_weight): (&Resident<In, Out, X>, &Resident<In, Out, X>),
+        (g, u): (&mut Result<In, Out, R, X>, &mut Result<In, Out, R, X>),
+        slab: usize,
+    ) {
+        <Silu as Epilogue<In, Out, R, R, X>>::store(
+            &Silu,
+            Contraction::<In, Out>::sums(device, g_weight, &self.0),
+            g,
+            slab,
+            0,
+        );
+        <Rounded as Epilogue<In, Out, R, R, X>>::store(
+            &Rounded,
+            Contraction::<In, Out>::sums(device, u_weight, &self.0),
+            u,
+            slab,
+            0,
+        );
     }
 }
 
@@ -1135,6 +1479,51 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
             result,
             slab,
             at,
+        );
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In, Out, Rows, B, X>
+    for Silu
+{
+    type Result = Result<In, Out, Rows, X>;
+
+    fn store(
+        &self,
+        sums: Sums<'_, In, Out, Rows, B, X>,
+        result: &mut Self::Result,
+        slab: usize,
+        at: usize,
+    ) {
+        let gate = sums.vector_init()
+            .vector_inter_slice_reduce::<
+                Reduced<In, Out>,
+                m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
+            >(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Out % ({ Block<In, Out> }), { Count<Rows, B> }, { Layout<Rows>::Lanes } # 8 / 4],
+                m![{ Layout<Rows>::Lanes } # 8 % 4],
+            >()
+            .vector_silu()
+            .vector_widen_concat::<
+                m![Out % ({ Block<In, Out> }), { Count<Rows, B> }],
+                m![{ Layout<Rows>::Lanes } # 8],
+            >()
+            .vector_final();
+        Rounded::tail::<
+            _,
+            _,
+            _,
+            _,
+            Layout<Rows>::Lanes,
+            m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+            m![Out % 4],
+            _,
+            _,
+        >(
+            gate,
+            Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
         );
     }
 }
@@ -1350,7 +1739,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 }
 
 /// FP32 sums of a weight slab's outputs, two to a packet.
-type Wide<In, Out, Rows, X = m![1]> = DmTensor<
+pub(crate) type Wide<In, Out, Rows, X = m![1]> = DmTensor<
     f32,
     X,
     Cluster<In, Out>,
@@ -1631,4 +2020,60 @@ mod tests {
             );
         }
     }
+}
+
+fn paired<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M>(
+    device: &mut Device,
+    input: DmTensorView<'_, bf16, X, Cluster<In, Out>, m![In/32#256], m![1, Rows, In % 32]>,
+    at: usize,
+) -> Lanes<In, Out, Rows, B, X> {
+    device
+        .sub
+        .begin(input.tile::<m![Rows / B], 1, m![
+            1, Rows / B = 1 # (Rows / B), Rows % B, In % 32
+        ]>(at))
+        .fetch::<m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }], m![In % 32]>()
+        .switch::<ProjectionSlices<In, Out>, m![
+            { Layout<Rows>::Lanes },
+            { Count<Rows, B> },
+            { Chunked<In, Out> } / 32
+        ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
+        .collect::<
+            m![{ Layout<Rows>::Lanes }, { Count<Rows, B> }, { Chunked<In, Out> } / 16],
+            m![In % 16],
+        >()
+        .to_trf()
+}
+
+fn interleave<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    B: AxisName,
+    X: M,
+    const WIDTH: usize,
+    const GROUP: usize,
+    const STEP: usize,
+>(
+    device: &mut Device,
+    input: &Interleaved<I, O, R, X, WIDTH, GROUP, STEP>,
+    at: usize,
+) -> Lanes<I, O, R, B, X> {
+    const {
+        assert!(STEP * GROUP * I::SIZE == 8 * WIDTH * 256);
+        assert!(GROUP.is_multiple_of(8) && 8usize.is_multiple_of(STEP));
+        assert!(WIDTH.is_multiple_of(16) && <Chunked<I, O> as M>::SIZE.is_multiple_of(WIDTH));
+        assert!(B::SIZE.is_multiple_of(GROUP));
+    }
+    device
+        .sub
+        .begin(input.view().tile::<m![R / B], 1, m![
+            1, R / B = 1 # (R / B), R % B / {GROUP}, R % 8 / {STEP}, I % {WIDTH}
+        ]>(at))
+        .fetch::<m![R % 8 / { STEP }, R % B / { GROUP }], m![I % { WIDTH }]>()
+        .switch::<ProjectionSlices<I, O>, m![
+            {Layout<R>::Lanes},{Count<R,B>},{Chunked<I,O>}/{WIDTH}
+        ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
+        .collect::<m![{Layout<R>::Lanes},{Count<R,B>},{Chunked<I,O>}/16], m![I % 16]>()
+        .to_trf()
 }

@@ -232,7 +232,7 @@ impl<
     ) -> Window<Self> {
         let mut partial = Partial::<Self>::new();
         let mut lse = Local::<Self>::new();
-        Self::attend_precise::<m![1], _, _, _, _, _>(
+        Self::attend_precise::<m![1], m![1], m![1, Groups], _, _, _, _, _>(
             device,
             query.view(),
             kv.view().tile::<m![KeyValue], 1, Half<Head>>(0),

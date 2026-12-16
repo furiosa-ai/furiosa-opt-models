@@ -17,6 +17,8 @@ const FIRST: TagGuard =
 const SECOND: TagGuard =
     TagGuard::matches([BitReq::Ignore, BitReq::Zero, BitReq::Ignore, BitReq::Ignore]);
 
+type ScalarRows<R, C, X, Sl> = VrfTensor<f32, C, X, Sl, m![{R},1 # 8]>;
+
 /// Each row `R` of `partials` merged over its summands `S` onto the `Merged` slices, statistics
 /// agreed over a group's `Agreed` slices, each slice adding `regularizer` to its group's divisor.
 pub(crate) fn merge<
@@ -40,9 +42,37 @@ pub(crate) fn merge<
     ),
     regularizer: f32,
 ) -> DmTensor<bf16, Chip, Cluster, Merged, O> {
+    let top = maximum::<S, SliceTime, R, Agreed, _, _, _, _>(device, lses.clone());
+    let total: ScalarRows<R, Chip, Cluster, Agreed> =
+        divisor::<S, SliceTime, R, Agreed, _, _, _, _>(
+            &mut device.main,
+            lses.clone(),
+            &top,
+            regularizer,
+        )
+        .to_vrf(&mut device.sub);
+    // SAFETY: the collective gives each of a group's slices the group's divisor.
+    let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { total.reshape() };
+    weighted::<S, SliceTime, R, Head, _, _, _, _, _, _, _>(device, (partials, lses), top, total)
+}
+
+/// One maximum per row, replicated to every slice in its reduction group.
+pub(crate) fn maximum<
+    S: AxisName,
+    SliceTime: M,
+    R: M,
+    Agreed: M,
+    Chip: M,
+    Cluster: M,
+    Slices: M,
+    L: M,
+>(
+    device: &mut Device,
+    lses: DmTensorView<'_, f32, Chip, Cluster, Slices, L>,
+) -> ScalarRows<R, Chip, Cluster, Slices> {
     let top: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = device
         .main
-        .begin(lses.clone())
+        .begin(lses)
         .fetch::<m![{ R }, { SliceTime }], m![1 # 8]>()
         .collect::<m![{ R }, { SliceTime }], m![1 # 8]>()
         .vector_init()
@@ -54,25 +84,64 @@ pub(crate) fn merge<
         .vector_final()
         .to_vrf(&mut device.sub);
     // SAFETY: the collective gives each of a group's slices the group's largest lse.
-    let top: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { top.reshape() };
-    let total: VrfTensor<f32, Chip, Cluster, Agreed, m![{ R }, 1 # 8]> = device
-        .main
-        .begin(lses.clone())
+    unsafe { top.reshape() }
+}
+
+/// Merge divisors may be materialized separately when the value contraction
+/// can omit fully masked shards but the divisor must account for their epsilon.
+pub(crate) fn divisor<
+    'l,
+    S: AxisName,
+    SliceTime: M,
+    R: M,
+    Agreed: M,
+    Chip: M,
+    Cluster: M,
+    Slices: M,
+    L: M,
+>(
+    main: &'l mut TuContext<{ Tu::Main }>,
+    lses: DmTensorView<'l, f32, Chip, Cluster, Slices, L>,
+    top: &ScalarRows<R, Chip, Cluster, Slices>,
+    regularizer: f32,
+) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, Agreed, R, m![1 # 8]> {
+    main.begin(lses)
         .fetch::<m![{ R }, { SliceTime }], m![1 # 8]>()
         .collect::<m![{ R }, { SliceTime }], m![1 # 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
         .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(FIRST, &top))
+        .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(FIRST, top))
         .vector_fp_unary(FpUnaryOp::Exp)
         .vector_intra_slice_reduce::<S, R, m![1 # 4]>(IntraSliceReduceOpF32::Add)
         .vector_widen_pad::<m![1 # 8]>()
         .vector_clip(ClipBinaryOpF32::Add, regularizer)
         .vector_inter_slice_reduce::<Agreed, R>(InterSliceReduceOpF32::Add)
         .vector_final()
-        .to_vrf(&mut device.sub);
-    // SAFETY: the collective gives each of a group's slices the group's divisor.
-    let total: VrfTensor<f32, Chip, Cluster, Slices, m![{ R }, 1 # 8]> = unsafe { total.reshape() };
+}
+
+/// Weight and combine partials over just the participating shards.
+pub(crate) fn weighted<
+    S: AxisName,
+    SliceTime: M,
+    R: M,
+    Head: M,
+    Chip: M,
+    Cluster: M,
+    Slices: M,
+    Merged: M,
+    P: M,
+    L: M,
+    O: M,
+>(
+    device: &mut Device,
+    (partials, lses): (
+        DmTensorView<'_, f32, Chip, Cluster, Slices, P>,
+        DmTensorView<'_, f32, Chip, Cluster, Slices, L>,
+    ),
+    top: ScalarRows<R, Chip, Cluster, Slices>,
+    total: ScalarRows<R, Chip, Cluster, Slices>,
+) -> DmTensor<bf16, Chip, Cluster, Merged, O> {
     let shares: VrfTensor<f32, Chip, Cluster, Slices, m![{ SliceTime }, { R }, 1 # 8]> = device
         .main
         .begin(lses)
