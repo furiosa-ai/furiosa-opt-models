@@ -45,8 +45,8 @@ class Speaker(engine.Decoder):
         top_p: builtins.float = 1.0,
     ) -> numpy.typing.NDArray[numpy.int32]:
         r"""
-        The frames belonging to `scores` whose first entries are `firsts`, one each in kept
-        order: `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
+        The frames belonging to `scores` whose first entries are `firsts`, one each in kept order:
+        `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
         predictor's FP32 scores, the predictor fed the row's hidden values and the entries before.
         A draw is the first highest at `temperature` 0, else from the softmax over `temperature`
         of the `top_k` highest (all at 0) and of those the fewest whose mass reaches `top_p`; each
