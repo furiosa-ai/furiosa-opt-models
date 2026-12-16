@@ -316,7 +316,6 @@ fn scores_the_prompt_and_continues_with_w4a16_logits() {
 
 /// The normalized NVFP4 root writes vocabulary scores through its existing unquantized head.
 #[test]
-#[ignore = "opens a device and loads the pinned checkpoint"]
 fn scores_the_prompt_and_continues_with_w4a16_logits() {
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let model = Instance::new(

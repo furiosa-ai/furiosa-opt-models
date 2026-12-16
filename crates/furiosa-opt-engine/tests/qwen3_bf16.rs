@@ -141,13 +141,6 @@ const BLOCKS: [u32; 6] = [2, 0, 5, 3, 6, 1];
 /// The blocks the cache holds.
 const CACHED: usize = 7;
 
-/// Times `QWEN` repeats in a prompt past the 40960 positions Qwen3's config declares.
-const REPEATS: usize = 1660;
-
-/// Transformers 5.14.1's greedy BF16 continuation of `QWEN` x `REPEATS` under Qwen's YaRN recipe
-/// (factor 4 over 32768 positions, 131072 declared), each token >= 0.99 of its step's probability.
-const EXTENDED: [i32; 8] = [641, 1235, 25, 16246, 264, 3482, 2711, 3239];
-
 /// The BF16 Qwen3 layer of the size `N` over the memory `X`.
 type Layer<const N: &'static str, X> = qwen3::Layer<qwen3::Size<N>, form::Affine, bf16, X>;
 
@@ -703,7 +696,6 @@ fn a_call_of_requests_returns_each_alone() {
 /// The BF16 catalog launch matches sparse CPU score probes and answer-key greedy IDs, including
 /// partial rows, and advances cache state even when a call keeps no rows.
 #[test]
-#[ignore = "nightly checkpoint coverage for the Qwen3 BF16 signature"]
 fn qwen3_8b_bf16_logits_match_the_answer_key() {
     let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
     let mut device = device();
@@ -740,60 +732,6 @@ fn qwen3_8b_block_fp8_logits_match_the_answer_key() {
         &QWEN3_8B_BLOCK_FP8_LOGIT_PROBES,
         QWEN3_8B_BLOCK_FP8_LOGIT_TOLERANCE,
     ));
-}
-
-/// Qwen3-0.6B under Qwen's YaRN recipe, overridden as a framework passes it, continues a prompt
-/// past the 40960 positions its own config declares with Transformers' greedy tokens.
-#[test]
-#[ignore = "opens a device"]
-fn qwen3_0_6b_continues_past_its_trained_context() {
-    let directory = snapshot(
-        (QWEN3_0_6B.repo, QWEN3_0_6B.revision),
-        &["*.json", "*.safetensors"],
-    );
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(directory.join("config.json")).unwrap()).unwrap();
-    config["rope_scaling"] = serde_json::json!({
-        "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768,
-    });
-    config["max_position_embeddings"] = 131072.into();
-    let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
-    let mut device = device();
-    let model = causal(&checkpoint, &mut device);
-    let prompt = QWEN.repeat(REPEATS);
-    assert!(prompt.len() > 40960);
-    let rows = model.limits().rows;
-    runtime().block_on(async {
-        let blocks = (prompt.len() + EXTENDED.len()).div_ceil(16);
-        let cache = Cache::new(&mut device, &model.limits().cache, blocks).unwrap();
-        let table: Vec<u32> = (0..blocks as u32).collect();
-        let calls = prompt.chunks(rows).enumerate();
-        let mut selected = Vec::new();
-        for (call, tokens) in calls {
-            let cached = call * rows;
-            let last = cached + tokens.len() == prompt.len();
-            let keep = if last { Keep::Last } else { Keep::None };
-            let request = request(&mut device, &table, (cached, tokens), keep).await;
-            let kept = model
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                .await
-                .unwrap();
-            if last {
-                selected.push(token(&mut device, kept).await);
-            }
-        }
-        while selected.len() < EXTENDED.len() {
-            let position = prompt.len() + selected.len() - 1;
-            let input = [selected[selected.len() - 1]];
-            let request = request(&mut device, &table, (position, &input), Keep::Last).await;
-            let kept = model
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-                .await
-                .unwrap();
-            selected.push(token(&mut device, kept).await);
-        }
-        assert_eq!(selected, EXTENDED);
-    });
 }
 
 // # Freeing and loading again

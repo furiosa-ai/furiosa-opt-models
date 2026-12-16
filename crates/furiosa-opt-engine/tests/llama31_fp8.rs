@@ -168,7 +168,6 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
 }
 
 #[test]
-#[ignore = "opens a device and loads the pinned checkpoint"]
 fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let checkpoint = checkpoint();
