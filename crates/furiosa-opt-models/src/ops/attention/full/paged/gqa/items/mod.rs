@@ -316,6 +316,23 @@ pub(crate) mod tests {
         .to_hbm(&mut device.tdma)
     }
 
+    #[device(chip = 1)]
+    fn cast_cache_codes(
+        device: &mut Device,
+        codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
+    ) -> HbmTensor<f32, Chip, m![LookupRows, Head]> {
+        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 2], m![Head % 2]>(
+            &mut device.tdma,
+        );
+        device
+            .main
+            .begin(codes.view())
+            .fetch::<m![LookupRows, Head / 2], m![Head % 2]>()
+            .fetch_cast::<f32>()
+            .collect::<m![LookupRows, Head / 2], m![Head % 2]>()
+            .to_hbm(&mut device.tdma)
+    }
+
     /// The attended rows: the decode rows, rows past them, and the columns' sinks last.
     type Reach = Rows<1280>;
     type Layout<H, G> = m![{ Symbol<Tiled<Reach, G>> }, H, { Symbol<GroupTile<G>> }, Head];
@@ -565,6 +582,36 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let actual = launch(decode_cache_codes, (&mut device, &input))
+            .await
+            .unwrap()
+            .to_host::<m![LookupRows, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(actual, expected);
+    }
+
+    /// The value path's direct E4M3-to-F32 fetch cast decodes every finite cache byte exactly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fp8_cache_value_cast_matches_scalar_f32_decode() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(cast_cache_codes.topology());
+        let finite_codes: Vec<u8> = (0..=u8::MAX)
+            .filter(|code| (*code & 0x7f) != 0x7f)
+            .collect();
+        assert_eq!(finite_codes.len(), 254);
+        let codes: Vec<f8e4m3> = (0..LookupRows::SIZE * Head::SIZE)
+            .map(|index| {
+                let code = finite_codes[index % finite_codes.len()];
+                <f8e4m3 as ScalarBytes>::from_le_bytes(&[code])
+            })
+            .collect();
+        let expected: Vec<f32> = codes.iter().map(|value| value.to_f32()).collect();
+        let input = HostTensor::<f8e4m3, m![LookupRows, Head]>::from_vec(codes)
+            .to_hbm::<m![1], m![LookupRows, Head]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(cast_cache_codes, (&mut device, &input))
             .await
             .unwrap()
             .to_host::<m![LookupRows, Head]>(&mut device.pdma)
