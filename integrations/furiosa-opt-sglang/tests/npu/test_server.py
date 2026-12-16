@@ -442,6 +442,8 @@ def test_qwen3_asr_transcribes_audio(
 def test_qwen3_tts_returns_audio(tmp_path_factory: pytest.TempPathFactory, chips: Chips) -> None:
     """The OpenAI speech route returns a non-silent waveform for a Base voice-clone request."""
     row = _local_test_checkpoint(QWEN3_TTS)
+    # The shared 128-token text fixture cannot hold the prompt plus 512 codec frames.
+    row["flags"] = [*row.get("flags", []), "--context-length", "1024"]
     reference = "data:audio/wav;base64," + base64.b64encode(_tone_wav(24_000)).decode("ascii")
     body = {
         "model": row["id"],
