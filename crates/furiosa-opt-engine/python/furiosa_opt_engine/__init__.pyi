@@ -165,6 +165,46 @@ class Device:
         Raises:
             RuntimeError: The device failed.
         """
+    def to_hbm(
+        self,
+        pairs: collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]],
+        bulk: builtins.bool = False,
+    ) -> Transfer:
+        r"""
+        Copy each host buffer of `pairs` into the device buffer beside it, chip after chip, as one
+        transfer; return once submitted. Each piece runs after earlier calls and copies on its
+        bytes, before later ones.
+
+        Args:
+            pairs: `(host, device)` buffer pairs to copy in one transfer.
+            bulk: When `True`, yield submission while foreground device calls are active or waiting.
+
+        Raises:
+            ValueError: A host buffer's size is not its device buffer's `len` times the chip count,
+                two device buffers overlap, or a device buffer lies on another device.
+            RuntimeError: The transfer failed before this returns; the `Transfer` raises a later
+                failure.
+        """
+    def to_host(
+        self,
+        pairs: collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]],
+        bulk: builtins.bool = False,
+    ) -> Transfer:
+        r"""
+        Copy each device buffer of `pairs` into the host buffer beside it, chip after chip, as one
+        transfer; return once submitted. Each piece runs after earlier calls and copies that write
+        its device bytes, before later ones.
+
+        Args:
+            pairs: `(device, host)` buffer pairs to copy in one transfer.
+            bulk: When `True`, yield submission while foreground device calls are active or waiting.
+
+        Raises:
+            ValueError: A host buffer's size is not its device buffer's `len` times the chip count,
+                two host buffers overlap, or a device buffer lies on another device.
+            RuntimeError: The transfer, or a call that writes the bytes, failed before this
+                returns; the `Transfer` raises a later failure.
+        """
 
 @typing.final
 class Encoder:
@@ -302,8 +342,8 @@ class HostBuffer:
     NumPy and PyTorch read and change its bytes in place once a copy's `Transfer` is done.
 
     Exporting waits for the copies already submitted on the bytes, and only for those. A later
-    copy through any view of the same bytes reads or writes them while the export is held, so wait
-    for that copy's `Transfer` before using the export.
+    copy or `read_from_file` through any view of the same bytes reads or writes them while the
+    export is held, so wait for it before using the export.
     """
     def __new__(cls, source: int | typing_extensions.Buffer) -> HostBuffer:
         r"""
@@ -317,6 +357,29 @@ class HostBuffer:
     def __len__(self) -> builtins.int:
         r"""
         Size in bytes.
+        """
+    def read_from_file(
+        self,
+        path: builtins.str | os.PathLike | pathlib.Path,
+        offset: builtins.int = 0,
+        size: builtins.int | None = None,
+        file_offset: builtins.int = 0,
+    ) -> builtins.int:
+        r"""
+        Read `size` bytes from `path` at `file_offset` directly into this buffer at `offset`,
+        releasing the GIL during file I/O. Opens `path` even when `size` is zero; on `OSError`,
+        bytes in the target range may be partially written.
+
+        Args:
+            path: File to read from.
+            offset: Start offset in bytes within this buffer.
+            size: Bytes to read; `None` reads the remaining bytes from `offset`.
+            file_offset: Byte offset within the file.
+
+        Raises:
+            ValueError: The range is outside the buffer.
+            OSError: The file cannot be opened or is shorter than `file_offset + size` bytes.
+            RuntimeError: A prior copy writing the bytes failed.
         """
     def slice(self, offset: builtins.int, size: builtins.int) -> HostBuffer:
         r"""

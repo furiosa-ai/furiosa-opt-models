@@ -2,7 +2,7 @@
 //!
 //! Host sources, pinned images, optional device copies, and scoped readers have separate owners.
 
-pub use context::{DeviceContext, SharedDevice};
+pub use context::{DeviceContext, DeviceLock, SharedDevice};
 pub use work::{Completion, block_on};
 
 pub(crate) use cell::Cells;

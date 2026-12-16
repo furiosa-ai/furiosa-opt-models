@@ -94,12 +94,6 @@ struct Context {
     runtime: Runtime,
 }
 
-impl furiosa_opt_engine::residency::DeviceContext for Context {
-    fn device(&mut self) -> &mut Device {
-        &mut self.device
-    }
-}
-
 impl Context {
     /// Opens a device on the first of `placements` that is free, with the runtime that drives it.
     fn open(placements: impl ToPlacements) -> Result<Shared, Error> {
@@ -107,22 +101,26 @@ impl Context {
     }
 
     fn with_device(device: Device) -> Result<Shared, Error> {
+        let chips = usize::from(device.topology().chips);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        Ok(Arc::new(Mutex::new(Self { device, runtime })))
+        Ok(Arc::new(Gate {
+            context: PriorityLock::new(Self { device, runtime }),
+            chips,
+        }))
     }
 
     /// The context of `shared`, for a thread that holds the GIL: while another thread holds the
-    /// context, this one waits for it without the GIL.
-    fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> MutexGuard<'a, Self> {
+    /// context, this one waits for it without the GIL while keeping its foreground reservation.
+    fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> Lease<'a, Self> {
+        let mut urgent = Urgent::enter(&shared.context);
         loop {
-            match shared.try_lock() {
-                Ok(context) => return context,
-                // A panicked call leaves the device and runtime usable, so later calls still run.
-                Err(TryLockError::Poisoned(context)) => return context.into_inner(),
-                Err(TryLockError::WouldBlock) => py.detach(|| drop(shared.lock())),
+            match urgent.try_lock() {
+                Ok(lease) => return lease,
+                Err(held) => urgent = held,
             }
+            py.detach(|| shared.context.wait_free());
         }
     }
 
@@ -134,16 +132,165 @@ impl Context {
         task: impl AsyncFnOnce(&mut Device) -> Result<T, furiosa_opt_std::Error> + Send,
     ) -> Result<T, Error> {
         Ok(py.detach(move || {
-            let mut context = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = shared.lock();
             let Context { device, runtime } = &mut *context;
             runtime.block_on(task(device))
         })?)
     }
 }
 
+/// Mutual exclusion with a foreground lane: bulk callers yield whenever a foreground caller waits
+/// or holds the lock, preventing convoy and futex barge-in.
+struct PriorityLock<T> {
+    inner: Mutex<T>,
+    urgent: Mutex<usize>,
+    idle: std::sync::Condvar,
+}
+
+struct Urgent<'a, T>(&'a PriorityLock<T>);
+
+impl<'a, T> Urgent<'a, T> {
+    fn enter(lock: &'a PriorityLock<T>) -> Self {
+        *lock.urgent.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self(lock)
+    }
+
+    fn try_lock(self) -> Result<Lease<'a, T>, Self> {
+        match self.0.inner.try_lock() {
+            Ok(guard) => Ok(Lease::new(guard, Some(self))),
+            // A panicked call leaves the device and runtime usable, so later calls still run.
+            Err(TryLockError::Poisoned(guard)) => Ok(Lease::new(guard.into_inner(), Some(self))),
+            Err(TryLockError::WouldBlock) => Err(self),
+        }
+    }
+}
+
+impl<T> Drop for Urgent<'_, T> {
+    fn drop(&mut self) {
+        let mut count = self.0.urgent.lock().unwrap_or_else(PoisonError::into_inner);
+        *count -= 1;
+        if *count == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// Exclusive access to a [`PriorityLock`]; releases the mutex before waking bulk waiters.
+struct Lease<'a, T> {
+    inner: Option<MutexGuard<'a, T>>,
+    urgent: Option<Urgent<'a, T>>,
+}
+
+impl<'a, T> Lease<'a, T> {
+    fn new(inner: MutexGuard<'a, T>, urgent: Option<Urgent<'a, T>>) -> Self {
+        Self {
+            inner: Some(inner),
+            urgent,
+        }
+    }
+}
+
+impl<T> Drop for Lease<'_, T> {
+    fn drop(&mut self) {
+        // Release the mutex before decrementing urgent so woken bulk callers see it unlocked.
+        drop(self.inner.take());
+        drop(self.urgent.take());
+    }
+}
+
+impl<T> std::ops::Deref for Lease<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.inner {
+            Some(guard) => guard,
+            None => unreachable!("lease holds its mutex until drop"),
+        }
+    }
+}
+
+impl<T> std::ops::DerefMut for Lease<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.inner {
+            Some(guard) => guard,
+            None => unreachable!("lease holds its mutex until drop"),
+        }
+    }
+}
+
+impl<T> PriorityLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            inner: Mutex::new(value),
+            urgent: Mutex::new(0),
+            idle: std::sync::Condvar::new(),
+        }
+    }
+
+    fn wait_free(&self) {
+        drop(self.inner.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn lock(&self) -> Lease<'_, T> {
+        let urgent = Urgent::enter(self);
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        Lease::new(guard, Some(urgent))
+    }
+
+    fn lock_bulk(&self) -> Lease<'_, T> {
+        loop {
+            let mut urgent = self.urgent.lock().unwrap_or_else(PoisonError::into_inner);
+            while *urgent > 0 {
+                urgent = self
+                    .idle
+                    .wait(urgent)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            drop(urgent);
+            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if *self.urgent.lock().unwrap_or_else(PoisonError::into_inner) > 0 {
+                drop(guard);
+                continue;
+            }
+            return Lease::new(guard, None);
+        }
+    }
+}
+
+/// The device context and immutable chip count shared by every object on one device.
+struct Gate {
+    context: PriorityLock<Context>,
+    chips: usize,
+}
+
+impl Gate {
+    fn lock(&self) -> Lease<'_, Context> {
+        self.context.lock()
+    }
+
+    fn lock_lane(&self, bulk: bool) -> Lease<'_, Context> {
+        if bulk {
+            self.context.lock_bulk()
+        } else {
+            self.context.lock()
+        }
+    }
+
+    fn chips(&self) -> usize {
+        self.chips
+    }
+}
+
+impl furiosa_opt_engine::residency::DeviceLock for Gate {
+    fn with_device(&self, call: &mut dyn FnMut(&mut Device)) {
+        let mut context = self.lock();
+        call(&mut context.device);
+    }
+}
+
 /// The context every object on one device holds; the device stays open while any of them lives.
 /// Lock order: the context, then the GIL; a GIL holder only try-locks it (`Context::lock`).
-type Shared = Arc<Mutex<Context>>;
+type Shared = Arc<Gate>;
 
 /// An engine error, raised in Python by its cause as this module lists them, and a memory request
 /// the runtime refuses as `ValueError`; a Python error stays itself.
@@ -311,5 +458,172 @@ mod tests {
                 assert_eq!(error.value(py).to_string(), message);
             }
         });
+    }
+
+    /// Bulk callers yield while a foreground caller holds or waits for `PriorityLock`, `try_lock`
+    /// reserves the foreground lane, and all lanes recover from poisoned mutexes.
+    #[test]
+    fn bulk_lock_yields_to_foreground_waiters() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let lock = Arc::new(PriorityLock::new(0usize));
+        {
+            let lease = Urgent::enter(&lock)
+                .try_lock()
+                .ok()
+                .expect("uncontended try_lock succeeds");
+            assert_eq!(*lock.urgent.lock().unwrap(), 1);
+            let held = Urgent::enter(&lock)
+                .try_lock()
+                .err()
+                .expect("contended try_lock preserves reservation");
+            assert_eq!(*lock.urgent.lock().unwrap(), 2);
+            drop(held);
+            assert_eq!(*lock.urgent.lock().unwrap(), 1);
+            drop(lease);
+        }
+        assert_eq!(*lock.urgent.lock().unwrap(), 0);
+
+        let (bulk_held_tx, bulk_held_rx) = mpsc::channel();
+        let (bulk_release_tx, bulk_release_rx) = mpsc::channel();
+        let (bulk_done_tx, bulk_done_rx) = mpsc::channel();
+        let bulk_lock = Arc::clone(&lock);
+        let bulk = std::thread::spawn(move || {
+            let first_bulk = bulk_lock.lock_bulk();
+            bulk_held_tx.send(()).unwrap();
+            bulk_release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            drop(first_bulk);
+
+            let mut second_bulk = bulk_lock.lock_bulk();
+            *second_bulk += 10;
+            bulk_done_tx.send(*second_bulk).unwrap();
+        });
+        bulk_held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (fg1_held_tx, fg1_held_rx) = mpsc::channel();
+        let (fg1_release_tx, fg1_release_rx) = mpsc::channel();
+        let fg1_lock = Arc::clone(&lock);
+        let fg1 = std::thread::spawn(move || {
+            let mut value = fg1_lock.lock();
+            *value += 1;
+            fg1_held_tx.send(*value).unwrap();
+            fg1_release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while *lock.urgent.lock().unwrap() < 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(*lock.urgent.lock().unwrap(), 1);
+
+        bulk_release_tx.send(()).unwrap();
+        assert_eq!(fg1_held_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        let (fg2_done_tx, fg2_done_rx) = mpsc::channel();
+        let fg2_lock = Arc::clone(&lock);
+        let fg2 = std::thread::spawn(move || {
+            let mut value = fg2_lock.lock();
+            *value += 1;
+            fg2_done_tx.send(*value).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while *lock.urgent.lock().unwrap() < 2 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(*lock.urgent.lock().unwrap(), 2);
+
+        fg1_release_tx.send(()).unwrap();
+        assert_eq!(fg2_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+        assert_eq!(
+            bulk_done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            12
+        );
+        fg1.join().unwrap();
+        fg2.join().unwrap();
+        bulk.join().unwrap();
+
+        let poison_lock = Arc::clone(&lock);
+        let _ = std::thread::spawn(move || {
+            let mut value = poison_lock.lock();
+            *value = 99;
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(
+            *Urgent::enter(&lock)
+                .try_lock()
+                .ok()
+                .expect("try_lock recovers poison"),
+            99
+        );
+        assert_eq!(*lock.lock(), 99);
+        assert_eq!(*lock.lock_bulk(), 99);
+    }
+
+    /// `Context::lock` keeps a single foreground reservation across GIL detach so bulk callers yield.
+    #[test]
+    fn context_lock_preempts_bulk_across_gil_detach() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        Python::initialize();
+        let shared = context();
+        Python::attach(|py| {
+            let lease = Context::lock(&shared, py);
+            assert_eq!(*shared.context.urgent.lock().unwrap(), 1);
+            drop(lease);
+        });
+        assert_eq!(*shared.context.urgent.lock().unwrap(), 0);
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let (bulk_held_tx, bulk_held_rx) = mpsc::channel();
+        let (bulk_release_tx, bulk_release_rx) = mpsc::channel();
+        let bulk_shared = Arc::clone(&shared);
+        let bulk_order = Arc::clone(&order);
+        let bulk = std::thread::spawn(move || {
+            let first = bulk_shared.lock_lane(true);
+            bulk_held_tx.send(()).unwrap();
+            bulk_release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            drop(first);
+
+            let _second = bulk_shared.lock_lane(true);
+            bulk_order.lock().unwrap().push("bulk");
+        });
+        bulk_held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let fg_shared = Arc::clone(&shared);
+        let fg_order = Arc::clone(&order);
+        let fg = std::thread::spawn(move || {
+            Python::attach(|py| {
+                let lease = Context::lock(&fg_shared, py);
+                assert_eq!(*fg_shared.context.urgent.lock().unwrap(), 1);
+                fg_order.lock().unwrap().push("fg");
+                drop(lease);
+            });
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while *shared.context.urgent.lock().unwrap() < 1 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(*shared.context.urgent.lock().unwrap(), 1);
+
+        bulk_release_tx.send(()).unwrap();
+        fg.join().unwrap();
+        bulk.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["fg", "bulk"]);
+
+        let bound = furiosa_opt_engine::residency::SharedDevice::bind(Arc::clone(&shared));
+        bound
+            .with_device(|device| {
+                assert_eq!(*shared.context.urgent.lock().unwrap(), 1);
+                assert_eq!(device.topology().chips, 1);
+                Ok(())
+            })
+            .unwrap();
     }
 }

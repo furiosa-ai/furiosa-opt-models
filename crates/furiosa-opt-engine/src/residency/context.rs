@@ -21,25 +21,36 @@ impl DeviceContext for Device {
     }
 }
 
+/// A shared lock that serializes exclusive access to one opened device.
+pub trait DeviceLock: Send + Sync + 'static {
+    fn with_device(&self, call: &mut dyn FnMut(&mut Device));
+}
+
+impl<C: DeviceContext> DeviceLock for Mutex<C> {
+    fn with_device(&self, call: &mut dyn FnMut(&mut Device)) {
+        let mut context = self.lock().unwrap_or_else(PoisonError::into_inner);
+        call(context.device());
+    }
+}
+
 /// Retains and serializes access to an existing framework context. Clones and independent
 /// bindings of the same Arc have the same residency identity, including the original executor.
 /// Pinned upload/launch submission uses the lock; their completion waits and eviction run outside
 /// it. Initial pageable placement retains its existing fully copied, blocking load behavior.
 #[derive(Clone)]
 pub struct SharedDevice {
-    shared: Arc<Mutex<dyn DeviceContext>>,
+    shared: Arc<dyn DeviceLock>,
     owner: Owner,
 }
 
 impl SharedDevice {
     /// Bind the original Arc without extracting, moving or reopening its device.
-    pub fn bind<C: DeviceContext>(shared: Arc<Mutex<C>>) -> Self {
-        let placement = shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .device()
-            .placement()
-            .clone();
+    pub fn bind<L: DeviceLock>(shared: Arc<L>) -> Self {
+        let mut placement = None;
+        shared.with_device(&mut |device| {
+            placement = Some(device.placement().clone());
+        });
+        let placement = placement.expect("DeviceLock::with_device must invoke its closure");
         let device: Arc<dyn Any + Send + Sync> = shared.clone();
         Self {
             shared,
@@ -54,15 +65,23 @@ impl SharedDevice {
     /// Submit or inspect work on the bound device. Return pending work so its completion can
     /// be awaited after releasing the lock. Wait for a dependent input before acquiring it.
     pub fn with_device<R>(&self, call: impl FnOnce(&mut Device) -> io::Result<R>) -> io::Result<R> {
-        let mut context = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let device = context.device();
-        if device.placement() != self.placement() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the bound device placement changed",
-            ));
-        }
-        call(device)
+        let mut call = Some(call);
+        let mut result = None;
+        let expected = self.placement();
+        self.shared.with_device(&mut |device| {
+            let call = call
+                .take()
+                .expect("DeviceLock::with_device must invoke its closure once");
+            result = Some(if device.placement() != expected {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the bound device placement changed",
+                ))
+            } else {
+                call(device)
+            });
+        });
+        result.expect("DeviceLock::with_device must invoke its closure")
     }
 
     pub(crate) fn upload<T: Residency>(&self, resident: &Resident<T>) -> io::Result<()> {
