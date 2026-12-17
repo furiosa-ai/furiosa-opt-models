@@ -321,13 +321,16 @@ where
     fn load(context: &mut Context<'_>, projections: Projections<'a, N>) -> Result<Self, LoadError> {
         const { assert!(Part::<Out, N>::SIZE.is_multiple_of(fp8::GROUP)) };
         let parts = projections.read(context, |from, cx| {
+            let mut children = Children::default();
             let codes = cx.field("weight", "weight", |cx| {
                 from.host::<f8e4m3, m![{ Symbol<Part<Out, N>> }, In], m![{ Chips }, { Symbol<Part<Out, N>> }, In]>(cx)
-            })?;
+            });
+            let codes = children.ask(codes)?;
             let scales = cx.field("weight_scale", "", |cx| {
                 fp8::scales::<In, Part<Out, N>, Chips>(from, cx)
-            })?;
-            Ok((codes, scales))
+            });
+            let scales = children.ask(scales)?;
+            children.node(codes.zip(scales))
         })?;
         fn joined<D: Copy>(parts: &[Vec<D>], chips: usize, share: usize) -> Vec<D> {
             (0..chips)

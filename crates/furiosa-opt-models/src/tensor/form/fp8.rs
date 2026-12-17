@@ -737,6 +737,29 @@ mod tests {
             Host<f8e4m3, Chip, m![Joined, In]>,
             Host<f32, Chip, Scales<In, Joined>>,
         >;
+        // An absent code tensor must not hide the same projection's absent scale tensor.
+        let bare = Checkpoint::default();
+        let mut context = Context::new(None);
+        match Weight::load(
+            &mut context,
+            Projections {
+                from: &bare,
+                names: ["gate", "up"],
+            },
+        )
+        .err()
+        {
+            Some(LoadError::Missing(names)) => assert_eq!(
+                names,
+                [
+                    "gate.weight",
+                    "gate.weight_scale",
+                    "up.weight",
+                    "up.weight_scale"
+                ]
+            ),
+            other => panic!("{other:?} is not every missing code and scale"),
+        }
         let left = codes();
         let right: Vec<_> = left.iter().rev().copied().collect();
         let left_scales = [0.37f32, 1.9, 0.0113, 5.3];
