@@ -164,7 +164,8 @@ def rust_sampleable(params: SamplingParams | None) -> bool:
     """Whether the Rust logits sampler covers this request without framework-only processors."""
     return (
         params is not None
-        and params.sampling_type in (SamplingType.GREEDY, SamplingType.RANDOM)
+        and params.sampling_type
+        in (SamplingType.GREEDY, SamplingType.RANDOM, SamplingType.RANDOM_SEED)
         and params.n == 1
         and vllm_sampler_compatible(params)
     )

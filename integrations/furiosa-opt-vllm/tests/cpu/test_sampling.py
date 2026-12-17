@@ -543,6 +543,7 @@ def test_external_token_and_later_rollback_preserve_actual_prefix_and_rng(monkey
     assert token(reference, certain_one) == 1
     emitted, _, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
     assert emitted["native"] == [1]
+    assert "native" in runner.rust_draws and 0 in runner.rust_draws["native"]
     request.output_token_ids.extend(emitted["native"])
     params.trace_decode_token_ids = [1, 0]
     runner.input_batch = batch([request])
