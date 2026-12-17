@@ -3,8 +3,8 @@
 //! - An `Image` is merged patches on the model's device, one row each, and each patch's (x, y)
 //!   position in its frame; a video's frames are one image each, or one image of all of them.
 //! - `Audio` is frames of samples on the model's device, one row each.
-//! - A loaded `Encoder`'s `vision(images)` and `audio(clips)` return each item's rows of the
-//!   language model's width, in order.
+//! - An `Encoder`'s `vision(weights, images)` and `audio(weights, clips)` return each item's rows
+//!   of the language model's width, in order.
 //!
 //! These inputs cover positioned patch features and audio-frame rows. Another processor input form
 //! needs its own typed API; these classes are not a universal media container.

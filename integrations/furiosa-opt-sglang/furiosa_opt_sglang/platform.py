@@ -353,21 +353,25 @@ class Platform(SRTPlatform):
         overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
         hf_config = cast("PretrainedConfig", model_config.hf_config)
         try:
+            import furiosa_opt_engine as engine
+
             checkpoint = configured(server_args.model_path, server_args.revision, overrides)
             if resolved.encoder_only:
-                import furiosa_opt_engine as engine
                 from furiosa_opt_sglang.encoder_adapter import require_adapter
 
                 architectures = getattr(hf_config, "architectures", ()) or ()
                 _ = require_adapter(architectures)
-                engine.EncoderLoadOptions().parse(checkpoint)
+                _ = engine.Encoder(checkpoint)
             else:
-                options(
-                    model_config,
-                    tensor,
-                    resolved.kv_cache_dtype,
-                    deterministic=resolved.enable_deterministic_inference,
-                ).parse(checkpoint)
+                _ = engine.Decoder(
+                    checkpoint,
+                    **options(
+                        model_config,
+                        tensor,
+                        resolved.kv_cache_dtype,
+                        deterministic=resolved.enable_deterministic_inference,
+                    ),
+                )
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         # SGLang leaves the checkpoint's Transformers config untyped.

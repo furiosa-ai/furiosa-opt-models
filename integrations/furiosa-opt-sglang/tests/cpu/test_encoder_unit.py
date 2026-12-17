@@ -30,7 +30,7 @@ def test_encoder_load_uses_decoder_checkpoint_location(
         model_override_args={"override": True},
     )
     device_config = SimpleNamespace(gpu_id=3)
-    loaded_encoder = object()
+    loaded_weights = object()
     calls: dict[str, object] = {}
 
     class Location:
@@ -50,10 +50,14 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             self.placement = placement
             calls["device"] = self
 
-    class LoadOptions:
+    class Encoder:
+        def __init__(self, checkpoint_value: object) -> None:
+            calls["encoder"] = self
+            calls["encoder_checkpoint"] = checkpoint_value
+
         def load(self, checkpoint_value: object, device: object) -> object:
             calls["load"] = (checkpoint_value, device)
-            return loaded_encoder
+            return loaded_weights
 
     monkeypatch.setattr(runtime_context, "get_disagg", lambda: SimpleNamespace(encoder_only=True))
     monkeypatch.setattr(runtime_context, "get_model", lambda: settings)
@@ -61,7 +65,7 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     monkeypatch.setattr(decoder, "Location", Location)
     monkeypatch.setattr(engine, "Placement", Placement)
     monkeypatch.setattr(engine, "Device", Device)
-    monkeypatch.setattr(engine, "EncoderLoadOptions", LoadOptions)
+    monkeypatch.setattr(engine, "Encoder", Encoder)
 
     loaded = encoder.load_encoder_model(
         lambda **_kwargs: pytest.fail("should not delegate"),
@@ -74,9 +78,12 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     device = calls["device"]
     assert isinstance(device, Device)
     assert device.placement == ([3], decoder.PES)
+    assert isinstance(calls["encoder"], Encoder)
+    assert calls["encoder_checkpoint"] == "mapped-checkpoint"
     assert calls["load"] == ("mapped-checkpoint", calls["device"])
     assert isinstance(loaded, EncoderModel)
-    assert loaded.encoder is loaded_encoder
+    assert loaded.encoder is calls["encoder"]
+    assert loaded.weights is loaded_weights
     assert isinstance(loaded.adapter, PositionedEncoderAdapter)
 
 
@@ -104,15 +111,19 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
             self.shape = (len(values), 1)
             self.buffer = Buffer(torch.tensor(values).reshape(-1, 1))
 
+    weights = object()
+
     class Encoder:
         vision_input_width = 1
         audio_input_width = 1
         output_width = 1
 
-        def vision(self, items: list[list[int]]) -> list[Rows]:
+        def vision(self, loaded_weights: object, items: list[list[int]]) -> list[Rows]:
+            assert loaded_weights is weights
             return [Rows(item) for item in items]
 
-        def audio(self, items: list[list[int]]) -> list[Rows]:
+        def audio(self, loaded_weights: object, items: list[list[int]]) -> list[Rows]:
+            assert loaded_weights is weights
             return [Rows(item) for item in items]
 
     class Adapter:
@@ -124,7 +135,7 @@ def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
         def prepare_audio(self, item: object, _input_width: int, _device: object) -> list[int]:
             return item.audio_rows
 
-    model = EncoderModel(Encoder(), None, Adapter())
+    model = EncoderModel(Encoder(), weights, None, Adapter())
     first = SimpleNamespace(vision_rows=[2, 3], audio_rows=[7, 8])
     second = SimpleNamespace(vision_rows=[5], audio_rows=[9])
 

@@ -1,85 +1,46 @@
-//! H3 load-option parsing and refusals at the engine's checkpoint boundary.
+//! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
-use furiosa_opt_engine::{
-    Checkpoint, DecoderLoadOptions, EncoderLoadOptions, LoadError, Quantization,
-};
-use safetensors::Dtype;
+use furiosa_opt_engine::diffusion::minimax_h3::Pipeline;
+use furiosa_opt_engine::{Checkpoint, Decoder, Encoder, LoadError, decoder, encoder};
 use serde_json::json;
 
-/// H3-specific load choices fail before sidecars or weights are needed. The ordinary
-/// decoder refusal contract remains covered at the Qwen3 checkpoint boundary.
+/// Decoder and encoder entry points refuse an H3 checkpoint as unsupported.
 #[test]
-fn refuses_h3_decoder_options_before_documents_and_weights() {
+fn refuses_h3_checkpoint() {
     let empty = tempfile::tempdir().unwrap();
     let source = Checkpoint::new(
         empty.path(),
         Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
     )
     .unwrap();
-    for (options, field) in [
-        (DecoderLoadOptions::new().chips(1).unwrap(), "chips"),
-        (DecoderLoadOptions::new().chips(8).unwrap(), "chips"),
-        (DecoderLoadOptions::new().kv_cache(Dtype::BF16), "kv_cache"),
-        (DecoderLoadOptions::new().layers(0..50), "layers"),
-        (
-            DecoderLoadOptions::new().batch_invariant(),
-            "batch_invariant",
-        ),
-        (
-            DecoderLoadOptions::new().quantization(Quantization::Fp8PerTensor),
-            "quantization",
-        ),
-        (DecoderLoadOptions::new().adapters(), "adapters"),
-    ] {
-        match options
-            .parse(&source)
-            .err()
-            .expect("a refused choice must not read absent files")
-        {
-            LoadError::Unsupported { name, reason } => {
-                assert_eq!(name, field);
-                let expected = match field {
-                    "chips" => "H3 runs on four chips",
-                    "kv_cache" => "H3 has no KV cache",
-                    "layers" => "every implementation loads whole",
-                    "batch_invariant" => "H3 uses its original attention tiling",
-                    "quantization" => "H3 loads its checkpoint precision",
-                    "adapters" => "the MiniMaxH3Pipeline FL2VA implementation takes no adapter",
-                    _ => unreachable!(),
-                };
-                assert_eq!(reason, expected);
-            }
-            other => panic!("{field}: {other:?}"),
-        }
-    }
-
-    match EncoderLoadOptions::new().parse(&source) {
-        Err(LoadError::Unsupported { name, reason }) => {
-            assert_eq!(name, "encoder");
-            assert_eq!(reason, "H3 loads as one complete pipeline");
-        }
-        other => panic!("expected pipeline-only refusal, got {other:?}"),
-    }
+    assert!(matches!(
+        Decoder::new(&source, decoder::Options::new()),
+        Err(LoadError::Unsupported { name, .. }) if name == "pipeline"
+    ));
+    assert!(matches!(
+        Encoder::new(&source, encoder::Options::new()),
+        Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+    ));
 }
 
-/// Parsing H3 checks its component documents before returning a configuration.
+/// Checking H3 requires its component documents before loading any weights.
 #[test]
-fn requires_component_documents_on_parse() {
+fn requires_component_documents() {
     let empty = tempfile::tempdir().unwrap();
     let source = Checkpoint::new(
         empty.path(),
         Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
     )
     .unwrap();
-    match DecoderLoadOptions::new().parse(&source) {
+    match Pipeline::check(&source) {
         Err(LoadError::Missing(names)) => assert_eq!(names, ["model_index.json"]),
         other => panic!("expected missing component index, got {other:?}"),
     }
 }
 
-/// A checkpoint with valid H3 component documents parses as a four-chip pipeline.
+/// A checkpoint with valid H3 component documents passes the four-chip pipeline check.
 #[test]
-fn parses_valid_component_documents_on_four_chips() {
+fn checks_valid_documents() {
     let root = tempfile::tempdir().unwrap();
     let write = |name: &str, value: serde_json::Value| {
         let path = root.path().join(name);
@@ -209,8 +170,6 @@ fn parses_valid_component_documents_on_four_chips() {
     );
 
     let source = Checkpoint::new(root.path(), None).unwrap();
-    let config = DecoderLoadOptions::new().parse(&source).unwrap();
-    assert_eq!(config.architecture(), "MiniMaxH3Pipeline");
-    assert_eq!(config.chips(), 4);
-    assert!(config.is_pipeline());
+    Pipeline::check(&source).unwrap();
+    assert_eq!(Pipeline::CHIPS, 4);
 }

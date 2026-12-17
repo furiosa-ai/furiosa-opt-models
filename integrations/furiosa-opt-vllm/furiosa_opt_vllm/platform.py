@@ -17,9 +17,9 @@ from furiosa_opt_vllm.admission import (
     CONTRACTS,
     Refused,
     adapters,
+    decoder_options,
     encoder_options,
     offload,
-    options,
     speculative,
     verify_checkpoint,
 )
@@ -117,6 +117,8 @@ class FuriosaPlatform(Platform):
         # count, every CPU by default, on which each later sampling kernel waits for busy cores.
         os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if model_config:
+            import furiosa_opt_engine as engine
+
             recurrent_state(model_config, vllm_config.cache_config)
             if vllm_config.is_mm_encoder_only:
                 # Fail before checkpoint verification may access or download weights.
@@ -124,12 +126,21 @@ class FuriosaPlatform(Platform):
                     _ = adapter_for(model_config.architectures)
                 except NotImplementedError as error:
                     raise Refused("model", str(error)) from None
-            loads = (
-                encoder_options(vllm_config)
-                if vllm_config.is_mm_encoder_only
-                else options(vllm_config)
-            )
-            verify_checkpoint(model_config, vllm_config.load_config, "model", loads)
+                encoder_loads = encoder_options(vllm_config)
+                verify_checkpoint(
+                    model_config,
+                    vllm_config.load_config,
+                    "model",
+                    lambda ckpt: engine.Encoder(ckpt, **encoder_loads),
+                )
+            else:
+                decoder_loads = decoder_options(vllm_config)
+                verify_checkpoint(
+                    model_config,
+                    vllm_config.load_config,
+                    "model",
+                    lambda ckpt: engine.Decoder(ckpt, **decoder_loads),
+                )
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"

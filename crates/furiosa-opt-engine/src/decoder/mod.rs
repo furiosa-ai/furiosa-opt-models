@@ -7,10 +7,9 @@
 //! - `Batch::new` validates a call's requests and plans its operands, and nothing else validates
 //!   them; a request the decoder cannot serve is refused there as unsupported.
 //! - A call borrows the views its decoder keeps of the `Cache`; it reads no token ID on the host.
-//! - A framework serves every decoder as a `Served`, one object whatever its model: a call returns
-//!   the kept rows as an `HbmTensor` of their dtype.
-//! - A decoder serves requests as an `Instance`, with the tiling its load chose for its rows'
-//!   attention: under `Tiling::Fixed` a row's values do not depend on the other rows of its calls.
+//! - `Decoder` is a stateless executable chosen from a checkpoint's config and `Options` without a
+//!   device; `load` reads `Weights` into HBM and `forward` runs against caller-owned `Weights`.
+//! - An `Instance` pairs a typed `Model` with a tiling for direct Rust `AsyncModule` calls.
 //! - A call may run its requests with LoRA adapters: the caller's list of them, which a request
 //!   names an adapter of by its index (`adapter`); the batch keeps the list it checked.
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
@@ -25,8 +24,13 @@ pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 
+use crate::load::{self, Quantization};
+use crate::registry::Implementation;
+use crate::weights::Weights;
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
+use furiosa_opt_models::load::Context;
+use furiosa_opt_models::models::Class;
 use furiosa_opt_models::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_models::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
@@ -48,6 +52,8 @@ use furiosa_opt_std::runtime::DeviceOutput;
 use std::convert::Infallible;
 use std::io;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::pin::Pin;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
@@ -161,7 +167,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 /// A decoder root a framework serves: what its calls hold and return, the views it keeps of its
 /// cache, the adapters its calls run with, and the launches of one call; an `Instance` of it
 /// serves requests on a cache, with adapters or without, as an `AsyncModule`.
-pub trait Decoder: Send + Sync {
+pub trait Model: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
@@ -176,7 +182,7 @@ pub trait Decoder: Send + Sync {
     type Adapter: Send + Sync + 'static;
 
     /// What one call holds when its rows' attention is tiled as `tiling` says.
-    fn limits(&self, tiling: Tiling) -> Limits;
+    fn limits(tiling: Tiling) -> Limits;
 
     /// Views of `storage`, the layers of a cache allocated for this decoder.
     fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers>;
@@ -221,7 +227,7 @@ impl<D> Instance<D> {
 /// Appends each request's tokens to the cache and returns the rows it keeps, by request and then
 /// position, once the device accepted the launches tiled as the instance says; an invalid request
 /// fails before any launch.
-impl<'r, 'c, D: Decoder> AsyncModule<&'r [Request], (), &'c Cache> for Instance<D> {
+impl<'r, 'c, D: Model> AsyncModule<&'r [Request], (), &'c Cache> for Instance<D> {
     type Output = D::Output;
 
     async fn forward(
@@ -238,7 +244,7 @@ impl<'r, 'c, D: Decoder> AsyncModule<&'r [Request], (), &'c Cache> for Instance<
 
 /// As the call of the requests alone, which runs them with the adapters of `adapters`, the
 /// caller's list of them: a request names its adapter by its index there.
-impl<'r, 'c, 'l, 'a, D: Decoder>
+impl<'r, 'c, 'l, 'a, D: Model>
     AsyncModule<&'r [Request], (), (&'c Cache, &'l [Option<&'a D::Adapter>])> for Instance<D>
 {
     type Output = D::Output;
@@ -250,7 +256,7 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
         (cache, adapters): (&'c Cache, &'l [Option<&'a D::Adapter>]),
         requests: &'r [Request],
     ) -> io::Result<D::Output> {
-        let limits = Decoder::limits(&self.decoder, self.tiling);
+        let limits = D::limits(self.tiling);
         let batch = Batch::new(requests, &limits, cache, adapters)?;
         let mut layers = cache.lend(D::layers)?;
         self.decoder
@@ -259,8 +265,7 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
     }
 }
 
-/// A decoder as a framework serves it, one object whatever its model: what its calls hold and
-/// return, its adapters, and a call that returns the kept rows as an `HbmTensor`.
+/// A stateless decoder executable as a framework serves it, one object whatever its model.
 pub trait Served: Send + Sync {
     fn limits(&self) -> Limits;
 
@@ -268,52 +273,295 @@ pub trait Served: Send + Sync {
     fn output(&self) -> Output;
 
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
-    fn adapters(&self) -> Option<Loader>;
+    fn adapters(&self) -> Option<adapters::Loader>;
+
+    /// Load this decoder's weights strictly from `checkpoint` at `scope` into HBM of `device`.
+    fn load(
+        &self,
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        scope: &str,
+        quantization: Option<Quantization>,
+    ) -> Result<Weights, LoadError>;
 
     /// Appends each request's tokens to `cache` and returns the rows it keeps, by request and then
     /// position, once the device accepted the launches; a request with an `adapter` runs with that
-    /// slot of `adapters`. An invalid request, or an adapter of another model, fails before any
-    /// launch.
+    /// slot of `adapters`. An invalid request, weights or an adapter of another model, fails before
+    /// any launch.
     fn forward<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         cache: &'a Cache,
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>>;
 }
 
-/// An instance serves as itself, its call's rows erased to their dtype and its adapters to
-/// `Adapter`s.
-impl<D: Decoder> Served for Instance<D> {
+pub(crate) struct Stateless<D> {
+    tiling: Tiling,
+    _marker: PhantomData<fn() -> D>,
+}
+
+impl<D> Stateless<D> {
+    pub(crate) fn new(tiling: Tiling) -> Self {
+        Self {
+            tiling,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> {
     fn limits(&self) -> Limits {
-        Decoder::limits(&self.decoder, self.tiling)
+        D::limits(self.tiling)
     }
 
     fn output(&self) -> Output {
         D::OUTPUT
     }
 
-    fn adapters(&self) -> Option<Loader> {
-        let load: Loader = |checkpoint, device| Ok(Adapter::new(D::adapter(checkpoint, device)?));
+    fn adapters(&self) -> Option<adapters::Loader> {
+        let load: adapters::Loader =
+            |checkpoint, device| Ok(Adapter::new(D::adapter(checkpoint, device)?));
         (D::ADAPTERS > 0).then_some(load)
+    }
+
+    fn load(
+        &self,
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        scope: &str,
+        quantization: Option<Quantization>,
+    ) -> Result<Weights, LoadError> {
+        load::read_quantized(checkpoint, quantization, |source| {
+            let mut context = Context::new(device);
+            let tree = context.field("", scope, |cx| D::load(cx, source))?;
+            Ok(Weights::new(tree))
+        })
     }
 
     fn forward<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         cache: &'a Cache,
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
         Box::pin(async move {
+            let decoder = weights.of::<D>()?;
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let call = (cache, &adapters[..]);
-            let rows = AsyncModule::forward(self, device, (), call, requests).await?;
+            let limits = D::limits(self.tiling);
+            let batch = Batch::new(requests, &limits, cache, &adapters)?;
+            let mut layers = cache.lend(D::layers)?;
+            let rows = decoder
+                .call(device, &mut layers, batch, self.tiling)
+                .await?;
             rows.try_into()
         })
+    }
+}
+
+/// Choices for building a stateless [`Decoder`]; a choice the registry refuses is reported before
+/// any weight is read.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    chips: Option<NonZeroUsize>,
+    kv_cache: Option<Dtype>,
+    architecture: Option<&'static str>,
+    layers: Option<Range<usize>>,
+    tiling: Tiling,
+    quantization: Option<Quantization>,
+    adapters: bool,
+}
+
+impl Options {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Run onto `chips` chips instead of the one count the selected decoder allows; refuses zero.
+    pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
+        Ok(Self {
+            chips: Some(load::non_zero_chips(chips)?),
+            ..self
+        })
+    }
+
+    /// Cache keys and values as `dtype` instead of BF16.
+    pub fn kv_cache(self, dtype: Dtype) -> Self {
+        Self {
+            kv_cache: Some(dtype),
+            ..self
+        }
+    }
+
+    /// Select the architecture `name` instead of the one the checkpoint's config names.
+    pub fn architecture(self, name: &str) -> Result<Self, LoadError> {
+        Ok(Self {
+            architecture: Some(load::listed_architecture(name)?),
+            ..self
+        })
+    }
+
+    /// Load only the layers `layers`, at their positions in the whole model.
+    pub fn layers(self, layers: Range<usize>) -> Self {
+        Self {
+            layers: Some(layers),
+            ..self
+        }
+    }
+
+    /// Tile each row's attention by its own history alone (`Tiling::Fixed`).
+    pub fn batch_invariant(self) -> Self {
+        Self {
+            tiling: Tiling::Fixed,
+            ..self
+        }
+    }
+
+    /// Quantize a BF16 checkpoint's projections at load as `quantization` says.
+    pub fn quantization(self, quantization: Quantization) -> Self {
+        Self {
+            quantization: Some(quantization),
+            ..self
+        }
+    }
+
+    /// Select an implementation whose projections take LoRA adapters.
+    pub fn adapters(self) -> Self {
+        Self {
+            adapters: true,
+            ..self
+        }
+    }
+}
+
+/// Stateless decoder executable selected from a checkpoint's config and [`Options`]; owns no
+/// device weights and runs against caller-owned [`Weights`].
+pub struct Decoder {
+    served: Box<dyn Served>,
+    architecture: &'static str,
+    implementation: &'static Implementation,
+    scope: &'static str,
+    precision: Dtype,
+    kv_cache: Dtype,
+    chips: usize,
+    tiling: Tiling,
+    quantization: Option<Quantization>,
+}
+
+impl Decoder {
+    /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
+    /// reading no weights and requiring no device.
+    pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+        load::read_quantized(checkpoint, options.quantization, |checkpoint| {
+            let (architecture, implementations) =
+                load::resolve_architecture(checkpoint, options.architecture)?;
+            let (implementation, scope) =
+                Implementation::choose_decoder(architecture, implementations, checkpoint)?;
+            let chips = implementation.chips();
+            if options.chips.is_some_and(|chosen| chosen.get() != chips) {
+                return Err(LoadError::Unsupported {
+                    name: "chips".into(),
+                    reason: "every implementation runs on one chip".into(),
+                });
+            }
+            if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) {
+                return Err(LoadError::Unsupported {
+                    name: "kv_cache".into(),
+                    reason: "every implementation caches keys and values in BF16".into(),
+                });
+            }
+            if options.layers.is_some() {
+                return Err(LoadError::Unsupported {
+                    name: "layers".into(),
+                    reason: "every implementation loads whole".into(),
+                });
+            }
+            if options.adapters && implementation.adapters() == 0 {
+                return Err(LoadError::Unsupported {
+                    name: "adapters".into(),
+                    reason: format!(
+                        "the {architecture} {} implementation takes no adapter",
+                        implementation.size()
+                    ),
+                });
+            }
+            Ok(Self {
+                served: implementation.serve_decoder(options.tiling),
+                architecture,
+                implementation,
+                scope,
+                precision: load::precision(checkpoint, false),
+                kv_cache: Dtype::BF16,
+                chips,
+                tiling: options.tiling,
+                quantization: options.quantization,
+            })
+        })
+    }
+
+    pub fn architecture(&self) -> &'static str {
+        self.architecture
+    }
+
+    pub fn size(&self) -> &'static str {
+        self.implementation.size()
+    }
+
+    pub fn class(&self) -> Class {
+        self.implementation.class()
+    }
+
+    pub fn precision(&self) -> Dtype {
+        self.precision
+    }
+
+    pub fn kv_cache(&self) -> Dtype {
+        self.kv_cache
+    }
+
+    pub fn chips(&self) -> usize {
+        self.chips
+    }
+
+    pub fn tiling(&self) -> Tiling {
+        self.tiling
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.served.limits()
+    }
+
+    pub fn output(&self) -> Output {
+        self.served.output()
+    }
+
+    pub fn adapters(&self) -> Option<adapters::Loader> {
+        self.served.adapters()
+    }
+
+    /// Load this decoder's weights strictly from `checkpoint` into HBM of `device`.
+    pub fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Weights, LoadError> {
+        self.served
+            .load(device, checkpoint, self.scope, self.quantization)
+    }
+
+    /// Run `requests` on `cache` using caller-owned `weights` and `adapters`.
+    pub fn forward<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        requests: &'a [Request],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
+        self.served
+            .forward(device, weights, cache, requests, adapters)
     }
 }
 
@@ -523,7 +771,7 @@ impl<R: AxisName, W: AxisName> AxisName for Tables<R, W> {
 /// each layer's an equal range in layer order, which writes the selected rows' outputs in kept
 /// order; a call that runs adapters passes each layer's projections their terms and selections of
 /// the rows. Under a fixed tiling every row is a work item, so a launch holds the size's call rows.
-impl<R> Decoder for R
+impl<R> Model for R
 where
     R: Root + DeviceSend + Send + Sync,
     for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
@@ -558,7 +806,7 @@ where
     type Layers = Blocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
 
-    fn limits(&self, tiling: Tiling) -> Limits {
+    fn limits(tiling: Tiling) -> Limits {
         limits::<R::Size>(Self::ADAPTERS, tiling)
     }
 
@@ -787,5 +1035,81 @@ mod tests {
             >(0, tiling)?;
         }
         Ok(())
+    }
+
+    /// A stateless decoder resolves its implementation, precision, limits, and option refusals
+    /// from config alone without opening a device.
+    #[test]
+    fn constructs_stateless_decoder_without_a_device() {
+        let empty = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(
+            empty.path(),
+            Some(serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 40960,
+                "rope_scaling": null,
+                "rope_theta": 1000000,
+                "tie_word_embeddings": true,
+                "use_sliding_window": false,
+                "attention_bias": false,
+            })),
+        )
+        .unwrap();
+
+        let decoder = Decoder::new(&checkpoint, Options::new()).unwrap();
+        assert_eq!(decoder.architecture(), "Qwen3ForCausalLM");
+        assert_eq!(decoder.size(), "0.6B");
+        assert_eq!(decoder.precision(), Dtype::BF16);
+        assert_eq!(decoder.kv_cache(), Dtype::BF16);
+        assert_eq!(decoder.chips(), 1);
+        assert_eq!(decoder.tiling(), Tiling::Adaptive);
+        assert_eq!(decoder.output(), Output::Tokens);
+        assert!(decoder.adapters().is_some());
+        assert_eq!(decoder.limits().cache.groups[0].layers, 0..28);
+
+        let quantized = Decoder::new(
+            &checkpoint,
+            Options::new()
+                .quantization(Quantization::Fp8PerTensor)
+                .batch_invariant(),
+        )
+        .unwrap();
+        assert_eq!(quantized.precision(), Dtype::F8_E4M3);
+        assert_eq!(quantized.tiling(), Tiling::Fixed);
+        assert!(quantized.adapters().is_none());
+
+        assert!(matches!(
+            Options::new().chips(0),
+            Err(LoadError::InvalidData { name, .. }) if name == "chips"
+        ));
+        assert!(matches!(
+            Decoder::new(&checkpoint, Options::new().chips(2).unwrap()),
+            Err(LoadError::Unsupported { name, .. }) if name == "chips"
+        ));
+        assert!(matches!(
+            Decoder::new(&checkpoint, Options::new().kv_cache(Dtype::F8_E4M3)),
+            Err(LoadError::Unsupported { name, .. }) if name == "kv_cache"
+        ));
+        assert!(matches!(
+            Decoder::new(&checkpoint, Options::new().layers(0..4)),
+            Err(LoadError::Unsupported { name, .. }) if name == "layers"
+        ));
+        assert!(matches!(
+            Decoder::new(
+                &checkpoint,
+                Options::new()
+                    .quantization(Quantization::Fp8PerChannel)
+                    .adapters()
+            ),
+            Err(LoadError::Unsupported { name, .. }) if name == "adapters"
+        ));
     }
 }

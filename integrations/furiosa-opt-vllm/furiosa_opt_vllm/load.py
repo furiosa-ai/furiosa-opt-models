@@ -37,18 +37,18 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     if config.is_mm_encoder_only:
         # An encoder cache producer runs no language model: rank 0's chip holds the encoder.
         adapter = adapter_for(config.model_config.architectures)
+        located = checkpoint.located(config.model_config, config.load_config.download_dir)
+        mapped = located.mapped()
+        encoder = engine.Encoder(mapped, **encoder_options(config))
         device = engine.Device(
             engine.Placement([current_platform.device_id_to_physical_device_id(0)], PES)
         )
-        located = checkpoint.located(config.model_config, config.load_config.download_dir)
-        encoder = encoder_options(config).load(located.mapped(), device)
-        runner.model = Encoder(encoder, device, adapter)
+        weights = encoder.load(mapped, device)
+        runner.model = Encoder(encoder, weights, device, adapter)
         runner.selection = selection.choose(config, runner.speculative, None, runner.requests)
         return
     decoder = Decoder.load(config)
     model = decoder.model
-    if model is None:
-        raise RuntimeError("a load returns its model")
     match model.output:
         case engine.decoder.Output.HIDDEN if runner.pooler is None:
             raise ValueError("the checkpoint has no output head")
@@ -64,6 +64,8 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
     if config.lora_config is not None:
         spec = model.adapters
         assert spec is not None, "a load for adapters selects a model that runs them"
-        runner.adapters = lora.Adapters(config.lora_config, spec, config.model_config.max_model_len)
+        runner.adapters = lora.Adapters(
+            config.lora_config, spec, decoder.device, config.model_config.max_model_len
+        )
     runner.model = decoder
     runner.selection = selection.choose(config, runner.speculative, decoder, runner.requests)

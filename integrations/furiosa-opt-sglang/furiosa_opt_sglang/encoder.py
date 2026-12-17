@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, final
 
 import torch
 
@@ -29,11 +29,19 @@ if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 
+@final
 class EncoderModel:
     """Generic SGLang EPD wrapper; a processor adapter supplies normalized media items."""
 
-    def __init__(self, encoder: engine.Encoder, device: engine.Device, adapter: Adapter) -> None:
+    def __init__(
+        self,
+        encoder: engine.Encoder,
+        weights: engine.Weights,
+        device: engine.Device,
+        adapter: Adapter,
+    ) -> None:
         self.encoder = encoder
+        self.weights = weights
         self.device = device
         self.adapter = adapter
         self._parameter = torch.empty((), dtype=torch.bfloat16)
@@ -55,7 +63,7 @@ class EncoderModel:
         if not isinstance(self.adapter, AudioAdapter):
             raise NotImplementedError("the SGLang adapter cannot prepare audio inputs")
         clips = [self.adapter.prepare_audio(item, input_width, self.device) for item in items]
-        rows = self.encoder.audio(clips)
+        rows = self.encoder.audio(self.weights, clips)
         return _host_rows(rows, self.encoder.output_width)
 
     def _vision_feature(
@@ -71,7 +79,7 @@ class EncoderModel:
         images = [
             self.adapter.prepare_vision(item, modality, input_width, self.device) for item in items
         ]
-        rows = self.encoder.vision(images)
+        rows = self.encoder.vision(self.weights, images)
         # Engine returns one tensor per item; MMEncoder.slice_embedding checks
         # the flattened row count against preprocessing token_counts.
         return _host_rows(rows, self.encoder.output_width)
@@ -105,9 +113,10 @@ def load_encoder_model(
     config = json.loads((Path(directory) / "config.json").read_bytes())
     config.update(model_config.model_override_args or {})
     checkpoint = Location(directory, config).mapped()
+    encoder = engine.Encoder(checkpoint)
     device = engine.Device(engine.Placement.visible([int(device_config.gpu_id)], PES))
-    encoder = engine.EncoderLoadOptions().load(checkpoint, device)
-    return EncoderModel(encoder, device, adapter)
+    weights = encoder.load(checkpoint, device)
+    return EncoderModel(encoder, weights, device, adapter)
 
 
 def allow_encoder_disaggregation(original: Callable[..., object], server_args: object) -> object:

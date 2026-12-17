@@ -418,4 +418,4 @@ def test_refuses_extension(tmp_path: Path) -> None:
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
-        engine.DecoderLoadOptions().parse(engine.Checkpoint(tmp_path, config=config))
+        _ = engine.Decoder(engine.Checkpoint(tmp_path, config=config))

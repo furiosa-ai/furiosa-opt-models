@@ -6,9 +6,9 @@
   settings; the platform and the runner, which run in different processes, both parse it.
 - `quantization` parses vLLM's quantization options into the quantization a load gives a BF16
   checkpoint, which the platform and the runner both parse too.
-- `options` is the engine's options of the load of vLLM's checkpoint, which the startup check and
-  the load both take, so the engine alone decides which chips, cache dtypes, models and LoRA
-  adapters load.
+- `decoder_options` and `encoder_options` build the keyword options for `engine.Decoder` and
+  `engine.Encoder` from vLLM's config, so the engine alone decides which chips, cache dtypes,
+  models and LoRA adapters load.
 - `verify_checkpoint` refuses a checkpoint the engine cannot load, before the engine core starts,
   whose startup error vLLM reports without its reason; `adapters` refuses LoRA settings past the
   adapter terms the engine compiles.
@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, final
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, final
 
 import torch
 from typing_extensions import override
@@ -41,6 +41,26 @@ if TYPE_CHECKING:
 
 # The engine's name of the quantization a load gives a BF16 checkpoint's projections.
 Quantization: TypeAlias = Literal["fp8_per_tensor"]
+
+
+class DecoderOptions(TypedDict, total=False):
+    """Keyword options passed to `engine.Decoder`."""
+
+    chips: int
+    kv_cache: str
+    architecture: str
+    layers: range
+    batch_invariant: bool
+    quantization: Quantization
+    adapters: bool
+
+
+class EncoderOptions(TypedDict, total=False):
+    """Keyword options passed to `engine.Encoder`."""
+
+    chips: int
+    architecture: str
+
 
 # vLLM's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
@@ -540,14 +560,14 @@ class Draft:
         import furiosa_opt_engine as engine
 
         cache_dtype = CACHE_DTYPES[dtype]
-        loads = engine.DecoderLoadOptions().chips(
-            settings.draft_parallel_config.tensor_parallel_size
-        )
+        loads: DecoderOptions = {"chips": settings.draft_parallel_config.tensor_parallel_size}
+        if cache_dtype is not None:
+            loads["kv_cache"] = cache_dtype
         verify_checkpoint(
             settings.draft_model_config,
             load,
             "speculative_config.model",
-            loads if cache_dtype is None else loads.kv_cache(cache_dtype),
+            lambda ckpt: engine.Decoder(ckpt, **loads),
         )
         return cls(
             settings.draft_model_config,
@@ -559,18 +579,13 @@ class Draft:
         )
 
 
-def options(config: VllmConfig) -> engine.DecoderLoadOptions:
-    """The engine's options of the decoder load of `config`'s checkpoint: the model on vLLM's
-    tensor degree of chips with vLLM's cache dtype
-    and batch invariance, as its base model when vLLM pools the hidden rows of a causal model, and
-    for calls that run LoRA adapters when vLLM enables LoRA; under the quantization vLLM asks of a
-    BF16 checkpoint. Refuses a base model the engine lacks."""
+def decoder_options(config: VllmConfig) -> DecoderOptions:
+    """Keyword options for `engine.Decoder` from `config`: chips, cache dtype, batch invariance,
+    the base architecture when vLLM pools the hidden rows of a causal model, LoRA adapters, and
+    the quantization vLLM asks of a BF16 checkpoint."""
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
     from vllm import envs
     from vllm.model_executor.models import ModelRegistry
-
-    # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
-    import furiosa_opt_engine as engine
 
     model = config.model_config
     quantization_config = getattr(model.hf_text_config, "quantization_config", None) or {}
@@ -583,11 +598,11 @@ def options(config: VllmConfig) -> engine.DecoderLoadOptions:
             "enable_prefix_caching",
             "requires --no-enable-prefix-caching for Llama 3.1 FP8 dynamic",
         )
-    loads = engine.DecoderLoadOptions().chips(config.parallel_config.tensor_parallel_size)
+    loads: DecoderOptions = {"chips": config.parallel_config.tensor_parallel_size}
     if (dtype := CACHE_DTYPES[config.cache_config.cache_dtype]) is not None:
-        loads = loads.kv_cache(dtype)
+        loads["kv_cache"] = dtype
     if envs.VLLM_BATCH_INVARIANT:
-        loads = loads.batch_invariant()
+        loads["batch_invariant"] = True
     if model.convert_type == "embed" and not ModelRegistry.is_pooling_model(
         model.architectures, model
     ):
@@ -596,45 +611,40 @@ def options(config: VllmConfig) -> engine.DecoderLoadOptions:
             raise Refused(
                 "convert", f"finds no base model of {model.hf_text_config.model_type} to embed"
             )
-        try:
-            loads = loads.architecture(base)
-        except (NotImplementedError, ValueError) as error:
-            raise Refused("convert", str(error)) from None
+        loads["architecture"] = base
     if config.lora_config is not None:
-        loads = loads.adapters()
-    quantized = quantization(model)
-    return loads if quantized is None else loads.quantization(quantized)
+        loads["adapters"] = True
+    if (quantized := quantization(model)) is not None:
+        loads["quantization"] = quantized
+    return loads
 
 
-def encoder_options(config: VllmConfig) -> engine.EncoderLoadOptions:
-    """The engine's media-encoder options for vLLM's encoder-only cache producer."""
-    import furiosa_opt_engine as engine
-
+def encoder_options(config: VllmConfig) -> EncoderOptions:
+    """Keyword options for `engine.Encoder` on vLLM's encoder-only cache producer."""
     if config.parallel_config.tensor_parallel_size != 1:
         raise Refused(
             "tensor_parallel_size",
             "loads the encoder-only model on one chip, which requires tensor_parallel_size=1",
         )
-    loads = engine.EncoderLoadOptions()
-    quantized = quantization(config.model_config)
-    return loads if quantized is None else loads.quantization(quantized)
+    if quantization(config.model_config) is not None:
+        raise Refused("quantization", "quantizes no media encoder at load")
+    return {"chips": 1}
 
 
 def verify_checkpoint(
     model: ModelConfig,
     load: LoadConfig,
     option: str,
-    options: engine.DecoderLoadOptions | engine.EncoderLoadOptions,
+    build: Callable[[engine.Checkpoint], object],
 ) -> None:
-    """Refuse under `option` the checkpoint of `model`, where `load` finds it, if the engine cannot
-    load it with `options`: an architecture the engine does not serve, a configuration that no
-    listed model matches, or a choice of `options` its model refuses. The config alone decides
-    first, so a refused checkpoint downloads no weight."""
+    """Refuse under `option` the checkpoint of `model`, where `load` finds it, if `build` cannot
+    construct a stateless engine model from it. The config alone decides first, so a refused
+    checkpoint downloads no weight."""
     from furiosa_opt_vllm import checkpoint
 
     try:
-        options.parse(checkpoint.configured(model, load.download_dir))
-        options.parse(checkpoint.located(model, load.download_dir).mapped())
+        _ = build(checkpoint.configured(model, load.download_dir))
+        _ = build(checkpoint.located(model, load.download_dir).mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
 

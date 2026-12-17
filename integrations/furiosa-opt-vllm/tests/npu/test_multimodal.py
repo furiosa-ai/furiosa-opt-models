@@ -128,29 +128,32 @@ def test_encoder_embeds_each_item_as_transformers_does(
         of `clips` from another, read before the device objects drop."""
 
         def run() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+            checkpoint = engine.Checkpoint(directory)
+            encoder = engine.Encoder(checkpoint)
             device = engine.Device(engine.Placement.visible([0], range(8)))
-            encoder = engine.EncoderLoadOptions().load(engine.Checkpoint(directory), device)
-            assert isinstance(encoder, engine.Encoder)
+            weights = encoder.load(checkpoint, device)
 
             def host(call: list[engine.HbmTensor]) -> list[torch.Tensor]:
                 return [torch.from_numpy(rows.to_host().numpy()) for rows in call]
 
             vision = encoder.vision(
+                weights,
                 [
                     engine.encoder.Image(
                         engine.HostTensor.from_dlpack(p.to(torch.bfloat16)).to_hbm(device),
                         xy.tolist(),
                     )
                     for p, xy in images
-                ]
+                ],
             )
             audio = encoder.audio(
+                weights,
                 [
                     engine.encoder.Audio(
                         engine.HostTensor.from_dlpack(frames.to(torch.bfloat16)).to_hbm(device)
                     )
                     for frames in clips
-                ]
+                ],
             )
             return host(vision), host(audio)
 

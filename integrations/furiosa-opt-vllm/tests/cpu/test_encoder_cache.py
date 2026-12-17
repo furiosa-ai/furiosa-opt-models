@@ -43,16 +43,19 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
             self.buffer = Buffer(value)
 
     class Encoder:
-        def __init__(self) -> None:
+        def __init__(self, expected_weights: object) -> None:
+            self.expected_weights: object = expected_weights
             self.vision_inputs: list[list[object]] = []
             self.audio_inputs: list[list[object]] = []
 
-        def vision(self, items: list[object]) -> list[Rows]:
+        def vision(self, weights: object, items: list[object]) -> list[Rows]:
+            assert weights is self.expected_weights
             self.vision_inputs.append(items)
             values = {"fresh": 2, "other": 3}
             return [Rows(values[item]) for item in items]
 
-        def audio(self, items: list[object]) -> list[Rows]:
+        def audio(self, weights: object, items: list[object]) -> list[Rows]:
+            assert weights is self.expected_weights
             self.audio_inputs.append(items)
             return [Rows(4 + index) for index, _ in enumerate(items)]
 
@@ -80,9 +83,10 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
             mm_position=SimpleNamespace(get_num_embeds=lambda: 1),
         )
 
-    encoder = Encoder()
+    weights = object()
+    encoder = Encoder(weights)
     adapter = Adapter()
-    model = encoder_module.Encoder(encoder, object(), adapter)
+    model = encoder_module.Encoder(encoder, weights, object(), adapter)
     model.transfers.update(
         kept=torch.tensor([[90, 91]], dtype=torch.bfloat16),
         evicted=torch.tensor([[91, 92]], dtype=torch.bfloat16),
@@ -191,7 +195,11 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         fail_transfer = True
         calls = 0
 
-        def vision(self, items: list[object]) -> list[Rows]:
+        def __init__(self, expected_weights: object) -> None:
+            self.expected_weights: object = expected_weights
+
+        def vision(self, weights: object, items: list[object]) -> list[Rows]:
+            assert weights is self.expected_weights
             assert items == ["fresh"]
             self.calls += 1
             return [Rows(self.fail_transfer)]
@@ -205,8 +213,9 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         assert "fresh" not in encoder_cache
         yield
 
-    encoder = Encoder()
-    model = encoder_module.Encoder(encoder, object(), Adapter())
+    weights = object()
+    encoder = Encoder(weights)
+    model = encoder_module.Encoder(encoder, weights, object(), Adapter())
     scheduler = SimpleNamespace(
         free_encoder_mm_hashes=[],
         scheduled_encoder_inputs={"request": [0]},

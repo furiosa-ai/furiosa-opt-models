@@ -36,13 +36,16 @@ def test_encoder_matches_transformers() -> None:
         list[tuple[torch.Tensor, torch.Tensor]],
         tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ]:
-        device = engine.Device(engine.Placement.visible([0], PES))
-        encoder = engine.EncoderLoadOptions().load(engine.Checkpoint(directory), device)
+        checkpoint = engine.Checkpoint(directory)
+        encoder = engine.Encoder(checkpoint)
         assert isinstance(encoder, engine.Encoder)
         assert encoder.vision_input_width is not None
         assert encoder.audio_input_width is not None
+        device = engine.Device(engine.Placement.visible([0], PES))
+        weights = encoder.load(checkpoint, device)
+        assert isinstance(weights, engine.Weights)
         adapter = require_adapter(config.architectures or ())
-        model = EncoderModel(encoder, device, adapter)
+        model = EncoderModel(encoder, weights, device, adapter)
 
         generator = torch.Generator().manual_seed(0)
         vision_width = encoder.vision_input_width

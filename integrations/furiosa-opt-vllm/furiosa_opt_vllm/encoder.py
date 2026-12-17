@@ -33,9 +33,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class Encoder:
-    """A loaded media encoder, its processor adapter, and host rows vLLM has not freed."""
+    """A stateless media encoder, its loaded weights, processor adapter, and host rows vLLM has
+    not freed."""
 
     encoder: engine.Encoder
+    weights: engine.Weights
     device: engine.Device
     adapter: Adapter
     # Host rows by hash are both the processed-hash set and the connector's source.
@@ -96,13 +98,13 @@ def _embed(model: Encoder, features: Sequence[MultiModalFeatureSpec]) -> list[en
             # The engine call reports if this loaded model has no vision capability.
             # vLLM passes sampled video frames here; soundtrack has its own audio feature.
             items = [model.adapter.prepare_vision(feature, model.device) for feature in features]
-            rows = model.encoder.vision(items)
+            rows = model.encoder.vision(model.weights, items)
         case "audio":
             if not isinstance(model.adapter, AudioAdapter):
                 raise NotImplementedError("the vLLM adapter cannot prepare audio inputs")
             # The engine call reports if this loaded model has no audio capability.
             items = [model.adapter.prepare_audio(feature, model.device) for feature in features]
-            rows = model.encoder.audio(items)
+            rows = model.encoder.audio(model.weights, items)
         case modality:
             raise NotImplementedError(f"the media encoder embeds no {modality}")
     # vLLM's helper checks item count and rank; it does not compare rows with each PlaceholderRange.

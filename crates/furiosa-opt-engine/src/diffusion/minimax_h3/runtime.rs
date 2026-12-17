@@ -97,7 +97,7 @@ impl Pipeline {
 
     /// Check, pack and upload framework operands explicitly, under the same state and core
     /// admission leases that remain owned by the consuming device call and its result.
-    pub async fn prepare(self: &Arc<Self>, input: Input) -> io::Result<PreparedStep> {
+    pub async fn prepare_step(self: &Arc<Self>, input: Input) -> io::Result<PreparedStep> {
         let mut state = self.state().await?;
         let Checked {
             layout,

@@ -1,13 +1,14 @@
-use super::{Audio, Encoder, Image};
+use super::{Audio, Image, Served};
 use crate::decoder::{HbmTensor, Rows};
+use crate::weights::Weights;
 use furiosa_opt_models::Module;
 use furiosa_opt_models::encoder as encoder_model;
-use furiosa_opt_models::load::Load;
+use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::io;
+use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
 
 mod execution;
 mod planner;
@@ -109,6 +110,7 @@ trait VisionPath: Send + Sync {
     fn embed<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         images: &'a [Image],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>>;
 }
@@ -118,12 +120,13 @@ trait AudioPath: Send + Sync {
     fn embed<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         clips: &'a [Audio],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>>;
 }
 
-struct VisionExecutor<E>(Arc<E>);
-struct AudioExecutor<E>(Arc<E>);
+struct VisionExecutor<E>(PhantomData<fn() -> E>);
+struct AudioExecutor<E>(PhantomData<fn() -> E>);
 
 impl<E> VisionPath for VisionExecutor<E>
 where
@@ -138,9 +141,13 @@ where
     fn embed<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         images: &'a [Image],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
-        Box::pin(embed_vision(self.0.as_ref(), device, images))
+        Box::pin(async move {
+            let encoder = weights.of::<E>()?;
+            embed_vision(encoder, device, images).await
+        })
     }
 }
 
@@ -157,28 +164,32 @@ where
     fn embed<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         clips: &'a [Audio],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
-        Box::pin(embed_audio(self.0.as_ref(), device, clips))
+        Box::pin(async move {
+            let encoder = weights.of::<E>()?;
+            embed_audio(encoder, device, clips).await
+        })
     }
 }
 
 /// Selects the statically implemented paths a model exposes at runtime.
 pub(crate) struct Builder<E> {
-    model: Arc<E>,
     vision: Option<Box<dyn VisionPath>>,
     audio: Option<Box<dyn AudioPath>>,
+    _marker: PhantomData<fn() -> E>,
 }
 
 impl<E> Builder<E>
 where
-    E: encoder_model::Encoder + Send + Sync + 'static,
+    E: encoder_model::Encoder + for<'a> Load<&'a Checkpoint> + Send + Sync + 'static,
 {
-    pub(crate) fn new(model: E) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            model: Arc::new(model),
             vision: None,
             audio: None,
+            _marker: PhantomData,
         }
     }
 
@@ -199,7 +210,7 @@ where
                 "vision small launch row count must not exceed large launch row count"
             );
         }
-        self.vision = Some(Box::new(VisionExecutor(Arc::clone(&self.model))));
+        self.vision = Some(Box::new(VisionExecutor::<E>(PhantomData)));
         self
     }
 
@@ -220,32 +231,33 @@ where
                 "audio small launch row count must not exceed large launch row count"
             );
         }
-        self.audio = Some(Box::new(AudioExecutor(Arc::clone(&self.model))));
+        self.audio = Some(Box::new(AudioExecutor::<E>(PhantomData)));
         self
     }
 
-    pub(crate) fn build(self) -> Box<dyn Encoder> {
+    pub(crate) fn build(self) -> Box<dyn Served> {
         assert!(
             self.vision.is_some() || self.audio.is_some(),
             "an encoder must expose at least one supported modality"
         );
-        Box::new(EncoderAdapter {
-            output_width: <E as encoder_model::Encoder>::Text::SIZE,
+        Box::new(EncoderAdapter::<E> {
             vision: self.vision,
             audio: self.audio,
+            _marker: PhantomData,
         })
     }
 }
 
-struct EncoderAdapter {
-    output_width: usize,
+struct EncoderAdapter<E> {
     vision: Option<Box<dyn VisionPath>>,
     audio: Option<Box<dyn AudioPath>>,
+    _marker: PhantomData<fn() -> E>,
 }
 
-impl super::sealed::Sealed for EncoderAdapter {}
-
-impl Encoder for EncoderAdapter {
+impl<E> Served for EncoderAdapter<E>
+where
+    E: encoder_model::Encoder + for<'a> Load<&'a Checkpoint> + Send + Sync + 'static,
+{
     fn vision_input_width(&self) -> Option<usize> {
         self.vision.as_ref().map(|path| path.input_width())
     }
@@ -255,16 +267,28 @@ impl Encoder for EncoderAdapter {
     }
 
     fn output_width(&self) -> usize {
-        self.output_width
+        <E as encoder_model::Encoder>::Text::SIZE
+    }
+
+    fn load(
+        &self,
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        scope: &str,
+    ) -> Result<Weights, LoadError> {
+        let mut context = Context::new(device);
+        let tree = context.field("", scope, |cx| E::load(cx, checkpoint))?;
+        Ok(Weights::new(tree))
     }
 
     fn vision<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         images: &'a [Image],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
         match self.vision.as_ref() {
-            Some(path) => path.embed(device, images),
+            Some(path) => path.embed(device, weights, images),
             None => unsupported("vision"),
         }
     }
@@ -272,10 +296,11 @@ impl Encoder for EncoderAdapter {
     fn audio<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         clips: &'a [Audio],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<HbmTensor>>> + Send + 'a>> {
         match self.audio.as_ref() {
-            Some(path) => path.embed(device, clips),
+            Some(path) => path.embed(device, weights, clips),
             None => unsupported("audio"),
         }
     }
