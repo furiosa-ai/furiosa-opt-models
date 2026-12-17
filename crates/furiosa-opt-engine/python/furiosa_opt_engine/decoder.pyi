@@ -251,10 +251,6 @@ class Output(enum.Enum):
     r"""
     Its greedy token ID.
     """
-    LOGITS = ...
-    r"""
-    Its full vocabulary logits.
-    """
     HIDDEN = ...
     r"""
     Its hidden values.
@@ -262,6 +258,10 @@ class Output(enum.Enum):
     SCORES = ...
     r"""
     Its scores.
+    """
+    LOGITS = ...
+    r"""
+    Its full vocabulary logits.
     """
 
 def _validate_framing(
