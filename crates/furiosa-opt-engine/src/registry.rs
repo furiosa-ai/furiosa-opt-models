@@ -1110,7 +1110,7 @@ impl Implementation {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Implementation, Tiling};
-    use crate::decoder::{Batch, Limits, Model, Output, Rows};
+    use crate::decoder::{Batch, CacheSpec, Limits, Model, Output, Rows};
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
     use furiosa_opt_models::models::{Class, Implements};
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
@@ -1155,8 +1155,21 @@ mod tests {
         type Layers = ();
         type Adapter = std::convert::Infallible;
 
-        fn limits(_: Tiling) -> Limits {
-            unreachable!("a registry test calls no decoder")
+        fn limits(tiling: Tiling) -> Limits {
+            // Executable selection captures geometry before any weight is loaded or call runs.
+            Limits {
+                window: if LARGE { 128 } else { 64 },
+                rows: 8,
+                prompt_slots: match tiling {
+                    Tiling::Adaptive => Some(1),
+                    Tiling::Fixed => None,
+                },
+                cache: CacheSpec {
+                    pools: Vec::new(),
+                    groups: Vec::new(),
+                },
+                adapters: 0,
+            }
         }
 
         fn layers(_: &[HbmBuffer]) -> io::Result<()> {
@@ -1226,13 +1239,10 @@ mod tests {
         let large = source("large");
         let (chosen, scope) = Implementation::choose_decoder("Causal", SIZES, &large).unwrap();
         assert_eq!((chosen.size(), scope), ("large", ""));
-        assert_eq!(
-            chosen
-                .serve_decoder(&large, Tiling::Adaptive)
-                .unwrap()
-                .output(),
-            Output::Hidden
-        );
+        let served = chosen.serve_decoder(&large, Tiling::Adaptive).unwrap();
+        assert_eq!(served.output(), Output::Hidden);
+        assert_eq!(served.limits().window, 128);
+        assert_eq!(served.limits().prompt_slots, Some(1));
         let refusal = |implementations, size| {
             let chosen = Implementation::choose_decoder("Causal", implementations, &source(size));
             match chosen {
@@ -1294,19 +1304,13 @@ mod tests {
         let empty = tempfile::tempdir().unwrap();
         let source = Checkpoint::new(empty.path(), Some(serde_json::json!({}))).unwrap();
         let tiled = Implementation::tiled::<Fixture<false>, Fixture<true>>();
-        assert_eq!(
-            tiled
-                .serve_decoder(&source, Tiling::Adaptive)
-                .unwrap()
-                .output(),
-            Output::Tokens
-        );
-        assert_eq!(
-            tiled
-                .serve_decoder(&source, Tiling::Fixed)
-                .unwrap()
-                .output(),
-            Output::Hidden
-        );
+        let adaptive = tiled.serve_decoder(&source, Tiling::Adaptive).unwrap();
+        assert_eq!(adaptive.output(), Output::Tokens);
+        assert_eq!(adaptive.limits().window, 64);
+        assert_eq!(adaptive.limits().prompt_slots, Some(1));
+        let fixed = tiled.serve_decoder(&source, Tiling::Fixed).unwrap();
+        assert_eq!(fixed.output(), Output::Hidden);
+        assert_eq!(fixed.limits().window, 128);
+        assert_eq!(fixed.limits().prompt_slots, None);
     }
 }
