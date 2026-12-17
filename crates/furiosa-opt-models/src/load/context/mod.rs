@@ -312,47 +312,20 @@ impl<'d> Context<'d> {
     /// to their backings. Absent names of every layer are reported together.
     pub fn layers<L, R, const N: usize>(
         &mut self,
-        read: impl FnMut(&mut Self) -> Result<L, LoadError>,
-        stack: impl FnOnce([L; N], &mut Self) -> R,
-    ) -> Result<R, LoadError> {
-        self.layers_range::<L, R, N>(0, N, read, stack)
-    }
-
-    /// Read checkpoint layers `start..start + N` into a local `[L; N]` stack while validating the
-    /// full `total`-layer collection. Names from other layer indices are excluded from this
-    /// stage's strict read; selected layer names remain strict.
-    pub fn layers_range<L, R, const N: usize>(
-        &mut self,
-        start: usize,
-        total: usize,
         mut read: impl FnMut(&mut Self) -> Result<L, LoadError>,
         stack: impl FnOnce([L; N], &mut Self) -> R,
     ) -> Result<R, LoadError> {
-        let end = start
-            .checked_add(N)
-            .filter(|&end| end <= total)
-            .ok_or_else(|| LoadError::InvalidData {
-                name: format!("{}:layers", self.name()),
-                reason: format!(
-                    "layer range {start}..{} exceeds total layer count {total}",
-                    start.saturating_add(N)
-                ),
-            })?;
         assert!(self.stack.is_none(), "a stack's layer holds no stack");
-        for layer in (0..start).chain(end..total) {
-            self.ignore(&format!("{layer}."));
-        }
         self.stack = Some(Stack {
             count: N,
             layer: 0,
             backings: BTreeMap::new(),
         });
         let mut children = Children::default();
-        let built = (start..end)
-            .enumerate()
-            .map(|(local, checkpoint_layer)| {
-                self.stack.as_mut().expect("set above").layer = local;
-                self.cursor.path.push(checkpoint_layer.to_string());
+        let built = (0..N)
+            .map(|layer| {
+                self.stack.as_mut().expect("set above").layer = layer;
+                self.cursor.path.push(layer.to_string());
                 let loaded = read(self);
                 self.cursor.path.pop();
                 children.ask(loaded)

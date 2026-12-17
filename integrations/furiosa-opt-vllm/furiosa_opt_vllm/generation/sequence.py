@@ -13,7 +13,7 @@ import furiosa_opt_engine as engine
 from furiosa_opt_vllm import embedding, generation
 from furiosa_opt_vllm.batch import Row
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
-from furiosa_opt_vllm.generation import DeviceLogit, Sampled, paged
+from furiosa_opt_vllm.generation import Sampled, paged
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner
 
 if TYPE_CHECKING:
@@ -169,7 +169,7 @@ def forward(
             selected = {row: index for index, row in enumerate(kept)}
             chunk_requests = requests[chunk_start:chunk_end]
             chunk_final = any(row.last_in_sequence_chunk for row in planned[chunk_start:chunk_end])
-            read: DeviceLogit | PendingOutput | Sampled | None = None
+            read: PendingOutput | Sampled | None = None
             hidden: engine.decoder.Submission | None = None
             match output:
                 case engine.decoder.Output.HIDDEN:
@@ -178,11 +178,6 @@ def forward(
                         hidden_width = submission.shape[1]
                 case engine.decoder.Output.TOKENS:
                     read = Sampled(submission)
-                case engine.decoder.Output.LOGITS:
-                    if scoring or runner.pooler is not None:
-                        read = PendingOutput(submission)
-                    else:
-                        read = DeviceLogit(submission, 0)
                 case engine.decoder.Output.SCORES:
                     assert_never(output)
             # --8<-- [start:argmax]
@@ -210,8 +205,6 @@ def forward(
                     match read:
                         case PendingOutput():
                             pass
-                        case DeviceLogit():
-                            raise RuntimeError("a prompt score was deferred from the device")
                         case Sampled() | None:
                             raise RuntimeError("a prompt row was read without its scores")
                         case _:
@@ -220,8 +213,6 @@ def forward(
                     match read:
                         case PendingOutput():
                             pass
-                        case DeviceLogit():
-                            raise RuntimeError("pooled scores were deferred from the device")
                         case Sampled() | None if hidden is not None:
                             assert hidden_width is not None
                             features[req_id].append(torch.zeros(hidden_width))
@@ -240,10 +231,6 @@ def forward(
                             sampled.setdefault(req_id, []).append((tokens, selected[row]))
                         case PendingOutput():
                             pass
-                        case DeviceLogit(submission=logits_submission):
-                            logits.setdefault(req_id, []).append(
-                                DeviceLogit(logits_submission, selected[row])
-                            )
                         case None:
                             raise RuntimeError("a completed row was read without its scores")
                         case _:

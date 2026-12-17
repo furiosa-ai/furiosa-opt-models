@@ -23,8 +23,6 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::str::FromStr;
 
-use crate::ModelTopology;
-use crate::decoder::Output;
 use crate::registry::{Implementation, Model, Pipeline};
 use furiosa_opt_models::load::{Checkpoint, Context, LoadError, Part};
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
@@ -37,13 +35,11 @@ use serde_json::Value;
 #[derive(Clone, Debug, Default)]
 pub struct LoadOptions {
     chips: Option<NonZeroUsize>,
-    topology: Option<ModelTopology>,
     kv_cache: Option<Dtype>,
     architecture: Option<&'static str>,
     layers: Option<Range<usize>>,
     tiling: Tiling,
     quantization: Option<Quantization>,
-    output: Option<Output>,
     part: Part,
     adapters: bool,
 }
@@ -71,8 +67,6 @@ pub struct Config {
     precision: Dtype,
     kv_cache: Dtype,
     chips: usize,
-    decoder_layers: Option<usize>,
-    topologies: &'static [ModelTopology],
     tiling: Tiling,
 }
 
@@ -87,42 +81,10 @@ impl LoadOptions {
             name: "chips".into(),
             reason: "a model loads onto at least one chip".into(),
         })?;
-        if self
-            .topology
-            .is_some_and(|topology| topology.chips() != chips.get())
-        {
-            return Err(LoadError::InvalidData {
-                name: "chips".into(),
-                reason: "explicit chip count differs from TP*PP".into(),
-            });
-        }
         Ok(Self {
             chips: Some(chips),
             ..self
         })
-    }
-
-    /// Select one exact compiled TP/PP topology before weights or devices are loaded.
-    pub fn topology(
-        mut self,
-        tensor_parallel: usize,
-        pipeline_parallel: usize,
-    ) -> Result<Self, LoadError> {
-        let topology = ModelTopology::new(tensor_parallel, pipeline_parallel).map_err(|error| {
-            LoadError::InvalidData {
-                name: "topology".into(),
-                reason: error.to_string(),
-            }
-        })?;
-        let chips = topology.chips();
-        if self.chips.is_some_and(|requested| requested.get() != chips) {
-            return Err(LoadError::InvalidData {
-                name: "topology".into(),
-                reason: "explicit chip count differs from TP*PP".into(),
-            });
-        }
-        self.topology = Some(topology);
-        Ok(self)
     }
 
     /// Cache keys and values as `dtype` instead of BF16.
@@ -144,7 +106,7 @@ impl LoadOptions {
         })
     }
 
-    /// Select a registered decoder root that owns exactly the requested global layer interval.
+    /// Load only the layers `layers`, at their positions in the whole model.
     pub fn layers(self, layers: Range<usize>) -> Self {
         Self {
             layers: Some(layers),
@@ -165,14 +127,6 @@ impl LoadOptions {
     pub fn quantization(self, quantization: Quantization) -> Self {
         Self {
             quantization: Some(quantization),
-            ..self
-        }
-    }
-
-    /// Select a registered decoder output, such as full vocabulary logits for host-side sampling.
-    pub fn output(self, output: Output) -> Self {
-        Self {
-            output: Some(output),
             ..self
         }
     }
@@ -276,25 +230,7 @@ impl LoadOptions {
             });
         }
         let (architecture, implementations) = Implementation::listed(&names)?;
-        if self
-            .layers
-            .as_ref()
-            .is_some_and(|range| range.start >= range.end)
-        {
-            return Err(LoadError::InvalidData {
-                name: "layers".into(),
-                reason: "a registered stage range must be non-empty".into(),
-            });
-        }
-        let implementation = Implementation::choose_stage_range(
-            architecture,
-            implementations,
-            checkpoint,
-            self.output,
-            self.topology,
-            self.chips.map(NonZeroUsize::get),
-            self.layers.as_ref().map(|range| (range.start, range.end)),
-        )?;
+        let implementation = Implementation::choose(architecture, implementations, checkpoint)?;
         let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
             name: name.into(),
             reason: reason.into(),
@@ -311,6 +247,9 @@ impl LoadOptions {
                 "kv_cache",
                 "every implementation caches keys and values in BF16",
             ));
+        }
+        if self.layers.is_some() {
+            return Err(unsupported("layers", "every implementation loads whole"));
         }
         if self.adapters && implementation.adapters() == 0 {
             return Err(LoadError::Unsupported {
@@ -345,8 +284,6 @@ impl LoadOptions {
             },
             kv_cache: Dtype::BF16,
             chips,
-            decoder_layers: implementation.decoder_layers(),
-            topologies: implementation.topologies(),
             tiling: self.tiling,
         })
     }
@@ -368,11 +305,6 @@ impl Config {
         self.implementation.class()
     }
 
-    /// Output mode selected for a decoder. Pipelines have no decoder output mode.
-    pub fn output(&self) -> Option<Output> {
-        self.implementation.output()
-    }
-
     /// The part of the model the implementation reads.
     pub fn part(&self) -> Part {
         self.part
@@ -390,16 +322,6 @@ impl Config {
 
     pub fn chips(&self) -> usize {
         self.chips
-    }
-
-    /// Static checkpoint depth for decoder implementations; pipelines have no decoder layers.
-    pub fn decoder_layers(&self) -> Option<usize> {
-        self.decoder_layers
-    }
-
-    /// Exact tensor/pipeline-parallel topologies compiled by the selected implementation.
-    pub fn topologies(&self) -> &'static [ModelTopology] {
-        self.topologies
     }
 
     /// Whether placement returns a pipeline retaining the original shared device context.

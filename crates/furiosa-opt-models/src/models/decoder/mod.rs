@@ -119,7 +119,7 @@ pub trait Config: Family + Send + 'static {
     /// Geometry and composition for the requested cache scalar.
     type Model<CacheScalar: Scalar>;
 
-    /// Chip counts admitted by this concrete decoder configuration.
+    /// Chips of each tensor-parallel placement the composition compiles for, one chip first.
     const TENSORS: &'static [usize] = &[1];
 
     /// The leading coordinates of each head that the group's positions rotate.
@@ -133,6 +133,21 @@ pub trait Config: Family + Send + 'static {
     fn frequencies(&self) -> io::Result<rotary::PairFrequencies<Self::Rotated>> {
         rotary::PairFrequencies::unscaled::<Self::Rotated>(self.rotary().1)
     }
+}
+
+/// The tensor-parallel placements a composition compiles, one chip first: `(Parallel<1>,)`, or
+/// one, two and four chips.
+pub(crate) trait Placements: 'static {
+    /// Chips of each placement.
+    const TENSORS: &'static [usize];
+}
+
+impl Placements for (Parallel<1>,) {
+    const TENSORS: &'static [usize] = &[1];
+}
+
+impl Placements for (Parallel<1>, Parallel<2>, Parallel<4>) {
+    const TENSORS: &'static [usize] = &[1, 2, 4];
 }
 
 /// What each row's queries pass after their rotation: nothing, or [`QueryScale`], which

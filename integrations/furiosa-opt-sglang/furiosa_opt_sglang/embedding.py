@@ -53,7 +53,7 @@ def _finalize_rows(
     normalize: bool,
 ) -> torch.Tensor | list[torch.Tensor]:
     """Apply the shared Rust dimension and normalization contract to pooled rows."""
-    finalized = engine.serving.finalize_embedding_rows(
+    finalized = engine.embedding.finalize_embedding_rows(
         pooled.detach().to(dtype=torch.float32).contiguous().numpy(),
         dimensions,
         [normalize] * len(dimensions),

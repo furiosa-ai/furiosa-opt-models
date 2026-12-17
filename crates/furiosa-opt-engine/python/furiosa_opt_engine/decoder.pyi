@@ -259,7 +259,6 @@ class Output(enum.Enum):
     r"""
     Its scores.
     """
-    LOGITS = ...
     r"""
     Its complete vocabulary logits.
     """

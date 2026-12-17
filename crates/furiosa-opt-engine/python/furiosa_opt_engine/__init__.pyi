@@ -11,9 +11,9 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-import furiosa_opt_engine.batch
+import furiosa_opt_engine.framework
 
-from . import decoder, llama, minimax_h3, mistral, qwen3, serving, vision_language
+from . import decoder, embedding, llama, minimax_h3, mistral, qwen3, vision_language
 
 __all__ = [
     "Checkpoint",
@@ -32,7 +32,7 @@ __all__ = [
     "minimax_h3",
     "mistral",
     "qwen3",
-    "serving",
+    "embedding",
     "vision_language",
 ]
 
@@ -139,13 +139,13 @@ class Decoder:
         self,
         *,
         token_sources: collections.abc.Sequence[HbmTensor | decoder.Submission],
-        scheduled_rows: collections.abc.Sequence[furiosa_opt_engine.batch.ScheduledInputRow],
-        sequence_inputs: collections.abc.Sequence[furiosa_opt_engine.batch.ScheduledSequence],
+        scheduled_rows: collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledInputRow],
+        sequence_inputs: collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledSequence],
         keep_all_rows: builtins.bool,
         cache: decoder.Cache,
         host_token_ids: collections.abc.Sequence[builtins.int] | None = None,
         vocabulary_size: builtins.int | None = None,
-        token_framing: furiosa_opt_engine.batch.TokenFraming | None = None,
+        token_framing: furiosa_opt_engine.framework.TokenFraming | None = None,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
     ) -> builtins.list[decoder.ScheduledBatchResult]:
         r"""
@@ -466,11 +466,6 @@ class LoadOptions:
 
         Raises:
             ValueError: `dtype` names no tensor dtype.
-        """
-    def output(self, output: decoder.Output) -> LoadOptions:
-        r"""
-        Select decoder output, such as full vocabulary logits for host-side sampling. `parse`
-        checks whether the checkpoint has a registered root for that output.
         """
     def architecture(self, name: builtins.str) -> LoadOptions:
         r"""

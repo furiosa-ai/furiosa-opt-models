@@ -1,7 +1,6 @@
 //! HBM page allocation, stage-local aliases, and cached typed layer views.
 
 use super::{CacheSpec, Kind};
-use crate::LayerRange;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;
@@ -18,75 +17,6 @@ pub struct Cache {
     /// The spec the layers were allocated for.
     pub(super) spec: CacheSpec,
     pub(super) views: Mutex<Views>,
-}
-
-/// A stage-local, aliased view of cache layers allocated by [`Cache`].
-///
-/// The view keeps the stage's cache groups and layer indexes local while sharing the original
-/// HBM pages. It allocates no device memory and owns no independent block namespace.
-pub struct CacheView {
-    layers: Vec<HbmBuffer>,
-    blocks: usize,
-    spec: CacheSpec,
-}
-
-impl CacheView {
-    /// Each stage-local layer's existing HBM page range, in cache-group order.
-    pub fn layers(&self) -> &[HbmBuffer] {
-        &self.layers
-    }
-
-    /// Blocks per layer in the shared allocation.
-    pub const fn blocks(&self) -> usize {
-        self.blocks
-    }
-
-    /// Cache groups and rebased layer sets visible to this stage.
-    pub fn spec(&self) -> &CacheSpec {
-        &self.spec
-    }
-
-    fn from_cache(cache: &Cache, stage: LayerRange) -> io::Result<Self> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
-        let spec = cache.spec.for_stage(stage)?;
-        let mut layer_base = 0usize;
-        let mut layers = Vec::new();
-        for group in &cache.spec.groups {
-            for (group_offset, layer) in group.layers.iter().enumerate() {
-                if stage.start() <= layer && layer < stage.end() {
-                    let source = cache
-                        .layers
-                        .get(layer_base + group_offset)
-                        .ok_or_else(|| unsupported("cache spec exceeds allocated layer storage"))?;
-                    layers.push(source.alias(..).map_err(io::Error::other)?);
-                }
-            }
-            layer_base = layer_base
-                .checked_add(group.layers.len())
-                .ok_or_else(|| invalid("cache layer index overflows"))?;
-        }
-        if layer_base != cache.layers.len() {
-            return Err(unsupported(
-                "cache spec differs from allocated layer storage",
-            ));
-        }
-        let expected = spec
-            .groups
-            .iter()
-            .try_fold(0usize, |count, group| count.checked_add(group.layers.len()))
-            .ok_or_else(|| invalid("stage cache layer count overflows"))?;
-        if layers.len() != expected {
-            return Err(unsupported(
-                "stage cache view does not cover its declared layers",
-            ));
-        }
-        Ok(Self {
-            layers,
-            blocks: cache.blocks,
-            spec,
-        })
-    }
 }
 
 /// The views a decoder keeps of a cache's layers.
@@ -146,12 +76,6 @@ impl Cache {
     /// The spec the cache was allocated for.
     pub fn spec(&self) -> &CacheSpec {
         &self.spec
-    }
-
-    /// Alias only the cache layers assigned to `stage`, with group layer sets rebased to stage-local
-    /// indexes. A stage outside the allocated model depth or with no cache groups is refused.
-    pub fn stage_view(&self, stage: LayerRange) -> io::Result<CacheView> {
-        CacheView::from_cache(self, stage)
     }
 
     /// The views `build` makes of the layers, lent to one call at a time: the first call that asks

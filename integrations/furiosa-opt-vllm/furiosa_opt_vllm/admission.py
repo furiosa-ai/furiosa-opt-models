@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, final
 import torch
 from vllm import envs
 
-from furiosa_opt_engine._admission import OptionRefused
+from furiosa_opt_engine.framework import OptionRefused
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -580,46 +580,19 @@ def options(config: VllmConfig) -> engine.LoadOptions:
 
 
 def verify_checkpoint(
-    model: ModelConfig,
-    load: LoadConfig,
-    option: str,
-    options: engine.LoadOptions,
-    *,
-    prefer_logits: bool = False,
-) -> bool:
+    model: ModelConfig, load: LoadConfig, option: str, options: engine.LoadOptions
+) -> None:
     """Refuse under `option` the checkpoint of `model`, where `load` finds it, if the engine cannot
     load it with `options`: an architecture the engine does not serve, a configuration that no
-    listed model matches, or a choice of `options` its model refuses. Prefer a logits root when it
-    is registered for the checkpoint. The config alone decides first, so a refused checkpoint
-    downloads no weight. Return whether a logits root was selected."""
+    listed model matches, or a choice of `options` its model refuses. The config alone decides
+    first, so a refused checkpoint downloads no weight."""
     from furiosa_opt_vllm import checkpoint
 
     try:
-        configured = checkpoint.configured(model, load.download_dir)
-        options.parse(configured)
-        located = checkpoint.located(model, load.download_dir).mapped()
-        selected, logits = output_options(options, configured, prefer_logits)
-        selected.parse(located)
+        options.parse(checkpoint.configured(model, load.download_dir))
+        options.parse(checkpoint.located(model, load.download_dir).mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
-    return logits
-
-
-def output_options(
-    options: engine.LoadOptions, checkpoint: engine.Checkpoint, prefer_logits: bool
-) -> tuple[engine.LoadOptions, bool]:
-    """Select the checkpoint's logits root when preferred and registered; otherwise keep its
-    default output root."""
-    if not prefer_logits:
-        return options, False
-    import furiosa_opt_engine as engine
-
-    candidate = options.output(engine.decoder.Output.LOGITS)
-    try:
-        candidate.parse(checkpoint)
-    except (NotImplementedError, ValueError):
-        return options, False
-    return candidate, True
 
 
 def adapters(config: VllmConfig) -> None:

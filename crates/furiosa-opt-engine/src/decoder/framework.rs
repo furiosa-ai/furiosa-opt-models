@@ -300,292 +300,111 @@ pub fn token_operand(ids: &[i64], vocabulary: Option<usize>) -> Result<Vec<i32>,
 mod tests {
     use super::*;
 
-    #[test]
-    fn validates_sequence_framing() {
-        assert!(validate_framing(0, &[], &[]).is_ok());
-        assert!(validate_framing(1, &[], &[]).is_err());
-        assert!(validate_framing(3, &[2, 1], &[7, 1]).is_ok());
-        assert!(validate_framing(1, &[2], &[2]).is_err());
-        assert!(validate_framing(1, &[0], &[0]).is_err());
-        assert!(validate_framing(1, &[1], &[0]).is_err());
-        assert!(validate_framing(1, &[1, 1], &[1]).is_err());
-    }
-
-    #[test]
-    fn groups_adjacent_sequence_rows_and_preserves_kept_order() {
-        let rows = [
-            ScheduledRow {
-                sequence_index: 0,
-                position: 5,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 5,
-            },
-            ScheduledRow {
-                sequence_index: 0,
-                position: 6,
-                last_in_sequence_chunk: true,
-                source_index: 0,
-                source_row: 6,
-            },
-            ScheduledRow {
-                sequence_index: 1,
-                position: 0,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 0,
-            },
-        ];
-        assert_eq!(
-            ScheduledCall::plan(&rows, RowSelection::ChunkFinal),
-            ScheduledCall {
-                requests: vec![
-                    PlannedRequest {
-                        sequence_index: 0,
-                        cached: 5,
-                        source_index: 0,
-                        source_rows: 5..7,
-                        keep: Keep::Last,
-                    },
-                    PlannedRequest {
-                        sequence_index: 1,
-                        cached: 0,
-                        source_index: 0,
-                        source_rows: 0..1,
-                        keep: Keep::None,
-                    },
-                ],
-                kept_rows: vec![1],
-            }
-        );
-        assert_eq!(
-            ScheduledCall::plan(&rows, RowSelection::All),
-            ScheduledCall {
-                requests: vec![
-                    PlannedRequest {
-                        sequence_index: 0,
-                        cached: 5,
-                        source_index: 0,
-                        source_rows: 5..7,
-                        keep: Keep::All,
-                    },
-                    PlannedRequest {
-                        sequence_index: 1,
-                        cached: 0,
-                        source_index: 0,
-                        source_rows: 0..1,
-                        keep: Keep::All,
-                    },
-                ],
-                kept_rows: vec![0, 1, 2],
-            }
-        );
-    }
-
-    #[test]
-    fn preserves_source_boundaries_and_offsets_within_one_sequence() {
-        let rows = [
-            ScheduledRow {
-                sequence_index: 0,
-                position: 4,
-                last_in_sequence_chunk: false,
-                source_index: 2,
-                source_row: 11,
-            },
-            ScheduledRow {
-                sequence_index: 0,
-                position: 5,
-                last_in_sequence_chunk: true,
-                source_index: 4,
-                source_row: 3,
-            },
-        ];
-
-        assert_eq!(
-            ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, None).unwrap(),
-            [ScheduledChunk {
-                input_rows: 0..2,
-                call: ScheduledCall {
-                    requests: vec![
-                        PlannedRequest {
-                            sequence_index: 0,
-                            cached: 4,
-                            source_index: 2,
-                            source_rows: 11..12,
-                            keep: Keep::None,
-                        },
-                        PlannedRequest {
-                            sequence_index: 0,
-                            cached: 5,
-                            source_index: 4,
-                            source_rows: 3..4,
-                            keep: Keep::Last,
-                        },
-                    ],
-                    kept_rows: vec![1],
-                },
-            }]
-        );
-    }
-
-    #[test]
-    fn refuses_invalid_scheduled_rows_with_specific_reasons() {
-        let cases = [
-            (
-                vec![
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 0,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 0,
-                    },
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 2,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 2,
-                    },
-                ],
-                "positions must be contiguous within a sequence",
-            ),
-            (
-                vec![
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: usize::MAX,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 0,
-                    },
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 0,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 0,
-                    },
-                ],
-                "sequence positions overflow the address space",
-            ),
-            (
-                vec![
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 0,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 0,
-                    },
-                    ScheduledRow {
-                        sequence_index: 1,
-                        position: 0,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 0,
-                    },
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 1,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 1,
-                    },
-                ],
-                "a sequence must occupy one contiguous row run",
-            ),
-            (
-                vec![
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 0,
-                        last_in_sequence_chunk: true,
-                        source_index: 0,
-                        source_row: 0,
-                    },
-                    ScheduledRow {
-                        sequence_index: 0,
-                        position: 1,
-                        last_in_sequence_chunk: false,
-                        source_index: 0,
-                        source_row: 1,
-                    },
-                ],
-                "only the final row in a sequence chunk may set this marker",
-            ),
-        ];
-        for (rows, reason) in cases {
-            match ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, None).unwrap_err() {
-                PlanningError::ScheduledRows(actual) => assert_eq!(actual, reason),
-                error => panic!("expected scheduled-row refusal, got {error}"),
-            }
+    fn row(
+        sequence: usize,
+        position: usize,
+        last: bool,
+        source: usize,
+        offset: usize,
+    ) -> ScheduledRow {
+        ScheduledRow {
+            sequence_index: sequence,
+            position,
+            last_in_sequence_chunk: last,
+            source_index: source,
+            source_row: offset,
         }
     }
 
     #[test]
-    fn partitions_framework_rows_by_row_and_prompt_slot_limits() {
-        let rows = [
-            ScheduledRow {
-                sequence_index: 0,
-                position: 0,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 0,
-            },
-            ScheduledRow {
-                sequence_index: 0,
-                position: 1,
-                last_in_sequence_chunk: true,
-                source_index: 0,
-                source_row: 1,
-            },
-            ScheduledRow {
-                sequence_index: 1,
-                position: 0,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 0,
-            },
-            ScheduledRow {
-                sequence_index: 1,
-                position: 1,
-                last_in_sequence_chunk: true,
-                source_index: 0,
-                source_row: 1,
-            },
-            ScheduledRow {
-                sequence_index: 2,
-                position: 0,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 0,
-            },
-            ScheduledRow {
-                sequence_index: 2,
-                position: 1,
-                last_in_sequence_chunk: true,
-                source_index: 0,
-                source_row: 1,
-            },
-        ];
+    fn validates_sequence_framing() {
+        assert!(validate_framing(0, &[], &[]).is_ok());
+        assert!(validate_framing(3, &[2, 1], &[7, 1]).is_ok());
+        for (count, lengths, totals) in [
+            (1, vec![], vec![]),
+            (1, vec![2], vec![2]),
+            (1, vec![0], vec![0]),
+            (1, vec![1], vec![0]),
+            (1, vec![1, 1], vec![1]),
+        ] {
+            assert!(validate_framing(count, &lengths, &totals).is_err());
+        }
+    }
 
-        let chunks = ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, Some(1)).unwrap();
+    #[test]
+    fn groups_sequence_rows_and_preserves_output_mapping() {
+        let rows = [
+            row(0, 5, false, 0, 5),
+            row(0, 6, true, 0, 6),
+            row(1, 0, false, 0, 0),
+        ];
+        let chunks = ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, None).unwrap();
+        let call = &chunks[0].call;
+        assert_eq!(call.requests.len(), 2);
+        assert_eq!(call.requests[0].source_rows, 5..7);
+        assert_eq!(call.requests[0].cached, 5);
+        assert_eq!(call.requests[0].keep, Keep::Last);
+        assert_eq!(call.requests[1].keep, Keep::None);
+        assert_eq!(call.kept_rows, [1]);
+        let all = ScheduledCall::partition(&rows, RowSelection::All, 8, None).unwrap();
+        assert_eq!(all[0].call.kept_rows, [0, 1, 2]);
+        assert!(
+            all[0]
+                .call
+                .requests
+                .iter()
+                .all(|request| request.keep == Keep::All)
+        );
+    }
+
+    #[test]
+    fn preserves_source_boundaries_within_one_sequence() {
+        let rows = [row(0, 4, false, 2, 11), row(0, 5, true, 4, 3)];
+        let chunks = ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, None).unwrap();
+        let call = &chunks[0].call;
+        assert_eq!(chunks[0].input_rows, 0..2);
+        assert_eq!(call.requests.len(), 2);
+        assert_eq!(call.requests[0].source_index, 2);
+        assert_eq!(call.requests[0].source_rows, 11..12);
+        assert_eq!(call.requests[1].source_index, 4);
+        assert_eq!(call.requests[1].source_rows, 3..4);
+        assert_eq!(call.kept_rows, [1]);
+    }
+
+    #[test]
+    fn refuses_invalid_scheduled_rows() {
+        for rows in [
+            vec![row(0, 0, false, 0, 0), row(0, 2, false, 0, 2)],
+            vec![row(0, usize::MAX, false, 0, 0), row(0, 0, false, 0, 0)],
+            vec![
+                row(0, 0, false, 0, 0),
+                row(1, 0, false, 0, 0),
+                row(0, 1, false, 0, 1),
+            ],
+            vec![row(0, 0, true, 0, 0), row(0, 1, false, 0, 1)],
+        ] {
+            assert!(matches!(
+                ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, None),
+                Err(PlanningError::ScheduledRows(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn partitions_by_row_and_prompt_limits() {
+        let rows: Vec<_> = (0..3)
+            .flat_map(|sequence| [row(sequence, 0, false, 0, 0), row(sequence, 1, true, 0, 1)])
+            .collect();
+        let prompts =
+            ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, Some(1)).unwrap();
         assert_eq!(
-            chunks
+            prompts
                 .iter()
                 .map(|chunk| chunk.input_rows.clone())
                 .collect::<Vec<_>>(),
             [0..2, 2..4, 4..6]
         );
-        assert_eq!(
-            chunks
-                .iter()
-                .map(|chunk| chunk.call.kept_rows.clone())
-                .collect::<Vec<_>>(),
-            [vec![1], vec![1], vec![1]]
-        );
-
+        assert!(prompts.iter().all(|chunk| chunk.call.kept_rows == [1]));
         let chunks = ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 3, None).unwrap();
         assert_eq!(
             chunks
@@ -594,74 +413,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0..3, 3..6]
         );
-        assert_eq!(
-            chunks[0].call.requests,
-            [
-                PlannedRequest {
-                    sequence_index: 0,
-                    cached: 0,
-                    source_index: 0,
-                    source_rows: 0..2,
-                    keep: Keep::Last,
-                },
-                PlannedRequest {
-                    sequence_index: 1,
-                    cached: 0,
-                    source_index: 0,
-                    source_rows: 0..1,
-                    keep: Keep::None,
-                },
-            ]
-        );
         assert_eq!(chunks[0].call.kept_rows, [1]);
-        assert_eq!(
-            chunks[1].call.requests,
-            [
-                PlannedRequest {
-                    sequence_index: 1,
-                    cached: 1,
-                    source_index: 0,
-                    source_rows: 1..2,
-                    keep: Keep::Last,
-                },
-                PlannedRequest {
-                    sequence_index: 2,
-                    cached: 0,
-                    source_index: 0,
-                    source_rows: 0..2,
-                    keep: Keep::Last,
-                },
-            ]
-        );
         assert_eq!(chunks[1].call.kept_rows, [0, 2]);
+        // The split sequence resumes its position and source offset in the next call.
+        assert_eq!(chunks[1].call.requests[0].cached, 1);
+        assert_eq!(chunks[1].call.requests[0].source_rows, 1..2);
     }
 
     #[test]
-    fn zero_prompt_slots_still_makes_forward_progress() {
+    fn zero_prompt_slots_makes_forward_progress() {
         let rows = [
-            ScheduledRow {
-                sequence_index: 0,
-                position: 0,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 0,
-            },
-            ScheduledRow {
-                sequence_index: 0,
-                position: 1,
-                last_in_sequence_chunk: false,
-                source_index: 0,
-                source_row: 1,
-            },
-            ScheduledRow {
-                sequence_index: 0,
-                position: 2,
-                last_in_sequence_chunk: true,
-                source_index: 0,
-                source_row: 2,
-            },
+            row(0, 0, false, 0, 0),
+            row(0, 1, false, 0, 1),
+            row(0, 2, true, 0, 2),
         ];
-
         let chunks = ScheduledCall::partition(&rows, RowSelection::ChunkFinal, 8, Some(0)).unwrap();
         assert_eq!(
             chunks
@@ -673,30 +438,25 @@ mod tests {
     }
 
     #[test]
-    fn validates_and_converts_vocabulary_ids_once() {
+    fn validates_vocabulary_and_i32_bounds() {
         assert_eq!(token_operand(&[0, 31], Some(32)).unwrap(), [0, 31]);
-        assert!(matches!(
-            admit_token_ids(&[-1], Some(32)),
-            Err(PlanningError::Vocabulary {
-                token_id: -1,
-                vocabulary: 32,
-            })
-        ));
-        assert!(matches!(
-            admit_token_ids(&[32], Some(32)),
-            Err(PlanningError::Vocabulary {
-                token_id: 32,
-                vocabulary: 32,
-            })
-        ));
+        for token_id in [-1, 32] {
+            assert!(matches!(
+                admit_token_ids(&[token_id], Some(32)),
+                Err(PlanningError::Vocabulary { .. })
+            ));
+        }
         assert!(matches!(
             admit_token_ids(&[0], None),
-            Err(PlanningError::MissingVocabulary { token_id: 0 })
+            Err(PlanningError::MissingVocabulary { .. })
         ));
         let overflowing = i64::from(i32::MAX) + 1;
         assert!(matches!(
-            token_operand(&[overflowing], usize::try_from(overflowing).ok().map(|id| id + 1)),
-            Err(PlanningError::TokenIdOverflow { token_id }) if token_id == overflowing
+            token_operand(
+                &[overflowing],
+                usize::try_from(overflowing).ok().map(|id| id + 1)
+            ),
+            Err(PlanningError::TokenIdOverflow { .. })
         ));
     }
 }

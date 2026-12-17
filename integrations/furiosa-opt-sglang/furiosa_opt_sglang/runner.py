@@ -15,7 +15,7 @@ from sglang.srt.runtime_context import get_model, get_parallel, get_server_args,
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine._submission import SubmissionTracker
+from furiosa_opt_engine.framework import SubmissionTracker
 from furiosa_opt_sglang import load
 from furiosa_opt_sglang.cache import Attention
 from furiosa_opt_sglang.decoder import Decoder
@@ -82,8 +82,6 @@ class Runner(ModelRunner):
     # Each request row's next token while a sampled step holds it on the device, until SGLang
     # releases the row; SGLang's own relay holds a placeholder for these rows.
     selected: dict[int, Token]
-    # One shared Rust sampling stream per live SGLang request slot.
-    samplers: dict[int, tuple[str, engine.serving.LogitsSampler]]
     # The steps issued since the last one SGLang has certainly processed, oldest first.
     issued: deque[Sampled]
     canary_manager: CanaryManager | None = None
@@ -108,7 +106,7 @@ class Runner(ModelRunner):
     def initialize(self) -> None:
         from furiosa_opt_sglang.paging import initialize
 
-        self.selected, self.samplers, self.issued = {}, {}, deque()
+        self.selected, self.issued = {}, deque()
         loaded = load.bind(self.model_config, self.gpu_id)
         options = Speculations.parse(get_server_args())
         if options is not None:

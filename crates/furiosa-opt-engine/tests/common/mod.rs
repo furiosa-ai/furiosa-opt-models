@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_engine::decoder::{HbmTensor, Keep, Request};
 use furiosa_opt_engine::{Checkpoint, LoadError, LoadOptions};
 use furiosa_opt_models::models::Family;
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, m};
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -85,13 +85,31 @@ pub async fn request_from_i32(
     cached: usize,
     keep: Keep,
 ) -> Request {
-    let token_ids: Vec<u32> = token_ids
+    assert!(!token_ids.is_empty() && token_ids.iter().all(|token| *token >= 0));
+    let bytes: Vec<_> = token_ids
         .iter()
-        .map(|&token| u32::try_from(token).unwrap())
+        .flat_map(|token| token.to_le_bytes())
         .collect();
-    Request::from_token_ids(device, &token_ids, rows, cached, keep)
+    let mut buffer = HbmBuffer::alloc(device, bytes.len()).unwrap();
+    device
+        .pdma
+        .to_hbm([(
+            HostBufferSlice::from(&bytes[..]),
+            buffer.slice_mut(.., ..).unwrap(),
+        )])
         .await
-        .unwrap()
+        .unwrap();
+    Request {
+        rows,
+        cached,
+        tokens: furiosa_opt_engine::decoder::Rows::<i32, m![1]>::new(&buffer, 0..token_ids.len())
+            .unwrap(),
+        keep,
+        adapter: None,
+        positions: None,
+        mask: None,
+        overrides: Vec::new(),
+    }
 }
 
 /// The one I32 token returned by a completed decoder call.
@@ -136,68 +154,12 @@ impl Published {
         }
     }
 
-    /// A checkpoint whose pinned identity was read from a fixture manifest.
-    pub fn from_owned(repo: String, revision: String) -> Self {
-        Self {
-            repo: Cow::Owned(repo),
-            revision: Cow::Owned(revision),
-            folder: Cow::Borrowed(""),
-        }
-    }
-
     /// The folder `folder` of this repository, as a pipeline holds a component.
     pub fn folder(self, folder: &'static str) -> Self {
         Self {
             folder: Cow::Borrowed(folder),
             ..self
         }
-    }
-
-    /// The tokenizer files of this pinned checkpoint, fetched without its model weights.
-    pub fn tokenizer_snapshot(&self) -> PathBuf {
-        let directory = self.directory();
-        std::fs::create_dir_all(&directory).unwrap();
-        let fast = directory.join("tokenizer.json");
-        if !fast.exists() {
-            if let Some(bytes) = self.get("tokenizer.json", None) {
-                self.store("tokenizer.json", &bytes);
-            }
-        }
-        if !fast.exists() {
-            for file in ["tokenizer.model", "sentencepiece.bpe.model", "spiece.model"] {
-                let path = directory.join(file);
-                if path.exists() {
-                    break;
-                }
-                if let Some(bytes) = self.get(file, None) {
-                    self.store(file, &bytes);
-                    break;
-                }
-            }
-            if !fast.exists()
-                && !["tokenizer.model", "sentencepiece.bpe.model", "spiece.model"]
-                    .into_iter()
-                    .any(|file| directory.join(file).exists())
-            {
-                panic!(
-                    "{} holds no tokenizer.json or SentencePiece model",
-                    self.repo
-                );
-            }
-        }
-        let config = directory.join("tokenizer_config.json");
-        if !config.exists()
-            && let Some(bytes) = self.get("tokenizer_config.json", None)
-        {
-            self.store("tokenizer_config.json", &bytes);
-        }
-        let template = directory.join("chat_template.jinja");
-        if !template.exists()
-            && let Some(bytes) = self.get("chat_template.jinja", None)
-        {
-            self.store("chat_template.jinja", &bytes);
-        }
-        directory
     }
 
     /// The folder's config.

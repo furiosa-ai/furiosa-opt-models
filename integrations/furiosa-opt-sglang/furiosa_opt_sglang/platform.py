@@ -21,7 +21,7 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
-from furiosa_opt_engine._admission import OptionRefused
+from furiosa_opt_engine.framework import OptionRefused
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -333,8 +333,6 @@ class Platform(SRTPlatform):
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
-                checkpoint=configured_checkpoint,
-                prefer_logits=not speculative,
             ).parse(configured_checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None

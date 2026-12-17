@@ -10,7 +10,7 @@ import torch
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine._submission import SubmissionTracker
+from furiosa_opt_engine.framework import SubmissionTracker
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from furiosa_opt_vllm import lora
     from furiosa_opt_vllm.admission import Speculative
-    from furiosa_opt_vllm.generation import Collected, DeviceLogit
+    from furiosa_opt_vllm.generation import Collected
     from furiosa_opt_vllm.request import TokenScores
     from furiosa_opt_vllm.selection import Sampling, Speculation
 
@@ -84,7 +84,7 @@ class Logits:
     order: one row, and one more per scheduled draft; held on the device until framework policy
     needs host scores."""
 
-    values: Mapping[str, list[torch.Tensor | DeviceLogit]]
+    values: Mapping[str, list[torch.Tensor]]
 
 
 class Runner(SubmissionTracker[engine.decoder.Submission]):
@@ -105,8 +105,6 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
         self.draws: dict[str, dict[int, torch.Tensor]] = {}
-        self.rust_samplers: dict[str, engine.serving.LogitsSampler] = {}
-        self.rust_draws: dict[str, dict[int, engine.serving.LogitsSamplerSnapshot]] = {}
         self.pending: tuple[SchedulerOutput, Argmax | Logits] | None = None
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
@@ -133,24 +131,13 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
         if count < len(request.output_token_ids):
             if request.generator is not None and (state := states.get(count)) is not None:
                 _ = request.generator.set_state(state)
-            if (state := self.rust_draws.get(request.req_id, {}).get(count)) is not None:
-                self.rust_samplers[request.req_id] = state.restore(request.output_token_ids[:count])
+
         remaining = {position: state for position, state in states.items() if position >= count}
         if remaining:
             self.draws[request.req_id] = remaining
         else:
             self.draws.pop(request.req_id, None)
-        rust_remaining = {
-            position: state
-            for position, state in self.rust_draws.get(request.req_id, {}).items()
-            if position >= count
-        }
-        if rust_remaining:
-            self.rust_draws[request.req_id] = rust_remaining
-        else:
-            self.rust_draws.pop(request.req_id, None)
 
-    @property
     def state(self) -> Decoder:
         match self.model:
             case Decoder():

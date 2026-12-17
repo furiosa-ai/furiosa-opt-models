@@ -1,6 +1,6 @@
 //! NumPy boundary for opt-engine embedding finalization.
 
-use furiosa_opt_engine::serving::finalize_embedding_rows as finalize_embedding_rows_rust;
+use furiosa_opt_engine::embedding::finalize_embedding_rows as finalize_embedding_rows_rust;
 use numpy::{IntoPyArray, PyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -9,7 +9,7 @@ use pyo3_stub_gen::derive::gen_stub_pyfunction;
 use crate::Error;
 
 /// Validate pooled hidden rows and apply each row's requested width in Rust.
-#[gen_stub_pyfunction(module = "engine.serving")]
+#[gen_stub_pyfunction(module = "engine.embedding")]
 #[pyfunction(name = "finalize_embedding_rows")]
 #[pyo3(signature = (values, dimensions, normalize_rows))]
 fn py_finalize_embedding_rows<'py>(
@@ -26,6 +26,6 @@ fn py_finalize_embedding_rows<'py>(
     Ok(output.into_iter().map(|row| row.into_pyarray(py)).collect())
 }
 
-pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_finalize_embedding_rows, module)?)
 }

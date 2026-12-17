@@ -385,16 +385,16 @@ fn stage<
     Rows: AxisName,
     Count: M,
     Element: M,
-    Chip: M + 'static,
+    Chips: M + 'static,
 >(
     device: &mut Device,
-    input: DmTensorView<'i, bf16, Chip, normalization::Cluster, FeatureSlices<Hidden>, Element>,
-) -> Lanes<Chip, Hidden, V, Rows, Count> {
+    input: DmTensorView<'i, bf16, Chips, normalization::Cluster, FeatureSlices<Hidden>, Element>,
+) -> Lanes<Chips, Hidden, V, Rows, Count> {
     type C<Hidden> = Chunk<Hidden>;
     type Slices<Hidden, V> = Slice<Hidden, V>;
     if const { Hidden::SIZE == 16 * 256 } {
         // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        let input = unsafe { input.reshape::<Chip, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16], Element>() };
         device
             .sub
             .begin(input)
@@ -416,10 +416,10 @@ fn stage<
     } else if const { Hidden::SIZE > 16 * 256 } {
         // A slice holds several switch packets, delivered with other slices' parts innermost, so
         // the parts are written in DM before their lanes fill in feature order.
-        let input = unsafe { input.reshape::<Chip, Cluster<V>, FeatureSlices<Hidden>, Element>() };
+        let input = unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
         let mut staged: DmTensor<
             bf16,
-            Chip,
+            Chips,
             Cluster<V>,
             Slices<Hidden, V>,
             m![{ Count }, { Layout<Rows>::Lanes }, Hidden % ({ C<Hidden> })],
@@ -462,7 +462,7 @@ fn stage<
             .to_trf()
     } else {
         // Both physical clusters already hold every row; only the logical cluster axis changes.
-        let input = unsafe { input.reshape::<Chip, Cluster<V>, m![Hidden / 16 # 256], Element>() };
+        let input = unsafe { input.reshape::<Chips, Cluster<V>, m![Hidden / 16 # 256], Element>() };
         device
             .sub
             .begin(input)

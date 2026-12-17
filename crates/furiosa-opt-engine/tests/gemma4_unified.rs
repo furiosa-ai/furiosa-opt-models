@@ -6,7 +6,7 @@ use furiosa_opt_engine::LoadOptions;
 use furiosa_opt_engine::decoder::HbmTensor;
 use furiosa_opt_engine::vision_language::{Audio, Image};
 use furiosa_opt_models::load::Checkpoint;
-use furiosa_opt_std::prelude::{Device, Topology};
+use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, Topology, bf16};
 
 const REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 const REVISION: &str = "b1f649734b34aa5575b03d186abd1b9be3d0d5c4";
@@ -30,22 +30,47 @@ fn audio_values(seed: usize, frames: usize) -> Vec<f32> {
         .collect()
 }
 
+async fn upload(device: &mut Device, values: &[f32]) -> HbmBuffer {
+    let bytes: Vec<_> = values
+        .iter()
+        .flat_map(|x| bf16::from_f32(*x).to_bits().to_ne_bytes())
+        .collect();
+    let mut buffer = HbmBuffer::alloc(device, bytes.len()).unwrap();
+    device
+        .pdma
+        .to_hbm([(
+            HostBufferSlice::from(&bytes[..]),
+            buffer.slice_mut(.., ..).unwrap(),
+        )])
+        .await
+        .unwrap();
+    buffer
+}
+
 async fn image(device: &mut Device, seed: usize, positions: Vec<[i32; 2]>) -> Image {
     let values = patch_values(seed, positions.len());
-    Image::from_patch_values(device, &values, positions)
-        .await
-        .unwrap()
+    Image::new(upload(device, &values).await, positions).unwrap()
 }
 
 async fn audio(device: &mut Device, seed: usize, frames: usize) -> Audio {
-    Audio::from_sample_frames(device, &audio_values(seed, frames))
-        .await
-        .unwrap()
+    Audio::new(upload(device, &audio_values(seed, frames)).await, frames)
 }
 
 async fn values(device: &mut Device, tensor: &HbmTensor, rows: usize) -> Vec<f32> {
     assert_eq!(tensor.shape, [rows, TEXT_WIDTH]);
-    tensor.read_f32_values(device, 0).await.unwrap()
+    let mut bytes = vec![0u8; tensor.buffer.size()];
+    tensor
+        .buffer
+        .slice(0, ..)
+        .unwrap()
+        .to_host(&mut device.pdma)
+        .output(&mut bytes[..])
+        .await
+        .unwrap();
+    bytes
+        .chunks_exact(2)
+        .map(|x| bf16::from_bits(u16::from_ne_bytes([x[0], x[1]])).to_f32())
+        .collect()
 }
 
 /// The coalesced call returns each image or frame's rows in the same order as singleton calls.
@@ -53,12 +78,13 @@ async fn values(device: &mut Device, tensor: &HbmTensor, rows: usize) -> Vec<f32
 fn gemma4_unified_encoder_preserves_image_frame_and_audio_order() {
     let checkpoint = common::hub_checkpoint(REPOSITORY, REVISION, &["*.json", "*.safetensors"]);
     let mut device = device();
-    let encoder = LoadOptions::new()
+    let furiosa_opt_engine::Model::Encoder(encoder) = LoadOptions::new()
         .encoder()
         .load(&mut device, &checkpoint)
         .unwrap()
-        .encoder()
-        .unwrap();
+    else {
+        panic!("encoder load returned a decoder");
+    };
 
     futures_executor::block_on(async {
         let first_positions = vec![[3, 5], [7, 11]];

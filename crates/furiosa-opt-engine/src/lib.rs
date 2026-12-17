@@ -16,8 +16,8 @@
 //!   model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
 //!   `furiosa_opt_engine` wheel.
-//! - `serving` exposes shared host sampling and embedding finalization for native Rust and Python
-//!   frontends; each frontend owns task scheduling, request processing, and cache policy.
+//! - `embedding` validates and finalizes pooled output shared by framework adapters.
+//! - Scheduling, cache block assignment and sampling stay in the framework.
 
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]
@@ -26,22 +26,18 @@ mod function;
 
 pub mod decoder;
 pub mod diffusion;
+pub mod embedding;
 pub mod load;
 pub mod registry;
 pub mod residency;
-pub mod serving;
-pub mod topology;
 pub mod vision_language;
 
-pub use function::{AsyncModule, Function, forward, forward_four, forward_two};
+pub use function::{AsyncModule, Function, forward, forward_four};
 pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_models::tensor::memory::Hbm;
-pub use furiosa_opt_std::prelude::{Device, HbmBuffer, Topology};
-pub use furiosa_opt_std::runtime::Placement;
 pub use load::{Config, LoadOptions, Quantization};
 pub use residency::Completion;
-pub use topology::{LayerRange, ModelTopology, TopologyError};
 
 /// Device result plus lifetime token for accepted asynchronous work.
 pub struct Submission<T> {

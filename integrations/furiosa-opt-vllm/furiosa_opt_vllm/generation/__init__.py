@@ -41,14 +41,6 @@ class Scored:
 
 
 @dataclass(frozen=True, slots=True)
-class DeviceLogit:
-    """One vocabulary row retained in a decoder submission for Rust-side sampling."""
-
-    submission: engine.decoder.Submission
-    row: int
-
-
-@dataclass(frozen=True, slots=True)
 class Sampled:
     """Rows' greedy tokens and the accepted call that writes them."""
 
@@ -156,51 +148,6 @@ def greedy(params: SamplingParams) -> bool:
     )
 
 
-def rust_sampleable(params: SamplingParams | None) -> bool:
-    """Whether the Rust logits sampler covers this request without framework-only processors."""
-    return (
-        params is not None
-        and params.sampling_type in (SamplingType.GREEDY, SamplingType.RANDOM)
-        and params.n == 1
-        and vllm_sampler_compatible(params)
-    )
-
-
-def rust_sampler(runner: Runner, req_id: str) -> engine.serving.LogitsSampler:
-    """Return the shared Rust sampler for one request, creating it from retained history once."""
-    import furiosa_opt_engine as engine
-
-    request = runner.requests[req_id]
-    params = request.sampling_params
-    assert rust_sampleable(params)
-    sampler = runner.rust_samplers.get(req_id)
-    if sampler is None:
-        top_k = params.top_k if params.top_k is not None and params.top_k > 0 else None
-        min_p = params.min_p if params.min_p is not None and params.min_p > 0 else None
-        stop_ids = sorted(getattr(params, "all_stop_token_ids", params.stop_token_ids) or ())
-        allowed = sorted(params.allowed_token_ids) if params.allowed_token_ids else None
-        sampler = engine.serving.LogitsSampler(
-            req_id,
-            0,
-            list(request.prompt_token_ids or ()),
-            list(request.output_token_ids),
-            seed=params.seed,
-            min_tokens=params.min_tokens,
-            temperature=params.temperature,
-            top_p=params.top_p,
-            top_k=top_k,
-            min_p=min_p,
-            stop_token_ids=stop_ids,
-            repetition_penalty=params.repetition_penalty,
-            presence_penalty=params.presence_penalty,
-            frequency_penalty=params.frequency_penalty,
-            logit_bias={int(token): bias for token, bias in (params.logit_bias or {}).items()},
-            allowed_token_ids=allowed,
-        )
-        runner.rust_samplers[req_id] = sampler
-    return sampler
-
-
 def sample(
     runner: Runner, grammar_output: GrammarOutput | None
 ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
@@ -259,86 +206,6 @@ def draw(
             position = len(runner.requests[ids[i]].output_token_ids)
             runner.draws.setdefault(ids[i], {})[position] = state
 
-    device_rows = (
-        isinstance(runner.selection, Sampling)
-        and runner.pooler is None
-        and runner.selection.watermark is None
-        and grammar_output is None
-        and not runner.vllm_config.model_config.return_sampling_mask
-        and not runner.input_batch.logitsprocs.all
-        and runner.input_batch.sampling_metadata.max_num_logprobs is None
-        and not runner.input_batch.sampling_metadata.logprob_token_ids
-        and all(
-            len(rows) == 1
-            and isinstance(rows[0], DeviceLogit)
-            and rust_sampleable(request.sampling_params)
-            and request.prompt_token_ids is not None
-            and request.prompt_embeds is None
-            and not request.mm_features
-            for req_id, rows in values.items()
-            if (request := runner.requests[req_id]) is not None
-        )
-    )
-    if device_rows:
-        import furiosa_opt_engine as engine
-
-        native_ids = [req_id for req_id in ids if req_id in values]
-        samplers = [rust_sampler(runner, req_id) for req_id in native_ids]
-        submissions: list[engine.decoder.Submission] = []
-        submission_indexes: dict[int, int] = {}
-        selected_rows: list[tuple[int, int]] = []
-        for req_id in native_ids:
-            value = values[req_id][0]
-            assert isinstance(value, DeviceLogit)
-            key = id(value.submission)
-            if key not in submission_indexes:
-                submission_indexes[key] = len(submissions)
-                submissions.append(value.submission)
-            selected_rows.append((submission_indexes[key], value.row))
-        native, snapshots = engine.serving.sample_hbm_batch(
-            samplers,
-            submissions,
-            rows=selected_rows,
-            snapshots=True,
-        )
-        assert snapshots is not None
-        sampled = {}
-        for req_id, token, snapshot in zip(native_ids, native, snapshots, strict=True):
-            sampled[req_id] = [token]
-            position = len(runner.requests[req_id].output_token_ids)
-            runner.rust_draws.setdefault(req_id, {})[position] = snapshot
-        for req_id in native_ids:
-            index = runner.input_batch.req_id_to_index[req_id]
-            if (state := saved.get(index)) is not None:
-                _ = runner.input_batch.generators[index].set_state(state)
-        return sampled, None, None
-
-    import furiosa_opt_engine as engine
-
-    submissions: list[engine.decoder.Submission] = []
-    submission_indexes: dict[int, int] = {}
-    for rows in values.values():
-        for row in rows:
-            if isinstance(row, DeviceLogit):
-                key = id(row.submission)
-                if key not in submission_indexes:
-                    submission_indexes[key] = len(submissions)
-                    submissions.append(row.submission)
-    outputs = engine.decoder.read_outputs(submissions) if submissions else []
-    host_outputs = {
-        id(submission): torch.as_tensor(output)
-        for submission, output in zip(submissions, outputs, strict=True)
-    }
-    host_values: dict[str, list[torch.Tensor]] = {}
-    for req_id, rows in values.items():
-        materialized = []
-        for row in rows:
-            if isinstance(row, DeviceLogit):
-                materialized.append(host_outputs[id(row.submission)][row.row])
-            else:
-                materialized.append(row)
-        host_values[req_id] = materialized
-    values = host_values
     # The sampler draws for every batch row: a request without sampled rows takes a zero row,
     # made only for it.
     scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
@@ -365,54 +232,11 @@ def draw(
     for i, state in saved.items():
         if ids[i] not in values:
             _ = runner.input_batch.generators[i].set_state(state)
-    sampled = {
-        req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values
-    }
-    native_ids: list[str] = []
-    native_samplers = []
-    native_logits = []
-    if (
-        isinstance(runner.selection, Sampling)
-        and runner.selection.watermark is None
-        and grammar_output is None
-        and not runner.vllm_config.model_config.return_sampling_mask
-        and not runner.input_batch.logitsprocs.all
-    ):
-        for req_id in ids:
-            rows = values.get(req_id)
-            if rows is None:
-                continue
-            request = runner.requests[req_id]
-            if (
-                len(rows) == 1
-                and rust_sampleable(request.sampling_params)
-                and request.prompt_token_ids is not None
-                and request.prompt_embeds is None
-                and not request.mm_features
-            ):
-                native_ids.append(req_id)
-                native_samplers.append(rust_sampler(runner, req_id))
-                native_logits.append(
-                    rows[0].detach().to(device="cpu", dtype=torch.float32).contiguous().numpy()
-                )
-    if native_ids:
-        import furiosa_opt_engine as engine
-
-        native, snapshots = engine.serving.sample_batch(
-            native_samplers,
-            native_logits,
-            snapshots=True,
-        )
-        assert snapshots is not None
-        for req_id, token, snapshot in zip(native_ids, native, snapshots, strict=True):
-            sampled[req_id] = [token]
-            position = len(runner.requests[req_id].output_token_ids)
-            runner.rust_draws.setdefault(req_id, {})[position] = snapshot
-    for req_id in native_ids:
-        index = runner.input_batch.req_id_to_index[req_id]
-        if (state := saved.get(index)) is not None:
-            _ = runner.input_batch.generators[index].set_state(state)
-    return sampled, logprobs, masks
+    return (
+        {req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values},
+        logprobs,
+        masks,
+    )
 
 
 def scores_prompt(runner: Runner, request: CachedRequestState) -> bool:

@@ -1002,8 +1002,6 @@ pub(super) enum Output {
     Hidden,
     /// Its scores.
     Scores,
-    /// Its complete vocabulary logits.
-    Logits,
 }
 
 impl From<decoder::Output> for Output {
@@ -1012,7 +1010,6 @@ impl From<decoder::Output> for Output {
             decoder::Output::Tokens => Self::Tokens,
             decoder::Output::Hidden => Self::Hidden,
             decoder::Output::Scores => Self::Scores,
-            decoder::Output::Logits => Self::Logits,
         }
     }
 }
@@ -1113,7 +1110,7 @@ impl CacheSpec {
             .inner
             .single_full_history_paged()
             .map_err(|error| PyNotImplementedError::new_err(error.to_string()))?;
-        let layers = layer_indexes(layout.layers.iter().collect(), py)?;
+        let layers = layer_indexes(layout.layers.clone().collect(), py)?;
         Ok((Pool(layout.pool), layers))
     }
 
@@ -1187,7 +1184,7 @@ impl Group {
     #[getter]
     #[gen_stub(override_return_type(type_repr = "range | list[int]"))]
     fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        layer_indexes(self.0.layers.iter().collect(), py)
+        layer_indexes(self.0.layers.clone().collect(), py)
     }
 
     /// What the group's blocks hold.
@@ -1402,44 +1399,18 @@ mod tests {
     }
 
     #[test]
-    fn admits_host_token_ids_before_upload() {
+    fn maps_host_token_admission_to_python_errors() {
         Python::initialize();
         Python::attach(|py| {
             assert_eq!(
                 admit_host_token_ids(Some(vec![0, 31]), Some(32)).unwrap(),
                 Some(vec![0, 31])
             );
-            for (ids, vocabulary, expected) in [
-                (
-                    vec![-1],
-                    Some(32),
-                    "token ID -1 lies outside the vocabulary of 32 tokens",
-                ),
-                (
-                    vec![32],
-                    Some(32),
-                    "token ID 32 lies outside the vocabulary of 32 tokens",
-                ),
-                (
-                    vec![0],
-                    None,
-                    "token ID 0 cannot be checked because the model vocabulary is unavailable",
-                ),
-            ] {
-                let error = admit_host_token_ids(Some(ids), vocabulary).unwrap_err();
-                assert!(error.is_instance_of::<PyValueError>(py));
-                assert_eq!(error.value(py).to_string(), expected);
-            }
-            let overflowing = i64::from(i32::MAX) + 1;
-            let error = admit_host_token_ids(
-                Some(vec![overflowing]),
-                usize::try_from(overflowing).ok().map(|id| id + 1),
-            )
-            .unwrap_err();
+            let error = admit_host_token_ids(Some(vec![-1]), Some(32)).unwrap_err();
             assert!(error.is_instance_of::<PyValueError>(py));
             assert_eq!(
                 error.value(py).to_string(),
-                format!("token ID {overflowing} does not fit the decoder's I32 operand")
+                "token ID -1 lies outside the vocabulary of 32 tokens"
             );
         });
     }

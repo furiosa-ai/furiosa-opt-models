@@ -11,6 +11,7 @@ use crate::modules::{attention, language};
 use crate::ops::attention::gqa::Read;
 use crate::ops::embedding::Embedding;
 use crate::ops::index::scatter::Scatter;
+use crate::ops::index::table::Offset;
 use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::multiply::{QueryScale, Temperature};
@@ -104,9 +105,9 @@ type Qkv<Hidden, Queries, A, F, D, P, R> = attention::Projection<
 type Norm<Hidden, P = Parallel<1>, const EPSILON: usize = NORM_EPSILON> =
     RmsNorm<Hidden, EPSILON, <P as Placement>::Chip>;
 
-/// Token ID, then mutable paged cache and per-layer attention contexts.
+/// Token embedding byte offset, then mutable paged cache and per-layer attention contexts.
 pub type Context<'a, D = bf16, const N: usize = LAYERS, P = Parallel<1>> = (
-    HbmTensor<i32, <P as Placement>::Chip, m![1]>,
+    Offset<<P as Placement>::Chip>,
     (
         &'a mut [Blocks<<P as Placement>::Local<Heads>, Head, D, <P as Placement>::Chip>; N],
         [attention::Context<
@@ -221,7 +222,7 @@ pub type Sizes = decoder::Geometry<Hidden, Intermediate, Vocabulary, Queries, Gr
 pub type Quantized = decoder::Projections<form::TensorScaled>;
 
 /// Compiled projection options and rotary limits parsed from the checkpoint, of a composition that
-/// runs on tensor-parallel placement `T` and whose calls run the rows of `R`.
+/// compiles the placements `T` and whose calls run the rows of `R`.
 pub struct Config<
     G: Shape = Sizes,
     F = Quantized,
@@ -229,7 +230,7 @@ pub struct Config<
     const EPSILON: usize = NORM_EPSILON,
     const SCALE: usize = SCORE_SCALE,
     Q: Query = (),
-    T = Parallel<1>,
+    T = (Parallel<1>, Parallel<2>, Parallel<4>),
     R = Single,
 > {
     /// Maximum rotary token positions.
@@ -295,15 +296,16 @@ impl<
     const EPSILON: usize,
     const SCALE: usize,
     Q: Query,
-    T: Placement,
+    T: decoder::Placements,
     R: Envelope,
 > decoder::Config for Config<G, F, N, EPSILON, SCALE, Q, T, R>
 where
     Rotated<G>: AxisName,
 {
-    type Model<CacheScalar: Scalar> = Declared<CacheScalar, T, G, F, N, EPSILON, SCALE, Q, R>;
+    type Model<CacheScalar: Scalar> =
+        Declared<CacheScalar, Parallel<1>, G, F, N, EPSILON, SCALE, Q, R>;
 
-    const TENSORS: &'static [usize] = &[T::CHIPS];
+    const TENSORS: &'static [usize] = T::TENSORS;
 
     type Rotated = Rotated<G>;
 
@@ -333,7 +335,7 @@ impl<
     const EPSILON: usize,
     const SCALE: usize,
     Q: Query,
-    T: Placement,
+    T: decoder::Placements,
     R: Envelope,
 > Family for Config<G, F, N, EPSILON, SCALE, Q, T, R>
 where

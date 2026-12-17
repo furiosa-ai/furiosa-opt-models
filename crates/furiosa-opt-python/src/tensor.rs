@@ -1389,31 +1389,6 @@ for dtype in ('bool', 'uint8', 'int8', 'int16', 'int32', 'int64', 'float16', 'fl
 ");
     }
 
-    #[test]
-    fn exports_bfloat16_bits_without_conversion() {
-        Python::initialize();
-        Python::attach(|py| {
-            let tensor = HostTensor {
-                buffer: vec![0x80, 0x3f, 0x00, 0x40].into(),
-                shape: vec![2],
-                dtype: Dtype::BF16,
-            };
-            let output = tensor.numpy_bf16_bits(py).unwrap();
-            let output = output.bind(py);
-            let dtype = output.getattr("dtype").unwrap().str().unwrap();
-            assert_eq!(dtype.to_str().unwrap(), "uint16");
-            assert_eq!(
-                output
-                    .call_method0("tolist")
-                    .unwrap()
-                    .extract::<Vec<u16>>()
-                    .unwrap(),
-                [0x3f80, 0x4000]
-            );
-        });
-    }
-
-    /// DLPack exporters are read through the versioned capsule, which carries read-only arrays,
     /// and through the legacy capsule of exporters that do not take `max_version`.
     #[test]
     fn imports_dlpack_capsules() {

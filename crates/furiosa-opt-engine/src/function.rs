@@ -1,7 +1,7 @@
 //! Run modules of loaded trees on the device: a `Function` binds a borrowed tree to the compiled
 //! entry that runs it, and its `forward` launches that entry.
 //!
-//! - The entries: `forward`, `forward_two` and `forward_four`, which run a module on the compiled
+//! - The entries: `forward` and `forward_four`, which run a module on the compiled
 //!   one-, two-, or four-chip placement.
 //! - A call returns once the runtime accepted its launch. A refusal at submission is the call's
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
@@ -136,19 +136,6 @@ where
     module.forward(device, env, state, input)
 }
 // --8<-- [end:entry]
-
-/// Runs a module on two chips, on the env, state and input its launch passes.
-#[device(chip = 2)]
-pub fn forward_two<M, I, E, S, O>(device: &mut Device, module: &M, env: E, state: S, input: I) -> O
-where
-    M: DeviceSend + Module<I, E, S, Output = O>,
-    I: DeviceSend,
-    E: DeviceSend,
-    S: DeviceSend,
-    O: DeviceOutput,
-{
-    module.forward(device, env, state, input)
-}
 
 /// Runs a module on four chips, on the env, state and input its launch passes.
 #[device(chip = 4)]

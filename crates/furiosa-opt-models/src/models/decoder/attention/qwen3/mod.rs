@@ -18,23 +18,22 @@ use std::marker::PhantomData;
 use serde::Deserialize;
 
 use super::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
-use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError, Named};
+use crate::load::Named;
 use crate::models::Family;
 use crate::models::config::{self, scaling::Spectrum};
 use crate::models::decoder::attention::{Chunks, Head, KvHeads, PaddedVocabulary, Windows};
 use crate::models::decoder::{Form, launch};
 use crate::modules::attention::{self, NormalizedQkv};
-use crate::modules::generic::collection::{Array, Collected, LayerRange, Stack, View};
-use crate::modules::generic::{Layers, Rolled};
-use crate::modules::language::{Backbone, Greedy, Normalized, Selected, VocabularyScores};
+use crate::modules::generic::collection::Array;
+use crate::modules::generic::collection::{Stack, View};
+use crate::modules::language::Greedy;
 use crate::ops::attention::full::{self, head::Replicated, paged};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth, scale};
 use crate::ops::embedding::Embedding;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::linear::Affine;
-use crate::ops::normalization::{Blocked, RmsNorm, span::Tiled};
+use crate::ops::normalization::{RmsNorm, span::Tiled};
 use crate::ops::pointwise::add::Add;
 use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
@@ -42,7 +41,7 @@ use crate::ops::swiglu;
 use crate::specialize::attention::Decode;
 use crate::tensor::axis::{self, Limit};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use catalog::Depth;
@@ -53,63 +52,17 @@ pub mod fp8;
 /// A published Qwen3 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 
-/// The checkpoint-backed projection over the vocabulary rows.
-pub type LmProjection<S, X> = Affine<
-    <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
-    <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
->;
-
-/// The greedy head over vocabulary rows: its bias lowers padded rows before argmax.
+/// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
+/// the first maximum of each row's scores.
 pub type LmHead<S, X> = Greedy<
     Hidden<S>,
     Vocabulary<S>,
-    LmProjection<S, X>,
+    Affine<
+        <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
+        <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
+    >,
     Argmax<Vocabulary<S>, Chip, <X as Memory>::Tensor<i32, Chip, m![{ Symbol<Vocabulary<S>> }]>>,
 >;
-
-/// A language-model head that returns every vocabulary logit for host-side sampling.
-#[derive(DeviceSend)]
-pub struct LogitsHead<S: Geometry, X: Memory> {
-    inner: LmHead<S, X>,
-    shape: PhantomData<fn() -> (S, X)>,
-}
-
-impl<S: Geometry> LogitsHead<S, Hbm> {
-    pub(crate) fn read<Capacity: AxisName>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity>>,
-        selected: &Selected<Capacity>,
-        scores: &mut HbmTensor<f32, Chip, m![Capacity, { Symbol<Vocabulary<S>> }]>,
-    ) {
-        let projection = self.inner.to_dm(context).head;
-        VocabularyScores::new(projection).read(context, hidden, selected, scores);
-    }
-
-    /// Select greedy tokens from the normalized rows this stage owns.
-    pub(crate) fn read_tokens<Capacity: AxisName>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity>>,
-        selected: &Selected<Capacity>,
-        tokens: &mut HbmTensor<i32, Chip, m![Capacity]>,
-    ) {
-        self.inner.read(context, hidden, selected, tokens);
-    }
-}
-
-impl<'a, S: Geometry, X: Memory> Load<&'a Checkpoint> for LogitsHead<S, X>
-where
-    LmHead<S, X>: Load<&'a Checkpoint>,
-{
-    fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-        let greedy = LmHead::<S, X>::load(context, source)?;
-        Ok(Self {
-            inner: greedy,
-            shape: PhantomData,
-        })
-    }
-}
 
 type Hidden<S> = <S as Geometry>::Hidden;
 type Vocabulary<S> = <S as Geometry>::Vocabulary;
@@ -610,321 +563,6 @@ pub type Catalog<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>
 /// The catalog's body: the embedding, the layers and the final norm.
 pub type CatalogBody<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>>::Body;
 
-/// Scoped Qwen3 stage trees load one contiguous partition from a full checkpoint.
-///
-/// The first stage owns token embeddings, middle stages own only their layers, and the last stage
-/// owns final normalization and the output head. Engine execution and activation transfer remain
-/// separate.
-pub mod stages {
-    use super::*;
-
-    pub(crate) type FirstTree<S, P, C, X, const TOTAL: usize, const LAYERS: usize> = Named<
-        "model",
-        Backbone<
-            Embed<S, X>,
-            Layers<Collected<LayerRange<TOTAL, 0>, Layer<S, P, C, X>, LAYERS>, Rolled>,
-        >,
-    >;
-
-    type MiddleTree<S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize> =
-        Named<
-            "model",
-            Named<
-                "layers",
-                Layers<Collected<LayerRange<TOTAL, START>, Layer<S, P, C, X>, LAYERS>, Rolled>,
-            >,
-        >;
-
-    /// Token embedding and first contiguous layer range, strictly loaded from a full checkpoint.
-    #[derive(DeviceSend)]
-    pub struct First<S, P, C, X, const TOTAL: usize, const LAYERS: usize>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-        pub(crate) inner: FirstTree<S, P, C, X, TOTAL, LAYERS>,
-    }
-
-    impl<'a, S, P, C, X, const TOTAL: usize, const LAYERS: usize> Load<&'a Checkpoint>
-        for First<S, P, C, X, TOTAL, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-        FirstTree<S, P, C, X, TOTAL, LAYERS>: Load<&'a Checkpoint>,
-    {
-        fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-            const {
-                assert!(TOTAL == S::LAYERS, "stage depth must match Qwen3 size");
-                assert!(LAYERS > 0 && LAYERS <= TOTAL, "invalid first-stage depth");
-            }
-            context.checkpoint(source, |cx| {
-                cx.ignore("model.norm.");
-                cx.ignore("lm_head.");
-                FirstTree::<S, P, C, X, TOTAL, LAYERS>::load(cx, source).map(|inner| Self { inner })
-            })
-        }
-    }
-
-    impl<I, S, P, C, X, const TOTAL: usize, const LAYERS: usize> !crate::Op<I>
-        for First<S, P, C, X, TOTAL, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-    }
-
-    impl<I, Env, State, S, P, C, X, const TOTAL: usize, const LAYERS: usize> Module<I, Env, State>
-        for First<S, P, C, X, TOTAL, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-        FirstTree<S, P, C, X, TOTAL, LAYERS>: Module<I, Env, State>,
-    {
-        type Output = <FirstTree<S, P, C, X, TOTAL, LAYERS> as Module<I, Env, State>>::Output;
-
-        fn forward(&self, device: &mut Device, env: Env, state: State, input: I) -> Self::Output {
-            self.inner.forward(device, env, state, input)
-        }
-    }
-
-    /// Contiguous middle layer range, without embedding, final norm, or output head.
-    #[derive(DeviceSend)]
-    pub struct Middle<S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-        inner: MiddleTree<S, P, C, X, TOTAL, START, LAYERS>,
-    }
-
-    impl<'a, S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize>
-        Load<&'a Checkpoint> for Middle<S, P, C, X, TOTAL, START, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-        MiddleTree<S, P, C, X, TOTAL, START, LAYERS>: Load<&'a Checkpoint>,
-    {
-        fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-            const {
-                assert!(TOTAL == S::LAYERS, "stage depth must match Qwen3 size");
-                assert!(LAYERS > 0 && START > 0, "invalid middle-stage range");
-                assert!(
-                    START <= TOTAL && LAYERS <= TOTAL - START,
-                    "stage exceeds model depth"
-                );
-            }
-            context.checkpoint(source, |cx| {
-                cx.ignore("model.embed_tokens.");
-                cx.ignore("model.norm.");
-                cx.ignore("lm_head.");
-                MiddleTree::<S, P, C, X, TOTAL, START, LAYERS>::load(cx, source)
-                    .map(|inner| Self { inner })
-            })
-        }
-    }
-
-    impl<I, S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize> !crate::Op<I>
-        for Middle<S, P, C, X, TOTAL, START, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-    }
-
-    impl<I, Env, State, S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize>
-        Module<I, Env, State> for Middle<S, P, C, X, TOTAL, START, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-        MiddleTree<S, P, C, X, TOTAL, START, LAYERS>: Module<I, Env, State>,
-    {
-        type Output =
-            <MiddleTree<S, P, C, X, TOTAL, START, LAYERS> as Module<I, Env, State>>::Output;
-
-        fn forward(&self, device: &mut Device, env: Env, state: State, input: I) -> Self::Output {
-            self.inner.forward(device, env, state, input)
-        }
-    }
-
-    #[derive(DeviceSend, Load)]
-    pub(crate) struct LastTree<
-        S,
-        P,
-        C,
-        X,
-        const TOTAL: usize,
-        const START: usize,
-        const LAYERS: usize,
-    >
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-        #[load(rename = "model")]
-        pub(crate) body: Normalized<
-            Named<
-                "layers",
-                Layers<Collected<LayerRange<TOTAL, START>, Layer<S, P, C, X>, LAYERS>, Rolled>,
-            >,
-            Norm<S, Hidden<S>, X>,
-        >,
-        #[load(tied = "model.embed_tokens", config = "tie_word_embeddings")]
-        pub(crate) lm_head: LogitsHead<S, X>,
-    }
-
-    /// Final contiguous layer range, final norm, and Qwen3 vocabulary head.
-    #[derive(DeviceSend)]
-    pub struct Last<S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-        pub(crate) inner: LastTree<S, P, C, X, TOTAL, START, LAYERS>,
-    }
-
-    impl<'a, S, P, C, X, const TOTAL: usize, const START: usize, const LAYERS: usize>
-        Load<&'a Checkpoint> for Last<S, P, C, X, TOTAL, START, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-        LastTree<S, P, C, X, TOTAL, START, LAYERS>: Load<&'a Checkpoint>,
-    {
-        fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-            const {
-                assert!(TOTAL == S::LAYERS, "stage depth must match Qwen3 size");
-                assert!(
-                    LAYERS > 0 && START <= TOTAL && LAYERS == TOTAL - START,
-                    "last stage must end at depth"
-                );
-            }
-            context.checkpoint(source, |cx| {
-                cx.ignore("model.embed_tokens.");
-                LastTree::<S, P, C, X, TOTAL, START, LAYERS>::load(cx, source)
-                    .map(|inner| Self { inner })
-            })
-        }
-    }
-
-    /// The first PP launch: token embedding, its exact layer slice, and rotary constants.
-    #[derive(DeviceSend, Load)]
-    pub struct FirstLaunch<S, P, const TOTAL: usize, const LAYERS: usize>
-    where
-        S: Geometry + Front + Decode + 'static,
-        P: Form,
-        Layer<S, P, bf16, Hbm>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-        #[load(rename = "")]
-        pub(crate) stage: First<S, P, bf16, Hbm, TOTAL, LAYERS>,
-        pub(crate) rotary_emb: launch::Position<S>,
-    }
-
-    /// The final PP launch: its exact layer slice, final norm, vocabulary head, and rotary data.
-    #[derive(DeviceSend, Load)]
-    pub struct LastLaunch<S, P, const TOTAL: usize, const START: usize, const LAYERS: usize>
-    where
-        S: Geometry + Front + Decode + 'static,
-        P: Form,
-        Layer<S, P, bf16, Hbm>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-    {
-        #[load(rename = "")]
-        pub(crate) stage: Last<S, P, bf16, Hbm, TOTAL, START, LAYERS>,
-        pub(crate) rotary_emb: launch::Position<S>,
-    }
-
-    impl<
-        's,
-        I,
-        Env: Copy,
-        BodyState,
-        HeadState,
-        HiddenOutput,
-        Output,
-        S,
-        P,
-        C,
-        X,
-        const TOTAL: usize,
-        const START: usize,
-        const LAYERS: usize,
-    > Module<I, Env, &'s mut (BodyState, HeadState)> for Last<S, P, C, X, TOTAL, START, LAYERS>
-    where
-        S: Geometry + Front + 'static,
-        P: Form,
-        C: Scalar,
-        X: Memory,
-        Layer<S, P, C, X>: View<LAYERS>,
-        swiglu::Down<Intermediate<S>>: AxisName,
-        LastTree<S, P, C, X, TOTAL, START, LAYERS>: DeviceSend,
-        for<'b> Normalized<
-            Named<
-                "layers",
-                Layers<Collected<LayerRange<TOTAL, START>, Layer<S, P, C, X>, LAYERS>, Rolled>,
-            >,
-            Norm<S, Hidden<S>, X>,
-        >: Module<I, Env, &'s mut BodyState, Output = HiddenOutput>,
-        for<'b> LogitsHead<S, X>: Module<&'b HiddenOutput, Env, &'s mut HeadState, Output = Output>,
-    {
-        type Output = Output;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            env: Env,
-            (body, head): &'s mut (BodyState, HeadState),
-            input: I,
-        ) -> Self::Output {
-            let hidden = self.inner.body.forward(&mut *device, env, body, input);
-            self.inner.lm_head.forward(device, env, head, &hidden)
-        }
-    }
-}
-
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
@@ -946,15 +584,6 @@ pub(in crate::models) mod tests {
         fn loads<T: for<'a> Load<&'a Checkpoint>>() {}
         loads::<Catalog<Size<"0.6B">, form::Affine, bf16, Hbm>>();
         loads::<Catalog<Size<"8B">, form::Affine, bf16, Hbm>>();
-    }
-
-    /// Qwen3-0.6B's 28 layers load as two contiguous, checkpoint-indexed PP stages.
-    #[test]
-    fn pipeline_stage_trees_load_their_checkpoint_ranges() {
-        fn loads<T: for<'a> Load<&'a Checkpoint>>() {}
-        type Small = Size<"0.6B">;
-        loads::<stages::First<Small, form::Affine, bf16, Hbm, 28, 14>>();
-        loads::<stages::Last<Small, form::Affine, bf16, Hbm, 28, 14, 14>>();
     }
 
     /// Qwen3-0.6B's config at the pinned revision, with `fields` over it.

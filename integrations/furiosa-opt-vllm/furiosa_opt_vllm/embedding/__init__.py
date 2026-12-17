@@ -167,7 +167,7 @@ def _finalize_embeddings(
         return outputs
 
     values = torch.cat(rows, dim=0).contiguous().numpy()
-    finalized = engine.serving.finalize_embedding_rows(values, dimensions, normalize_rows)
+    finalized = engine.embedding.finalize_embedding_rows(values, dimensions, normalize_rows)
     for index, start, end, squeeze, dtype, device in slices:
         output_rows = torch.stack([torch.from_numpy(row) for row in finalized[start:end]])
         if squeeze:

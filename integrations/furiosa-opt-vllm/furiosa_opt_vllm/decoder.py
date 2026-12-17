@@ -20,7 +20,7 @@ from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import checkpoint
-from furiosa_opt_vllm.admission import Refused, options, output_options
+from furiosa_opt_vllm.admission import Refused, options
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -60,13 +60,7 @@ class Decoder:
         chips = [current_platform.device_id_to_physical_device_id(rank) for rank in range(tensor)]
         located = checkpoint.located(model, config.load_config.download_dir)
         mapped = located.mapped()
-        loads, _ = output_options(
-            options(config),
-            mapped,
-            not config.is_mm_encoder_only
-            and model.convert_type is None
-            and model.pooler_config is None,
-        )
+        loads = options(config)
         copy = mapped.read() if model.enable_sleep_mode else None
         device = engine.Device(engine.Placement(chips, PES))
         decoder = cls(None, copy, located, loads, device, model.get_vocab_size())
@@ -81,11 +75,7 @@ class Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options."""
         model = self.options.load(checkpoint, self.device)
         match model:
-            case engine.Decoder(
-                output=engine.decoder.Output.TOKENS
-                | engine.decoder.Output.LOGITS
-                | engine.decoder.Output.HIDDEN
-            ):
+            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
                 return replace(self, model=model)
             case _:
                 raise NotImplementedError(f"{type(model).__name__} is no served decoder")

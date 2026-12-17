@@ -15,7 +15,6 @@ pub use compact::Table;
 pub use staging::{GroupOperands, Staged, StagedGroup};
 
 use super::{Binding, Cache, Group, HbmTensor, Keep, Kind, Limits, Pool, Request};
-use furiosa_opt_models::modules::multimodal::FeatureRows;
 use furiosa_opt_models::ops::index::table::FIELDS;
 use furiosa_opt_models::tensor::memory::dtype;
 use furiosa_opt_std::prelude::*;
@@ -352,42 +351,6 @@ impl<'a, A> Batch<'a, A> {
             .map(|(tokens, rows)| (tokens, rows.clone()))
     }
 
-    /// Bind this call's validated BF16 overrides to the decoder model's hidden-width type.
-    ///
-    /// The resulting rows can be passed to a model's `InputEmbedding` merge boundary. The
-    /// constructor rechecks the byte length while creating typed one-row HBM views.
-    pub fn feature_rows<Hidden: AxisName>(&self) -> io::Result<FeatureRows<Hidden>> {
-        let token_rows = self
-            .tokens
-            .iter()
-            .map(|(_, rows)| rows.end)
-            .max()
-            .unwrap_or(0);
-        let mut features = FeatureRows::new(token_rows);
-        for (offset, rows) in &self.input_overrides {
-            let [count, width] = rows.shape.as_slice() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "input override rows must have rank two",
-                ));
-            };
-            if *width != Hidden::SIZE {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "input override width does not match decoder hidden size",
-                ));
-            }
-            let end = offset.checked_add(*count).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "input override row range overflows",
-                )
-            })?;
-            features.push(*offset..end, &rows.buffer)?;
-        }
-        Ok(features)
-    }
-
     /// Each call row as a segment of its own in cache group `group`, its history the request's
     /// cached positions and the call's rows before it, with the block IDs the segments name.
     pub fn row_segments(&self, group: usize) -> (Vec<[i32; FIELDS]>, &[i32]) {
@@ -411,7 +374,6 @@ fn layout(lens: impl Iterator<Item = usize> + Clone) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::LayerSet;
     use super::super::{CacheSpec, Pool};
     use super::*;
 
@@ -425,13 +387,12 @@ mod tests {
                 pools: vec![Pool { block, bytes: 64 }],
                 groups: vec![Group {
                     pool: 0,
-                    layers: LayerSet::contiguous(0..1),
+                    layers: 0..1,
                     kind: Kind::Paged { window: None },
                 }],
             },
             adapters: 0,
             input_override_width: None,
-            stage_input_width: None,
         }
     }
 
@@ -519,7 +480,7 @@ mod tests {
         let mut limits = limits(4);
         limits.cache.groups.push(Group {
             pool: 0,
-            layers: LayerSet::contiguous(1..2),
+            layers: 1..2,
             kind: Kind::Paged { window: Some(8) },
         });
         let cache = Cache::new(&device, &limits.cache, 8)?;

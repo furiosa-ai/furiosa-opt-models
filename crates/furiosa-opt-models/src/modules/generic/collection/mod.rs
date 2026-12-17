@@ -22,8 +22,7 @@ pub trait View<const N: usize>: Sized {
     /// What [`View::view`] builds: `Self`, or `Self` with owned leaves when its leaves borrow.
     type Layer;
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer;
-    /// The storage whose layers `layers` are, as [`Context::layers`] or
-    /// [`Context::layers_range`] loaded them.
+    /// The storage whose layers `layers` are, as [`Context::layers`] loaded them.
     fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage;
 }
 
@@ -46,60 +45,6 @@ impl<'a, L: View<N> + Load<&'a Checkpoint>, const N: usize> Load<&'a Checkpoint>
                 },
             )
         })
-    }
-}
-
-/// A typed layer slice of a full checkpoint collection, stored as a local contiguous stack.
-#[derive(DeviceSend)]
-pub struct StackedRange<L: View<N>, const TOTAL: usize, const START: usize, const N: usize> {
-    storage: L::Storage,
-}
-
-impl<L: View<N>, const TOTAL: usize, const START: usize, const N: usize>
-    StackedRange<L, TOTAL, START, N>
-{
-    /// View local layer `index` from this checkpoint slice.
-    pub fn layer(&self, index: usize) -> L::Layer {
-        assert!(index < N, "layer index exceeds this checkpoint slice");
-        L::view(&self.storage, index)
-    }
-}
-
-impl<'a, L: View<N> + Load<&'a Checkpoint>, const TOTAL: usize, const START: usize, const N: usize>
-    Load<&'a Checkpoint> for StackedRange<L, TOTAL, START, N>
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        const {
-            assert!(N > 0, "a stage slice holds at least one layer");
-            assert!(
-                START <= TOTAL && N <= TOTAL - START,
-                "stage slice exceeds model depth"
-            );
-        }
-        context.checkpoint(from, |cx| {
-            cx.layers_range::<L, Self, N>(
-                START,
-                TOTAL,
-                |cx| L::load(cx, from),
-                |layers, cx| Self {
-                    storage: L::stack(layers, cx),
-                },
-            )
-        })
-    }
-}
-
-/// A stage's stored weights load as the same range in another memory.
-impl<'a, L: View<N>, B: View<N>, const TOTAL: usize, const START: usize, const N: usize>
-    Load<&'a StackedRange<B, TOTAL, START, N>> for StackedRange<L, TOTAL, START, N>
-where
-    L::Storage: Load<&'a B::Storage>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        from: &'a StackedRange<B, TOTAL, START, N>,
-    ) -> Result<Self, LoadError> {
-        L::Storage::load(context, &from.storage).map(|storage| Self { storage })
     }
 }
 
@@ -133,33 +78,6 @@ impl<X, Env, S, L: View<N, Layer: crate::Module<X, Env, S>>, const N: usize>
     }
 }
 
-/// Each local collection index maps to one layer of the selected checkpoint range.
-impl<
-    X,
-    Env,
-    S,
-    L: View<N, Layer: crate::Module<X, Env, S>>,
-    const TOTAL: usize,
-    const START: usize,
-    const N: usize,
-> super::Collection<X, Env, S> for StackedRange<L, TOTAL, START, N>
-{
-    type Output = <L::Layer as crate::Module<X, Env, S>>::Output;
-
-    const COUNT: usize = N;
-
-    fn apply(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: S,
-        hidden: X,
-        index: usize,
-    ) -> Self::Output {
-        crate::Module::forward(&L::view(&self.storage, index), device, env, state, hidden)
-    }
-}
-
 /// How a collection holds its `N` layers `L`: the collection type of the kind; a trait, as a kind
 /// marker names its collection type (`Array` an array, `Stack` a [`Stacked`]).
 pub trait Kind<L, const N: usize> {
@@ -172,21 +90,12 @@ pub struct Array;
 /// The layers are views of layer-major parameters: [`Stacked`].
 pub struct Stack;
 
-/// The local stack contains checkpoint layer indices `START..TOTAL`.
-pub struct LayerRange<const TOTAL: usize, const START: usize>;
-
 impl<L, const N: usize> Kind<L, N> for Array {
     type Of = [L; N];
 }
 
 impl<L: View<N>, const N: usize> Kind<L, N> for Stack {
     type Of = Stacked<L, N>;
-}
-
-impl<L: View<N>, const N: usize, const TOTAL: usize, const START: usize> Kind<L, N>
-    for LayerRange<TOTAL, START>
-{
-    type Of = StackedRange<L, TOTAL, START, N>;
 }
 
 /// `N` layers `L` in the collection their kind `K` holds them in. It names the layer and the depth

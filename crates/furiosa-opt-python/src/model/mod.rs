@@ -135,18 +135,6 @@ impl LoadOptions {
         Self(self.0.clone().kv_cache(dtype.0))
     }
 
-    /// Select decoder output, such as full vocabulary logits for host-side sampling. `parse`
-    /// checks whether the checkpoint has a registered root for that output.
-    fn output(&self, output: Output) -> Self {
-        let output = match output {
-            Output::Tokens => engine::decoder::Output::Tokens,
-            Output::Logits => engine::decoder::Output::Logits,
-            Output::Hidden => engine::decoder::Output::Hidden,
-            Output::Scores => engine::decoder::Output::Scores,
-        };
-        Self(self.0.clone().output(output))
-    }
-
     /// Select the architecture `name` instead of the one the checkpoint's config names.
     ///
     /// Raises:
@@ -408,13 +396,13 @@ impl Decoder {
         ))]
         token_sources: Vec<Py<PyAny>>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[furiosa_opt_engine.batch.ScheduledInputRow]",
-            imports = ("collections.abc", "furiosa_opt_engine.batch")
+            type_repr = "collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledInputRow]",
+            imports = ("collections.abc", "furiosa_opt_engine.framework")
         ))]
         scheduled_rows: Vec<ScheduledInputRowTuple>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[furiosa_opt_engine.batch.ScheduledSequence]",
-            imports = ("collections.abc", "furiosa_opt_engine.batch")
+            type_repr = "collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledSequence]",
+            imports = ("collections.abc", "furiosa_opt_engine.framework")
         ))]
         sequence_inputs: Vec<ScheduledSequenceTuple>,
         keep_all_rows: bool,
@@ -423,8 +411,8 @@ impl Decoder {
         host_token_ids: Option<Vec<i64>>,
         vocabulary_size: Option<usize>,
         #[gen_stub(override_type(
-            type_repr = "furiosa_opt_engine.batch.TokenFraming | None",
-            imports = ("furiosa_opt_engine.batch",)
+            type_repr = "furiosa_opt_engine.framework.TokenFraming | None",
+            imports = ("furiosa_opt_engine.framework",)
         ))]
         token_framing: Option<TokenFramingTuple>,
         #[gen_stub(override_type(

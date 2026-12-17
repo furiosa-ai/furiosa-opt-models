@@ -22,21 +22,13 @@ mod batch;
 mod cache;
 mod catalog;
 pub mod framework;
-pub(crate) mod gemma4;
-pub(crate) mod mistral_tp;
-mod qwen3_pp;
-mod submission;
 pub(crate) use catalog::CatalogDecoder;
 pub use catalog::{Adapting, Place, Root};
-pub(crate) use qwen3_pp::{Qwen3FirstRoot, Qwen3LastLogitsRoot, Qwen3LastRoot};
 
-use crate::{
-    AsyncModule, Checkpoint, Completion, Load, LoadError, ModelTopology, Submission, forward,
-    forward_four, forward_two,
-};
+use crate::{AsyncModule, Checkpoint, Completion, Load, LoadError, Submission, forward};
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, GroupOperands, Rows, Staged, StagedGroup, Table};
-pub use cache::{Cache, CacheSpec, CacheView, FullHistoryPagedCache, Group, Kind, LayerSet, Pool};
+pub use cache::{Cache, CacheSpec, FullHistoryPagedCache, Group, Kind, Pool};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::Context as LoadContext;
 use furiosa_opt_models::models::Implements;
@@ -103,54 +95,6 @@ pub struct Request {
     pub overrides: Vec<(usize, HbmTensor)>,
 }
 
-impl Request {
-    /// Upload host token IDs into a one-row-per-token request. The completed transfer owns no
-    /// aliases after this future resolves, so the returned request is ready for `forward`.
-    pub async fn from_token_ids(
-        device: &mut Device,
-        token_ids: &[u32],
-        rows: Vec<Vec<u32>>,
-        cached: usize,
-        keep: Keep,
-    ) -> io::Result<Self> {
-        if token_ids.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "a decoder request must append at least one token",
-            ));
-        }
-        let mut bytes = Vec::with_capacity(
-            token_ids
-                .len()
-                .checked_mul(size_of::<i32>())
-                .ok_or_else(|| io::Error::other("token buffer size overflow"))?,
-        );
-        for token in token_ids {
-            let token = i32::try_from(*token)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "token ID exceeds i32"))?;
-            bytes.extend_from_slice(&token.to_le_bytes());
-        }
-        let mut buffer = HbmBuffer::alloc(device, bytes.len()).map_err(io::Error::other)?;
-        let destination = buffer.slice_mut(.., ..).map_err(io::Error::other)?;
-        device
-            .pdma
-            .to_hbm([(HostBufferSlice::from(&bytes[..]), destination)])
-            .await
-            .map_err(io::Error::other)?;
-        let tokens = Rows::<i32, m![1]>::new(&buffer, 0..token_ids.len())?;
-        Ok(Self {
-            rows,
-            cached,
-            tokens,
-            keep,
-            adapter: None,
-            positions: None,
-            mask: None,
-            overrides: Vec::new(),
-        })
-    }
-}
-
 impl Clone for Request {
     fn clone(&self) -> Self {
         let alias = |buffer: &HbmBuffer| {
@@ -210,8 +154,6 @@ pub struct Limits {
     pub adapters: usize,
     /// Hidden width required by precomputed embedding rows; `None` refuses input overrides.
     pub input_override_width: Option<usize>,
-    /// Hidden width consumed from the previous PP stage; independent of media input overrides.
-    pub stage_input_width: Option<usize>,
 }
 
 /// What a call returns of each kept row.
@@ -219,8 +161,6 @@ pub struct Limits {
 pub enum Output {
     /// Its greedy token ID.
     Tokens,
-    /// Its full vocabulary logits for host-side sampling.
-    Logits,
     /// Its hidden values.
     Hidden,
     /// Its scores.
@@ -233,96 +173,6 @@ pub struct HbmTensor {
     pub buffer: HbmBuffer,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
-}
-
-impl HbmTensor {
-    /// Read one rank's BF16 or F32 values as host FP32 after tracked work has ended.
-    pub async fn read_f32_values(&self, device: &mut Device, rank: usize) -> io::Result<Vec<f32>> {
-        if self.shape.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decoder output must have at least one dimension",
-            ));
-        }
-        let count = self
-            .shape
-            .iter()
-            .try_fold(1usize, |count, dimension| count.checked_mul(*dimension))
-            .ok_or_else(|| io::Error::other("decoder output element count overflows"))?;
-        let (element_bytes, convert): (usize, fn(&[u8]) -> f32) = if self.dtype == dtype::<bf16>()?
-        {
-            (2, |word| {
-                f32::from_bits(u32::from(u16::from_le_bytes([word[0], word[1]])) << 16)
-            })
-        } else if self.dtype == dtype::<f32>()? {
-            (4, |word| {
-                f32::from_le_bytes(word.try_into().expect("four-byte element"))
-            })
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("decoder output dtype {:?} is not BF16 or F32", self.dtype),
-            ));
-        };
-        let bytes = count
-            .checked_mul(element_bytes)
-            .ok_or_else(|| io::Error::other("decoder output size overflows"))?;
-        if self.buffer.size() != bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decoder output shape does not match its HBM buffer",
-            ));
-        }
-        let mut host = vec![0; bytes];
-        self.buffer
-            .slice(rank, ..)
-            .map_err(io::Error::other)?
-            .to_host(&mut device.pdma)
-            .output(&mut host[..])
-            .await
-            .map_err(io::Error::other)?;
-        Ok(host.chunks_exact(element_bytes).map(convert).collect())
-    }
-
-    /// Read one rank's I32 token output after tracked work has ended.
-    pub async fn read_i32(&self, device: &mut Device, rank: usize) -> io::Result<Vec<i32>> {
-        if self.dtype != dtype::<i32>()? || self.shape.len() != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decoder output is not a one-dimensional I32 tensor",
-            ));
-        }
-        let count = self.shape[0];
-        let bytes = count
-            .checked_mul(size_of::<i32>())
-            .ok_or_else(|| io::Error::other("decoder output size overflow"))?;
-        if self.buffer.size() != bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decoder output shape does not match its HBM buffer",
-            ));
-        }
-        let mut host = vec![0; bytes];
-        self.buffer
-            .slice(rank, ..)
-            .map_err(io::Error::other)?
-            .to_host(&mut device.pdma)
-            .output(&mut host[..])
-            .await
-            .map_err(io::Error::other)?;
-        Ok(host
-            .chunks_exact(size_of::<i32>())
-            .map(|word| i32::from_le_bytes(word.try_into().expect("four-byte chunk")))
-            .collect())
-    }
-}
-
-/// Input passed to one decoder stage while it shares a group's token and cache metadata.
-pub enum StageInput<'a> {
-    /// Start a decoder call from the token IDs held by [`Batch`].
-    Tokens,
-    /// Continue a pipeline call from BF16 `[rows, hidden]` activation rows.
-    Activations(&'a HbmTensor),
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -348,21 +198,6 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 pub trait Decoder: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
-
-    /// Number of checkpoint layers owned by this decoder implementation, when known.
-    const LAYERS: usize = 0;
-
-    /// Exact global layer interval this registered stage root owns, or no interval for a whole model.
-    const STAGE_RANGE: Option<(usize, usize)> = None;
-
-    /// Chip count required by this compiled decoder implementation.
-    const CHIPS: usize = 1;
-
-    /// Exact tensor/pipeline-parallel topologies executable by this implementation.
-    const TOPOLOGIES: &'static [ModelTopology] = &[ModelTopology::SINGLE];
-
-    /// Whether this decoder is selected when no chip count is requested.
-    const DEFAULT_TOPOLOGY: bool = true;
 
     /// Width of each returned row, when the implementation has a static row width.
     const OUTPUT_WIDTH: Option<usize> = None;
@@ -431,29 +266,6 @@ pub trait Decoder: Send + Sync {
                 io::ErrorKind::Unsupported,
                 "decoder does not expose tracked submissions",
             ))
-        }
-    }
-
-    /// Launch one stage with the group's shared token/cache metadata and a stage input.
-    ///
-    /// Single-stage decoders accept token input by default. A pipeline stage that accepts an
-    /// activation overrides this method and validates its hidden shape before launch.
-    fn call_stage_tracked(
-        &self,
-        device: &mut Device,
-        layers: &mut Self::Layers,
-        batch: Batch<'_, Self::Adapter>,
-        input: StageInput<'_>,
-        tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Submission<Self::Output>>> + Send {
-        async move {
-            match input {
-                StageInput::Tokens => self.call_tracked(device, layers, batch, tiling).await,
-                StageInput::Activations(_) => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "decoder stage does not accept activation input",
-                )),
-            }
         }
     }
 }
@@ -614,26 +426,6 @@ pub trait Served: Send + Sync {
             Ok(submissions)
         })
     }
-
-    /// Submit one stage with shared request/cache metadata and an optional prior-stage activation.
-    fn forward_stage_tracked<'a>(
-        &'a self,
-        device: &'a mut Device,
-        cache: &'a Cache,
-        requests: &'a [Request],
-        adapters: &'a [Option<&'a Adapter>],
-        input: StageInput<'a>,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
-        match input {
-            StageInput::Tokens => self.forward_tracked(device, cache, requests, adapters),
-            StageInput::Activations(_) => Box::pin(async {
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "decoder stage does not accept activation input",
-                ))
-            }),
-        }
-    }
 }
 
 /// End every accepted chunk and return the first completion failure, if any.
@@ -708,7 +500,7 @@ impl<D: Decoder> Served for Instance<D> {
     }
 
     fn chips(&self) -> usize {
-        D::CHIPS
+        1
     }
 
     fn output(&self) -> Output {
@@ -760,7 +552,30 @@ impl<D: Decoder> Served for Instance<D> {
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
-        self.forward_stage_tracked(device, cache, requests, adapters, StageInput::Tokens)
+        Box::pin(async move {
+            if requests.iter().any(|request| !request.overrides.is_empty())
+                && !self.decoder.supports_input_overrides()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "decoder does not accept input override rows",
+                ));
+            }
+            let adapters = (adapters.iter())
+                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                .collect::<io::Result<Vec<_>>>()?;
+            let limits = Decoder::limits(&self.decoder, self.tiling);
+            let batch = Batch::new(requests, &limits, cache, &adapters)?;
+            let mut layers = cache.lend(D::layers)?;
+            let submission = self
+                .decoder
+                .call_tracked(device, &mut layers, batch, self.tiling)
+                .await?;
+            match into_hbm_submission(submission) {
+                Ok(submission) => Ok(submission),
+                Err((error, completion)) => Err(drain_completion_after(error, completion).await),
+            }
+        })
     }
 
     fn forward_chunks_tracked<'a>(
@@ -818,40 +633,6 @@ impl<D: Decoder> Served for Instance<D> {
                 submissions.push(submission);
             }
             Ok(submissions)
-        })
-    }
-
-    fn forward_stage_tracked<'a>(
-        &'a self,
-        device: &'a mut Device,
-        cache: &'a Cache,
-        requests: &'a [Request],
-        adapters: &'a [Option<&'a Adapter>],
-        input: StageInput<'a>,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
-        Box::pin(async move {
-            if requests.iter().any(|request| !request.overrides.is_empty())
-                && !self.decoder.supports_input_overrides()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "decoder does not accept input override rows",
-                ));
-            }
-            let adapters = (adapters.iter())
-                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
-                .collect::<io::Result<Vec<_>>>()?;
-            let limits = Decoder::limits(&self.decoder, self.tiling);
-            let batch = Batch::new(requests, &limits, cache, &adapters)?;
-            let mut layers = cache.lend(D::layers)?;
-            let submission = self
-                .decoder
-                .call_stage_tracked(device, &mut layers, batch, input, self.tiling)
-                .await?;
-            match into_hbm_submission(submission) {
-                Ok(submission) => Ok(submission),
-                Err((error, completion)) => Err(drain_completion_after(error, completion).await),
-            }
         })
     }
 }

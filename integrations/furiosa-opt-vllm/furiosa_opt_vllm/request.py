@@ -38,8 +38,6 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     scheduled = scheduler.num_scheduled_tokens
     for req_id in scheduler.finished_req_ids:
         _ = runner.draws.pop(req_id, None)
-        _ = runner.rust_draws.pop(req_id, None)
-        _ = runner.rust_samplers.pop(req_id, None)
         _ = runner.requests.pop(req_id, None)
         _ = runner.selecting.pop(req_id, None)
         _ = runner.input_batch.remove_request(req_id)
@@ -57,9 +55,6 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     for new in scheduler.scheduled_new_reqs:
         if (earlier := runner.requests.get(new.req_id)) is not None:
             runner.acknowledge(earlier, len((new.prefill_token_ids or [])[new.prompt_len :]))
-        else:
-            _ = runner.rust_draws.pop(new.req_id, None)
-            _ = runner.rust_samplers.pop(new.req_id, None)
         retire(runner, new.req_id)
         if new.mm_features and not media:
             raise ValueError("media features require a multimodal model")

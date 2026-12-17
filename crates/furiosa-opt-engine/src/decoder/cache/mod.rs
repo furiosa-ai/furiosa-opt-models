@@ -3,15 +3,13 @@
 //! - [`spec`] defines pools, cache groups, layer ownership, and byte validation.
 //! - [`storage`] allocates HBM pages and lends typed layer views for one call at a time.
 
-mod layer_set;
 mod spec;
 mod storage;
 
-pub use layer_set::LayerSet;
 pub use spec::{CacheSpec, FullHistoryPagedCache, Group, Kind, Pool};
+pub use storage::Cache;
 #[cfg(test)]
 use storage::Views;
-pub use storage::{Cache, CacheView};
 
 #[cfg(test)]
 mod tests {
@@ -25,7 +23,7 @@ mod tests {
             pools: vec![Pool { block: 16, bytes }],
             groups: vec![Group {
                 pool: 0,
-                layers: LayerSet::contiguous(layers),
+                layers: layers,
                 kind: Kind::Paged { window: None },
             }],
         }
@@ -51,7 +49,7 @@ mod tests {
         });
         spec.groups.push(Group {
             pool: 1,
-            layers: LayerSet::contiguous(2..3),
+            layers: 2..3,
             kind: Kind::State,
         });
         let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
@@ -109,7 +107,7 @@ mod tests {
         });
         target.groups.push(Group {
             pool: 1,
-            layers: LayerSet::contiguous(2..3),
+            layers: 2..3,
             kind: Kind::State,
         });
         let draft = paged(16, 0..3);

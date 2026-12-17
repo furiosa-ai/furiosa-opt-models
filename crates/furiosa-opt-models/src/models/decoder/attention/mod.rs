@@ -41,7 +41,6 @@ pub mod deepseek_v2;
 pub mod gemma4;
 pub mod llama;
 pub mod mistral;
-pub mod mistral_7b_tp;
 pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;

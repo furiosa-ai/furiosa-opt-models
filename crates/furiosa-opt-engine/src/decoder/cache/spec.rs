@@ -1,7 +1,5 @@
 //! Cache geometry, layer ownership, and allocation validation.
 
-use super::LayerSet;
-use crate::LayerRange;
 use crate::decoder::Decoder;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::tensor::cache::KeyValue;
@@ -23,7 +21,7 @@ pub struct FullHistoryPagedCache {
     /// The block format used by the group's layers.
     pub pool: Pool,
     /// The checkpoint layers owned by the group.
-    pub layers: LayerSet,
+    pub layers: std::ops::Range<usize>,
 }
 
 /// A block format.
@@ -83,7 +81,7 @@ pub struct Group {
     /// Index of the pool in `CacheSpec::pools`.
     pub pool: usize,
     /// The model layers the group caches, in ascending global layer order.
-    pub layers: LayerSet,
+    pub layers: std::ops::Range<usize>,
     pub kind: Kind,
 }
 
@@ -106,32 +104,6 @@ impl CacheSpec {
     /// The cache the calls of `model` read, however their rows' attention is tiled.
     pub fn of<D: Decoder>(model: &D) -> Self {
         model.limits(Tiling::default()).cache
-    }
-
-    /// Project global cache groups onto one pipeline stage and rebase their layer indexes locally.
-    pub fn for_stage(&self, stage: LayerRange) -> io::Result<Self> {
-        self.sizes(1)?;
-        let stage = stage.as_range();
-        let mut groups = Vec::new();
-        for group in &self.groups {
-            if let Some(layers) = group.layers.for_stage(stage.clone()) {
-                let mut group = group.clone();
-                group.layers = layers;
-                groups.push(group);
-            }
-        }
-        if groups.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "pipeline stage has no decoder cache groups",
-            ));
-        }
-        let projected = Self {
-            pools: self.pools.clone(),
-            groups,
-        };
-        projected.sizes(1)?;
-        Ok(projected)
     }
 
     /// Resolve the single full-history paged group used by framework block-table adapters.

@@ -2,7 +2,7 @@ use crate::Op;
 use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout};
 use furiosa_opt_std::prelude::*;
 
-use super::{Attention, Chip as ChipAxis, KeyValue, TileGroups};
+use super::{Attention, Chip, KeyValue, TileGroups};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
 use crate::specialize::attention::Strategy;
 use crate::tensor::cache::{Block, Blocks};
@@ -29,7 +29,6 @@ pub(crate) type Partition<
     Head,
     const SCALE: usize,
     Count = RowGroups<Rows>,
-    Chip = ChipAxis,
 > = partition::Geometry<
     Chip,
     Cluster<Rows>,
@@ -46,8 +45,8 @@ pub(crate) type Partition<
 >;
 
 /// The shards of the row groups of one `N`-row tile, which one pass attends.
-type TileShards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chip = ChipAxis> =
-    Partition<Rows, KvHeads, Groups, Head, SCALE, TileRows<Rows, N>, Chip>;
+type TileShards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize> =
+    Partition<Rows, KvHeads, Groups, Head, SCALE, TileRows<Rows, N>>;
 
 /// Windows a history may span after the first, which the bounded loop carries: the peeled first
 /// window is why the loop's envelope is one short of a history's.
@@ -88,7 +87,7 @@ pub struct Pass<const N: usize>(pub usize);
 
 /// The cache rows a step reads, 64 whole rows of one head per slice, each row its token's key
 /// and value; `Count` row groups of them, every group unless one is named.
-type Chunk<Rows, KvHeads, Head, Count = RowGroups<Rows>, Chip = ChipAxis> = DmTensor<
+type Chunk<Rows, KvHeads, Head, Count = RowGroups<Rows>> = DmTensor<
     bf16,
     Chip,
     Cluster<Rows>,
@@ -98,12 +97,12 @@ type Chunk<Rows, KvHeads, Head, Count = RowGroups<Rows>, Chip = ChipAxis> = DmTe
 
 /// Every window of every row's history, for rows that carry it outright; in DRAM, since a slice's
 /// sixteen-chunk data memory would otherwise bound the windows a history spans.
-pub(super) type Envelope<Rows, KvHeads, Head, Windows, Chip = ChipAxis> =
+pub(super) type Envelope<Rows, KvHeads, Head, Windows> =
     HbmTensor<bf16, Chip, m![Rows, Windows, Cache, KeyValue, KvHeads, Head]>;
 
 /// One chunk as the gather writes it, needing no repartition: each table entry's token block on its
 /// shard and its heads over their eight slices, the cells of [`Chunk`].
-type InDm<Rows, KvHeads, Head, Count = RowGroups<Rows>, Chip = ChipAxis> = DmTensor<
+type InDm<Rows, KvHeads, Head, Count = RowGroups<Rows>> = DmTensor<
     bf16,
     Chip,
     Cluster<Rows>,
@@ -112,33 +111,26 @@ type InDm<Rows, KvHeads, Head, Count = RowGroups<Rows>, Chip = ChipAxis> = DmTen
 >;
 
 /// One chunk's entries of a step's table, the only shape a gather takes an index in.
-type Entries<Rows, Chip = ChipAxis> = HbmTensor<i32, Chip, m![Rows, BlockIndex]>;
+type Entries<Rows> = HbmTensor<i32, Chip, m![Rows, BlockIndex]>;
 
 /// One chunk's entries of the row groups of one `N`-row tile, their lanes in order.
-type TileEntries<Rows, const N: usize, Chip = ChipAxis> =
+type TileEntries<Rows, const N: usize> =
     HbmTensor<i32, Chip, m![{ TileRows<Rows, N> }, { Layout<Rows>::Lanes }, BlockIndex]>;
 
 /// A layer's cache blocks and the table of blocks each row reads.
-pub struct Paged<
-    'l,
-    Rows: AxisName,
-    KvHeads: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    Chip: M = ChipAxis,
-> {
-    pub blocks: &'l Blocks<KvHeads, Head, bf16, Chip>,
+pub struct Paged<'l, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> {
+    pub blocks: &'l Blocks<KvHeads, Head>,
     pub table: &'l HbmTensor<i32, Chip, m![Rows, Windows, BlockIndex]>,
-    pub lengths: &'l BlockCounts<Rows, Windows, Chip>,
+    pub lengths: &'l BlockCounts<Rows, Windows>,
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chip: M> Op<usize>
-    for Envelope<Rows, KvHeads, Head, Windows, Chip>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
+    for Envelope<Rows, KvHeads, Head, Windows>
 {
-    type Output = Chunk<Rows, KvHeads, Head, RowGroups<Rows>, Chip>;
+    type Output = Chunk<Rows, KvHeads, Head>;
 
     fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
-        let mut chunk = Chunk::<Rows, KvHeads, Head, RowGroups<Rows>, Chip>::new();
+        let mut chunk = Chunk::<Rows, KvHeads, Head>::new();
         self.view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at)
             .to_dm_view(&mut device.tdma, chunk.view_mut());
@@ -146,14 +138,14 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chip:
     }
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize, Chip: M>
-    Op<(usize, Pass<N>)> for Envelope<Rows, KvHeads, Head, Windows, Chip>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
+    Op<(usize, Pass<N>)> for Envelope<Rows, KvHeads, Head, Windows>
 {
-    type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chip>;
+    type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
 
     /// Window `at` of the row groups of `pass` alone.
     fn forward(&self, device: &mut Device, (at, pass): (usize, Pass<N>)) -> Self::Output {
-        let mut chunk = Chunk::<Rows, KvHeads, Head, TileRows<Rows, N>, Chip>::new();
+        let mut chunk = Chunk::<Rows, KvHeads, Head, TileRows<Rows, N>>::new();
         self.view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at)
             .tile::<Tiles<Rows, N>, 1, m![
@@ -165,15 +157,15 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const
     }
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chip: M> Op<usize>
-    for Paged<'_, Rows, KvHeads, Head, Windows, Chip>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
+    for Paged<'_, Rows, KvHeads, Head, Windows>
 {
-    type Output = Chunk<Rows, KvHeads, Head, RowGroups<Rows>, Chip>;
+    type Output = Chunk<Rows, KvHeads, Head>;
 
     /// A gather takes its index as a whole tensor, so one chunk's entries are copied out of the
     /// table before they address the pool.
     fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
-        let mut entries = Entries::<Rows, Chip>::new();
+        let mut entries = Entries::<Rows>::new();
         self.table
             .view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(at)
@@ -183,7 +175,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chip:
             .view()
             .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(at)
             .to_hbm_view(&mut device.tdma, lengths.view_mut());
-        let in_dm: InDm<Rows, KvHeads, Head, RowGroups<Rows>, Chip> = self
+        let in_dm: InDm<Rows, KvHeads, Head> = self
             .blocks
             .tokens
             .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
@@ -198,14 +190,14 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chip:
     }
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize, Chip: M>
-    Op<(usize, Pass<N>)> for Paged<'_, Rows, KvHeads, Head, Windows, Chip>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
+    Op<(usize, Pass<N>)> for Paged<'_, Rows, KvHeads, Head, Windows>
 {
-    type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chip>;
+    type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
 
     /// Window `at` of the row groups of `pass` alone: only their entries address the pool.
     fn forward(&self, device: &mut Device, (at, pass): (usize, Pass<N>)) -> Self::Output {
-        let mut entries = TileEntries::<Rows, N, Chip>::new();
+        let mut entries = TileEntries::<Rows, N>::new();
         self.table
             .view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(at)
@@ -224,7 +216,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const
                 { TileRows<Rows, N> }, { Layout<Rows>::Lanes }
             ]>(pass.0)
             .to_hbm_view(&mut device.tdma, lengths.view_mut());
-        let in_dm: InDm<Rows, KvHeads, Head, TileRows<Rows, N>, Chip> = self
+        let in_dm: InDm<Rows, KvHeads, Head, TileRows<Rows, N>> = self
             .blocks
             .tokens
             .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
@@ -242,11 +234,11 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const
 type Half<Count, Head> = m![{ Count }, KeyValue = 1 # 2, Cache % 64, Head];
 
 /// The query rows of the head a slice owns, for `Count` row groups.
-type Query<Rows, KvHeads, Groups, Head, Count = RowGroups<Rows>, Chip = ChipAxis> =
+type Query<Rows, KvHeads, Groups, Head, Count = RowGroups<Rows>> =
     DmTensor<bf16, Chip, Cluster<Rows>, CacheSlices<Rows, KvHeads>, m![{ Count }, Groups, Head]>;
 
 /// One query per row and KV head, ready for its local shards to consume.
-pub type Heads<Rows, KvHeads, Groups, Head, Chip = ChipAxis> = DmTensor<
+pub type Heads<Rows, KvHeads, Groups, Head> = DmTensor<
     bf16,
     Chip,
     Cluster<Rows>,
@@ -256,7 +248,7 @@ pub type Heads<Rows, KvHeads, Groups, Head, Chip = ChipAxis> = DmTensor<
 
 /// Each shard's bias of its 64 slots, held per query row: a register operand repeats a single flit,
 /// so an operand eight flits wide names the `Groups` axis of the logits it multiplies.
-type Bias<Rows, KvHeads, Groups, Count = RowGroups<Rows>, Chip = ChipAxis> = DmTensor<
+type Bias<Rows, KvHeads, Groups, Count = RowGroups<Rows>> = DmTensor<
     f32,
     Chip,
     Cluster<Rows>,
@@ -264,20 +256,14 @@ type Bias<Rows, KvHeads, Groups, Count = RowGroups<Rows>, Chip = ChipAxis> = DmT
     m![{ Count }, Groups, Cache % 64],
 >;
 
-pub(super) type Local<Rows, KvHeads, Groups, Head, const SCALE: usize, Chip = ChipAxis> =
-    shard::Local<
-        Partition<Rows, KvHeads, Groups, Head, SCALE, RowGroups<Rows>, Chip>,
-        RowGroups<Rows>,
-    >;
+pub(super) type Local<Rows, KvHeads, Groups, Head, const SCALE: usize> =
+    shard::Local<Partition<Rows, KvHeads, Groups, Head, SCALE>, RowGroups<Rows>>;
 
-pub(super) type Partial<Rows, KvHeads, Groups, Head, const SCALE: usize, Chip = ChipAxis> =
-    shard::Partial<
-        Partition<Rows, KvHeads, Groups, Head, SCALE, RowGroups<Rows>, Chip>,
-        RowGroups<Rows>,
-    >;
+pub(super) type Partial<Rows, KvHeads, Groups, Head, const SCALE: usize> =
+    shard::Partial<Partition<Rows, KvHeads, Groups, Head, SCALE>, RowGroups<Rows>>;
 
 /// Every head's attention over its values, one slice per lane and head.
-pub type Attended<Rows, KvHeads, Groups, Head, Chip = ChipAxis> = DmTensor<
+pub type Attended<Rows, KvHeads, Groups, Head> = DmTensor<
     bf16,
     Chip,
     Cluster<Rows>,
@@ -291,11 +277,11 @@ type Windowed<KvHeads, Groups, Head, const SCALE: usize> =
     Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>, { Strategy::Windows }>;
 
 /// The queries, the history they read, its mask, the windows after the first and the live rows.
-pub type History<'a, Rows, KvHeads, Groups, Head, Windows, Source, Chip = ChipAxis> = (
-    &'a Heads<Rows, KvHeads, Groups, Head, Chip>,
+pub type History<'a, Rows, KvHeads, Groups, Head, Windows, Source> = (
+    &'a Heads<Rows, KvHeads, Groups, Head>,
     &'a Source,
     &'a HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
-    &'a Value<Chip>,
+    &'a Value,
     Live<(), Rows>,
 );
 
@@ -308,16 +294,15 @@ impl<
     Windows: AxisName,
     Source,
     const SCALE: usize,
-    Chip: M,
-> Op<History<'a, Rows, KvHeads, Groups, Head, Windows, Source, Chip>>
+> Op<History<'a, Rows, KvHeads, Groups, Head, Windows, Source>>
     for Windowed<KvHeads, Groups, Head, SCALE>
 where
-    Source: Op<usize, Output = Chunk<Rows, KvHeads, Head, RowGroups<Rows>, Chip>>
-        + Op<(usize, Pass<32>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 32>, Chip>>
-        + Op<(usize, Pass<16>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 16>, Chip>>
-        + Op<(usize, Pass<8>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 8>, Chip>>,
+    Source: Op<usize, Output = Chunk<Rows, KvHeads, Head>>
+        + Op<(usize, Pass<32>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 32>>>
+        + Op<(usize, Pass<16>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 16>>>
+        + Op<(usize, Pass<8>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 8>>>,
 {
-    type Output = Attended<Rows, KvHeads, Groups, Head, Chip>;
+    type Output = Attended<Rows, KvHeads, Groups, Head>;
 
     /// Attends each row's history and merges its shard-local softmax terms, window zero seeding the
     /// carries; row groups run in shared passes when all hold a live row, else only the live ones.
@@ -332,7 +317,6 @@ where
             Head,
             Windows,
             Source,
-            Chip,
         >,
     ) -> Self::Output {
         const {
@@ -344,7 +328,7 @@ where
         if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE {
             // A slice holds the query rows of the head it owns: each head is copied once, then
             // broadcast to the eight shards inside its processing element.
-            let projected: Query<Rows, KvHeads, Groups, Head, RowGroups<Rows>, Chip> = device
+            let projected: Query<Rows, KvHeads, Groups, Head> = device
                 .sub
                 .begin(query.view())
                 .fetch::<m![{ RowGroups<Rows> }, Groups, Head / 16], m![Head % 16]>()
@@ -354,25 +338,25 @@ where
                 .collect::<m![{ RowGroups<Rows> }, Groups, Head / 16], m![Head % 16]>()
                 .commit_trim::<m![Head % 16]>()
                 .commit();
-            return <Partition<Rows, KvHeads, Groups, Head, SCALE, RowGroups<Rows>, Chip> as shard::Partition>::windows(
+            return <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::windows(
                 device,
                 rest.extent::<m![{ Symbol<Rest<Windows>> }]>(),
                 |device, at| {
                     // Staged per window, not before the loop, a slice holds one window's bias
                     // however many a history spans, and a skipped window moves nothing.
                     let chunk = history.forward(&mut *device, at);
-                    let mut admitted = Bias::<Rows, KvHeads, Groups, RowGroups<Rows>, Chip>::new();
+                    let mut admitted = Bias::<Rows, KvHeads, Groups>::new();
                     bias.view()
                         .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                         .to_dm_view(&mut device.tdma, admitted.view_mut());
-                    attend::<Rows, KvHeads, Groups, Head, SCALE, Chip>(
+                    attend::<Rows, KvHeads, Groups, Head, SCALE>(
                         device, &projected, &chunk, &admitted,
                     )
                 },
             );
         }
         let rest = rest.extent::<m![{ Symbol<Rest<Windows>> }]>();
-        let mut attended = Attended::<Rows, KvHeads, Groups, Head, Chip>::new();
+        let mut attended = Attended::<Rows, KvHeads, Groups, Head>::new();
         let inputs = (query, history, bias, rest);
         // Passes over 32-row tiles, then at most one over 16 rows and one over 8: most of a pass's
         // cost is paid once whatever its groups, so the live groups take the fewest passes.
@@ -404,21 +388,21 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
     Windowed<KvHeads, Groups, Head, SCALE>
 {
     /// Attends the row groups of `pass` over their histories and writes their rows in `attended`.
-    fn pass<Rows: AxisName, Windows: AxisName, Source, const N: usize, Chip: M>(
+    fn pass<Rows: AxisName, Windows: AxisName, Source, const N: usize>(
         &self,
         device: &mut Device,
         (query, history, bias, rest): (
-            &Heads<Rows, KvHeads, Groups, Head, Chip>,
+            &Heads<Rows, KvHeads, Groups, Head>,
             &Source,
             &HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
             usize,
         ),
         pass: Pass<N>,
-        attended: &mut Attended<Rows, KvHeads, Groups, Head, Chip>,
+        attended: &mut Attended<Rows, KvHeads, Groups, Head>,
     ) where
-        Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chip>>,
+        Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>>,
     {
-        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chip> = device
+        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = device
             .sub
             .begin(query.view().tile::<Tiles<Rows, N>, 1, m![
                 { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> }, Groups, Head
@@ -431,13 +415,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             .commit_trim::<m![Head % 16]>()
             .commit();
         let merged =
-            <TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chip> as shard::Partition>::windows(
+            <TileShards<Rows, KvHeads, Groups, Head, SCALE, N> as shard::Partition>::windows(
                 device,
                 rest,
                 |device, at| {
                     let chunk = history.forward(&mut *device, (at, pass));
-                    let mut admitted =
-                        Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chip>::new();
+                    let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>>::new();
                     bias.view()
                         .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                         .tile::<Tiles<Rows, N>, 1, m![
@@ -445,13 +428,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                             { Layout<Rows>::Lanes }, Windows = 1 # Windows, Cache
                         ]>(pass.0)
                         .to_dm_view(&mut device.tdma, admitted.view_mut());
-                    let mut partial = shard::Partial::<
-                        TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chip>,
-                    >::new();
-                    let mut lse = shard::Local::<
-                        TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chip>,
-                    >::new();
-                    <TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chip> as shard::Partition>::attend::<
+                    let mut partial =
+                        shard::Partial::<TileShards<Rows, KvHeads, Groups, Head, SCALE, N>>::new();
+                    let mut lse =
+                        shard::Local::<TileShards<Rows, KvHeads, Groups, Head, SCALE, N>>::new();
+                    <TileShards<Rows, KvHeads, Groups, Head, SCALE, N> as shard::Partition>::attend::<
                         TileRows<Rows, N>,
                         _,
                         _,
@@ -492,21 +473,20 @@ fn attend<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-    Chip: M,
 >(
     device: &mut Device,
-    query: &Query<Rows, KvHeads, Groups, Head, RowGroups<Rows>, Chip>,
-    chunk: &Chunk<Rows, KvHeads, Head, RowGroups<Rows>, Chip>,
-    bias: &Bias<Rows, KvHeads, Groups, RowGroups<Rows>, Chip>,
+    query: &Query<Rows, KvHeads, Groups, Head>,
+    chunk: &Chunk<Rows, KvHeads, Head>,
+    bias: &Bias<Rows, KvHeads, Groups>,
 ) -> (
-    Partial<Rows, KvHeads, Groups, Head, SCALE, Chip>,
-    Local<Rows, KvHeads, Groups, Head, SCALE, Chip>,
+    Partial<Rows, KvHeads, Groups, Head, SCALE>,
+    Local<Rows, KvHeads, Groups, Head, SCALE>,
 ) {
-    let mut partial = Partial::<Rows, KvHeads, Groups, Head, SCALE, Chip>::new();
-    let mut lse = Local::<Rows, KvHeads, Groups, Head, SCALE, Chip>::new();
+    let mut partial = Partial::<Rows, KvHeads, Groups, Head, SCALE>::new();
+    let mut lse = Local::<Rows, KvHeads, Groups, Head, SCALE>::new();
     #[unroll]
     for tile in 0..<Tiles<Rows> as M>::SIZE {
-        <Partition<Rows, KvHeads, Groups, Head, SCALE, RowGroups<Rows>, Chip> as shard::Partition>::attend::<TileRows<Rows>, _, _, _, _, _>(
+        <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<TileRows<Rows>, _, _, _, _, _>(
             device,
             query
                 .view()
@@ -543,7 +523,7 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::shard::Partition;
-    use super::{Cache, ChipAxis as Chip, KeyValue, Live, Paged, Windowed};
+    use super::{Cache, Chip, KeyValue, Live, Paged, Windowed};
     use crate::ops::attention::geometry::QueryGroups;
     use crate::ops::attention::tests::{Blocks, Chunks, Head, KvHeads};
     use crate::ops::index::table::BlockCounts;
@@ -1318,7 +1298,7 @@ mod tests {
             device,
             0,
             |device, _| {
-                super::attend::<Eight, KvHeads, Groups, Head, INVERSE_ROOT, Chip>(
+                super::attend::<Eight, KvHeads, Groups, Head, INVERSE_ROOT>(
                     device, &query, &chunk, &bias,
                 )
             },

@@ -395,9 +395,7 @@ fn align(bytes: usize) -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{
-        Cache, CacheSpec, Group, Keep, Kind, LayerSet, Limits, Pool, Request,
-    };
+    use super::super::super::{Cache, CacheSpec, Group, Keep, Kind, Limits, Pool, Request};
     use super::*;
     use furiosa_opt_models::tensor::parallel::Chip;
 
@@ -432,13 +430,12 @@ mod tests {
                     }],
                     groups: vec![Group {
                         pool: 0,
-                        layers: LayerSet::contiguous(0..1),
+                        layers: 0..1,
                         kind: Kind::Paged { window: None },
                     }],
                 },
                 adapters: 0,
                 input_override_width: None,
-                stage_input_width: None,
             };
             let cache = Cache::new(&device, &limits.cache, 4)?;
             let mut requests = Vec::new();

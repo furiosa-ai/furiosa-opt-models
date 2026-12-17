@@ -1,7 +1,55 @@
-"""Retain decoder submissions across Python adapter calls."""
+"""Shared framing, option refusal and completion retention for framework adapters."""
 
 from collections.abc import Sequence
-from typing import Generic, Protocol, TypeVar
+from typing import ClassVar, Generic, NamedTuple, Protocol, TypeVar
+
+__all__ = [
+    "OptionRefused",
+    "ScheduledInputRow",
+    "ScheduledSequence",
+    "SubmissionTracker",
+    "TokenFraming",
+]
+
+
+class TokenFraming(NamedTuple):
+    """Flat host-token count and per-sequence scheduled and total lengths."""
+
+    token_count: int
+    lengths: Sequence[int]
+    totals: Sequence[int]
+
+
+class ScheduledInputRow(NamedTuple):
+    """One scheduled token row, addressed through sequence and token-source indexes."""
+
+    sequence_index: int
+    position: int
+    last_in_sequence_chunk: bool
+    source_index: int
+    source_row: int
+
+
+class ScheduledSequence(NamedTuple):
+    """One scheduled sequence's cache blocks and adapter slot."""
+
+    cache_blocks: Sequence[Sequence[int]]
+    adapter_index: int | None
+
+
+class OptionRefused(ValueError):
+    """Identify an unsupported option and the requirement that refused it."""
+
+    framework: ClassVar[str]
+
+    def __init__(self, option: str, requirement: str) -> None:
+        super().__init__(option, requirement)
+        self.option = option
+        self.requirement = requirement
+
+    def __str__(self) -> str:
+        return f"{self.framework} {self.requirement}"
+
 
 SubmissionT = TypeVar("SubmissionT")
 

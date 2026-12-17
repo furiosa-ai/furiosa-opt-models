@@ -6,7 +6,7 @@ Load furiosa-opt-models checkpoints onto RNGD and run them for a serving framewo
 Frameworks call it through the `furiosa_opt_engine` Python package, which the binding crate `furiosa-opt-python` builds.
 
 - [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/): each framework plugin installs the engine, the `furiosa_opt_engine` Python package, as a dependency.
-- [Using the engine](https://developer.furiosa.ai/furiosa-opt-models/reference/python/)
+- [Using the engine](https://developer.furiosa.ai/furiosa-opt-models/engine/python/)
 - [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#4-engine-host-composition): why the engine is shaped this way.
 
 To add a model, follow [Adding a model](https://developer.furiosa.ai/furiosa-opt-models/develop/add-model/).

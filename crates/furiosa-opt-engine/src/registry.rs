@@ -11,8 +11,7 @@
 //!   a checkpoint read for the other part.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
-use crate::ModelTopology;
-use crate::decoder::{CatalogDecoder, Decoder, Instance, Output, Root, Served};
+use crate::decoder::{CatalogDecoder, Decoder, Instance, Served};
 use crate::diffusion::minimax_h3;
 use crate::load::Quantization;
 use crate::vision_language::Encoder;
@@ -123,13 +122,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma4AssistantForCausalLM", &[]),
     ("Gemma4DSparkModel", &[]),
     ("Gemma4ForCausalLM", &[]),
-    (
-        "Gemma4ForConditionalGeneration",
-        &[
-            Implementation::of::<crate::decoder::gemma4::Gemma4Decoder>(),
-            Implementation::of::<gemma4_unified::Encoder<Hbm>>(),
-        ],
-    ),
+    ("Gemma4ForConditionalGeneration", &[]),
     ("Gemma4MTPModel", &[]),
     ("Gemma4UnifiedAssistantForCausalLM", &[]),
     ("GemmaForCausalLM", &[]),
@@ -194,15 +187,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "LlamaForCausalLM",
         &[
-            Implementation::tiled_catalog::<
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
+            Implementation::tiled::<
+                CatalogDecoder<llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>>,
+                CatalogDecoder<llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>>,
             >(),
-            Implementation::catalog::<llama::fp8::ForCausalLM>(),
-            Implementation::catalog::<launch::Model<llama::Size<"8B">, form::Affine>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<llama::Size<"8B">, form::Affine>,
-            >(),
+            Implementation::of::<CatalogDecoder<llama::fp8::ForCausalLM>>(),
+            Implementation::of::<CatalogDecoder<launch::Model<llama::Size<"8B">, form::Affine>>>(),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -242,13 +232,9 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Ministral3ForCausalLM", &[]),
     (
         "MistralForCausalLM",
-        &[
-            Implementation::catalog::<launch::Model<llama::Size<"Mistral-7B">, form::Affine>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<llama::Size<"Mistral-7B">, form::Affine>,
-            >(),
-            Implementation::alternate_output_topology::<crate::decoder::mistral_tp::TpDecoder>(),
-        ],
+        &[Implementation::of::<
+            CatalogDecoder<launch::Model<llama::Size<"Mistral-7B">, form::Affine>>,
+        >()],
     ),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
@@ -309,37 +295,21 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::catalog::<crate::decoder::Qwen3FirstRoot>(),
-            Implementation::catalog::<crate::decoder::Qwen3LastRoot>(),
-            Implementation::alternate_catalog_output::<crate::decoder::Qwen3LastLogitsRoot>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"0.6B">, form::Affine>,
+            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"0.6B">, form::Affine>>>(
+            ),
+            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"1.7B">, form::Affine>>>(
+            ),
+            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"4B">, form::Affine>>>(),
+            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"8B">, form::Affine>>>(),
+            Implementation::of::<CatalogDecoder<qwen3::fp8::ForCausalLM>>(),
+            Implementation::of::<
+                CatalogDecoder<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>,
             >(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"1.7B">, form::Affine>,
+            Implementation::of::<
+                CatalogDecoder<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>,
             >(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"4B">, form::Affine>,
-            >(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"8B">, form::Affine>,
-            >(),
-            Implementation::catalog::<qwen3::fp8::ForCausalLM>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"0.6B">, form::ChannelScaled>,
-            >(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"1.7B">, form::ChannelScaled>,
-            >(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
-            Implementation::alternate_catalog_output::<
-                launch::LogitsModel<qwen3::Size<"4B">, form::ChannelScaled>,
+            Implementation::of::<
+                CatalogDecoder<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>,
             >(),
         ],
     ),
@@ -347,19 +317,25 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<
+                CatalogDecoder<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>,
+            >(),
+            Implementation::of::<
+                CatalogDecoder<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>,
+            >(),
+            Implementation::of::<CatalogDecoder<launch::Classifier<qwen3::Size<"4B">, form::Affine>>>(
+            ),
+            Implementation::of::<CatalogDecoder<launch::Classifier<qwen3::Size<"8B">, form::Affine>>>(
+            ),
         ],
     ),
     (
         "Qwen3Model",
         &[
-            Implementation::catalog::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::catalog::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::catalog::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::catalog::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"0.6B">, form::Affine>>>(),
+            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"1.7B">, form::Affine>>>(),
+            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"4B">, form::Affine>>>(),
+            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"8B">, form::Affine>>>(),
         ],
     ),
     ("Qwen3MoeForCausalLM", &[]),
@@ -853,22 +829,13 @@ pub struct Implementation {
     class: Class,
     scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
     adapters: usize,
-    decoder_layers: Option<usize>,
-    stage_range: Option<(usize, usize)>,
-    output: Option<Output>,
-    default_output: bool,
-    default_topology: bool,
-    topologies: &'static [ModelTopology],
     load: Loader,
 }
 
 /// Placement through a borrowed device, or through the retained context a pipeline needs.
 #[derive(Debug)]
 enum Loader {
-    Model {
-        chips: usize,
-        load: fn(&mut Context<'_>, &Checkpoint, Tiling) -> Result<Model, LoadError>,
-    },
+    Model(fn(&mut Context<'_>, &Checkpoint, Tiling) -> Result<Model, LoadError>),
     Pipeline {
         chips: usize,
         check: fn(&Checkpoint) -> Result<(), LoadError>,
@@ -896,38 +863,12 @@ impl Model {
             Self::Encoder(_) => None,
         }
     }
-
-    /// The media encoder the model is, if it is one.
-    pub fn encoder(self) -> Option<Box<dyn Encoder>> {
-        match self {
-            Self::Encoder(encoder) => Some(encoder),
-            Self::Decoder(_) => None,
-        }
-    }
 }
 
 /// A type `ARCHITECTURES` lists: the part of a model a load of it reads, and the model it serves.
 pub trait Listed: Implements + for<'a> Load<&'a Checkpoint> + Sized + 'static {
     /// Adapters a call of the model runs at most: none for a model whose projections take none.
     const ADAPTERS: usize = 0;
-
-    /// Checkpoint layer count owned by this implementation, or zero when it is not a decoder.
-    const LAYERS: usize = 0;
-
-    /// Exact global layer interval owned by a registered PP stage root.
-    const STAGE_RANGE: Option<(usize, usize)> = None;
-
-    /// Output mode of the decoder implementation.
-    const OUTPUT: Option<Output> = None;
-
-    /// Chip count required by this compiled implementation.
-    const CHIPS: usize = 1;
-
-    /// Whether this implementation is selected when no chip count is requested.
-    const DEFAULT_TOPOLOGY: bool = true;
-
-    /// Exact tensor/pipeline-parallel topologies this implementation can execute.
-    const TOPOLOGIES: &'static [ModelTopology] = &[ModelTopology::SINGLE];
 
     /// Refuses a load of `part`, which the type does not read.
     fn reads(part: Part) -> Result<(), LoadError>;
@@ -972,12 +913,6 @@ pub trait Pipeline: Implements + 'static {
 /// A decoder reads a whole model and serves requests as an instance of the load's tiling.
 impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed for D {
     const ADAPTERS: usize = <D as Decoder>::ADAPTERS;
-    const LAYERS: usize = <D as Decoder>::LAYERS;
-    const STAGE_RANGE: Option<(usize, usize)> = <D as Decoder>::STAGE_RANGE;
-    const OUTPUT: Option<Output> = Some(<D as Decoder>::OUTPUT);
-    const CHIPS: usize = <D as Decoder>::CHIPS;
-    const DEFAULT_TOPOLOGY: bool = <D as Decoder>::DEFAULT_TOPOLOGY;
-    const TOPOLOGIES: &'static [ModelTopology] = <D as Decoder>::TOPOLOGIES;
 
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
@@ -1000,84 +935,10 @@ impl Implementation {
         Self::tiled::<T, T>()
     }
 
-    /// The generic one-launch adapter for root `R`.
-    pub(crate) const fn catalog<R: Root>() -> Self
-    where
-        CatalogDecoder<R>: Listed,
-    {
-        Self::of::<CatalogDecoder<R>>()
-    }
-
-    /// The generic one-launch adapter for root `R`, selected only for its non-default output.
-    pub(crate) const fn alternate_catalog_output<R: Root>() -> Self
-    where
-        CatalogDecoder<R>: Listed,
-    {
-        Self::alternate_output::<CatalogDecoder<R>>()
-    }
-
-    /// Adaptive and fixed tiling adapters for roots `A` and `F`.
-    pub(crate) const fn tiled_catalog<A: Root, F: Root>() -> Self
-    where
-        CatalogDecoder<A>: Listed,
-        CatalogDecoder<F>: Listed,
-    {
-        Self::tiled::<CatalogDecoder<A>, CatalogDecoder<F>>()
-    }
-
-    /// The implementation `T` selected only when its non-default output mode is requested.
-    pub const fn alternate_output<T: Listed>() -> Self {
-        let mut implementation = Self::tiled::<T, T>();
-        implementation.default_output = false;
-        implementation
-    }
-
-    /// The implementation `T` selected only for its output and explicit chip count.
-    pub const fn alternate_output_topology<T: Listed>() -> Self {
-        let mut implementation = Self::alternate_output::<T>();
-        implementation.default_topology = false;
-        implementation
-    }
-
-    /// The implementation `T` selected for its explicit chip count, not as the default topology.
-    pub const fn alternate_topology<T: Listed>() -> Self {
-        let mut implementation = Self::tiled::<T, T>();
-        implementation.default_topology = false;
-        implementation
-    }
-
     /// The implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
     const fn tiled<A: Listed, F: Listed>() -> Self {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
-            assert!(A::LAYERS == F::LAYERS);
-            match (A::STAGE_RANGE, F::STAGE_RANGE) {
-                (Some((a_start, a_end)), Some((f_start, f_end))) => {
-                    assert!(a_start == f_start && a_end == f_end);
-                }
-                (None, None) => {}
-                _ => panic!("adaptive and fixed roots must own the same stage range"),
-            }
-            assert!(A::CHIPS == F::CHIPS);
-            assert!(
-                A::CHIPS == 1 || A::CHIPS == 2 || A::CHIPS == 4,
-                "decoder root has no compiled launch entry for its chip count"
-            );
-            assert!(A::DEFAULT_TOPOLOGY == F::DEFAULT_TOPOLOGY);
-            assert!(A::TOPOLOGIES.len() == F::TOPOLOGIES.len());
-            let mut index = 0;
-            while index < A::TOPOLOGIES.len() {
-                assert!(
-                    A::TOPOLOGIES[index].tensor_parallel()
-                        == F::TOPOLOGIES[index].tensor_parallel()
-                );
-                assert!(
-                    A::TOPOLOGIES[index].pipeline_parallel()
-                        == F::TOPOLOGIES[index].pipeline_parallel()
-                );
-                index += 1;
-            }
-            assert!(A::TOPOLOGIES.len() > 0);
         }
         Self {
             size: A::SIZE,
@@ -1087,23 +948,10 @@ impl Implementation {
                 A::scope(source)
             },
             adapters: A::ADAPTERS,
-            decoder_layers: if A::LAYERS == 0 {
-                None
-            } else {
-                Some(A::LAYERS)
-            },
-            stage_range: A::STAGE_RANGE,
-            output: A::OUTPUT,
-            default_output: true,
-            default_topology: A::DEFAULT_TOPOLOGY,
-            topologies: A::TOPOLOGIES,
-            load: Loader::Model {
-                chips: A::CHIPS,
-                load: |context, source, tiling| match tiling {
-                    Tiling::Adaptive => Ok(A::load(context, source)?.served(tiling)),
-                    Tiling::Fixed => Ok(F::load(context, source)?.served(tiling)),
-                },
-            },
+            load: Loader::Model(|context, source, tiling| match tiling {
+                Tiling::Adaptive => Ok(A::load(context, source)?.served(tiling)),
+                Tiling::Fixed => Ok(F::load(context, source)?.served(tiling)),
+            }),
         }
     }
 
@@ -1117,12 +965,6 @@ impl Implementation {
                 P::scope(source)
             },
             adapters: 0,
-            decoder_layers: None,
-            stage_range: None,
-            output: None,
-            default_output: true,
-            default_topology: true,
-            topologies: &[ModelTopology::SINGLE],
             load: Loader::Pipeline {
                 chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
@@ -1135,52 +977,26 @@ impl Implementation {
     /// The chip count of this implementation; it is not a global parallelism choice.
     pub fn chips(&self) -> usize {
         match self.load {
-            Loader::Model { chips, .. } => chips,
+            Loader::Model(_) => 1,
             Loader::Pipeline { chips, .. } => chips,
         }
     }
 
-    /// Static checkpoint depth for decoder implementations; pipelines have no decoder layers.
-    pub fn decoder_layers(&self) -> Option<usize> {
-        self.decoder_layers
-    }
-
-    /// Exact global layer interval of a registered stage root, or no range for a whole model.
-    pub fn stage_range(&self) -> Option<(usize, usize)> {
-        self.stage_range
-    }
-
-    /// The output mode selected when a decoder implementation loads; pipelines have none.
-    pub fn output(&self) -> Option<Output> {
-        self.output
-    }
-
-    /// Exact tensor/pipeline-parallel topologies compiled by this implementation.
-    pub fn topologies(&self) -> &'static [ModelTopology] {
-        self.topologies
-    }
-
-    /// Whether this implementation is the default when no chip count is requested.
-    pub fn default_topology(&self) -> bool {
-        self.default_topology
-    }
-
-    /// Whether this implementation loads a pipeline rather than a decoder or media encoder.
-    pub fn is_pipeline(&self) -> bool {
+    pub(crate) fn is_pipeline(&self) -> bool {
         matches!(self.load, Loader::Pipeline { .. })
     }
 
     pub(crate) fn is_pipeline_type<P: Pipeline>(&self) -> bool {
         match self.load {
             Loader::Pipeline { type_id, .. } => type_id() == TypeId::of::<P>(),
-            Loader::Model { .. } => false,
+            Loader::Model(_) => false,
         }
     }
 
     /// Validate a pipeline's component documents before any weight is read.
     pub(crate) fn check(&self, source: &Checkpoint) -> Result<(), LoadError> {
         match self.load {
-            Loader::Model { .. } => Ok(()),
+            Loader::Model(_) => Ok(()),
             Loader::Pipeline { check, .. } => check(source),
         }
     }
@@ -1195,13 +1011,13 @@ impl Implementation {
     ) -> Result<(), LoadError> {
         match self.load {
             Loader::Pipeline { options, .. } => options(chips, kv_cache, quantization, tiling),
-            Loader::Model { .. } if chips.is_some_and(|chosen| chosen != self.chips()) => {
+            Loader::Model(_) if chips.is_some_and(|chosen| chosen != self.chips()) => {
                 Err(LoadError::Unsupported {
                     name: "chips".into(),
-                    reason: format!("implementation requires {} chips", self.chips()),
+                    reason: "every implementation runs on one chip".into(),
                 })
             }
-            Loader::Model { .. } => Ok(()),
+            Loader::Model(_) => Ok(()),
         }
     }
 
@@ -1230,145 +1046,8 @@ impl Implementation {
         implementations: &'static [Self],
         source: &Checkpoint,
     ) -> Result<&'static Self, LoadError> {
-        Self::choose_output(name, implementations, source, None)
-    }
-
-    /// The implementation whose scope serves `source` and whose output matches `requested`.
-    /// With no requested output, choose only the registered default implementation.
-    pub fn choose_output(
-        name: &str,
-        implementations: &'static [Self],
-        source: &Checkpoint,
-        requested: Option<Output>,
-    ) -> Result<&'static Self, LoadError> {
-        Self::choose_topology(name, implementations, source, requested, None, None)
-    }
-
-    /// The implementation whose scope serves `source`, output matches `requested`, and chip count
-    /// matches `chips`. With no topology, choose the default topology.
-    pub fn choose_topology(
-        name: &str,
-        implementations: &'static [Self],
-        source: &Checkpoint,
-        requested: Option<Output>,
-        topology: Option<ModelTopology>,
-        chips: Option<usize>,
-    ) -> Result<&'static Self, LoadError> {
-        Self::choose_stage_range(
-            name,
-            implementations,
-            source,
-            requested,
-            topology,
-            chips,
-            None,
-        )
-    }
-
-    /// Select a whole-model root or the registered root for one exact global layer interval.
-    pub(crate) fn choose_stage_range(
-        name: &str,
-        implementations: &'static [Self],
-        source: &Checkpoint,
-        requested: Option<Output>,
-        topology: Option<ModelTopology>,
-        chips: Option<usize>,
-        stage_range: Option<(usize, usize)>,
-    ) -> Result<&'static Self, LoadError> {
-        let output_candidates = implementations
-            .iter()
-            .filter(|implementation| match requested {
-                Some(output) => implementation.output == Some(output),
-                None => implementation.default_output,
-            })
-            .collect::<Vec<_>>();
-        if output_candidates.is_empty() {
-            let outputs = implementations
-                .iter()
-                .filter_map(|implementation| implementation.output)
-                .map(|output| format!("{output:?}"))
-                .collect::<Vec<_>>();
-            return Err(LoadError::Unsupported {
-                name: "output".into(),
-                reason: match requested {
-                    Some(output) => format!(
-                        "{name} has no {output:?} implementation; available outputs: {}",
-                        outputs.join(", ")
-                    ),
-                    None => format!("{name} has no default output implementation"),
-                },
-            });
-        }
-        let candidates = output_candidates
-            .into_iter()
-            .filter(|implementation| {
-                let topology_matches = match topology {
-                    Some(topology) => implementation.topologies.contains(&topology),
-                    None if chips.is_some() => true,
-                    None => implementation.default_topology,
-                };
-                topology_matches
-                    && chips.map_or(true, |chips| implementation.chips() == chips)
-                    && implementation.stage_range == stage_range
-            })
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            let available = implementations
-                .iter()
-                .filter(|implementation| match requested {
-                    Some(output) => implementation.output == Some(output),
-                    None => implementation.default_output,
-                })
-                .map(|implementation| {
-                    implementation
-                        .topologies()
-                        .iter()
-                        .map(|topology| {
-                            format!(
-                                "TP{}-PP{}",
-                                topology.tensor_parallel(),
-                                topology.pipeline_parallel()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("/")
-                })
-                .collect::<Vec<_>>();
-            return Err(LoadError::Unsupported {
-                name: if stage_range.is_some() {
-                    "layers"
-                } else if topology.is_some() {
-                    "topology"
-                } else {
-                    "chips"
-                }
-                .into(),
-                reason: match (stage_range, topology, chips) {
-                    (Some((start, end)), _, _) => format!(
-                        "{name} has no registered stage root for layers {start}..{end} with the requested output"
-                    ),
-                    (None, Some(topology), Some(chips)) => format!(
-                        "{name} has no TP{}-PP{} implementation using {chips} chips; available topologies: {}",
-                        topology.tensor_parallel(),
-                        topology.pipeline_parallel(),
-                        available.join(", ")
-                    ),
-                    (None, Some(topology), None) => format!(
-                        "{name} has no TP{}-PP{} implementation; available topologies: {}",
-                        topology.tensor_parallel(),
-                        topology.pipeline_parallel(),
-                        available.join(", ")
-                    ),
-                    (None, None, Some(chips)) => format!(
-                        "{name} has no default implementation using {chips} chips; available topologies: {}",
-                        available.join(", ")
-                    ),
-                    (None, None, None) => format!("{name} has no default topology"),
-                },
-            });
-        }
         let (mut served, mut refused) = (Vec::new(), Vec::new());
-        for implementation in candidates {
+        for implementation in implementations {
             match (implementation.scope)(source) {
                 Ok(_) => served.push(implementation),
                 Err(refusal) => refused.push(refusal),
@@ -1403,9 +1082,7 @@ impl Implementation {
     ) -> Result<Model, LoadError> {
         let scope = (self.scope)(source)?;
         match self.load {
-            Loader::Model { load, .. } => {
-                context.field("", scope, |cx| load(cx, source, tiling))
-            }
+            Loader::Model(load) => context.field("", scope, |cx| load(cx, source, tiling)),
             Loader::Pipeline { .. } => Err(LoadError::Unsupported {
                 name: "device".into(),
                 reason: "pipeline placement requires a retained SharedDevice; use LoadOptions::prepare_pipeline and the family's placement method".into(),
@@ -1604,19 +1281,6 @@ mod tests {
                 "{refused:?}"
             );
         }
-    }
-
-    /// Gemma 4's shared architecture name registers its paired decoder and standalone media encoder.
-    #[test]
-    fn gemma4_registers_its_decoder_and_media_encoder() {
-        let (name, implementations) =
-            Implementation::listed(&["Gemma4ForConditionalGeneration"]).unwrap();
-        assert_eq!(name, "Gemma4ForConditionalGeneration");
-        assert_eq!(implementations.len(), 2);
-        assert_eq!(implementations[0].size(), "12B");
-        assert_eq!(implementations[0].output(), Some(Output::Logits));
-        assert_eq!(implementations[1].size(), "12B");
-        assert_eq!(implementations[1].output(), None);
     }
 
     /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type

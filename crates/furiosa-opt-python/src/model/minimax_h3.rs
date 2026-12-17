@@ -295,7 +295,7 @@ impl Transformer {
                     })
                 })
                 .collect(),
-            timesteps: [times.0, times.1],
+            times: [times.0, times.1],
             video: floats(video)?,
             video_shape,
             audio: floats(audio)?,

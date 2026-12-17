@@ -6,7 +6,6 @@
 //!   whose axes this module declares.
 
 use crate::Sequential;
-use crate::load::{Checkpoint, Context as LoadContext, Load, LoadError};
 use crate::models::Family;
 use crate::models::config::decoder::Language;
 use crate::models::config::{
@@ -15,22 +14,20 @@ use crate::models::config::{
 };
 use crate::models::decoder::{self, Attention, Forms, Requirement, Rotation, Shape, form};
 use crate::modules::attention;
-use crate::modules::multimodal::FeatureRows;
 use crate::modules::{language, multimodal, transformer};
-use crate::ops::attention::gqa::{self, Cache};
+use crate::ops::attention::gqa::Cache;
 use crate::ops::embedding;
 use crate::ops::index::scatter::Scatter;
+use crate::ops::index::table::History;
 use crate::ops::linear::Affine;
-use crate::ops::normalization::{RmsNorm, Spread, UnitRmsNorm};
+use crate::ops::normalization::{RmsNorm, UnitRmsNorm};
 use crate::ops::pointwise::activation::NewGelu;
 use crate::ops::pointwise::activation::Tanh;
 use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
-use crate::ops::rotary;
 use crate::tensor::cache::Blocks;
-use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
-use crate::{Branch, Module, Op, Then};
+use crate::{Branch, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
@@ -74,160 +71,12 @@ pub type Body<
     const O: &'static [Branch] = ORDER,
 > = Model<G, P, S, F, O>::Body;
 
-/// Gemma 4's paired decoder with pre-encoded media rows replacing token embeddings at admission
-/// offsets. The media encoder stays independently loadable; this model consumes its HBM features.
-pub type MediaModel<
-    G = Sizes,
-    P = Quantized,
-    const S: usize = SLIDING,
-    const F: usize = FULL,
-    const O: &'static [Branch] = ORDER,
-> = Gemma4ForCausalLM<
-    multimodal::InputEmbedding<
-        Embedding<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-        (),
-        (),
-        multimodal::ReplaceRows<<G as Shape>::Hidden>,
-    >,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::First, P>,
-    decoder::Position<<G as Shape>::First>,
-    decoder::Attend<<G as Shape>::First, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::First>,
-    Qkv<<G as Shape>::Hidden, <G as Shape>::Queries, <G as Shape>::Second, P>,
-    decoder::Position<<G as Shape>::Second>,
-    decoder::Attend<<G as Shape>::Second, UNSCALED>,
-    decoder::Output<P, <G as Shape>::Hidden, <G as Shape>::Second>,
-    Scatter,
-    (),
-    decoder::FeedForward<P, <G as Shape>::Hidden, <G as Shape>::Intermediate, NewGelu>,
-    RmsNorm<<G as Shape>::Hidden>,
-    add::Add,
-    Scale,
-    Head<<G as Shape>::Vocabulary, <G as Shape>::Hidden>,
-    S,
-    F,
-    O,
->;
-
-/// Token lookup scaled by the rounded square root of its hidden width.
-pub type Embedding<Vocabulary, Hidden> =
-    Then<embedding::Embedding<Vocabulary, Hidden>, EmbeddingScale<Hidden>>;
+/// Token lookup scaled by the factor its configuration fixes.
+pub type Embedding<Vocabulary, Hidden> = Then<embedding::Embedding<Vocabulary, Hidden>, Scale>;
 
 type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
 type Chip = m![1];
-
-/// Build the embedding multiplier and softcap factors from Gemma 4's config, not weight names.
-#[derive(DeviceSend)]
-pub struct ConfigScale<Hidden: AxisName, const FACTOR: usize> {
-    scale: Scale,
-    hidden: PhantomData<fn() -> Hidden>,
-}
-
-const EMBEDDING: usize = 0;
-const INVERSE_SOFTCAP: usize = 1;
-const SOFTCAP: usize = 2;
-
-/// The scaled embedding input factor.
-pub type EmbeddingScale<Hidden> = ConfigScale<Hidden, EMBEDDING>;
-
-/// Divide logits by the config's softcap before applying tanh.
-pub type InverseSoftcapScale<Hidden> = ConfigScale<Hidden, INVERSE_SOFTCAP>;
-
-/// Multiply tanh logits by the config's softcap.
-pub type SoftcapScale<Hidden> = ConfigScale<Hidden, SOFTCAP>;
-
-impl<Hidden: AxisName, Rows: AxisName, Width: AxisName, const FACTOR: usize>
-    Op<&HbmTensor<bf16, Chip, m![Rows, Width]>> for ConfigScale<Hidden, FACTOR>
-{
-    type Output = HbmTensor<bf16, Chip, m![Rows, Width]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chip, m![Rows, Width]>,
-    ) -> Self::Output {
-        Op::forward(&self.scale, device, input)
-    }
-}
-
-/// Scale a single token's one-dimensional embedding without introducing a synthetic row axis.
-impl<Hidden: AxisName, Width: AxisName, const FACTOR: usize> Op<&HbmTensor<bf16, Chip, m![Width]>>
-    for ConfigScale<Hidden, FACTOR>
-{
-    type Output = HbmTensor<bf16, Chip, m![Width]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chip, m![Width]>,
-    ) -> Self::Output {
-        Op::forward(&self.scale, device, input)
-    }
-}
-
-/// Embedding factor scales live feature-mapped rows directly.
-impl<'x, Hidden: AxisName, Rows: AxisName, const FACTOR: usize, Env: Copy>
-    Module<&'x Live<Spread<Hidden, Rows, Chip>, Rows>, Env, &mut ()>
-    for ConfigScale<Hidden, FACTOR>
-{
-    type Output = Live<Spread<Hidden, Rows, Chip>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &mut (),
-        input: &'x Live<Spread<Hidden, Rows, Chip>, Rows>,
-    ) -> Self::Output {
-        Op::forward(&self.scale, device, input)
-    }
-}
-
-impl<'a, Hidden: AxisName, const FACTOR: usize> Load<&'a Checkpoint>
-    for ConfigScale<Hidden, FACTOR>
-{
-    fn load(context: &mut LoadContext<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-        const {
-            assert!(FACTOR <= SOFTCAP, "unknown Gemma 4 config scale");
-        }
-        context.checkpoint(source, |context| {
-            let factor = match FACTOR {
-                EMBEDDING => bf16::from_f32((Hidden::SIZE as f32).sqrt()).to_f32(),
-                INVERSE_SOFTCAP | SOFTCAP => {
-                    let key = match source.config().get("text_config") {
-                        Some(_) => "text_config.final_logit_softcapping",
-                        None => "final_logit_softcapping",
-                    };
-                    let (name, softcap) = context.config_number(source, key)?;
-                    let softcap = softcap as f32;
-                    let inverse = 1.0 / softcap;
-                    if !softcap.is_finite()
-                        || softcap <= 0.0
-                        || !inverse.is_finite()
-                        || inverse <= 0.0
-                    {
-                        return Err(LoadError::InvalidData {
-                            name,
-                            reason: "logit softcap and its reciprocal must be positive finite f32 values".into(),
-                        });
-                    }
-                    match FACTOR {
-                        INVERSE_SOFTCAP => inverse,
-                        _ => softcap,
-                    }
-                }
-                _ => unreachable!("the const assertion rejects unknown scale factors"),
-            };
-            let value = HostTensor::<f32, m![1 # 8]>::from_vec([factor; 8]);
-            let scale = Load::load(context, value)?;
-            Ok(Self {
-                scale: multiply::Scale(scale),
-                hidden: PhantomData,
-            })
-        })
-    }
-}
 
 /// Normalized queries and keys make scores need no multiplier.
 const UNSCALED: usize = 1.0_f32.to_bits() as usize;
@@ -241,7 +90,7 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
         <A as Attention>::QueryWidth,
         Queries,
         <A as Attention>::Head,
-        Headwise<RmsNorm<<A as Attention>::Head>>,
+        RmsNorm<<A as Attention>::Head>,
     >,
     decoder::NormalizedHeads<
         <P as Forms>::Key,
@@ -249,7 +98,7 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
         <A as Attention>::KvWidth,
         <A as Attention>::Heads,
         <A as Attention>::Head,
-        Headwise<RmsNorm<<A as Attention>::Head>>,
+        RmsNorm<<A as Attention>::Head>,
     >,
     decoder::NormalizedHeads<
         <P as Forms>::Value,
@@ -257,87 +106,39 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
         <A as Attention>::KvWidth,
         <A as Attention>::Heads,
         <A as Attention>::Head,
-        Headwise<UnitRmsNorm<<A as Attention>::Head>>,
+        UnitRmsNorm<<A as Attention>::Head>,
     >,
 >;
-
-/// Apply a head-width norm to each projected head row, keeping the norm's feature axis local.
-///
-/// The generic HBM RMS path tiles rows by whole hidden-width tiles. Query and KV head counts can
-/// be smaller than those tiles, so move this narrow head matrix through the norm's direct DM path.
-#[derive(DeviceSend)]
-pub struct Headwise<Norm>(Norm);
-
-impl<'a, Norm: Load<&'a Checkpoint>> Load<&'a Checkpoint> for Headwise<Norm> {
-    fn load(context: &mut LoadContext<'_>, checkpoint: &'a Checkpoint) -> Result<Self, LoadError> {
-        Norm::load(context, checkpoint).map(Self)
-    }
-}
-
-impl<Norm, Rows: AxisName, Head: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![Rows, Head]>>
-    for Headwise<Norm>
-where
-    for<'x> Norm: Op<&'x Spread<Head, Rows, Chip>, Output = Spread<Head, Rows, Chip>>,
-{
-    type Output = HbmTensor<bf16, Chip, m![Rows, Head]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chip, m![Rows, Head]>,
-    ) -> Self::Output {
-        let rows: Spread<Head, Rows, Chip> = input.to_dm(&mut device.tdma);
-        let rows = self.0.forward(&mut *device, &rows);
-        rows.to_hbm(&mut device.tdma)
-    }
-}
 
 /// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
-pub type Head<Vocabulary, Hidden> = Then<
-    Then<
-        Then<
-            Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>,
-            InverseSoftcapScale<Hidden>,
-        >,
-        Tanh,
-    >,
-    SoftcapScale<Hidden>,
->;
+pub type Head<Vocabulary, Hidden> =
+    Then<Then<Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>, Tanh>, Scale>;
 
-/// Sliding attention's rotary rows, cache write slot and paged-history operands.
-type SlidingContext = attention::Context<
-    rotary::Rotation<sliding::Head, Chip>,
-    HbmTensor<i32, Chip, m![1]>,
-    gqa::Read<sliding::Windows, Chip>,
->;
-
-/// Full attention's rotary rows, cache write slot and paged-history operands.
-type FullContext = attention::Context<
-    rotary::Rotation<full::Rotated, Chip>,
-    HbmTensor<i32, Chip, m![1]>,
-    gqa::Read<full::Windows, Chip>,
->;
-
-/// One decoder invocation's token, optional media rows, attention operands and writable caches.
-///
-/// Sliding and full attention have separate page tables and write slots because their cache pools
-/// allocate page IDs independently even when both groups describe the same logical token history.
-#[derive(DeviceSend)]
-pub struct Context<'a> {
-    /// One input token ID.
-    pub token: Value,
-    /// Pre-encoded media feature rows replacing this token's embedding when nonempty.
-    pub features: FeatureRows<Hidden>,
-    /// Sliding attention's position, write slot and paged-history operands.
-    pub sliding: SlidingContext,
-    /// Full attention's position, write slot and paged-history operands.
-    pub full: FullContext,
-    /// Writable per-layer caches, ordered sliding then full.
-    pub caches: (
-        &'a mut [Blocks<sliding::Heads, sliding::Head, bf16, Chip>; SLIDING],
-        &'a mut [Blocks<full::Heads, full::Head, bf16, Chip>; FULL],
+/// Token id, semantic attention context and writable sliding/full layer-cache arrays.
+pub type Context<
+    'a,
+    const ALIGNED: bool = true,
+    G = Sizes,
+    const S: usize = SLIDING,
+    const F: usize = FULL,
+> = (
+    Value,
+    attention::Context<&'a Value, &'a Value, History<'a, ALIGNED>>,
+    (
+        &'a mut [Blocks<
+            <<G as Shape>::First as Attention>::Heads,
+            <<G as Shape>::First as Attention>::Head,
+            bf16,
+            Chip,
+        >; S],
+        &'a mut [Blocks<
+            <<G as Shape>::Second as Attention>::Heads,
+            <<G as Shape>::Second as Attention>::Head,
+            bf16,
+            Chip,
+        >; F],
     ),
-}
+);
 
 /// Sliding and full attention layer counts of the served checkpoint.
 pub const SLIDING: usize = 40;
@@ -451,7 +252,7 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     for Config<G, P, S, F, O>
 {
     type Model<CacheScalar: Scalar> =
-        decoder::Interleaved<G, S, F, CacheScalar, MediaModel<G, P, S, F, O>>;
+        decoder::Interleaved<G, S, F, CacheScalar, Model<G, P, S, F, O>>;
 
     type First = <Sliding<G> as Attention>::Rotated;
     type Second = <Full<G> as Attention>::Rotated;

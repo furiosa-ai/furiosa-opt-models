@@ -1,5 +1,5 @@
 use super::partition::Geometry;
-use super::{Attended, Cache, Heads as QueryHeads, Paged, Windowed, shard};
+use super::{Attended, Cache, Paged, Windowed, shard};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::live::Live;
@@ -352,64 +352,6 @@ mod tests {
         let unit = check::<Heads, Groups, Head, UNIT>(&mut device).await;
         let half = check::<Heads, Groups, Head, HALF>(&mut device).await;
         assert_ne!(unit, half, "the scale did not change the attention");
-    }
-}
-
-/// Attend a batch of sharded queries over its rank-local paged cache view.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    Rows: AxisName,
-    Chip: M,
-    const SCALE: usize,
->
-    Op<(
-        &Live<QueryHeads<Rows, KvHeads, Groups, Head, Chip>, Rows>,
-        &Blocks<KvHeads, Head, bf16, Chip>,
-        &Pages<Rows, Windows, Chip>,
-    )> for Windowed<KvHeads, Groups, Head, SCALE>
-{
-    type Output = Live<Attended<Rows, KvHeads, Groups, Head, Chip>, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, blocks, read): (
-            &Live<QueryHeads<Rows, KvHeads, Groups, Head, Chip>, Rows>,
-            &Blocks<KvHeads, Head, bf16, Chip>,
-            &Pages<Rows, Windows, Chip>,
-        ),
-    ) -> Self::Output {
-        let history = Paged {
-            blocks,
-            table: &read.table,
-            lengths: &read.lengths,
-        };
-        let output = <Self as Op<
-            super::History<
-                '_,
-                Rows,
-                KvHeads,
-                Groups,
-                Head,
-                Windows,
-                Paged<'_, Rows, KvHeads, Head, Windows, Chip>,
-                Chip,
-            >,
-        >>::forward(
-            self,
-            device,
-            (
-                query.value(),
-                &history,
-                &read.bias,
-                &read.rest,
-                query.with(()),
-            ),
-        );
-        query.with(output)
     }
 }
 

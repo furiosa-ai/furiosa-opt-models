@@ -1,6 +1,7 @@
 //! Catalog roots adapt model launches to the framework-neutral decoder API.
 
 use super::*;
+use furiosa_opt_models::modules::language::Input;
 
 /// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
 /// each selected row's output, `Row` elements, into `Place` in order, its projections running
@@ -9,35 +10,10 @@ pub trait Root {
     /// Output mode produced by this root.
     const OUTPUT: Output;
 
-    /// Number of checkpoint layers owned by this decoder root.
-    const LAYERS: usize = <Self::Size as Geometry>::LAYERS;
-
-    /// Exact global layer interval this catalog root owns, or no interval for a whole model.
-    const STAGE_RANGE: Option<(usize, usize)> = None;
-
-    /// Hidden width this stage consumes from its predecessor, or `None` for token input.
-    const STAGE_INPUT_WIDTH: Option<usize> = None;
-
-    /// Chip count required by this single-chip catalog launch.
-    ///
-    /// The generic catalog adapter checks this is one. A parallel root must implement `Decoder`
-    /// with placement-specific tensor and cache axes instead of overriding this to claim TP.
-    const CHIPS: usize = 1;
-
-    /// Exact topologies executable by this single-chip catalog launch.
-    ///
-    /// The generic catalog adapter checks that every entry is TP1/PP1.
-    const TOPOLOGIES: &'static [ModelTopology] = &[ModelTopology::SINGLE];
-
-    /// Whether this root is selected when no chip count is requested.
-    const DEFAULT_TOPOLOGY: bool = true;
-
     type Size: Geometry + Decode + 'static;
     type Place: Place;
     type Row: M;
     type Adapting: Adapting<Self::Size>;
-    /// Runtime state slots for this root's owned layers; slot count must equal `LAYERS`.
-    type LayerStates<L>;
 }
 
 /// A catalog root adapted to the generic one-launch decoder contract.
@@ -74,25 +50,6 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Place = launch::Tokens<S>;
     type Row = m![1];
     type Adapting = P;
-    type LayerStates<L> = S::Layers<L>;
-}
-
-/// The causal model writes full vocabulary logits for host-side sampling.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
-    for ForCausalLM<
-        S,
-        launch::Over<S, B, P>,
-        furiosa_opt_models::models::decoder::attention::qwen3::LogitsHead<S, Hbm>,
-        P,
-    >
-{
-    const OUTPUT: Output = Output::Logits;
-
-    type Size = S;
-    type Place = launch::Logits<S>;
-    type Row = m![{ Symbol<<S as Geometry>::Vocabulary> }];
-    type Adapting = P;
-    type LayerStates<L> = S::Layers<L>;
 }
 
 /// The base model writes the selected rows' hidden values; its projections' form runs its
@@ -104,7 +61,6 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S,
     type Place = launch::Values<S>;
     type Row = m![{ Symbol<<S as Geometry>::Hidden> }];
     type Adapting = P;
-    type LayerStates<L> = S::Layers<L>;
 }
 
 /// The sequence classifier writes the selected rows' scores, label columns first; it runs no
@@ -118,7 +74,6 @@ impl<S: Geometry + Decode + 'static, B, P> Root
     type Place = launch::Scores<S>;
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
-    type LayerStates<L> = S::Layers<L>;
 }
 
 /// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
@@ -129,7 +84,6 @@ impl Root for fp8::ForCausalLM {
     type Place = launch::Tokens<Size8B>;
     type Row = m![1];
     type Adapting = Infallible;
-    type LayerStates<L> = <Size8B as Geometry>::Layers<L>;
 }
 
 /// NVFP4 Llama 3.1 8B writes the selected rows' tokens; it runs no adapter.
@@ -140,7 +94,6 @@ impl<M: llama::nvfp4::Mode> Root for llama::nvfp4::ForCausalLM<M> {
     type Place = launch::Tokens<llama::nvfp4::Size>;
     type Row = m![1];
     type Adapting = Infallible;
-    type LayerStates<L> = <llama::nvfp4::Size as Geometry>::Layers<L>;
 }
 
 impl Root for llama::fp8::ForCausalLM {
@@ -150,7 +103,6 @@ impl Root for llama::fp8::ForCausalLM {
     type Place = launch::Tokens<llama::fp8::Size>;
     type Row = m![1];
     type Adapting = Infallible;
-    type LayerStates<L> = <llama::fp8::Size as Geometry>::Layers<L>;
 }
 
 type Size8B = furiosa_opt_models::models::decoder::attention::qwen3::Size<"8B">;
@@ -289,13 +241,18 @@ impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<f32, Chip, E> {
 impl<R> Decoder for CatalogDecoder<R>
 where
     R: Root + DeviceSend + Send + Sync,
-    for<'t> R::LayerStates<launch::Layer<Held<'t, R>>>:
+    for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
         TryFrom<Vec<launch::Layer<Held<'t, R>>>> + DeviceSend,
-    R::LayerStates<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    <R::Size as Geometry>::Layers<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> R: Module<
             &'i mut launch::Input<'a, R::Size>,
             (),
-            launch::State<'s, R::Size, launch::Stack<'b, R::LayerStates<launch::Layer>>, R::Place>,
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
+                R::Place,
+            >,
             Output = (),
         >,
     for<'i, 'a, 's, 'b, 't> R: Module<
@@ -304,7 +261,7 @@ where
             launch::State<
                 's,
                 R::Size,
-                launch::Stack<'b, R::LayerStates<launch::Layer<Held<'t, R>>>>,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
                 R::Place,
             >,
             Output = (),
@@ -312,36 +269,13 @@ where
 {
     const OUTPUT: Output = R::OUTPUT;
     const OUTPUT_WIDTH: Option<usize> = Some(R::Row::SIZE);
-    const LAYERS: usize = R::LAYERS;
-    const STAGE_RANGE: Option<(usize, usize)> = R::STAGE_RANGE;
-    const CHIPS: usize = {
-        assert!(
-            R::CHIPS == 1,
-            "generic catalog decoder roots use a single-chip tensor layout"
-        );
-        R::CHIPS
-    };
-    const TOPOLOGIES: &'static [ModelTopology] = {
-        assert!(
-            R::TOPOLOGIES.len() == 1,
-            "generic catalog decoder roots declare only TP1/PP1"
-        );
-        assert!(
-            R::TOPOLOGIES[0].tensor_parallel() == 1 && R::TOPOLOGIES[0].pipeline_parallel() == 1,
-            "generic catalog decoder roots declare only TP1/PP1"
-        );
-        R::TOPOLOGIES
-    };
-    const DEFAULT_TOPOLOGY: bool = R::DEFAULT_TOPOLOGY;
     const ADAPTERS: usize = <R::Adapting as Adapting<R::Size>>::ADAPTERS;
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
     type Layers = Blocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
 
     fn limits(&self, tiling: Tiling) -> Limits {
-        let mut limits = limits::<R::Size>(R::LAYERS, Self::ADAPTERS, tiling);
-        limits.stage_input_width = R::STAGE_INPUT_WIDTH;
-        limits
+        limits::<R::Size>(Self::ADAPTERS, tiling)
     }
 
     fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
@@ -364,43 +298,32 @@ where
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
     ) -> impl Future<Output = io::Result<Submission<Self::Output>>> + Send {
-        run_catalog(self, device, layers, batch, tiling, None)
-    }
-
-    fn call_stage_tracked(
-        &self,
-        device: &mut Device,
-        layers: &mut Self::Layers,
-        batch: Batch<'_, Self::Adapter>,
-        input: StageInput<'_>,
-        tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Submission<Self::Output>>> + Send {
-        let activation = match input {
-            StageInput::Tokens => None,
-            StageInput::Activations(activations) => Some(activations),
-        };
-        run_catalog(self, device, layers, batch, tiling, activation)
+        run_catalog(self, device, layers, batch, tiling)
     }
 }
 
-/// Prepare one catalog launch, with optional activation rows from a previous PP stage.
+/// Prepare one catalog launch and retain its accepted-work completion.
 async fn run_catalog<R>(
     decoder: &CatalogDecoder<R>,
     device: &mut Device,
     layers: &mut Blocks<KvHeads, Head>,
     batch: Batch<'_, <R::Adapting as Adapting<R::Size>>::Adapter>,
     tiling: Tiling,
-    activation: Option<&HbmTensor>,
 ) -> io::Result<Submission<Rows<<R::Place as Place>::Scalar, R::Row>>>
 where
     R: Root + DeviceSend + Send + Sync,
-    for<'t> R::LayerStates<launch::Layer<Held<'t, R>>>:
+    for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
         TryFrom<Vec<launch::Layer<Held<'t, R>>>> + DeviceSend,
-    R::LayerStates<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
+    <R::Size as Geometry>::Layers<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> R: Module<
             &'i mut launch::Input<'a, R::Size>,
             (),
-            launch::State<'s, R::Size, launch::Stack<'b, R::LayerStates<launch::Layer>>, R::Place>,
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
+                R::Place,
+            >,
             Output = (),
         >,
     for<'i, 'a, 's, 'b, 't> R: Module<
@@ -409,7 +332,7 @@ where
             launch::State<
                 's,
                 R::Size,
-                launch::Stack<'b, R::LayerStates<launch::Layer<Held<'t, R>>>>,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
                 R::Place,
             >,
             Output = (),
@@ -430,10 +353,6 @@ where
         reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
         reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
     }
-    let stage_activations = match activation {
-        Some(activations) => Some(stage_activation_buffer::<R>(device, activations).await?),
-        None => None,
-    };
     // ponytail: placed each call; a load-lifetime place would spare two small uploads a call.
     let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
     // Stage the launch's varying operands after all their reads are planned.
@@ -459,16 +378,13 @@ where
         slots: PhantomData,
     };
     let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
-    let stage_activations = match stage_activations {
-        Some(buffer) => buffer,
-        None => staged.tokens.alias(..).map_err(io::Error::other)?,
-    };
-    let mut input: launch::Input<'_, R::Size> =
-        launch::Input::new(tokens, staged.count, &operands, stage_activations);
+    let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
     let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let (place, completion) = match batch.adapters() {
         None => {
-            let slots = (0..R::LAYERS).map(|_| <launch::Layer>::default()).collect();
+            let slots = (0..<R::Size as Geometry>::LAYERS)
+                .map(|_| <launch::Layer>::default())
+                .collect();
             submit(device, root, &mut input, (layers, slots), place)?
         }
         Some(binding) => {
@@ -477,7 +393,7 @@ where
                 adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
             );
             let held = binding.held();
-            let slots = (0..R::LAYERS)
+            let slots = (0..<R::Size as Geometry>::LAYERS)
                 .map(|at| -> launch::Layer<Held<'_, R>> {
                     let states = <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
                     (Default::default(), states)
@@ -490,68 +406,6 @@ where
     Ok(Submission::new(rows, completion))
 }
 
-/// Pad one stage's exact row-major activation input to its compiled launch capacity.
-async fn stage_activation_buffer<R: Root>(
-    device: &mut Device,
-    activations: &HbmTensor,
-) -> io::Result<HbmBuffer> {
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-    let Some(width) = R::STAGE_INPUT_WIDTH else {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "decoder root does not accept a previous-stage activation",
-        ));
-    };
-    if activations.dtype != dtype::<bf16>()? || activations.shape.len() != 2 {
-        return Err(invalid("pipeline activation must be a BF16 matrix"));
-    }
-    if activations.shape[0] == 0 || activations.shape[1] != width {
-        return Err(invalid(
-            "pipeline activation does not match the root hidden width",
-        ));
-    }
-    let row_bytes = width
-        .checked_mul(std::mem::size_of::<bf16>())
-        .ok_or_else(|| invalid("pipeline activation row size overflows"))?;
-    let source_bytes = activations.shape[0]
-        .checked_mul(row_bytes)
-        .ok_or_else(|| invalid("pipeline activation size overflows"))?;
-    if activations.buffer.size() != source_bytes {
-        return Err(invalid(
-            "pipeline activation shape does not match its buffer",
-        ));
-    }
-    let capacity_bytes = launch::Capacity::<R::Size>::SIZE
-        .checked_mul(row_bytes)
-        .ok_or_else(|| invalid("pipeline activation capacity overflows"))?;
-    if activations.shape[0] > launch::Capacity::<R::Size>::SIZE {
-        return Err(invalid(
-            "pipeline activation exceeds the compiled row capacity",
-        ));
-    }
-    if source_bytes == capacity_bytes {
-        return activations.buffer.alias(..).map_err(io::Error::other);
-    }
-
-    let mut host = vec![0; capacity_bytes];
-    activations
-        .buffer
-        .slice(0, ..)
-        .map_err(io::Error::other)?
-        .to_host(&mut device.pdma)
-        .output(&mut host[..source_bytes])
-        .await
-        .map_err(io::Error::other)?;
-    let mut buffer = HbmBuffer::alloc(device, capacity_bytes).map_err(io::Error::other)?;
-    let destination = buffer.slice_mut(.., ..).map_err(io::Error::other)?;
-    device
-        .pdma
-        .to_hbm([(HostBufferSlice::from(&host[..]), destination)])
-        .await
-        .map_err(io::Error::other)?;
-    Ok(buffer)
-}
-
 /// What each layer's projections of the root `R` run with in a call of adapters.
 type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::States<'t>;
 
@@ -559,11 +413,7 @@ type Held<'t, R> = <<R as Root>::Adapting as Adapting<<R as Root>::Size>>::State
 /// compiled for, one paged group of every layer's blocks, `adapters` adapters, and the launch's
 /// rows; a fixed tiling attends every row as a work item, so it holds the size's call rows, which
 /// its items hold over the whole context.
-fn limits<S: Geometry + Decode + 'static>(
-    layers: usize,
-    adapters: usize,
-    tiling: Tiling,
-) -> Limits {
+fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Limits {
     let rows = match tiling {
         Tiling::Fixed => S::Rows::SIZE,
         Tiling::Adaptive => launch::Capacity::<S>::SIZE,
@@ -582,13 +432,12 @@ fn limits<S: Geometry + Decode + 'static>(
             }],
             groups: vec![Group {
                 pool: 0,
-                layers: LayerSet::contiguous(0..layers),
+                layers: 0..S::LAYERS,
                 kind: Kind::Paged { window: None },
             }],
         },
         adapters,
         input_override_width: None,
-        stage_input_width: None,
     }
 }
 
@@ -604,15 +453,20 @@ fn submit<'i, 'a, 'b, R, L>(
 ) -> io::Result<(R::Place, Completion)>
 where
     R: Root + DeviceSend,
-    R::LayerStates<L>: TryFrom<Vec<L>> + DeviceSend,
+    <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<
             &'i mut launch::Input<'a, R::Size>,
             (),
-            launch::State<'s, R::Size, launch::Stack<'b, R::LayerStates<L>>, R::Place>,
+            launch::State<
+                's,
+                R::Size,
+                launch::Stack<'b, <R::Size as Geometry>::Layers<L>>,
+                R::Place,
+            >,
             Output = (),
         >,
 {
-    let slots: R::LayerStates<L> = slots.try_into().map_err(|_| {
+    let slots: <R::Size as Geometry>::Layers<L> = slots.try_into().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "decoder root layer state type does not match its layer count",
@@ -620,37 +474,19 @@ where
     })?;
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
-    let state: launch::State<'_, R::Size, launch::Stack<'_, R::LayerStates<L>>, R::Place> =
-        &mut places;
-    let completion = match R::CHIPS {
-        1 => Completion::new(
-            launch(forward, (&mut *device, root, (), state, input))
-                .output(&mut ())
-                .submit()
-                .accepted()
-                .map_err(io::Error::other)?,
-        ),
-        2 => Completion::new(
-            launch(forward_two, (&mut *device, root, (), state, input))
-                .output(&mut ())
-                .submit()
-                .accepted()
-                .map_err(io::Error::other)?,
-        ),
-        4 => Completion::new(
-            launch(forward_four, (&mut *device, root, (), state, input))
-                .output(&mut ())
-                .submit()
-                .accepted()
-                .map_err(io::Error::other)?,
-        ),
-        chips => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("decoder has no compiled launch entry for {chips} chips"),
-            ));
-        }
-    };
+    let state: launch::State<
+        '_,
+        R::Size,
+        launch::Stack<'_, <R::Size as Geometry>::Layers<L>>,
+        R::Place,
+    > = &mut places;
+    let completion = Completion::new(
+        launch(forward, (&mut *device, root, (), state, input))
+            .output(&mut ())
+            .submit()
+            .accepted()
+            .map_err(io::Error::other)?,
+    );
     Ok((places.1, completion))
 }
 
@@ -658,6 +494,7 @@ where
 mod tests {
     use super::*;
     use furiosa_opt_models::models::decoder::attention::qwen3;
+    use furiosa_opt_models::modules::language::Input;
     use furiosa_opt_std::prelude::Topology;
 
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
@@ -689,7 +526,7 @@ mod tests {
             })
         };
         for tiling in [Tiling::Adaptive, Tiling::Fixed] {
-            let limits = limits::<S>(S::LAYERS, 0, tiling);
+            let limits = limits::<S>(0, tiling);
             let context = limits.window;
             assert!(context > 40960, "{tiling:?}: {context} positions");
             // The rows every row of which the items hold over the whole context.

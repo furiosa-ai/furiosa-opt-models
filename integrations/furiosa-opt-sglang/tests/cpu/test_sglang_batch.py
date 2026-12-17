@@ -8,7 +8,7 @@ import pytest
 import torch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import TokenFraming
+from furiosa_opt_engine.framework import TokenFraming
 from furiosa_opt_sglang import batch
 
 pytestmark = pytest.mark.cpu
