@@ -25,7 +25,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
-from furiosa_opt_vllm.generation import draw, greedy, report, sample
+from furiosa_opt_vllm.generation import draw, greedy, report, rust_sampler, sample
 from furiosa_opt_vllm.runner import DeviceLogit, Logits, Runner
 from furiosa_opt_vllm.selection import Sampling, Speculation, accepted, choose
 
@@ -574,3 +574,23 @@ def test_external_token_and_later_rollback_preserve_actual_prefix_and_rng(monkey
     assert continuation == expected_tokens
     if temperature == 0:
         assert continuation[0] == 1
+
+
+def test_unseeded_native_requests_follow_server_seed_across_request_ids():
+    """The server seed repeats native sampling order, independently of generated request IDs."""
+
+    def sample(seed, suffix):
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            requests = [
+                admitted(f"request-{index}-{suffix}", [7], SamplingParams(temperature=1))
+                for index in range(3)
+            ]
+            runner = _routing_runner(requests)
+            samplers = [rust_sampler(runner, request.req_id) for request in requests]
+            logits = [np.zeros(8, dtype=np.float32) for _ in requests]
+            return [engine.sampling.sample_batch(samplers, logits)[0] for _ in range(16)]
+
+    first = sample(1, "first-server")
+    assert sample(1, "restarted-server") == first
+    assert sample(2, "another-seed") != first

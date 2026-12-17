@@ -184,12 +184,17 @@ def rust_sampler(runner: Runner, req_id: str) -> engine.sampling.LogitsSampler:
         min_p = params.min_p if params.min_p is not None and params.min_p > 0 else None
         stop_ids = sorted(getattr(params, "all_stop_token_ids", params.stop_token_ids) or ())
         allowed = sorted(params.allowed_token_ids) if params.allowed_token_ids else None
+        seed = params.seed
+        if seed is None and params.sampling_type == SamplingType.RANDOM:
+            # vLLM seeds its global torch stream at startup. Give each unseeded native
+            # request one stream from it, rather than the Rust runtime's independent entropy.
+            seed = int(torch.empty((), dtype=torch.int64).random_().item())
         sampler = engine.sampling.LogitsSampler(
             req_id,
             0,
             list(request.prompt_token_ids or ()),
             list(request.output_token_ids),
-            seed=params.seed,
+            seed=seed,
             min_tokens=params.min_tokens,
             temperature=params.temperature,
             top_p=params.top_p,
