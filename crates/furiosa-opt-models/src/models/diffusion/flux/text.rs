@@ -126,11 +126,6 @@ pub struct Embedding {
 /// Each token's byte offset in the table, from its id.
 pub type Offsets = HbmTensor<i32, m![1], m![Tokens]>;
 
-/// The byte offsets of `ids`' rows in the table.
-pub fn offsets(ids: &[i32]) -> Vec<i32> {
-    ids.iter().map(|id| id * (Model::SIZE * 2) as i32).collect()
-}
-
 impl Embedding {
     /// The rows of the tokens at `offsets`.
     pub fn forward(&self, device: &mut Device, offsets: &Offsets) -> Rows {
@@ -220,19 +215,6 @@ impl SelfAttention {
     }
 }
 
-/// Head `head`'s rows of head-major rows, without copying.
-fn head_rows<R: AxisName>(
-    rows: &HbmTensor<bf16, m![1], m![Heads, R, Dim]>,
-    head: usize,
-) -> HbmTensor<bf16, m![1], m![R, Dim]> {
-    // SAFETY: a head's rows are contiguous in head-major rows, which are only read meanwhile.
-    unsafe {
-        rows.view()
-            .tile::<m![Heads], 1, m![Heads = 1 # Heads, R, Dim]>(head)
-            .alias::<m![1], m![R, Dim]>()
-    }
-}
-
 /// The final norm: `final_layer_norm`.
 #[derive(DeviceSend, Load)]
 pub struct Final {
@@ -247,40 +229,6 @@ impl Final {
 }
 
 // # Position bias
-
-/// The bucket of a key `relative` positions after its query, bidirectional: half the buckets
-/// for keys after it; within each half, exact distances below a quarter of the buckets and
-/// logarithmically spaced ones up to [`DISTANCE`].
-pub fn bucket(relative: i64) -> usize {
-    let half = BUCKETS / 2;
-    let mut bucket = if relative > 0 { half } else { 0 };
-    let distance = relative.unsigned_abs() as usize;
-    let exact = half / 2;
-    bucket += if distance < exact {
-        distance
-    } else {
-        let spaced = exact as f32
-            + ((distance as f32 / exact as f32).ln() / (DISTANCE as f32 / exact as f32).ln()
-                * (half - exact) as f32);
-        (spaced as usize).min(half - 1)
-    };
-    bucket
-}
-
-/// The bias of every head for every query and key: the bucket table's `[bucket, head]` entry.
-pub fn position_bias(table: &[f32]) -> Vec<f32> {
-    let mut bias = vec![0.0; Heads::SIZE * Tokens::SIZE * Keys::SIZE];
-    for query in 0..Tokens::SIZE {
-        for key in 0..Keys::SIZE {
-            let bucket = bucket(key as i64 - query as i64);
-            for head in 0..Heads::SIZE {
-                bias[(head * Tokens::SIZE + query) * Keys::SIZE + key] =
-                    table[bucket * Heads::SIZE + head];
-            }
-        }
-    }
-    bias
-}
 
 /// The bias from block 0's `layer.0.SelfAttention.relative_attention_bias.weight`.
 impl<'a> Load<&'a Checkpoint> for PositionBias {
@@ -344,4 +292,56 @@ impl<'i> crate::Module<&'i Rows, (), &mut ()> for Final {
     fn forward(&self, device: &mut Device, _: (), _: &mut (), x: &'i Rows) -> Rows {
         Final::forward(self, device, x)
     }
+}
+
+/// The bucket of a key `relative` positions after its query, bidirectional: half the buckets
+/// for keys after it; within each half, exact distances below a quarter of the buckets and
+/// logarithmically spaced ones up to [`DISTANCE`].
+pub fn bucket(relative: i64) -> usize {
+    let half = BUCKETS / 2;
+    let mut bucket = if relative > 0 { half } else { 0 };
+    let distance = relative.unsigned_abs() as usize;
+    let exact = half / 2;
+    bucket += if distance < exact {
+        distance
+    } else {
+        let spaced = exact as f32
+            + ((distance as f32 / exact as f32).ln() / (DISTANCE as f32 / exact as f32).ln()
+                * (half - exact) as f32);
+        (spaced as usize).min(half - 1)
+    };
+    bucket
+}
+
+/// The byte offsets of `ids`' rows in the table.
+pub fn offsets(ids: &[i32]) -> Vec<i32> {
+    ids.iter().map(|id| id * (Model::SIZE * 2) as i32).collect()
+}
+
+/// Head `head`'s rows of head-major rows, without copying.
+fn head_rows<R: AxisName>(
+    rows: &HbmTensor<bf16, m![1], m![Heads, R, Dim]>,
+    head: usize,
+) -> HbmTensor<bf16, m![1], m![R, Dim]> {
+    // SAFETY: a head's rows are contiguous in head-major rows, which are only read meanwhile.
+    unsafe {
+        rows.view()
+            .tile::<m![Heads], 1, m![Heads = 1 # Heads, R, Dim]>(head)
+            .alias::<m![1], m![R, Dim]>()
+    }
+}
+
+/// The bias of every head for every query and key: the bucket table's `[bucket, head]` entry.
+pub fn position_bias(table: &[f32]) -> Vec<f32> {
+    let mut bias = vec![0.0; Heads::SIZE * Tokens::SIZE * Keys::SIZE];
+    for query in 0..Tokens::SIZE {
+        for key in 0..Keys::SIZE {
+            let bucket = bucket(key as i64 - query as i64);
+            for head in 0..Heads::SIZE {
+                bias[(head * Tokens::SIZE + query) * Keys::SIZE + key] =
+                    table[bucket * Heads::SIZE + head];
+            }
+        }
+    }
+    bias
 }

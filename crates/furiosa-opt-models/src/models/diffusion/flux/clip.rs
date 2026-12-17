@@ -87,13 +87,6 @@ pub type PooledRows = HbmTensor<bf16, m![1], m![Batch, Pooled]>;
 #[derive(DeviceSend)]
 pub struct Mask(pub HbmTensor<f32, m![1], m![Tokens, Keys]>);
 
-/// The mask's values.
-pub fn causal() -> Vec<f32> {
-    (0..Tokens::SIZE)
-        .flat_map(|query| (0..Keys::SIZE).map(move |key| if key <= query { 0.0 } else { HIDDEN }))
-        .collect()
-}
-
 /// The mask reads nothing from the checkpoint.
 impl<'a> Load<&'a Checkpoint> for Mask {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
@@ -143,22 +136,6 @@ pub struct Embeddings {
 pub type Offsets = HbmTensor<i32, m![1], m![Tokens]>;
 /// The pooled row's byte offset in the final rows, once per batch row.
 pub type PooledOffsets = HbmTensor<i32, m![1], m![Batch]>;
-
-/// The byte offsets of `ids`' rows in the table, the padding rows the first token's.
-pub fn offsets(ids: &[i32]) -> Vec<i32> {
-    assert_eq!(ids.len(), POSITIONS);
-    let mut offsets: Vec<i32> = ids.iter().map(|id| id * (Width::SIZE * 2) as i32).collect();
-    offsets.resize(Tokens::SIZE, offsets[0]);
-    offsets
-}
-
-/// The byte offset of the end-of-text row, the first of the largest id, on every batch row.
-pub fn pooled_offsets(ids: &[i32]) -> Vec<i32> {
-    let (row, _) = (ids.iter().enumerate()).fold((0, i32::MIN), |(row, best), (index, &id)| {
-        if id > best { (index, id) } else { (row, best) }
-    });
-    vec![(row * Width::SIZE * 2) as i32; Batch::SIZE]
-}
 
 impl Embeddings {
     /// The tokens' rows plus their positions'.
@@ -232,39 +209,6 @@ impl SelfAttention {
             source.to_hbm_view(&mut device.tdma, target);
         }
         self.o.forward(device, &attended)
-    }
-}
-
-/// Every head's rows, head-major: each head's features copied out of every row.
-fn heads(
-    device: &mut Device,
-    rows: &Rows<Inner>,
-) -> HbmTensor<bf16, m![1], m![Heads, Tokens, Dim]> {
-    let mut heads = HbmTensor::new();
-    for head in 0..Heads::SIZE {
-        let source = rows
-            .view()
-            .tile::<m![Inner], { Dim::SIZE }, m![Tokens, Inner = Dim # Inner]>(head * Dim::SIZE);
-        // SAFETY: the tile is every row's features of the head; only the axis is renamed.
-        let source = unsafe { source.reshape::<m![1], m![Tokens, Dim # Inner]>() };
-        let target = heads
-            .view_mut()
-            .tile::<m![Heads], 1, m![Heads = 1 #{!} Heads, Tokens, Dim]>(head);
-        source.to_hbm_view(&mut device.tdma, target);
-    }
-    heads
-}
-
-/// Head `head`'s rows of head-major rows, without copying.
-fn head_rows<R: AxisName>(
-    rows: &HbmTensor<bf16, m![1], m![Heads, R, Dim]>,
-    head: usize,
-) -> HbmTensor<bf16, m![1], m![R, Dim]> {
-    // SAFETY: a head's rows are contiguous in head-major rows, which are only read meanwhile.
-    unsafe {
-        rows.view()
-            .tile::<m![Heads], 1, m![Heads = 1 # Heads, R, Dim]>(head)
-            .alias::<m![1], m![R, Dim]>()
     }
 }
 
@@ -394,5 +338,61 @@ impl<'i, 'o> crate::Module<(&'i Rows, &'o PooledOffsets), (), &mut ()> for Final
         (x, offsets): (&'i Rows, &'o PooledOffsets),
     ) -> PooledRows {
         Final::forward(self, device, x, offsets)
+    }
+}
+
+/// Every head's rows, head-major: each head's features copied out of every row.
+fn heads(
+    device: &mut Device,
+    rows: &Rows<Inner>,
+) -> HbmTensor<bf16, m![1], m![Heads, Tokens, Dim]> {
+    let mut heads = HbmTensor::new();
+    for head in 0..Heads::SIZE {
+        let source = rows
+            .view()
+            .tile::<m![Inner], { Dim::SIZE }, m![Tokens, Inner = Dim # Inner]>(head * Dim::SIZE);
+        // SAFETY: the tile is every row's features of the head; only the axis is renamed.
+        let source = unsafe { source.reshape::<m![1], m![Tokens, Dim # Inner]>() };
+        let target = heads
+            .view_mut()
+            .tile::<m![Heads], 1, m![Heads = 1 #{!} Heads, Tokens, Dim]>(head);
+        source.to_hbm_view(&mut device.tdma, target);
+    }
+    heads
+}
+
+/// The mask's values.
+pub fn causal() -> Vec<f32> {
+    (0..Tokens::SIZE)
+        .flat_map(|query| (0..Keys::SIZE).map(move |key| if key <= query { 0.0 } else { HIDDEN }))
+        .collect()
+}
+
+/// The byte offsets of `ids`' rows in the table, the padding rows the first token's.
+pub fn offsets(ids: &[i32]) -> Vec<i32> {
+    assert_eq!(ids.len(), POSITIONS);
+    let mut offsets: Vec<i32> = ids.iter().map(|id| id * (Width::SIZE * 2) as i32).collect();
+    offsets.resize(Tokens::SIZE, offsets[0]);
+    offsets
+}
+
+/// The byte offset of the end-of-text row, the first of the largest id, on every batch row.
+pub fn pooled_offsets(ids: &[i32]) -> Vec<i32> {
+    let (row, _) = (ids.iter().enumerate()).fold((0, i32::MIN), |(row, best), (index, &id)| {
+        if id > best { (index, id) } else { (row, best) }
+    });
+    vec![(row * Width::SIZE * 2) as i32; Batch::SIZE]
+}
+
+/// Head `head`'s rows of head-major rows, without copying.
+fn head_rows<R: AxisName>(
+    rows: &HbmTensor<bf16, m![1], m![Heads, R, Dim]>,
+    head: usize,
+) -> HbmTensor<bf16, m![1], m![R, Dim]> {
+    // SAFETY: a head's rows are contiguous in head-major rows, which are only read meanwhile.
+    unsafe {
+        rows.view()
+            .tile::<m![Heads], 1, m![Heads = 1 # Heads, R, Dim]>(head)
+            .alias::<m![1], m![R, Dim]>()
     }
 }

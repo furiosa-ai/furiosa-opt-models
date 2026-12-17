@@ -117,13 +117,6 @@ pub type Dense<I, O, X = Hbm> =
 /// A projection from the hidden width back to it.
 pub type Square<X = Hbm> = Dense<Hidden, Projected, X>;
 
-/// `rows` projected by `dense`, its outputs renamed hidden features.
-fn square<R: AxisName>(device: &mut Device, dense: &Square, rows: &Rows<R>) -> Rows<R> {
-    let projected: Rows<R, Projected> = dense.forward(device, rows);
-    // SAFETY: the projected features are the hidden features; only the axis is renamed.
-    unsafe { projected.reshape::<m![1], m![R, Hidden]>() }
-}
-
 /// The feed-forward branch: `net.0.proj`, tanh-approximated GELU, `net.2`.
 #[derive(DeviceSend, Load)]
 pub struct FeedForward<X: Memory = Hbm> {
@@ -293,47 +286,8 @@ impl<R: AxisName, S: AxisName> Step<R, S> {
     }
 }
 
-/// The rotation of joint rows at `positions`: `low` holds `[cos | sin]`, `high` `[-sin | cos]` of
-/// each of a head's 64 pairs, the pairs of the stream, row and column axes 8, 28 and 28 of them,
-/// each axis's pair `j` of `d` features turning at `theta^(-2j/d)`. Each phase is FP64, then
-/// rounded to BF16.
-pub fn rotation_tables(positions: &[[f32; 3]], theta: f32) -> (Vec<bf16>, Vec<bf16>) {
-    const HEAD: usize = 128;
-    const HALF: usize = HEAD / 2;
-    let mut frequencies = Vec::with_capacity(HALF);
-    for (axis, dimension) in AXES.iter().enumerate() {
-        for pair in 0..dimension / 2 {
-            let exponent = (2 * pair) as f64 / *dimension as f64;
-            frequencies.push((axis, 1.0 / f64::from(theta).powf(exponent)));
-        }
-    }
-    assert_eq!(frequencies.len(), HALF);
-    let mut low = vec![bf16::from_f32(0.0); positions.len() * HEAD];
-    let mut high = vec![bf16::from_f32(0.0); positions.len() * HEAD];
-    for (row, position) in positions.iter().enumerate() {
-        for (pair, (axis, frequency)) in frequencies.iter().enumerate() {
-            let angle = f64::from(position[*axis]) * frequency;
-            let (cos, sin) = (
-                bf16::from_f32(angle.cos() as f32),
-                bf16::from_f32(angle.sin() as f32),
-            );
-            low[row * HEAD + pair] = cos;
-            low[row * HEAD + HALF + pair] = sin;
-            high[row * HEAD + pair] = bf16::from_f32(-(angle.sin() as f32));
-            high[row * HEAD + HALF + pair] = cos;
-        }
-    }
-    (low, high)
-}
-
 /// Features of a head that the stream, row and column coordinates rotate: `axes_dims_rope`.
 pub const AXES: [usize; 3] = [16, 56, 56];
-
-/// The position of feature `d` of a head once its pairs are split into halves: `2p` to `p`,
-/// `2p + 1` to `64 + p`.
-pub const fn split(d: usize) -> usize {
-    (d % 2) * (flash::Head::SIZE / 2) + d / 2
-}
 
 // # Passes
 
@@ -370,135 +324,6 @@ impl<const N: usize> Modulation<N> {
         source.to_hbm_view(&mut device.tdma, target);
         table
     }
-}
-
-/// Row `index` of `table`, copied.
-fn row(table: &Table, index: usize) -> Vector {
-    Block::<Hidden>::row(table, index)
-}
-
-/// `LayerNorm(x) * (1 + scale) + shift` of every row, the scale and shift rows `at` and `at - 1`
-/// of `table`... in the order each table holds them: `(shift, scale)` at `(at, at + 1)`.
-fn modulate<R: AxisName>(
-    device: &mut Device,
-    step: &Operands,
-    (table, shift, scale): (&Table, usize, usize),
-    rows: &Rows<R>,
-) -> Rows<R> {
-    let shift = row(table, shift);
-    let scale = row(table, scale);
-    let gain = Add.forward(&mut *device, (&scale, &step.ones));
-    LayerNorm::<_, _, EPSILON>::new(&gain, &shift, &step.epsilon).forward(device, rows)
-}
-
-/// `x + gate * branch` of every row, the gate row `gate` of `table`.
-fn gated<R: AxisName, const GATE: usize>(
-    device: &mut Device,
-    table: &Table,
-    (rows, branch): (&Rows<R>, &Rows<R>),
-) -> Rows<R> {
-    let mut output = HbmTensor::new();
-    // One span of whole 64-row strips, planned at compile time as a kernel needs.
-    let plan = const {
-        let strips = R::SIZE / 64;
-        Block::<R>::plan(
-            [(0, strips, GATE), (strips, 0, GATE), (strips, 0, GATE)],
-            64,
-        )
-    };
-    gated::Add.apply_spans::<R, Hidden, m![1], 64>(device, rows, branch, &mut output, table, plan);
-    output
-}
-
-/// `rows` written as rows `at..` of `sequence`.
-fn place<const N: usize, R: AxisName, W: AxisName>(
-    device: &mut Device,
-    rows: &Rows<Span<N, N>, W>,
-    sequence: &mut Rows<R, W>,
-    at: usize,
-) {
-    Span::<N, N>::new().forward(device, (rows, (sequence, at)));
-}
-
-/// The rows `at..` of `sequence`, copied.
-fn take<const N: usize, R: AxisName, W: AxisName>(
-    device: &mut Device,
-    sequence: &Rows<R, W>,
-    at: usize,
-) -> Rows<Span<N, N>, W> {
-    Span::<N, N>::new().forward(device, (sequence, at))
-}
-
-/// The query, key and value rows of one stream: projected, the query and key head-normed.
-fn project<R: AxisName, const ADDED: bool>(
-    device: &mut Device,
-    stream: &Stream<Hbm, ADDED>,
-    rows: &Rows<R>,
-) -> (Rows<R>, Rows<R>, Rows<R>) {
-    let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
-    // One pass of the three projections, each part of a row's outputs leaving for its own rows.
-    rows::Projection::<Hidden, Triple, R, m![1], _>::new(&stream.qkv.weight, &stream.qkv.bias)
-        .forward(&mut *device, (rows, &mut (&mut q, &mut k, &mut v)));
-    let all = Live::<(), R>::all();
-    let q = stream
-        .query_norm
-        .0
-        .forward(&mut *device, all.with(&q))
-        .into_value();
-    let k = stream.key_norm.0.forward(device, all.with(&k)).into_value();
-    (q, k, v)
-}
-
-/// Attention of the joint query, key and value rows: queries and keys rotated, keys and values
-/// packed head-major, every query over every key.
-fn attend(
-    device: &mut Device,
-    step: &Operands,
-    (query, key, value): (&Rows<Sequence>, &Rows<Sequence>, &Rows<Sequence>),
-) -> Rows<Sequence> {
-    let (query, key) = Rotary::<flash::Head, flash::Head, bf16, m![1]>::new()
-        .forward(&mut *device, ((query, key), &step.rotation));
-    let plan = step.keys.read();
-    let all = Live::<(), Sequence>::all();
-    let pack = PackKeys::<KeySpans>::default();
-    let keys: Keys<KeySpans> = pack.forward(&mut *device, (all.with(&key), &plan));
-    let values: Keys<KeySpans> = pack.forward(&mut *device, (all.with(value), &plan));
-    let mut padded: Rows<Queried> = HbmTensor::new();
-    {
-        let target = padded.view_mut().tile::<
-            m![Queried],
-            { Sequence::SIZE },
-            m![Queried = ({ Symbol<Sequence> }) #{!} Queried, Hidden],
-        >(0);
-        // SAFETY: the tile's rows are the padded rows' first rows in order.
-        let target =
-            unsafe { target.reshape::<m![1], m![{ Symbol<Sequence> } #{!} Queried, Hidden]>() };
-        query.view().to_hbm_view(&mut device.tdma, target);
-    }
-    // SAFETY: a row's features are its head pairs, each two heads, in order.
-    let query: flash::Queries<Queried, flash::HeadPairs<Hidden>, m![1]> =
-        unsafe { padded.reshape() };
-    let attended = Attend::default().forward(
-        device,
-        (
-            &query,
-            &keys,
-            &values,
-            (&step.visible, step.keys.flash_key_count()),
-        ),
-    );
-    // SAFETY: the inverse of the query view.
-    let attended: Rows<Queried> = unsafe { attended.reshape() };
-    let source = attended.view().tile::<
-        m![Queried],
-        { Sequence::SIZE },
-        m![Queried = ({ Symbol<Sequence> }) # Queried, Hidden],
-    >(0);
-    // SAFETY: the tile's rows are the joint rows in order; only the row axis is renamed.
-    let source = unsafe { source.reshape::<m![1], m![{ Symbol<Sequence> } # Queried, Hidden]>() };
-    let mut joint: Rows<Sequence> = HbmTensor::new();
-    source.to_hbm_view(&mut device.tdma, joint.view_mut());
-    joint
 }
 
 /// `up`, the tanh-approximated GELU, then `down`.
@@ -652,20 +477,6 @@ impl Embeddings {
     }
 }
 
-/// `[cos | sin]` of `value` turning at `10000^(-j / 128)` for `j < 128`: diffusers' `Timesteps`
-/// with `flip_sin_to_cos` and no frequency shift.
-pub fn sinusoid(value: f32) -> Vec<f32> {
-    let half = Frequencies::SIZE / 2;
-    let angles: Vec<f64> = (0..half)
-        .map(|j| f64::from(value) * (-(10000f64.ln()) * j as f64 / half as f64).exp())
-        .collect();
-    angles
-        .iter()
-        .map(|a| a.cos() as f32)
-        .chain(angles.iter().map(|a| a.sin() as f32))
-        .collect()
-}
-
 /// The text rows, then the image rows: the joint blocks' sequence.
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Join;
@@ -805,47 +616,6 @@ impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Conditioning),
 
 // # Loading
 
-/// The query and key rows of a head, reordered as [`split`] reorders them.
-fn reordered<T: Copy>(values: &[T], width: usize) -> Vec<T> {
-    let head = flash::Head::SIZE;
-    let mut reordered = values.to_vec();
-    for (row, chunk) in values.chunks_exact(width).enumerate() {
-        let (heads, within) = (row / head, row % head);
-        let to = heads * head + split(within);
-        reordered[to * width..][..width].copy_from_slice(chunk);
-    }
-    reordered
-}
-
-/// The tensor at the context's name as FP32, checked against `shape`.
-pub(super) fn read(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-    shape: &[usize],
-) -> Result<Vec<f32>, LoadError> {
-    let (name, view) = context.tensor(source)?;
-    let invalid = |reason: String| LoadError::InvalidData {
-        name: name.clone(),
-        reason,
-    };
-    if view.shape() != shape {
-        return Err(invalid(format!(
-            "shape {:?}, the leaf holds {shape:?}",
-            view.shape()
-        )));
-    }
-    let dtype = view.dtype();
-    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
-        return Err(invalid(format!("stored as {dtype:?}, the leaf holds BF16")));
-    }
-    let mut bytes = vec![0; view.data().len() / dtype.size() * Dtype::F32.size()];
-    crate::load::tensor::convert(&mut bytes, view.data(), dtype, Dtype::F32);
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect())
-}
-
 impl<'a, const ADDED: bool> Load<&'a Checkpoint> for Stream<Hbm, ADDED> {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         let names = if ADDED {
@@ -941,4 +711,234 @@ impl<'a> Load<&'a Checkpoint> for Norm<Hbm> {
             }))
         })
     }
+}
+
+/// Row `index` of `table`, copied.
+fn row(table: &Table, index: usize) -> Vector {
+    Block::<Hidden>::row(table, index)
+}
+
+/// `LayerNorm(x) * (1 + scale) + shift` of every row, the scale and shift rows `at` and `at - 1`
+/// of `table`... in the order each table holds them: `(shift, scale)` at `(at, at + 1)`.
+fn modulate<R: AxisName>(
+    device: &mut Device,
+    step: &Operands,
+    (table, shift, scale): (&Table, usize, usize),
+    rows: &Rows<R>,
+) -> Rows<R> {
+    let shift = row(table, shift);
+    let scale = row(table, scale);
+    let gain = Add.forward(&mut *device, (&scale, &step.ones));
+    LayerNorm::<_, _, EPSILON>::new(&gain, &shift, &step.epsilon).forward(device, rows)
+}
+
+/// `x + gate * branch` of every row, the gate row `gate` of `table`.
+fn gated<R: AxisName, const GATE: usize>(
+    device: &mut Device,
+    table: &Table,
+    (rows, branch): (&Rows<R>, &Rows<R>),
+) -> Rows<R> {
+    let mut output = HbmTensor::new();
+    // One span of whole 64-row strips, planned at compile time as a kernel needs.
+    let plan = const {
+        let strips = R::SIZE / 64;
+        Block::<R>::plan(
+            [(0, strips, GATE), (strips, 0, GATE), (strips, 0, GATE)],
+            64,
+        )
+    };
+    gated::Add.apply_spans::<R, Hidden, m![1], 64>(device, rows, branch, &mut output, table, plan);
+    output
+}
+
+/// `rows` written as rows `at..` of `sequence`.
+fn place<const N: usize, R: AxisName, W: AxisName>(
+    device: &mut Device,
+    rows: &Rows<Span<N, N>, W>,
+    sequence: &mut Rows<R, W>,
+    at: usize,
+) {
+    Span::<N, N>::new().forward(device, (rows, (sequence, at)));
+}
+
+/// The rows `at..` of `sequence`, copied.
+fn take<const N: usize, R: AxisName, W: AxisName>(
+    device: &mut Device,
+    sequence: &Rows<R, W>,
+    at: usize,
+) -> Rows<Span<N, N>, W> {
+    Span::<N, N>::new().forward(device, (sequence, at))
+}
+
+/// The query, key and value rows of one stream: projected, the query and key head-normed.
+fn project<R: AxisName, const ADDED: bool>(
+    device: &mut Device,
+    stream: &Stream<Hbm, ADDED>,
+    rows: &Rows<R>,
+) -> (Rows<R>, Rows<R>, Rows<R>) {
+    let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
+    // One pass of the three projections, each part of a row's outputs leaving for its own rows.
+    rows::Projection::<Hidden, Triple, R, m![1], _>::new(&stream.qkv.weight, &stream.qkv.bias)
+        .forward(&mut *device, (rows, &mut (&mut q, &mut k, &mut v)));
+    let all = Live::<(), R>::all();
+    let q = stream
+        .query_norm
+        .0
+        .forward(&mut *device, all.with(&q))
+        .into_value();
+    let k = stream.key_norm.0.forward(device, all.with(&k)).into_value();
+    (q, k, v)
+}
+
+/// The query and key rows of a head, reordered as [`split`] reorders them.
+fn reordered<T: Copy>(values: &[T], width: usize) -> Vec<T> {
+    let head = flash::Head::SIZE;
+    let mut reordered = values.to_vec();
+    for (row, chunk) in values.chunks_exact(width).enumerate() {
+        let (heads, within) = (row / head, row % head);
+        let to = heads * head + split(within);
+        reordered[to * width..][..width].copy_from_slice(chunk);
+    }
+    reordered
+}
+
+/// `rows` projected by `dense`, its outputs renamed hidden features.
+fn square<R: AxisName>(device: &mut Device, dense: &Square, rows: &Rows<R>) -> Rows<R> {
+    let projected: Rows<R, Projected> = dense.forward(device, rows);
+    // SAFETY: the projected features are the hidden features; only the axis is renamed.
+    unsafe { projected.reshape::<m![1], m![R, Hidden]>() }
+}
+
+/// The rotation of joint rows at `positions`: `low` holds `[cos | sin]`, `high` `[-sin | cos]` of
+/// each of a head's 64 pairs, the pairs of the stream, row and column axes 8, 28 and 28 of them,
+/// each axis's pair `j` of `d` features turning at `theta^(-2j/d)`. Each phase is FP64, then
+/// rounded to BF16.
+pub fn rotation_tables(positions: &[[f32; 3]], theta: f32) -> (Vec<bf16>, Vec<bf16>) {
+    const HEAD: usize = 128;
+    const HALF: usize = HEAD / 2;
+    let mut frequencies = Vec::with_capacity(HALF);
+    for (axis, dimension) in AXES.iter().enumerate() {
+        for pair in 0..dimension / 2 {
+            let exponent = (2 * pair) as f64 / *dimension as f64;
+            frequencies.push((axis, 1.0 / f64::from(theta).powf(exponent)));
+        }
+    }
+    assert_eq!(frequencies.len(), HALF);
+    let mut low = vec![bf16::from_f32(0.0); positions.len() * HEAD];
+    let mut high = vec![bf16::from_f32(0.0); positions.len() * HEAD];
+    for (row, position) in positions.iter().enumerate() {
+        for (pair, (axis, frequency)) in frequencies.iter().enumerate() {
+            let angle = f64::from(position[*axis]) * frequency;
+            let (cos, sin) = (
+                bf16::from_f32(angle.cos() as f32),
+                bf16::from_f32(angle.sin() as f32),
+            );
+            low[row * HEAD + pair] = cos;
+            low[row * HEAD + HALF + pair] = sin;
+            high[row * HEAD + pair] = bf16::from_f32(-(angle.sin() as f32));
+            high[row * HEAD + HALF + pair] = cos;
+        }
+    }
+    (low, high)
+}
+
+/// The position of feature `d` of a head once its pairs are split into halves: `2p` to `p`,
+/// `2p + 1` to `64 + p`.
+pub const fn split(d: usize) -> usize {
+    (d % 2) * (flash::Head::SIZE / 2) + d / 2
+}
+
+/// Attention of the joint query, key and value rows: queries and keys rotated, keys and values
+/// packed head-major, every query over every key.
+fn attend(
+    device: &mut Device,
+    step: &Operands,
+    (query, key, value): (&Rows<Sequence>, &Rows<Sequence>, &Rows<Sequence>),
+) -> Rows<Sequence> {
+    let (query, key) = Rotary::<flash::Head, flash::Head, bf16, m![1]>::new()
+        .forward(&mut *device, ((query, key), &step.rotation));
+    let plan = step.keys.read();
+    let all = Live::<(), Sequence>::all();
+    let pack = PackKeys::<KeySpans>::default();
+    let keys: Keys<KeySpans> = pack.forward(&mut *device, (all.with(&key), &plan));
+    let values: Keys<KeySpans> = pack.forward(&mut *device, (all.with(value), &plan));
+    let mut padded: Rows<Queried> = HbmTensor::new();
+    {
+        let target = padded.view_mut().tile::<
+            m![Queried],
+            { Sequence::SIZE },
+            m![Queried = ({ Symbol<Sequence> }) #{!} Queried, Hidden],
+        >(0);
+        // SAFETY: the tile's rows are the padded rows' first rows in order.
+        let target =
+            unsafe { target.reshape::<m![1], m![{ Symbol<Sequence> } #{!} Queried, Hidden]>() };
+        query.view().to_hbm_view(&mut device.tdma, target);
+    }
+    // SAFETY: a row's features are its head pairs, each two heads, in order.
+    let query: flash::Queries<Queried, flash::HeadPairs<Hidden>, m![1]> =
+        unsafe { padded.reshape() };
+    let attended = Attend::default().forward(
+        device,
+        (
+            &query,
+            &keys,
+            &values,
+            (&step.visible, step.keys.flash_key_count()),
+        ),
+    );
+    // SAFETY: the inverse of the query view.
+    let attended: Rows<Queried> = unsafe { attended.reshape() };
+    let source = attended.view().tile::<
+        m![Queried],
+        { Sequence::SIZE },
+        m![Queried = ({ Symbol<Sequence> }) # Queried, Hidden],
+    >(0);
+    // SAFETY: the tile's rows are the joint rows in order; only the row axis is renamed.
+    let source = unsafe { source.reshape::<m![1], m![{ Symbol<Sequence> } # Queried, Hidden]>() };
+    let mut joint: Rows<Sequence> = HbmTensor::new();
+    source.to_hbm_view(&mut device.tdma, joint.view_mut());
+    joint
+}
+
+/// `[cos | sin]` of `value` turning at `10000^(-j / 128)` for `j < 128`: diffusers' `Timesteps`
+/// with `flip_sin_to_cos` and no frequency shift.
+pub fn sinusoid(value: f32) -> Vec<f32> {
+    let half = Frequencies::SIZE / 2;
+    let angles: Vec<f64> = (0..half)
+        .map(|j| f64::from(value) * (-(10000f64.ln()) * j as f64 / half as f64).exp())
+        .collect();
+    angles
+        .iter()
+        .map(|a| a.cos() as f32)
+        .chain(angles.iter().map(|a| a.sin() as f32))
+        .collect()
+}
+
+/// The tensor at the context's name as FP32, checked against `shape`.
+pub(super) fn read(
+    source: &Checkpoint,
+    context: &mut Context<'_>,
+    shape: &[usize],
+) -> Result<Vec<f32>, LoadError> {
+    let (name, view) = context.tensor(source)?;
+    let invalid = |reason: String| LoadError::InvalidData {
+        name: name.clone(),
+        reason,
+    };
+    if view.shape() != shape {
+        return Err(invalid(format!(
+            "shape {:?}, the leaf holds {shape:?}",
+            view.shape()
+        )));
+    }
+    let dtype = view.dtype();
+    if !matches!(dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16) {
+        return Err(invalid(format!("stored as {dtype:?}, the leaf holds BF16")));
+    }
+    let mut bytes = vec![0; view.data().len() / dtype.size() * Dtype::F32.size()];
+    crate::load::tensor::convert(&mut bytes, view.data(), dtype, Dtype::F32);
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
 }

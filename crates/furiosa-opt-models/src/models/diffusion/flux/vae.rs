@@ -350,59 +350,12 @@ level!(
     Level1024, Rows16, Cols1024, Bordered18, Padded1026
 );
 
-/// The coefficients under `weight`, `[out, in, 3, 3]` as stored, of `outputs` and `inputs`
-/// zero-padded to `O` and `I`, reordered to `[out, tap, in]`; the bias under `bias`, zero-padded.
-pub fn load_conv<I: AxisName, O: AxisName>(
-    from: &Checkpoint,
-    context: &mut Context<'_>,
-    (outputs, inputs): (usize, usize),
-) -> Result<Conv<I, O>, LoadError> {
-    let (width, height) = (I::SIZE, O::SIZE);
-    let w = context.field("weight", "weight", |cx| {
-        read(from, cx, &[outputs, inputs, 3, 3])
-    })?;
-    let mut b = context.field("bias", "bias", |cx| read(from, cx, &[outputs]))?;
-    b.resize(height, 0.0);
-    let mut weight = vec![bf16::from_f32(0.0); height * 9 * width];
-    for o in 0..outputs {
-        for i in 0..inputs {
-            for tap in 0..9 {
-                weight[(o * 9 + tap) * width + i] = bf16::from_f32(w[(o * inputs + i) * 9 + tap]);
-            }
-        }
-    }
-    let weight = context.field("weight", "", |cx| {
-        Load::load(
-            cx,
-            HostTensor::<bf16, m![O, { Symbol<Taps<I>> }]>::from_vec(weight),
-        )
-    })?;
-    let bias = context.field("bias", "", |cx| {
-        Load::load(cx, HostTensor::<f32, m![O]>::from_vec(b))
-    })?;
-    Ok(Conv { weight, bias })
-}
-
-/// The channels a checkpoint stores of an axis: the latents' 16 and the image's three, padded.
-fn stored<C: AxisName>() -> usize {
-    match C::NAME.as_str() {
-        "FluxLatent" => 16,
-        "FluxColors" => 3,
-        _ => C::SIZE,
-    }
-}
-
 impl<'a, I: AxisName, O: AxisName> Load<&'a Checkpoint> for Conv<I, O> {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             load_conv(from, cx, (stored::<O>(), stored::<I>()))
         })
     }
-}
-
-/// A zero-bordered buffer of `C` channels for bands of `B - 2` rows and `P - 2` columns.
-pub fn border<B: AxisName, P: AxisName, C: AxisName>() -> HostTensor<bf16, m![B, P, C]> {
-    HostTensor::from_vec(vec![bf16::from_f32(0.0); B::SIZE * P::SIZE * C::SIZE])
 }
 
 /// The decoder's input convolution: `conv_in`, latents to 512 channels at 128².
@@ -1102,4 +1055,51 @@ impl<'a> Load<&'a Checkpoint> for Decoder {
             })
         })
     }
+}
+
+/// The coefficients under `weight`, `[out, in, 3, 3]` as stored, of `outputs` and `inputs`
+/// zero-padded to `O` and `I`, reordered to `[out, tap, in]`; the bias under `bias`, zero-padded.
+pub fn load_conv<I: AxisName, O: AxisName>(
+    from: &Checkpoint,
+    context: &mut Context<'_>,
+    (outputs, inputs): (usize, usize),
+) -> Result<Conv<I, O>, LoadError> {
+    let (width, height) = (I::SIZE, O::SIZE);
+    let w = context.field("weight", "weight", |cx| {
+        read(from, cx, &[outputs, inputs, 3, 3])
+    })?;
+    let mut b = context.field("bias", "bias", |cx| read(from, cx, &[outputs]))?;
+    b.resize(height, 0.0);
+    let mut weight = vec![bf16::from_f32(0.0); height * 9 * width];
+    for o in 0..outputs {
+        for i in 0..inputs {
+            for tap in 0..9 {
+                weight[(o * 9 + tap) * width + i] = bf16::from_f32(w[(o * inputs + i) * 9 + tap]);
+            }
+        }
+    }
+    let weight = context.field("weight", "", |cx| {
+        Load::load(
+            cx,
+            HostTensor::<bf16, m![O, { Symbol<Taps<I>> }]>::from_vec(weight),
+        )
+    })?;
+    let bias = context.field("bias", "", |cx| {
+        Load::load(cx, HostTensor::<f32, m![O]>::from_vec(b))
+    })?;
+    Ok(Conv { weight, bias })
+}
+
+/// The channels a checkpoint stores of an axis: the latents' 16 and the image's three, padded.
+fn stored<C: AxisName>() -> usize {
+    match C::NAME.as_str() {
+        "FluxLatent" => 16,
+        "FluxColors" => 3,
+        _ => C::SIZE,
+    }
+}
+
+/// A zero-bordered buffer of `C` channels for bands of `B - 2` rows and `P - 2` columns.
+pub fn border<B: AxisName, P: AxisName, C: AxisName>() -> HostTensor<bf16, m![B, P, C]> {
+    HostTensor::from_vec(vec![bf16::from_f32(0.0); B::SIZE * P::SIZE * C::SIZE])
 }
