@@ -33,7 +33,7 @@ use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::Error;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::{Access, Bind, DeviceSend};
+use furiosa_opt_std::runtime::{Access, Bind, DeviceOutput, DeviceSend};
 use std::fmt;
 use std::marker::PhantomData;
 

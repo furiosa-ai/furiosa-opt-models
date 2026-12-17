@@ -647,7 +647,7 @@ where
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (), adapters.down(), tile.with(ready)));
         if let Some(diagnostics) = diagnostics {
-            super::rows::store(device, fed.value(), &mut diagnostics.mlp_output, tile);
+            rows::store::<Z>(device, fed.value(), &mut diagnostics.mlp_output, tile);
         }
         sum.forward(device, (), &mut (), (&attended, &fed))
     }
