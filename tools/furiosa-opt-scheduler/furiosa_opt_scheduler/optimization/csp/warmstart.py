@@ -36,20 +36,28 @@ def add_warmstart_hints(
             model.add_hint(var, val)
 
     pick_tiles: dict[int, int] = {}
+    n_shapes = max(1, len(params.shapes))
     for fid, dom in seq_v.folds.items():
-        best_t = dom[0]
+        fold_ops = [op for op in mv.op_ids if mv.fold_of[op] == fid]
+        best_t, best_cost = dom[0], 10**18
         for t in dom:
-            if all(
-                (row := params.op_costs[raw_by_int[op]].get((t, 0, 0, False))) is not None
+            rows = [params.op_costs[raw_by_int[op]].get((t, 0, 0, False)) for op in fold_ops]
+            if not all(
+                row is not None
                 and all(
                     amt <= mv.resource_limits.get(rid, amt)
                     for sc in row
                     for rid, amt in sc.resource_demands
                 )
-                for op in mv.op_ids
-                if mv.fold_of[op] == fid
+                for row in rows
             ):
-                best_t = t
+                continue
+            cost = max(
+                sum(row[s].duration_ticks for row in rows if row is not None)
+                for s in range(n_shapes)
+            )
+            if cost < best_cost:
+                best_t, best_cost = t, cost
         pick_tiles[fid] = best_t
         if len(dom) > 1:
             hint_once(mv.tile_vars[fid], best_t)

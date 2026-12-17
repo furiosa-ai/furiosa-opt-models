@@ -90,7 +90,8 @@ def lower_derivation(
             tgt_vt = rescale_for_fold(lc.out_layout, f_info, chosen_t)
             cur_vt = deriv.value.values[out_v]
             if (
-                tgt_vt != cur_vt
+                lu != 0
+                and tgt_vt != cur_vt
                 and not isinstance(cur_vt, sc.Dpe)
                 and (err := apply_rule(rw.Relayout(out_v, tgt_vt))) is not None
             ):

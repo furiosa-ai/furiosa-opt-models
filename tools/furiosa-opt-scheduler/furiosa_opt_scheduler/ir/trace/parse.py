@@ -76,7 +76,8 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
 
     task_durs: list[int] = []
     span_bounds: dict[int, list[int]] = {}
-    scoped: dict[tuple[OpId, int], list[int]] = {}
+    scoped_ivs: dict[tuple[OpId, int], list[tuple[int, int]]] = {}
+    scoped_dur: dict[tuple[OpId, int], int] = {}
     clusters: set[int] = set()
     spans: list[Span] = []
     kernel = ""
@@ -133,12 +134,11 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
                     dur_cycles=dur,
                 )
             )
-        if op_id is not None:
+        if op_id is not None and kind != "sync":
             if has_span and begin is not None and end is not None:
-                acc = scoped.setdefault((op_id, cluster), [begin, end, 0])
-                acc[0], acc[1] = min(acc[0], begin), max(acc[1], end)
+                scoped_ivs.setdefault((op_id, cluster), []).append((begin, end))
             elif dur is not None:
-                scoped.setdefault((op_id, cluster), [-1, -1, 0])[2] += dur
+                scoped_dur[(op_id, cluster)] = scoped_dur.get((op_id, cluster), 0) + dur
 
     total_cycles = (
         max(task_durs)
@@ -148,10 +148,25 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
     if total_cycles < 0:
         return Err(TraceError("trace TSV contained no timing spans", "root"))
 
+    def union_len(ivs: list[tuple[int, int]]) -> int:
+        ordered = sorted(ivs)
+        lo, hi = ordered[0]
+        total = 0
+        for b, e in ordered[1:]:
+            if b <= hi:
+                hi = max(hi, e)
+            else:
+                total += hi - lo
+                lo, hi = b, e
+        return total + (hi - lo)
+
     us_per_cycle = 1e6 / clock_hz
     by_op: dict[OpId, int] = {}
-    for (op_id, _), (lo, hi, acc_dur) in scoped.items():
-        by_op[op_id] = max(by_op.get(op_id, 0), (hi - lo) if lo >= 0 else acc_dur)
+    for key in scoped_ivs.keys() | scoped_dur.keys():
+        op_id = key[0]
+        ivs = scoped_ivs.get(key)
+        elapsed = union_len(ivs) if ivs else scoped_dur[key]
+        by_op[op_id] = max(by_op.get(op_id, 0), elapsed)
     windows = tuple(
         WindowSample(op=op_id, elapsed=Duration(by_op[op_id] * us_per_cycle))
         for op_id in sorted(by_op)

@@ -84,7 +84,7 @@ def partition(
         if key in cache:
             return cache[key]
         eff_dl = dl if dl > 0.0 else deadline
-        rem = max(0.05, min(2.5, (eff_dl - time.monotonic()) * share))
+        rem = max(0.05, min(2.0, (eff_dl - time.monotonic()) * share))
         res = solve_nests(source, visa, NestQuery(env, resolved, Duration(rem * 1e6), (), eff_dl))
         if isinstance(res, RegionSolved):
             cache[key] = res
@@ -94,7 +94,7 @@ def partition(
         env: Envelope, depth: int, ct: tuple[tuple[Shape, Duration], ...], node_dl: float
     ) -> PartitionOutcome:
         var_axes = [(i, e) for i, e in enumerate(env.axes) if len(e.span) > 1]
-        if not var_axes or depth <= 0 or time.monotonic() >= node_dl - 0.15:
+        if not var_axes or depth <= 0 or time.monotonic() >= node_dl - 2.5:
             return solve_single(env, 1.0, ct, node_dl)
 
         share = 1.0 / max(5, 3 * len(var_axes))
@@ -191,13 +191,20 @@ def partition(
         then_env = slice_envelope(env, ax_i, range(lo, th + 1))
         else_env = slice_envelope(env, ax_i, range(th + 1, hi + 1))
         now = time.monotonic()
-        half_dl = now + max(0.05, (node_dl - now) * 0.5)
+        rem_total = node_dl - now
+        if rem_total < 4.5:
+            return solve_single(env, 1.0, merged_ct, node_dl)
+        half_dl = now + rem_total * 0.5
         then_res = split_node(then_env, depth - 1, lo_ct, half_dl)
-        if not isinstance(then_res, PartitionSolved):
+        if isinstance(then_res, ModelInvalid):
             return then_res
+        if not isinstance(then_res, PartitionSolved):
+            return solve_single(env, 1.0, merged_ct, node_dl)
         else_res = split_node(else_env, depth - 1, hi_ct, node_dl)
-        if not isinstance(else_res, PartitionSolved):
+        if isinstance(else_res, ModelInvalid):
             return else_res
+        if not isinstance(else_res, PartitionSolved):
+            return solve_single(env, 1.0, merged_ct, node_dl)
 
         match compose_branch(ax_name, th, then_res.schedule, else_res.schedule):
             case Err(viol):

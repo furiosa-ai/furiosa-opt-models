@@ -67,9 +67,13 @@ def eval_schedule_at(
     src_axes = {f.axis for f in collect_folds(ctx.source) if f.tile is not None}
     cur_axes = {f.axis for f in collect_folds(sched) if f.tile is not None}
     for ax in src_axes - cur_axes:
+        low = ax.lower()
+        cur_tiles = [
+            sz for vt in sched.values.values() if not isinstance(vt, sc.Hbm | sc.Opaque)
+            for sym, sz in vt.axis_sizes().items() if sym == ax or low in sym.lower()
+        ]  # fmt: skip
         orig_tiles = [f.tile for f in collect_folds(ctx.source) if f.axis == ax and f.tile]
-        max_t = max(orig_tiles, default=1)
-        if bounds.get(ax, 1) > max_t:
+        if bounds.get(ax, 1) > (min(cur_tiles) if cur_tiles else max(orig_tiles, default=1)):
             ctx.memo[key] = math.inf
             return math.inf
     for vt in sched.values.values():

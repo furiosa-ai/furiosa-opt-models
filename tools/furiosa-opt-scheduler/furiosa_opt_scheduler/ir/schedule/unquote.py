@@ -89,7 +89,6 @@ class RustEmitter:
             for sym, szs in sorted(sym_sizes.items())
             if len(szs) > 1
             for sz in sorted(szs)
-            if sz != min(szs)
         }
         typing = InputTyping.of(schedule, val_alias, rescaled)
         return cls(
