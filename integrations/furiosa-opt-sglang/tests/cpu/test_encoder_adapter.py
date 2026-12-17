@@ -139,6 +139,61 @@ def test_video_processor_batch_preserves_each_video_and_frame(processor: Process
     assert result.token_counts == [3, 4]
 
 
+@pytest.mark.parametrize("frame_counts", [(32,), (2, 3)])
+def test_flattened_video_frames_preserve_item_boundaries_and_padding(
+    processor: Processor, frame_counts: tuple[int, ...]
+) -> None:
+    """Transformers' concatenated frames retain each video's rows, positions and valid count."""
+    frames, patches, width = sum(frame_counts), 70, 3
+    features = torch.arange(frames * patches * width).reshape(frames, patches, width)
+    positions = torch.stack(
+        (torch.zeros(frames, patches, dtype=torch.long), torch.arange(patches).expand(frames, -1)),
+        dim=-1,
+    )
+    positions[:, -1] = -1
+    processor.outputs[Modality.VIDEO] = {
+        "pixel_values_videos": features,
+        "video_position_ids": positions,
+        "num_frames_per_video": torch.tensor(frame_counts),
+    }
+
+    result = preprocess(processor, Modality.VIDEO)
+
+    items = get_encoder_preprocessed_items(result.mm_inputs)
+    assert items is not None
+    assert len(items) == len(frame_counts)
+    start = 0
+    for item, count in zip(items, frame_counts, strict=True):
+        expected_rows = features[start : start + count].reshape(-1, width)
+        expected_positions = positions[start : start + count].reshape(-1, 2)
+        assert torch.equal(item.feature, expected_rows)
+        assert torch.equal(item.video_position_ids, expected_positions)
+        rows, xy = _vision_rows(item.feature, item.video_position_ids, width)
+        valid = (expected_positions != -1).any(dim=-1)
+        assert torch.equal(rows, expected_rows[valid])
+        assert torch.equal(xy, expected_positions[valid])
+        start += count
+    assert result.mm_inputs["video_grid_thw"].tolist() == [
+        [count, 1, patches] for count in frame_counts
+    ]
+    assert result.grid_thw.tolist() == [[1, 1, count * (patches - 1)] for count in frame_counts]
+    assert result.token_counts == [count * (patches - 1) for count in frame_counts]
+
+
+@pytest.mark.parametrize("counts", [None, [], [0, 4], [-1, 5], [3], [[2, 2]], [1.5, 2.5], [True]])
+def test_flattened_video_rejects_invalid_frame_partitions(
+    processor: Processor, counts: object
+) -> None:
+    processor.outputs[Modality.VIDEO] = {
+        "pixel_values_videos": torch.zeros(4, 2, 3),
+        "video_position_ids": torch.zeros(4, 2, 2),
+    }
+    if counts is not None:
+        processor.outputs[Modality.VIDEO]["num_frames_per_video"] = counts
+    with pytest.raises(ValueError, match="num_frames_per_video"):
+        preprocess(processor, Modality.VIDEO)
+
+
 @pytest.mark.parametrize("mask_name", ["feature_attention_mask", "input_features_mask"])
 def test_audio_masks_trim_token_counts(processor: Processor, mask_name: str) -> None:
     """Gemma 4 audio uses batched features, a valid-frame mask, and raw lengths."""

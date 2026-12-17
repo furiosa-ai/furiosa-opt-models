@@ -147,31 +147,49 @@ def _visual_result(
 
 
 def _video_result(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
-    """Use Gemma's processor video axis to restore one EPD item per video."""
+    """Restore one EPD item per video from Gemma's frame counts or explicit video axis."""
     from sglang.srt.managers.schedule_batch import MultimodalDataItem
 
     features = _processor_tensor(inputs, "pixel_values_videos")
     positions = _processor_tensor(inputs, "video_position_ids")
     # EPD checks grid/token counts, but cannot verify processor frames align with position IDs.
     if (
-        features.ndim != 4
-        or positions.ndim != 4
+        features.ndim not in (3, 4)
+        or positions.ndim != features.ndim
         or positions.shape[-1] != POSITION_COMPONENTS
-        or features.shape[:3] != positions.shape[:3]
+        or features.shape[:-1] != positions.shape[:-1]
     ):
         raise ValueError(
             "video processor must return matching "
-            f"[videos, frames, patches, width] and "
-            f"[videos, frames, patches, {POSITION_COMPONENTS}] tensors; got "
+            f"[frames, patches, width] and [frames, patches, {POSITION_COMPONENTS}] tensors "
+            "or those layouts with a leading videos axis; got "
             f"{tuple(features.shape)} and {tuple(positions.shape)}"
         )
+
+    if features.ndim == 3:
+        # Transformers concatenates videos along frames, including unequal video lengths.
+        if "num_frames_per_video" not in inputs:
+            raise ValueError("flattened video frames require num_frames_per_video")
+        counts = _processor_tensor(inputs, "num_frames_per_video")
+        if (
+            counts.ndim != 1
+            or counts.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+            or counts.numel() == 0
+            or bool((counts <= 0).any())
+            or int(counts.sum()) != features.shape[0]
+        ):
+            raise ValueError("num_frames_per_video must partition every frame into nonempty videos")
+        sizes = cast(list[int], counts.tolist())
+        videos = zip(features.split(sizes), positions.split(sizes), strict=True)
+    else:
+        videos = zip(features, positions, strict=True)
 
     items = []
     grids = []
     token_counts = []
-    frame_count = features.shape[1]
-    patch_count = features.shape[2]
-    for video, video_positions in zip(features, positions, strict=True):
+    patch_count = features.shape[-2]
+    for video, video_positions in videos:
+        frame_count = video.shape[0]
         rows = video.reshape(-1, features.shape[-1]).contiguous()
         xy = video_positions.reshape(-1, POSITION_COMPONENTS).contiguous()
         grid = torch.tensor([[frame_count, 1, patch_count]], dtype=torch.long)
