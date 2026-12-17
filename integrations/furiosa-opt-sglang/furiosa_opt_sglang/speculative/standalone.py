@@ -62,10 +62,10 @@ class Draft:
         try:
             loads = engine.LoadOptions().chips(target.model.chips)
             loads.parse(checkpoint.mapped())
+            # The draft shares the target's chips, whose memory the target's token pool then sizes.
+            draft = Decoder.load(checkpoint, loads, target.device, config.vocab_size)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
-        # The draft shares the target's chips, whose memory the target's token pool then sizes.
-        draft = Decoder.load(checkpoint, loads, target.device, config.vocab_size)
         if not (
             draft.model is not None
             and draft.model.output == engine.decoder.Output.TOKENS

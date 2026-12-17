@@ -246,8 +246,8 @@ vllm serve Qwen/Qwen3-0.6B --quantization fp8_per_tensor
 The load stores each decoder projection's weight as E4M3 codes with FP32 scales, as vLLM's method computes them: one scale per projection, shared by the projections vLLM fuses into one matrix (a layer's query, key and value; its gate and up), the largest magnitude over 448.
 Each projection restores the codes to BF16 before its product, so the activations stay in BF16, as vLLM computes this method without an FP8 matrix unit; the embedding and the vocabulary head stay in BF16.
 Startup refuses Qwen3-8B, whose packed query, key and value projection has no FP8 form, before downloading its weights.
-Startup also refuses the other methods, which quantize the activations too (`fp8_per_channel`, `fp8_per_block`) or use other formats (MX, NVFP4), and `--quantization` on a quantized checkpoint.
-SGLang refuses `--quantization` for a BF16 checkpoint at startup.
+Startup also refuses the other methods, which quantize the activations too (`fp8_per_channel`, `fp8_per_block`) or use other formats (MX, NVFP4), and a `--quantization` other than a quantized checkpoint's own method.
+SGLang refuses `--quantization` at startup and loads a quantized checkpoint as stored without it.
 
 ## Serve long contexts
 
@@ -409,7 +409,7 @@ Why each feature is not served yet:
 - **Multimodal inputs**: no served checkpoint answers about images, video or audio; Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but the engine serves no language model of it.
 - **Speculative methods other than ngram, suffix and draft model** (vLLM) or NGRAM and STANDALONE (SGLang).
 - **FP8 KV cache**: every served model caches keys and values in BF16.
-- **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.
+- **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and SGLang's `fp8` quantizes the activations or keeps channel scales, neither of which the engine's per-tensor weight-only load computes.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
 - **Disaggregated prefill, KV connectors and a disaggregated encoder**: no cache row moves to another instance, and of a disaggregated encoder only the [encoder-only instance](#embed-media-on-an-encoder-only-instance) runs.

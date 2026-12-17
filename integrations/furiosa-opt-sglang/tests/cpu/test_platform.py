@@ -1,5 +1,6 @@
 """The plugin rejects unsupported server options before a scheduler loads the model."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -373,3 +374,106 @@ def test_refuses_extension(tmp_path: Path) -> None:
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
         engine.LoadOptions().parse(engine.Checkpoint(tmp_path, config=config))
+
+
+AWQ = {"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128}}
+MODELOPT = '{"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "FP8"}}'
+
+
+@pytest.fixture
+def stored(tmp_path: Path) -> Path:
+    """Qwen3-0.6B's config alone, which declares no quantization."""
+    AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    ).save_pretrained(tmp_path)
+    return tmp_path
+
+
+def test_refuses_a_quantization_the_engine_does_not_serve(stored: Path) -> None:
+    """Startup refuses a checkpoint quantized only by its hf_quant_config.json rather than load it
+    as BF16."""
+    (stored / "hf_quant_config.json").write_text(MODELOPT)
+    arguments = prepare_server_args(["--model-path", str(stored)])
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "model_path"
+
+
+@pytest.mark.parametrize(
+    ("quantization", "declared", "reason"),
+    [
+        ("fp8", {}, "fp8 is not the draft checkpoint's own quantization, BF16"),
+        ("fp8", AWQ, "fp8 is not the draft checkpoint's own quantization, awq"),
+    ],
+    ids=["bf16", "awq"],
+)
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_refuses_a_draft_quantization_other_than_its_own(
+    quantization: str, declared: dict[str, object], reason: str, stored: Path
+) -> None:
+    """A draft quantization the operator names is refused by both names unless it is the draft
+    checkpoint's own, before a draft weight downloads."""
+    path = stored / "config.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | declared))
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            str(stored),
+            "--speculative-draft-model-quantization",
+            quantization,
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "speculative_draft_model_quantization"
+    assert reason in error.value.requirement
+
+
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_refuses_a_draft_the_engine_does_not_serve(stored: Path) -> None:
+    """Startup refuses a draft quantized only by its hf_quant_config.json, before a draft weight
+    downloads."""
+    (stored / "hf_quant_config.json").write_text(MODELOPT)
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            str(stored),
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "speculative_draft_model_path"
+
+
+@pytest.mark.parametrize(
+    "quantization", [(), ("--speculative-draft-model-quantization", "unquant")]
+)
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_accepts_a_stored_draft(quantization: tuple[str, ...], stored: Path) -> None:
+    """A BF16 draft loads as stored, unset or with `unquant`."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            str(stored),
+            *quantization,
+        ]
+    )
+    arguments.resolve_once()

@@ -461,7 +461,7 @@ def test_speculative_parity(
     [
         pytest.param(
             DEFAULT,
-            "mistralai/Mistral-7B-v0.1",
+            "mistralai/Mistral-7B-v0.3",
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),

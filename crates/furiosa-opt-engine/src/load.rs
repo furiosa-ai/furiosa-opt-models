@@ -230,6 +230,11 @@ impl LoadOptions {
             });
         }
         let (architecture, implementations) = Implementation::listed(&names)?;
+        // The encoder reads no weight the language model's quantization covers.
+        let declaration = match checkpoint.part() {
+            Part::Encoder => None,
+            Part::Whole => checkpoint.declaration()?,
+        };
         let implementation = Implementation::choose(architecture, implementations, checkpoint)?;
         let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
             name: name.into(),
@@ -266,11 +271,7 @@ impl LoadOptions {
             part: checkpoint.part(),
             // Packed NVFP4 codes occupy U8 containers (two E2M1 values a byte); this
             // safetensors version has no FP4 dtype. Other quantized lines hold E4M3.
-            precision: match (
-                checkpoint.part(),
-                checkpoint.declaration(),
-                checkpoint.quantization(),
-            ) {
+            precision: match (checkpoint.part(), declaration, checkpoint.quantization()) {
                 (Part::Encoder, ..) | (Part::Whole, None, None) => Dtype::BF16,
                 (_, Some(declared), _)
                     if declared

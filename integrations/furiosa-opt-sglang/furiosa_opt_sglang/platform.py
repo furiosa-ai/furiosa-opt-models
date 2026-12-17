@@ -22,7 +22,6 @@ from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
 if TYPE_CHECKING:
-    from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
@@ -221,6 +220,7 @@ class Standalone(Speculation):
     )
     speculative_draft_model_path: str
     speculative_draft_model_revision: str | None
+    speculative_draft_model_quantization: str | None
 
 
 class Speculations(
@@ -314,7 +314,8 @@ class Platform(SRTPlatform):
         raw = requested(server_args)
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
-        speculative = Speculations.parse(server_args) is not None
+        speculation = Speculations.parse(server_args)
+        speculative = speculation is not None
         # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
         # Each data-parallel replica's first chip then lies that many chips past the last one's.
@@ -330,19 +331,20 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
-        from furiosa_opt_sglang.checkpoint import configured
-        from furiosa_opt_sglang.load import options
+        from furiosa_opt_sglang.load import options, verify_checkpoint, verify_draft
 
-        overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
         try:
-            options(
+            loads = options(
                 model_config,
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
-            ).parse(configured(server_args.model_path, server_args.revision, overrides))
+            )
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
+        verify_checkpoint(model_config, loads, "model_path")
+        if isinstance(speculation, Standalone):
+            verify_draft(speculation, tensor, trust_remote_code=server_args.trust_remote_code)
         # SGLang leaves the checkpoint's Transformers config untyped.
         hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type
