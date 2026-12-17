@@ -14,8 +14,8 @@ use super::transformer::read;
 use crate::Op;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::{Affine, rows};
-use crate::ops::normalization::{ChannelAffine, Softmax};
-use crate::ops::pointwise::activation::{InverseRoot, Silu};
+use crate::ops::normalization::Softmax;
+use crate::ops::pointwise::activation::InverseRoot;
 use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::pointwise::subtract::Subtract;
@@ -167,6 +167,9 @@ pub struct Conv<I: AxisName, O: AxisName> {
     pub bias: HbmTensor<f32, m![1], m![O]>,
 }
 
+/// A band's channels, each one's pixels in order.
+pub type ChannelMajor<C> = HbmTensor<bf16, m![1], m![C, Pixels]>;
+
 /// A level's band geometry: its band rows, its columns, and both with their borders.
 pub trait Level {
     type Rows: AxisName;
@@ -272,9 +275,11 @@ macro_rules! level {
                 }
                 // SAFETY: the columns are every pixel's taps in order; only the axes are regrouped.
                 let columns: Flat<Taps<I>> = unsafe { columns.reshape() };
-                let mut out: Flat<O> = HbmTensor::new();
-                rows::Projection::new(&conv.weight, &conv.bias).forward(&mut *device, (&columns, &mut out));
-                out
+                // The channels as rows and the pixels as outputs: a row block's fixed cost is paid
+                // per output channel block rather than per 256 pixels.
+                let mut channels: ChannelMajor<O> = HbmTensor::new();
+                rows::Projection::new(&columns, &()).forward(&mut *device, (&conv.weight, &mut channels));
+                pixel_rows(device, &channels, &conv.bias)
             }
         }
 
@@ -499,12 +504,7 @@ impl<B: AxisName, C: AxisName> GroupNorm<B, C> {
         (scale, shift): (&HbmTensor<f32, m![1], m![C]>, &HbmTensor<f32, m![1], m![C]>),
         band: &Flat<C>,
     ) -> Flat<C> {
-        let normed = ChannelAffine { scale, shift }.forward(&mut *device, band);
-        if ACTIVE {
-            Silu.forward(device, &normed)
-        } else {
-            normed
-        }
+        normalized::<C, ACTIVE>(device, (scale, shift), band)
     }
 }
 
@@ -594,6 +594,15 @@ pub struct Pointwise<I: AxisName, O: AxisName>(
     pub Affine<HbmTensor<bf16, m![1], m![O, I]>, HbmTensor<f32, m![1], m![O]>>,
 );
 
+impl<I: AxisName, O: AxisName> Pointwise<I, O> {
+    /// The projection of every pixel of `band`, the channels as rows as in [`Conv`].
+    pub fn project(&self, device: &mut Device, band: &Flat<I>) -> Flat<O> {
+        let mut channels: ChannelMajor<O> = HbmTensor::new();
+        rows::Projection::new(band, &()).forward(&mut *device, (&self.0.weight, &mut channels));
+        pixel_rows(device, &channels, &self.0.bias)
+    }
+}
+
 impl<'a, I: AxisName, O: AxisName> Load<&'a Checkpoint> for Pointwise<I, O> {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -664,7 +673,7 @@ impl<C: AxisName> Shortcut<C, C> for Same {
 
 impl<I: AxisName, O: AxisName> Shortcut<I, O> for Pointwise<I, O> {
     fn shortcut(&self, device: &mut Device, band: &Flat<I>) -> Option<Flat<O>> {
-        Some(self.0.forward(device, band))
+        Some(self.project(device, band))
     }
 }
 
@@ -752,7 +761,7 @@ impl<'b, I: AxisName, O: AxisName> crate::Module<(&'b Flat<I>, &'b Flat<O>), (),
         _: &mut (),
         (input, convolved): (&'b Flat<I>, &'b Flat<O>),
     ) -> Flat<O> {
-        let residual: Flat<O> = Op::forward(&self.0, &mut *device, input);
+        let residual = self.project(&mut *device, input);
         Op::forward(&Add, device, (&residual, convolved))
     }
 }
@@ -1102,4 +1111,111 @@ fn stored<C: AxisName>() -> usize {
 /// A zero-bordered buffer of `C` channels for bands of `B - 2` rows and `P - 2` columns.
 pub fn border<B: AxisName, P: AxisName, C: AxisName>() -> HostTensor<bf16, m![B, P, C]> {
     HostTensor::from_vec(vec![bf16::from_f32(0.0); B::SIZE * P::SIZE * C::SIZE])
+}
+
+/// Every pixel of `band` as `x * scale + shift`, then through SiLU when `ACTIVE`, FP32 inside.
+///
+/// - Each slice holds 32 whole pixels and both vectors, so one pass reads and writes the band once.
+fn normalized<C: AxisName, const ACTIVE: bool>(
+    device: &mut Device,
+    (scale, shift): (&HbmTensor<f32, m![1], m![C]>, &HbmTensor<f32, m![1], m![C]>),
+    band: &Flat<C>,
+) -> Flat<C> {
+    type Vector<C> = DmTensor<f32, m![1], m![Pixels / 8192], m![Pixels % 8192 / 32], m![C]>;
+    type Rows<C> =
+        DmTensor<bf16, m![1], m![Pixels / 8192], m![Pixels % 8192 / 32], m![Pixels % 32, C]>;
+    let vrf = |device: &mut Device, vector: &HbmTensor<f32, m![1], m![C]>| {
+        let in_dm: Vector<C> = vector.view().to_dm(&mut device.tdma);
+        device
+            .sub
+            .begin(in_dm.view())
+            .fetch::<m![C / 8], m![C % 8]>()
+            .collect::<m![C / 8], m![C % 8]>()
+            .to_vrf::<m![C]>()
+    };
+    let (scale, shift) = (vrf(device, scale), vrf(device, shift));
+    let in_dm: Rows<C> = band.to_dm(&mut device.tdma);
+    let mut out_dm: Rows<C> = DmTensor::new();
+    let stream = device
+        .main
+        .begin(in_dm.view())
+        .fetch::<m![Pixels % 32, C / 8], m![C % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Pixels % 32, C / 8], m![C % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Pixels % 32, C / 8, C % 8 / 4 % 2], m![C % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale)
+        .vector_fp_binary(FpBinaryOp::AddF, &shift);
+    if ACTIVE {
+        stream
+            .vector_stash()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary_with_mode(
+                FpBinaryOp::MulF(FpMulAlu::Mul1),
+                BinaryArgMode::Mode10,
+                Stash,
+            )
+            .vector_widen_concat::<m![Pixels % 32, C / 8], m![C % 8]>()
+            .vector_final()
+            .cast::<bf16, m![C % 8 # 16]>()
+            .commit_trim::<m![C % 8]>()
+            .commit_view(out_dm.view_mut());
+    } else {
+        stream
+            .vector_widen_concat::<m![Pixels % 32, C / 8], m![C % 8]>()
+            .vector_final()
+            .cast::<bf16, m![C % 8 # 16]>()
+            .commit_trim::<m![C % 8]>()
+            .commit_view(out_dm.view_mut());
+    }
+    out_dm.to_hbm(&mut device.tdma)
+}
+
+/// `channels` as pixel rows with `bias` added to every channel's values, FP32 inside.
+///
+/// - Each slice transposes 32 consecutive pixels of every channel, four channels by eight pixels a
+///   transpose-engine block.
+pub fn pixel_rows<C: AxisName>(
+    device: &mut Device,
+    channels: &ChannelMajor<C>,
+    bias: &HbmTensor<f32, m![1], m![C]>,
+) -> Flat<C> {
+    let bias_dm: DmTensor<f32, m![1], m![Pixels / 8192], m![Pixels % 8192 / 32], m![C]> =
+        bias.view().to_dm(&mut device.tdma);
+    let bias = device
+        .sub
+        .begin(bias_dm.view())
+        .fetch::<m![C / 8], m![C % 8]>()
+        .collect::<m![C / 8], m![C % 8]>()
+        .to_vrf::<m![C]>();
+    let in_dm: DmTensor<
+        bf16,
+        m![1],
+        m![Pixels / 8192],
+        m![Pixels % 8192 / 32],
+        m![C, Pixels % 32],
+    > = channels.to_dm(&mut device.tdma);
+    let mut out_dm: DmTensor<
+        bf16,
+        m![1],
+        m![Pixels / 8192],
+        m![Pixels % 8192 / 32],
+        m![Pixels % 32, C],
+    > = DmTensor::new();
+    device
+        .main
+        .begin(in_dm.view())
+        .fetch::<m![Pixels % 32 / 8, C], m![Pixels % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Pixels % 32 / 8, C], m![Pixels % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, &bias)
+        .vector_final()
+        .cast::<bf16, m![Pixels % 8 # 16]>()
+        .transpose::<m![Pixels % 32 / 8, C / 4, Pixels % 8], m![C % 4 # 16]>()
+        .commit_trim::<m![C % 4]>()
+        .commit_view(out_dm.view_mut());
+    out_dm.to_hbm(&mut device.tdma)
 }

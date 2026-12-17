@@ -76,6 +76,22 @@ fn relative(got: &[f32], expected: &[f32], width: usize) -> (f64, f64) {
     (whole, worst)
 }
 
+/// A Chrome trace of the device's kernels written to `path` while the guard lives.
+fn trace(
+    path: &std::ffi::OsStr,
+) -> (
+    tracing::subscriber::DefaultGuard,
+    tracing_chrometrace::Trace<std::fs::File>,
+) {
+    use tracing_subscriber::prelude::*;
+    let (layer, trace) =
+        tracing_chrometrace::ChromeLayer::with_writer(std::fs::File::create(path).unwrap());
+    (
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
+        trace,
+    )
+}
+
 fn device() -> Device {
     furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 })
 }
@@ -385,6 +401,8 @@ macro_rules! upsample {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "needs FURIOSA_FLUX_CHECKPOINT and FURIOSA_FLUX_REFERENCES"]
 async fn decoder_matches_diffusers() {
+    // Functions pick their profile when they load, so the trace starts before the first launch.
+    let _trace = std::env::var_os("FURIOSA_FLUX_TRACE").map(|path| trace(&path));
     let mut device = device();
     let decoder: Decoder = under("decoder.").load(&mut device).unwrap();
     let stored = recorded("latents");
@@ -514,4 +532,158 @@ async fn decoder_matches_diffusers() {
     let error = relative(&image, &recorded("image"), 3);
     eprintln!("image: {error:?}, mid block {mid:?}, up blocks {rest:?}");
     assert!(error.0 < 0.03, "{error:?}");
+}
+
+/// The VAE's row projections over one band, timed alone.
+mod timing {
+    use super::*;
+    use furiosa_opt_models::Op;
+    use furiosa_opt_models::models::diffusion::flux::vae::{ChannelMajor, Taps, pixel_rows};
+    use furiosa_opt_models::ops::linear::Affine;
+
+    axes![Quarter = 4096];
+
+    const REPEATS: usize = 8;
+
+    type Dense<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, HbmTensor<f32, m![1], m![O]>>;
+
+    #[device(chip = 1)]
+    fn project<R: AxisName, I: AxisName, O: AxisName>(
+        device: &mut Device,
+        dense: &Dense<I, O>,
+        rows: &HbmTensor<bf16, m![1], m![R, I]>,
+    ) -> HbmTensor<bf16, m![1], m![R, O]> {
+        dense.forward(device, rows)
+    }
+
+    async fn time<R: AxisName, I: AxisName, O: AxisName>(device: &mut Device) {
+        let dense: Dense<I, O> = Affine::new(
+            HostTensor::<bf16, m![O, I]>::from_vec(vec![bf16::from_f32(0.01); O::SIZE * I::SIZE])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            HostTensor::<f32, m![O]>::from_vec(vec![0.0; O::SIZE])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        );
+        let rows: HbmTensor<bf16, m![1], m![R, I]> =
+            HostTensor::<bf16, m![R, I]>::from_vec(vec![bf16::from_f32(0.5); R::SIZE * I::SIZE])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let mut outs = Vec::new();
+            for _ in 0..REPEATS {
+                outs.push(
+                    launch(project, (&mut *device, &dense, &rows))
+                        .await
+                        .unwrap(),
+                );
+            }
+            device.synchronize().await.unwrap();
+            best = best.min(started.elapsed());
+        }
+        let each = best / REPEATS as u32;
+        let flops = 2.0 * (R::SIZE * I::SIZE * O::SIZE) as f64;
+        eprintln!(
+            "{} rows, {} -> {}: {each:?} each, {:.1} TFLOPS",
+            R::SIZE,
+            I::SIZE,
+            O::SIZE,
+            flops / each.as_secs_f64() / 1e12
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "timing only"]
+    async fn projections() {
+        let mut device = device();
+        time::<Pixels, Half, Narrow>(&mut device).await;
+        time::<Pixels, Taps<Narrow>, Narrow>(&mut device).await;
+        time::<Pixels, Taps<Wide>, Wide>(&mut device).await;
+        time::<Quarter, Half, Narrow>(&mut device).await;
+        // Swapped: the output channels are the rows and the band's pixels the weight.
+        time::<Narrow, Taps<Narrow>, Pixels>(&mut device).await;
+        time::<Half, Taps<Half>, Pixels>(&mut device).await;
+        time::<Wide, Taps<Wide>, Pixels>(&mut device).await;
+    }
+
+    /// One small projection under an instruction-level trace (`FURIOSA_OPT_PROFILE=trace`).
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "timing only"]
+    async fn traced_projection() {
+        let _trace = std::env::var_os("FURIOSA_FLUX_TRACE").map(|path| super::trace(&path));
+        let mut device = device();
+        time::<Quarter, Half, Narrow>(&mut device).await;
+    }
+
+    /// [`pixel_rows`] of one band, launched alone.
+    #[device(chip = 1)]
+    fn transpose(
+        device: &mut Device,
+        input: &ChannelMajor<Narrow>,
+        bias: &HbmTensor<f32, m![1], m![Narrow]>,
+    ) -> Flat<Narrow> {
+        pixel_rows(device, input, bias)
+    }
+
+    /// A band's channel-major values as pixel rows plus their channel's bias, timed alone.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "timing only"]
+    async fn transposes() {
+        let mut device = device();
+        let values: Vec<bf16> = (0..Narrow::SIZE * Pixels::SIZE)
+            .map(|i| bf16::from_f32((i % 251) as f32))
+            .collect();
+        let input: HbmTensor<bf16, m![1], m![Narrow, Pixels]> =
+            HostTensor::<bf16, m![Narrow, Pixels]>::from_vec(values.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let biases: Vec<f32> = (0..Narrow::SIZE).map(|c| c as f32 * 0.5).collect();
+        let bias: HbmTensor<f32, m![1], m![Narrow]> =
+            HostTensor::<f32, m![Narrow]>::from_vec(biases.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let mut best = std::time::Duration::MAX;
+        let mut last = None;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let mut outs = Vec::new();
+            for _ in 0..REPEATS {
+                outs.push(
+                    launch(transpose, (&mut device, &input, &bias))
+                        .await
+                        .unwrap(),
+                );
+            }
+            device.synchronize().await.unwrap();
+            best = best.min(started.elapsed());
+            last = outs.pop();
+        }
+        let out = last
+            .unwrap()
+            .to_host::<m![Pixels, Narrow]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for pixel in [0, 1, 777, Pixels::SIZE - 1] {
+            for channel in [0, 5, Narrow::SIZE - 1] {
+                assert_eq!(
+                    out[pixel * Narrow::SIZE + channel],
+                    bf16::from_f32(
+                        values[channel * Pixels::SIZE + pixel].to_f32() + biases[channel]
+                    )
+                );
+            }
+        }
+        eprintln!(
+            "pixel rows of 128 x 16384: {:?} each",
+            best / REPEATS as u32
+        );
+    }
 }
