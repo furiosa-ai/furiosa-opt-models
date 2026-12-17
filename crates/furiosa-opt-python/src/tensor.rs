@@ -1030,44 +1030,6 @@ impl HbmTensor {
             .collect();
         Ok((self.shape.clone(), values))
     }
-
-    /// Copy a two-dimensional F32 tensor into an aligned Rust vector without materializing a Python array.
-    pub(crate) fn to_host_f32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<f32>), Error> {
-        if self.dtype != Dtype::F32 || self.shape.len() != 2 {
-            return Err(PyValueError::new_err("expected a two-dimensional float32 tensor").into());
-        }
-        let elements = self
-            .shape
-            .iter()
-            .try_fold(1_usize, |count, &axis| count.checked_mul(axis))
-            .ok_or_else(|| PyValueError::new_err("tensor shape overflows address space"))?;
-        let bytes = elements
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| PyValueError::new_err("tensor size overflows address space"))?;
-        let source = self.buffer.alias(..)?;
-        if source.size() != bytes {
-            return Err(PyValueError::new_err("tensor shape does not match its storage").into());
-        }
-        let mut values = vec![0.0_f32; elements];
-        if bytes != 0 {
-            // SAFETY: `values` is aligned storage for exactly `elements` F32 values; its byte
-            // representation is writable as u8, and the device copy writes exactly `bytes` bytes.
-            let output =
-                unsafe { slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), bytes) };
-            Context::transfer(&self.context, py, async move |device| {
-                source
-                    .slice(0, ..)?
-                    .to_host(&mut device.pdma)
-                    .output(output)
-                    .await
-            })?;
-        }
-        #[cfg(target_endian = "big")]
-        for value in &mut values {
-            *value = f32::from_bits(value.to_bits().swap_bytes());
-        }
-        Ok((self.shape.clone(), values))
-    }
 }
 
 /// A tensor element type, which Python names as PyTorch names its dtypes.

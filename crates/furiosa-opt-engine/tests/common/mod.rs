@@ -23,7 +23,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_engine::decoder::{HbmTensor, Keep, Request};
 use furiosa_opt_engine::{Checkpoint, LoadError, LoadOptions};
 use furiosa_opt_models::models::Family;
-use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, m};
+use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, HostBufferSlice, m};
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as

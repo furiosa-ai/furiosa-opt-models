@@ -58,12 +58,6 @@ impl From<std::io::Error> for CompletionError {
 struct Waiters(Mutex<Vec<Waker>>);
 
 impl Completion {
-    /// A terminal failure to join with work accepted before a later submission was refused.
-    pub(crate) fn failed(error: impl Into<CompletionError>) -> Self {
-        let error = error.into();
-        Self::from_future(async move { Err(error) })
-    }
-
     /// Track accepted work. Dropping a waiter does not cancel the submitted device work.
     pub fn new(
         work: impl Future<Output = Result<(), furiosa_opt_std::Error>> + Send + 'static,

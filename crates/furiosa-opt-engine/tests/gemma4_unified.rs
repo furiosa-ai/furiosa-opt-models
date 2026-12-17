@@ -78,7 +78,7 @@ async fn values(device: &mut Device, tensor: &HbmTensor, rows: usize) -> Vec<f32
 fn gemma4_unified_encoder_preserves_image_frame_and_audio_order() {
     let checkpoint = common::hub_checkpoint(REPOSITORY, REVISION, &["*.json", "*.safetensors"]);
     let mut device = device();
-    let furiosa_opt_engine::Model::Encoder(encoder) = LoadOptions::new()
+    let furiosa_opt_engine::registry::Model::Encoder(encoder) = LoadOptions::new()
         .encoder()
         .load(&mut device, &checkpoint)
         .unwrap()

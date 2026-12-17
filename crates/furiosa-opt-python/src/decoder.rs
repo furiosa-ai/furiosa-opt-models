@@ -807,19 +807,6 @@ impl Submission {
         Ok(self.completion.wait(py)?)
     }
 
-    /// Wait for this call and copy its F32 logits into Rust memory for shared sampling.
-    pub(crate) fn to_host_f32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<f32>), Error> {
-        self.wait_for_completion(py)?;
-        self.to_host_f32_ready(py)
-    }
-
-    pub(crate) fn to_host_f32_ready(
-        &self,
-        py: Python<'_>,
-    ) -> Result<(Vec<usize>, Vec<f32>), Error> {
-        self.output.borrow(py).to_host_f32(py)
-    }
-
     /// Wait for this call and return its output as a host NumPy array.
     pub(crate) fn to_host_numpy(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         self.wait_for_completion(py)?;
