@@ -29,7 +29,7 @@ def options(
     dtype: CacheDtype,
     *,
     deterministic: bool,
-    quantization: str | None = None,
+    quantization: str | None,
 ) -> engine.LoadOptions:
     """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
     cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base

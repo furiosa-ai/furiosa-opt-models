@@ -75,6 +75,7 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             marks=pytest.mark.feature("Online quantization", when="unsupported"),
             id="fp8",
         ),
+        (["--quantization-param-path", "/nonexistent"], "quantization_param_path"),
         (["--device", "cuda"], "device"),
         (["--dtype", "float32"], "dtype"),
         (["--kv-cache-dtype", "fp8_e5m2"], "kv_cache_dtype"),
@@ -141,15 +142,25 @@ def sidecar(directory: Path) -> None:
     (directory / "hf_quant_config.json").write_text(json.dumps({"quantization": declared}))
 
 
+def fp8(directory: Path) -> None:
+    """Declares ModelOpt FP8 in config.json in place of NVFP4."""
+    path = directory / "config.json"
+    config = json.loads(path.read_text())
+    config["quantization_config"]["quant_algo"] = "FP8"
+    path.write_text(json.dumps(config))
+
+
 @pytest.mark.parametrize(
     ("model", "quantization", "edit"),
     [
         ("Qwen/Qwen3-1.7B", "modelopt_fp4", None),
         ("Qwen/Qwen3-1.7B", "modelopt", None),
         pytest.param("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp4", sidecar, id="sidecar"),
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp8", None),
+        pytest.param("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp4", fp8, id="fp8-algorithm"),
     ],
 )
-def test_refuses_native_nvfp4_option_on_bf16_checkpoint(
+def test_refuses_mismatch(
     model: str, quantization: str, edit: Callable[[Path], None] | None, tmp_path: Path
 ) -> None:
     """An explicit method must be the one config.json declares, which the engine loads."""
@@ -181,7 +192,7 @@ def test_refuses_fp8_mismatch() -> None:
     ],
     ids=["auto", "modelopt", "native-option", "compressed-tensors"],
 )
-def test_accepts_native_nvfp4_checkpoint(model: str, quantization: str | None) -> None:
+def test_admits_own_method(model: str, quantization: str | None) -> None:
     """The checkpoint config works by default and with SGLang's matching native option."""
     flags = [
         "--model-path",

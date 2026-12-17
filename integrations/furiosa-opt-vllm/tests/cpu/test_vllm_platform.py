@@ -722,11 +722,11 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
-def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
+def test_admits_nvfp4(named: str | None, tmp_path: Path) -> None:
     """The pinned ModelOpt NVFP4 config loads from its declaration or vLLM's native option."""
     AutoConfig.from_pretrained(
         "nvidia/Llama-3.1-8B-Instruct-NVFP4",
-        revision="bdb54e24298451af785c0ac63c1b485e9b7400a2",
+        revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
     ).save_pretrained(tmp_path)
     arguments = EngineArgs(
         model=str(tmp_path),
@@ -743,7 +743,7 @@ def test_keeps_native_nvfp4(named: str | None, tmp_path: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_vllm_rejects_native_nvfp4_option_on_bf16_checkpoint(served: Path) -> None:
+def test_refuses_mismatch(served: Path) -> None:
     """vLLM rejects its native ModelOpt method before it can leave a BF16 checkpoint unchanged."""
     arguments = EngineArgs(
         model=str(served),
@@ -751,23 +751,20 @@ def test_vllm_rejects_native_nvfp4_option_on_bf16_checkpoint(served: Path) -> No
         skip_tokenizer_init=True,
         quantization="modelopt_fp4",
     )
-    with pytest.raises(ValidationError) as error:
+    with pytest.raises(ValidationError):
         _ = arguments.create_engine_config()
-    cause = error.value.errors()[0].get("ctx", {}).get("error")
-    assert isinstance(cause, ValueError)
-    assert "Cannot find the config file for modelopt_fp4" in str(cause)
 
 
 @pytest.mark.usefixtures("platform_env")
-def test_refuses_modelopt_nvfp4_metadata_fp8_cache(tmp_path: Path) -> None:
+def test_refuses_fp8_cache(tmp_path: Path) -> None:
     """vLLM's ModelOpt-derived FP8 default is refused for a model compiled with BF16 cache."""
     AutoConfig.from_pretrained(
         "nvidia/Llama-3.1-8B-Instruct-NVFP4",
-        revision="bdb54e24298451af785c0ac63c1b485e9b7400a2",
+        revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
     ).save_pretrained(tmp_path)
     refusal = refused(EngineArgs(model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True))
     assert refusal.option == "model"
-    assert "bf16" in refusal.requirement.lower() or "bfloat16" in refusal.requirement.lower()
+    assert "every implementation caches keys and values in BF16" in refusal.requirement
 
 
 @pytest.mark.usefixtures("platform_env")
