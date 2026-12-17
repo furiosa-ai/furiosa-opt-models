@@ -69,9 +69,16 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
             runner.prompt_scores[new.req_id] = asked
     for index, req_id in enumerate(cached.req_ids):
         request = runner.requests[req_id]
-        runner.acknowledge(request, cached.num_output_tokens[index])
+        # V1 resends confirmed tokens after reset; its count can still include placeholders.
+        tokens = cached.all_token_ids.get(req_id)
+        generated = tokens[request.num_prompt_tokens :] if tokens is not None else None
+        count = len(generated) if generated is not None else cached.num_output_tokens[index]
+        runner.acknowledge(request, count, generated)
         request.num_computed_tokens = cached.num_computed_tokens[index]
-        del request.output_token_ids[cached.num_output_tokens[index] :]
+        if generated is not None:
+            request.output_token_ids[:] = generated
+        else:
+            del request.output_token_ids[count:]
         if (blocks := cached.new_block_ids[index]) is not None:
             if req_id in cached.resumed_req_ids:
                 request.block_ids = tuple(list(group) for group in blocks)

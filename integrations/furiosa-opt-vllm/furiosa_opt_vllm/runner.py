@@ -135,8 +135,10 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
             self.input_batch.num_tokens_no_spec[index] = start + len(tokens)
         request.output_token_ids.extend(tokens)
 
-    def acknowledge(self, request: CachedRequestState, count: int) -> None:
-        """Restore dropped draws and forget states before the scheduler's confirmed output."""
+    def acknowledge(
+        self, request: CachedRequestState, count: int, generated: Sequence[int] | None = None
+    ) -> None:
+        """Restore dropped draws and rebuild history from a resent authoritative prefix."""
         states = self.draws.get(request.req_id, {})
         if count < len(request.output_token_ids) and request.generator is not None:
             if (state := states.get(count)) is not None:
@@ -147,8 +149,14 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
             and (snapshot := rust_states.get(count)) is not None
         ):
             self.rust_samplers[request.req_id] = snapshot.restore(
-                list(request.output_token_ids[:count])
+                list(generated if generated is not None else request.output_token_ids[:count])
             )
+        elif (
+            generated is not None
+            and list(generated) != request.output_token_ids
+            and (sampler := self.rust_samplers.get(request.req_id)) is not None
+        ):
+            self.rust_samplers[request.req_id] = sampler.snapshot().restore(list(generated))
         rust_remaining = {
             position: state for position, state in rust_states.items() if position >= count
         }
