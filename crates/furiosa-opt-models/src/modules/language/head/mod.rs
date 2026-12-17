@@ -9,10 +9,10 @@ use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine::{self, COLUMNS, Weights};
 use crate::ops::linear::stream::{Columns, ToDm};
 use crate::ops::linear::{Affine, Bias, Biased};
-use crate::ops::normalization::span::Span;
+use crate::ops::normalization::span::{Selection, Span};
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
-use crate::tensor::live::Live;
+use crate::tensor::live::{Fill, Live};
 use crate::tensor::{axis::Tile, parallel::Chip};
 use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
@@ -487,9 +487,13 @@ impl<Hidden: AxisName, Vocabulary: AxisName, Projection>
             >,
     {
         let chosen = Live::<(), Capacity>::read(&selected.live);
+        let selection = Selection {
+            hidden,
+            rows: &selected.rows,
+        };
         for index in 0..chosen.count::<Span>() {
             let tile = chosen.tile::<Span>(index);
-            let rows = selected.span(&mut *context, hidden, tile);
+            let rows = selection.fill(&mut *context, tile);
             let mut span = HbmTensor::<f32, Chip, m![Span, Vocabulary]>::new();
             crate::Op::forward(&self.projection, &mut *context, (&rows, &mut span));
             span.view().to_hbm_view(

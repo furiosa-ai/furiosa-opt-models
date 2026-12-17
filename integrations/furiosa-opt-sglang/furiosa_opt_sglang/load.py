@@ -54,14 +54,13 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     options the platform checked at startup: its causal model to generate with, or its base model
     when SGLang pools hidden rows."""
     from sglang.srt.environ import envs
-    from sglang.srt.runtime_context import get_exec, get_model, get_parallel
+    from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_server_args
 
     import furiosa_opt_engine as engine
+    from furiosa_opt_engine.frontend import prefer_logits
     from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
-    from furiosa_opt_engine.frontend import prefer_logits
     from furiosa_opt_sglang.platform import Speculations
-    from sglang.srt.runtime_context import get_server_args
 
     settings, features = get_model(), get_exec().features
     # SGLang's namespace bags and model overrides do not preserve their field types.

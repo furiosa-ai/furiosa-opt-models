@@ -13,7 +13,7 @@ import typing_extensions
 
 import furiosa_opt_engine.frontend
 
-from . import decoder, embedding, llama, minimax_h3, mistral, qwen3, vision_language
+from . import decoder, embedding, llama, minimax_h3, mistral, qwen3, sampling, vision_language
 
 __all__ = [
     "Checkpoint",

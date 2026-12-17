@@ -315,6 +315,11 @@ impl Config {
         self.implementation.class()
     }
 
+    /// The selected decoder output; non-decoder implementations expose none.
+    pub fn output(&self) -> Option<crate::decoder::Output> {
+        self.implementation.output()
+    }
+
     /// The part of the model the implementation reads.
     pub fn part(&self) -> Part {
         self.part

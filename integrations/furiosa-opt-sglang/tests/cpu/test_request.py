@@ -14,7 +14,7 @@ from sglang.srt.server_args import prepare_server_args
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import Refused
-from furiosa_opt_sglang.request import validate_request
+from furiosa_opt_sglang.request import SAMPLING, SCORES, validate_request
 
 Value: TypeAlias = float | int | str | dict[str, float] | dict[str, bool]
 
@@ -161,7 +161,6 @@ def test_applies_preferred_sampling(manager: TokenizerManager) -> None:
             True,
             marks=[
                 pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             ],
         ),
         pytest.param(
@@ -169,7 +168,6 @@ def test_applies_preferred_sampling(manager: TokenizerManager) -> None:
             True,
             marks=[
                 pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             ],
         ),
     ],
@@ -181,7 +179,8 @@ def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bo
     setattr(request, option, value)
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
-    assert (error.value.option, error.value.requirement) == (option, REFUSED)
+    requirement = SAMPLING if option == "custom_logit_processor" else SCORES
+    assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
 @pytest.mark.parametrize(

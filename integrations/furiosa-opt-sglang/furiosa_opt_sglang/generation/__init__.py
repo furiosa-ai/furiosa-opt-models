@@ -25,7 +25,7 @@ from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.model import Model
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
     from furiosa_opt_sglang.runner import Runner

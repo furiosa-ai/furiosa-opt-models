@@ -1175,6 +1175,11 @@ impl Implementation {
         self.class
     }
 
+    /// The decoder output this implementation produces; non-decoder implementations expose none.
+    pub fn output(&self) -> Option<crate::decoder::Output> {
+        self.output
+    }
+
     /// Adapters a call of the decoder runs at most: none when its projections take none.
     pub fn adapters(&self) -> usize {
         self.adapters
