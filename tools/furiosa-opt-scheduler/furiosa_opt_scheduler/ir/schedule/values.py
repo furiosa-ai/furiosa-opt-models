@@ -17,7 +17,7 @@ __all__ = [
     "Arg", "AxisParam", "DeviceTensor", "Dm", "Dpe", "End", "Hbm", "Idx", "IntParam", "Loop",
     "LoopIndex", "MappingParam", "MethodField", "NonNegOpId", "NonNegValId", "OpId", "Opaque",
     "Param", "Scaled", "Spm", "Start", "TensorParam", "Trf", "UnscaledTensor", "Val", "ValId",
-    "ValueType", "Violation", "Vrf", "unwrap_tagged",
+    "ValueType", "Violation", "Vrf", "render_value_type", "unwrap_tagged",
 ]  # fmt: skip
 
 ValId = NewType("ValId", int)
@@ -194,3 +194,27 @@ MethodField = Annotated[ExecMethod, BeforeValidator(unwrap_tagged)]
 
 for model in (Scaled, Opaque, AxisParam, MappingParam, TensorParam, IntParam, Idx):
     model.model_rebuild()
+
+
+def render_value_type(
+    val: ValueType, rescaled: PyMapping[tuple[str, int], str] | None = None
+) -> str:
+    """Renders a nameless `ValueType` (`Hbm | Dm | ... | Scaled | Opaque`) into Rust type syntax."""
+    text = val.format_rust()
+    if not rescaled or isinstance(val, Opaque):
+        return text
+    ren = {s: a for s, sz in val.axis_sizes().items() if (a := rescaled.get((s, sz))) is not None}
+    if not ren:
+        return text
+    out, i, n = list[str](), 0, len(text)
+    while i < n:
+        if text[i].isalpha() or text[i] == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            out.append(ren.get(text[i:j], text[i:j]))
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)

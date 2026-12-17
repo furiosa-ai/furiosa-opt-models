@@ -791,7 +791,7 @@ def test_sequence_reorder_hoist_shift_and_emit_rust() -> None:
     assert isinstance(ir_s.check(), Ok)
     rust_src = em.emit_rust(ir_s)
     assert "let tiles = rows.tiled::<16>();" in rust_src
-    assert "tiles.start..tiles.end - 1" in rust_src
+    assert "Range { start: tiles.start, end: tiles.end - 1 }" in rust_src
     assert "tiles.start" in rust_src
     assert "tiles.end - 1" in rust_src
     assert "Transfer::<mapping::" in rust_src

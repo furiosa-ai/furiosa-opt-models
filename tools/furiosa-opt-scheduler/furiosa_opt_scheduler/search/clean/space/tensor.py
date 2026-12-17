@@ -6,6 +6,7 @@ from types import MappingProxyType
 
 from ....cost.events import Shape
 from ....ir.schedule.ir import Op, Opaque, ScheduleIr, Val, ValId, ValueType
+from ....ir.schedule.method import DirectMethod, SwitchMethod, TdmaMethod
 from ....ir.visa.ir import VisaIr
 from ....machine import Machine
 from ....space import Space
@@ -44,6 +45,7 @@ def tensor_choices(
     def identity_choices() -> tuple[LayoutChoice, ...]:
         if (
             op.op == "Transfer"
+            and isinstance(op.method, TdmaMethod | DirectMethod | SwitchMethod)
             and len(op.args) == 1
             and isinstance(op.args[0], Val)
             and len(op.outs) == 1

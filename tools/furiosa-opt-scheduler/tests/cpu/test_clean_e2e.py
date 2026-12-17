@@ -1,0 +1,662 @@
+"""End-to-end TDD suite for clean `solver`, inductive `certify`, `analyze`, and `clean_cli`."""
+
+from __future__ import annotations
+
+import ast
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
+
+from furiosa_opt_scheduler.cli.clean_cli import ExitCode, run_cli
+from furiosa_opt_scheduler.cost.events import Shape
+from furiosa_opt_scheduler.ir import work
+from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
+from furiosa_opt_scheduler.ir.schedule import rewrites as rw
+from furiosa_opt_scheduler.ir.schedule.emit_rust import emit_rust
+from furiosa_opt_scheduler.ir.schedule.ir import (
+    Branch,
+    Carry,
+    Dm,
+    Empty,
+    End,
+    Fold,
+    Hbm,
+    Idx,
+    Loop,
+    Op,
+    OpId,
+    ScheduleIr,
+    Start,
+    Trf,
+    Val,
+    ValId,
+    ValueType,
+)
+from furiosa_opt_scheduler.ir.schedule.method import DirectMethod, TdmaMethod
+from furiosa_opt_scheduler.ir.schedule.rewrites.common import collect_ops
+from furiosa_opt_scheduler.ir.visa.ir import OpWork, VisaIr
+from furiosa_opt_scheduler.ir.work import ComputeUnit, Engine, HbmDirection
+from furiosa_opt_scheduler.machine import Compiler, Duration, Machine
+from furiosa_opt_scheduler.optimization.clean_csp import (
+    MethodSol,
+    SequenceSol,
+    ShapeTiming,
+    Solution,
+    TensorSol,
+)
+from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.search.clean import (
+    AxisRange,
+    Bounded,
+    Certificate,
+    Envelope,
+    FloorLevel,
+    LeafProof,
+    Optimal,
+    RegretBound,
+    SplitProof,
+    analyze,
+    certify,
+    compose_branch,
+    hierarchy,
+    lower_derivation,
+    relax,
+    solve,
+)
+from furiosa_opt_scheduler.search.clean.program import BuildConfig, build_program
+from furiosa_opt_scheduler.search.clean.space import LayoutChoice
+
+
+def make_hbm(rows: int, cols: int) -> Hbm:
+    return Hbm(
+        scalar=Scalar.BF16,
+        chip=Broadcast(size=1),
+        element=Pair(
+            left=Symbol(symbol="RowCap", size=rows), right=Symbol(symbol="Hidden", size=cols)
+        ),
+    )
+
+
+def make_dm(row_tile: int, cols: int, stride: int = 16) -> Dm:
+    col = Symbol(symbol="Hidden", size=cols)
+    row = Symbol(symbol="RowTile", size=row_tile)
+    return Dm(
+        scalar=Scalar.BF16,
+        chip=Broadcast(size=1),
+        cluster=Broadcast(size=2),
+        slice=Stride(inner=col, stride=stride),
+        element=Pair(left=row, right=Modulo(inner=col, modulo=stride)),
+    )
+
+
+def make_trf(row_tile: int, cols: int) -> Trf:
+    col = Symbol(symbol="Hidden", size=cols)
+    row = Symbol(symbol="RowTile", size=row_tile)
+    return Trf(
+        scalar=Scalar.BF16,
+        chip=Broadcast(size=1),
+        cluster=Broadcast(size=2),
+        slice=Stride(inner=col, stride=16),
+        lane=Broadcast(size=1),
+        element=Pair(left=row, right=Modulo(inner=col, modulo=16)),
+    )
+
+
+def make_tiled_block(row_tile: int = 64, cols: int = 4096) -> tuple[ScheduleIr, VisaIr]:
+    """Builds a minimal tiled HBM -> DM -> VE -> DM -> HBM `ScheduleIr` + matching `VisaIr`."""
+    hbm = make_hbm(1024, cols)
+    dm = make_dm(row_tile, cols)
+    values: dict[ValId, ValueType] = {
+        ValId(0): hbm,
+        ValId(1): hbm,
+        ValId(2): hbm,
+        ValId(3): dm,
+        ValId(4): dm,
+        ValId(5): hbm,
+        ValId(6): hbm,
+    }
+    body = (
+        Empty(out=ValId(1)),
+        Fold(
+            axis="Row",
+            tile=row_tile,
+            start=Start(axis="Row"),
+            end=End(axis="Row"),
+            var="t",
+            carries=(Carry(init=ValId(1), param=ValId(2), result=ValId(5), out=ValId(6)),),
+            body=(
+                Op(
+                    id=OpId(0),
+                    op="Transfer",
+                    method=TdmaMethod(),
+                    args=(Val(val=ValId(0)), Idx(index=Loop(var="t"))),
+                    outs=(ValId(3),),
+                ),
+                Op(
+                    id=OpId(1),
+                    op="Normalize",
+                    method=DirectMethod(tu=ComputeUnit.MAIN),
+                    args=(Val(val=ValId(3)),),
+                    outs=(ValId(4),),
+                ),
+                Op(
+                    id=OpId(2),
+                    op="Transfer",
+                    method=TdmaMethod(),
+                    args=(Val(val=ValId(2)), Val(val=ValId(4)), Idx(index=Loop(var="t"))),
+                    outs=(ValId(5),),
+                    aliases=((0, 0),),
+                ),
+            ),
+        ),
+    )
+    sched = ScheduleIr(
+        family="test::tiled",
+        chips=1,
+        inputs=(ValId(0),),
+        outputs=(ValId(6),),
+        values=values,
+        body=body,
+    )
+    visa = VisaIr(
+        function="forward",
+        chips=1,
+        ops={
+            OpId(0): OpWork(
+                items=(work.Hbm("op:0", row_tile * cols * 2, 256, HbmDirection.READ, Engine.TDMA),)
+            ),
+            OpId(1): OpWork(
+                items=(
+                    work.Ve("op:1", row_tile * cols * 4, 4, ComputeUnit.MAIN, dtype=Scalar.BF16),
+                )
+            ),
+            OpId(2): OpWork(
+                items=(work.Hbm("op:2", row_tile * cols * 2, 256, HbmDirection.WRITE, Engine.TDMA),)
+            ),
+        },
+    )
+    return sched, visa
+
+
+def test_certify_has_zero_solver_or_ortools_imports() -> None:
+    """TCB isolation: `certify/check/certificate/branch` never import solver or ortools."""
+    base = Path(__file__).resolve().parents[2] / "furiosa_opt_scheduler" / "search" / "clean"
+    for name in ("certify.py", "check.py", "certificate.py", "branch.py"):
+        tree = ast.parse((base / name).read_text(encoding="utf-8"), filename=name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert "ortools" not in alias.name
+                    assert "solver" not in alias.name
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert "ortools" not in mod
+                assert "solver" not in mod
+                assert all(a.name != "solver" for a in node.names)
+
+
+def test_single_regime_solve_certify_emit_rust() -> None:
+    """Single-regime `solve -> certify == Ok -> emit_rust` produces valid SSA and Rust."""
+    sched, visa = make_tiled_block()
+    env = Envelope((AxisRange("Row", range(64, 257)),))
+    machine = Machine()
+    outcome = solve(sched, visa, env, machine, Duration(3_000_000.0))
+    assert isinstance(outcome, Optimal | Bounded)
+    cert_res = certify.certify(outcome, sched, visa, env, machine)
+    assert isinstance(cert_res, Ok), f"certify failed: {cert_res}"
+    certified = cert_res.value
+    assert certified.floor_ratio >= 1.0 - 1e-6
+    rust = emit_rust(certified.schedule)
+    assert "pub fn forward<S: Sequencer>" in rust
+    assert "pub mod mapping" in rust
+    assert isinstance(certified.schedule.check(), Ok)
+
+
+def test_multi_regime_split_proof_and_tamper_rejection() -> None:
+    """Inductive `SplitProof` composes `Branch`, certifies cleanly, and rejects tampering."""
+    sched, visa = make_tiled_block()
+    machine = Machine()
+    env_full = Envelope((AxisRange("Row", range(16, 257)),))
+    env_lo = Envelope((AxisRange("Row", range(16, 65)),))
+    env_hi = Envelope((AxisRange("Row", range(65, 257)),))
+
+    out_lo = solve(sched, visa, env_lo, machine, Duration(2_000_000.0))
+    out_hi = solve(sched, visa, env_hi, machine, Duration(2_000_000.0))
+    assert isinstance(out_lo, Optimal | Bounded)
+    assert isinstance(out_hi, Optimal | Bounded)
+
+    comp = compose_branch("Row", 64, out_lo.schedule, out_hi.schedule)
+    assert isinstance(comp, Ok)
+    assert isinstance(comp.value.body[0], Branch)
+
+    split_proof = SplitProof("Row", 64, out_lo.certificate.proof, out_hi.certificate.proof)
+    dual = max(out_lo.certificate.dual_lower, out_hi.certificate.dual_lower)
+    primal = max(out_lo.certificate.primal_upper, out_hi.certificate.primal_upper)
+    combined = Bounded(
+        schedule=comp.value,
+        objective=RegretBound(min(dual, primal), primal),
+        certificate=Certificate(split_proof, dual, primal),
+    )
+    ok_res = certify.certify(combined, sched, visa, env_full, machine)
+    assert isinstance(ok_res, Ok), f"split certify failed: {ok_res}"
+    rust = emit_rust(ok_res.value.schedule)
+    assert "s.branch(" in rust
+
+    # Tamper 1: wrong threshold in SplitProof
+    bad_th = replace(
+        combined,
+        certificate=replace(
+            combined.certificate,
+            proof=SplitProof("Row", 32, out_lo.certificate.proof, out_hi.certificate.proof),
+        ),
+    )
+    assert isinstance(certify.certify(bad_th, sched, visa, env_full, machine), Err)
+
+    # Tamper 2: tampered emitted schedule
+    bad_sched = replace(combined, schedule=out_lo.schedule)
+    assert isinstance(certify.certify(bad_sched, sched, visa, env_full, machine), Err)
+
+    # Tamper 3: impossible primal bound
+    bad_bound = replace(
+        combined,
+        certificate=replace(combined.certificate, primal_upper=0.01, dual_lower=0.01),
+    )
+    assert isinstance(certify.certify(bad_bound, sched, visa, env_full, machine), Err)
+
+
+def test_loop_nest_fuse_fission_and_bnb_bounds() -> None:
+    """Two adjacent parallel `Fold(Row)` loops trigger `Fuse` in `loop_nests` with sound bounds."""
+    hbm = make_hbm(256, 2048)
+    dm = make_dm(64, 2048)
+    values: dict[ValId, ValueType] = {
+        ValId(0): hbm,
+        ValId(1): hbm,
+        ValId(2): hbm,
+        ValId(3): dm,
+        ValId(4): hbm,
+        ValId(5): hbm,
+        ValId(6): hbm,
+        ValId(7): hbm,
+        ValId(8): dm,
+        ValId(9): hbm,
+        ValId(10): hbm,
+    }
+    body = (
+        Empty(out=ValId(1)),
+        Fold(
+            axis="Row",
+            tile=64,
+            start=Start(axis="Row"),
+            end=End(axis="Row"),
+            var="t0",
+            carries=(Carry(init=ValId(1), param=ValId(2), result=ValId(4), out=ValId(5)),),
+            body=(
+                Op(
+                    id=OpId(0),
+                    op="Transfer",
+                    method=TdmaMethod(),
+                    args=(Val(val=ValId(0)), Idx(index=Loop(var="t0"))),
+                    outs=(ValId(3),),
+                ),
+                Op(
+                    id=OpId(1),
+                    op="Transfer",
+                    method=TdmaMethod(),
+                    args=(Val(val=ValId(2)), Val(val=ValId(3)), Idx(index=Loop(var="t0"))),
+                    outs=(ValId(4),),
+                    aliases=((0, 0),),
+                ),
+            ),
+        ),
+        Empty(out=ValId(6)),
+        Fold(
+            axis="Row",
+            tile=64,
+            start=Start(axis="Row"),
+            end=End(axis="Row"),
+            var="t1",
+            carries=(Carry(init=ValId(6), param=ValId(7), result=ValId(9), out=ValId(10)),),
+            body=(
+                Op(
+                    id=OpId(2),
+                    op="Transfer",
+                    method=TdmaMethod(),
+                    args=(Val(val=ValId(0)), Idx(index=Loop(var="t1"))),
+                    outs=(ValId(8),),
+                ),
+                Op(
+                    id=OpId(3),
+                    op="Transfer",
+                    method=TdmaMethod(),
+                    args=(Val(val=ValId(7)), Val(val=ValId(8)), Idx(index=Loop(var="t1"))),
+                    outs=(ValId(9),),
+                    aliases=((0, 0),),
+                ),
+            ),
+        ),
+    )
+    sched = ScheduleIr(
+        family="test::two_folds",
+        chips=1,
+        inputs=(ValId(0),),
+        outputs=(ValId(5), ValId(10)),
+        values=values,
+        body=body,
+    )
+    visa = VisaIr(
+        function="forward",
+        chips=1,
+        ops={
+            OpId(0): OpWork(items=(work.Hbm("op:0", 262144, 256, HbmDirection.READ, Engine.TDMA),)),
+            OpId(1): OpWork(
+                items=(work.Hbm("op:1", 262144, 256, HbmDirection.WRITE, Engine.TDMA),)
+            ),
+            OpId(2): OpWork(items=(work.Hbm("op:2", 262144, 256, HbmDirection.READ, Engine.TDMA),)),
+            OpId(3): OpWork(
+                items=(work.Hbm("op:3", 262144, 256, HbmDirection.WRITE, Engine.TDMA),)
+            ),
+        },
+    )
+    env = Envelope((AxisRange("Row", range(128, 129)),))
+    machine = Machine()
+    outcome = solve(sched, visa, env, machine, Duration(3_000_000.0))
+    assert isinstance(outcome, Optimal | Bounded)
+    assert outcome.certificate.dual_lower <= outcome.certificate.primal_upper + 1e-6
+    cert_res = certify.certify(outcome, sched, visa, env, machine)
+    assert isinstance(cert_res, Ok), f"loop nest certify failed: {cert_res}"
+
+
+def test_derivation_grouped_transfer_relayout_remove_shift_and_reorder() -> None:
+    """`lower_derivation` groups multi-consumer transfers and applies all 3 rewrite axes."""
+    dm = make_dm(64, 4096)
+    trf = make_trf(64, 4096)
+    hbm = make_hbm(64, 4096)
+    values: dict[ValId, ValueType] = {
+        ValId(0): hbm,
+        ValId(1): dm,
+        ValId(2): dm,
+        ValId(3): dm,
+        ValId(4): dm,
+        ValId(5): dm,
+    }
+    sched = ScheduleIr(
+        family="test::deriv",
+        chips=1,
+        inputs=(ValId(0),),
+        outputs=(ValId(4), ValId(5)),
+        values=values,
+        body=(
+            Fold(
+                axis="Layer",
+                tile=None,
+                start=Start(axis="Layer"),
+                end=End(axis="Layer"),
+                var="l",
+                carries=(),
+                body=(
+                    Op(
+                        id=OpId(0),
+                        op="Transfer",
+                        method=TdmaMethod(),
+                        args=(Val(val=ValId(0)),),
+                        outs=(ValId(1),),
+                    ),
+                    Op(
+                        id=OpId(1),
+                        op="Transfer",
+                        method=TdmaMethod(),
+                        args=(Val(val=ValId(1)),),
+                        outs=(ValId(2),),
+                    ),
+                    Op(
+                        id=OpId(2),
+                        op="Normalize",
+                        method=DirectMethod(tu=ComputeUnit.MAIN),
+                        args=(Val(val=ValId(1)),),
+                        outs=(ValId(3),),
+                    ),
+                ),
+            ),
+            Op(
+                id=OpId(3),
+                op="Normalize",
+                method=DirectMethod(tu=ComputeUnit.MAIN),
+                args=(Val(val=ValId(0)),),
+                outs=(ValId(4),),
+            ),
+            Op(
+                id=OpId(4),
+                op="Normalize",
+                method=DirectMethod(tu=ComputeUnit.MAIN),
+                args=(Val(val=ValId(0)),),
+                outs=(ValId(5),),
+            ),
+        ),
+    )
+    visa = VisaIr(
+        function="forward",
+        chips=1,
+        ops={
+            OpId(0): OpWork(items=(work.Hbm("op:0", 524288, 256, HbmDirection.READ, Engine.TDMA),)),
+            OpId(1): OpWork(items=(work.Sram("op:1", 524288, 4, False, 512),)),
+            OpId(2): OpWork(
+                items=(work.Ve("op:2", 524288, 4, ComputeUnit.MAIN, dtype=Scalar.BF16),)
+            ),
+            OpId(3): OpWork(
+                items=(work.Ve("op:3", 524288, 4, ComputeUnit.MAIN, dtype=Scalar.BF16),)
+            ),
+            OpId(4): OpWork(
+                items=(work.Ve("op:4", 524288, 4, ComputeUnit.MAIN, dtype=Scalar.BF16),)
+            ),
+        },
+    )
+    env = Envelope((AxisRange("Layer", range(4, 5)),))
+    machine = Machine()
+    prog = build_program(sched, visa, env, machine)
+    ten_v = prog.variables.tensor
+    layouts = dict(ten_v.layouts)
+    layouts[OpId(3)] = (LayoutChoice(MappingProxyType({ValId(0): trf}), dm),)
+    layouts[OpId(4)] = (LayoutChoice(MappingProxyType({ValId(0): trf}), dm),)
+    elided_idx = next((i for i, lc in enumerate(layouts[OpId(1)]) if lc.elided), 0)
+    patched_prog = replace(
+        prog, variables=replace(prog.variables, tensor=replace(ten_v, layouts=layouts))
+    )
+
+    sol = Solution(
+        sequence=SequenceSol(
+            tiles={0: 1},
+            hoists={i: False for i in range(5)},
+            shifts={0: 1, 1: 0, 2: 0, 3: 0, 4: 0},
+            timings=(
+                ShapeTiming(
+                    shape=0,
+                    period=100,
+                    starts={0: 0, 1: 10, 2: 20, 3: 50, 4: 10},
+                    ends={0: 10, 1: 20, 2: 30, 3: 60, 4: 20},
+                ),
+            ),
+        ),
+        tensor=TensorSol(layouts={0: 0, 1: elided_idx, 2: 0, 3: 0, 4: 0}, edges={}),
+        method=MethodSol(methods={i: 0 for i in range(5)}),
+    )
+    d_res = lower_derivation(sched, patched_prog, sol, machine, {"Layer": 4})
+    assert isinstance(d_res, Ok), f"lower_derivation failed: {d_res}"
+    deriv = d_res.value
+    insert_rules = [r for r in deriv.steps if isinstance(r, rw.InsertTransfer)]
+    assert len(insert_rules) == 1
+    assert insert_rules[0].producer == ValId(0)
+    assert set(insert_rules[0].consumers) == {OpId(3), OpId(4)}
+    assert any(isinstance(r, rw.RemoveTransfer) and r.op_id == OpId(1) for r in deriv.steps)
+    assert any(isinstance(r, rw.Shift) and r.axis == "Layer" for r in deriv.steps)
+    assert any(isinstance(r, rw.Reorder) for r in deriv.steps)
+    rep = rw.replay(sched, deriv.steps, machine, {"Layer": 4})
+    assert isinstance(rep, Ok) and rep.value.value == deriv.value
+    assert isinstance(deriv.value.check(), Ok)
+    assert len(collect_ops(deriv.value.body)) >= 5
+
+
+def test_analyze_hierarchy_monotone_and_relax() -> None:
+    """`analyze.hierarchy` is monotone `F0 <= F1 <= F2 <= F3 <= F4 <= U`, and `relax` works."""
+    sched, visa = make_tiled_block()
+    shape = Shape((("Row", 128),))
+    machine = Machine()
+    h_res = hierarchy(sched, visa, shape, machine, Duration(3_000_000.0))
+    assert isinstance(h_res, Ok), f"hierarchy failed: {h_res}"
+    hier = h_res.value
+    levels = tuple(st.level for st in hier.stages)
+    assert levels == (
+        FloorLevel.PHYSICAL,
+        FloorLevel.PRECEDENCE,
+        FloorLevel.ENGINES,
+        FloorLevel.MEMORY,
+        FloorLevel.COUPLING,
+    )
+    for prev, cur in zip(hier.stages, hier.stages[1:], strict=False):
+        assert prev.lower <= cur.lower + Duration(1e-3)
+    assert hier.primal is not None
+    assert hier.stages[-1].lower <= hier.primal + Duration(1e-3)
+
+    env = Envelope((AxisRange("Row", range(128, 129)),))
+    prog = build_program(sched, visa, env, machine, BuildConfig(compiler=Compiler()))
+    r_res = relax(prog, 2.0, Duration(2_000_000.0))
+    assert isinstance(r_res, Ok)
+    assert r_res.value.gain is not None
+
+    bad_scale = relax(prog, 0.5, Duration(500_000.0))
+    assert isinstance(bad_scale, Err)
+    assert bad_scale.error.kind is analyze.ViolationKind.MODEL_INVALID
+
+
+def test_clean_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
+    """Clean CLI `optimize`, `certify`, `analyze`, `compare`, and `diff` run end to end."""
+    del capsys
+    sched, _ = make_tiled_block()
+    sched_p = tmp_path / "sched.json"
+    visa_p = tmp_path / "visa.json"
+    rust_p = tmp_path / "out.rs"
+    ir_p = tmp_path / "out.ir.json"
+    trace_p = tmp_path / "trace.tsv"
+    sched_p.write_text(sched.model_dump_json(indent=2), encoding="utf-8")
+    raw_visa: dict[str, object] = {
+        "functions": {"forward": {"body": []}},
+        "launches": [["forward", {"chip": 1}]],
+    }
+    visa_p.write_text(json.dumps(raw_visa), encoding="utf-8")
+
+    rc_opt = run_cli(
+        [
+            "optimize",
+            "--schedule",
+            str(sched_p),
+            "--visa",
+            str(visa_p),
+            "--axis",
+            "Row=64..128",
+            "--budget",
+            "2s",
+            "--rust-out",
+            str(rust_p),
+            "--ir-out",
+            str(ir_p),
+        ]
+    )
+    assert rc_opt is ExitCode.OK
+    assert "pub fn forward<S: Sequencer>" in rust_p.read_text(encoding="utf-8")
+    assert ir_p.exists()
+
+    rc_cert = run_cli(
+        [
+            "certify",
+            "--schedule",
+            str(sched_p),
+            "--visa",
+            str(visa_p),
+            "--axis",
+            "Row=64..128",
+            "--budget",
+            "2s",
+        ]
+    )
+    assert rc_cert is ExitCode.OK
+
+    rc_an = run_cli(
+        [
+            "analyze",
+            "--schedule",
+            str(sched_p),
+            "--visa",
+            str(visa_p),
+            "--axis",
+            "Row=64",
+            "--budget",
+            "2s",
+            "--dm-scale",
+            "2.0",
+        ]
+    )
+    assert rc_an is ExitCode.OK
+
+    trace_tsv = (
+        "kernel=forward\tkind=task\tdur=1000\tlost_hits=0\n"
+        "kernel=forward\tscope=op:0\tkind=Tdma\tname=dma_read\tcluster=0\tbegin_cycle=0\tend_cycle=500\n"
+        "kernel=forward\tscope=op:1\tkind=Tu\tname=norm\tcluster=0\tbegin_cycle=500\tend_cycle=800\n"
+        "kernel=forward\tscope=op:2\tkind=Tdma\tname=dma_write\tcluster=0\tbegin_cycle=800\tend_cycle=1000\n"
+    )
+    trace_p.write_text(trace_tsv, encoding="utf-8")
+    rc_cmp = run_cli(
+        [
+            "compare",
+            "--schedule",
+            str(sched_p),
+            "--visa",
+            str(visa_p),
+            "--trace",
+            str(trace_p),
+            "--axis",
+            "Row=64",
+        ]
+    )
+    assert rc_cmp is ExitCode.OK
+
+    rc_diff = run_cli(["diff", "--upper", str(sched_p), "--lower", str(visa_p)])
+    assert rc_diff in (ExitCode.OK, ExitCode.DRIFT_DETECTED)
+
+    bad_cand = tmp_path / "bad_cand.json"
+    bad_ir = sched.model_copy(update={"family": "test::tampered"})
+    bad_cand.write_text(bad_ir.model_dump_json(indent=2), encoding="utf-8")
+    rc_bad = run_cli(
+        [
+            "certify",
+            "--schedule",
+            str(sched_p),
+            "--visa",
+            str(visa_p),
+            "--candidate",
+            str(bad_cand),
+            "--axis",
+            "Row=64..128",
+            "--budget",
+            "2s",
+        ]
+    )
+    assert rc_bad is ExitCode.VERIFICATION_FAILED
+
+
+def test_certify_rejects_tampered_solution_constraints() -> None:
+    """`certify` rejects tampered `LeafProof` solution timings violating duration or precedence."""
+    sched, visa = make_tiled_block()
+    env = Envelope((AxisRange("Row", range(64, 65)),))
+    machine = Machine()
+    outcome = solve(sched, visa, env, machine, Duration(2_000_000.0))
+    assert isinstance(outcome, Optimal | Bounded)
+    leaf = outcome.certificate.proof
+    assert isinstance(leaf, LeafProof)
+    tm0 = leaf.solution.sequence.timings[0]
+    bad_tm = replace(tm0, starts={k: 0 for k in tm0.starts}, ends={k: 0 for k in tm0.ends})
+    bad_sol = replace(leaf.solution, sequence=replace(leaf.solution.sequence, timings=(bad_tm,)))
+    bad_out = replace(
+        outcome,
+        certificate=replace(outcome.certificate, proof=replace(leaf, solution=bad_sol)),
+    )
+    assert isinstance(certify.certify(bad_out, sched, visa, env, machine), Err)

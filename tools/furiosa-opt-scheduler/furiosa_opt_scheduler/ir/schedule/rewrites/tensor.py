@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ....machine import Machine
 from ....result import Err, Ok, Result
 from .. import ir as sc
-from ..method import ExecMethod
+from ..method import DirectMethod, ExecMethod, SwitchMethod, TdmaMethod
 from .clone import check_capacity
 from .common import collect_uses, next_op_id, subst_vals
 
@@ -200,6 +200,13 @@ def apply_tensor(
             op = found[0]
             if op.op != "Transfer" or len(op.args) != 1 or not isinstance(op.args[0], sc.Val):
                 return Err(sc.Violation("RemoveTransfer", f"op:{oid} is not a 1-arg Transfer"))
+            if not isinstance(op.method, TdmaMethod | DirectMethod | SwitchMethod):
+                return Err(
+                    sc.Violation(
+                        "RemoveTransfer",
+                        f"op:{oid} collective method {op.method.kind!r} cannot be removed",
+                    )
+                )
             if len(op.outs) != 1:
                 return Err(sc.Violation("RemoveTransfer", f"op:{oid} must have exactly 1 output"))
             src_val, out_val = op.args[0].val, op.outs[0]

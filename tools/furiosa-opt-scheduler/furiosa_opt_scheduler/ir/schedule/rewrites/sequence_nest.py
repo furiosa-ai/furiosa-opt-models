@@ -192,7 +192,12 @@ def apply_elide(
                 case Fold(axis=ax, carries=carries, body=body) if not done[0] and ax == rule.axis:
                     idx, seen[0] = seen[0], seen[0] + 1
                     if rule.index is not None and idx != rule.index:
-                        out.append(cur.model_copy(update={"body": walk(body)}))
+                        nb = walk(body)
+                        nc = tuple(
+                            c.model_copy(update={"result": exit_subs.get(c.result, c.result)})
+                            for c in carries
+                        )
+                        out.append(cur.model_copy(update={"carries": nc, "body": nb}))
                         continue
                     trips = trip_count(cur)
                     if trips != 1:
@@ -211,10 +216,25 @@ def apply_elide(
                     done[0] = True
                     out.extend(inlined)
                 case Fold(body=body):
-                    out.append(cur.model_copy(update={"body": walk(body)}))
+                    nb = walk(body)
+                    nc = tuple(
+                        c.model_copy(update={"result": exit_subs.get(c.result, c.result)})
+                        for c in cur.carries
+                    )
+                    out.append(cur.model_copy(update={"carries": nc, "body": nb}))
                 case Branch(then_body=tb, else_body=eb):
+                    ntb, neb = walk(tb), walk(eb)
+                    nm = tuple(
+                        m.model_copy(
+                            update={
+                                "then_val": exit_subs.get(m.then_val, m.then_val),
+                                "else_val": exit_subs.get(m.else_val, m.else_val),
+                            }
+                        )
+                        for m in cur.merges
+                    )
                     out.append(
-                        cur.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)})
+                        cur.model_copy(update={"merges": nm, "then_body": ntb, "else_body": neb})
                     )
                 case Empty() | Op():
                     out.append(cur)
