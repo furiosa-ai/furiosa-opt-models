@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass
 
 from ..cost import FloorScope
-from ..ir.schedule import ScheduleIr, Step
+from ..ir.schedule import CountDecl, ScheduleIr, Step
 from ..ir.visa import VisaIr
 from ..machine import Machine
 from ..result import Err, Ok, Result, collect
@@ -16,6 +16,7 @@ from . import program as pg
 from .certificate import Bounded, Optimal, RegimeProof, RegretBound
 from .cover import Violation, Violations, check_realization
 from .program.assignment import modulo_bounds
+from .program.spacetime import fuse as fuse_mod
 from .scope import check_counts, check_scope
 
 __all__ = [
@@ -68,9 +69,9 @@ def certify(
     orig_sites, _, _ = pg.loops.collect_sites(
         schedule.body, schedule.counts, {t.name: t for t in schedule.tensors}
     )
-    joined_visa = visa.join([site.run for site in orig_sites])
-    bodies = cover.regime_bodies(outcome.schedule.body)
-    narrowed_list = cover.regime_narrowed(outcome.schedule.body)
+    joined_visa, sc_b = visa.join([site.run for site in orig_sites]), outcome.schedule.body
+    bodies, narrowed_list = cover.regime_bodies(sc_b), cover.regime_narrowed(sc_b)
+    sub_counts: list[CountDecl] = []
 
     def check_regime(
         regime: RegimeProof, body: tuple[Step, ...], narrowed: dict[str, str | None]
@@ -78,23 +79,24 @@ def certify(
         def fail(reason: str, site: str) -> Result[tuple[float, float, FloorScope], Violations]:
             return Err(Violations.one(reason, site))
 
-        eff: ScheduleIr | None = pg.loops.prune_branches(schedule, regime.envelope, narrowed)
-        if regime.splits and (eff := pg.spacetime.apply_splits(eff, regime.splits)) is None:
-            return fail(f"illegal axis split {regime.splits}", "regime.splits")
-        if regime.interchange and not (
-            eff := pg.spacetime.apply_interchange(eff, regime.interchange)
-        ):
-            return fail(f"illegal interchange {regime.interchange}", "regime.interchange")
-        if regime.fission and (eff := pg.fission.apply_fission(eff, regime.fission)) is None:
-            return fail(f"illegal fission cut {regime.fission}", "regime.fission")
-        opts = pg.BuildOptions(floor_schedule=schedule, corner_targets=regime.corner_targets)
-        program = pg.build(eff, joined_visa, regime.envelope, resolved, opts)
+        pruned = pg.loops.prune_branches(schedule, regime.envelope, narrowed)
+        spec = fuse_mod.ReplaySpec(
+            regime.splits, regime.interchange, regime.fission, regime.fusions, regime.subtiles
+        )
+        rep = fuse_mod.replay_topology(pruned, spec, resolved.machine, regime.envelope)
+        if isinstance(rep, Err):
+            return fail(*rep.error)
+        eff, added_c = rep.value
+        sub_counts.extend(added_c)
+        has_f, has_st = bool(regime.fusions), bool(regime.subtiles)
+        eff_visa = fuse_mod.effective_visa(joined_visa, schedule, eff, has_f, has_st)
+        opts = pg.BuildOptions(eff if (has_f or has_st) else schedule, regime.corner_targets)
+        program = pg.build(eff, eff_visa, regime.envelope, resolved, opts)
         if (err := check_assignment(program, regime.assignment)) is not None:
             return Err(Violations((err,)))
-        emitted = (
-            outcome.schedule if len(bodies) == 1
-            else outcome.schedule.model_copy(update={"body": body})
-        )  # fmt: skip
+        emitted = outcome.schedule
+        if len(bodies) != 1:
+            emitted = outcome.schedule.model_copy(update={"body": body})
         rv = check_realization(program, regime.assignment, emitted, eff, regime.derivation)
         if rv.items:
             return Err(rv)
@@ -102,15 +104,14 @@ def certify(
         scopes = {bf.scope for _, bf in program.objective.shape_floors}
         regime_scope = lo_s if scopes == {lo_s} else FloorScope.REALIZED
         for idx, timing in enumerate(regime.assignment.shapes):
-            bound_dur = program.objective.shape_floors[idx][1].duration
-            floor_min, period = math.floor(bound_dur.nanoseconds), timing.period.to_ticks()
+            f_ns = program.objective.shape_floors[idx][1].duration.nanoseconds
+            floor_min, period = math.floor(f_ns), timing.period.to_ticks()
             if period < floor_min:
                 return fail(f"period {period}ns < {floor_min}ns", f"physical_floor.s{idx}")
             if program.objective.target_duration(idx).to_ticks() < floor_min:
                 return fail("corner target below physical floor", f"corner_target.s{idx}")
-            floor_ns = bound_dur.nanoseconds
-            ratio = period / floor_ns if floor_ns > 0.0 else (math.inf if period else 1.0)
-            regime_floor = max(regime_floor, ratio)
+            r = period / f_ns if f_ns > 0.0 else (math.inf if period else 1.0)
+            regime_floor = max(regime_floor, r)
         finite = program.objective.metric == pg.ObjectiveMetric.FINITE_EXECUTION_LATENCY
         layers, scale = (max(1, program.objective.layers) if finite else 1), program.objective.scale
         regime_primal = max(
@@ -125,17 +126,18 @@ def certify(
         return Ok((regime_primal, regime_floor, regime_scope))
 
     r_it = zip(cert.regimes, bodies, narrowed_list, strict=True)
-    match collect((check_regime(r, b, n) for r, b, n in r_it), Violations()):
-        case Err(violations):
-            return Err(violations.items[0])
-        case Ok(triples):
-            worst_primal = max((p for p, _, _ in triples), default=0.0)
-            worst_floor = max((r for _, r, _ in triples), default=1.0)
-            lo = FloorScope.LOGICAL
-            f_sc = lo if {s for _, _, s in triples} == {lo} else FloorScope.REALIZED
+    checked = collect((check_regime(r, b, n) for r, b, n in r_it), Violations())
+    if isinstance(checked, Err):
+        return Err(checked.error.items[0])
+    triples, lo = checked.value, FloorScope.LOGICAL
+    worst_primal = max((p for p, _, _ in triples), default=0.0)
+    worst_floor = max((r for _, r, _ in triples), default=1.0)
+    f_sc = lo if {s for _, _, s in triples} == {lo} else FloorScope.REALIZED
 
     splits = tuple(sp for reg in cert.regimes for sp in reg.splits)
-    if (cnt_viols := check_counts(outcome.schedule, schedule, splits)).items:
+    extra_c = (*schedule.counts, *dict.fromkeys(sub_counts))
+    cnt_base = schedule.model_copy(update={"counts": extra_c}) if sub_counts else schedule
+    if (cnt_viols := check_counts(outcome.schedule, cnt_base, splits)).items:
         return Err(cnt_viols.items[0])
     if cert.primal_upper + 1e-3 < worst_primal:
         return Err(Violation("primal_upper below realized regret", "certificate.primal_upper"))
@@ -242,9 +244,7 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
                     return fail(f"peak demand {peak} > limit {entry.limit}", entry.name)
         return Ok(None)
 
-    match collect((check_law(entry) for entry in prog.laws), Violations()):
-        case Ok():
-            et = pg.boundary.check_edge_transfers(prog, assign)
-            return Violation(et[0], et[1]) if et is not None else None
-        case Err(viols):
-            return viols.items[0]
+    if isinstance(res := collect((check_law(e) for e in prog.laws), Violations()), Err):
+        return res.error.items[0]
+    et = pg.boundary.check_edge_transfers(prog, assign)
+    return Violation(et[0], et[1]) if et is not None else None

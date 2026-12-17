@@ -4,10 +4,38 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from ....ir import schedule as sc
+from ... import program as pg
+from ..adapt import ModelInvalid
 from . import sweep as sw
 from .validate import Regime, RegionQuery, SolveBestOutcome, SolvedRegion
 
-__all__ = ["dedup_regimes"]
+__all__ = ["dedup_regimes", "merge_leaf_regimes"]
+
+
+def merge_leaf_regimes(
+    r_lo: SolveBestOutcome,
+    r_hi: SolveBestOutcome,
+    sub_lo: pg.Envelope,
+    sub_hi: pg.Envelope,
+    split_info: tuple[str, int, sc.BranchReason],
+) -> tuple[Regime, Regime] | ModelInvalid | None:
+    """Validates a leaf-depth binary split, returning `None` to fall back to `single_regime`."""
+    if isinstance(r_lo, ModelInvalid):
+        return r_lo
+    if isinstance(r_hi, ModelInvalid):
+        return r_hi
+    if not isinstance(r_lo, SolvedRegion) or not isinstance(r_hi, SolvedRegion):
+        return None
+    if r_lo.schedule.body == r_hi.schedule.body and sw.choice_sig(
+        r_lo.program, r_lo.solution.assignment
+    ) == sw.choice_sig(r_hi.program, r_hi.solution.assignment):
+        return None
+    ax, th, reason = split_info
+    return (
+        Regime.from_solved(r_lo, sub_lo, reason, ((ax, th, reason),)),
+        Regime.from_solved(r_hi, sub_hi),
+    )
 
 
 def dedup_regimes(
@@ -32,6 +60,8 @@ def dedup_regimes(
             and prev.fission == reg.fission
             and prev.interchange == reg.interchange
             and prev.splits == reg.splits
+            and prev.fusions == reg.fusions
+            and prev.subtiles == reg.subtiles
             and prev.schedule.body == reg.schedule.body
             and prev.schedule.tensors == reg.schedule.tensors
         )

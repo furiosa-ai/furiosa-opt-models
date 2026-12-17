@@ -62,6 +62,7 @@ class Fuse:
 class SubTile:
     axis: str
     factor: int
+    outer: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

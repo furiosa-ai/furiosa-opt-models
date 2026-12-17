@@ -10,7 +10,9 @@ from ....ir.schedule import CrossoverReason, ScheduleIr
 from ....ir.visa import VisaIr
 from ....machine import Duration
 from ....optimization import breakpoint_cover, collect_breakpoints, covers_within
+from ....result import Ok
 from ... import program as pg
+from ...program.spacetime import fuse as fuse_mod
 from ..adapt import ModelInvalid
 from . import sweep as sw
 from .validate import (
@@ -48,14 +50,12 @@ def refine_interior(
     """Runs up to `MAX_CEGIS_ROUNDS` of interior counterexample discovery and re-partitioning."""
 
     def regime_base(reg: Regime) -> ScheduleIr:
-        eff = pg.loops.prune_branches(base, reg.envelope)
-        if reg.splits:
-            eff = pg.spacetime.apply_splits(eff, reg.splits) or eff
-        if reg.interchange:
-            eff = pg.spacetime.apply_interchange(eff, reg.interchange) or eff
-        if reg.fission:
-            eff = pg.fission.apply_fission(eff, reg.fission) or eff
-        return eff
+        pruned = pg.loops.prune_branches(base, reg.envelope)
+        spec = fuse_mod.ReplaySpec(
+            reg.splits, reg.interchange, reg.fission, reg.fusions, reg.subtiles
+        )
+        res = fuse_mod.replay_topology(pruned, spec, query.target.machine, reg.envelope)
+        return res.value[0] if isinstance(res, Ok) else pruned
 
     narrow = query.target.machine.chip.cluster.pe.tu.te.narrow_rows
 

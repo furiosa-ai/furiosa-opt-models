@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping as PyMapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -11,15 +12,25 @@ from ....ir.schedule import (
     Index,
     IteratorKind,
     Operand,
+    OpKind,
     Run,
     ScheduleIr,
     Step,
+    resolve_tile_axis,
 )
-from ....ir.schedule.layout import HbmTensor
+from ....ir.schedule import rewrite as rw
+from ....ir.schedule.layout import DmTensor, HbmTensor, TrfTensor, VrfTensor
+from ....ir.schedule.rewrite import SubTile
+from ....ir.schedule.tile import tile_tensor_error
 from ....ir.schedule.tree import UNIT_CARRY
+from ....ir.visa import VisaIr
+from ....machine import Machine
+from ....result import Ok
+from .. import loops
+from ..model import Envelope, Target
 from .swap import fresh_loop_var, used_loop_vars
 
-__all__ = ["SplitSpec", "split_axis"]
+__all__ = ["SplitSpec", "apply_subtiles", "split_axis", "subtile_plans"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,3 +140,97 @@ def split_axis(
     decl = CountDecl(axis, count_name, bound)
     counts = schedule.counts if has_count else (*schedule.counts, decl)
     return schedule.model_copy(update={"counts": counts, "body": new_body})
+
+
+def apply_subtiles(
+    schedule: ScheduleIr,
+    subtiles: Sequence[SubTile],
+    target: Machine | None = None,
+    bounds: PyMapping[str, int] | None = None,
+) -> ScheduleIr | None:
+    """Applies verified `SubTile` steps sequentially; returns `None` if any step is illegal."""
+    cur = schedule
+    for rule in subtiles:
+        res = rw.apply(cur, rule, target, bounds=bounds)
+        if not isinstance(res, Ok):
+            return None
+        cur = res.value
+    return cur
+
+
+def subtile_plans(
+    schedule: ScheduleIr,
+    visa: VisaIr,
+    envelope: Envelope,
+    target: Target,
+    *,
+    limit: int = 4,
+) -> tuple[tuple[ScheduleIr, tuple[SubTile, ...]], ...]:
+    """Enumerates `SubTile` plans when wide tiles hit VRF, TRF half-bank, or `reduce_rows`."""
+    layouts = {t.name: t for t in schedule.tensors}
+    _, _, tiled = loops.collect_sites(schedule.body, schedule.counts, layouts)
+    if not tiled:
+        return ()
+    machine, comp = target.machine, target.compiler
+    pe = machine.chip.cluster.pe
+    narrow, sram = pe.tu.te.narrow_rows, pe.sram
+    t_lim = loops.TileLimits(sram.vrf_usable, comp.slice_dm_limit(machine), pe.tu.te.reduce_rows)
+    c_bounds = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
+    env_b = {e.axis: max(1, e.span.stop - 1) for e in envelope.axes}
+    bounds = {**c_bounds, **env_b}
+    plans: list[tuple[ScheduleIr, tuple[SubTile, ...]]] = []
+
+    def body_runs(steps: tuple[Step, ...]) -> list[Run]:
+        return [
+            r for s in steps for r in (
+                (s,) if isinstance(s, Run) else body_runs(s.body) if isinstance(s, Each)
+                else (*body_runs(s.then_body), *body_runs(s.else_body))
+            )
+        ]  # fmt: skip
+
+    def hits_hw_cap(each: Each, width: int, tax: str) -> bool:
+        assert each.tile is not None
+        runs = body_runs(each.body)
+        trf_in = frozenset(o.name for r in runs if r.op_kind is OpKind.CONTRACT for o in r.operands)
+        ext = {each.axis: width, tax: width}
+        names = {
+            k for r in runs for b in (*r.all_outputs(), r.bind, *(o.name for o in r.operands))
+            for k in (b, f"{b}_scales", f"{b}_scale")
+        }  # fmt: skip
+        for nm in names:
+            t = layouts.get(nm)
+            if not isinstance(t, VrfTensor | TrfTensor | DmTensor) or tax not in t.axes():
+                continue
+            rt = t.rescale(tax, each.tile, width) if width != each.tile else t
+            if tile_tensor_error(rt, tax, machine.chip, ext, trf_half=nm in trf_in) is not None:
+                return True
+        return False
+
+    for each in tiled:
+        if each.tile is None or each.tile < 2:
+            continue
+        if any(isinstance(c, Each) and c.tile is not None for c in each.body):
+            continue
+        base = each.tile
+        tax = resolve_tile_axis(each, layouts)
+        raw = loops.tile_candidates(each, envelope, len(tiled), narrow, layouts)
+        kept = frozenset(loops.prune_vrf_tiles(each, raw, visa, t_lim, layouts))
+        hi = loops.max_extent(each, envelope, len(tiled), c_bounds)
+        if hits_hw_cap(each, base, tax):
+            fac = base // 2
+            while fac >= max(1, narrow) and base % fac == 0 and len(plans) < limit:
+                rule = SubTile(each.axis, fac)
+                res = rw.apply(schedule, rule, machine, bounds=bounds)
+                if isinstance(res, Ok):
+                    plans.append((res.value, (rule,)))
+                    break
+                fac //= 2
+        outer = base * 2
+        while outer <= min(hi, 4096) and len(plans) < limit:
+            if outer not in kept and (outer in raw or hits_hw_cap(each, outer, tax)):
+                rule = SubTile(each.axis, base, outer=outer)
+                res = rw.apply(schedule, rule, machine, bounds=bounds)
+                if isinstance(res, Ok):
+                    plans.append((res.value, (rule,)))
+            outer *= 2
+    return tuple(plans)

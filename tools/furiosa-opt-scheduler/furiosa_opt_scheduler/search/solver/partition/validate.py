@@ -9,7 +9,7 @@ from enum import StrEnum
 
 from ....cost import Shape
 from ....ir.schedule import Branch, BranchReason, CountLe, ScheduleIr
-from ....ir.schedule.rewrite import Rewrite
+from ....ir.schedule.rewrite import Fuse, Rewrite, SubTile
 from ....machine import Duration
 from ....optimization import covers_within
 from ... import program as pg
@@ -72,6 +72,8 @@ class Regime:
     boundaries: tuple[SplitMark, ...] = ()
     splits: tuple[pg.AxisSplit, ...] = ()
     derivation: tuple[Rewrite, ...] = ()
+    fusions: tuple[Fuse, ...] = ()
+    subtiles: tuple[SubTile, ...] = ()
 
     @classmethod
     def from_solved(
@@ -87,7 +89,7 @@ class Regime:
         return cls(
             env, sched, sol.assignment, boundary, sol.dual_lower, sol.primal_upper,
             sol.optimal, solved.fission, solved.interchange, solved.corner_targets,
-            boundaries, solved.splits, deriv,
+            boundaries, solved.splits, deriv, solved.fusions, solved.subtiles,
         )  # fmt: skip
 
 
@@ -147,6 +149,8 @@ class SolvedRegion:
     interchange: tuple[pg.AxisSwap, ...] = ()
     corner_targets: CornerTargets = ()
     splits: tuple[pg.AxisSplit, ...] = ()
+    fusions: tuple[Fuse, ...] = ()
+    subtiles: tuple[SubTile, ...] = ()
 
 
 SolveBestOutcome = SolvedRegion | ProvenInfeasible | Unknown | ModelInvalid

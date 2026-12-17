@@ -156,6 +156,8 @@ def solve(
                 r.corner_targets,
                 r.splits,
                 r.derivation,
+                r.fusions,
+                r.subtiles,
             )
             for r in regimes
         ),

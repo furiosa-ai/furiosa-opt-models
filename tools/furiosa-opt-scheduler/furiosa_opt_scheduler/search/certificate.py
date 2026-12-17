@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from ..cost import Shape
 from ..ir.schedule import ScheduleIr
-from ..ir.schedule.rewrite import Rewrite
+from ..ir.schedule.rewrite import Fuse, Rewrite, SubTile
 from ..machine import Duration
 from .program import Assignment, AxisSplit, AxisSwap, Envelope
 
@@ -98,6 +98,8 @@ class RegimeProof:
     corner_targets: tuple[tuple[Shape, Duration], ...] = ()
     splits: tuple[AxisSplit, ...] = ()
     derivation: tuple[Rewrite, ...] = ()
+    fusions: tuple[Fuse, ...] = ()
+    subtiles: tuple[SubTile, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

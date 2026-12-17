@@ -8,7 +8,7 @@ from enum import StrEnum
 
 from ...ir.schedule import Each, Index, IteratorKind, Run, Step, is_dma_method
 from ...ir.schedule import layout as ly
-from ...ir.schedule.names import unpack_names
+from ...ir.schedule.names import collect_locals, unpack_names
 from .assignment import is_load, is_store
 from .tiling import (
     TileLimits,
@@ -71,6 +71,7 @@ class WalkFrame:
     prev_end: str | None = None
     start_bind: str | None = None
     enclosing_ids: tuple[int, ...] = ()
+    inner_locals: frozenset[str] = frozenset()
 
 
 def collect_sites(
@@ -82,15 +83,20 @@ def collect_sites(
     c_bounds = {k: max(1, b) for ax, nm, b in counts if b is not None for k in (ax, nm)}
     ly_map: Mapping[str, ly.Tensor] = layouts or {}
 
-    def classify_hoist(
-        step: Run, inner: Each | None, enc: tuple[Each, ...], pair: tuple[str, str] | None
-    ) -> HoistKind:
-        if pair is not None and step.bind in pair:
-            return HoistKind.CARRY_IN if step.bind == pair[0] else HoistKind.CARRY_OUT
-        if inner is None or step.operands or inner.axis in {ax for ax, _ in step.axes}:
+    def classify_hoist(step: Run, inner: Each | None, fr: WalkFrame) -> HoistKind:
+        if fr.carry_pair is not None and step.bind in fr.carry_pair:
+            return HoistKind.CARRY_IN if step.bind == fr.carry_pair[0] else HoistKind.CARRY_OUT
+        if inner is None:
             return HoistKind.NONE
+        blk = {inner.axis, *(e.axis for e in fr.enclosing if f"{e.axis}Sub" == inner.axis)}
+        if (
+            bool(blk & {ax for ax, _ in step.axes}) or is_store(step, ly_map)
+            or any(o.name in fr.inner_locals for o in step.operands)
+        ):  # fmt: skip
+            return HoistKind.NONE
+        enc = fr.enclosing
         deeper = {e.var for e in enc[enc.index(inner) + 1 :]} if inner in enc else set[str]()
-        if inner.tile == 1:
+        if inner.tile == 1 or step.operands:
             deeper.add(inner.var)
         hit = any(isinstance(c, Index) and c.var in deeper for c in step.position)
         return HoistKind.NONE if hit else HoistKind.INVARIANT
@@ -125,7 +131,7 @@ def collect_sites(
             match step:
                 case Run():
                     inner = tiled[fr.tiled_id] if fr.tiled_id is not None else None
-                    hk = classify_hoist(step, inner, fr.enclosing, fr.carry_pair)
+                    hk = classify_hoist(step, inner, fr)
                     sites.append(
                         RunSite(
                             step, fr.enclosing, fr.tiled_id, hk, fr.end_bind,
@@ -139,6 +145,7 @@ def collect_sites(
                 case Each():
                     has_loop, lid, next_lid = True, next_lid, next_lid + 1
                     nxt_ids, nxt_enc = (*fr.enclosing_ids, lid), (*fr.enclosing, step)
+                    c_names = frozenset(unpack_names(step.carry))
                     if step.tile is not None and step.tile > 0:
                         tiled.append(step)
                         res_tok = step.result if (step.result and "(" not in step.result) else None
@@ -153,8 +160,8 @@ def collect_sites(
                             and outer.result == step.bind else None
                         )  # fmt: skip
                         nxt_fr = WalkFrame(
-                            nxt_enc, len(tiled) - 1, nxt_end, fr.outer_layers,
-                            nxt_pair, last_end, nxt_start, nxt_ids,
+                            nxt_enc, len(tiled) - 1, nxt_end, fr.outer_layers, nxt_pair, last_end,
+                            nxt_start, nxt_ids, collect_locals(step.body) | c_names,
                         )  # fmt: skip
                         last_end = nxt_end
                     else:
@@ -164,8 +171,9 @@ def collect_sites(
                         nxt_fr = WalkFrame(
                             nxt_enc, fr.tiled_id, end_b if nxt_pair else fr.end_bind, nxt_layers,
                             nxt_pair or fr.carry_pair, fr.prev_end, fr.start_bind, nxt_ids,
+                            fr.inner_locals | c_names,
                         )  # fmt: skip
-                    walk(step.body, nxt_fr, frozenset(cur_b) | frozenset(unpack_names(step.carry)))
+                    walk(step.body, nxt_fr, frozenset(cur_b) | c_names)
                     if step.bind:
                         cur_b.update(unpack_names(step.bind))
                 case _:
@@ -200,13 +208,10 @@ def carry_edges(sites: Sequence[RunSite], by_bind: Mapping[str, int]) -> list[tu
         carry_toks = frozenset(tok for tok in toks if tok and tok != "_")
         for dst, st in enumerate(sites):
             if (
-                dst != src
-                and lid in st.enclosing_ids
+                dst != src and lid in st.enclosing_ids
                 and any(o.name in carry_toks for o in st.run.operands)
-                and not (
-                    each.tile is not None and (each.axis, IteratorKind.PARALLEL) in st.run.axes
-                )
-            ):
+                and not (each.tile and (each.axis, IteratorKind.PARALLEL) in st.run.axes)
+            ):  # fmt: skip
                 edges.append((src, dst))
     return edges
 

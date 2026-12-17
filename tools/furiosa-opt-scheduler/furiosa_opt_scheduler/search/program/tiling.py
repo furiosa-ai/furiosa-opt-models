@@ -48,6 +48,8 @@ def is_axis_invariant(run: Run, each: Each | None, layout: ly.Tensor | None) -> 
     """Returns `True` iff `run` is a zero-operand load invariant to `each.axis`."""
     if each is None or run.operands or each.axis in {ax for ax, _ in run.axes}:
         return False
+    if each.tile_axis and layout is not None and each.tile_axis in layout.axes():
+        return False
     return layout is None or each.axis not in layout.axes()
 
 
@@ -90,6 +92,8 @@ def tile_candidates(
     """Derives downward and upward power-of-two tiles when all body ops rescale cleanly."""
     if each.tile is None or each.tile <= 0:
         return (1,)
+    if any(isinstance(c, Each) and c.tile is not None for c in each.body):
+        return (each.tile,)
     base = each.tile
     tile_ax = resolve_tile_axis(each, layouts)
 

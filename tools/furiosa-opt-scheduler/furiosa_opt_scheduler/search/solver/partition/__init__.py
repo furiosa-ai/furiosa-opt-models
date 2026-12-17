@@ -30,7 +30,7 @@ from .validate import (
     SplitMark,
     corner_targets_of,
     full_covers_all,
-)  # fmt: skip
+)
 
 __all__ = [
     "CornerTargets", "PartitionOutcome", "Regime", "RegionQuery", "Side", "SolveBestOutcome",
@@ -135,10 +135,13 @@ def partition_region(
         ctx = sw.SweepContext(
             schedule, visa, env, resolved, ax_idx, query.tolerance, query.floor_schedule
         )
+        topo_diff = (
+            lower.fission != upper.fission or lower.splits != upper.splits
+            or lower.fusions != upper.fusions or lower.subtiles != upper.subtiles
+        )  # fmt: skip
         evaluation = sw.evaluate_axis(
             ctx, (lower.schedule, lower.program, lower.solution.assignment),
-            (upper.schedule, upper.program, upper.solution.assignment),
-            lower.fission != upper.fission or lower.splits != upper.splits, query.tolerance,
+            (upper.schedule, upper.program, upper.solution.assignment), topo_diff, query.tolerance,
         )  # fmt: skip
         scored.append((
             evaluation, corner_targets_of(lower.program, lower.solution.assignment),
@@ -197,20 +200,8 @@ def partition_region(
         )  # fmt: skip
         r_lo = solve_best(schedule, visa, query.slice_query(sub_lo, 0.48, lo_ct, 350_000.0))
         r_hi = solve_best(schedule, visa, query.slice_query(sub_hi, 0.90, hi_ct, 350_000.0))
-        if isinstance(r_lo, ModelInvalid):
-            return r_lo
-        if isinstance(r_hi, ModelInvalid):
-            return r_hi
-        if not isinstance(r_lo, SolvedRegion) or not isinstance(r_hi, SolvedRegion):
-            return single_regime(schedule, visa, query)
-        if r_lo.schedule.body == r_hi.schedule.body and sw.choice_sig(
-            r_lo.program, r_lo.solution.assignment
-        ) == sw.choice_sig(r_hi.program, r_hi.solution.assignment):
-            return single_regime(schedule, visa, query)
-        return (
-            Regime.from_solved(r_lo, sub_lo, reason, ((win.axis, th, reason),)),
-            Regime.from_solved(r_hi, sub_hi),
-        )
+        merged = dedup.merge_leaf_regimes(r_lo, r_hi, sub_lo, sub_hi, (win.axis, th, reason))
+        return single_regime(schedule, visa, query) if merged is None else merged
     q_l = query.slice_query(sub_lo, 0.5, lower_targets)
     q_r = query.slice_query(sub_hi, 0.95, upper_targets)
     left = partition_region(schedule, visa, q_l, depth - 1, pts_cache)
@@ -222,9 +213,10 @@ def partition_region(
     if not isinstance(left, tuple) or not isinstance(right, tuple):
         return single_regime(schedule, visa, query)
     head = replace(
-        left[0], boundary=left[0].boundary or reason,
+        left[0],
+        boundary=left[0].boundary or reason,
         boundaries=((win.axis, th, reason), *left[0].boundaries),
-    )  # fmt: skip
+    )
     return (head, *left[1:], *right)
 
 

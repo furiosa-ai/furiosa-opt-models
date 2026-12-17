@@ -55,12 +55,20 @@ class ScheduleIr(StrictModel):
         out_c, in_c = Counter[str](), Counter[str]()
 
         def resolve_ext(ax: str, cnt: str | None, default: int) -> int:
-            if cnt is not None and cnt in extents:
-                return extents[cnt]
-            return extents.get(ax, extents.get(cnt or ax_cnt.get(ax) or "", default))
+            return extents[cnt] if cnt is not None and cnt in extents else extents.get(
+                ax, extents.get(cnt or ax_cnt.get(ax) or "", default)
+            )  # fmt: skip
+
+        def locs(seq: tuple[Step, ...], carry: str) -> frozenset[str]:
+            sp = carry.translate(str.maketrans("(),", "   ")).split()
+            return frozenset(k for k in sp if k != "_").union(*(
+                (s.bind, *s.all_outputs()) if isinstance(s, Run)
+                else locs(s.body, f"{s.carry} {s.bind or ''}") if isinstance(s, Each)
+                else locs((*s.then_body, *s.else_body), "") for s in seq
+            ))  # fmt: skip
 
         def walk(
-            body: tuple[Step, ...], factor: int, enc: tuple[tuple[str, str], ...],
+            body: tuple[Step, ...], factor: int, enc: tuple[tuple[str, str, frozenset[str]], ...],
             dom: PyMapping[str, tuple[int, int | None, frozenset[int]]], flags: tuple[bool, bool],
         ) -> None:  # fmt: skip
             in_loop, in_outer = flags
@@ -68,12 +76,17 @@ class ScheduleIr(StrictModel):
                 match step:
                     case Run():
                         axes = {ax for ax, _ in step.axes}
+                        pvars = {p.var for p in step.position if isinstance(p, tm.Index)}
+                        ops = tuple(o.name for o in step.operands)
                         divs = (
-                            act for ax, v in reversed(enc)
-                            if ax not in axes and (d := dom.get(v)) is not None
-                            and d[1] is None and (act := d[0] - len(d[2])) > 1
+                            act for ax, v, loc in reversed(enc)
+                            if ax not in axes and (d := dom.get(v)) is not None and d[1] is None
+                            and (act := d[0] - len(d[2])) > 1 and (not ops or (
+                                step.role != tm.OpRole.STORE and v not in pvars
+                                and not loc.intersection(ops)
+                            ))
                         )  # fmt: skip
-                        eff = factor if step.operands else reduce(lambda a, b: a // b, divs, factor)
+                        eff = reduce(lambda a, b: a // b, divs, factor)
                         bucket = in_c if in_outer else out_c
                         for k in dict.fromkeys((step.named, step.bind)):
                             bucket[k] += eff
@@ -86,7 +99,8 @@ class ScheduleIr(StrictModel):
                         if single_period and not in_loop and t is None and trips > 0:
                             trips = 1
                         if trips > 0:
-                            nxt = (*enc, (step.axis, step.var)) if t is not None else enc
+                            lc = locs(step.body, step.carry) if t else frozenset[str]()
+                            nxt = (*enc, (step.axis, step.var, lc)) if t is not None else enc
                             nd = {**dom, step.var: (trips, None, frozenset[int]())}
                             walk(step.body, factor * trips, nxt, nd, (True, in_outer or t is None))
                     case Branch():
@@ -107,13 +121,8 @@ class ScheduleIr(StrictModel):
                                     walk(step.else_body, r1, enc, ed, flags)
                             case tm.CountLe(axis=ax, count=cnt):
                                 ok = guard.holds(resolve_ext(ax, cnt, 0))
-                                walk(
-                                    step.then_body if ok else step.else_body,
-                                    factor,
-                                    enc,
-                                    dom,
-                                    flags,
-                                )
+                                arm = step.then_body if ok else step.else_body
+                                walk(arm, factor, enc, dom, flags)
 
         walk(self.body, 1, (), {}, (False, False))
         return dict(out_c), dict(in_c)
@@ -166,11 +175,8 @@ class Run(StrictModel):
     def method(self) -> ExecMethod:
         if eff := self.exec_method or sm.resolve_method(self.tu, self.dma, self.switch):
             return eff
-        return (
-            TdmaMethod()
-            if self.role in (tm.OpRole.LOAD, tm.OpRole.STORE)
-            else DirectMethod(tu=Tu.MAIN)
-        )
+        is_io = self.role in (tm.OpRole.LOAD, tm.OpRole.STORE)
+        return TdmaMethod() if is_io else DirectMethod(tu=Tu.MAIN)
 
     def all_outputs(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((self.output, *self.outputs)))

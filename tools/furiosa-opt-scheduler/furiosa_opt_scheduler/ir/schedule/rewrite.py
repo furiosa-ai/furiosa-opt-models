@@ -7,9 +7,11 @@ from collections.abc import Mapping as PyMapping
 
 from ...machine import Machine
 from ...result import Err, Ok, Result, fold
+from . import fuse_rules as fs
 from . import layout as ly
 from . import rules as rw
 from . import space_rules as sp
+from . import subtile_rules as st
 from . import temporal as tp
 from . import transfer_rules as tr
 from .rules import (
@@ -140,32 +142,8 @@ def apply(
                 sp.map_blocks(ir.body, on_fis), done[0], err, "Fission", f"no Each {ax!r}"
             )
 
-        case Fuse(axis=ax, index=idx):
-            seen, done = [0], [False]
-
-            def hdr(e: Each) -> tuple[object, ...]:
-                return (
-                    e.axis, e.count, e.var, e.tile, e.trip_offset,
-                    e.carry, e.init, e.bind, e.result,
-                )  # fmt: skip
-
-            def on_fuse(seq: tuple[Step, ...]) -> tuple[Step, ...] | None:
-                for i in range(len(seq) - 1):
-                    a, b = seq[i], seq[i + 1]
-                    if (
-                        not done[0] and isinstance(a, Each) and isinstance(b, Each)
-                        and a.axis == ax and hdr(a) == hdr(b)
-                    ):  # fmt: skip
-                        if seen[0] == idx:
-                            done[0] = True
-                            return (
-                                *seq[:i], a.model_copy(update={"body": (*a.body, *b.body)}),
-                                *seq[i + 2 :],
-                            )  # fmt: skip
-                        seen[0] += 1
-                return None
-
-            return finish(sp.map_blocks(ir.body, on_fuse), done[0], [], "Fuse", f"no pair #{idx}")
+        case Fuse():
+            return fs.fuse_each(ir, rule)
 
         case Interchange(outer=o_ax, inner=i_ax):
             if o_ax == i_ax:
@@ -211,7 +189,7 @@ def apply(
         case SplitAxis():
             return sp.split_axis(ir, rule)
         case SubTile():
-            return sp.sub_tile(ir, rule)
+            return st.sub_tile(ir, rule, target, bounds)
         case Residency():
             return rw.residency(ir, rule, target, bounds)
         case SliceFactor():
