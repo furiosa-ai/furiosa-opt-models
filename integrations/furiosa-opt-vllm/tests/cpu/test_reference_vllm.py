@@ -480,3 +480,4 @@ def test_logit_diagnostics_capture_full_rows_in_a_new_directory(
     metadata = json.loads(files[0].with_suffix(".json").read_text())
     assert metadata["actual_shape"] == [2, 3]
     assert metadata["generated_ids"] == [17, 19]
+    assert metadata["actual_kind"] == "logits"

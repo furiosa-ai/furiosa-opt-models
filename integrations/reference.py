@@ -440,6 +440,8 @@ class Reference:
         row_variation: torch.Tensor,
         input_ids: Sequence[int],
         generated_ids: Sequence[int] = (),
+        *,
+        logprobs: bool = False,
     ) -> None:
         """Optional CPU-tensor evidence; diagnostic I/O never replaces the test assertion."""
         directory = os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
@@ -481,6 +483,8 @@ class Reference:
                 "expected_shape": list(expected.shape),
                 "actual_dtype": str(actual.dtype),
                 "expected_dtype": str(expected.dtype),
+                "actual_kind": "logprobs" if logprobs else "logits",
+                "expected_kind": "logits",
                 "row_variation": row_variation.detach().float().tolist(),
                 "threshold": 0.02,
             }

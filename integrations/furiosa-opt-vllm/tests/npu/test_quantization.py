@@ -115,6 +115,7 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
             (measured.exp() - expected.exp()).abs().sum(-1) / 2,
             tokens[0].tolist(),
             generated,
+            logprobs=True,
         )
         assert (measured.exp() - expected.exp()).abs().sum(-1).max() / 2 < 0.02, (prompt, generated)
         # BF16 rounding can tie the two highest scores; compare each chosen probability.

@@ -201,6 +201,7 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
             row_variation,
             prompt[0].tolist(),
             actual.token_ids,
+            logprobs=True,
         )
         for measured, expected in zip(measured_rows, expected_rows, strict=True):
             assert (measured.exp() - expected).abs().sum() / 2 < 0.02
