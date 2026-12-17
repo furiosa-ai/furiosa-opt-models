@@ -38,7 +38,7 @@ def forward(
     snapshot: ScheduledBatch | SequenceInputRows,
     *,
     keep_all_rows: bool,
-    feed: Mapping[int, engine.HbmTensor | tuple[engine.decoder.Submission, int]],
+    feed: Mapping[int, engine.HbmTensor | tuple[engine.HbmTensor | engine.decoder.Submission, int]],
 ) -> Rows:
     """Each call's rows with the request rows they hold: hidden rows, or a causal decoder's greedy
     token of each kept row; a request in `feed` takes its one row's token on the device."""
@@ -61,7 +61,7 @@ def paged(
     snapshot: ScheduledBatch | SequenceInputRows,
     *,
     keep_all_rows: bool,
-    feed: Mapping[int, engine.HbmTensor | tuple[engine.decoder.Submission, int]],
+    feed: Mapping[int, engine.HbmTensor | tuple[engine.HbmTensor | engine.decoder.Submission, int]],
 ) -> Rows:
     """Submit one scheduler batch and yield its decoder-sized submissions over the paged cache."""
     positions = snapshot.cached

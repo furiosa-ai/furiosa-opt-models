@@ -1118,6 +1118,16 @@ impl Implementation {
                 Err(refusal) => refused.push(refusal),
             }
         }
+        if served.is_empty()
+            && let Some(output) = output
+        {
+            // An output variant is optional only when the checkpoint's default model is valid.
+            Self::choose_output(name, implementations, source, None)?;
+            return Err(LoadError::Unsupported {
+                name: "output".into(),
+                reason: format!("{name} has no registered {output:?} output for this checkpoint"),
+            });
+        }
         let invalid = |reason: String| LoadError::InvalidData {
             name: name.into(),
             reason,
@@ -1350,6 +1360,23 @@ mod tests {
 
     /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type
     /// under fixed tiling.
+    #[test]
+    fn refuses_missing_output_only_after_the_default_checkpoint_is_valid() {
+        assert!(matches!(
+            Implementation::choose_output("Causal", SIZES, &source("small"), Some(Output::Logits)),
+            Err(LoadError::Unsupported { name, .. }) if name == "output"
+        ));
+        assert!(matches!(
+            Implementation::choose_output(
+                "Causal",
+                SIZES,
+                &source("unknown"),
+                Some(Output::Logits)
+            ),
+            Err(LoadError::InvalidData { .. })
+        ));
+    }
+
     #[test]
     fn loads_by_tiling() {
         let empty = tempfile::tempdir().unwrap();

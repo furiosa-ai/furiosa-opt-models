@@ -1,7 +1,8 @@
 """Select each scheduled request's next token with SGLang's generation contract.
 
-- A step returns once its engine calls are submitted, without waiting for them.
-- A token-output root selects greedy tokens on the device; other sampling and scoring are refused.
+- Token-output steps return after submission and keep greedy tokens on the device.
+- Logits steps copy outputs to host Rust sampling, then retain their uploaded token feed before
+  a dependent overlap submission.
 - The plugin's result hook publishes each token to SGLang and keeps its HBM value for the next
   decode row, so that row need not upload a token already resident on the device.
 """
@@ -86,10 +87,10 @@ class Token:
     """A request slot's next token, kept as a row of its device submission."""
 
     request_id: str
-    submission: engine.decoder.Submission
+    submission: engine.HbmTensor | engine.decoder.Submission
     row: int
 
-    def operand(self) -> tuple[engine.decoder.Submission, int]:
+    def operand(self) -> tuple[engine.HbmTensor | engine.decoder.Submission, int]:
         return self.submission, self.row
 
 
@@ -116,7 +117,10 @@ class Sampled(GenerationBatchResult):
         *,
         logits: bool = False,
         vocabulary: int | None = None,
+        runner: Runner | None = None,
     ) -> None:
+        if logits and (runner is None or vocabulary is None):
+            raise ValueError("logits output requires its runner and vocabulary")
         # SGLang copies and relays these zeros before it processes the step; the decode rows that
         # follow take the selected token on the device.
         super().__init__(
@@ -129,6 +133,7 @@ class Sampled(GenerationBatchResult):
         self.choices = choices
         self.logits = logits
         self.vocabulary = vocabulary
+        self.runner = runner
 
     def collect(self) -> None:
         """Replace the step's tokens in the result SGLang is about to process, once."""
@@ -157,11 +162,17 @@ class Sampled(GenerationBatchResult):
                 allowed_token_masks=masks,
                 vocabulary=self.vocabulary,
             )
+            if self.runner is None:
+                raise RuntimeError("logits output requires its scheduled runner")
+            token_values = engine.HostTensor(sampled, dtype="int32").to_hbm(
+                self.runner.model.loaded.core.device
+            )
             row = 0
             for kept, _ in self.calls:
                 for request, _ in kept:
                     choice = self.choices[request]
                     ids[choice.result_row] = sampled[row]
+                    self.runner.selected[choice.slot] = Token(choice.request_id, token_values, row)
                     row += 1
         else:
             submissions: list[engine.decoder.Submission] = []
@@ -184,8 +195,7 @@ class Sampled(GenerationBatchResult):
 
 
 def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) -> Sampled:
-    """Submit the step's engine calls and return its result without waiting for them; with
-    `overlap`, SGLang processes the step before this one while the device runs."""
+    """Submit scheduled rows; logits sampling resolves before dependent overlap rows may run."""
     issued = runner.issued
     # SGLang processes a step before it issues the second one after it, or the next one without
     # overlap, and the plugin's hook publishes its selected tokens as SGLang processes it.
@@ -259,11 +269,12 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
             for row, (i, _) in enumerate(kept):
                 choice = choices[i]
                 selected[choice.slot] = Token(choice.request_id, tokens, row)
-    else:
-        # A host-selected token must be uploaded by SGLang's next scheduled request.
-        for slot in slots:
-            selected.pop(slot, None)
-    result = Sampled(calls, len(slots), choices, logits=logits, vocabulary=model.core.vocabulary)
+    result = Sampled(
+        calls, len(slots), choices, logits=logits, vocabulary=model.core.vocabulary, runner=runner
+    )
+    if logits:
+        # Resolve host sampling before an overlap step can read its dependent token.
+        result.collect()
     issued.append(result)
     return result
 
@@ -303,7 +314,7 @@ def rust_sampler(runner: Runner, request: Req, slot: int) -> engine.sampling.Log
         repetition_penalty=float(params.repetition_penalty),
         presence_penalty=float(params.presence_penalty),
         frequency_penalty=float(params.frequency_penalty),
-        logit_bias=params.logit_bias or {},
+        logit_bias={int(token): bias for token, bias in (params.logit_bias or {}).items()},
     )
     runner.samplers[slot] = (request_id, sampler)
     return sampler

@@ -103,6 +103,6 @@ def prefer_logits(
     candidate = options.output(engine.decoder.Output.LOGITS)
     try:
         candidate.parse(checkpoint)
-    except (NotImplementedError, ValueError):
+    except NotImplementedError:
         return options
     return candidate
