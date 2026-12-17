@@ -42,7 +42,7 @@ class RustEmitter:
 
     @classmethod
     def of(cls, schedule: sc.ScheduleIr, imports: tuple[str, ...] = ()) -> RustEmitter:
-        axes, tiled_pairs = list[str](), list[tuple[str, int]]()
+        axes, branch_axes, tiled_pairs = list[str](), list[str](), list[tuple[str, int]]()
 
         def note(ax: str) -> None:
             if ax not in axes:
@@ -62,9 +62,12 @@ class RustEmitter:
                         if isinstance(b, sc.Start | sc.End):
                             note(b.axis)
                 case sc.Branch(axis=ax):
-                    note(ax)
+                    if ax not in branch_axes:
+                        branch_axes.append(ax)
                 case sc.Empty():
                     pass
+        for ax in branch_axes:
+            note(ax)
         axis_range = {a: a.lower() if a.lower().endswith("s") else f"{a.lower()}s" for a in axes}
         tiled_vars: dict[tuple[str, int], str] = {}
         axis_tile_var: dict[str, str] = {}

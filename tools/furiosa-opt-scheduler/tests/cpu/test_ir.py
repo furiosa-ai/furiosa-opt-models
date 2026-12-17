@@ -997,3 +997,50 @@ def test_graph_rustworkx_deterministic_semantics() -> None:
     neg = {"a": -2.0, "b": -5.0}
     assert longest_path(["a", "b"], [("a", "b")], lambda n: neg[n]) == pytest.approx(-2.0)
     assert longest_path([], [], lambda _: 1.0) == 0.0
+
+
+def test_unquote_branch_preserves_fold_axis_order() -> None:
+    """Wrapping a `Fold(Layer)` inside a `Branch(Row)` keeps `(layers, rows)` parameter order."""
+    dm = make_dm()
+    fold = sc.Fold(
+        axis="Layer",
+        start=sc.Start(axis="Layer"),
+        end=sc.End(axis="Layer"),
+        var="l",
+        carries=(
+            sc.Carry(init=sc.ValId(0), param=sc.ValId(1), result=sc.ValId(1), out=sc.ValId(2)),
+        ),
+        body=(),
+    )
+    ir = sc.ScheduleIr(
+        family="branch::axis_order",
+        chips=1,
+        inputs=(sc.ValId(0),),
+        outputs=(sc.ValId(4),),
+        values={sc.ValId(i): dm for i in range(5)},
+        body=(
+            sc.Branch(
+                axis="Row",
+                threshold=16,
+                inputs=(sc.ValId(0),),
+                merges=(sc.Merge(then_val=sc.ValId(2), else_val=sc.ValId(3), out=sc.ValId(4)),),
+                then_body=(fold,),
+                else_body=(
+                    fold.model_copy(
+                        update={
+                            "carries": (
+                                sc.Carry(
+                                    init=sc.ValId(0),
+                                    param=sc.ValId(1),
+                                    result=sc.ValId(1),
+                                    out=sc.ValId(3),
+                                ),
+                            )
+                        }
+                    ),
+                ),
+            ),
+        ),
+    )
+    rs = em.emit_rust(ir)
+    assert rs.index("layers: Range<Layer>") < rs.index("rows: Range<Row>")
