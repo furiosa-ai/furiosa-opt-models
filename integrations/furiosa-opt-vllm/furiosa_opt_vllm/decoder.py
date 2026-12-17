@@ -67,6 +67,8 @@ class Decoder:
         loaded = decoder.loaded(mapped if copy is None else copy)
         match loaded.model:
             case engine.Decoder(window=window) if model.max_model_len > window:
+                # A retained refusal traceback must not retain the loaded device owners.
+                del loaded, decoder, device
                 raise Refused("max_model_len", f"requires max_model_len at most {window}")
             case _:
                 return loaded
