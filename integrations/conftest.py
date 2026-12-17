@@ -140,7 +140,6 @@ class Row(TypedDict):
     task: str
     revision: str
     serve: NotRequired[list[str]]
-    sglang: NotRequired[list[str]]
     download: NotRequired[list[str]]
     reference: NotRequired[str]
     chat: NotRequired[bool]

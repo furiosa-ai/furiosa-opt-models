@@ -112,8 +112,7 @@
       "forward": "llama31_8b_nvfp4_forward",
       "chat": true,
       "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
-      "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--quantization", "modelopt_fp4"],
-      "sglang": ["--kv-cache-dtype", "bf16", "--quantization", "modelopt_fp4"],
+      "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
       "download": ["*.json", "*.safetensors"]
     },
     {

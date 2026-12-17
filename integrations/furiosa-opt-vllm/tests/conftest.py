@@ -95,7 +95,6 @@ class Options(TypedDict, total=False):
     kv_cache_dtype: CacheDType
     language_model_only: bool
     max_model_len: int
-    quantization: str
     tensor_parallel_size: int
 
 

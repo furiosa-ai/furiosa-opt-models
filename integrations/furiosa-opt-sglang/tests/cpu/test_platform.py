@@ -1,5 +1,7 @@
 """The plugin rejects unsupported server options before a scheduler loads the model."""
 
+import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -130,36 +132,71 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     assert error.value.option == option
 
 
-@pytest.mark.parametrize("quantization", ["modelopt_fp4", "modelopt"])
-def test_refuses_native_nvfp4_option_on_bf16_checkpoint(quantization: str) -> None:
-    """An explicit native NVFP4 method must not leave a BF16 checkpoint unquantized."""
-    arguments = prepare_server_args(
-        ["--model-path", "Qwen/Qwen3-1.7B", "--quantization", quantization]
-    )
-    with pytest.raises(Refused) as error:
-        arguments.resolve_once()
-    assert error.value.option == "quantization"
-    assert "NVFP4" in error.value.requirement
+def sidecar(directory: Path) -> None:
+    """Moves config.json's quantization to ModelOpt's hf_quant_config.json beside it."""
+    path = directory / "config.json"
+    config = json.loads(path.read_text())
+    declared = config.pop("quantization_config")
+    path.write_text(json.dumps(config))
+    (directory / "hf_quant_config.json").write_text(json.dumps({"quantization": declared}))
 
 
 @pytest.mark.parametrize(
-    "quantization", [None, "modelopt", "modelopt_fp4"], ids=["auto", "modelopt", "native-option"]
+    ("model", "quantization", "edit"),
+    [
+        ("Qwen/Qwen3-1.7B", "modelopt_fp4", None),
+        ("Qwen/Qwen3-1.7B", "modelopt", None),
+        pytest.param("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp4", sidecar, id="sidecar"),
+    ],
 )
-def test_accepts_native_nvfp4_checkpoint(quantization: str | None) -> None:
-    """The checkpoint loads with SGLang's native method and default radix cache enabled."""
+def test_refuses_native_nvfp4_option_on_bf16_checkpoint(
+    model: str, quantization: str, edit: Callable[[Path], None] | None, tmp_path: Path
+) -> None:
+    """An explicit method must be the one config.json declares, which the engine loads."""
+    AutoConfig.from_pretrained(model, revision=INVENTORY.revisions[model]).save_pretrained(tmp_path)
+    if edit is not None:
+        edit(tmp_path)
+    arguments = prepare_server_args(["--model-path", str(tmp_path), "--quantization", quantization])
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "quantization"
+
+
+def test_refuses_fp8_mismatch() -> None:
+    """A compressed-tensors FP8 checkpoint refuses the NVFP4 method, SGLang's own check included."""
+    model = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic"
+    flags = ["--model-path", model, "--revision", INVENTORY.revisions[model]]
+    arguments = prepare_server_args([*flags, "--quantization", "modelopt_fp4"])
+    with pytest.raises(ValueError, match="compressed-tensors"):
+        arguments.resolve_once()
+
+
+@pytest.mark.parametrize(
+    ("model", "quantization"),
+    [
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", None),
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt"),
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp4"),
+        ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "compressed-tensors"),
+    ],
+    ids=["auto", "modelopt", "native-option", "compressed-tensors"],
+)
+def test_accepts_native_nvfp4_checkpoint(model: str, quantization: str | None) -> None:
+    """The checkpoint config works by default and with SGLang's matching native option."""
     flags = [
         "--model-path",
-        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        model,
         "--revision",
-        "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+        INVENTORY.revisions[model],
         "--kv-cache-dtype",
         "bf16",
+        "--disable-radix-cache",
     ]
     if quantization is not None:
         flags.extend(["--quantization", quantization])
     arguments = prepare_server_args(flags)
     arguments.resolve_once()
-    assert arguments.disable_radix_cache is False
+    assert arguments.disable_radix_cache is True
 
 
 @pytest.mark.feature("FP8 KV cache", when="unsupported")

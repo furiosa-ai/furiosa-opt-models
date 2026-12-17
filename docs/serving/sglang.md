@@ -10,7 +10,7 @@ The platform accepts these values:
 | Option | Accepted values |
 | --- | --- |
 | `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
-| `--quantization` | SGLang's method string, checked against the checkpoint config at startup; unset uses checkpoint-config detection. Currently accepts `modelopt_fp4` / `modelopt` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) config |
+| `--quantization` | The checkpoint's own method in its `config.json`, checked at startup; a ModelOpt checkpoint also takes `modelopt` or SGLang's method of its algorithm, such as `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) config. Unset uses checkpoint-config detection |
 | `--dtype` | `auto`, `bfloat16` |
 | `--load-format` | `auto`, `safetensors` |
 | `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |
