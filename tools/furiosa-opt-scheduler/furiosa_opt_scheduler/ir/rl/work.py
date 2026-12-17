@@ -41,10 +41,7 @@ class RawWorkBase(InputModel):
 
     @staticmethod
     def parse_scalar(raw: str) -> Result[Scalar, str]:
-        try:
-            return Ok(Scalar.parse(raw))
-        except ValueError as exc:
-            return Err(str(exc))
+        return Scalar.parse(raw)
 
 
 class RawHbmWork(RawWorkBase):
@@ -58,10 +55,9 @@ class RawHbmWork(RawWorkBase):
         del chips
         if self.burst < 1:
             return Err(f"non-positive HBM burst {self.burst}")
-        try:
-            direction = HbmDirection.parse(self.direction)
-        except ValueError as exc:
-            return Err(str(exc))
+        if isinstance(dir_res := HbmDirection.parse(self.direction), Err):
+            return dir_res
+        direction = dir_res.value
         match self.channel.strip().lower():
             case "tdma":
                 channel = Engine.TDMA

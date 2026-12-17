@@ -6,7 +6,7 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
 
 from ...ir.mapping import Broadcast, Mapping, Padding, Pair
-from ...ir.schedule import layout as ly
+from ...ir.schedule import method as ly
 from ...machine import Machine
 from .route_match import factorized_route
 

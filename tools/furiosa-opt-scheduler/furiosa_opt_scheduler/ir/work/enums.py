@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from enum import StrEnum
 
+from ...result import Err, Ok, Result
+
 __all__ = [
     "Allocation",
     "ComputeUnit",
@@ -40,12 +42,12 @@ class MemorySpace(StrEnum):
     DM, TRF, VRF, HBM, SPM = "Dm", "Trf", "Vrf", "Hbm", "Spm"
 
     @classmethod
-    def parse(cls, text: str) -> MemorySpace:
+    def parse(cls, text: str) -> Result[MemorySpace, str]:
         k = text.strip().lower()
         alt = {"sram": cls.DM, "dram": cls.HBM}
         if hit := alt.get(k) or next((m for m in cls if m.value.lower() == k), None):
-            return hit
-        raise ValueError(f"unknown memory space: {text!r}")
+            return Ok(hit)
+        return Err(f"unknown memory space: {text!r}")
 
 
 class HbmDirection(StrEnum):
@@ -56,7 +58,7 @@ class HbmDirection(StrEnum):
         return self in (HbmDirection.WRITE, HbmDirection.RW)
 
     @classmethod
-    def parse(cls, text: str) -> HbmDirection:
+    def parse(cls, text: str) -> Result[HbmDirection, str]:
         k = text.strip().lower()
         alt = {
             "load": cls.READ,
@@ -67,8 +69,8 @@ class HbmDirection(StrEnum):
             "read_write": cls.RW,
         }
         if hit := alt.get(k) or next((m for m in cls if m.value.lower() == k), None):
-            return hit
-        raise ValueError(f"unknown HBM direction: {text!r}")
+            return Ok(hit)
+        return Err(f"unknown HBM direction: {text!r}")
 
 
 def scale_count(value: int, factor: float) -> int:

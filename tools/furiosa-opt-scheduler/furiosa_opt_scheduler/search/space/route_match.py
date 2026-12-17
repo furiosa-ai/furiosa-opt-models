@@ -7,7 +7,7 @@ from collections.abc import Mapping as PyMapping
 from collections.abc import Sequence
 
 from ...ir.mapping import Broadcast, Mapping, Modulo, Padding, Pair, Resize, Stride, Symbol
-from ...ir.schedule import layout as ly
+from ...ir.schedule import method as ly
 
 __all__ = [
     "coalesce_atoms", "factorized_inter_transpose", "factorized_route",

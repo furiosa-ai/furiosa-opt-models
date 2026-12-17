@@ -7,6 +7,7 @@ from typing import Protocol
 
 from lark import Lark, LarkError, Token, Tree
 
+from ...result import Err, Ok, Result
 from .nodes import (
     At,
     Broadcast,
@@ -49,43 +50,51 @@ IDENT: /[A-Za-z_][A-Za-z0-9_]*/
 MAPPING_PARSER: MappingParser = Lark(MAPPING_GRAMMAR, parser="lalr")
 
 
-def parse(text: str, sizes: PyMapping[str, int] | None = None) -> Mapping:
+def parse(text: str, sizes: PyMapping[str, int] | None = None) -> Result[Mapping, str]:
     """Parses `m![...]` surface syntax into the `Mapping` AST."""
     try:
         tree = MAPPING_PARSER.parse(text)
     except LarkError as exc:
-        raise ValueError(f"invalid mapping expression: {text!r}") from exc
+        return Err(f"invalid mapping expression: {text!r}: {exc}")
     size_map = sizes or {}
 
-    def walk(node: Tree[Token] | Token) -> Mapping:
+    def walk(node: Tree[Token] | Token) -> Result[Mapping, str]:
         if isinstance(node, Token):
-            raise ValueError("expected mapping expression")
+            return Err("expected mapping expression")
         ch = node.children
         match node.data:
             case "unwrap":
                 return walk(ch[1])
             case "pair":
-                return Pair(left=walk(ch[0]), right=walk(ch[1]))
+                if isinstance(lr := walk(ch[0]), Err):
+                    return lr
+                if isinstance(rr := walk(ch[1]), Err):
+                    return rr
+                return Ok(Pair(left=lr.value, right=rr.value))
             case "stride":
-                return Stride(inner=walk(ch[0]), stride=int(str(ch[1])))
+                return walk(ch[0]).map(lambda inner: Stride(inner=inner, stride=int(str(ch[1]))))
             case "modulo":
-                return Modulo(inner=walk(ch[0]), modulo=int(str(ch[1])))
+                return walk(ch[0]).map(lambda inner: Modulo(inner=inner, modulo=int(str(ch[1]))))
             case "resize":
-                return Resize(inner=walk(ch[0]), resize=int(str(ch[1])))
+                return walk(ch[0]).map(lambda inner: Resize(inner=inner, resize=int(str(ch[1]))))
             case "pad_bottom" | "pad_zero" | "pad_top":
                 pk = PaddingKind(node.data[4:].capitalize())
-                return Padding(inner=walk(ch[0]), padding=int(str(ch[1])), padding_kind=pk)
+                return walk(ch[0]).map(
+                    lambda inner: Padding(inner=inner, padding=int(str(ch[1])), padding_kind=pk)
+                )
             case "shift_pos" | "shift_neg":
                 off = int(str(ch[1]))
-                return Shift(axis=walk(ch[0]), offset=-off if node.data == "shift_neg" else off)
+                adj = -off if node.data == "shift_neg" else off
+                return walk(ch[0]).map(lambda axis: Shift(axis=axis, offset=adj))
             case "at":
-                return At(index=int(str(ch[0])))
+                return Ok(At(index=int(str(ch[0]))))
             case "broadcast":
-                return Broadcast(size=int(str(ch[0])))
+                return Ok(Broadcast(size=int(str(ch[0]))))
             case "symbol":
-                return Symbol(symbol=(sym := str(ch[0])), size=size_map.get(sym, 0))
+                sym = str(ch[0])
+                return Ok(Symbol(symbol=sym, size=size_map.get(sym, 0)))
             case _:
-                raise ValueError(f"unexpected mapping rule: {node.data!r}")
+                return Err(f"unexpected mapping rule: {node.data!r}")
 
     return walk(tree)
 

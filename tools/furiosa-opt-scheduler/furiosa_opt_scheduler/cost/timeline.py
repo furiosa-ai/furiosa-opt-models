@@ -1,4 +1,4 @@
-"""Five-engine chronological discrete-event timeline estimator shared across IR stages."""
+"""Five-engine chronological discrete-event timeline estimator keyed directly by `OpId`."""
 
 from __future__ import annotations
 
@@ -9,36 +9,34 @@ from typing import Generic, TypeVar
 
 from ..ir import work
 from ..ir.rl import RlIr
-from ..ir.schedule import ScheduleIr
-from ..ir.visa import VisaIr
-from ..ir.work import Engine, HbmDirection, MemorySpace
+from ..ir.schedule import ir as sc
+from ..ir.visa.ir import VisaIr
+from ..ir.work import Engine, HbmDirection
 from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
 from .duration import duration
-from .events import Coord, Event, EventGraph, Shape, branch_levels, expand
+from .events import Coord, Event, EventGraph, Shape, expand, fold_trips
 from .fold import FoldRuntime, SimCursors
 
 __all__ = [
     "Convergence", "Coord", "Event", "EventGraph", "Shape",
-    "Span", "Timeline", "branch_levels", "estimate", "expand", "simulate",
+    "Timeline", "TimelineSpan", "branch_levels", "estimate", "expand", "simulate",
 ]  # fmt: skip
 
-S = TypeVar("S", ScheduleIr, VisaIr, RlIr)
+S = TypeVar("S", sc.ScheduleIr, VisaIr, RlIr)
 MAX_FIXED_POINT_ITERS = 4
 
 
 class Convergence(StrEnum):
     """Fixed-point convergence outcome of bounded contention simulation."""
 
-    CONVERGED = "converged"
-    OSCILLATING = "oscillating"
-    BUDGET_EXHAUSTED = "budget_exhausted"
+    CONVERGED, OSCILLATING, BUDGET_EXHAUSTED = "converged", "oscillating", "budget_exhausted"
 
 
 @dataclass(frozen=True, slots=True)
-class Span:
-    """One scheduled or lowered hardware operation on an engine queue."""
+class TimelineSpan:
+    """One scheduled or lowered hardware operation on an engine queue, keyed by `OpId`."""
 
-    origin: str
+    op_id: sc.OpId | None
     engine: Engine
     start: Interval
     end: Interval
@@ -49,38 +47,54 @@ class Span:
 class Timeline(Generic[S]):
     """Five-engine max-plus timeline tagged with its IR stage `S`."""
 
-    spans: tuple[Span, ...]
+    spans: tuple[TimelineSpan, ...]
     total: Interval
     compiler_gap: Duration = Duration.ZERO
     convergence: Convergence = Convergence.CONVERGED
 
 
+def branch_levels(schedule: sc.ScheduleIr, shape: Shape) -> int:
+    """Counts active runtime `Branch` dispatch levels executed at `shape`."""
+    extents = dict(shape.axes)
+
+    def walk(stmts: tuple[sc.Stmt, ...], mult: int, loop_vals: dict[str, int]) -> int:
+        total = 0
+        for st in stmts:
+            match st:
+                case sc.Fold(body=body):
+                    if (trips := fold_trips(st, extents, loop_vals)) > 0:
+                        total += walk(body, mult * trips, {**loop_vals, st.var: 0})
+                case sc.Branch(axis=ax, threshold=th, then_body=tb, else_body=eb):
+                    total += mult + walk(tb if extents.get(ax, 0) <= th else eb, mult, loop_vals)
+                case sc.Empty() | sc.Op():
+                    pass
+        return total
+
+    return walk(schedule.body, 1, {})
+
+
 def simulate(
-    graph: EventGraph | work.Graph,
+    graph: EventGraph,
     machine: Machine,
     extra_sync: Interval,
     compiler: Compiler | None = None,
-) -> tuple[tuple[Span, ...], Interval, Convergence]:
+) -> tuple[tuple[TimelineSpan, ...], Interval, Convergence]:
     """Runs chronological discrete-event simulation with bounded contention fixed-point."""
-    event_graph = graph if isinstance(graph, EventGraph) else EventGraph.from_work(graph)
-    events = event_graph.events
-    count = len(events)
+    events, count = graph.events, len(graph.events)
     if count == 0:
         return (), Interval.ZERO, Convergence.CONVERGED
-
     successors: list[list[int]] = [[] for _ in range(count)]
     base_indegree = [0] * count
-    for src_index, dst_index in event_graph.edges:
+    for src_index, dst_index in graph.edges:
         successors[src_index].append(dst_index)
         base_indegree[dst_index] += 1
 
-    def run_pass(modes: tuple[MemoryContention, ...]) -> tuple[tuple[Span, ...], Interval]:
+    def run_pass(modes: tuple[MemoryContention, ...]) -> tuple[tuple[TimelineSpan, ...], Interval]:
         indegree, dep_ready = list(base_indegree), [Interval.ZERO] * count
         cur = SimCursors(dict.fromkeys(Engine, Interval.ZERO))
-        fold_rt = FoldRuntime.of(event_graph.folds) if event_graph.folds else None
+        fold_rt = FoldRuntime.of(graph.folds) if graph.folds else None
         ready_queues: dict[Engine, list[tuple[float, float, int]]] = {e: [] for e in Engine}
-        scheduled = [False] * count
-        spans: list[Span | None] = [None] * count
+        scheduled, spans = [False] * count, list[TimelineSpan | None]([None] * count)
         for index in range(count):
             if indegree[index] == 0:
                 heapq.heappush(ready_queues[events[index].item.engine], (0.0, 0.0, index))
@@ -101,12 +115,13 @@ def simulate(
             best_key: tuple[float, float, int] | None = None
             best_start = Interval.ZERO
             for engine, queue in ready_queues.items():
-                if queue:
-                    head_idx = queue[0][2]
-                    start = cur.ready(events[head_idx].item, dep_ready[head_idx])
-                    key = (start.midpoint.microseconds, start.lower.microseconds, head_idx)
-                    if best_key is None or key < best_key:
-                        best_key, best_engine, best_start = key, engine, start
+                if not queue:
+                    continue
+                head_idx = queue[0][2]
+                start = cur.ready(events[head_idx].item, dep_ready[head_idx])
+                key = (start.midpoint.microseconds, start.lower.microseconds, head_idx)
+                if best_key is None or key < best_key:
+                    best_key, best_engine, best_start = key, engine, start
             if best_engine is None:
                 index = min(
                     (i for i in range(count) if not scheduled[i]), key=lambda i: (indegree[i], i)
@@ -120,30 +135,26 @@ def simulate(
                 engine, start = best_engine, best_start
             if scheduled[index]:
                 continue
-            scheduled[index] = True
-            done += 1
+            scheduled[index], done = True, done + 1
             event = events[index]
             end = start + duration(event.item, modes[index], machine, compiler) + extra_sync
             cur.advance(event.item, end)
-            spans[index] = Span(event.origin, engine, start, end, event.coord)
+            spans[index] = TimelineSpan(event.op_id, engine, start, end, event.coord)
             for dst_index in successors[index]:
-                if fold_rt is not None and fold_rt.hold_successor(
+                if fold_rt is None or not fold_rt.hold_successor(
                     index, dst_index, events[dst_index].item.engine
                 ):
-                    continue
-                release_dep(dst_index, end)
+                    release_dep(dst_index, end)
             if fold_rt is not None:
                 for dst_index, rel_at in fold_rt.complete(index, event.item, end, cur):
                     release_dep(dst_index, rel_at)
-        return tuple(span for span in spans if span is not None), cur.total
+        return tuple(s for s in spans if s is not None), cur.total
 
     def classify(
-        index: int,
-        item: work.Item,
-        span: Span,
-        hbm_windows: list[tuple[int, Engine, Interval, Interval]],
-        pcie_windows: list[tuple[int, Interval, Interval]],
-    ) -> MemoryContention:
+        index: int, item: work.Item, span: TimelineSpan,
+        hbm_w: list[tuple[int, Engine, Interval, Interval]],
+        pcie_w: list[tuple[int, Interval, Interval]],
+    ) -> MemoryContention:  # fmt: skip
         start, end = span.start, span.end
         if isinstance(item, work.Hbm):
             if item.direction is HbmDirection.RW:
@@ -151,68 +162,63 @@ def simulate(
             over_hbm = any(
                 other != index and eng is not item.engine
                 and we.upper > start.lower and ws.lower < end.upper
-                for other, eng, ws, we in hbm_windows
+                for other, eng, ws, we in hbm_w
             )  # fmt: skip
             over_pcie = any(
                 other != index and we.upper > start.lower and ws.lower < end.upper
-                for other, ws, we in pcie_windows
+                for other, ws, we in pcie_w
             )
             if over_hbm or over_pcie:
                 return MemoryContention.CONTENDED
         elif isinstance(item, work.Dpe | work.Sram) and any(
             other != index and eng is not item.engine
             and we.upper > start.lower and ws.lower < end.upper
-            for other, eng, ws, we in hbm_windows
+            for other, eng, ws, we in hbm_w
         ):  # fmt: skip
             return MemoryContention.CONTENDED
         return MemoryContention.UNCONTENDED
 
     modes = (MemoryContention.UNCONTENDED,) * count
     visited: set[tuple[MemoryContention, ...]] = {modes}
-    spans: tuple[Span, ...] = ()
-    total, convergence = Interval.ZERO, Convergence.BUDGET_EXHAUSTED
-
+    spans, total = tuple[TimelineSpan, ...](), Interval.ZERO
     for _ in range(MAX_FIXED_POINT_ITERS):
         spans, total = run_pass(modes)
-        hbm_windows = [
-            (idx, ev.item.engine, spans[idx].start, spans[idx].end)
-            for idx, ev in enumerate(events) if isinstance(ev.item, work.Hbm)
+        hbm_w = [
+            (i, ev.item.engine, spans[i].start, spans[i].end)
+            for i, ev in enumerate(events) if isinstance(ev.item, work.Hbm)
         ]  # fmt: skip
-        pcie_windows = [
-            (idx, spans[idx].start, spans[idx].end)
-            for idx, ev in enumerate(events) if isinstance(ev.item, work.Link)
+        pcie_w = [
+            (i, spans[i].start, spans[i].end)
+            for i, ev in enumerate(events) if isinstance(ev.item, work.Link)
         ]  # fmt: skip
-        next_modes = tuple(
-            classify(idx, ev.item, spans[idx], hbm_windows, pcie_windows)
-            for idx, ev in enumerate(events)
-        )
-        if next_modes == modes:
-            convergence = Convergence.CONVERGED
-            break
-        if next_modes in visited:
-            convergence = Convergence.OSCILLATING
-            break
-        visited.add(next_modes)
-        modes = next_modes
-
-    return spans, total, convergence
+        nxt = tuple(classify(i, ev.item, spans[i], hbm_w, pcie_w) for i, ev in enumerate(events))
+        if nxt == modes:
+            return spans, total, Convergence.CONVERGED
+        if nxt in visited:
+            return spans, total, Convergence.OSCILLATING
+        visited.add(nxt)
+        modes = nxt
+    return spans, total, Convergence.BUDGET_EXHAUSTED
 
 
 def estimate(
     ir: S, shape: Shape, machine: Machine, *,
     visa: VisaIr | None = None, compiler: Compiler | None = None,
 ) -> Timeline[S]:  # fmt: skip
-    """Evaluates `ScheduleIr` (with leaf `visa`), `VisaIr`, or `RlIr` on one shared timeline."""
+    """Evaluates canonical `ScheduleIr` (with `visa`), `VisaIr`, or `RlIr` on one timeline."""
     comp, ideal_comp = compiler or Compiler(), Compiler.ideal()
-    if isinstance(ir, ScheduleIr):
-        if visa is None:
-            raise ValueError("ScheduleIr estimate requires VisaIr leaf commands")
-        event_graph = expand(ir, visa, shape, dpe_sat_rows=machine.chip.cluster.pe.tu.dpe.fp8_cols)
-    else:
-        event_graph = EventGraph.from_work(ir.graph)
-    ideal_spans, ideal_total, ideal_conv = simulate(event_graph, machine, Interval.ZERO, ideal_comp)
-    sync_iv, allocs = comp.extra_sync.interval, event_graph.allocations
-    dm_live = max((a.live for a in allocs if a.memory is MemorySpace.DM), default=0)
+    match ir:
+        case sc.ScheduleIr():
+            leaf_visa = visa if visa is not None else VisaIr(ir.family, ir.chips, {})
+            graph = expand(
+                ir, leaf_visa, shape, dpe_sat_rows=machine.chip.cluster.pe.tu.dpe.fp8_cols
+            )
+        case VisaIr():
+            graph = EventGraph.from_visa(ir)
+        case RlIr():
+            graph = EventGraph.from_rl(ir)
+    ideal_spans, ideal_total, ideal_conv = simulate(graph, machine, Interval.ZERO, ideal_comp)
+    sync_iv, dm_live = comp.extra_sync.interval, graph.memory.dm
     extra_dm = max(0, dm_live - comp.dm_limit(machine)) - max(0, dm_live - machine.chip.dm)
     spill_iv = (
         duration(
@@ -221,7 +227,7 @@ def estimate(
         )
         if extra_dm > 0 else Interval.ZERO
     )  # fmt: skip
-    levels = branch_levels(ir, shape) if isinstance(ir, ScheduleIr) else 0
+    levels = branch_levels(ir, shape) if isinstance(ir, sc.ScheduleIr) else 0
     dispatch_iv = comp.branch_dispatch * levels if levels > 0 else Interval.ZERO
     rate_debt = (
         comp.sub_trf_scale != ideal_comp.sub_trf_scale
@@ -234,7 +240,7 @@ def estimate(
     ):  # fmt: skip
         return Timeline(spans=ideal_spans, total=ideal_total, convergence=ideal_conv)
     comp_spans, comp_total, comp_conv = (
-        simulate(event_graph, machine, sync_iv, comp) if (sync_iv != Interval.ZERO or rate_debt)
+        simulate(graph, machine, sync_iv, comp) if (sync_iv != Interval.ZERO or rate_debt)
         else (ideal_spans, ideal_total, ideal_conv)
     )  # fmt: skip
     total = comp_total + spill_iv + dispatch_iv

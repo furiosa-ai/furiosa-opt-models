@@ -1,223 +1,233 @@
-"""Builds a declarative `Program` by composing loop analysis, normalized choices, and laws."""
+"""Canonical 4-part `Program` builder over native `ScheduleIr`, `VisaIr`, and 3-axis `Space`."""
 
 from __future__ import annotations
 
-from dataclasses import replace
-from itertools import chain
-
-from ...cost import floor
-from ...ir import work
-from ...ir.schedule import Branch, Each, ScheduleIr, Step
-from ...ir.schedule import layout as ly
-from ...ir.schedule import method as sm
-from ...ir.visa import VisaIr
+from ...cost.events import Shape
+from ...ir.schedule.ir import OpId, ScheduleIr, Val, ValId
+from ...ir.schedule.method import ExecMethod
+from ...ir.schedule.rewrite.common import collect_ops
+from ...ir.visa.ir import VisaIr
 from ...machine import Machine
-from . import boundary, branch, emit, loops, tiling
-from . import choices as ch_mod
-from .law import RESOURCE_LABELS
+from ..space.method import legal_methods
+from ..space.proof import Envelope
+from ..space.sequence import collect_folds, fold_tiles, hoistable_ops, shift_caps
+from ..space.tensor import LayoutChoice, TransferPlan, tensor_choices, transfer_alternatives
+from .constraints import CapContext, build_capacities
+from .law import ShiftScope, resource_limits
 from .model import (
-    Axis,
-    BuildOptions,
-    Envelope,
+    BuildConfig,
+    EdgeDomain,
+    EdgeId,
+    EdgeKey,
+    MethodVars,
     Objective,
-    Operation,
-    OperationId,
+    OpKey,
     Parameters,
     Program,
-    Target,
-    Tensor,
-    TensorId,
-    TensorUse,
+    SequenceVars,
+    ShapeCost,
+    TensorVars,
     Variables,
-    resolve_target,
 )
-from .precedence import InnerShiftGraph, inner_shift_ops
+from .precedence import build_couplings, build_precedences
+from .price import TilePriceCtx, physical_floor, price_edge, price_op
 
-__all__ = ["build"]
+__all__ = ["build_program"]
 
 
-def build(
+def build_program(
     schedule: ScheduleIr,
     visa: VisaIr,
     envelope: Envelope,
-    target: Machine | Target,
-    options: BuildOptions | None = None,
+    machine: Machine,
+    config: BuildConfig | None = None,
 ) -> Program:
-    """Builds dense `Parameters`, `Variables`, algebraic `laws`, and `Objective` from VISA IR."""
-    opts = options or BuildOptions()
-    resolved = resolve_target(target)
-    layouts = {t.name: t for t in schedule.tensors}
-    orig_axes: frozenset[str] = frozenset()
-    lifted_origins: dict[str, tuple[Each, int]] = {}
-    if opts.floor_schedule is not None:
-        orig_sites, _, orig_tiled = loops.collect_sites(
-            opts.floor_schedule.body,
-            opts.floor_schedule.counts,
-            {t.name: t for t in opts.floor_schedule.tensors},
-        )
-        visa = visa.join([site.run for site in orig_sites])
-        orig_axes = frozenset(e.axis for e in orig_tiled)
-        lifted_origins = {
-            s.run.named: (orig_tiled[s.tiled_id], len(orig_tiled))
-            for s in orig_sites
-            if s.tiled_id is not None
-        }
-    sites, has_loop, tiled = loops.collect_sites(schedule.body, schedule.counts, layouts)
-    split_axes: frozenset[str] = (
-        frozenset(e.axis for e in tiled) - orig_axes
-        if opts.floor_schedule is not None
-        else frozenset()
+    """Assembles clean 4-part `Program(variables, parameters, constraints, objective)`."""
+    cfg = config or BuildConfig()
+    shapes = envelope.corners()
+    shape0 = shapes[0]
+    ops = collect_ops(schedule.body)
+    op_ids = tuple(op.id for op in ops)
+    folds = collect_folds(schedule)
+    fold_by_id = {f.fold_id: f for f in folds}
+
+    fold_domains: dict[int, tuple[int, ...]] = {}
+    for f in folds:
+        dom = fold_tiles(schedule, f.fold_id, envelope, machine, visa).items
+        fold_domains[f.fold_id] = dom if dom else (f.tile or 1,)
+
+    fold_of: dict[OpId, int | None] = {op.id: None for op in ops}
+    for f in folds:
+        for oid in f.direct_op_ids:
+            fold_of[oid] = f.fold_id
+
+    hoistable = hoistable_ops(schedule)
+    sh_caps = shift_caps(schedule, visa, envelope)
+    inner_shift = frozenset(
+        oid
+        for oid, cap in sh_caps.items()
+        if cap > 0 and (fid := fold_of[oid]) is not None and fold_by_id[fid].tile is not None
     )
-    visa = visa.join([site.run for site in sites])
-    sites.sort(key=lambda site: (site.run.named, site.run.bind))
-
-    names: list[str] = []
-    tids: dict[str, TensorId] = {}
-    producers: dict[str, int] = {}
-    for i, site in enumerate(sites):
-        for out_name in site.run.all_outputs():
-            if out_name not in tids:
-                tids[out_name] = TensorId(len(names))
-                names.append(out_name)
-            producers[out_name] = i
-    bind_out = {site.run.bind: site.run.output for site in sites}
-    all_loops: list[Each] = []
-
-    def collect_loops(steps: tuple[Step, ...]) -> None:
-        for step in steps:
-            if isinstance(step, Each):
-                all_loops.append(step)
-                collect_loops(step.body)
-            elif isinstance(step, Branch):
-                collect_loops(step.then_body)
-                collect_loops(step.else_body)
-
-    collect_loops(schedule.body)
-    loop_alias = {k: v[0] for k, v in branch.each_aliases(all_loops).items() if v}
-
-    def resolve_operand(name: str) -> str:
-        if name in producers:
-            return name
-        cur, seen_nm = name, set[str]()
-        while cur in loop_alias and cur not in seen_nm:
-            seen_nm.add(cur)
-            cur = loop_alias[cur]
-        if cur in producers:
-            return cur
-        mapped = bind_out.get(cur)
-        return mapped if mapped is not None and mapped in producers else name
-
-    for site in sites:
-        for operand in site.run.operands:
-            op_name = resolve_operand(operand.name)
-            if op_name not in tids:
-                tids[op_name] = TensorId(len(names))
-                names.append(op_name)
-
-    consumers: list[list[OperationId]] = [[] for _ in names]
-    op_list: list[Operation] = []
-    for i, site in enumerate(sites):
-        run = site.run
-        items = visa.by_origin(run.named) or visa.by_origin(run.bind)
-        inputs = tuple(TensorUse(tids[resolve_operand(o.name)], o.access) for o in run.operands)
-        for use in inputs:
-            consumers[int(use.tensor)].append(OperationId(i))
-        out_t = layouts.get(run.output)
-        out_scaled = any(f"{nm}_scales" in layouts for nm in run.all_outputs())
-        in_scaled = any(
-            f"{o.name}_scales" in layouts or f"{resolve_operand(o.name)}_scales" in layouts
-            for o in run.operands
-        )
-        dual_ok = not out_scaled and not in_scaled and isinstance(out_t, ly.DmTensor | ly.TrfTensor)
-        has_dpe = any(isinstance(item, work.Dpe) for item in items)
-        units = sm.legal_op_units(
-            run.op_kind, run.method, has_dpe=has_dpe, allow_dual_transfer=dual_ok
-        )
-        op_list.append(
-            Operation(
-                OperationId(i),
-                run.named,
-                run.op,
-                run.axes,
-                inputs,
-                tids[run.output],
-                units,
-                run.role,
-            )  # fmt: skip
-        )
-    c_bounds = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
-    in_shifts = inner_shift_ops(
-        sites,
-        InnerShiftGraph(
-            producers, consumers, tids, resolve_operand, envelope, len(tiled), c_bounds
-        ),
-    )
-    operations = tuple(
-        replace(op, inner_shift=(i in in_shifts), tiled_id=sites[i].tiled_id)
-        for i, op in enumerate(op_list)
-    )
-    tensors = tuple(
-        Tensor(
-            id=TensorId(i),
-            name=name,
-            producer=OperationId(producers.get(name, -1)),
-            consumers=tuple(consumers[i]),
-            axes=(),
-            elem_bits=layouts[name].scalar.bits if name in layouts else 16,
-            recurrent=has_loop
-            and producers.get(name, -1) >= 0
-            and OperationId(producers[name]) in consumers[i],
-        )
-        for i, name in enumerate(names)
+    deferred = frozenset(
+        op.id
+        for op in ops
+        if op.args and all(not isinstance(a, Val) or a.val in schedule.inputs for a in op.args)
     )
 
-    raw_shapes = envelope.corners()
-    floor_sched = opts.floor_schedule or schedule
-    shapes = tuple(
-        (sh, floor(floor_sched, visa, sh, resolved.machine, single_period=True))
-        for sh in raw_shapes
-    )
-    axes = tuple(
-        Axis(name=entry.axis, capacity=max(1, entry.span.stop - 1)) for entry in envelope.axes
-    )
-    tile_env = opts.tile_envelope or envelope
-    pe = resolved.machine.chip.cluster.pe
-    narrow = pe.tu.te.narrow_rows
-    t_lim = tiling.TileLimits(
-        pe.sram.vrf_usable, resolved.compiler.slice_dm_limit(resolved.machine), pe.tu.te.reduce_rows
-    )
-    tile_opts = tuple(
-        tiling.prune_vrf_tiles(
-            e, loops.tile_candidates(e, tile_env, len(tiled), narrow, layouts), visa, t_lim, layouts
+    layouts: dict[OpId, tuple[LayoutChoice, ...]] = {}
+    methods: dict[OpId, tuple[ExecMethod, ...]] = {}
+    for op in ops:
+        l_sp = tensor_choices(op, schedule, visa, shape0, machine)
+        layouts[op.id] = l_sp.items
+        m_seen: dict[str, ExecMethod] = {}
+        for lc in l_sp.items:
+            for meth in legal_methods(op, lc, visa, machine).items:
+                m_seen.setdefault(meth.model_dump_json(), meth)
+        methods[op.id] = tuple(m_seen.values()) if m_seen else (op.method,)
+
+    prod_of: dict[ValId, OpId] = {v: op.id for op in ops for v in op.outs}
+    consumers_map: dict[int, list[int]] = {int(oid): [] for oid in op_ids}
+    edge_list: list[EdgeDomain] = []
+    seen_edges: set[tuple[OpId, OpId, ValId]] = set()
+
+    def edge_scope(u: OpId, w: OpId) -> ShiftScope:
+        u_in, w_in = u in inner_shift, w in inner_shift
+        if u_in and not w_in:
+            return ShiftScope.PRODUCER if fold_of[u] == fold_of[w] else ShiftScope.CONSUMER
+        if u_in and w_in and fold_of[u] != fold_of[w]:
+            return ShiftScope.NONE
+        if w_in and not u_in and fold_of[u] != fold_of[w]:
+            return ShiftScope.PRODUCER
+        return ShiftScope.BOTH
+
+    for w_op in ops:
+        for arg in w_op.args:
+            if not isinstance(arg, Val):
+                continue
+            u_id = prod_of.get(arg.val)
+            if u_id is None or u_id == w_op.id:
+                continue
+            if int(w_op.id) not in consumers_map[int(u_id)]:
+                consumers_map[int(u_id)].append(int(w_op.id))
+            ek = (u_id, w_op.id, arg.val)
+            if ek in seen_edges:
+                continue
+            seen_edges.add(ek)
+            plans_by_pair: dict[tuple[int, int], tuple[TransferPlan, ...]] = {}
+            for lu, u_lc in enumerate(layouts[u_id]):
+                for lw, w_lc in enumerate(layouts[w_op.id]):
+                    dst_vt = w_lc.in_layouts.get(arg.val)
+                    if dst_vt is None or u_lc.out_layout == dst_vt:
+                        continue
+                    alts = transfer_alternatives(u_lc.out_layout, dst_vt, shape0, machine).items
+                    if alts:
+                        plans_by_pair[(lu, lw)] = alts
+            if plans_by_pair:
+                eid = EdgeId(len(edge_list))
+                sc = edge_scope(u_id, w_op.id)
+                edge_list.append(EdgeDomain(eid, u_id, w_op.id, arg.val, plans_by_pair, 0, sc))
+
+    seq_vars = SequenceVars(fold_domains, hoistable, sh_caps, fold_of, inner_shift, deferred)
+    ten_vars = TensorVars(layouts, tuple(edge_list))
+    meth_vars = MethodVars(methods)
+    variables = Variables(op_ids, seq_vars, ten_vars, meth_vars)
+
+    def trips_for(fid: int | None, tile: int, hoisted: bool, shape: Shape) -> int:
+        if hoisted or fid is None:
+            return 1
+        info = fold_by_id[fid]
+        if info.tile is None or tile <= 0:
+            return 1
+        ax_ext = dict(shape.axes).get(info.axis, info.tile)
+        return max(1, (ax_ext + tile - 1) // tile)
+
+    op_costs: dict[OpId, dict[OpKey, tuple[ShapeCost, ...]]] = {}
+    for op in ops:
+        fid = fold_of[op.id]
+        t_dom = fold_domains[fid] if fid is not None else (0,)
+        info = fold_by_id[fid] if fid is not None else None
+        base_t = (info.tile or 0) if info is not None else 0
+        t_sym = info.tile_sym if info is not None else ""
+        h_dom = (False, True) if op.id in hoistable else (False,)
+        tbl: dict[OpKey, tuple[ShapeCost, ...]] = {}
+        for t in t_dom:
+            for lu, lc in enumerate(layouts[op.id]):
+                for mu, meth in enumerate(methods[op.id]):
+                    for ho in h_dom:
+                        row = tuple(
+                            price_op(
+                                op,
+                                lc,
+                                meth,
+                                visa,
+                                TilePriceCtx(
+                                    t,
+                                    base_t,
+                                    t_sym,
+                                    trips_for(fid, t, ho, sh),
+                                    sh,
+                                    machine,
+                                    cfg.compiler,
+                                ),
+                            )
+                            for sh in shapes
+                        )
+                        tbl[(t, lu, mu, ho)] = row
+        op_costs[op.id] = tbl
+
+    edge_costs: dict[EdgeId, dict[EdgeKey, tuple[ShapeCost, ...]]] = {}
+    for edge in edge_list:
+        p_fid = fold_of[edge.producer]
+        fid = p_fid if p_fid is not None else fold_of[edge.consumer]
+        t_dom = fold_domains[fid] if fid is not None else (0,)
+        info = fold_by_id[fid] if fid is not None else None
+        base_t = (info.tile or 0) if info is not None else 0
+        t_sym = info.tile_sym if info is not None else ""
+        etbl: dict[EdgeKey, tuple[ShapeCost, ...]] = {}
+        for (lu, lw), plans in edge.plans.items():
+            dst_vt = layouts[edge.consumer][lw].in_layouts[edge.val]
+            for pidx, plan in enumerate(plans):
+                for t in t_dom:
+                    row = tuple(
+                        price_edge(
+                            plan,
+                            dst_vt,
+                            TilePriceCtx(
+                                t,
+                                base_t,
+                                t_sym,
+                                trips_for(fid, t, False, sh),
+                                sh,
+                                machine,
+                                cfg.compiler,
+                            ),
+                        )
+                        for sh in shapes
+                    )
+                    etbl[(t, lu, lw, pidx)] = row
+        edge_costs[edge.id] = etbl
+
+    smax = max(sh_caps.values(), default=0)
+    horizons: list[int] = []
+    for s in range(len(shapes)):
+        tot = sum(
+            max((row[s].duration_ticks for row in op_costs[oid].values()), default=0)
+            for oid in op_ids
         )
-        for e in tiled
-    )
-    domain = ch_mod.ChoiceDomain(
-        tiled, tile_opts, raw_shapes, envelope, resolved.machine, has_loop,
-        c_bounds, resolved.compiler, split_axes, lifted_origins,
-    )  # fmt: skip
-    op_choices = ch_mod.build_choices(sites, operations, visa, layouts, domain)
-    params = Parameters(
-        operations, tensors, axes, RESOURCE_LABELS, op_choices, shapes,
-        resolved.machine, resolved.compiler,
-    )  # fmt: skip
-    if edge_xfers := boundary.build_edge_transfers(params, layouts):
-        params = replace(params, edge_transfers=edge_xfers)
-    laws = tuple(
-        chain(
-            emit.allowed_laws(sites, op_choices, tile_opts),
-            emit.duration_laws(op_choices, len(shapes)),
-            emit.precedence_laws(params, sites, visa),
-            emit.capacity_laws(params, sites, resolved.compiler, visa),
+        tot += sum(
+            max((row[s].duration_ticks for row in edge_costs[e.id].values()), default=0)
+            for e in edge_list
         )
+        horizons.append(max(1, tot * (smax + 2) + 10))
+
+    limits = resource_limits(machine, cfg.compiler)
+    parameters = Parameters(shapes, op_costs, edge_costs, tuple(horizons), limits)
+    precs = build_precedences(schedule, ops, variables)
+    cons_tup = {k: tuple(v) for k, v in consumers_map.items()}
+    caps = build_capacities(
+        variables, parameters, CapContext(cons_tup, visa.static, machine, cfg.compiler)
     )
-    tile_domains = tuple((each.axis, tile_opts[k]) for k, each in enumerate(tiled)) or tuple(
-        (axis.name, (1,)) for axis in axes
-    )
-    shift_max = max((ch.shift_max for chs in op_choices for ch in chs), default=0)
-    return Program(
-        params,
-        Variables(tile_domains=tile_domains, shift_max=shift_max),
-        laws,
-        Objective(shapes, opts.corner_targets, opts.metric, opts.layers),
-    )
+    coups = build_couplings(schedule, ops, hoistable)
+    targets = cfg.targets or tuple(physical_floor(schedule, visa, sh, machine) for sh in shapes)
+    objective = Objective(cfg.metric, targets, cfg.layers, cfg.scale)
+    return Program(variables, parameters, (*precs, *caps, *coups), objective)

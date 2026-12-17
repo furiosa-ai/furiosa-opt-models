@@ -74,12 +74,12 @@ class RawVisaShape(InputModel):
         return (tot, math.prod(s for a, s in ax if a in IN_SLICE_AXES) if ax else 0)
 
     def byte_size(self, elem_type: Scalar | str | None) -> tuple[int, int]:
-        sc = elem_type if isinstance(elem_type, Scalar) else Scalar.parse(elem_type or "i8")
+        sc = elem_type if isinstance(elem_type, Scalar) else Scalar.parse_or(elem_type, Scalar.I8)
         tot, sl = self.elements()
         return (sc.byte_size(tot), sc.byte_size(sl))
 
     def padded_byte_size(self, elem_type: Scalar | str | None) -> tuple[int, int]:
-        sc = elem_type if isinstance(elem_type, Scalar) else Scalar.parse(elem_type or "i8")
+        sc = elem_type if isinstance(elem_type, Scalar) else Scalar.parse_or(elem_type, Scalar.I8)
         ax = [(a, max(m.allocated(), 1)) for a, m in self.mappings.items() if a != "Chip"]
         tot = math.prod(s for _, s in ax) if ax else 0
         sl = math.prod(s for a, s in ax if a in IN_SLICE_AXES) if ax else 0

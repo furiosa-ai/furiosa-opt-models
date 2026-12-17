@@ -1,35 +1,61 @@
-"""Application search-space layer built on root `Space[T, Proof]` and `Proof` monoid."""
+"""3-axis monadic search spaces `(sequence, tensor, method)` over `Space[T, Proof]`."""
 
-from __future__ import annotations
-
-from ...space import Space
-from . import dominance, layout_space, ops, proof, switch, transfer
-from .layout_space import (
-    LayoutSpec,
-    TensorLayoutChoice,
-    scored_slice_layouts,
-    slice_factor_space,
-)
+from .method import legal_methods
 from .proof import (
-    Bounded,
-    Dominated,
-    FoldResult,
+    AxisRange,
+    Envelope,
     Funnel,
-    HasLive,
-    Infeasible,
-    Invalid,
     Nogood,
     Proof,
-    Pruned,
-    Solved,
-    StepOutcome,
+    dedup_space,
+    filter_space,
+    of_space,
+    pure_space,
+    reduce_space,
 )
-from .transfer import Storage, Transfer, TransferKind, TransferPlan, alternatives, derive_transfer
+from .sequence import (
+    FoldInfo,
+    collect_folds,
+    fold_tiles,
+    hoistable_ops,
+    loop_nests,
+    shift_caps,
+    value_tile_error,
+)
+from .tensor import (
+    LayoutChoice,
+    TransferKind,
+    TransferPlan,
+    dominates_plan,
+    layout_key,
+    tensor_choices,
+    transfer_alternatives,
+)
 
 __all__ = [
-    "Bounded", "Dominated", "FoldResult", "Funnel", "HasLive", "Infeasible", "Invalid",
-    "LayoutSpec", "Nogood", "Proof", "Pruned", "Solved", "Space", "StepOutcome",
-    "Storage", "TensorLayoutChoice", "Transfer", "TransferKind", "TransferPlan",
-    "alternatives", "derive_transfer", "dominance", "layout_space", "ops", "proof",
-    "scored_slice_layouts", "slice_factor_space", "switch", "transfer",
-]  # fmt: skip
+    "AxisRange",
+    "Envelope",
+    "FoldInfo",
+    "Funnel",
+    "LayoutChoice",
+    "Nogood",
+    "Proof",
+    "TransferKind",
+    "TransferPlan",
+    "collect_folds",
+    "dedup_space",
+    "dominates_plan",
+    "filter_space",
+    "fold_tiles",
+    "hoistable_ops",
+    "layout_key",
+    "legal_methods",
+    "loop_nests",
+    "of_space",
+    "pure_space",
+    "reduce_space",
+    "shift_caps",
+    "tensor_choices",
+    "transfer_alternatives",
+    "value_tile_error",
+]

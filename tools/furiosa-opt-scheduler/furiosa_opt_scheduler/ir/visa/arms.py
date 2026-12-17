@@ -92,7 +92,7 @@ def write_burst(
     if in_m is None:
         return max(slice_b, 1)
     out_m = out_shape.mappings.get(VisaAxisLevel.IN_SLICE) if out_shape is not None else None
-    sc = Scalar.parse(elem_type) if elem_type else Scalar.I8
+    sc = Scalar.parse_or(elem_type, Scalar.I8)
     in_run = contiguous_run(in_m, out_m)
     run_b = sc.byte_size(in_run)
     if 128 <= run_b < 256 and 256 % run_b == 0 and out_m is not None and in_shape is not None:

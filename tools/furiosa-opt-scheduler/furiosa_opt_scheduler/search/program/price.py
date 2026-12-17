@@ -1,0 +1,236 @@
+"""Physical `ShapeCost` pricing via `cost/duration.py` and schedule-independent floor."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping as PyMapping
+from dataclasses import dataclass, replace
+
+from ...cost.duration import duration
+from ...cost.events import Shape
+from ...ir import work
+from ...ir.mapping import DpePrecision
+from ...ir.schedule.ir import Dm, Hbm, Op, Opaque, Scaled, ScheduleIr, Trf, ValueType, Vrf
+from ...ir.schedule.method import (
+    ClusterSwapMethod,
+    DirectMethod,
+    ExecMethod,
+    HbmMulticastMethod,
+    PdmaMethod,
+    SwitchMethod,
+    TdmaMethod,
+)
+from ...ir.schedule.rewrite.common import collect_ops
+from ...ir.visa.ir import VisaIr
+from ...ir.work import ComputeUnit, Engine, Memory
+from ...machine import Compiler, Duration, Interval, Machine, MemoryContention
+from ..space.sequence import collect_folds
+from ..space.tensor import LayoutChoice, TransferPlan
+from .law import ResourceId
+from .model import ShapeCost
+
+__all__ = ["TilePriceCtx", "output_memory", "physical_floor", "price_edge", "price_op"]
+
+
+@dataclass(frozen=True, slots=True)
+class TilePriceCtx:
+    """Loop-geometry scaling context for one `(fold, tile, shape, hoist)` pricing point."""
+
+    tile: int
+    base_tile: int
+    tile_sym: str
+    trips: int
+    shape: Shape
+    machine: Machine
+    compiler: Compiler
+
+
+def output_memory(val: ValueType, sizes: PyMapping[str, int]) -> Memory:
+    """Computes physical `(dm, slice_dm, trf, vrf)` bytes occupied by `val` at `sizes`."""
+    match val:
+        case Hbm() | Opaque():
+            return Memory()
+        case Dm():
+            return Memory(dm=val.per_chip_size(sizes), slice_dm=val.slice_size(sizes))
+        case Trf():
+            return Memory(trf=val.slice_size(sizes))
+        case Vrf():
+            return Memory(vrf=val.slice_size(sizes))
+        case Scaled(data=d, scale=s):
+            md, ms = output_memory(d, sizes), output_memory(s, sizes)
+            return Memory(
+                dm=md.dm + ms.dm,
+                slice_dm=md.slice_dm + ms.slice_dm,
+                trf=md.trf + ms.trf,
+                vrf=md.vrf + ms.vrf,
+            )
+        case _:
+            return Memory(dm=val.per_chip_size(sizes), slice_dm=val.slice_size(sizes))
+
+
+def item_engines(items: tuple[work.Item, ...], method: ExecMethod | None) -> frozenset[ResourceId]:
+    """Derives the exact set of hardware engine `ResourceId`s consumed by `items` + `method`."""
+    engs: set[ResourceId] = set()
+    tu: ComputeUnit | None = None
+    match method:
+        case DirectMethod(tu=u) | SwitchMethod(tu=u):
+            tu = u
+        case TdmaMethod() | HbmMulticastMethod():
+            engs.add(ResourceId.TDMA)
+        case PdmaMethod():
+            engs.add(ResourceId.PDMA)
+        case ClusterSwapMethod():
+            engs.update((ResourceId.TDMA, ResourceId.SWITCH))
+        case None:
+            pass
+    for it in items:
+        match it:
+            case work.Dpe():
+                engs.update((ResourceId.MAIN, ResourceId.DPE, ResourceId.DM_PORT))
+            case work.Ve():
+                u = tu or it.unit
+                engs.add(ResourceId.SUB if u is ComputeUnit.SUB else ResourceId.MAIN)
+                engs.add(ResourceId.VE)
+            case work.Te():
+                u = tu or ComputeUnit.MAIN
+                engs.add(ResourceId.SUB if u is ComputeUnit.SUB else ResourceId.MAIN)
+            case work.Hbm():
+                engs.add(ResourceId.PDMA if it.channel is Engine.PDMA else ResourceId.TDMA)
+                engs.update((ResourceId.HBM_BUS, ResourceId.DMA_FIFO, ResourceId.DM_PORT))
+            case work.Switch():
+                u = tu or it.unit
+                engs.add(ResourceId.SWITCH)
+                if u is ComputeUnit.SUB:
+                    engs.add(ResourceId.SUB)
+                elif u is ComputeUnit.MAIN:
+                    engs.add(ResourceId.MAIN)
+                else:
+                    engs.add(ResourceId.TDMA)
+            case work.Sram():
+                if it.slice_bytes is not None:
+                    u = tu or it.unit or ComputeUnit.MAIN
+                    engs.add(ResourceId.SUB if u is ComputeUnit.SUB else ResourceId.MAIN)
+                else:
+                    engs.update((ResourceId.TDMA, ResourceId.DMA_FIFO))
+            case work.Link():
+                engs.update((ResourceId.PCIE, ResourceId.PDMA))
+    return frozenset(engs)
+
+
+def price_items(
+    items: tuple[work.Item, ...],
+    ratio: float,
+    trips: int,
+    method: ExecMethod | None,
+    target: tuple[Machine, Compiler],
+) -> Interval:
+    """Prices `items` scaled by `ratio` and multiplied by `trips` via `cost.duration.duration`."""
+    machine, compiler = target
+    tu = method.tu if isinstance(method, DirectMethod | SwitchMethod) else None
+    total = Interval.ZERO
+    for it in items:
+        cur = it.scale(ratio) if ratio != 1.0 else it
+        if tu is not None and (
+            isinstance(cur, work.Switch | work.Ve)
+            or (isinstance(cur, work.Sram) and cur.slice_bytes is not None)
+        ):
+            cur = replace(cur, unit=tu)
+        total = total + duration(cur, MemoryContention.UNCONTENDED, machine, compiler)
+    return total * max(1, trips)
+
+
+def price_op(
+    op: Op, layout: LayoutChoice, method: ExecMethod, visa: VisaIr, ctx: TilePriceCtx
+) -> ShapeCost:
+    """Prices one `(op, layout, method)` at `ctx` using `cost/duration.py`."""
+    if layout.elided:
+        return ShapeCost(Interval.ZERO, Memory(), Memory(), frozenset())
+    ow = visa.ops.get(op.id)
+    items = layout.work if layout.work is not None else (ow.items if ow is not None else ())
+    ratio = ctx.tile / ctx.base_tile if ctx.base_tile > 0 and ctx.tile > 0 else 1.0
+    dur = price_items(items, ratio, ctx.trips, method, (ctx.machine, ctx.compiler))
+    ext = dict(ctx.shape.axes)
+    if ctx.tile > 0 and ctx.tile_sym:
+        ext[ctx.tile_sym] = ctx.tile
+    out_vt = (
+        layout.out_layout.rescale(ctx.tile_sym, ctx.base_tile, ctx.tile)
+        if ctx.tile > 0 and ctx.base_tile > 0 and ctx.tile != ctx.base_tile and ctx.tile_sym
+        else layout.out_layout
+    )
+    out_mem = output_memory(out_vt, {**out_vt.axis_sizes(), **ext})
+    raw_scr = ow.scratch if ow is not None else Memory()
+    scr = (
+        raw_scr
+        if ratio == 1.0
+        else Memory(
+            dm=math.ceil(raw_scr.dm * ratio),
+            slice_dm=math.ceil(raw_scr.slice_dm * ratio),
+            trf=math.ceil(raw_scr.trf * ratio),
+            vrf=math.ceil(raw_scr.vrf * ratio),
+        )
+    )
+    return ShapeCost(dur, out_mem, scr, item_engines(items, method))
+
+
+def price_edge(plan: TransferPlan, dst: ValueType, ctx: TilePriceCtx) -> ShapeCost:
+    """Prices one edge `TransferPlan` at `ctx` using `cost/duration.py`."""
+    if not plan.items:
+        return ShapeCost(Interval.ZERO, Memory(), Memory(), frozenset())
+    ratio = ctx.tile / ctx.base_tile if ctx.base_tile > 0 and ctx.tile > 0 else 1.0
+    method = plan.to_method()
+    dur = price_items(plan.items, ratio, ctx.trips, method, (ctx.machine, ctx.compiler))
+    ext = dict(ctx.shape.axes)
+    if ctx.tile > 0 and ctx.tile_sym:
+        ext[ctx.tile_sym] = ctx.tile
+    dst_vt = (
+        dst.rescale(ctx.tile_sym, ctx.base_tile, ctx.tile)
+        if ctx.tile > 0 and ctx.base_tile > 0 and ctx.tile != ctx.base_tile and ctx.tile_sym
+        else dst
+    )
+    out_m = output_memory(dst_vt, {**dst_vt.axis_sizes(), **ext})
+    return ShapeCost(dur, out_m, Memory(), item_engines(plan.items, method))
+
+
+def physical_floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) -> Duration:
+    """Computes a sound physical roofline floor from `VisaIr` + `Machine` ceilings at `shape`."""
+    folds = collect_folds(schedule)
+    ext = dict(shape.axes)
+    fold_trips: dict[int, int] = {}
+    for f in folds:
+        if f.tile is not None and f.tile > 0:
+            ax_ext = ext.get(f.axis, f.tile)
+            fold_trips[f.fold_id] = max(1, (ax_ext + f.tile - 1) // f.tile)
+        else:
+            fold_trips[f.fold_id] = 1
+    op_trips: dict[int, int] = {}
+    for f in folds:
+        for oid in f.direct_op_ids:
+            op_trips[int(oid)] = fold_trips[f.fold_id]
+
+    chip = machine.chip
+    dpe_hw = chip.cluster.pe.tu.dpe
+    ve_hw = chip.cluster.pe.tu.ve
+    hbm_b = dpe_us = ve_us = link_b = 0.0
+    for op in collect_ops(schedule.body):
+        ow = visa.ops.get(op.id)
+        if ow is None:
+            continue
+        tr = op_trips.get(int(op.id), 1)
+        for it in ow.items:
+            match it:
+                case work.Hbm():
+                    hbm_b += it.bytes_count * tr
+                case work.Dpe():
+                    is_fp8 = it.dtype.dpe_precision == DpePrecision.FP8
+                    pk = dpe_hw.peak_fp8 if is_fp8 else dpe_hw.peak_bf16
+                    dpe_us += (it.macs / pk) * 1e6 * tr
+                case work.Ve():
+                    pk = chip.slices * ve_hw.ways_for(it.dtype.bits) * chip.tcp_clock
+                    ve_us += (it.ops / pk) * 1e6 * tr
+                case work.Link():
+                    link_b += it.bytes_count * tr
+                case work.Te() | work.Sram() | work.Switch():
+                    pass
+    hbm_us = (hbm_b / chip.hbm.peak) * 1e6 if chip.hbm.peak > 0 else 0.0
+    link_us = (link_b / machine.interconnect.peak) * 1e6 if link_b > 0 else 0.0
+    return Duration(max(0.001, hbm_us, dpe_us, ve_us, link_us))

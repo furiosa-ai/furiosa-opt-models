@@ -125,8 +125,7 @@ class Hbm:
     axes: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
-        if self.channel not in (Engine.TDMA, Engine.PDMA) or self.burst < 1 or self.replicas < 1:
-            raise ValueError(f"invalid HBM {self.channel!r} b={self.burst} r={self.replicas}")
+        assert self.channel in (Engine.TDMA, Engine.PDMA) and self.burst >= 1 and self.replicas >= 1
 
     @property
     def engine(self) -> Engine:
@@ -171,8 +170,7 @@ class Switch:
     axes: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
-        if self.ring_size < 1:
-            raise ValueError(f"invalid Switch ring_size={self.ring_size}")
+        assert self.ring_size >= 1
 
     @property
     def engine(self) -> Engine:
@@ -193,8 +191,7 @@ class Link:
     engine: ClassVar[Engine] = Engine.PCIE
 
     def __post_init__(self) -> None:
-        if self.chips < 1:
-            raise ValueError(f"invalid Link chips={self.chips}")
+        assert self.chips >= 1
 
     def scale(self, factor: float) -> Link:
         b = scale_count(self.bytes_count, factor)

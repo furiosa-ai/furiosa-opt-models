@@ -6,8 +6,8 @@ import math
 from collections import defaultdict
 from dataclasses import dataclass
 
-from ..cost.clean_events import Coord
-from ..cost.clean_timeline import Timeline
+from ..cost.events import Coord
+from ..cost.timeline import Timeline
 from ..ir.rl import RlIr
 from ..ir.schedule import ir as sc
 from ..ir.trace import Trace

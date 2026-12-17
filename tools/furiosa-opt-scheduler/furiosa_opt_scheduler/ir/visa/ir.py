@@ -16,7 +16,7 @@ from .liveness import DmLive
 from .schema import RawVisaDocument
 from .walk import WalkState
 
-__all__ = ["OpWork", "VisaIr", "load_visa_ir"]
+__all__ = ["OpWork", "VisaIr", "load_visa_ir", "parse_visa_ir"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,14 +37,14 @@ class VisaIr:
     static: work.Memory = field(default_factory=work.Memory)
 
 
-def load_visa_ir(path: Path) -> Result[VisaIr, ParseError]:
-    """Loads `--dump-visa` JSON and projects `"op:{id}"` scopes directly onto `OpId`."""
+def parse_visa_ir(raw: bytes | str, source: Path = Path("<memory>")) -> Result[VisaIr, ParseError]:
+    """Parses `--dump-visa` JSON bytes/text and projects `"op:{id}"` scopes onto `OpId`."""
     try:
-        doc = RawVisaDocument.model_validate_json(path.read_bytes())
-    except (OSError, ValidationError) as exc:
-        return Err(ParseError(path, str(exc)))
+        doc = RawVisaDocument.model_validate_json(raw)
+    except ValidationError as exc:
+        return Err(ParseError(source, str(exc)))
     if not doc.functions:
-        return Err(ParseError(path, "empty functions map in VISA dump"))
+        return Err(ParseError(source, "empty functions map in VISA dump"))
     fn_name, chips = next(iter(doc.functions)), 1
     if doc.launches:
         launch_fn, cfg = doc.launches[0]
@@ -53,10 +53,7 @@ def load_visa_ir(path: Path) -> Result[VisaIr, ParseError]:
         if cfg.chip > 0:
             chips = cfg.chip
     state = WalkState(fn_name, chips, None)
-    try:
-        state.walk(doc.functions[fn_name].body)
-    except ValueError as exc:
-        return Err(ParseError(path, str(exc)))
+    state.walk(doc.functions[fn_name].body)
 
     def is_op_origin(orig: str) -> bool:
         return orig.startswith("op:") and orig[3:].isdigit()
@@ -98,3 +95,12 @@ def load_visa_ir(path: Path) -> Result[VisaIr, ParseError]:
     static_vrf = DmLive.sweep_peak(tuple(lv for lv in vrf_lives if not is_op_origin(lv.origin)))
     static = work.Memory(dm=static_dm, slice_dm=static_sl, trf=static_trf, vrf=static_vrf)
     return Ok(VisaIr(function=fn_name, chips=chips, ops=ops, static=static))
+
+
+def load_visa_ir(path: Path) -> Result[VisaIr, ParseError]:
+    """Loads `--dump-visa` JSON from `path` and projects `"op:{id}"` scopes onto `OpId`."""
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return Err(ParseError(path, str(exc)))
+    return parse_visa_ir(raw, path)

@@ -20,7 +20,27 @@
       "title": "At",
       "type": "object"
     },
-    "BranchStep": {
+    "AxisParam": {
+      "additionalProperties": false,
+      "description": "Typed axis-symbol parameter on an `Op`.",
+      "properties": {
+        "axis": {
+          "$ref": "#/$defs/Symbol"
+        },
+        "kind": {
+          "const": "Axis",
+          "default": "Axis",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "axis"
+      ],
+      "title": "AxisParam",
+      "type": "object"
+    },
+    "Branch": {
       "additionalProperties": false,
       "description": "Runtime threshold branch with typed `inputs` and SSA `merges`.",
       "properties": {
@@ -34,21 +54,25 @@
           "items": {
             "discriminator": {
               "mapping": {
-                "Branch": "#/$defs/BranchStep",
-                "Fold": "#/$defs/FoldStep",
-                "Op": "#/$defs/OpStep"
+                "Branch": "#/$defs/Branch",
+                "Empty": "#/$defs/Empty",
+                "Fold": "#/$defs/Fold",
+                "Op": "#/$defs/Op"
               },
               "propertyName": "kind"
             },
             "oneOf": [
               {
-                "$ref": "#/$defs/OpStep"
+                "$ref": "#/$defs/Empty"
               },
               {
-                "$ref": "#/$defs/FoldStep"
+                "$ref": "#/$defs/Op"
               },
               {
-                "$ref": "#/$defs/BranchStep"
+                "$ref": "#/$defs/Fold"
+              },
+              {
+                "$ref": "#/$defs/Branch"
               }
             ]
           },
@@ -73,7 +97,7 @@
         "merges": {
           "default": [],
           "items": {
-            "$ref": "#/$defs/MergeEdge"
+            "$ref": "#/$defs/Merge"
           },
           "title": "Merges",
           "type": "array"
@@ -83,21 +107,25 @@
           "items": {
             "discriminator": {
               "mapping": {
-                "Branch": "#/$defs/BranchStep",
-                "Fold": "#/$defs/FoldStep",
-                "Op": "#/$defs/OpStep"
+                "Branch": "#/$defs/Branch",
+                "Empty": "#/$defs/Empty",
+                "Fold": "#/$defs/Fold",
+                "Op": "#/$defs/Op"
               },
               "propertyName": "kind"
             },
             "oneOf": [
               {
-                "$ref": "#/$defs/OpStep"
+                "$ref": "#/$defs/Empty"
               },
               {
-                "$ref": "#/$defs/FoldStep"
+                "$ref": "#/$defs/Op"
               },
               {
-                "$ref": "#/$defs/BranchStep"
+                "$ref": "#/$defs/Fold"
+              },
+              {
+                "$ref": "#/$defs/Branch"
               }
             ]
           },
@@ -114,7 +142,7 @@
         "axis",
         "threshold"
       ],
-      "title": "BranchStep",
+      "title": "Branch",
       "type": "object"
     },
     "Broadcast": {
@@ -198,7 +226,7 @@
       "title": "Broadcast1",
       "type": "object"
     },
-    "CarryEdge": {
+    "Carry": {
       "additionalProperties": false,
       "description": "Loop-carried SSA edge threading `init -> param -> result -> out`.",
       "properties": {
@@ -229,7 +257,7 @@
         "result",
         "out"
       ],
-      "title": "CarryEdge",
+      "title": "Carry",
       "type": "object"
     },
     "ClusterSwapMethod": {
@@ -295,7 +323,7 @@
       "title": "DirectMethod",
       "type": "object"
     },
-    "DmTensor": {
+    "Dm": {
       "additionalProperties": false,
       "description": "Exact mirror of `DmTensor<D, Chip, Cluster, Slice, Element>`.",
       "properties": {
@@ -443,10 +471,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         },
@@ -498,17 +522,16 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
         "slice",
         "element"
       ],
-      "title": "DmTensor",
+      "title": "Dm",
       "type": "object"
     },
-    "DpeTensor": {
+    "Dpe": {
       "additionalProperties": false,
       "description": "Exact mirror of `DpeTensor<D, Chip, Cluster, Slice, Time, Lane, Packet>`.",
       "properties": {
@@ -656,10 +679,6 @@
           ],
           "title": "Lane"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "packet": {
           "discriminator": {
             "mapping": {
@@ -803,7 +822,6 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
@@ -812,11 +830,34 @@
         "lane",
         "packet"
       ],
-      "title": "DpeTensor",
+      "title": "Dpe",
+      "type": "object"
+    },
+    "Empty": {
+      "additionalProperties": false,
+      "description": "Unallocated storage handle declaration (`s.empty::<T>()`).",
+      "properties": {
+        "kind": {
+          "const": "Empty",
+          "default": "Empty",
+          "title": "Kind",
+          "type": "string"
+        },
+        "out": {
+          "minimum": 0,
+          "title": "Out",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "out"
+      ],
+      "title": "Empty",
       "type": "object"
     },
     "End": {
       "additionalProperties": false,
+      "description": "Range end index `axis.end + off`.",
       "properties": {
         "axis": {
           "minLength": 1,
@@ -841,7 +882,7 @@
       "title": "End",
       "type": "object"
     },
-    "FoldStep": {
+    "Fold": {
       "additionalProperties": false,
       "description": "Structured loop over `axis` from `start` to `end` with typed SSA `carries`.",
       "properties": {
@@ -855,21 +896,25 @@
           "items": {
             "discriminator": {
               "mapping": {
-                "Branch": "#/$defs/BranchStep",
-                "Fold": "#/$defs/FoldStep",
-                "Op": "#/$defs/OpStep"
+                "Branch": "#/$defs/Branch",
+                "Empty": "#/$defs/Empty",
+                "Fold": "#/$defs/Fold",
+                "Op": "#/$defs/Op"
               },
               "propertyName": "kind"
             },
             "oneOf": [
               {
-                "$ref": "#/$defs/OpStep"
+                "$ref": "#/$defs/Empty"
               },
               {
-                "$ref": "#/$defs/FoldStep"
+                "$ref": "#/$defs/Op"
               },
               {
-                "$ref": "#/$defs/BranchStep"
+                "$ref": "#/$defs/Fold"
+              },
+              {
+                "$ref": "#/$defs/Branch"
               }
             ]
           },
@@ -879,7 +924,7 @@
         "carries": {
           "default": [],
           "items": {
-            "$ref": "#/$defs/CarryEdge"
+            "$ref": "#/$defs/Carry"
           },
           "title": "Carries",
           "type": "array"
@@ -959,7 +1004,7 @@
         "end",
         "var"
       ],
-      "title": "FoldStep",
+      "title": "Fold",
       "type": "object"
     },
     "Forwarding": {
@@ -975,21 +1020,7 @@
       "title": "Forwarding",
       "type": "object"
     },
-    "HbmMulticastMethod": {
-      "additionalProperties": false,
-      "description": "DM -> HBM -> replicated DM multicast via TDMA.",
-      "properties": {
-        "kind": {
-          "const": "HbmMulticast",
-          "default": "HbmMulticast",
-          "title": "Kind",
-          "type": "string"
-        }
-      },
-      "title": "HbmMulticastMethod",
-      "type": "object"
-    },
-    "HbmTensor": {
+    "Hbm": {
       "additionalProperties": false,
       "description": "Exact mirror of `HbmTensor<D, Chip, Element>`.",
       "properties": {
@@ -1091,25 +1122,35 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "element"
       ],
-      "title": "HbmTensor",
+      "title": "Hbm",
       "type": "object"
     },
-    "IndexRef": {
+    "HbmMulticastMethod": {
       "additionalProperties": false,
+      "description": "DM -> HBM -> replicated DM multicast via TDMA.",
+      "properties": {
+        "kind": {
+          "const": "HbmMulticast",
+          "default": "HbmMulticast",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "HbmMulticastMethod",
+      "type": "object"
+    },
+    "Idx": {
+      "additionalProperties": false,
+      "description": "Loop or boundary index operand.",
       "properties": {
         "index": {
           "discriminator": {
@@ -1134,8 +1175,8 @@
           "title": "Index"
         },
         "kind": {
-          "const": "Index",
-          "default": "Index",
+          "const": "Idx",
+          "default": "Idx",
           "title": "Kind",
           "type": "string"
         }
@@ -1143,7 +1184,28 @@
       "required": [
         "index"
       ],
-      "title": "IndexRef",
+      "title": "Idx",
+      "type": "object"
+    },
+    "IntParam": {
+      "additionalProperties": false,
+      "description": "Typed integer compile-time parameter on an `Op`.",
+      "properties": {
+        "kind": {
+          "const": "Int",
+          "default": "Int",
+          "title": "Kind",
+          "type": "string"
+        },
+        "value": {
+          "title": "Value",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "title": "IntParam",
       "type": "object"
     },
     "InterTranspose": {
@@ -1181,6 +1243,7 @@
     },
     "Loop": {
       "additionalProperties": false,
+      "description": "Enclosing fold loop index `var + off`.",
       "properties": {
         "kind": {
           "const": "Loop",
@@ -1205,7 +1268,70 @@
       "title": "Loop",
       "type": "object"
     },
-    "MergeEdge": {
+    "MappingParam": {
+      "additionalProperties": false,
+      "description": "Typed `Mapping` parameter on an `Op`.",
+      "properties": {
+        "kind": {
+          "const": "Mapping",
+          "default": "Mapping",
+          "title": "Kind",
+          "type": "string"
+        },
+        "mapping": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Mapping"
+        }
+      },
+      "required": [
+        "mapping"
+      ],
+      "title": "MappingParam",
+      "type": "object"
+    },
+    "Merge": {
       "additionalProperties": false,
       "description": "Branch phi edge merging `then_val` and `else_val` into `out`.",
       "properties": {
@@ -1230,7 +1356,7 @@
         "else_val",
         "out"
       ],
-      "title": "MergeEdge",
+      "title": "Merge",
       "type": "object"
     },
     "Modulo": {
@@ -1301,48 +1427,48 @@
       "title": "Modulo",
       "type": "object"
     },
-    "OpStep": {
+    "Op": {
       "additionalProperties": false,
-      "description": "Atomic leaf operation keyed by monotonic `StepId` with open `op: str`.",
+      "description": "Atomic leaf operation keyed by `OpId` with typed `params` and in-place `aliases`.",
       "properties": {
-        "args": {
-          "default": [],
-          "items": {
-            "discriminator": {
-              "mapping": {
-                "Index": "#/$defs/IndexRef",
-                "Tensor": "#/$defs/TensorRef"
-              },
-              "propertyName": "kind"
-            },
-            "oneOf": [
-              {
-                "$ref": "#/$defs/TensorRef"
-              },
-              {
-                "$ref": "#/$defs/IndexRef"
-              }
-            ]
-          },
-          "title": "Args",
-          "type": "array"
-        },
-        "const_args": {
+        "aliases": {
           "default": [],
           "items": {
             "maxItems": 2,
             "minItems": 2,
             "prefixItems": [
               {
-                "type": "string"
+                "type": "integer"
               },
               {
-                "type": "string"
+                "type": "integer"
               }
             ],
             "type": "array"
           },
-          "title": "Const Args",
+          "title": "Aliases",
+          "type": "array"
+        },
+        "args": {
+          "default": [],
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "Idx": "#/$defs/Idx",
+                "Val": "#/$defs/Val"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/Val"
+              },
+              {
+                "$ref": "#/$defs/Idx"
+              }
+            ]
+          },
+          "title": "Args",
           "type": "array"
         },
         "id": {
@@ -1403,6 +1529,36 @@
           },
           "title": "Outs",
           "type": "array"
+        },
+        "params": {
+          "default": [],
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "Axis": "#/$defs/AxisParam",
+                "Int": "#/$defs/IntParam",
+                "Mapping": "#/$defs/MappingParam",
+                "Tensor": "#/$defs/TensorParam"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/AxisParam"
+              },
+              {
+                "$ref": "#/$defs/MappingParam"
+              },
+              {
+                "$ref": "#/$defs/TensorParam"
+              },
+              {
+                "$ref": "#/$defs/IntParam"
+              }
+            ]
+          },
+          "title": "Params",
+          "type": "array"
         }
       },
       "required": [
@@ -1410,7 +1566,29 @@
         "op",
         "method"
       ],
-      "title": "OpStep",
+      "title": "Op",
+      "type": "object"
+    },
+    "Opaque": {
+      "additionalProperties": false,
+      "description": "Opaque host/model handle (for example a weight tree) passed unchanged through ops.",
+      "properties": {
+        "kind": {
+          "const": "Opaque",
+          "default": "Opaque",
+          "title": "Kind",
+          "type": "string"
+        },
+        "rust_type": {
+          "minLength": 1,
+          "title": "Rust Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "rust_type"
+      ],
+      "title": "Opaque",
       "type": "object"
     },
     "Padding": {
@@ -1704,40 +1882,40 @@
       "title": "Scalar",
       "type": "string"
     },
-    "ScaledTensor": {
+    "Scaled": {
       "additionalProperties": false,
-      "description": "Quantized tensor pairing structured `data` and `scale` device layouts.",
+      "description": "Quantized value pairing structured `data` and `scale` device layouts.",
       "properties": {
         "data": {
           "discriminator": {
             "mapping": {
-              "Dm": "#/$defs/DmTensor",
-              "Dpe": "#/$defs/DpeTensor",
-              "Hbm": "#/$defs/HbmTensor",
-              "Spm": "#/$defs/SpmTensor",
-              "Trf": "#/$defs/TrfTensor",
-              "Vrf": "#/$defs/VrfTensor"
+              "Dm": "#/$defs/Dm",
+              "Dpe": "#/$defs/Dpe",
+              "Hbm": "#/$defs/Hbm",
+              "Spm": "#/$defs/Spm",
+              "Trf": "#/$defs/Trf",
+              "Vrf": "#/$defs/Vrf"
             },
             "propertyName": "kind"
           },
           "oneOf": [
             {
-              "$ref": "#/$defs/HbmTensor"
+              "$ref": "#/$defs/Hbm"
             },
             {
-              "$ref": "#/$defs/DmTensor"
+              "$ref": "#/$defs/Dm"
             },
             {
-              "$ref": "#/$defs/SpmTensor"
+              "$ref": "#/$defs/Spm"
             },
             {
-              "$ref": "#/$defs/TrfTensor"
+              "$ref": "#/$defs/Trf"
             },
             {
-              "$ref": "#/$defs/VrfTensor"
+              "$ref": "#/$defs/Vrf"
             },
             {
-              "$ref": "#/$defs/DpeTensor"
+              "$ref": "#/$defs/Dpe"
             }
           ],
           "title": "Data"
@@ -1748,51 +1926,46 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scale": {
           "discriminator": {
             "mapping": {
-              "Dm": "#/$defs/DmTensor",
-              "Dpe": "#/$defs/DpeTensor",
-              "Hbm": "#/$defs/HbmTensor",
-              "Spm": "#/$defs/SpmTensor",
-              "Trf": "#/$defs/TrfTensor",
-              "Vrf": "#/$defs/VrfTensor"
+              "Dm": "#/$defs/Dm",
+              "Dpe": "#/$defs/Dpe",
+              "Hbm": "#/$defs/Hbm",
+              "Spm": "#/$defs/Spm",
+              "Trf": "#/$defs/Trf",
+              "Vrf": "#/$defs/Vrf"
             },
             "propertyName": "kind"
           },
           "oneOf": [
             {
-              "$ref": "#/$defs/HbmTensor"
+              "$ref": "#/$defs/Hbm"
             },
             {
-              "$ref": "#/$defs/DmTensor"
+              "$ref": "#/$defs/Dm"
             },
             {
-              "$ref": "#/$defs/SpmTensor"
+              "$ref": "#/$defs/Spm"
             },
             {
-              "$ref": "#/$defs/TrfTensor"
+              "$ref": "#/$defs/Trf"
             },
             {
-              "$ref": "#/$defs/VrfTensor"
+              "$ref": "#/$defs/Vrf"
             },
             {
-              "$ref": "#/$defs/DpeTensor"
+              "$ref": "#/$defs/Dpe"
             }
           ],
           "title": "Scale"
         }
       },
       "required": [
-        "name",
         "data",
         "scale"
       ],
-      "title": "ScaledTensor",
+      "title": "Scaled",
       "type": "object"
     },
     "Shift": {
@@ -1862,7 +2035,7 @@
       "title": "Shift",
       "type": "object"
     },
-    "SpmTensor": {
+    "Spm": {
       "additionalProperties": false,
       "description": "Exact mirror of `SpmTensor<D, Chip, Cluster, Pe, Element>`.",
       "properties": {
@@ -2010,10 +2183,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "pe": {
           "discriminator": {
             "mapping": {
@@ -2065,18 +2234,18 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
         "pe",
         "element"
       ],
-      "title": "SpmTensor",
+      "title": "Spm",
       "type": "object"
     },
     "Start": {
       "additionalProperties": false,
+      "description": "Range start index `axis.start + off`.",
       "properties": {
         "axis": {
           "minLength": 1,
@@ -2256,8 +2425,9 @@
       "title": "TdmaMethod",
       "type": "object"
     },
-    "TensorRef": {
+    "TensorParam": {
       "additionalProperties": false,
+      "description": "Typed destination or auxiliary `ValueType` parameter on an `Op`.",
       "properties": {
         "kind": {
           "const": "Tensor",
@@ -2265,16 +2435,53 @@
           "title": "Kind",
           "type": "string"
         },
-        "val": {
-          "minimum": 0,
-          "title": "Val",
-          "type": "integer"
+        "tensor": {
+          "discriminator": {
+            "mapping": {
+              "Dm": "#/$defs/Dm",
+              "Dpe": "#/$defs/Dpe",
+              "Hbm": "#/$defs/Hbm",
+              "Opaque": "#/$defs/Opaque",
+              "Scaled": "#/$defs/Scaled",
+              "Spm": "#/$defs/Spm",
+              "Trf": "#/$defs/Trf",
+              "Vrf": "#/$defs/Vrf"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Hbm"
+            },
+            {
+              "$ref": "#/$defs/Dm"
+            },
+            {
+              "$ref": "#/$defs/Spm"
+            },
+            {
+              "$ref": "#/$defs/Trf"
+            },
+            {
+              "$ref": "#/$defs/Vrf"
+            },
+            {
+              "$ref": "#/$defs/Dpe"
+            },
+            {
+              "$ref": "#/$defs/Scaled"
+            },
+            {
+              "$ref": "#/$defs/Opaque"
+            }
+          ],
+          "title": "Tensor"
         }
       },
       "required": [
-        "val"
+        "tensor"
       ],
-      "title": "TensorRef",
+      "title": "TensorParam",
       "type": "object"
     },
     "Transpose": {
@@ -2331,7 +2538,7 @@
       "title": "TransposedBroadcast1",
       "type": "object"
     },
-    "TrfTensor": {
+    "Trf": {
       "additionalProperties": false,
       "description": "Exact mirror of `TrfTensor<D, Chip, Cluster, Slice, Lane, Element>`.",
       "properties": {
@@ -2525,10 +2732,6 @@
           ],
           "title": "Lane"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         },
@@ -2580,7 +2783,6 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
@@ -2588,10 +2790,32 @@
         "lane",
         "element"
       ],
-      "title": "TrfTensor",
+      "title": "Trf",
       "type": "object"
     },
-    "VrfTensor": {
+    "Val": {
+      "additionalProperties": false,
+      "description": "SSA value operand reference.",
+      "properties": {
+        "kind": {
+          "const": "Val",
+          "default": "Val",
+          "title": "Kind",
+          "type": "string"
+        },
+        "val": {
+          "minimum": 0,
+          "title": "Val",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "val"
+      ],
+      "title": "Val",
+      "type": "object"
+    },
+    "Vrf": {
       "additionalProperties": false,
       "description": "Exact mirror of `VrfTensor<D, Chip, Cluster, Slice, Element>`.",
       "properties": {
@@ -2739,10 +2963,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         },
@@ -2794,39 +3014,42 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
         "slice",
         "element"
       ],
-      "title": "VrfTensor",
+      "title": "Vrf",
       "type": "object"
     }
   },
   "additionalProperties": false,
-  "description": "Canonical v1 Typed SSA `ScheduleIr` document (SoT: `schema/schedule-ir.schema.json`).",
+  "description": "Canonical v1 Typed SSA `ScheduleIr` document.",
   "properties": {
     "body": {
       "items": {
         "discriminator": {
           "mapping": {
-            "Branch": "#/$defs/BranchStep",
-            "Fold": "#/$defs/FoldStep",
-            "Op": "#/$defs/OpStep"
+            "Branch": "#/$defs/Branch",
+            "Empty": "#/$defs/Empty",
+            "Fold": "#/$defs/Fold",
+            "Op": "#/$defs/Op"
           },
           "propertyName": "kind"
         },
         "oneOf": [
           {
-            "$ref": "#/$defs/OpStep"
+            "$ref": "#/$defs/Empty"
           },
           {
-            "$ref": "#/$defs/FoldStep"
+            "$ref": "#/$defs/Op"
           },
           {
-            "$ref": "#/$defs/BranchStep"
+            "$ref": "#/$defs/Fold"
+          },
+          {
+            "$ref": "#/$defs/Branch"
           }
         ]
       },
@@ -2867,54 +3090,58 @@
       "title": "Schema Version",
       "type": "integer"
     },
-    "tensors": {
+    "values": {
       "additionalProperties": {
         "discriminator": {
           "mapping": {
-            "Dm": "#/$defs/DmTensor",
-            "Dpe": "#/$defs/DpeTensor",
-            "Hbm": "#/$defs/HbmTensor",
-            "Scaled": "#/$defs/ScaledTensor",
-            "Spm": "#/$defs/SpmTensor",
-            "Trf": "#/$defs/TrfTensor",
-            "Vrf": "#/$defs/VrfTensor"
+            "Dm": "#/$defs/Dm",
+            "Dpe": "#/$defs/Dpe",
+            "Hbm": "#/$defs/Hbm",
+            "Opaque": "#/$defs/Opaque",
+            "Scaled": "#/$defs/Scaled",
+            "Spm": "#/$defs/Spm",
+            "Trf": "#/$defs/Trf",
+            "Vrf": "#/$defs/Vrf"
           },
           "propertyName": "kind"
         },
         "oneOf": [
           {
-            "$ref": "#/$defs/HbmTensor"
+            "$ref": "#/$defs/Hbm"
           },
           {
-            "$ref": "#/$defs/DmTensor"
+            "$ref": "#/$defs/Dm"
           },
           {
-            "$ref": "#/$defs/SpmTensor"
+            "$ref": "#/$defs/Spm"
           },
           {
-            "$ref": "#/$defs/TrfTensor"
+            "$ref": "#/$defs/Trf"
           },
           {
-            "$ref": "#/$defs/VrfTensor"
+            "$ref": "#/$defs/Vrf"
           },
           {
-            "$ref": "#/$defs/DpeTensor"
+            "$ref": "#/$defs/Dpe"
           },
           {
-            "$ref": "#/$defs/ScaledTensor"
+            "$ref": "#/$defs/Scaled"
+          },
+          {
+            "$ref": "#/$defs/Opaque"
           }
         ]
       },
-      "title": "Tensors",
+      "title": "Values",
       "type": "object"
     }
   },
   "required": [
     "family",
     "chips",
-    "tensors",
+    "values",
     "body"
   ],
-  "title": "SsaSchedule",
+  "title": "ScheduleIr",
   "type": "object"
 }

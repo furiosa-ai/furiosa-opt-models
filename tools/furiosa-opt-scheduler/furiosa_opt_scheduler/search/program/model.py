@@ -1,217 +1,170 @@
-"""Declarative scheduling program ADTs (`Program`, `Envelope`, `Target`, and typed records)."""
+"""Canonical 4-part `Program(variables, parameters, constraints, objective)` ADTs."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass, field
-from itertools import product
-from typing import NamedTuple, NewType
+from typing import NewType
 
-from ...cost import Floor, Shape
-from ...ir.schedule import Access, IteratorKind, OpRole, ScheduleIr
-from ...ir.work import ComputeUnit
-from ...machine import Compiler, Duration, Machine, MemoryContention
-from ...optimization import ObjectiveMetric
-from ..space.transfer import TransferPlan
-from .assignment import Choice, ChoiceId, ShapeCost
-from .law import Law
+from ...cost.events import Shape
+from ...ir import work
+from ...ir.schedule.ir import OpId, ValId
+from ...ir.schedule.method import ExecMethod
+from ...machine import Compiler, Duration, Interval
+from ...optimization.csp.schema import (
+    Bounded,
+    Constraint,
+    MethodSol,
+    ModelInvalid,
+    ObjectiveMetric,
+    Optimal,
+    Outcome,
+    ProvenInfeasible,
+    SequenceSol,
+    ShapeTiming,
+    ShiftScope,
+    Solution,
+    TensorSol,
+    Unknown,
+)
+from ..space.tensor import LayoutChoice, TransferPlan
+from .law import ResourceId
 
 __all__ = [
-    "Axis", "AxisRange", "AxisSplit", "AxisSwap", "BoundaryTransfer", "BuildOptions", "Envelope",
-    "Objective", "ObjectiveMetric", "Operation", "OperationId", "Parameters", "Program",
-    "ShapeId", "Target", "Tensor", "TensorId", "TensorUse", "Variables", "resolve_target",
+    "Bounded", "BuildConfig", "EdgeDomain", "EdgeId", "EdgeKey", "MethodSol", "MethodVars",
+    "ModelInvalid", "Objective", "ObjectiveMetric", "OpKey", "Optimal", "Outcome", "Parameters",
+    "Program", "ProvenInfeasible", "SequenceSol", "SequenceVars", "ShapeCost", "ShapeTiming",
+    "Solution", "TensorSol", "TensorVars", "Unknown", "Variables",
 ]  # fmt: skip
 
-OperationId = NewType("OperationId", int)
-TensorId = NewType("TensorId", int)
-ShapeId = NewType("ShapeId", int)
-
-
-class AxisRange(NamedTuple):
-    """Named runtime axis paired with its continuous integer range."""
-
-    axis: str
-    span: range
-
-
-class TensorUse(NamedTuple):
-    """Input tensor reference paired with its memory access pattern."""
-
-    tensor: TensorId
-    access: Access
-
-
-class AxisSwap(NamedTuple):
-    """Adjacent outer/inner loop axis pair swapped during interchange."""
-
-    outer: str
-    inner: str
+EdgeId = NewType("EdgeId", int)
+OpKey = tuple[int, int, int, bool]
+EdgeKey = tuple[int, int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
-class AxisSplit:
-    """Spatial-to-temporal axis split (`axis`, `tile`, `count`)."""
+class BuildConfig:
+    """Optional compiler debt, objective metric, layer count, and target floors."""
 
-    axis: str
-    tile: int
-    count: str
-
-
-@dataclass(frozen=True, slots=True)
-class Envelope:
-    """Continuous runtime axis ranges covered by one compiled bucket-free binary."""
-
-    axes: tuple[AxisRange, ...]
-
-    def __init__(self, axes: Sequence[AxisRange | tuple[str, range]] = ()) -> None:
-        normalized = tuple(
-            item if isinstance(item, AxisRange) else AxisRange(item[0], item[1]) for item in axes
-        )
-        object.__setattr__(self, "axes", normalized)
-
-    def corners(self) -> tuple[Shape, ...]:
-        """Returns the Cartesian corner `Shape`s spanning this envelope."""
-        axis_vals = [
-            [(entry.axis, entry.span.start)]
-            if len(entry.span) <= 1
-            else [(entry.axis, entry.span.start), (entry.axis, entry.span.stop - 1)]
-            for entry in self.axes
-        ]
-        return (
-            tuple(Shape(axes=combo) for combo in product(*axis_vals)) if axis_vals else (Shape(()),)
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class Target:
-    """Hardware physics paired with compiler snapshot debt."""
-
-    machine: Machine
     compiler: Compiler = field(default_factory=Compiler)
-
-
-def resolve_target(target: Machine | Target) -> Target:
-    """Normalizes a `Machine` or `Target` into a `Target`."""
-    return target if isinstance(target, Target) else Target(target, Compiler())
-
-
-@dataclass(frozen=True, slots=True)
-class BuildOptions:
-    """Optional floor schedule reference, corner targets, and objective metric for `build`."""
-
-    floor_schedule: ScheduleIr | None = None
-    corner_targets: tuple[tuple[Shape, Duration], ...] = ()
     metric: ObjectiveMetric = ObjectiveMetric.STEADY_STATE_PERIOD
     layers: int = 1
-    tile_envelope: Envelope | None = None
+    targets: tuple[Duration, ...] = ()
+    scale: int = 1000
 
 
 @dataclass(frozen=True, slots=True)
-class BoundaryTransfer:
-    """Priced SSA-edge transfer required when producer and consumer choices differ."""
+class SequenceVars:
+    """Axis 1 decision domains: per-fold tiles and per-op hoist/shift metadata."""
 
-    producer: OperationId
-    consumer: OperationId
-    producer_choice: ChoiceId
-    consumer_choice: ChoiceId
-    plan: TransferPlan
-    costs: tuple[ShapeCost, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Program:
-    """Complete scheduling program assembled by `build`, solved, and independently verified."""
-
-    parameters: Parameters
-    variables: Variables
-    laws: tuple[Law, ...]
-    objective: Objective
-
-    @property
-    def constraints(self) -> tuple[Law, ...]:
-        """Canonical constraint set over `parameters` and `variables`."""
-        return self.laws
+    folds: PyMapping[int, tuple[int, ...]]
+    hoistable: frozenset[OpId]
+    shift_max: PyMapping[OpId, int]
+    fold_of: PyMapping[OpId, int | None]
+    inner_shift: frozenset[OpId] = frozenset()
+    deferred: frozenset[OpId] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
-class Parameters:
-    """Fixed dense-indexed problem data over operations, resources, choices, and shapes."""
+class EdgeDomain:
+    """Boundary transfer plans keyed strictly by mismatching `(u_layout_idx, w_layout_idx)`."""
 
-    operations: tuple[Operation, ...]
-    tensors: tuple[Tensor, ...]
-    axes: tuple[Axis, ...]
-    resources: tuple[str, ...]
-    choices: tuple[tuple[Choice, ...], ...]
-    shapes: tuple[tuple[Shape, Floor], ...]
-    machine: Machine
-    compiler: Compiler = field(default_factory=Compiler)
-    edge_transfers: tuple[BoundaryTransfer, ...] = ()
+    id: EdgeId
+    producer: OpId
+    consumer: OpId
+    val: ValId
+    plans: PyMapping[tuple[int, int], tuple[TransferPlan, ...]]
+    distance: int = 0
+    scope: ShiftScope = ShiftScope.BOTH
 
 
 @dataclass(frozen=True, slots=True)
-class Operation:
-    """One scheduled leaf operation with its iteration axes, tensor uses, and legal units."""
+class TensorVars:
+    """Axis 2 decision domains: per-op `LayoutChoice`s and compact mismatch `EdgeDomain`s."""
 
-    id: OperationId
-    named: str
-    op: str
-    axes: tuple[tuple[str, IteratorKind], ...]
-    inputs: tuple[TensorUse, ...]
-    output: TensorId
-    legal_units: tuple[ComputeUnit, ...]
-    role: OpRole = OpRole.COMPUTE
-    inner_shift: bool = False
-    tiled_id: int | None = None
+    layouts: PyMapping[OpId, tuple[LayoutChoice, ...]]
+    edges: tuple[EdgeDomain, ...]
 
 
 @dataclass(frozen=True, slots=True)
-class Tensor:
-    """One SSA tensor with producer, consumers, bitwidth, and recurrence flag."""
+class MethodVars:
+    """Axis 3 decision domains: per-op legal `ExecMethod`s."""
 
-    id: TensorId
-    name: str
-    producer: OperationId
-    consumers: tuple[OperationId, ...]
-    axes: tuple[str, ...]
-    elem_bits: int
-    recurrent: bool
-
-
-@dataclass(frozen=True, slots=True)
-class Axis:
-    """Named runtime axis and its maximum capacity across the envelope."""
-
-    name: str
-    capacity: int
+    methods: PyMapping[OpId, tuple[ExecMethod, ...]]
 
 
 @dataclass(frozen=True, slots=True)
 class Variables:
-    """Decision domains for tiles, shifts, and memory contention modes."""
+    """Factored 3-axis decision variables `(sequence, tensor, method)`."""
 
-    tile_domains: tuple[tuple[str, tuple[int, ...]], ...]
-    shift_max: int = 2
-    contention_modes: tuple[MemoryContention, ...] = (
-        MemoryContention.UNCONTENDED,
-        MemoryContention.CONTENDED,
-    )
+    op_ids: tuple[OpId, ...]
+    sequence: SequenceVars
+    tensor: TensorVars
+    method: MethodVars
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeCost:
+    """Compact 4-field physical cost for one `(op | edge, key, shape)` point."""
+
+    duration: Interval
+    output: work.Memory
+    scratch: work.Memory
+    engines: frozenset[ResourceId]
+
+    @property
+    def duration_ticks(self) -> int:
+        return math.ceil(self.duration.upper.nanoseconds)
+
+    @property
+    def resource_demands(self) -> tuple[tuple[int, int], ...]:
+        rows: list[tuple[int, int]] = [(int(r), 1) for r in sorted(self.engines)]
+        dm = self.output.dm + self.scratch.dm
+        sl = self.output.slice_dm + self.scratch.slice_dm
+        trf = self.output.trf + self.scratch.trf
+        vrf = self.output.vrf + self.scratch.vrf
+        if dm > 0:
+            rows.append((int(ResourceId.DM), dm))
+        if sl > 0:
+            rows.append((int(ResourceId.SLICE_DM), sl))
+        if trf > 0:
+            rows.append((int(ResourceId.TRF), trf))
+        if vrf > 0:
+            rows.append((int(ResourceId.VRF), vrf))
+        return tuple(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class Parameters:
+    """Fixed per-shape pricing tables and horizons indexed directly by `OpId`/`EdgeId`."""
+
+    shapes: tuple[Shape, ...]
+    op_costs: PyMapping[OpId, PyMapping[OpKey, tuple[ShapeCost, ...]]]
+    edge_costs: PyMapping[EdgeId, PyMapping[EdgeKey, tuple[ShapeCost, ...]]]
+    horizons: tuple[int, ...]
+    resource_limits: PyMapping[int, int]
 
 
 @dataclass(frozen=True, slots=True)
 class Objective:
-    """Minimax regret target over steady-state period or finite-execution latency."""
+    """Minimax regret objective over corner `targets` and execution `layers`."""
 
-    shape_floors: tuple[tuple[Shape, Floor], ...]
-    corner_targets: tuple[tuple[Shape, Duration], ...] = ()
-    metric: ObjectiveMetric = ObjectiveMetric.STEADY_STATE_PERIOD
+    metric: ObjectiveMetric
+    targets: tuple[Duration, ...]
     layers: int = 1
     scale: int = 1000
 
-    def target_duration(self, shape_idx: int) -> Duration:
-        """Returns corner `T*(s)` when provided for `shape_idx`, else physical `floor(s)`."""
-        shape, fl = self.shape_floors[shape_idx]
-        if self.corner_targets:
-            by_shape = dict(self.corner_targets)
-            if shape in by_shape:
-                return by_shape[shape]
-        return fl.duration
+    @property
+    def target_ticks(self) -> tuple[int, ...]:
+        return tuple(max(1, d.to_ticks()) for d in self.targets)
+
+
+@dataclass(frozen=True, slots=True)
+class Program:
+    """4-part scheduling program consumed directly by `solve_program`."""
+
+    variables: Variables
+    parameters: Parameters
+    constraints: tuple[Constraint, ...]
+    objective: Objective

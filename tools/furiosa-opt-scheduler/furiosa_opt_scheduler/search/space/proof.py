@@ -1,17 +1,69 @@
-"""Search-space `Proof` monoid (`Funnel`, `Nogood`, lower bound, reasons) and outcome ADTs."""
+"""Search-space `Proof` monoid, `Envelope`, and lossless `Space[T, Proof]` combinators."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from itertools import product
+from typing import NamedTuple, TypeVar
+
+from ...cost.events import Shape
+from ...space import Space
 
 __all__ = [
-    "Bounded", "Dominated", "FoldResult", "Funnel", "HasLive", "Infeasible",
-    "Invalid", "Nogood", "Proof", "Pruned", "Solved", "StepOutcome",
-]  # fmt: skip
+    "AxisRange",
+    "Envelope",
+    "Funnel",
+    "Nogood",
+    "Proof",
+    "dedup_space",
+    "filter_space",
+    "of_space",
+    "pure_space",
+    "reduce_space",
+]
 
-W = TypeVar("W")
+T = TypeVar("T")
+
+
+class AxisRange(NamedTuple):
+    """Named runtime axis paired with its continuous integer range."""
+
+    axis: str
+    span: range
+
+
+@dataclass(frozen=True, slots=True)
+class Envelope:
+    """Continuous runtime axis ranges covered by one compiled bucket-free binary."""
+
+    axes: tuple[AxisRange, ...]
+
+    def __init__(self, axes: Sequence[AxisRange | tuple[str, range]] = ()) -> None:
+        normalized = tuple(
+            item if isinstance(item, AxisRange) else AxisRange(item[0], item[1]) for item in axes
+        )
+        object.__setattr__(self, "axes", normalized)
+
+    def corners(self) -> tuple[Shape, ...]:
+        """Returns the Cartesian corner `Shape`s spanning this envelope."""
+        axis_vals = [
+            [(entry.axis, entry.span.start)]
+            if len(entry.span) <= 1
+            else [(entry.axis, entry.span.start), (entry.axis, entry.span.stop - 1)]
+            for entry in self.axes
+        ]
+        return (
+            tuple(Shape(axes=combo) for combo in product(*axis_vals)) if axis_vals else (Shape(()),)
+        )
+
+    def max_extent(self, axis: str, fallback: int = 1) -> int:
+        """Returns the maximum integer extent of `axis` across this envelope."""
+        for entry in self.axes:
+            if entry.axis == axis or entry.axis.lower() == axis.lower():
+                return max(1, entry.span.stop - 1) if len(entry.span) > 0 else fallback
+        return fallback
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,9 +87,6 @@ class Funnel:
             self.solved + other.solved,
         )
 
-    def __add__(self, other: Funnel) -> Funnel:
-        return self.combine(other)
-
 
 @dataclass(frozen=True, slots=True)
 class Nogood:
@@ -47,13 +96,6 @@ class Nogood:
 
     def matches(self, live: frozenset[str]) -> bool:
         return bool(self.keys) and self.keys <= live
-
-
-@runtime_checkable
-class HasLive(Protocol):
-    """Protocol for candidates exposing mandatory co-live resource keys."""
-
-    def live(self) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,50 +116,29 @@ class Proof:
         )
 
 
-@dataclass(frozen=True, slots=True)
-class Infeasible:
-    reason: str
-    nogood: Nogood | None = None
+def pure_space(item: T) -> Space[T, Proof]:
+    """Lifts one candidate into `Space[T, Proof]` recording `Funnel(raw=1)`."""
+    return Space.pure(item, Proof(funnel=Funnel(raw=1)))
 
 
-@dataclass(frozen=True, slots=True)
-class Bounded:
-    lower: float
+def of_space(items: Iterable[T]) -> Space[T, Proof]:
+    """Lifts candidate items into `Space[T, Proof]` recording `Funnel(raw=len(items))`."""
+    tup = tuple(items)
+    return Space.of(tup, Proof(funnel=Funnel(raw=len(tup))))
 
 
-@dataclass(frozen=True, slots=True)
-class Dominated:
-    pass
+def filter_space(
+    space: Space[T, Proof], pred: Callable[[T], bool], reason: Callable[[T], str]
+) -> Space[T, Proof]:
+    """Filters `space` via `Space.filter`, logging each rejected reason into `Proof`."""
+    return space.filter(pred, lambda item: Proof(reasons=(reason(item),)))
 
 
-Pruned = Infeasible | Bounded | Dominated
+def dedup_space(space: Space[T, Proof], key: Callable[[T], Hashable]) -> Space[T, Proof]:
+    """Deduplicates `space` via `Space.dedup`, recording duplicate count in `Proof`."""
+    return space.dedup(key, lambda _item: Proof(funnel=Funnel(canonical=1)))
 
 
-@dataclass(frozen=True, slots=True)
-class Invalid:
-    reason: str
-
-
-@dataclass(frozen=True, slots=True)
-class Solved(Generic[W]):
-    witness: W
-    lower: float
-    upper: float
-    optimal: bool
-
-
-StepOutcome = Solved[W] | Infeasible | Bounded | Invalid
-
-
-@dataclass(frozen=True, slots=True)
-class FoldResult(Generic[W]):
-    """Final Branch-and-Bound result preserving `lower <= OPT_global <= upper`."""
-
-    winner: W | None
-    lower: float
-    upper: float
-    optimal: bool
-    reasons: tuple[str, ...]
-    nogoods: frozenset[Nogood]
-    funnel: Funnel
-    invalid: str | None = None
+def reduce_space(space: Space[T, Proof], dominates: Callable[[T, T], bool]) -> Space[T, Proof]:
+    """Keeps Pareto-undominated items via `Space.reduce`, recording pruned count in `Proof`."""
+    return space.reduce(dominates, lambda _win, _lose: Proof(funnel=Funnel(bound=1)))

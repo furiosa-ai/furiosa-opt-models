@@ -24,7 +24,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
     args = op.args
 
     def parse_dtype(raw: str) -> Scalar:
-        return Scalar.parse(raw) if raw else Scalar.I8
+        return Scalar.parse_or(raw, Scalar.I8)
 
     def bytes_of(shape: RawVisaShape | None, elem_type: Scalar | str | None) -> tuple[int, int]:
         return shape.byte_size(elem_type) if shape is not None else (0, 0)

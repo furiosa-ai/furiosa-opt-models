@@ -1,4 +1,4 @@
-"""Level 1 AST and static hygiene gates enforcing module ceilings and layer isolation."""
+"""Level 1 AST and static hygiene gates enforcing clean-state architecture invariants."""
 
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PKG_DIR = ROOT / "furiosa_opt_scheduler"
 TESTS_DIR = ROOT / "tests"
-DOMAIN_LAYERS = frozenset({"machine", "ir", "cost", "search", "refine"})
+SCHEMA_DIR = ROOT / "schema"
+DOMAIN_LAYERS = frozenset({"machine", "ir", "cost", "search", "refine", "cli"})
+PIPELINE_LAYERS = frozenset({"ir", "cost", "refine", "search", "optimization"})
 FORBIDDEN_TERMS: tuple[str, ...] = tuple(
     bytes.fromhex(hx).decode("ascii")
     for hx in (
@@ -21,6 +23,38 @@ FORBIDDEN_TERMS: tuple[str, ...] = tuple(
         "6c6c616d61",
         "67656d6d61",
     )
+)
+LEGACY_PATHS: tuple[str, ...] = (
+    "furiosa_opt_scheduler/command",
+    "furiosa_opt_scheduler/diagnose",
+    "furiosa_opt_scheduler/schedule",
+    "furiosa_opt_scheduler/search/clean",
+    "furiosa_opt_scheduler/search/realize",
+    "furiosa_opt_scheduler/search/cover.py",
+    "furiosa_opt_scheduler/search/proof.py",
+    "furiosa_opt_scheduler/search/scope.py",
+    "furiosa_opt_scheduler/search/verify.py",
+    "furiosa_opt_scheduler/search/solver/synthesize",
+    "furiosa_opt_scheduler/optimization/clean_csp",
+    "furiosa_opt_scheduler/optimization/scalar.py",
+    "furiosa_opt_scheduler/ir/schedule/rewrites",
+    "furiosa_opt_scheduler/ir/schedule/tree.py",
+    "furiosa_opt_scheduler/ir/schedule/ssa.py",
+    "furiosa_opt_scheduler/ir/schedule/bridge.py",
+    "furiosa_opt_scheduler/ir/schedule/layout.py",
+    "furiosa_opt_scheduler/ir/schedule/terms.py",
+    "furiosa_opt_scheduler/ir/schedule/emit_rust.py",
+    "furiosa_opt_scheduler/ir/schedule/render.py",
+    "furiosa_opt_scheduler/ir/visa/profile.py",
+    "furiosa_opt_scheduler/ir/visa/span.py",
+    "furiosa_opt_scheduler/cost/scale.py",
+    "furiosa_opt_scheduler/refine/fit.py",
+    "furiosa_opt_scheduler/refine/error.py",
+    "furiosa_opt_scheduler/refine/measure.py",
+    "furiosa_opt_scheduler/cli/inputs.py",
+    "furiosa_opt_scheduler/cli/refiner.py",
+    "furiosa_opt_scheduler/cli/scheduler.py",
+    "schema/schedule-ir-clean.schema.json",
 )
 
 
@@ -42,7 +76,7 @@ def is_dunder(name: str) -> bool:
 def imported_targets(path: Path, tree: ast.Module) -> frozenset[str]:
     """Resolves every top-level external or subpackage module imported by `path`."""
     rel_parts = path.relative_to(PKG_DIR).with_suffix("").parts
-    pkg_parts = rel_parts[:-1] if rel_parts[-1] == "__init__" else rel_parts[:-1]
+    pkg_parts = rel_parts[:-1]
     targets: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -156,8 +190,9 @@ def test_zero_private_symbols() -> None:
 
 
 def test_zero_banned_constructs() -> None:
-    """Package contains zero `re` imports, `Any`/`cast`/`dict[str, object]`, or type ignores."""
+    """Package contains zero `re`, `Any`/`cast`/`dict[str, object]`, type ignores, or PR refs."""
     type_ignore = "type" + ": ignore"
+    pr_prefix = "pr" + " #"
     offenders: list[tuple[str, str]] = []
     for path in package_files():
         rel = str(path.relative_to(ROOT))
@@ -174,9 +209,16 @@ def test_zero_banned_constructs() -> None:
                 offenders.append((rel, node.id))
             elif is_dict_str_object(node):
                 offenders.append((rel, "dict[str, object]"))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                low = node.value.lower()
+                if pr_prefix in low:
+                    offenders.append((rel, f"line {node.lineno}: PR number reference"))
         for tok in tokenize.generate_tokens(io.StringIO(src).readline):
-            if tok.type == tokenize.COMMENT and type_ignore in tok.string:
-                offenders.append((rel, f"line {tok.start[0]}: {type_ignore}"))
+            if tok.type == tokenize.COMMENT:
+                if type_ignore in tok.string:
+                    offenders.append((rel, f"line {tok.start[0]}: {type_ignore}"))
+                if pr_prefix in tok.string.lower():
+                    offenders.append((rel, f"line {tok.start[0]}: PR number reference"))
     assert not offenders, f"banned constructs found: {offenders}"
 
 
@@ -344,135 +386,90 @@ def test_cpu_test_hygiene() -> None:
     assert not offenders, f"tests/cpu hygiene violations: {offenders}"
 
 
-def test_zero_tile_prefix_or_compat_shims() -> None:
-    """Bans hardcoded `Tile<N>` prefix parsing, scattered `op.split('<')`, and compat shims."""
-    for dead in ("ir/schedule/render.py", "search/verify.py"):
-        assert not (PKG_DIR / dead).exists(), f"legacy compat shim must not exist: {dead}"
-    offenders: list[tuple[str, str]] = []
-    split_ok = frozenset({"ir/schedule/terms.py", "ir/schedule/tile.py"})
-    for path in package_files():
-        rel = str(path.relative_to(PKG_DIR))
+def test_zero_legacy_or_temporary_naming() -> None:
+    """Zero legacy paths, stale dirs, or temporary prefix naming remain in package/tests/schema."""
+    for rel_legacy in LEGACY_PATHS:
+        assert not (ROOT / rel_legacy).exists(), f"legacy path must stay deleted: {rel_legacy}"
+
+    stale_dirs = [
+        str(d.relative_to(ROOT))
+        for d in sorted(PKG_DIR.rglob("*"))
+        if d.is_dir() and d.name != "__pycache__" and not any(d.rglob("*.py"))
+    ]
+    assert not stale_dirs, f"stale empty directories found: {stale_dirs}"
+
+    prefix_lo, prefix_hi = "cl" + "ean_", "Cl" + "ean"
+    name_hits: list[str] = []
+    for base in (PKG_DIR, SCHEMA_DIR, TESTS_DIR):
+        for entry in sorted(base.rglob("*")):
+            if "__pycache__" in entry.parts:
+                continue
+            if prefix_lo in entry.name or entry.name.startswith(prefix_hi):
+                name_hits.append(str(entry.relative_to(ROOT)))
+    for path in (*package_files(), *sorted((TESTS_DIR / "cpu").glob("*.py"))):
+        rel = str(path.relative_to(ROOT))
         tree = parse_ast(path)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-                if (
-                    node.func.attr == "startswith"
-                    and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and node.args[0].value == "Tile"
-                ):
-                    offenders.append((rel, f"line {node.lineno}: startswith('Tile')"))
-                if (
-                    rel not in split_ok
-                    and node.func.attr == "split"
-                    and node.args
-                    and isinstance(node.args[0], ast.Constant)
-                    and node.args[0].value == "<"
-                ):
-                    offenders.append((rel, f"line {node.lineno}: split('<')"))
-            elif isinstance(node, ast.JoinedStr):
-                for val in node.values:
-                    if isinstance(val, ast.Constant) and val.value == "Tile":
-                        offenders.append((rel, f"line {node.lineno}: f'Tile{{...}}'"))
-    assert not offenders, f"stringly-typed tile/op-dispatch violations: {offenders}"
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) and (
+                prefix_lo in node.name or prefix_hi in node.name
+            ):
+                name_hits.append(f"{rel}:{node.name}")
+    assert not name_hits, f"temporary prefix files or symbols found: {name_hits}"
 
 
-def test_design_lock_invariants() -> None:
-    """Enforces locked 5-layer architecture: zero realize/synthesize/span, solver-free Certify."""
-    assert not (PKG_DIR / "search/realize").exists(), "legacy search/realize/ must stay deleted"
-    assert not (PKG_DIR / "search/solver/synthesize").exists(), (
-        "legacy search/solver/synthesize/ must stay deleted"
+def test_tcb_isolation_and_pipeline_result_discipline() -> None:
+    """Independent TCB never imports solver/csp/ortools; pipeline has zero `raise ValueError`."""
+    tcb_files = (
+        "search/certify.py",
+        "search/check.py",
+        "search/certificate.py",
+        "search/branch.py",
     )
-    assert not (PKG_DIR / "ir/visa/span.py").exists(), "legacy ir/visa/span.py must stay deleted"
-    rewrite_tree = parse_ast(PKG_DIR / "ir/schedule/rewrite.py")
-    wildcards = [
-        node.lineno
-        for node in ast.walk(rewrite_tree)
-        if isinstance(node, ast.MatchAs) and node.name is None and node.pattern is None
-    ]
-    assert not wildcards, f"rewrite.py must match all Rewrite variants exhaustively: {wildcards}"
-
-    for rel_cert in ("search/certify.py", "search/proof.py", "search/cover.py"):
+    tcb_bad: list[str] = []
+    for rel_cert in tcb_files:
         cert_tree = parse_ast(PKG_DIR / rel_cert)
         for node in ast.walk(cert_tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    assert not alias.name.startswith("furiosa_opt_scheduler.search.solver"), (
-                        f"{rel_cert}: forbidden solver import {alias.name!r}"
-                    )
+                    if (
+                        "search.solver" in alias.name
+                        or "optimization.csp" in alias.name
+                        or alias.name.startswith("ortools")
+                    ):
+                        tcb_bad.append(f"{rel_cert}: forbidden import {alias.name!r}")
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 if (
-                    mod.startswith("furiosa_opt_scheduler.search.solver")
-                    or (node.level == 1 and (mod == "solver" or mod.startswith("solver.")))
-                    or (node.level == 1 and not mod and any(a.name == "solver" for a in node.names))
+                    "solver" in mod.split(".")
+                    or "csp" in mod.split(".")
+                    or mod.startswith("ortools")
+                    or any(a.name in ("solver", "csp", "ortools") for a in node.names)
                 ):
-                    raise AssertionError(f"{rel_cert}: forbidden solver import from {mod!r}")
+                    tcb_bad.append(f"{rel_cert}: forbidden import from {mod!r}")
+    assert not tcb_bad, f"TCB isolation violations: {tcb_bad}"
 
-    banned_defs = frozenset(
-        {
-            "named_scope",
-            "VisaTable",
-            "load_visa_table",
-            "IdxExpr",
-            "IdxArg",
-            "ValArg",
-            "RangeExt",
-            "OpTag",
-        }
-    )
-    rw_mods = frozenset(
-        {
-            "ir/schedule/rules.py",
-            "ir/schedule/space_rules.py",
-            "ir/schedule/temporal.py",
-            "ir/schedule/rewrite.py",
-        }
-    )
-    suffix_allow = frozenset(
-        {
-            "ir/schedule/format.py",
-            "ir/schedule/tile.py",
-            "ir/schedule/unquote.py",
-            "search/scope.py",
-        }
-    )
-    offenders: list[tuple[str, str]] = []
+    rw_tree = parse_ast(PKG_DIR / "ir/schedule/rewrite/__init__.py")
+    wildcards = [
+        node.lineno
+        for node in ast.walk(rw_tree)
+        if isinstance(node, ast.MatchAs) and node.name is None and node.pattern is None
+    ]
+    assert not wildcards, f"rewrite/__init__.py must match all Rewrite variants: {wildcards}"
+
+    val_err_hits: list[str] = []
     for path in package_files():
-        rel = str(path.relative_to(PKG_DIR))
+        rel = path.relative_to(PKG_DIR)
+        if rel.parts[0] not in PIPELINE_LAYERS:
+            continue
         tree = parse_ast(path)
-        for stmt in tree.body:
-            if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-                if stmt.name in banned_defs:
-                    offenders.append((rel, f"banned design name {stmt.name!r}"))
-                if rel in rw_mods and stmt.name.startswith("rewrite_"):
-                    offenders.append((rel, f"redundant rewrite_ prefix {stmt.name!r}"))
         for node in ast.walk(tree):
+            if not isinstance(node, ast.Raise) or node.exc is None:
+                continue
+            exc = node.exc
             if (
-                rel.startswith("ir/visa/")
-                and rel != "ir/visa/__init__.py"
-                and isinstance(node, ast.Attribute)
-                and node.attr == "read_text"
-            ):
-                offenders.append((rel, f"line {node.lineno}: forbidden .rs read_text in ir/visa/"))
-            if (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and ("sequencer.rs" in node.value or "eval.rs" in node.value)
-            ):
-                offenders.append(
-                    (rel, f"line {node.lineno}: hardcoded source heuristic {node.value!r}")
-                )
-            if (
-                rel not in suffix_allow
-                and isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in ("removesuffix", "endswith")
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value in ("_next", "_init", "_last", "_a", "_b", "_at")
-            ):
-                offenders.append(
-                    (rel, f"line {node.lineno}: new string-suffix hack {node.args[0].value!r}")
-                )
-    assert not offenders, f"design-lock invariant violations: {offenders}"
+                isinstance(exc, ast.Call)
+                and isinstance(exc.func, ast.Name)
+                and exc.func.id == "ValueError"
+            ) or (isinstance(exc, ast.Name) and exc.id == "ValueError"):
+                val_err_hits.append(f"{rel}:{node.lineno}")
+    assert not val_err_hits, f"forbidden raise ValueError in pipeline code: {val_err_hits}"

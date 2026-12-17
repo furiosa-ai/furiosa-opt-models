@@ -4,77 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from ...structures.interval import DemandSpan, peak_load
-from ..work import Allocation, MemorySpace, scale_count
 from .arms import AltOrigin, ArmBacking, JoinArms, axis_scale, scale_dm_alloc
 from .meta import OriginKey, lookup_origin
 
-if TYPE_CHECKING:
-    from . import VisaIr
-
-__all__ = ["RETURN_ORIGIN", "AltOrigin", "ArmBacking", "DmLive", "DmScale", "JoinArms"]
+__all__ = ["RETURN_ORIGIN", "AltOrigin", "ArmBacking", "DmLive", "JoinArms"]
 
 RETURN_ORIGIN = "__return__"
-
-
-@dataclass(frozen=True, slots=True)
-class DmScale:
-    """Tile scaling metadata used to resolve SSA DM peak and output footprints."""
-
-    ax_keys: frozenset[str]
-    scale: float
-    is_inv: bool
-    tensor_size: int
-    cand_tile: int = 0
-
-    def footprint(
-        self,
-        visa: VisaIr,
-        origin_key: str,
-        allocs: tuple[Allocation, ...],
-        memory: MemorySpace,
-        per_slice: bool = False,
-    ) -> tuple[int, int]:
-        """Returns `(out_dm, scratch_dm)` (chip-wide or per-slice) from VISA SSA DM liveness."""
-        raw_lives = tuple(
-            proj for lv in visa.dm_lives if (proj := lv.for_origin(origin_key)) is not None
-        )
-        lives = tuple(lv.as_slice() for lv in raw_lives) if per_slice else raw_lives
-        has_live = bool(lives) and (
-            not per_slice or any(lv.allocated > 0 or lv.join_arms is not None for lv in lives)
-        )
-        ax_sz = visa.origin_axes.get(origin_key)
-        tgt = (self.cand_tile, ax_sz) if (self.cand_tile > 0 and ax_sz) else None
-        if has_live:
-            peak = DmLive.sweep_peak(lives, scale=self.scale, scale_axes=self.ax_keys, target=tgt)
-            esc = tuple(
-                lv
-                for lv in lives
-                if any(u not in (origin_key, visa.function) for u in lv.use_origins)
-            )
-            ssa_out = DmLive.sweep_peak(esc, scale=self.scale, scale_axes=self.ax_keys, target=tgt)
-        elif not per_slice and (
-            origin_key in visa.origin_peak_dm or origin_key in visa.origin_output_dm
-        ):
-            fac = 1.0 if self.is_inv else self.scale
-            ssa_out = scale_count(visa.origin_output_dm.get(origin_key, 0), fac)
-            peak = max(scale_count(visa.origin_peak_dm.get(origin_key, 0), fac), ssa_out)
-        else:
-            sc, axk, ct = self.scale, self.ax_keys, self.cand_tile
-            scaled = [
-                scale_dm_alloc(
-                    a.slice_allocated if per_slice else a.allocated,
-                    a.slice_allocated if per_slice else a.live,
-                    axis_scale(a.axes, sc, axk, ct, ax_sz),
-                )
-                for a in allocs
-                if not per_slice or a.slice_allocated > 0
-            ]
-            peak = ssa_out = sum(scaled) if self.is_inv else max(scaled, default=0)
-        dm_size = max(self.tensor_size, ssa_out) if memory is MemorySpace.DM else self.tensor_size
-        return dm_size, max(0, peak - (dm_size if memory is MemorySpace.DM else 0))
 
 
 @dataclass(frozen=True, slots=True)

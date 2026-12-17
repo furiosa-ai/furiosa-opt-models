@@ -1,32 +1,40 @@
-"""Hardware resource IDs and the four algebraic scheduling laws over a unified `Demand`."""
+"""Hardware `ResourceId`s, limits, PPN conversion, and re-exported domain-agnostic constraints."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from enum import IntEnum, StrEnum
-from typing import TYPE_CHECKING
+from enum import IntEnum
 
-from ...machine import Interval
-from ...optimization import ShiftScope
-
-if TYPE_CHECKING:
-    from .assignment import ShapeTiming
+from ...machine import Compiler, Machine
+from ...optimization.csp.schema import (
+    Capacity,
+    Constraint,
+    Coupling,
+    CouplingKind,
+    Demand,
+    Guard,
+    ObjectiveMetric,
+    Precedence,
+    ShiftScope,
+    Span,
+)
 
 __all__ = [
     "ENGINE_RESOURCES",
     "MEMORY_RESOURCES",
     "RESOURCE_LABELS",
-    "Allowed",
-    "AllowedKind",
     "Capacity",
+    "Constraint",
+    "Coupling",
+    "CouplingKind",
     "Demand",
-    "Duration",
-    "Law",
+    "Guard",
+    "ObjectiveMetric",
     "Precedence",
     "ResourceId",
     "ShiftScope",
+    "Span",
     "ppn_subunits",
+    "resource_limits",
 ]
 
 RESOURCE_LABELS: tuple[str, ...] = (
@@ -50,7 +58,7 @@ RESOURCE_LABELS: tuple[str, ...] = (
 
 
 class ResourceId(IntEnum):
-    """Canonical hardware resource identifiers shared by parameters, laws, and analyzers."""
+    """Canonical 16 hardware resource identifiers shared across `Program` and solver."""
 
     MAIN = 0
     SUB = 1
@@ -80,10 +88,6 @@ class ResourceId(IntEnum):
     @property
     def is_memory(self) -> bool:
         return self in MEMORY_RESOURCES
-
-    @property
-    def is_dm(self) -> bool:
-        return self in (ResourceId.DM, ResourceId.DM_PPN, ResourceId.SLICE_DM)
 
 
 ENGINE_RESOURCES: frozenset[ResourceId] = frozenset(
@@ -122,112 +126,24 @@ def ppn_subunits(bytes_count: int, ppn_bytes: int, subunits: int = 2) -> int:
     return subunits * ((bytes_count + ppn_bytes - 1) // ppn_bytes)
 
 
-class AllowedKind(StrEnum):
-    """Structural encoding mode for an `Allowed` choice constraint."""
-
-    TABLE = "table"
-    TILE_LOCK = "tile_lock"
-    CARRY_HOIST = "carry_hoist"
-    GROUP_LOCK = "group_lock"
-
-
-@dataclass(frozen=True, slots=True)
-class Demand:
-    """Occupation over `[begin, max(ends)]` (`begin=None` => `0`, `ends=()` => `period`)."""
-
-    begin: int | None
-    ends: tuple[int, ...]
-    amount: int
-    choice: int | None = None
-    wrap: bool = False
-    operation: int | None = None
-    distance: int = 0
-    begins: tuple[int, ...] = ()
-
-    def __post_init__(self) -> None:
-        if self.choice is not None and self.owner is None:
-            raise ValueError("choice-conditioned demand requires an owner")
-
-    @property
-    def owner(self) -> int | None:
-        return self.operation if self.operation is not None else self.begin
-
-    @property
-    def wrap_consumers(self) -> tuple[int, ...]:
-        owner = self.owner
-        if (
-            self.begin is not None
-            and self.ends
-            and self.ends[0] == self.begin
-            and len(self.ends) > 1
-        ):
-            return self.ends[1:]
-        return tuple(k for k in self.ends if k != owner)
-
-    def end_tick(
-        self, timing: ShapeTiming, op_shift: Mapping[int, int], period: int, begin: int
-    ) -> int:
-        """Computes absolute end tick for this demand, unwrapping modulo shifts when wrapped."""
-        if not self.wrap:
-            return period if not self.ends else max(timing.ends[k].to_ticks() for k in self.ends)
-        owner = self.owner
-        p_sh = op_shift[owner] if owner is not None else 0
-        if not self.ends:
-            return period + max(0, p_sh + self.distance) * period
-        has_self = self.begin is not None and self.ends[0] == self.begin and len(self.ends) > 1
-        own = (
-            (timing.ends[self.begin].to_ticks(),)
-            if has_self and self.begin is not None
-            else tuple(timing.ends[k].to_ticks() for k in self.ends if k == owner)
-        )
-        cons = tuple(
-            timing.ends[k].to_ticks() + (p_sh - op_shift[k] + self.distance) * period
-            for k in self.wrap_consumers
-        )
-        return max((*own, *cons), default=begin)
-
-
-@dataclass(frozen=True, slots=True)
-class Duration:
-    """`end[operation, shape] - start[operation, shape] == table[choice[operation]]`."""
-
-    name: str
-    operation: int
-    shape: int
-    table: tuple[tuple[int, Interval], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Precedence:
-    """`end[p, s] - start[c, s] <= (shift[p] - shift[c] + distance) * period[s]`."""
-
-    name: str
-    producer: int
-    consumer: int
-    shape: int
-    distance: int = 0
-    shift_scope: ShiftScope = ShiftScope.BOTH
-
-
-@dataclass(frozen=True, slots=True)
-class Capacity:
-    """Total simultaneous resource `demands` stay within `limit` across `[0, period]`."""
-
-    name: str
-    resource: ResourceId | int
-    shape: int
-    limit: int
-    demands: tuple[Demand, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Allowed:
-    """Permitted `choice` combinations across `operations`."""
-
-    name: str
-    operations: tuple[int, ...]
-    tuples: tuple[tuple[int, ...], ...]
-    kind: AllowedKind = AllowedKind.TABLE
-
-
-Law = Duration | Precedence | Capacity | Allowed
+def resource_limits(machine: Machine, compiler: Compiler) -> dict[int, int]:
+    """Returns exact hardware capacity limits for all 16 `ResourceId`s."""
+    sram = machine.chip.cluster.pe.sram
+    return {
+        int(ResourceId.MAIN): 1,
+        int(ResourceId.SUB): 1,
+        int(ResourceId.TDMA): 1,
+        int(ResourceId.PDMA): 1,
+        int(ResourceId.PCIE): 1,
+        int(ResourceId.HBM_BUS): 2,
+        int(ResourceId.DM): compiler.dm_limit(machine),
+        int(ResourceId.DMA_FIFO): machine.chip.dma.fifo_depth,
+        int(ResourceId.TRF): sram.trf,
+        int(ResourceId.VRF): sram.vrf_usable,
+        int(ResourceId.DM_PORT): 3,
+        int(ResourceId.SWITCH): 1,
+        int(ResourceId.DM_PPN): compiler.ppn_limit(machine),
+        int(ResourceId.VE): 1,
+        int(ResourceId.DPE): 1,
+        int(ResourceId.SLICE_DM): compiler.slice_dm_limit(machine),
+    }

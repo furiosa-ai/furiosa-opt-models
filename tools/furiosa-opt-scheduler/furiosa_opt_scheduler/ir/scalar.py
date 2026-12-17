@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from ..result import Err, Ok, Result
+
 __all__ = ["DpePrecision", "Scalar"]
 
 
@@ -32,15 +34,24 @@ class Scalar(StrEnum):
         return (elements * self.bits + 7) // 8
 
     @classmethod
-    def parse(cls, text: str) -> Scalar:
+    def parse(cls, text: str) -> Result[Scalar, str]:
         """Parses canonical scalar names and compiler dtype aliases case-insensitively."""
         key = text.strip().lower()
         if (alias := SCALAR_ALIASES.get(key)) is not None:
-            return alias
-        try:
-            return cls(key)
-        except ValueError as exc:
-            raise ValueError(f"unknown scalar dtype: {text!r}") from exc
+            return Ok(alias)
+        for member in cls:
+            if member.value == key:
+                return Ok(member)
+        return Err(f"unknown scalar dtype: {text!r}")
+
+    @classmethod
+    def parse_or(cls, text: str | None, default: Scalar | None = None) -> Scalar:
+        """Parses `text` into `Scalar`, falling back to `default` (or `I8`) when empty/unknown."""
+        fb = default if default is not None else cls.I8
+        if not text:
+            return fb
+        res = cls.parse(text)
+        return res.value if isinstance(res, Ok) else fb
 
 
 SCALAR_BITS: dict[Scalar, int] = {

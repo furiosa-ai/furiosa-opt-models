@@ -1,191 +1,207 @@
-"""Conditional CP-SAT boundary-transfer intervals (`OptionalIntervalVar` + `OnlyEnforceIf`)."""
+"""Layout-conditioned CP-SAT edge transfer intervals (`OptionalIntervalVar` + `OnlyEnforceIf`)."""
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TypeVar
 
 from ortools.sat.python import cp_model
 
-from .modulo import ModelVars, ShiftBounds, ShiftScope, enforce_if
+from .modulo import ModelVars, bool_and, enforce_if
+from .protocol import EdgeDomainLike, ProgramLike
+from .schema import Precedence, ShiftScope
 
-if TYPE_CHECKING:
-    from . import CspSpec
-
-__all__ = [
-    "CspEdgeDemand",
-    "CspEdgeTransfer",
-    "add_edge_transfers",
-    "add_unmatched_edge_caps",
-    "edge_horizon_bonus",
-]
+__all__ = ["add_edge_transfers", "add_precedences"]
 
 
-@dataclass(frozen=True, slots=True)
-class CspEdgeDemand:
-    """One resource capacity demand carried by an active `CspEdgeTransfer`."""
+def add_precedences(model: cp_model.CpModel, precs: tuple[Precedence, ...], mv: ModelVars) -> None:
+    """Adds modulo precedence inequalities over all shapes for `precs`."""
+    smax = max(mv.shift_max.values(), default=0)
+    zero_sh = frozenset(op for op, cap in mv.shift_max.items() if cap <= 0)
+    for p_idx, pr in enumerate(precs):
+        for s in range(mv.num_shapes):
+            p_en = mv.ends[(pr.producer, s)]
+            c_st, per_s = mv.starts[(pr.consumer, s)], mv.periods[s]
+            match pr.scope:
+                case ShiftScope.NONE:
+                    model.add(p_en - c_st <= pr.distance * per_s)
+                    continue
+                case ShiftScope.PRODUCER:
+                    p_z, c_z = pr.producer in zero_sh, True
+                case ShiftScope.CONSUMER:
+                    p_z, c_z = True, pr.consumer in zero_sh
+                case ShiftScope.BOTH:
+                    p_z, c_z = pr.producer in zero_sh, pr.consumer in zero_sh
+                    if smax > 0 and not c_z and s == 0:
+                        model.add(mv.shifts[pr.producer] >= mv.shifts[pr.consumer] - pr.distance)
+            if smax == 0 or (p_z and c_z):
+                model.add(p_en - c_st <= pr.distance * per_s)
+            elif smax == 1 and pr.distance == 0:
+                if p_z:
+                    model.add(p_en <= c_st)
+                elif c_z:
+                    enforce_if(model.add(p_en <= c_st), mv.shifts[pr.producer].negated())
+                else:
+                    same = model.new_bool_var(f"ps_{p_idx}_{s}")
+                    enforce_if(model.add(mv.shifts[pr.producer] == mv.shifts[pr.consumer]), same)
+                    enforce_if(
+                        model.add(mv.shifts[pr.producer] != mv.shifts[pr.consumer]), same.negated()
+                    )
+                    enforce_if(model.add(p_en <= c_st), same)
+            else:
+                ds = model.new_int_var(-smax, smax, f"pds_{p_idx}_{s}")
+                model.add(
+                    ds
+                    == (
+                        mv.shifts[pr.producer]
+                        if c_z
+                        else -mv.shifts[pr.consumer]
+                        if p_z
+                        else mv.shifts[pr.producer] - mv.shifts[pr.consumer]
+                    )
+                )
+                for k in range(-smax, smax + 1):
+                    fl = model.new_bool_var(f"pfl_{p_idx}_{s}_{k}")
+                    enforce_if(model.add(ds == k), fl)
+                    enforce_if(model.add(ds != k), fl.negated())
+                    enforce_if(model.add(p_en - c_st <= (k + pr.distance) * per_s), fl)
 
-    capacity: str
-    shape: int
-    limit: int
-    amount: int
 
-
-@dataclass(frozen=True, slots=True)
-class CspEdgeTransfer:
-    """Conditional edge transfer active iff `choice[producer] == pu && choice[consumer] == cv`."""
-
-    name: str
-    producer: int
-    consumer: int
-    producer_choice: int
-    consumer_choice: int
-    durations: tuple[int, ...]
-    demands: tuple[CspEdgeDemand, ...] = ()
-    distance: int = 0
-    shift_scope: ShiftScope = ShiftScope.BOTH
-
-
-SingleKey = tuple[int, int, int, tuple[int, ...], tuple[CspEdgeDemand, ...], int, ShiftScope]
-
-
-def edge_horizon_bonus(spec: CspSpec) -> list[int]:
-    """Returns per-shape horizon headroom summing max boundary transfer duration per edge."""
-    if not spec.edge_transfers:
-        return [0] * spec.num_shapes
-    by_edge: dict[tuple[int, int, int], int] = {}
-    for et in spec.edge_transfers:
-        for s in range(spec.num_shapes):
-            dur = et.durations[s] if s < len(et.durations) else 0
-            key = (et.producer, et.consumer, s)
-            if dur > by_edge.get(key, 0):
-                by_edge[key] = dur
-    bonus = [0] * spec.num_shapes
-    for (_, _, s), dur in by_edge.items():
-        bonus[s] += dur
-    return bonus
+OpT = TypeVar("OpT", bound=int)
+EdgeT = TypeVar("EdgeT", bound=int)
 
 
 def add_edge_transfers(
-    model: cp_model.CpModel, spec: CspSpec, mv: ModelVars, shift_bounds: ShiftBounds
+    model: cp_model.CpModel, program: ProgramLike[OpT, EdgeT], mv: ModelVars
 ) -> None:
-    """Builds conditional `OptionalIntervalVar`s and precedence/demand hooks for edge transfers."""
-    if not spec.edge_transfers:
+    """Wires conditional edge transfers gated solely by `(layout[u] == lu) & (layout[w] == lw)`."""
+    edges = program.variables.tensor.edges
+    if not edges:
         return
+    smax = max(mv.shift_max.values(), default=0)
+    zero_sh = frozenset(op for op, cap in mv.shift_max.items() if cap <= 0)
+    layouts = program.variables.tensor.layouts
+    folds = program.variables.sequence.folds
+    edge_costs = program.parameters.edge_costs
 
-    def bool_and(a: cp_model.IntVar, b: cp_model.IntVar, tag: str) -> cp_model.IntVar:
-        lit = model.new_bool_var(tag)
-        model.add_implication(lit, a)
-        model.add_implication(lit, b)
-        model.add_bool_or([a.negated(), b.negated(), lit])
-        return lit
-
-    def wire(et: CspEdgeTransfer, act: cp_model.IntVar, tag: str) -> None:
-        smax, zero_sh = shift_bounds.max_shift, shift_bounds.zero_shift
-        for s in range(spec.num_shapes):
-            dur_s = et.durations[s] if s < len(et.durations) else 0
+    def wire_plan(
+        edge: EdgeDomainLike[OpT, EdgeT],
+        pair: tuple[int, int],
+        plan_idx: int,
+        act: cp_model.IntVar,
+        tag: str,
+    ) -> None:
+        u, w = int(edge.producer), int(edge.consumer)
+        lu, lw = pair
+        fid = mv.fold_of.get(u)
+        if fid is None:
+            fid = mv.fold_of.get(w)
+        tiles = folds.get(fid, (0,)) if fid is not None else (0,)
+        e_map = edge_costs.get(edge.id, {})
+        for s in range(mv.num_shapes):
+            t_durs = [
+                (t, e_map[(t, lu, lw, plan_idx)][s].duration_ticks)
+                for t in tiles
+                if (t, lu, lw, plan_idx) in e_map
+            ]
+            if not t_durs:
+                dur_expr: int | cp_model.IntVar = 0
+            elif len({d for _, d in t_durs}) == 1:
+                dur_expr = t_durs[0][1]
+            else:
+                lo_d, hi_d = min(d for _, d in t_durs), max(d for _, d in t_durs)
+                dv = model.new_int_var(lo_d, hi_d, f"etd_{tag}_{s}")
+                assert fid is not None
+                model.add(dv == sum(d * mv.tile_lits[(fid, t)] for t, d in t_durs if d))
+                dur_expr = dv
             hor, per_s = mv.horizons[s], mv.periods[s]
             st = model.new_int_var(0, hor, f"ets_{tag}_{s}")
             en = model.new_int_var(0, hor, f"ete_{tag}_{s}")
-            iv = model.new_optional_interval_var(st, dur_s, en, act, f"etiv_{tag}_{s}")
-            enforce_if(model.add(mv.ends[(et.producer, s)] <= st), act)
+            mv.edge_starts[(int(edge.id), lu, lw, plan_idx, s)] = st
+            iv = model.new_optional_interval_var(st, dur_expr, en, act, f"etiv_{tag}_{s}")
+            enforce_if(model.add(mv.ends[(u, s)] <= st), act)
             enforce_if(model.add(en <= per_s), act)
-            match et.shift_scope:
+            match edge.scope:
                 case ShiftScope.NONE:
                     p_zero, c_zero = True, True
                 case ShiftScope.PRODUCER:
-                    p_zero, c_zero = et.producer in zero_sh, True
+                    p_zero, c_zero = u in zero_sh, True
                 case ShiftScope.CONSUMER:
-                    p_zero, c_zero = True, et.consumer in zero_sh
+                    p_zero, c_zero = True, w in zero_sh
                 case ShiftScope.BOTH:
-                    p_zero, c_zero = et.producer in zero_sh, et.consumer in zero_sh
-            c_st = mv.starts[(et.consumer, s)]
+                    p_zero, c_zero = u in zero_sh, w in zero_sh
+            c_st = mv.starts[(w, s)]
             if smax == 0 or (p_zero and c_zero):
-                enforce_if(model.add(en - c_st <= et.distance * per_s), act)
+                enforce_if(model.add(en - c_st <= edge.distance * per_s), act)
+            elif smax == 1 and edge.distance == 0:
+                if p_zero:
+                    enforce_if(model.add(en <= c_st), act)
+                elif c_zero:
+                    both = bool_and(model, act, mv.shifts[u].negated(), f"et0_{tag}_{s}")
+                    enforce_if(model.add(en <= c_st), both)
+                else:
+                    same = model.new_bool_var(f"etsm_{tag}_{s}")
+                    enforce_if(model.add(mv.shifts[u] == mv.shifts[w]), same)
+                    enforce_if(model.add(mv.shifts[u] != mv.shifts[w]), same.negated())
+                    both = bool_and(model, act, same, f"et0_{tag}_{s}")
+                    enforce_if(model.add(en <= c_st), both)
             else:
                 ds = model.new_int_var(-smax, smax, f"etds_{tag}_{s}")
                 model.add(
                     ds
                     == (
-                        mv.shifts[et.producer]
+                        mv.shifts[u]
                         if c_zero
-                        else -mv.shifts[et.consumer]
+                        else -mv.shifts[w]
                         if p_zero
-                        else mv.shifts[et.producer] - mv.shifts[et.consumer]
+                        else mv.shifts[u] - mv.shifts[w]
                     )
                 )
                 for k in range(-smax, smax + 1):
                     flag = model.new_bool_var(f"etf_{tag}_{s}_{k}")
                     enforce_if(model.add(ds == k), flag)
                     enforce_if(model.add(ds != k), flag.negated())
-                    both = bool_and(act, flag, f"etb_{tag}_{s}_{k}")
-                    enforce_if(model.add(en - c_st <= (k + et.distance) * per_s), both)
-            for d in et.demands:
-                if d.shape != s or d.amount <= 0:
-                    continue
-                if d.amount > d.limit:
+                    both = bool_and(model, act, flag, f"etb_{tag}_{s}_{k}")
+                    enforce_if(model.add(en - c_st <= (k + edge.distance) * per_s), both)
+            max_dem: dict[int, int] = {}
+            for t in tiles:
+                if (row := e_map.get((t, lu, lw, plan_idx))) is not None:
+                    for rid, amt in row[s].resource_demands:
+                        if amt > max_dem.get(rid, 0):
+                            max_dem[rid] = amt
+            for rid, amt in max_dem.items():
+                lim = mv.resource_limits.get(rid)
+                if lim is not None and amt > lim:
                     model.add(act == 0)
                 else:
-                    mv.edge_caps.setdefault(d.capacity, []).append((iv, d.amount))
-                    mv.edge_cap_limits[d.capacity] = d.limit
+                    mv.edge_caps.setdefault((rid, s), []).append((iv, amt))
 
-    by_pair: dict[tuple[int, int, int, int], list[CspEdgeTransfer]] = {}
-    for et in spec.edge_transfers:
-        key = (et.producer, et.consumer, et.producer_choice, et.consumer_choice)
-        by_pair.setdefault(key, []).append(et)
-
-    singles: dict[SingleKey, tuple[CspEdgeTransfer, list[int]]] = {}
-    multi: list[tuple[tuple[int, int, int, int], list[CspEdgeTransfer]]] = []
-    for pair, alts in by_pair.items():
-        if len(alts) == 1:
-            et = alts[0]
-            skey: SingleKey = (
-                et.producer, et.consumer, et.producer_choice,
-                et.durations, et.demands, et.distance, et.shift_scope,
-            )  # fmt: skip
-            if skey not in singles:
-                singles[skey] = (et, [])
-            singles[skey][1].append(et.consumer_choice)
-        else:
-            multi.append((pair, alts))
-
-    counter = 0
-    for et, cvs in singles.values():
-        u, v, pu = et.producer, et.consumer, et.producer_choice
-        n_v = len(spec.choice_shift_max[v])
-        uniq = tuple(dict.fromkeys(cvs))
-        if len(uniq) == n_v:
-            act = mv.choice_lits[(u, pu)]
-        else:
-            if len(uniq) == 1:
-                v_lit = mv.choice_lits[(v, uniq[0])]
+    for edge in edges:
+        u, w = int(edge.producer), int(edge.consumer)
+        n_u = len(layouts[edge.producer])
+        n_w = len(layouts[edge.consumer])
+        for (lu, lw), plans in edge.plans.items():
+            if not plans:
+                continue
+            u_lit = mv.layout_lits.get((u, lu))
+            w_lit = mv.layout_lits.get((w, lw))
+            if u_lit is None or w_lit is None:
+                continue
+            if n_u == 1 and n_w == 1:
+                pair_act = model.new_constant(1)
+            elif n_u == 1:
+                pair_act = w_lit
+            elif n_w == 1:
+                pair_act = u_lit
             else:
-                v_lit = model.new_bool_var(f"etv_{counter}")
-                model.add(v_lit == sum(mv.choice_lits[(v, c)] for c in uniq))
-            act = bool_and(mv.choice_lits[(u, pu)], v_lit, f"eta_{counter}")
-        wire(et, act, f"s{counter}")
-        counter += 1
-
-    for (u, v, pu, cv), alts in multi:
-        pair_act = bool_and(mv.choice_lits[(u, pu)], mv.choice_lits[(v, cv)], f"etp_{counter}")
-        plan_lits = [model.new_bool_var(f"etm_{counter}_{k}") for k in range(len(alts))]
-        model.add(sum(plan_lits) == pair_act)
-        for k, (et, lit) in enumerate(zip(alts, plan_lits, strict=True)):
-            wire(et, lit, f"m{counter}_{k}")
-        counter += 1
-
-
-def add_unmatched_edge_caps(model: cp_model.CpModel, mv: ModelVars) -> None:
-    """Enforces `NoOverlap`/`Cumulative` for edge-transfer resources with no base op demands."""
-    for cap_name, entries in mv.edge_caps.items():
-        if not entries:
-            continue
-        limit = mv.edge_cap_limits[cap_name]
-        if limit == 1 and len(entries) >= 2 and all(amt == 1 for _, amt in entries):
-            model.add_no_overlap([iv for iv, _ in entries])
-        elif sum(amt for _, amt in entries) > limit:
-            g = math.gcd(limit, *(amt for _, amt in entries)) or 1
-            model.add_cumulative(
-                [iv for iv, _ in entries], [amt // g for _, amt in entries], limit // g
-            )
+                pair_act = bool_and(model, u_lit, w_lit, f"ea_{edge.id}_{lu}_{lw}")
+            if len(plans) == 1:
+                mv.edge_plan_lits.setdefault(int(edge.id), []).append(((lu, lw), 0, pair_act))
+                wire_plan(edge, (lu, lw), 0, pair_act, f"e{edge.id}_{lu}_{lw}_0")
+            else:
+                lits = [
+                    model.new_bool_var(f"ep_{edge.id}_{lu}_{lw}_{k}") for k in range(len(plans))
+                ]
+                model.add(sum(lits) == pair_act)
+                for k, lit in enumerate(lits):
+                    mv.edge_plan_lits.setdefault(int(edge.id), []).append(((lu, lw), k, lit))
+                    wire_plan(edge, (lu, lw), k, lit, f"e{edge.id}_{lu}_{lw}_{k}")

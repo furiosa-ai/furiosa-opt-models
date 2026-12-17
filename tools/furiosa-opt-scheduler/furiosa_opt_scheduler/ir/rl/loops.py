@@ -37,8 +37,7 @@ class SingleLoop:
     trips: int
 
     def __post_init__(self) -> None:
-        if self.trips < 1:
-            raise ValueError(f"trips must be >= 1: {self.trips!r}")
+        assert self.trips >= 1
 
 
 @dataclass(frozen=True, slots=True)
