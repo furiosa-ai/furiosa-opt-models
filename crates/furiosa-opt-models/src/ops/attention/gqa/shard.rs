@@ -113,6 +113,10 @@ pub(crate) trait Partition: Sized {
             let (partial, lse) = window(device, at + 1);
             (carry, running) = Self::fold(device, &carry, &running, &partial, &lse);
         }
+        Self::finish(device, carry, running)
+    }
+
+    fn finish(device: &mut Device, carry: Partial<Self>, running: Local<Self>) -> Attended<Self> {
         // Each of a head's shard slices adds its part of the epsilon, so it is added once.
         merge::<
             Self::Key,

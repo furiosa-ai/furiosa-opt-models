@@ -79,11 +79,7 @@ struct Scale<Q: AxisName, N: AxisName>(
     DmTensor<f32, Chips, C<Q>, m![Q / 2, (512 / Q)], m![N/Q,Part,1#2]>,
 );
 impl<Q: AxisName, N: AxisName> Scale<Q, N> {
-    // Paired scales cover the decode maps. Prompt maps keep
-    // the original reciprocal and use a wider transfer table.
     const WIDE_DECODE: bool = Q::SIZE == 16 && matches!(N::SIZE, 16 | 32 | 128 | 192);
-    const SPLIT: bool =
-        (Q::SIZE == Decode::SIZE && matches!(N::SIZE, 8 | 128 | 192)) || Self::WIDE_DECODE;
     fn read(
         device: &mut Device,
         bank: &HbmTensor<f32, Chips, m![E, 8]>,
@@ -194,9 +190,22 @@ pub(super) type Gate<Q, H> = (
 type RowInput<Q, H, R> =
     DmTensor<bf16, Chips, C<Q>, m![Q / 2, H / (H / (512 / Q))], m![R, H % (H / (512 / Q))]>;
 /// Four-row decode gives every selected expert the same four inputs.
-/// Other widths read distinct row groups from the packed HBM table.
-pub(super) enum Source<'a, Q: AxisName, H: AxisName, R: AxisName, G: AxisName, A: AxisName> {
+/// In wide prefill a packed table holds source byte offsets and the
+/// original activations stay in HBM. Other groups use sorted rows.
+pub(super) enum Source<
+    'a,
+    Inputs: AxisName,
+    Q: AxisName,
+    H: AxisName,
+    R: AxisName,
+    G: AxisName,
+    A: AxisName,
+> {
     Shared(RowInput<Q, H, R>),
+    Indexed(
+        &'a super::Tokens<Inputs, H>,
+        &'a HbmTensor<i32, Chips, m![A, G]>,
+    ),
     Sorted(&'a Rows<H, G, A>),
 }
 // A gate/up TRF lane bank holds 16 rows at K=1536. The largest
@@ -204,12 +213,15 @@ pub(super) enum Source<'a, Q: AxisName, H: AxisName, R: AxisName, G: AxisName, A
 type Slab<R> = crate::tensor::axis::Tile<R, 16>;
 type Slabs<R> = m![R / ({ Symbol<Slab<R>> })];
 impl<H: AxisName> Experts<H> {
-    fn factors<Q: AxisName, N: AxisName>(
+    fn factors<Q: AxisName, N: AxisName, const EARLY: bool>(
         &self,
         device: &mut Device,
         order: &Offsets<N>,
     ) -> Scale<Q, N> {
-        let bank = if const { Scale::<Q, N>::SPLIT } {
+        // The loader certifies the two terms for every expert. Use them
+        // whenever the global scale precedes coefficient rounding,
+        // including the short-prompt and verification kernels.
+        let bank = if const { EARLY } {
             &self.decode_factors
         } else {
             &self.reciprocal
@@ -243,7 +255,7 @@ impl<H: AxisName> Experts<H> {
         );
         (gs, early_up, gc)
     }
-    fn project_into<Q: AxisName, R: AxisName, N: AxisName, D, const EARLY: bool, Y: AxisName>(
+    fn project_into<Q: AxisName, R: AxisName, N: AxisName, D, const EARLY: bool, Y: AxisName, V>(
         &self,
         device: &mut Device,
         input: &RowInput<Q, H, R>,
@@ -253,7 +265,8 @@ impl<H: AxisName> Experts<H> {
         tile: usize,
         prepared: Gate<Q, H>,
         result: &mut DownOutput<Q, Y, R, H>,
-        next: impl FnOnce(&mut Device) -> D,
+        advance: impl FnOnce(&mut Device) -> V,
+        next: impl FnOnce(&mut Device, V) -> D,
     ) -> D {
         const {
             assert!(matches!(R::SIZE, 1 | 4 | 8 | 16 | 32 | 64));
@@ -275,7 +288,7 @@ impl<H: AxisName> Experts<H> {
         // Expand the gate scales while the gate codes arrive, then do
         // the same for up. Waiting to issue both expansions until after
         // the two reads delays the first restore on single-row decode.
-        let (gate_terms, pending_up, up_terms) = if const { Scale::<Q, N>::SPLIT } {
+        let (gate_terms, pending_up, up_terms) = if const { EARLY } {
             let gate = expand::<Q, H, GateSlices<Q, H>, 1536, GateRows<Q>, N, GATE>(
                 device, &gs, factors, tile,
             );
@@ -287,13 +300,11 @@ impl<H: AxisName> Experts<H> {
         } else {
             (None, None, None)
         };
-        let gw = restore::<Q, EARLY, N, H, GateSlices<Q, H>, 1536, GateRows<Q>, GATE>(
+        let gw = restore::<Q, H, GateSlices<Q, H>, 1536, GateRows<Q>>(
             device,
             &gc,
             &gs,
             gate_terms.as_ref(),
-            factors,
-            tile,
         );
         let (us, uc) = pending_up.unwrap_or_else(|| read_up(device));
         let gate = |d: &mut Device, x: &Activation<Q, Slab<R>, H, GateSlices<Q, H>, 1536>| {
@@ -321,7 +332,7 @@ impl<H: AxisName> Experts<H> {
         let down_scale =
             |device: &mut Device| down_scales::<Q, H>(device, &self.down_proj, &scales_at);
         // Start the down scale transfer while the main unit restores the up weights.
-        let pending_scales = if const { Scale::<Q, N>::SPLIT } {
+        let pending_scales = if const { EARLY } {
             Some(down_scale(device))
         } else {
             None
@@ -331,13 +342,21 @@ impl<H: AxisName> Experts<H> {
         let (early, second, tail, pending) = if const { Q::SIZE == 16 } {
             let x = broadcast(device, input, 0);
             let first = gate(device, &x);
-            let dc = down_code(device);
+            // With the previous step still draining, the up read can
+            // extend beyond the first gate slab. Delay the down codes
+            // until the second slab so the next broadcast need not wait.
+            let dc = if const { R::SIZE == 64 } {
+                None
+            } else {
+                Some(down_code(device))
+            };
             let second = if const { R::SIZE >= 32 } {
                 let x = broadcast(device, input, 1);
                 Some(gate(device, &x))
             } else {
                 None
             };
+            let dc = dc.unwrap_or_else(|| down_code(device));
             let tail = if const { R::SIZE == 64 } {
                 let x = broadcast(device, input, 2);
                 let g = gate(device, &x);
@@ -351,13 +370,11 @@ impl<H: AxisName> Experts<H> {
             (None, None, None, None)
         };
         // Consume block scales before broadcasting activations into TRF.
-        let uw = restore::<Q, EARLY, N, H, GateSlices<Q, H>, 1536, GateRows<Q>, UP>(
+        let uw = restore::<Q, H, GateSlices<Q, H>, 1536, GateRows<Q>>(
             device,
             &uc,
             &us,
             up_terms.as_ref(),
-            factors,
-            tile,
         );
         let up = |d: &mut Device, x: &Activation<Q, Slab<R>, H, GateSlices<Q, H>, 1536>| {
             dot::<
@@ -374,6 +391,15 @@ impl<H: AxisName> Experts<H> {
                 EARLY,
             >(d, &uw, x, factors, tile)
         };
+        // Issue the indexed gather after down scales but before the first
+        // up dot. A following indexed read may wait for this one to
+        // complete. Use that time for the activation broadcast and dot.
+        let pending_scales = if const { R::SIZE >= 32 && !EARLY } {
+            Some(down_scale(device))
+        } else {
+            pending_scales
+        };
+        let early_rows = advance(device);
         let (lanes, dc, ds) = match pending {
             Some(dc) => {
                 let ds = pending_scales.unwrap_or_else(|| down_scale(device));
@@ -388,13 +414,14 @@ impl<H: AxisName> Experts<H> {
                 }
             }
         };
-        // Expand down scales before the gate and up dots release TRF.
-        let down = if const { Scale::<Q, N>::SPLIT } {
-            Some(
-                expand::<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>, N, DOWN>(
-                    device, &ds, factors, tile,
-                ),
-            )
+        // Decode can expand the down templates before the gate and up
+        // dots finish. Wider groups need to release the up weights first
+        // to keep both the activations and the templates in slice memory.
+        let expand_down = |d: &mut Device| {
+            expand::<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>, N, DOWN>(d, &ds, factors, tile)
+        };
+        let down = if const { EARLY && R::SIZE <= 8 } {
+            Some(expand_down(device))
         } else {
             None
         };
@@ -404,7 +431,7 @@ impl<H: AxisName> Experts<H> {
             None => gate(device, &lanes),
         };
         let u = up(device, &lanes);
-        let prepared = next(device);
+        let prepared = next(device, early_rows);
         let mut act = Rounded::<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>::new();
         multiply(device, &g, &u, &mut act, 0);
         if let Some(g) = second {
@@ -420,14 +447,13 @@ impl<H: AxisName> Experts<H> {
             let u = up(device, &x);
             multiply(device, &h, &u, &mut act, 3);
         }
-        let dw = restore::<Q, EARLY, N, L, DownSlices<Q, H>, 512, DownRows<Q, H>, DOWN>(
-            device,
-            &dc,
-            &ds,
-            down.as_ref(),
-            factors,
-            tile,
-        );
+        let down = if const { EARLY && R::SIZE > 8 } {
+            Some(expand_down(device))
+        } else {
+            down
+        };
+        let dw =
+            restore::<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>(device, &dc, &ds, down.as_ref());
 
         type Band<T> = crate::tensor::axis::Tile<T, 32>;
         type Count<T> = m![T / ({ Symbol<Band<T>> })];
@@ -508,7 +534,6 @@ impl<H: AxisName> Experts<H> {
     ) -> (Partials<R, H>, U, T) {
         const {
             assert!(matches!(R::SIZE, 1 | 2 | 4));
-            assert!(Scale::<Direct<R>, MaxGroups<R>>::SPLIT);
         }
         let factors = Scale::<Direct<R>, MaxGroups<R>>::read(device, &self.decode_factors, order);
         let mut prepared = self.prepare_group::<Direct<R>, _>(device, codes, blocks, 0);
@@ -546,7 +571,7 @@ impl<H: AxisName> Experts<H> {
         #[unroll]
         for tile in 0..Steps::<R>::SIZE - 1 {
             let x = read(device, tile);
-            prepared = self.project_into::<_, _, _, _, true, Steps<R>>(
+            prepared = self.project_into::<_, _, _, _, true, Steps<R>, _>(
                 device,
                 &x,
                 codes,
@@ -555,11 +580,12 @@ impl<H: AxisName> Experts<H> {
                 tile,
                 prepared,
                 &mut y,
-                |d| self.prepare_group(d, codes, blocks, tile + 1),
+                |_| (),
+                |d, ()| self.prepare_group(d, codes, blocks, tile + 1),
             );
         }
         let x = read(device, Steps::<R>::SIZE - 1);
-        let staged = self.project_into::<_, _, _, _, true, Steps<R>>(
+        let staged = self.project_into::<_, _, _, _, true, Steps<R>, _>(
             device,
             &x,
             codes,
@@ -568,7 +594,8 @@ impl<H: AxisName> Experts<H> {
             Steps::<R>::SIZE - 1,
             prepared,
             &mut y,
-            next,
+            |_| (),
+            |d, ()| next(d),
         );
         // SAFETY: each slice holds one contiguous column range per step.
         // Split the rings back into rows and their eight slots.
@@ -598,7 +625,7 @@ impl<H: AxisName> Experts<H> {
         count: &Pairs,
         transfer: &Transfers,
         carry: &mut Option<Gate<Q, H>>,
-        source: Source<'_, Q, H, R, G, A>,
+        source: Source<'_, Inputs, Q, H, R, G, A>,
         output: &mut Rows<H, G, A>,
         project_shared: impl FnOnce(&mut Device) -> U,
         successor: impl FnOnce(&mut Device) -> T,
@@ -619,7 +646,7 @@ impl<H: AxisName> Experts<H> {
         let codes = prefix::<MaxGroups<R, Inputs>, _>(&transfer.codes);
         let scales = prefix::<MaxGroups<R, Inputs>, _>(&transfer.scales);
         let order = prefix::<MaxGroups<R, Inputs>, _>(&transfer.factors);
-        let factors = self.factors(device, &order);
+        let factors = self.factors::<Q, _, EARLY>(device, &order);
 
         // Paired groups occupy the high end of the same sorted rows.
         let position = |tile: usize| {
@@ -673,19 +700,45 @@ impl<H: AxisName> Experts<H> {
         // least one step for lookahead.
         // Exactly one source supplies rows. Shared inputs live through
         // the loop, while sorted inputs are prefetched with each gate.
-        let (sorted, shared_rows) = match source {
-            Source::Sorted(rows) => (Some(rows), None),
-            Source::Shared(x) => (None, Some(x)),
+        let (sorted, shared_rows, indexed) = match source {
+            Source::Sorted(rows) => (Some(rows), None, None),
+            Source::Shared(x) => (None, Some(x), None),
+            Source::Indexed(x, ids) => (None, None, Some((x, ids))),
+        };
+        let gather = |d: &mut Device, tile: usize| -> Option<RowInput<Q, H, R>> {
+            if let Some((x, ids)) = indexed {
+                // SAFETY: these Q consecutive groups are inside the lookup
+                // table even on the last lookahead. Its padded entries
+                // point at input row zero.
+                let step: HbmTensor<i32, Chips, m![Q, R]> = unsafe {
+                    ids.view()
+                        .reshape::<Chips, m![N / Q, Q, R]>()
+                        .tile::<m![N / Q], 1, m![N/Q=1#(N/Q),Q,R]>(position(tile))
+                        .reshape::<Chips, m![Q, R]>()
+                        .alias()
+                };
+                Some(
+                    x.gather::<m![Inputs], m![H]>()
+                        .by_byte_offsets::<m![Q, R]>(&step)
+                        .to_dm(&mut d.tdma),
+                )
+            } else {
+                None
+            }
         };
         let prepare = |d: &mut Device, tile: usize, start: Option<Gate<Q, H>>| {
             let gate = start.unwrap_or_else(|| self.prepare_group(d, &codes, &scales, tile));
-            let x = sorted.map(|sorted| {
-                // SAFETY: split consecutive groups into steps while
-                // preserving all rows and hidden columns of each group.
-                unsafe { sorted.view().reshape::<Chips, m![N / Q, Q, R, H]>() }
-                    .tile::<m![N / Q], 1, m![N/Q=1#(N/Q),Q,R,H]>(position(tile))
-                    .to_dm(&mut d.tdma)
-            });
+            let x = if indexed.is_some() {
+                gather(d, tile)
+            } else {
+                sorted.map(|sorted| {
+                    // SAFETY: split consecutive groups into steps while
+                    // preserving all rows and hidden columns of each group.
+                    unsafe { sorted.view().reshape::<Chips, m![N / Q, Q, R, H]>() }
+                        .tile::<m![N / Q], 1, m![N/Q=1#(N/Q),Q,R,H]>(position(tile))
+                        .to_dm(&mut d.tdma)
+                })
+            };
             (gate, x)
         };
         // A half-sized decode step can free the final eight slots.
@@ -721,9 +774,9 @@ impl<H: AxisName> Experts<H> {
                 }
                 .tile::<m![N / Decode], 1, m![N/Decode=1#(N/Decode),Decode,R,H]>(tile)
                 .to_dm(&mut device.tdma);
-                let factors = self.factors::<Decode, _>(device, &order);
+                let factors = self.factors::<Decode, _, EARLY>(device, &order);
                 let mut y = DownOutput::<Decode, Single, R, H>::new();
-                let next = self.project_into::<_, _, _, _, EARLY, Single>(
+                let next = self.project_into::<_, _, _, _, EARLY, Single, _>(
                     device,
                     &x,
                     &codes,
@@ -732,7 +785,8 @@ impl<H: AxisName> Experts<H> {
                     tile,
                     gate,
                     &mut y,
-                    |d| self.prepare_group::<Q, _>(d, &codes, &scales, 0),
+                    |_| (),
+                    |d, ()| self.prepare_group::<Q, _>(d, &codes, &scales, 0),
                 );
                 store::<Decode, R, H, N, G, A>(device, tile, y, output);
                 (next.0, next.1.unwrap(), next.2)
@@ -760,27 +814,56 @@ impl<H: AxisName> Experts<H> {
         } else {
             steps
         };
-        for tile in 0..stop {
-            let (gate, rows) = prepared;
-            let mut result = DownOutput::<Q, Single, R, H>::new();
-            let next = self.project_into::<_, _, _, _, EARLY, Single>(
-                device,
-                rows.as_ref().or(shared_rows.as_ref()).unwrap(),
-                &codes,
-                &scales,
-                &factors,
-                tile,
-                gate,
-                &mut result,
-                |d| prepare(d, tile + 1, None),
-            );
-            store::<Q, R, H, N, G, A>(device, position(tile), result, output);
-            prepared = next;
+        let project =
+            |device: &mut Device, tile: usize, loaded: (Gate<Q, H>, Option<RowInput<Q, H, R>>)| {
+                let (gate, rows) = loaded;
+                let mut result = DownOutput::<Q, Single, R, H>::new();
+                let next = self.project_into::<_, _, _, _, EARLY, Single, _>(
+                    device,
+                    rows.as_ref().or(shared_rows.as_ref()).unwrap(),
+                    &codes,
+                    &scales,
+                    &factors,
+                    tile,
+                    gate,
+                    &mut result,
+                    |d| gather(d, tile + 1),
+                    |d, x| {
+                        if let Some(v) = x {
+                            (self.prepare_group(d, &codes, &scales, tile + 1), Some(v))
+                        } else {
+                            prepare(d, tile + 1, None)
+                        }
+                    },
+                );
+                (result, next)
+            };
+        if const { R::SIZE == 64 } {
+            const {
+                assert!(Inputs::SIZE == 1024 && G::SIZE == 32);
+            }
+            // The long dispatch routes 8,192 assignments to 128 experts.
+            // At most 4,096 assignments fit in 32-row tails alone, so
+            // there is always at least one step with 64-row groups.
+            // Store each completed step during the next gate restore.
+            let (mut result, mut loaded) = project(device, 0, prepared);
+            for i in 0..stop - 1 {
+                store::<Q, R, H, N, G, A>(device, position(i), result, output);
+                (result, loaded) = project(device, i + 1, loaded);
+            }
+            store::<Q, R, H, N, G, A>(device, position(stop - 1), result, output);
+            prepared = loaded;
+        } else {
+            for tile in 0..stop {
+                let (result, next) = project(device, tile, prepared);
+                store::<Q, R, H, N, G, A>(device, position(tile), result, output);
+                prepared = next;
+            }
         }
         if const { R::SIZE <= 8 } {
             let (gate, rows) = prepared;
             let mut result = DownOutput::<Q, Single, R, H>::new();
-            let query = self.project_into::<_, _, _, _, EARLY, Single>(
+            let query = self.project_into::<_, _, _, _, EARLY, Single, _>(
                 device,
                 rows.as_ref().or(shared_rows.as_ref()).unwrap(),
                 &codes,
@@ -789,7 +872,8 @@ impl<H: AxisName> Experts<H> {
                 stop,
                 gate,
                 &mut result,
-                successor,
+                |_| (),
+                |d, ()| successor(d),
             );
             store::<Q, R, H, N, G, A>(device, position(stop), result, output);
 
@@ -1021,37 +1105,18 @@ fn register<Q: AxisName, I: AxisName, S: M, const K: usize, B: M>(
         .collect::<m![{ B }, I % { K } / 512], m![I / 16 % 32]>()
         .to_trf()
 }
-fn restore<
-    Q: AxisName,
-    const EARLY: bool,
-    N: AxisName,
-    I: AxisName,
-    S: M,
-    const K: usize,
-    B: M,
-    const P: usize,
->(
+fn restore<Q: AxisName, I: AxisName, S: M, const K: usize, B: M>(
     device: &mut Device,
     codes: &Codes<Q, I, S, K, B>,
     blocks: &Blocks<Q, I, S, K, B>,
     expanded: Option<&Templates<Q, I, S, K, B>>,
-    factors: &Scale<Q, N>,
-    tile: usize,
 ) -> Weight<Q, I, S, K, B> {
-    if const { Scale::<Q, N>::SPLIT } {
-        let pair = expanded.expect("split multipliers are prepared for each projection");
+    if let Some(pair) = expanded {
         return from_templates::<Q, I, S, K, B>(device, codes, pair);
     }
     let scale = register::<Q, I, S, K, B>(device, blocks);
-    // Broadcast each FP8 block factor across exactly 16 FP4 values.
-    // Decode and speculative verification apply both factors before its one BF16 conversion.
-    // Prefill scales the FP32 dot instead.
-    let global = if const { EARLY } {
-        Some(factors.get::<S, P>(device, tile))
-    } else {
-        None
-    };
-    let values = device
+    // Late rounding applies the reciprocal to the reduced FP32 dot.
+    device
         .main
         .begin(codes.view())
         .fetch::<m![{ B }, I % { K } / 16], m![I % 16]>()
@@ -1060,28 +1125,14 @@ fn restore<
         .contract_outer::<m![{ B }, I % { K } / 16], m![I % 16 # 32], _, _, _>(&scale)
         .contract_packet::<m![I % 16]>()
         .contract_time::<m![{ B }, I % { K } / 16]>()
-        .contract_lane::<m![{ B }, I % { K } / 16, I % 16 / 8], m![I % 8]>(LaneMode::Sequential);
-    if let Some(ref g) = global {
-        values
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ B }, I % { K } / 4], m![I % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), g)
-            .vector_widen_concat::<m![{ B }, I % { K } / 8], m![I % 8]>()
-            .vector_final()
-            .cast::<bf16, m![I % 8 # 16]>()
-            .commit_trim::<m![I % 8]>()
-            .commit()
-    } else {
-        values
-            .cast::<bf16, m![I % 8 # 16]>()
-            .commit_trim::<m![I % 8]>()
-            .commit()
-    }
+        .contract_lane::<m![{ B }, I % { K } / 16, I % 16 / 8], m![I % 8]>(LaneMode::Sequential)
+        .cast::<bf16, m![I % 8 # 16]>()
+        .commit_trim::<m![I % 8]>()
+        .commit()
 }
-/// The prefill path applies the reciprocal to the reduced FP32 dot.
+/// Late rounding applies the reciprocal to the reduced FP32 dot.
 /// Fuse that scale and optional gate SiLU into the same vector stream
-/// before rounding, leaving decode's early scaling in restore().
+/// before rounding. Early scaling is already complete in restore().
 fn dot<
     Q: AxisName,
     R: AxisName,

@@ -20,6 +20,7 @@ mod gather;
 pub mod packed;
 pub mod prefix;
 mod residual;
+pub(crate) use residual::ReduceScatter;
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
 #[derive(DeviceSend)]
