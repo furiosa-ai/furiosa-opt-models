@@ -27,6 +27,7 @@ from ..certificate import (
 from ..space.proof import Envelope
 from .cegis import EvalCtx, dedup_proof, eval_schedule_at, refine_proof
 from .nest import NestQuery, solve_nests
+from .polish import polish_proof
 from .scalar import (
     RegimeSplit,
     breakpoint_cover,
@@ -58,8 +59,11 @@ def partition(
     resolved = resolve_target(target)
     if isinstance(chk := source.check(), Err):
         return ModelInvalid(f"{chk.error.rule}: {chk.error.reason}")
-    deadline = time.monotonic() + max(0.1, budget.microseconds * 1e-6)
-    ctx = EvalCtx(source, visa, resolved, tolerance=0.03, deadline=deadline)
+    total_s = max(0.1, budget.microseconds * 1e-6)
+    now0 = time.monotonic()
+    deadline = now0 + total_s
+    phase1_dl = now0 + total_s * 0.45 if total_s >= 20.0 else deadline
+    ctx = EvalCtx(source, visa, resolved, tolerance=0.03, deadline=phase1_dl)
     cache: dict[tuple[tuple[str, int, int], ...], RegionSolved] = {}
 
     def solve_single(
@@ -221,12 +225,15 @@ def partition(
                 )
                 return dedup_proof(combined, ctx)
 
-    initial = split_node(envelope, MAX_PARTITION_DEPTH, (), deadline)
+    initial = split_node(envelope, MAX_PARTITION_DEPTH, (), phase1_dl)
     if not isinstance(initial, PartitionSolved):
         return initial
-    if time.monotonic() < deadline - 0.15 and any(len(e.span) >= 3 for e in envelope.axes):
+    if time.monotonic() < phase1_dl - 0.15 and any(len(e.span) >= 3 for e in envelope.axes):
         refined = refine_proof(initial, ctx)
         if not isinstance(refined, PartitionSolved):
             return refined
         initial = refined
-    return dedup_proof(initial, ctx)
+    polished = polish_proof(initial, ctx, deadline)
+    if isinstance(polished, ModelInvalid):
+        return polished
+    return dedup_proof(polished, ctx)
