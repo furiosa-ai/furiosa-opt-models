@@ -126,12 +126,11 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
         request.output_token_ids.extend(tokens)
 
     def acknowledge(self, request: CachedRequestState, count: int) -> None:
-        """Restore dropped framework and Rust draws; forget states before confirmed output."""
+        """Restore dropped draws and forget states before the scheduler's confirmed output."""
         states = self.draws.get(request.req_id, {})
-        if count < len(request.output_token_ids):
-            if request.generator is not None and (state := states.get(count)) is not None:
+        if count < len(request.output_token_ids) and request.generator is not None:
+            if (state := states.get(count)) is not None:
                 _ = request.generator.set_state(state)
-
         remaining = {position: state for position, state in states.items() if position >= count}
         if remaining:
             self.draws[request.req_id] = remaining

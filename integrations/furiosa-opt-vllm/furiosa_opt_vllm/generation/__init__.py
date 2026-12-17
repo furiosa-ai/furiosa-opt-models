@@ -1,8 +1,7 @@
-"""Sample common logits through shared Rust and keep framework-only policies in vLLM.
+"""Keep device token outputs deferred until vLLM collects them.
 
-Device token outputs stay deferred until vLLM asks for them. Logits outputs go to Rust for common
-sampling, or to vLLM for grammar, logprobs, watermark, speculation, or custom processors. A
-speculative step reads target outputs at once because draft acceptance runs on the host.
+vLLM owns sampling and output policy. A speculative step reads target outputs at once because
+draft acceptance runs on the host.
 """
 
 from __future__ import annotations

@@ -165,7 +165,10 @@ def forward(
             case _:
                 assert_never(model)
         pooling = runner.vllm_config.model_config.pooler_config
-        for submission, (chunk_start, chunk_end), kept in submissions:
+        for result in submissions:
+            submission = result.submission
+            chunk_start, chunk_end = result.input_rows.start, result.input_rows.stop
+            kept = result.kept_rows
             selected = {row: index for index, row in enumerate(kept)}
             chunk_requests = requests[chunk_start:chunk_end]
             chunk_final = any(row.last_in_sequence_chunk for row in planned[chunk_start:chunk_end])
