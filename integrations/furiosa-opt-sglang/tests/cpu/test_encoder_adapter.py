@@ -227,9 +227,21 @@ def test_audio_masks_trim_token_counts(processor: Processor, mask_name: str) -> 
 
 def test_audio_epd_uses_native_mask_through_sglang_loader() -> None:
     """The real generic loader must bypass its attention_mask read for Gemma waveform frames."""
-    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+    import warnings
 
     from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
+
+    # The generic loader imports unrelated DeepSeek classes using SGLang's deprecated base.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=(
+                r"^MultiPlatformOp is deprecated; subclass "
+                r"sglang\.kernels\.fused_op\.BaseFusedOp instead \(RFC #29630\)\.$"
+            ),
+            category=DeprecationWarning,
+        )
+        from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
 
     audios = [np.arange(640, dtype=np.float32), np.arange(1280, dtype=np.float32)]
     features = torch.arange(2 * 4 * 640).reshape(2, 4, 640)
