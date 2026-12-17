@@ -226,7 +226,7 @@ where
             context,
             env,
             &mut (),
-            ((query, attended), wide, ((boundary, state), 1)),
+            ((query, &mut *attended), wide, ((boundary, state), 1)),
         );
         #[cfg(feature = "test-support")]
         crate::models::decoder::attention::qwen3::diagnostics::capture(context, query, attended);
