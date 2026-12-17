@@ -23,7 +23,6 @@ from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import generation
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.generation import draw, greedy, report, sample
