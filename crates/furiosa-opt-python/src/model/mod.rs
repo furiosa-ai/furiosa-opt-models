@@ -449,6 +449,30 @@ pub(super) struct Encoder {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Encoder {
+    /// Return each image's BF16 output rows in input order. Each tensor retains its completion
+    /// lease; `to_host` and `wait` observe completion.
+    fn vision(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[vision_language.Image]", imports = ("collections.abc",)))]
+        images: Vec<PyRef<'_, Image>>,
+    ) -> Result<Vec<Py<HbmTensor>>, Error> {
+        let submission = self.vision_tracked(py, images)?;
+        Ok(submission.borrow(py).outputs(py))
+    }
+
+    /// Return each clip's BF16 output rows in input order. Each tensor retains its completion
+    /// lease; `to_host` and `wait` observe completion.
+    fn audio(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[vision_language.Audio]", imports = ("collections.abc",)))]
+        clips: Vec<PyRef<'_, Audio>>,
+    ) -> Result<Vec<Py<HbmTensor>>, Error> {
+        let submission = self.audio_tracked(py, clips)?;
+        Ok(submission.borrow(py).outputs(py))
+    }
+
     /// Submit each image's `[patches, width]` BF16 rows. Keep the returned Submission until
     /// `done()` or `wait()` resolves, and keep this Encoder alive through completion.
     ///
@@ -457,7 +481,7 @@ impl Encoder {
     ///         model places, or a tensor lies on another device.
     ///     NotImplementedError: An image holds more patches than a call takes.
     ///     RuntimeError: The device refuses the call.
-    fn vision(
+    fn vision_tracked(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[vision_language.Image]", imports = ("collections.abc",)))]
@@ -486,7 +510,7 @@ impl Encoder {
     ///     ValueError: A frame is not of the model's samples, or a tensor lies on another device.
     ///     NotImplementedError: A clip holds more frames than a call takes.
     ///     RuntimeError: The device refuses the call.
-    fn audio(
+    fn audio_tracked(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[vision_language.Audio]", imports = ("collections.abc",)))]

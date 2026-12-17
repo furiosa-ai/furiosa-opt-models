@@ -3,8 +3,9 @@
 //! - An `Image` is merged patches on the model's device, one row each, and each patch's (x, y)
 //!   position in its frame; a video's frames are one image each, or one image of all of them.
 //! - `Audio` is frames of samples on the model's device, one row each.
-//! - A loaded `Encoder`'s `vision(images)` and `audio(clips)` return a typed `Submission` whose
-//!   outputs are each item's rows of the language model's width, in order.
+//! - A loaded `Encoder`'s `vision(images)` and `audio(clips)` return each item's output rows in
+//!   order, as tensors retaining completion. The tracked methods return a typed `Submission`
+//!   for observing completion and reading the entire accepted call together.
 
 use super::tensor::HbmTensor;
 use super::{CompletionLease, Error, Shared};
@@ -84,7 +85,7 @@ impl Submission {
 impl Submission {
     /// One HBM output tensor for each submitted image or clip, in input order.
     #[getter]
-    fn outputs(&self, py: Python<'_>) -> Vec<Py<HbmTensor>> {
+    pub(super) fn outputs(&self, py: Python<'_>) -> Vec<Py<HbmTensor>> {
         self.outputs
             .iter()
             .map(|output| output.clone_ref(py))

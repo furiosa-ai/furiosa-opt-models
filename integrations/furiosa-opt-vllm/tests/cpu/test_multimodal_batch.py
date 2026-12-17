@@ -33,11 +33,11 @@ class Encoder:
         self.vision_batches: list[list[object]] = []
         self.audio_batches: list[list[object]] = []
 
-    def vision(self, images: list[object]) -> Submission:
+    def vision_tracked(self, images: list[object]) -> Submission:
         self.vision_batches.append(images)
         return Submission([HbmTensor(2, bits=index + 1) for index, _ in enumerate(images)])
 
-    def audio(self, clips: list[object]) -> Submission:
+    def audio_tracked(self, clips: list[object]) -> Submission:
         self.audio_batches.append(clips)
         return Submission([HbmTensor(2, bits=index + 3) for index, _ in enumerate(clips)])
 

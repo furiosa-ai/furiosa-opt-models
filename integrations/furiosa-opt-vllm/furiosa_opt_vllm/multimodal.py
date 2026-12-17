@@ -116,10 +116,10 @@ def embed(
 
     embedded: dict[str, tuple[engine.HbmTensor, torch.Tensor]] = {}
     if images:
-        submission = model.encoder.vision(images)
+        submission = model.encoder.vision_tracked(images)
         add_outputs(embedded, vision_ids, submission, expected)
     if clips:
-        submission = model.encoder.audio(clips)
+        submission = model.encoder.audio_tracked(clips)
         add_outputs(embedded, audio_ids, submission, expected)
     return embedded
 

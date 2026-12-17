@@ -195,6 +195,20 @@ class Encoder:
     """
     def vision(
         self, images: collections.abc.Sequence[vision_language.Image]
+    ) -> builtins.list[HbmTensor]:
+        r"""
+        Return each image's BF16 output rows in input order. Each tensor retains its completion
+        lease; `to_host` and `wait` observe completion.
+        """
+    def audio(
+        self, clips: collections.abc.Sequence[vision_language.Audio]
+    ) -> builtins.list[HbmTensor]:
+        r"""
+        Return each clip's BF16 output rows in input order. Each tensor retains its completion
+        lease; `to_host` and `wait` observe completion.
+        """
+    def vision_tracked(
+        self, images: collections.abc.Sequence[vision_language.Image]
     ) -> vision_language.Submission:
         r"""
         Submit each image's `[patches, width]` BF16 rows. Keep the returned Submission until
@@ -206,7 +220,7 @@ class Encoder:
             NotImplementedError: An image holds more patches than a call takes.
             RuntimeError: The device refuses the call.
         """
-    def audio(
+    def audio_tracked(
         self, clips: collections.abc.Sequence[vision_language.Audio]
     ) -> vision_language.Submission:
         r"""

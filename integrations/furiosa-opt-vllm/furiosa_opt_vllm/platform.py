@@ -47,8 +47,6 @@ class FuriosaPlatform(Platform):
     ray_device_key: str = ""
     # The runtime's mask of the chips a process may open, which vLLM's local ranks index.
     device_control_env_var: str = "FURIOSA_VISIBLE_CHIPS"
-    # Set during startup preflight; requests needing scores require a registered logits root.
-    _logits_sampling_supported: bool = False
 
     @classmethod
     @override
@@ -88,7 +86,6 @@ class FuriosaPlatform(Platform):
     @classmethod
     @override
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        cls._logits_sampling_supported = False
         model_config = vllm_config.model_config
         parallel_config = vllm_config.parallel_config
         if vllm_config.speculative_config is not None:
@@ -119,17 +116,7 @@ class FuriosaPlatform(Platform):
         os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
         if model_config:
             recurrent_state(model_config, vllm_config.cache_config)
-            cls._logits_sampling_supported = verify_checkpoint(
-                model_config,
-                vllm_config.load_config,
-                "model",
-                options(vllm_config),
-                prefer_logits=(
-                    not vllm_config.is_mm_encoder_only
-                    and model_config.convert_type is None
-                    and model_config.pooler_config is None
-                ),
-            )
+            verify_checkpoint(model_config, vllm_config.load_config, "model", options(vllm_config))
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
@@ -208,15 +195,12 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
+        # The engine's calls take token IDs and return each row's greedy token, not its scores.
         from vllm.sampling_params import SamplingParams
 
         from furiosa_opt_vllm.generation import greedy
 
-        if (
-            isinstance(params, SamplingParams)
-            and not greedy(params)
-            and not cls._logits_sampling_supported
-        ):
+        if isinstance(params, SamplingParams) and not greedy(params):
             raise Refused(
                 "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
             )
