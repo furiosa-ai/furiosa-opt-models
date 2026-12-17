@@ -62,9 +62,6 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static QWEN3_LAYER_ZERO_CAPTURE: AtomicU64 = AtomicU64::new(0);
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
@@ -642,8 +639,6 @@ impl Decoder {
 /// each selected row's output, `Row` elements, into `Place` in order, its projections running
 /// with the adapters `Adapting` gives.
 pub trait Root {
-    /// Whether this root uses the ordinary row-scaled Qwen layer-zero diagnostic sidecar.
-    const QWEN3_LAYER_ZERO_CAPTURE: bool = false;
     type Size: Geometry + Decode + 'static;
     type Place: Place;
     /// State-place specialization used only for vocabulary score requests.
@@ -656,7 +651,6 @@ pub trait Root {
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     for ForCausalLM<S, launch::Over<S, B, P>, LmHead<S, Hbm>, P>
 {
-    const QWEN3_LAYER_ZERO_CAPTURE: bool = true;
     type Size = S;
     type Place = launch::Tokens<S>;
     type LogitsPlace = LogitsOutput<launch::Capacity<S>, <S as Geometry>::Vocabulary>;
@@ -1131,158 +1125,47 @@ where
                 let _ = root.call(device, layers, batch, tiling).await?;
                 return Ok(empty);
             }
-            let diagnostic_directory = R::QWEN3_LAYER_ZERO_CAPTURE
-                .then(|| std::env::var_os("FURIOSA_OPT_QWEN3_LAYER0_CAPTURE"))
-                .flatten()
-                .map(std::path::PathBuf::from);
-            let diagnostic_rows = batch.rows();
-            // Finish the typed launch before awaiting diagnostic readback.
-            let (logits, captures) = {
-                let PreparedCall {
-                    staged,
-                    operands,
-                    adapter_views,
-                } = prepare_call::<R::Size, _>(device, &batch, tiling).await?;
-                let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
-                let mut input: launch::Input<'_, R::Size> =
-                    Input::new(tokens, staged.count, &operands);
-                let mut diagnostics = if diagnostic_directory.is_some() && diagnostic_rows > 1 {
-                    Some(launch::Diagnostics::<R::Size>::allocate(device)?)
-                } else {
-                    None
-                };
-                if let Some(trace) = diagnostics.as_mut() {
-                    input.extra_mut().attach(trace);
+            let PreparedCall {
+                staged,
+                operands,
+                adapter_views,
+            } = prepare_call::<R::Size, _>(device, &batch, tiling).await?;
+            let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
+            let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
+            let kept = batch.kept().len();
+            let (place, buffer) = R::LogitsPlace::allocate(device, kept)?;
+            let place = match batch.adapters() {
+                None => {
+                    let slots = (0..<R::Size as Geometry>::LAYERS)
+                        .map(|_| <launch::Layer>::default())
+                        .collect();
+                    submit_and_wait(device, root, &mut input, (layers, slots), place, ())?
                 }
-                let kept = batch.kept().len();
-                let (place, buffer) = R::LogitsPlace::allocate(device, kept)?;
-                let place = match batch.adapters() {
-                    None => {
-                        let slots = (0..<R::Size as Geometry>::LAYERS)
-                            .map(|_| <launch::Layer>::default())
-                            .collect();
-                        submit_and_wait(device, root, &mut input, (layers, slots), place)?
-                    }
-                    Some(binding) => {
-                        let mut views = adapter_views.into_iter();
-                        let mut next = || {
-                            views
-                                .next()
-                                .ok_or_else(|| io::Error::other("a read array is missing"))
-                        };
-                        let selections = (
-                            adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
-                            adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
-                        );
-                        let held = binding.held();
-                        let slots = (0..<R::Size as Geometry>::LAYERS)
-                            .map(|at| -> launch::Layer<Held<'_, R>> {
-                                let states = <R::Adapting as Adapting<R::Size>>::states(
-                                    held,
-                                    at,
-                                    &selections,
-                                );
-                                (Default::default(), states)
-                            })
-                            .collect();
-                        submit_and_wait(device, root, &mut input, (layers, slots), place)?
-                    }
-                };
-                drop(input);
-                let captures = diagnostics.map(|trace| {
-                    [
-                        trace.rotated_query.into_buffer(),
-                        trace.attention_output.into_buffer(),
-                        trace.mlp_output.into_buffer(),
-                    ]
-                });
-                (place.into_logits(buffer)?, captures)
+                Some(binding) => {
+                    let mut views = adapter_views.into_iter();
+                    let mut next = || {
+                        views
+                            .next()
+                            .ok_or_else(|| io::Error::other("a read array is missing"))
+                    };
+                    let selections = (
+                        adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
+                        adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                    );
+                    let held = binding.held();
+                    let slots = (0..<R::Size as Geometry>::LAYERS)
+                        .map(|at| -> launch::Layer<Held<'_, R>> {
+                            let states =
+                                <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
+                            (Default::default(), states)
+                        })
+                        .collect();
+                    submit_and_wait(device, root, &mut input, (layers, slots), place, ())?
+                }
             };
-            if let (Some(directory), Some(trace)) = (diagnostic_directory, captures.as_ref()) {
-                write_qwen3_layer_zero_capture::<R::Size>(
-                    device,
-                    trace,
-                    &directory,
-                    diagnostic_rows,
-                )
-                .await?;
-            }
-            Ok(logits)
+            place.into_logits(buffer)
         }
     }
-}
-
-/// Saves the opt-in raw BF16 sidecars written by the ordinary Qwen launch scheduler.
-async fn write_qwen3_layer_zero_capture<S: Geometry + Decode + 'static>(
-    device: &mut Device,
-    trace: &[HbmBuffer; 3],
-    directory: &std::path::Path,
-    rows: usize,
-) -> io::Result<()> {
-    std::fs::create_dir_all(directory)?;
-    let sequence = QWEN3_LAYER_ZERO_CAPTURE.fetch_add(1, Ordering::Relaxed);
-    let stem = format!("qwen3-layer0-{}-{sequence}", std::process::id());
-    let [rotated_query, attention_output, mlp_output] = trace;
-    write_bf16_capture(
-        device,
-        rotated_query,
-        &directory.join(format!("{stem}-rotated-query.bf16")),
-    )
-    .await?;
-    write_bf16_capture(
-        device,
-        attention_output,
-        &directory.join(format!("{stem}-attention-output.bf16")),
-    )
-    .await?;
-    write_bf16_capture(
-        device,
-        mlp_output,
-        &directory.join(format!("{stem}-mlp-output.bf16")),
-    )
-    .await?;
-    let metadata = serde_json::json!({
-        "valid_rows": rows,
-        "rotated_query_buffer_shape": [
-            <S as Decode>::Reach::SIZE,
-            <S as Geometry>::KvHeads::SIZE,
-            <S as Geometry>::Groups::SIZE,
-            <S as Geometry>::Head::SIZE,
-        ],
-        "attention_output_buffer_shape": [
-            <S as Decode>::Reach::SIZE,
-            <S as Geometry>::KvHeads::SIZE,
-            <S as Geometry>::Groups::SIZE,
-            <S as Geometry>::Head::SIZE,
-        ],
-        "mlp_output_buffer_shape": [
-            <S as Decode>::Capacity::SIZE,
-            <S as Geometry>::Hidden::SIZE,
-        ],
-        "dtype": "bf16",
-        "layout": "files contain full compiled buffers in each HBM mapping order; use valid_rows for the initialized prefix",
-        "query_semantics": "rotated query rows before attention",
-        "attention_semantics": "attention context before output projection",
-        "mlp_semantics": "down-projection branch after row exchange and before residual addition",
-        "mlp_layout": "Blocked<Hidden, Capacity>",
-    });
-    std::fs::write(
-        directory.join(format!("{stem}.json")),
-        serde_json::to_vec_pretty(&metadata).map_err(io::Error::other)?,
-    )?;
-    Ok(())
-}
-
-async fn write_bf16_capture(
-    device: &mut Device,
-    tensor: &HbmBuffer,
-    destination: &std::path::Path,
-) -> io::Result<()> {
-    let bytes: HostBuffer = tensor
-        .to_host(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)?;
-    std::fs::write(destination, &*bytes)
 }
 
 /// What each layer's projections of the root `R` run with in a call of adapters.
@@ -1354,20 +1237,22 @@ where
 }
 
 /// Submit a logits launch and retain its result until every score write has completed.
-fn submit_and_wait<'i, 'a, 'b, R, L, O>(
+fn submit_and_wait<'i, 'a, 'b, R, L, O, Env>(
     device: &mut Device,
     root: &R,
     input: &'i mut launch::Input<'a, R::Size>,
     (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
     place: O,
+    env: Env,
 ) -> io::Result<O>
 where
     R: Root + DeviceSend,
     O: DeviceSend,
+    Env: DeviceSend,
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<
             &'i mut launch::Input<'a, R::Size>,
-            (),
+            Env,
             launch::State<'s, R::Size, launch::Stack<'b, <R::Size as Geometry>::Layers<L>>, O>,
             Output = (),
         >,
@@ -1377,7 +1262,7 @@ where
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
     let state: launch::State<'_, R::Size, _, O> = &mut places;
-    let work = launch(forward, (&mut *device, root, (), state, input))
+    let work = launch(forward, (&mut *device, root, env, state, input))
         .output(&mut ())
         .submit()
         .accepted()
@@ -1393,6 +1278,8 @@ mod tests {
     use super::*;
     use furiosa_opt_models::models::decoder::attention::qwen3;
     use furiosa_opt_std::prelude::Topology;
+
+    mod qwen3_layer_zero_probe;
 
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at

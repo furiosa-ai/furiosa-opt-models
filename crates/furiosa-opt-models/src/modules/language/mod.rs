@@ -21,28 +21,21 @@ mod head;
 /// Device operands of one packed prefix of at most `R` rows on the chips `Chips`: its tokens, its
 /// live row count, and the cache operands that hold its logical history.
 #[derive(DeviceSend)]
-pub struct Input<R, Tokens, Cache, Chips: M = Chip, Extra = ()> {
+pub struct Input<R, Tokens, Cache, Chips: M = Chip> {
     pub(crate) tokens: Tokens,
     pub(crate) count: Value<Chips>,
     pub(crate) cache: Cache,
-    /// Optional Qwen layer-zero capture destinations, attached only for diagnostic calls.
-    pub(crate) extra: Extra,
     pub(crate) rows: PhantomData<R>,
 }
 
-impl<R, Tokens, Cache, Chips: M, Extra: Default> Input<R, Tokens, Cache, Chips, Extra> {
-    pub fn new(tokens: Tokens, count: Value<Chips>, cache: Cache) -> Self {
+impl<R, Tokens, Cache, Chips: M> Input<R, Tokens, Cache, Chips> {
+    pub const fn new(tokens: Tokens, count: Value<Chips>, cache: Cache) -> Self {
         Self {
             tokens,
             count,
             cache,
-            extra: Extra::default(),
             rows: PhantomData,
         }
-    }
-
-    pub fn extra_mut(&mut self) -> &mut Extra {
-        &mut self.extra
     }
 }
 

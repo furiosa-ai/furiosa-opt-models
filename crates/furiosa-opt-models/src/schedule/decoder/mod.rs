@@ -179,6 +179,35 @@ impl<Z: Geometry + Decode> Places<Z> {
     }
 }
 
+/// A launch's environment records layer zero only when a concrete probe supplies buffers.
+trait Capture<Z: Geometry + Decode + 'static> {
+    fn query(&mut self, _device: &mut Device, _rows: &QueryRows<Z>) {}
+    fn attention(&mut self, _device: &mut Device, _layer: usize, _rows: &QueryRows<Z>) {}
+    fn mlp(&mut self, _device: &mut Device, _layer: usize, _rows: &RowTile<Z>) {}
+}
+
+impl<Z: Geometry + Decode + 'static> Capture<Z> for () {}
+
+impl<Z: Geometry + Decode + 'static> Capture<Z> for &mut launch::Diagnostics<Z> {
+    fn query(&mut self, device: &mut Device, rows: &QueryRows<Z>) {
+        rows.view()
+            .to_hbm_view(&mut device.tdma, self.rotated_query.view_mut());
+    }
+
+    fn attention(&mut self, device: &mut Device, layer: usize, rows: &QueryRows<Z>) {
+        if layer == 0 {
+            rows.view()
+                .to_hbm_view(&mut device.tdma, self.attention_output.view_mut());
+        }
+    }
+
+    fn mlp(&mut self, device: &mut Device, layer: usize, rows: &RowTile<Z>) {
+        if layer == 0 {
+            rows::store::<Z>(device, rows.value(), &mut self.mlp_output, rows.with(()));
+        }
+    }
+}
+
 // # The cut of a pre-norm layer at its attention
 
 /// A layer of the size `Z` cut at its attention: the steps of the work between two attentions
@@ -245,12 +274,12 @@ trait Cut<Z: Geometry + Decode + 'static, A: States> {
     ) -> Self::Exchanging;
 
     /// An `exchanging` tile's row halves summed, and the MLP residual; the rows.
-    fn update(
+    fn update<Trace: Capture<Z>>(
         &self,
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut A,
-        diagnostics: Option<&mut launch::Diagnostics<Z>>,
+        capture: (&mut Trace, usize),
     ) -> RowTile<Z>;
 }
 
@@ -634,21 +663,19 @@ where
         Staged { ready, attended }
     }
 
-    fn update(
+    fn update<Trace: Capture<Z>>(
         &self,
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut T,
-        diagnostics: Option<&mut launch::Diagnostics<Z>>,
+        (capture, layer): (&mut Trace, usize),
     ) -> RowTile<Z> {
         let Sequential(_, Residual(_, mlp, sum)) = self;
         let (_, down) = mlp.0.parts();
         let Staged { ready, attended } = exchanging;
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (), adapters.down(), tile.with(ready)));
-        if let Some(diagnostics) = diagnostics {
-            rows::store::<Z>(device, fed.value(), &mut diagnostics.mlp_output, tile);
-        }
+        <Trace as Capture<Z>>::mlp(capture, device, layer, &fed);
         sum.forward(device, (), &mut (), (&attended, &fed))
     }
 }
@@ -739,16 +766,12 @@ impl<
     X: Cut<Z, T, Landed = L, First = F>,
     L,
     F,
+    Trace: Capture<Z>,
 >
     Module<
         Output<'p, Z, L>,
-        Launched<'c, 'a, Z>,
-        (
-            &'s mut Stored<Z>,
-            (&'s mut T, &'s mut T),
-            (&'f F, usize),
-            Option<&'s mut launch::Diagnostics<Z>>,
-        ),
+        (Launched<'c, 'a, Z>, &'s mut Trace, usize),
+        (&'s mut Stored<Z>, (&'s mut T, &'s mut T), (&'f F, usize)),
     > for Tokenwise<&'l X, &'l X>
 {
     type Output = ();
@@ -756,12 +779,11 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        call: Launched<'c, 'a, Z>,
-        (stored, (adapters, following), (first, last), diagnostics): (
+        (call, capture, layer_index): (Launched<'c, 'a, Z>, &'s mut Trace, usize),
+        (stored, (adapters, following), (first, last)): (
             &'s mut Stored<Z>,
             (&'s mut T, &'s mut T),
             (&'f F, usize),
-            Option<&'s mut launch::Diagnostics<Z>>,
         ),
         (attended, landed): Output<'p, Z, L>,
     ) -> Self::Output {
@@ -772,7 +794,7 @@ impl<
         let begun = next.front(device, tile);
         let exchanging = layer.exchange(device, staged, first);
         let front = next.land(device, tile, begun);
-        let rows = layer.update(device, exchanging, adapters, diagnostics);
+        let rows = layer.update(device, exchanging, adapters, (capture, layer_index));
         next.start(
             device,
             call,
@@ -800,11 +822,12 @@ impl<
     X: Cut<Z, T, Landed = L, First = F>,
     L,
     F,
+    Trace: Capture<Z>,
 >
     Module<
         (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity<Z>>),
-        Launched<'c, 'a, Z>,
-        (&'s mut T, &'f F, Option<&'s mut launch::Diagnostics<Z>>),
+        (Launched<'c, 'a, Z>, &'s mut Trace, usize),
+        (&'s mut T, &'f F),
     > for Tokenwise<&'l X, &'l FinalNorm<Z>>
 where
     FinalNorm<Z>: for<'r, 'x> Module<&'r RowTile<Z>, (), &'x mut (), Output = RowTile<Z>>,
@@ -814,14 +837,14 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _: Launched<'c, 'a, Z>,
-        (adapters, first, diagnostics): (&'s mut T, &'f F, Option<&'s mut launch::Diagnostics<Z>>),
+        (_, capture, layer_index): (Launched<'c, 'a, Z>, &'s mut Trace, usize),
+        (adapters, first): (&'s mut T, &'f F),
         (output, input): (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity<Z>>),
     ) -> Self::Output {
         let Self(layer, norm) = *self;
         let staged = layer.end(device, output, input, adapters);
         let exchanging = layer.exchange(device, staged, first);
-        let rows = layer.update(device, exchanging, adapters, diagnostics);
+        let rows = layer.update(device, exchanging, adapters, (capture, layer_index));
         norm.forward(device, (), &mut (), &rows)
     }
 }
@@ -871,6 +894,7 @@ where
     H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
     P: Form,
     T: States,
+    Env: Capture<Z>,
     swiglu::Down<Intermediate<Z>>: AxisName,
     Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>> + Cut<Z, T, Landed = OL, First = DF>,
     OutputProjection<P, Z>: for<'x> Module<Begin<()>, (), &'x mut (), Output = OL>,
@@ -882,11 +906,10 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
+        mut capture: Env,
         body: launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
         input: &'i mut launch::Input<'a, Z>,
     ) -> Self::Output {
-        let mut diagnostics = input.extra_mut().take();
         let model = self.0;
         let live = Live::<(), Capacity<Z>>::read(&input.count);
         let context =
@@ -965,13 +988,7 @@ where
             );
             tokenwise.forward(&mut *device, call, state, tile);
         }
-        if let Some(trace) = diagnostics.as_deref_mut() {
-            places
-                .stored
-                .queries
-                .view()
-                .to_hbm_view(&mut device.tdma, trace.rotated_query.view_mut());
-        }
+        <Env as Capture<Z>>::query(&mut capture, device, &places.stored.queries);
         for index in 0..DEPTH - 1 {
             let (layer, next) = (layers.layer(index), layers.layer(index + 1));
             let pool = cache::Layer {
@@ -979,15 +996,7 @@ where
                 entry: index * range,
             };
             let panel = attend(&mut *device, &layer, pool, &mut places);
-            if index == 0 {
-                if let Some(trace) = diagnostics.as_deref_mut() {
-                    places
-                        .attended
-                        .0
-                        .view()
-                        .to_hbm_view(&mut device.tdma, trace.attention_output.view_mut());
-                }
-            }
+            <Env as Capture<Z>>::attention(&mut capture, device, index, &places.attended.0);
             let (mut adapters, mut following) = (slots[index].1, slots[index + 1].1);
             // In place, so the loop carries one state: a tile overwrites only its own rows, read
             // just before, and the attention has read every store.
@@ -996,18 +1005,8 @@ where
                 let tokenwise = Tokenwise(&layer, &next);
                 let output = (tile.with(&places.attended), &mut projecting);
                 let ahead = (&panel, last(span));
-                let trace = if index == 0 {
-                    diagnostics.as_deref_mut()
-                } else {
-                    None
-                };
-                let state = (
-                    &mut places.stored,
-                    (&mut adapters, &mut following),
-                    ahead,
-                    trace,
-                );
-                tokenwise.forward(&mut *device, call, state, output);
+                let state = (&mut places.stored, (&mut adapters, &mut following), ahead);
+                tokenwise.forward(&mut *device, (call, &mut capture, index), state, output);
             }
         }
         let final_layer = layers.layer(DEPTH - 1);
@@ -1016,6 +1015,7 @@ where
             entry: (DEPTH - 1) * range,
         };
         let panel = attend(&mut *device, &final_layer, pool, &mut places);
+        <Env as Capture<Z>>::attention(&mut capture, device, DEPTH - 1, &places.attended.0);
         let mut adapters = slots[DEPTH - 1].1;
         let mut head: Rows<Z> = HbmTensor::new();
         for span in 0..spans {
@@ -1023,8 +1023,13 @@ where
             let input = tile.with(&places.stored.rows);
             let output = (tile.with(&places.attended), &mut projecting);
             let tokenwise = Tokenwise(&final_layer, norm);
-            let state = (&mut adapters, &panel, None);
-            let rows = tokenwise.forward(&mut *device, call, state, (output, input));
+            let state = (&mut adapters, &panel);
+            let rows = tokenwise.forward(
+                &mut *device,
+                (call, &mut capture, DEPTH - 1),
+                state,
+                (output, input),
+            );
             head.spill(&mut *device, rows.value(), tile);
         }
         (head, call.context.1)

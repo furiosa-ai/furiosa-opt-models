@@ -31,9 +31,8 @@ use crate::specialize::attention::Decode;
 use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
-use furiosa_opt_std::Error;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::{Access, Bind, DeviceOutput, DeviceSend};
+use furiosa_opt_std::runtime::DeviceOutput;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -103,15 +102,10 @@ pub type Values<S> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<
 pub type Scores<S> = HbmTensor<f32, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<Columns> }]>;
 
 /// A launch's input: its token IDs, live count and the operands its preparation reads.
-pub type Input<'a, S> =
-    language::Input<Capacity<S>, Ids<S>, &'a Operands<S>, Chip, DiagnosticsArg<'a, S>>;
+pub type Input<'a, S> = language::Input<Capacity<S>, Ids<S>, &'a Operands<S>>;
 
-/// Optional HBM sidecars for tracing layer zero of the ordinary row-scaled Qwen decoder launch.
-///
-/// The tensors use the same mappings as the scheduler's query, attention, and hidden-row
-/// buffers. They are allocated and attached by the engine only when logit diagnostics are
-/// enabled; the normal launch keeps this field empty. Block-FP8 Qwen3-8B uses a separate schedule
-/// and is intentionally outside this capture path.
+/// Layer-zero BF16 sidecars passed as the environment of a concrete diagnostic launch.
+/// Ordinary launches use `()` and bind no capture buffers.
 #[derive(DeviceSend)]
 pub struct Diagnostics<S: Geometry + Decode + 'static> {
     pub rotated_query: HbmTensor<
@@ -127,42 +121,7 @@ pub struct Diagnostics<S: Geometry + Decode + 'static> {
     pub mlp_output: HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity<S>>>,
 }
 
-/// The optional diagnostic sidecar passed as a launch argument.
-///
-/// This wrapper implements `DeviceSend` explicitly because the standard library intentionally
-/// does not bind `Option<T>` as a device argument. With no sidecar it binds no memory; with one it
-/// binds the three destinations as ordinary writable HBM outputs.
-pub struct DiagnosticsArg<'a, S: Geometry + Decode + 'static>(Option<&'a mut Diagnostics<S>>);
-
-impl<S: Geometry + Decode + 'static> Default for DiagnosticsArg<'_, S> {
-    fn default() -> Self {
-        Self(None)
-    }
-}
-
-impl<'a, S: Geometry + Decode + 'static> DiagnosticsArg<'a, S> {
-    /// Attaches a sidecar allocated for this launch.
-    pub fn attach(&mut self, diagnostics: &'a mut Diagnostics<S>) {
-        self.0 = Some(diagnostics);
-    }
-
-    /// Takes the attached sidecar for the scheduler's capture points.
-    pub fn take(&mut self) -> Option<&'a mut Diagnostics<S>> {
-        self.0.take()
-    }
-}
-
-impl<S: Geometry + Decode + 'static> DeviceSend for DiagnosticsArg<'_, S> {
-    fn arguments<'a>(&'a self, access: Access, bind: &mut Bind<'a, '_>) -> Result<(), Error> {
-        if let Some(diagnostics) = self.0.as_deref() {
-            DeviceSend::arguments(diagnostics, access, bind)?;
-        }
-        Ok(())
-    }
-}
-
 impl<S: Geometry + Decode + 'static> Diagnostics<S> {
-    /// Allocates the three opt-in device buffers for one launch.
     pub fn allocate(device: &mut Device) -> std::io::Result<Self> {
         Ok(Self {
             rotated_query: DeviceOutput::alloc(device).map_err(std::io::Error::other)?,
