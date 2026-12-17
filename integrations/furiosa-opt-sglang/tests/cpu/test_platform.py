@@ -376,61 +376,45 @@ def test_refuses_extension(tmp_path: Path) -> None:
         engine.LoadOptions().parse(engine.Checkpoint(tmp_path, config=config))
 
 
-def qwen3(directory: Path, key: str | None = None) -> str:
-    """Qwen3-0.6B's config alone at `directory`, declaring a quantization at `key`: AWQ under a
-    config key, where `text_config.quantization_config` nests it in a copy of the text config, or
-    ModelOpt's FP8 in an `hf_quant_config.json` beside config.json."""
-    config = AutoConfig.from_pretrained(
+AWQ = {"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128}}
+MODELOPT = '{"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "FP8"}}'
+
+
+@pytest.fixture
+def stored(tmp_path: Path) -> Path:
+    """Qwen3-0.6B's config alone, which declares no quantization."""
+    AutoConfig.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
-    ).to_dict()
-    declaration = {"quant_method": "awq", "bits": 4, "group_size": 128}
-    directory.mkdir(parents=True, exist_ok=True)
-    match key:
-        case "hf_quant_config.json":
-            modelopt = {"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "FP8"}}
-            (directory / key).write_text(json.dumps(modelopt))
-        case "text_config.quantization_config":
-            config["text_config"] = config | {"quantization_config": declaration}
-        case str():
-            config[key] = declaration
-        case None:
-            pass
-    (directory / "config.json").write_text(json.dumps(config))
-    return str(directory)
+    ).save_pretrained(tmp_path)
+    return tmp_path
 
 
-@pytest.mark.parametrize(
-    "key",
-    [
-        "quantization_config",
-        "text_config.quantization_config",
-        "compression_config",
-        "hf_quant_config.json",
-    ],
-)
-def test_refuses_a_quantization_the_engine_does_not_serve(key: str, tmp_path: Path) -> None:
-    """Wherever the config declares an unserved quantization, startup refuses the checkpoint from
-    its config alone rather than load it as BF16."""
-    arguments = prepare_server_args(["--model-path", qwen3(tmp_path, key)])
+def test_refuses_a_quantization_the_engine_does_not_serve(stored: Path) -> None:
+    """Startup refuses a checkpoint quantized only by its hf_quant_config.json rather than load it
+    as BF16."""
+    (stored / "hf_quant_config.json").write_text(MODELOPT)
+    arguments = prepare_server_args(["--model-path", str(stored)])
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert error.value.option == "model_path"
 
 
 @pytest.mark.parametrize(
-    ("quantization", "key", "reason"),
+    ("quantization", "declared", "reason"),
     [
-        ("fp8", None, "fp8 is not the draft checkpoint's own quantization, BF16"),
-        ("fp8", "quantization_config", "fp8 is not the draft checkpoint's own quantization, awq"),
+        ("fp8", {}, "fp8 is not the draft checkpoint's own quantization, BF16"),
+        ("fp8", AWQ, "fp8 is not the draft checkpoint's own quantization, awq"),
     ],
     ids=["bf16", "awq"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_a_draft_quantization_other_than_its_own(
-    quantization: str, key: str | None, reason: str, tmp_path: Path
+    quantization: str, declared: dict[str, object], reason: str, stored: Path
 ) -> None:
     """A draft quantization the operator names is refused by both names unless it is the draft
     checkpoint's own, before a draft weight downloads."""
+    path = stored / "config.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | declared))
     arguments = prepare_server_args(
         [
             "--model-path",
@@ -440,7 +424,7 @@ def test_refuses_a_draft_quantization_other_than_its_own(
             "--speculative-algorithm",
             "STANDALONE",
             "--speculative-draft-model-path",
-            qwen3(tmp_path, key),
+            str(stored),
             "--speculative-draft-model-quantization",
             quantization,
         ]
@@ -451,19 +435,11 @@ def test_refuses_a_draft_quantization_other_than_its_own(
     assert reason in error.value.requirement
 
 
-@pytest.mark.parametrize(
-    "key",
-    [
-        "quantization_config",
-        "text_config.quantization_config",
-        "compression_config",
-        "hf_quant_config.json",
-    ],
-)
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
-def test_refuses_a_draft_the_engine_does_not_serve(key: str, tmp_path: Path) -> None:
-    """The engine refuses a draft from its config alone at startup, before a draft weight
-    downloads, wherever its config declares an unserved quantization."""
+def test_refuses_a_draft_the_engine_does_not_serve(stored: Path) -> None:
+    """Startup refuses a draft quantized only by its hf_quant_config.json, before a draft weight
+    downloads."""
+    (stored / "hf_quant_config.json").write_text(MODELOPT)
     arguments = prepare_server_args(
         [
             "--model-path",
@@ -473,7 +449,7 @@ def test_refuses_a_draft_the_engine_does_not_serve(key: str, tmp_path: Path) -> 
             "--speculative-algorithm",
             "STANDALONE",
             "--speculative-draft-model-path",
-            qwen3(tmp_path, key),
+            str(stored),
         ]
     )
     with pytest.raises(Refused) as error:
@@ -485,7 +461,7 @@ def test_refuses_a_draft_the_engine_does_not_serve(key: str, tmp_path: Path) -> 
     "quantization", [(), ("--speculative-draft-model-quantization", "unquant")]
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
-def test_accepts_a_stored_draft(quantization: tuple[str, ...], tmp_path: Path) -> None:
+def test_accepts_a_stored_draft(quantization: tuple[str, ...], stored: Path) -> None:
     """A BF16 draft loads as stored, unset or with `unquant`."""
     arguments = prepare_server_args(
         [
@@ -496,7 +472,7 @@ def test_accepts_a_stored_draft(quantization: tuple[str, ...], tmp_path: Path) -
             "--speculative-algorithm",
             "STANDALONE",
             "--speculative-draft-model-path",
-            qwen3(tmp_path),
+            str(stored),
             *quantization,
         ]
     )

@@ -22,7 +22,6 @@ from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
 if TYPE_CHECKING:
-    from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
@@ -221,7 +220,6 @@ class Standalone(Speculation):
     )
     speculative_draft_model_path: str
     speculative_draft_model_revision: str | None
-    # SGLang's choice of method, which `load.draft` checks against the draft checkpoint's config.
     speculative_draft_model_quantization: str | None
 
 
@@ -333,26 +331,20 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
-        from furiosa_opt_sglang.checkpoint import config_json, configured
-        from furiosa_opt_sglang.load import declared, options
+        from furiosa_opt_sglang.load import options, verify_checkpoint, verify_draft
 
-        overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
         try:
-            config = config_json(server_args.model_path, server_args.revision) | overrides
-            # SGLang's model config leaves the method it resolves for the checkpoint untyped.
-            declared(config, cast("str | None", model_config.quantization))
-            options(
+            loads = options(
                 model_config,
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
-            ).parse(configured(config))
+            )
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
+        verify_checkpoint(model_config, loads, "model_path")
         if isinstance(speculation, Standalone):
-            from furiosa_opt_sglang.load import draft
-
-            draft(speculation, tensor)
+            verify_draft(speculation, tensor, trust_remote_code=server_args.trust_remote_code)
         # SGLang leaves the checkpoint's Transformers config untyped.
         hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type

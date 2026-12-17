@@ -3,15 +3,14 @@
 - `options` is the engine's options of the load of SGLang's checkpoint, which the platform checks
   at startup and the scheduler loads with, so the engine alone decides which chips, cache dtypes
   and models load.
-- `declared` refuses a quantization SGLang reads from where the engine does not.
-- `draft` refuses at startup, from its config alone, a STANDALONE draft the engine does not load
-  as SGLang asks.
+- `verify_checkpoint` refuses at startup, from its config alone, a target or draft checkpoint the
+  engine does not load as SGLang reads it; `verify_draft` also the operator's quantization of a
+  draft.
 - `bind` loads the checkpoint onto a scheduler's chips.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -54,59 +53,49 @@ def options(
     return loads
 
 
-def declared(config: Mapping[str, JsonValue], method: str | None) -> None:
-    """Refuse a checkpoint SGLang loads with `method`, the quantization it resolved, from a
-    declaration the engine does not read in `config`, the config the engine loads with: the engine
-    reads only its top-level `quantization_config` and would load the checkpoint as BF16."""
-    from sglang.srt.model_loader.checkpoint_quantization import resolve_checkpoint_quant_spec
+def verify_checkpoint(model_config: ModelConfig, loads: engine.LoadOptions, option: str) -> None:
+    """Refuse under `option` the checkpoint of `model_config` if the engine cannot load it with
+    `loads`, or would load as BF16 what SGLang found quantized. The config alone decides, so a
+    refused checkpoint downloads no weight."""
+    from furiosa_opt_sglang.checkpoint import configured
 
-    match resolve_checkpoint_quant_spec(config):
-        case None if method is not None:
-            raise NotImplementedError(
-                f"SGLang loads it with {method} quantization, which its config.json does not "
-                "declare for the engine to read"
-            )
-        case spec if spec is not None and spec.source != "quantization_config":
-            raise NotImplementedError(
-                f"declares {spec.declared_method} quantization in {spec.source}, "
-                "which the engine does not read"
-            )
-        case _:
-            pass
+    overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
+    try:
+        loads.parse(configured(model_config.model_path, model_config.revision, overrides))
+    except (NotImplementedError, ValueError) as error:
+        raise Refused(option, str(error)) from None
+    # SGLang's model config leaves the method it resolves for the checkpoint untyped.
+    method = cast("str | None", model_config.quantization)
+    if method is not None and getattr(model_config.hf_config, "quantization_config", None) is None:
+        raise Refused(
+            option, f"reads a quantization only from config.json, which declares no {method}"
+        )
 
 
-def draft(options: Standalone, tensor: int) -> None:
-    """Refuse a STANDALONE draft from its config alone, before a weight downloads: a quantization
-    the operator names that is not the draft checkpoint's own, which SGLang would apply at load,
-    and a draft the engine does not load on `tensor` chips.
-
-    Raises:
-        Refused: The draft's quantization or the draft itself is refused.
-    """
-    from sglang.srt.model_loader.checkpoint_quantization import resolve_checkpoint_quant_spec
+def verify_draft(options: Standalone, tensor: int, *, trust_remote_code: bool) -> None:
+    """Refuse a draft the engine does not load on `tensor` chips, or a quantization of it other than
+    its checkpoint's own."""
+    from sglang.srt.configs.model_config import ModelConfig
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_sglang.checkpoint import config_json, configured, quantization_file
 
-    path, revision = options.speculative_draft_model_path, options.speculative_draft_model_revision
-    config = config_json(path, revision)
-    # `unquant` asks for the stored weights; unset inherits the target's --quantization, which
-    # the platform leaves unset.
-    if (method := options.speculative_draft_model_quantization) not in (None, "unquant"):
-        spec = resolve_checkpoint_quant_spec(config)
-        stored = "BF16" if spec is None else spec.declared_method
-        if stored != method:
-            raise Refused(
-                "speculative_draft_model_quantization",
-                f"{method} is not the draft checkpoint's own quantization, {stored}; "
-                "the engine quantizes no draft at load, so omit it or pass unquant",
-            )
-    try:
-        # SGLang reads a draft's hf_quant_config.json as ModelOpt's.
-        declared(config, "modelopt" if quantization_file(path, revision) else None)
-        engine.LoadOptions().chips(tensor).parse(configured(config))
-    except (NotImplementedError, ValueError) as error:
-        raise Refused("speculative_draft_model_path", str(error)) from None
+    # Without the operator's method, which SGLang would keep over the checkpoint's own.
+    draft = ModelConfig(
+        options.speculative_draft_model_path,
+        trust_remote_code=trust_remote_code,
+        revision=options.speculative_draft_model_revision,
+        is_draft_model=True,
+    )
+    stored = cast("str | None", draft.quantization) or "BF16"
+    # SGLang resolves `unquant` to none, and `modelopt` to a method of that family.
+    method = options.speculative_draft_model_quantization
+    if method not in (None, stored, stored.partition("_")[0]):
+        raise Refused(
+            "speculative_draft_model_quantization",
+            f"{method} is not the draft checkpoint's own quantization, {stored}; "
+            "the engine quantizes no draft at load, so omit it or pass unquant",
+        )
+    verify_checkpoint(draft, engine.LoadOptions().chips(tensor), "speculative_draft_model_path")
 
 
 def bind(model_config: ModelConfig, first: int) -> Model:
@@ -140,8 +129,6 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
     try:
-        # SGLang's model config leaves the method it resolves for the checkpoint untyped.
-        declared(config, cast("str | None", model_config.quantization))
         loads = options(model_config, tensor, dtype, deterministic=deterministic)
         loads.parse(checkpoint.mapped())
     except (NotImplementedError, ValueError) as error:

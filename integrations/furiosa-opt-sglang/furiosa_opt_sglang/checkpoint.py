@@ -15,36 +15,21 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.generation.model import Model
 
 
-def config_json(directory: str, revision: str | None) -> dict[str, JsonValue]:
-    """The config of the checkpoint at `directory`, local or on the Hub: no weight is downloaded."""
+def configured(
+    directory: str, revision: str | None, overrides: Mapping[str, JsonValue]
+) -> engine.Checkpoint:
+    """The checkpoint at `directory`, local or on the Hub, as its config alone with SGLang's model
+    overrides: no weight is mapped or downloaded."""
     import huggingface_hub
+
+    import furiosa_opt_engine as engine
 
     path = Path(directory) / "config.json"
     if not path.parent.is_dir():
         path = Path(huggingface_hub.hf_hub_download(directory, "config.json", revision=revision))
-    return TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
-
-
-def configured(config: Mapping[str, JsonValue]) -> engine.Checkpoint:
-    """A checkpoint of `config` alone: no weight is mapped or downloaded."""
-    import furiosa_opt_engine as engine
-
+    config = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
     with tempfile.TemporaryDirectory() as empty:
-        return engine.Checkpoint(empty, config=dict(config))
-
-
-def quantization_file(directory: str, revision: str | None) -> bool:
-    """Whether the checkpoint at `directory` has an `hf_quant_config.json`, from which SGLang reads
-    a quantization its config.json does not declare; a failed Hub lookup reads as none, as in
-    SGLang."""
-    import huggingface_hub
-
-    if Path(directory).is_dir():
-        return (Path(directory) / "hf_quant_config.json").is_file()
-    try:
-        return huggingface_hub.file_exists(directory, "hf_quant_config.json", revision=revision)
-    except Exception:  # noqa: BLE001
-        return False
+        return engine.Checkpoint(empty, config=config | dict(overrides))
 
 
 def checkout(directory: str, revision: str | None) -> str:
