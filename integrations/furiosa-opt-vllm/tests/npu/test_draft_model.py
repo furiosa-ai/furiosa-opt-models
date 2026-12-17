@@ -238,8 +238,9 @@ def baseline() -> list[int]:
         )
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def llm(_baseline: list[int]) -> Generator[LLM]:
+    """Release both chips after each case so independent load/refusal cases can acquire them."""
     with leased_llm(
         model="Qwen/Qwen3-1.7B",
         revision=INVENTORY.revisions["Qwen/Qwen3-1.7B"],
