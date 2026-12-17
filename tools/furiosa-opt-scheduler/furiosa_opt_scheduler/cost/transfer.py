@@ -73,12 +73,12 @@ def resolve_op_items(
                 return 1, None
             case mt.CustomBroadcast(ring_size=r):
                 return r, None
-            case mt.InterTranspose(slice1=s1, slice0=s0_v):
+            case mt.InterTranspose(slice1=s1, slice0=s0_v) | mt.Broadcast01(slice1=s1, slice0=s0_v):
                 return min(pes, max(2, s1)), s0_v
-            case mt.TransposedBroadcast1(slice0=s0_v) | mt.Broadcast1(slice0=s0_v):
+            case mt.TransposedBroadcast1(slice1=s1_v):
+                return max(1, s1_v), s1_v
+            case mt.Broadcast1(slice0=s0_v):
                 return max(1, s0_v), s0_v
-            case mt.Broadcast01(slice1=s1, slice0=s0_v):
-                return min(pes, max(2, s1)), s0_v
             case mt.Transpose(slice1=s1):
                 return min(pes, max(2, s1)), None
 

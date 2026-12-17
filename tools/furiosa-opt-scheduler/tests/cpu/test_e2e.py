@@ -707,8 +707,8 @@ def test_certify_rejects_tampered_solution_constraints() -> None:
 def test_broadcast_fusion_elides_tdma_and_certifies() -> None:
     """`Switch(1#8) -> Direct -> Tdma(8)` fuses into `TransposedBroadcast1` and elides TDMA."""
     m = Machine()
-    hid = Symbol(symbol="Hidden", size=4096)
-    row = Symbol(symbol="RowTile", size=64)
+    hid = Symbol(symbol="Hidden", size=1024)
+    row = Symbol(symbol="RowTile", size=16)
     cl2 = Broadcast(size=2)
     ch1 = Broadcast(size=1)
     pad_sl = Pair(

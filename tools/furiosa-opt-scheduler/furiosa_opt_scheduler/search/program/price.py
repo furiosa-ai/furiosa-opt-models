@@ -148,12 +148,12 @@ def price_op(
     ext = dict(ctx.shape.axes)
     is_tiled = ctx.base_tile > 0 and ctx.tile > 0
     ratio = ctx.tile / ctx.base_tile if is_tiled else 1.0
-    dur_ratio = (
-        ratio
+    nt_scale = (
+        1.0
         if is_tiled
         else non_tiled_row_scale((*layout.in_layouts.values(), layout.out_layout), items, ext)
     )
-    dur = price_items(items, dur_ratio, ctx.trips, method, (ctx.machine, ctx.compiler))
+    dur = price_items(items, ratio, ctx.trips, method, (ctx.machine, ctx.compiler)) * nt_scale
     if ctx.tile > 0 and ctx.tile_sym:
         ext[ctx.tile_sym] = ctx.tile
     out_vt = (

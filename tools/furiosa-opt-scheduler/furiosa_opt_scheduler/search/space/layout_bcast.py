@@ -93,24 +93,29 @@ def broadcast_fusion_choices(
         return None
 
     def switch_items(
-        sw_op: Op, src_dm: Dm, cfg: SwitchConfig, ring: int, eff: dict[str, int]
+        sw_op: Op, dms: tuple[Dm, Dm], cfg: SwitchConfig, ring: int, eff: dict[str, int]
     ) -> tuple[work.Item, ...]:
+        src_dm, dst_dm = dms
         s0 = (
-            cfg.slice0
-            if isinstance(cfg, TransposedBroadcast1 | Broadcast1 | Broadcast01 | InterTranspose)
+            cfg.slice1
+            if isinstance(cfg, TransposedBroadcast1)
+            else cfg.slice0
+            if isinstance(cfg, Broadcast1 | Broadcast01 | InterTranspose)
             else None
         )
         r_sz = max(1, s0) if s0 is not None else ring
+        sl_src = dst_dm if isinstance(cfg, TransposedBroadcast1) else src_dm
+        sl_b = max(1, sl_src.slice_size(eff))
         ow = visa.ops.get(sw_op.id)
         if ow is not None and any(isinstance(it, work.Switch) for it in ow.items):
             return tuple(
-                replace(it, config=cfg.kind, ring_size=r_sz, slice0=s0)
+                replace(it, config=cfg.kind, ring_size=r_sz, slice0=s0, slice_bytes=sl_b)
                 if isinstance(it, work.Switch)
                 else it
                 for it in ow.items
             )
         tu = sw_op.method.tu if isinstance(sw_op.method, SwitchMethod) else None
-        tot_b, sl_b = max(1, src_dm.per_chip_size(eff)), max(1, src_dm.slice_size(eff))
+        tot_b = max(1, dst_dm.per_chip_size(eff))
         return (work.Switch(sw_op.tag, tot_b, r_sz, cfg.kind, s0, sl_b, tu),)
 
     def partial_tdma_items(
@@ -219,9 +224,9 @@ def broadcast_fusion_choices(
         arg_vt, out_vt = schedule.values[arg_vid], schedule.values[op.outs[0]]
         if op.id == sw_op.id:
             out_new = with_slice(dst_vt, new_sl)
-            if out_new is not None:
+            if isinstance(out_new, Dm):
                 cfg, ring = cfgs[0]
-                items = switch_items(sw_op, src_vt, cfg, ring, eff)
+                items = switch_items(sw_op, (src_vt, out_new), cfg, ring, eff)
                 found.append(LayoutChoice(MappingProxyType({arg_vid: src_vt}), out_new, items))
         elif op.id in mid_ops:
             in_new, out_new = with_slice(arg_vt, new_sl), with_slice(out_vt, new_sl)

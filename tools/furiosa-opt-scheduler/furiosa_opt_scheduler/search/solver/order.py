@@ -123,6 +123,8 @@ def order_block_ops(
     segments: list[list[sc.Op]] = []
     cur: list[sc.Op] = []
     for st in stmts:
+        if isinstance(st, sc.Empty):
+            continue
         if isinstance(st, sc.Op):
             cur.append(st)
         elif cur:

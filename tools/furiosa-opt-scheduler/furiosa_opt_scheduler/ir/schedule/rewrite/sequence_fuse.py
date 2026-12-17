@@ -151,9 +151,11 @@ def apply_reorder(ir: sc.ScheduleIr, rule: Reorder) -> Result[sc.ScheduleIr, sc.
         by_id = {st.id: st for st in stmts if isinstance(st, sc.Op)}
         if set(by_id) != set(rule.order) or len(by_id) != len(rule.order):
             return None
+        empties = tuple(st for st in stmts if isinstance(st, sc.Empty))
+        rest = tuple(st for st in stmts if not isinstance(st, sc.Empty))
         it = iter(tuple(by_id[oid] for oid in rule.order))
         done = True
-        return tuple(next(it) if isinstance(st, sc.Op) else st for st in stmts)
+        return (*empties, *(next(it) if isinstance(st, sc.Op) else st for st in rest))
 
     def step(st: sc.Stmt) -> tuple[sc.Stmt, ...] | None:
         if (
