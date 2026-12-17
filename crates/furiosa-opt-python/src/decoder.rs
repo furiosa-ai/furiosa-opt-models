@@ -820,6 +820,12 @@ impl Submission {
     }
 
     /// Copy output after a batched caller has already observed every completion.
+    /// Wait and copy an FP32 logit matrix for the shared sampling bridge.
+    pub(crate) fn to_host_f32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<f32>), Error> {
+        self.wait_for_completion(py)?;
+        self.output.borrow(py).to_host_f32(py)
+    }
+
     pub(crate) fn to_host_numpy_ready(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         self.output.borrow(py).to_host_numpy(py)
     }
@@ -995,14 +1001,28 @@ pub(super) enum Output {
     Hidden,
     /// Its scores.
     Scores,
+    /// Its full vocabulary logits.
+    Logits,
 }
 
 impl From<decoder::Output> for Output {
     fn from(output: decoder::Output) -> Self {
         match output {
             decoder::Output::Tokens => Self::Tokens,
+            decoder::Output::Logits => Self::Logits,
             decoder::Output::Hidden => Self::Hidden,
             decoder::Output::Scores => Self::Scores,
+        }
+    }
+}
+
+impl From<Output> for decoder::Output {
+    fn from(output: Output) -> Self {
+        match output {
+            Output::Tokens => Self::Tokens,
+            Output::Logits => Self::Logits,
+            Output::Hidden => Self::Hidden,
+            Output::Scores => Self::Scores,
         }
     }
 }

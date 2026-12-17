@@ -66,9 +66,9 @@ A STANDALONE draft model loads on the target's chips and shares their memory; it
 
 ## Requests
 
-A decoder call takes token IDs and returns each row's greedy token, without the scores of the vocabulary.
+Ordinary generation uses the engine's Rust sampler when the checkpoint has a registered logits root; token-only checkpoints retain greedy decoding. See [Sampling](index.md#sampling).
 The plugin answers a request that asks for any of these with HTTP 400 and the reason, before the scheduler runs it:
 
-- Sampling other than greedy decoding (`temperature` 0 or `top_k` 1), penalties, `min_new_tokens`, `logit_bias` (even an empty one), grammars (`regex`, `json_schema`, `ebnf`, `structural_tag`, and so a `tool_choice` of `required` or a named function), beam search, watermarks, logprobs, sampling masks and a request's own logit processor.
+- Beam search, watermarks, logprobs, sampling-mask outputs and a request's own logit processor.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.

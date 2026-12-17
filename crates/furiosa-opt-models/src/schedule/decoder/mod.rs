@@ -1019,6 +1019,29 @@ where
     }
 }
 
+/// A launch of the catalog's causal model: its base model's loops, then the selected rows' logits.
+impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
+    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, launch::Logits<Z>>>
+    for ForCausalLM<Z, launch::Over<Z, B, P>, qwen3::LogitsHead<Z, Hbm>, P>
+where
+    for<'m> Decoder<&'m launch::Over<Z, B, P>>:
+        Module<&'i mut launch::Input<'a, Z>, Env, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: launch::State<'s, Z, L, launch::Logits<Z>>,
+        input: &'i mut launch::Input<'a, Z>,
+    ) {
+        let (body, logits) = state;
+        let (head, selected) = Decoder(&self.model).forward(&mut *device, env, body, input);
+        self.lm_head.read(device, &head, selected, logits);
+    }
+}
+
 /// A launch of the catalog's base model: its loops, then the selected rows' hidden values.
 impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
     Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, launch::Values<Z>>>

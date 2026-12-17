@@ -251,6 +251,10 @@ class Output(enum.Enum):
     r"""
     Its greedy token ID.
     """
+    LOGITS = ...
+    r"""
+    Its full vocabulary logits.
+    """
     HIDDEN = ...
     r"""
     Its hidden values.

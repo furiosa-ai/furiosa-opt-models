@@ -274,7 +274,7 @@ class Recurrent(Served):
 
 @final
 class Refused(OptionRefused):
-    framework = "furiosa-opt-sglang"
+    frontend = "furiosa-opt-sglang"
 
 
 @final

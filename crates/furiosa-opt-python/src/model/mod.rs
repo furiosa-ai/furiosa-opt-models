@@ -144,6 +144,11 @@ impl LoadOptions {
         Ok(Self(self.0.clone().architecture(name)?))
     }
 
+    /// Select a registered decoder output instead of its default.
+    fn output(&self, output: Output) -> Self {
+        Self(self.0.clone().output(output.into()))
+    }
+
     /// Load only the layers `layers`, at their positions in the whole model.
     ///
     /// Raises:

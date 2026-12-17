@@ -33,6 +33,7 @@ __all__ = [
     "minimax_h3",
     "mistral",
     "qwen3",
+    "sampling",
     "vision_language",
 ]
 
@@ -481,6 +482,10 @@ class LoadOptions:
         Raises:
             ValueError: The model list holds no architecture `name`.
             NotImplementedError: The list refuses `name`.
+        """
+    def output(self, output: decoder.Output) -> LoadOptions:
+        r"""
+        Select a registered decoder output instead of its default.
         """
     def layers(self, layers: range) -> LoadOptions:
         r"""

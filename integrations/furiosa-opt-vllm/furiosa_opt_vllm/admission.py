@@ -62,7 +62,7 @@ CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
 
 @final
 class Refused(OptionRefused):
-    framework = "furiosa-opt-vllm"
+    frontend = "furiosa-opt-vllm"
 
 
 @dataclass(frozen=True, slots=True)

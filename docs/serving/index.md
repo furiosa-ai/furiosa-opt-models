@@ -15,12 +15,12 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling, logprobs and logit controls | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> (registered logits roots) | <span class="support support-yes">Supported</span> (sampling and logit controls; no logprob reporting) | [Sampling](#sampling) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Structured outputs | <span class="support support-yes">Supported</span> (registered logits roots) | <span class="support support-yes">Supported</span> (packed grammar masks) | [Sampling](#sampling) |
 | Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Custom logits processors | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
@@ -367,7 +367,7 @@ To make a request's results independent of its batch, serve the model batch inva
     The radix cache stays on: a request whose prefix the cache holds keeps the bits it has without the cache.
 
 Each row's attention is then tiled by its own history alone: a request's tokens, embeddings and hidden rows keep their bits whatever other requests share its steps, wherever its rows lie in a step and however its prompt is chunked.
-Requests stay greedy: sampling, including SGLang's seeded deterministic sampling, and logprobs are [not supported yet](#features-not-supported-yet).
+Requests use a registered logits root when available; token-only checkpoints and speculative verification keep their greedy token-output path. See [Sampling](#sampling).
 
 The fixed tiling is slower where the default one adapts to the step's rows.
 Measured on Qwen3-0.6B and Qwen3-8B, a call takes within 5% of the default time for histories up to 4,096 keys, 10 to 29% longer for rows just past 4,096 or 8,192 keys, which split into one more piece of attention work and a merge, and up to 14% less at 16,384 keys.
@@ -393,6 +393,14 @@ Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `
 - The engine accepts a tensor degree of 1 or a chip count the model is compiled to split over, and a pipeline degree of 1; startup refuses any other with the engine's reason.
 - The commands name checkpoints as examples; [Models](../models/index.md) lists every checkpoint that runs.
 
+## Sampling
+
+Ordinary generation selects a registered single-chip logits root for BF16 Llama, Mistral and Qwen3 models and Qwen3 online-quantized variants. Other checkpoints retain their token output and accept only plain greedy generation. Speculative verification also keeps its existing token-output path.
+
+The engine applies temperature, top-k, top-p, min-p, repetition/presence/frequency penalties, minimum-token stop suppression, logit bias and token constraints in Rust. Frontends keep scheduling and policy selection. The Python bridge copies FP32 logits from device memory before sampling; it does not remove that transfer or claim a speedup over device argmax.
+
+vLLM uses this common sampler for normalized ordinary requests; score reporting, structured outputs and framework-specific processors use its native sampling path. SGLang maps ordinary requests and packed grammar masks to the common sampler, while logprobs, custom processors, beam search and watermarking remain unsupported.
+
 ## Features not supported yet
 
 Asking for a feature that is not supported yet has one of three outcomes:
@@ -403,7 +411,7 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 Why each feature is not served yet:
 
-- **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
+- **SGLang score reporting**: per-token or prompt logprobs, sampling masks, custom logits processors and watermarking remain unsupported.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal inputs**: no served checkpoint answers about images, video or audio; Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but the engine serves no language model of it.

@@ -38,6 +38,8 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     scheduled = scheduler.num_scheduled_tokens
     for req_id in scheduler.finished_req_ids:
         _ = runner.draws.pop(req_id, None)
+        _ = runner.rust_samplers.pop(req_id, None)
+        _ = runner.rust_draws.pop(req_id, None)
         _ = runner.requests.pop(req_id, None)
         _ = runner.selecting.pop(req_id, None)
         _ = runner.input_batch.remove_request(req_id)

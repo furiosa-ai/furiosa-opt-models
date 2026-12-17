@@ -44,8 +44,15 @@ A scheduler step can hold more rows than one call takes, so the plugin splits it
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row the frontend samples from |
 | Prompt logprobs or pooling | `Keep.ALL`: every appended row |
 
-A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `Decoder.forward` and keeps them on the device for the next step.
-Every other step needs scores for the frontend's sampler, which a decoder's calls do not return yet, so the plugins refuse it.
+Token-output roots keep greedy tokens on the device, including speculative verification.
+For ordinary generation, a plugin selects a registered `Output.LOGITS` root when one exists.
+`sampling.sample_hbm_batch` waits for those submissions, copies their FP32 logits to host memory, and applies request-local Rust sampling in one Python/Rust call; it does not sample on the device.
+The optional `vocabulary` excludes padded output columns, and packed masks use LSB-first bytes.
+
+Rust owns temperature, top-k/top-p/min-p, penalties, token bias and masks, and per-request RNG history.
+vLLM keeps its native path for processors and score-reporting contracts outside that normalized subset, and restores sampler snapshots when its scheduler rolls output back.
+SGLang maps its ordinary request settings and grammar masks to the same core; its logprob reporting, custom processors and watermarking remain unsupported.
+Frontends retain scheduling and completion handling.
 The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) and [`device_argmax` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/__init__.py).
 
 ## Keep the cache allocation alive

@@ -165,6 +165,8 @@ pub enum Output {
     Hidden,
     /// Its scores.
     Scores,
+    /// Its full vocabulary logits.
+    Logits,
 }
 
 /// The rows a call returns, their element type erased: `shape` is `[rows]` for one-element rows,

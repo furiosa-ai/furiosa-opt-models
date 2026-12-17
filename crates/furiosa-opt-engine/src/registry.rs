@@ -193,6 +193,9 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
             >(),
             Implementation::catalog::<llama::fp8::ForCausalLM>(),
             Implementation::catalog::<launch::Model<llama::Size<"8B">, form::Affine>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<llama::Size<"8B">, form::Affine>,
+            >(),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -232,9 +235,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Ministral3ForCausalLM", &[]),
     (
         "MistralForCausalLM",
-        &[Implementation::catalog::<
-            launch::Model<llama::Size<"Mistral-7B">, form::Affine>,
-        >()],
+        &[
+            Implementation::catalog::<launch::Model<llama::Size<"Mistral-7B">, form::Affine>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<llama::Size<"Mistral-7B">, form::Affine>,
+            >(),
+        ],
     ),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
@@ -296,13 +302,34 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         "Qwen3ForCausalLM",
         &[
             Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"0.6B">, form::Affine>,
+            >(),
             Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"1.7B">, form::Affine>,
+            >(),
             Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"4B">, form::Affine>,
+            >(),
             Implementation::catalog::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"8B">, form::Affine>,
+            >(),
             Implementation::catalog::<qwen3::fp8::ForCausalLM>(),
             Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"0.6B">, form::ChannelScaled>,
+            >(),
             Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"1.7B">, form::ChannelScaled>,
+            >(),
             Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
+            Implementation::alternate_catalog_output::<
+                launch::LogitsModel<qwen3::Size<"4B">, form::ChannelScaled>,
+            >(),
         ],
     ),
     ("Qwen3ForRewardModel", &[]),
@@ -815,6 +842,8 @@ pub struct Implementation {
     class: Class,
     scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
     adapters: usize,
+    output: Option<crate::decoder::Output>,
+    alternate: bool,
     load: Loader,
 }
 
@@ -855,6 +884,8 @@ impl Model {
 pub trait Listed: Implements + for<'a> Load<&'a Checkpoint> + Sized + 'static {
     /// Adapters a call of the model runs at most: none for a model whose projections take none.
     const ADAPTERS: usize = 0;
+    /// Decoder output; non-decoder implementations expose none.
+    const OUTPUT: Option<crate::decoder::Output> = None;
 
     /// Refuses a load of `part`, which the type does not read.
     fn reads(part: Part) -> Result<(), LoadError>;
@@ -899,6 +930,7 @@ pub trait Pipeline: Implements + 'static {
 /// A decoder reads a whole model and serves requests as an instance of the load's tiling.
 impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed for D {
     const ADAPTERS: usize = <D as Decoder>::ADAPTERS;
+    const OUTPUT: Option<crate::decoder::Output> = Some(<D as Decoder>::OUTPUT);
 
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
@@ -929,6 +961,16 @@ impl Implementation {
         Self::of::<CatalogDecoder<R>>()
     }
 
+    /// Register an explicitly selected output of the same built-in model.
+    pub(crate) const fn alternate_catalog_output<R: crate::decoder::Root>() -> Self
+    where
+        CatalogDecoder<R>: Listed,
+    {
+        let mut implementation = Self::catalog::<R>();
+        implementation.alternate = true;
+        implementation
+    }
+
     /// Register adaptive and fixed variants through that same decoder adapter.
     pub(crate) const fn tiled_catalog<A: crate::decoder::Root, F: crate::decoder::Root>() -> Self
     where
@@ -951,6 +993,8 @@ impl Implementation {
                 A::scope(source)
             },
             adapters: A::ADAPTERS,
+            output: A::OUTPUT,
+            alternate: false,
             load: Loader::Model(|context, source, tiling| match tiling {
                 Tiling::Adaptive => Ok(A::load(context, source)?.served(tiling)),
                 Tiling::Fixed => Ok(F::load(context, source)?.served(tiling)),
@@ -968,6 +1012,8 @@ impl Implementation {
                 P::scope(source)
             },
             adapters: 0,
+            output: None,
+            alternate: false,
             load: Loader::Pipeline {
                 chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
@@ -1049,8 +1095,24 @@ impl Implementation {
         implementations: &'static [Self],
         source: &Checkpoint,
     ) -> Result<&'static Self, LoadError> {
+        Self::choose_output(name, implementations, source, None)
+    }
+
+    /// Select a decoder output without changing default model selection.
+    pub(crate) fn choose_output(
+        name: &str,
+        implementations: &'static [Self],
+        source: &Checkpoint,
+        output: Option<crate::decoder::Output>,
+    ) -> Result<&'static Self, LoadError> {
         let (mut served, mut refused) = (Vec::new(), Vec::new());
         for implementation in implementations {
+            if match output {
+                Some(output) => implementation.output != Some(output),
+                None => implementation.alternate,
+            } {
+                continue;
+            }
             match (implementation.scope)(source) {
                 Ok(_) => served.push(implementation),
                 Err(refusal) => refused.push(refusal),

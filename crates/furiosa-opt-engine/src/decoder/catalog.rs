@@ -56,6 +56,23 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Adapting = P;
 }
 
+/// The causal model writes full vocabulary logits for host-side sampling.
+impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
+    for ForCausalLM<
+        S,
+        launch::Over<S, B, P>,
+        furiosa_opt_models::models::decoder::attention::qwen3::LogitsHead<S, Hbm>,
+        P,
+    >
+{
+    const OUTPUT: Output = Output::Logits;
+
+    type Size = S;
+    type Place = launch::Logits<S>;
+    type Row = m![{ Symbol<<S as Geometry>::Vocabulary> }];
+    type Adapting = P;
+}
+
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {

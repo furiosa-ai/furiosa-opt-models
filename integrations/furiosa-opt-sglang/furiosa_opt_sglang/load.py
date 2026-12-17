@@ -59,6 +59,9 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
+    from furiosa_opt_engine.frontend import prefer_logits
+    from furiosa_opt_sglang.platform import Speculations
+    from sglang.srt.runtime_context import get_server_args
 
     settings, features = get_model(), get_exec().features
     # SGLang's namespace bags and model overrides do not preserve their field types.
@@ -81,6 +84,8 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     tensor = cast("int", get_parallel().tp_size)
     try:
         loads = options(model_config, tensor, dtype, deterministic=deterministic)
+        if model_config.is_generation and Speculations.parse(get_server_args()) is None:
+            loads = prefer_logits(loads, checkpoint.mapped())
         loads.parse(checkpoint.mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None

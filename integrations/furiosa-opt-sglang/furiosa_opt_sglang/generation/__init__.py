@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never, cast, final
 
+import numpy as np
 import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -99,6 +100,8 @@ class Choice:
     result_row: int
     slot: int
     request_id: str
+    sampler: engine.sampling.LogitsSampler | None = None
+    allowed_mask: np.ndarray | None = None
 
 
 @final
@@ -110,6 +113,9 @@ class Sampled(GenerationBatchResult):
         calls: tuple[Output, ...],
         size: int,
         choices: dict[int, Choice],
+        *,
+        logits: bool = False,
+        vocabulary: int | None = None,
     ) -> None:
         # SGLang copies and relays these zeros before it processes the step; the decode rows that
         # follow take the selected token on the device.
@@ -121,27 +127,58 @@ class Sampled(GenerationBatchResult):
         self.size = size
         self.calls = calls
         self.choices = choices
+        self.logits = logits
+        self.vocabulary = vocabulary
 
     def collect(self) -> None:
         """Replace the step's tokens in the result SGLang is about to process, once."""
         if not self.calls:
             return
         ids = torch.zeros(self.size, dtype=torch.int64)
-        submissions: list[engine.decoder.Submission] = []
-        source_indexes: dict[int, int] = {}
-        rows = []
-        choices = []
-        for kept, submission in self.calls:
-            key = id(submission)
-            if key not in source_indexes:
-                source_indexes[key] = len(submissions)
-                submissions.append(submission)
-            for row, (request, _) in enumerate(kept):
-                choices.append(self.choices[request])
-                rows.append((source_indexes[key], row))
-        tokens = engine.decoder.read_tokens(submissions, rows)
-        for choice, token in zip(choices, tokens, strict=True):
-            ids[choice.result_row] = token
+        if self.logits:
+            choices = [self.choices[request] for kept, _ in self.calls for request, _ in kept]
+            samplers = []
+            for choice in choices:
+                if choice.sampler is None:
+                    raise RuntimeError("logits output has no Rust sampler")
+                samplers.append(choice.sampler)
+            allowed = [choice.allowed_mask for choice in choices]
+            masks = None
+            if any(mask is not None for mask in allowed):
+                mask_width = next(mask.size for mask in allowed if mask is not None)
+                masks = np.full((len(allowed), mask_width), 0xFF, dtype=np.uint8)
+                for row, mask in enumerate(allowed):
+                    if mask is not None:
+                        masks[row] = mask
+            submissions = [submission for _, submission in self.calls]
+            sampled, _ = engine.sampling.sample_hbm_batch(
+                samplers,
+                submissions,
+                allowed_token_masks=masks,
+                vocabulary=self.vocabulary,
+            )
+            row = 0
+            for kept, _ in self.calls:
+                for request, _ in kept:
+                    choice = self.choices[request]
+                    ids[choice.result_row] = sampled[row]
+                    row += 1
+        else:
+            submissions: list[engine.decoder.Submission] = []
+            source_indexes: dict[int, int] = {}
+            rows = []
+            choices = []
+            for kept, submission in self.calls:
+                key = id(submission)
+                if key not in source_indexes:
+                    source_indexes[key] = len(submissions)
+                    submissions.append(submission)
+                for row, (request, _) in enumerate(kept):
+                    choices.append(self.choices[request])
+                    rows.append((source_indexes[key], row))
+            tokens = engine.decoder.read_tokens(submissions, rows)
+            for choice, token in zip(choices, tokens, strict=True):
+                ids[choice.result_row] = token
         self.next_token_ids = ids
         self.calls = ()
 
@@ -166,14 +203,41 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     # own, which keeps changing.
     if sampling.penalizer_orchestrator is not None:
         sampling = sampling.copy_for_forward()
-    if device_argmax(model, sampling, logprob=schedule.logprob) is None:
-        raise NotImplementedError(
-            "sampling and scoring read scores the engine's calls do not return"
-        )
+    sampling.update_regex_vocab_mask()
+    loaded = model.core.model
+    if loaded is None:
+        raise RuntimeError(RELEASED)
+    if loaded.output == engine.decoder.Output.TOKENS:
+        if device_argmax(model, sampling, logprob=schedule.logprob) is None:
+            raise NotImplementedError("this model returns tokens only; sampling requires logits")
+        logits = False
+    elif loaded.output == engine.decoder.Output.LOGITS:
+        if (
+            schedule.logprob
+            or sampling.has_custom_logit_processor
+            or sampling.has_watermark_candidates
+        ):
+            raise NotImplementedError(
+                "SGLang logprobs, custom processors and watermarking are not served"
+            )
+        logits = True
+    else:
+        raise NotImplementedError(f"generation cannot sample {loaded.output}")
     selected = runner.selected
     slots = integers(batch.req_pool_indices)
+    grammar_masks = (
+        grammar_token_masks(sampling, len(batch.reqs), model.core.vocabulary)
+        if logits
+        else [None] * len(batch.reqs)
+    )
     choices = {
-        i: Choice(i, slot, str(request.rid))
+        i: Choice(
+            i,
+            slot,
+            str(request.rid),
+            rust_sampler(runner, request, slot) if logits else None,
+            grammar_masks[i],
+        )
         for i, (request, slot) in enumerate(zip(batch.reqs, slots, strict=True))
     }
     # A decoding request's one row is the token its last step selected.
@@ -189,13 +253,81 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
         runner, batch, schedule.inputs, keep_all_rows=schedule.logprob, feed=feed
     )
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
-    # Keep tokens available before SGLang processes this result in its overlap loop.
-    for kept, tokens in calls:
-        for row, (i, _) in enumerate(kept):
-            choice = choices[i]
-            selected[choice.slot] = Token(choice.request_id, tokens, row)
-    result = Sampled(calls, len(slots), choices)
+    if not logits:
+        # Keep device-selected tokens available before SGLang processes the result.
+        for kept, tokens in calls:
+            for row, (i, _) in enumerate(kept):
+                choice = choices[i]
+                selected[choice.slot] = Token(choice.request_id, tokens, row)
+    else:
+        # A host-selected token must be uploaded by SGLang's next scheduled request.
+        for slot in slots:
+            selected.pop(slot, None)
+    result = Sampled(calls, len(slots), choices, logits=logits, vocabulary=model.core.vocabulary)
     issued.append(result)
+    return result
+
+
+def rust_sampler(runner: Runner, request: Req, slot: int) -> engine.sampling.LogitsSampler:
+    """Reuse the engine's per-request sampler, mapping SGLang's sampling fields once per request."""
+    import furiosa_opt_engine as engine
+
+    request_id = request.rid
+    previous = runner.samplers.get(slot)
+    if previous is not None and previous[0] == request_id:
+        return previous[1]
+    params = request.sampling_params
+    top_k = int(params.top_k)
+    min_p = float(params.min_p)
+    seed = params.sampling_seed
+    temperature = float(params.temperature)
+    if top_k == 1:
+        # SGLang normalizes temperature zero to temperature one and top_k one.
+        temperature = 0.0
+    stop_ids = set(params.stop_token_ids or ()) | set(request.eos_token_ids or ())
+    stop_ids.update(request.tokenizer.additional_stop_token_ids or ())
+    if request.tokenizer.eos_token_id is not None:
+        stop_ids.add(request.tokenizer.eos_token_id)
+    sampler = engine.sampling.LogitsSampler(
+        request_id,
+        0,
+        [int(token) for token in request.origin_input_ids],
+        [int(token) for token in request.output_ids],
+        seed=None if seed is None else int(seed) % (1 << 64),
+        min_tokens=int(params.min_new_tokens),
+        temperature=temperature,
+        top_p=float(params.top_p),
+        top_k=top_k if top_k > 0 else None,
+        min_p=min_p if min_p > 0.0 else None,
+        stop_token_ids=sorted(int(token) for token in stop_ids),
+        repetition_penalty=float(params.repetition_penalty),
+        presence_penalty=float(params.presence_penalty),
+        frequency_penalty=float(params.frequency_penalty),
+        logit_bias=params.logit_bias or {},
+    )
+    runner.samplers[slot] = (request_id, sampler)
+    return sampler
+
+
+def grammar_token_masks(
+    sampling: SamplingBatchInfo, rows: int, vocabulary: int
+) -> list[np.ndarray | None]:
+    """Copy constrained SGLang grammar rows to host memory in one device transfer."""
+    grammars = sampling.grammars
+    mask = sampling.grammar_mask
+    if grammars is not None and len(grammars) != rows:
+        raise RuntimeError("SGLang grammar rows do not match the scheduled batch")
+    if not grammars or not any(grammar is not None for grammar in grammars):
+        return [None] * rows
+    if mask is None:
+        raise RuntimeError("SGLang did not prepare the grammar mask for a scheduled request")
+    constrained_rows = [row for row, grammar in enumerate(grammars) if grammar is not None]
+    words = mask.vocab_mask[constrained_rows].detach().cpu().numpy()
+    byte_count = (vocabulary + 7) // 8
+    result: list[np.ndarray | None] = [None] * rows
+    for offset, row in enumerate(constrained_rows):
+        packed = words[offset].reshape(-1).view(np.uint8)[:byte_count]
+        result[row] = np.ascontiguousarray(packed)
     return result
 
 

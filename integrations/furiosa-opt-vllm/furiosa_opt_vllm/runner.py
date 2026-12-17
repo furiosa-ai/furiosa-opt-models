@@ -79,12 +79,20 @@ class Argmax:
 
 
 @dataclass(frozen=True, slots=True)
+class DeviceLogit:
+    """One vocabulary row retained until the frontend selects its sampling policy."""
+
+    submission: engine.decoder.Submission
+    row: int
+
+
+@dataclass(frozen=True, slots=True)
 class Logits:
     """The vocabulary scores `[vocab]` of each completed request's sampled rows, in position
     order: one row, and one more per scheduled draft; held on the device until framework policy
     needs host scores."""
 
-    values: Mapping[str, list[torch.Tensor]]
+    values: Mapping[str, list[torch.Tensor | DeviceLogit]]
 
 
 class Runner(SubmissionTracker[engine.decoder.Submission]):
@@ -105,6 +113,8 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
         self.draws: dict[str, dict[int, torch.Tensor]] = {}
+        self.rust_samplers: dict[str, engine.sampling.LogitsSampler] = {}
+        self.rust_draws: dict[str, dict[int, engine.sampling.LogitsSamplerSnapshot]] = {}
         self.pending: tuple[SchedulerOutput, Argmax | Logits] | None = None
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
@@ -131,6 +141,21 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
         if count < len(request.output_token_ids) and request.generator is not None:
             if (state := states.get(count)) is not None:
                 _ = request.generator.set_state(state)
+        rust_states = self.rust_draws.get(request.req_id, {})
+        if (
+            count < len(request.output_token_ids)
+            and (snapshot := rust_states.get(count)) is not None
+        ):
+            self.rust_samplers[request.req_id] = snapshot.restore(
+                list(request.output_token_ids[:count])
+            )
+        rust_remaining = {
+            position: state for position, state in rust_states.items() if position >= count
+        }
+        if rust_remaining:
+            self.rust_draws[request.req_id] = rust_remaining
+        else:
+            self.rust_draws.pop(request.req_id, None)
         remaining = {position: state for position, state in states.items() if position >= count}
         if remaining:
             self.draws[request.req_id] = remaining
