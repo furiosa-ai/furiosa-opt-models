@@ -540,7 +540,7 @@ def test_cached_logits_diagnostics_reuse_the_existing_cache(
             del use_cache, logits_to_keep
             self.calls.append(input_ids[0].tolist())
             keys = input_ids[:, None, :, None].bfloat16()
-            if past_key_values is not None:
+            if isinstance(past_key_values, SimpleNamespace):
                 keys = torch.cat((past_key_values.layers[0].keys, keys), dim=2)
             state = SimpleNamespace(layers=[SimpleNamespace(keys=keys, values=-keys)])
             return Step(torch.tensor([[[keys.sum().item()]]]), state)
