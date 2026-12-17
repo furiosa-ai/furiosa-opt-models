@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 490" width="780" height="490" role="img" aria-labelledby="t d">
+  <title id="t">furiosa-opt-scheduler dual-loop CEGIS architecture</title>
+  <desc id="d">Top band, Inner Loop (automatic): Quote extracts a Schedule IR (JSON), Schedule + Certify searches with CP-SAT and issues a Certified proof, and Unquote emits the Rust forward&lt;S&gt; schedule. Middle band, Compile and Run: Eval takes forward&lt;S&gt; through vISA IR and RL IR to the RNGD Device. Bottom band, Outer Loop: Refine collects all three stages, feeds automatic parameter fits back to Schedule + Certify on the solid right rail, and routes gaps to Structural Fix, which edits back to Quote on the dashed left rail.</desc>
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#a3a3a3"/>
+    </marker>
+    <marker id="arr-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8d8d8d"/>
+    </marker>
+    <style>
+      .sec { font: 600 12px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #a3a3a3; }
+      .ttl { font: 600 14px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #f5f5f5; }
+      .code { font: 600 13px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; fill: #f5f5f5; }
+      .sub { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #a8a8a8; }
+      .ttl-inv { font: 600 14px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #f5f5f5; }
+      .sub-inv { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #d4d4d4; }
+      .pill { font: 600 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #f5f5f5; }
+      .chip { font: 500 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #f5f5f5; }
+      .edge { font: 500 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #b8b8b8; }
+      .edge-soft { font: 500 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #9a9a9a; }
+    </style>
+  </defs>
+
+  <!-- Inner loop -->
+  <rect x="60" y="40" width="660" height="114" rx="8" fill="#1b1b1b" stroke="#343434" stroke-width="1.25"/>
+  <text x="76" y="64" class="sec">Inner Loop · Automatic</text>
+  <rect x="76" y="78" width="164" height="60" rx="6" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.25"/>
+  <text x="158.0" y="104" text-anchor="middle" class="ttl">Quote</text>
+  <text x="158.0" y="122" text-anchor="middle" class="sub">Schedule IR (JSON)</text>
+  <rect x="308" y="78" width="164" height="60" rx="6" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.25"/>
+  <text x="390.0" y="104" text-anchor="middle" class="ttl">Schedule + Certify</text>
+  <text x="390.0" y="122" text-anchor="middle" class="sub">CP-SAT · Certified proof</text>
+  <rect x="540" y="78" width="164" height="60" rx="6" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.25"/>
+  <text x="622.0" y="104" text-anchor="middle" class="code">forward&lt;S&gt;</text>
+  <text x="622.0" y="122" text-anchor="middle" class="sub">Rust schedule</text>
+  <path d="M 244 108.0 H 304" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <path d="M 476 108.0 H 536" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <text x="506.0" y="100.0" text-anchor="middle" class="edge">Unquote</text>
+
+  <!-- Compile and run -->
+  <rect x="60" y="198" width="660" height="114" rx="8" fill="#232323" stroke="#343434" stroke-width="1.25"/>
+  <text x="76" y="222" class="sec">Compile &amp; Run</text>
+  <rect x="76" y="236" width="164" height="60" rx="6" fill="#474747" stroke="#8f8f8f" stroke-width="1.25"/>
+  <text x="158.0" y="262" text-anchor="middle" class="ttl-inv">RNGD Device</text>
+  <text x="158.0" y="280" text-anchor="middle" class="sub-inv">measure · trace</text>
+  <rect x="308" y="236" width="164" height="60" rx="6" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.25"/>
+  <text x="390.0" y="262" text-anchor="middle" class="ttl">RL IR</text>
+  <text x="390.0" y="280" text-anchor="middle" class="sub">furiosa-opt compile</text>
+  <rect x="540" y="236" width="164" height="60" rx="6" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.25"/>
+  <text x="622.0" y="262" text-anchor="middle" class="ttl">vISA IR</text>
+  <text x="622.0" y="280" text-anchor="middle" class="sub">ops/ leaf expansion</text>
+  <path d="M 536 266.0 H 476" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <path d="M 304 266.0 H 244" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <path d="M 622.0 142 V 166.0" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 622.0 186.0 V 232" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <text x="622.0" y="180.0" text-anchor="middle" class="edge">Eval</text>
+
+  <!-- Outer loop -->
+  <rect x="60" y="356" width="660" height="114" rx="8" fill="#1b1b1b" stroke="#343434" stroke-width="1.25"/>
+  <text x="76" y="380" class="sec">Outer Loop · Refine &amp; CEGIS</text>
+  <rect x="76" y="394" width="280" height="60" rx="6" fill="#2b2b2b" stroke="#7d7d7d" stroke-width="1.25" stroke-dasharray="4 3"/>
+  <text x="216.0" y="420" text-anchor="middle" class="ttl">Structural Fix</text>
+  <text x="216.0" y="438" text-anchor="middle" class="sub">machine · compiler · ops/ · search</text>
+  <rect x="424" y="394" width="280" height="60" rx="6" fill="#2b2b2b" stroke="#4a4a4a" stroke-width="1.25"/>
+  <text x="564.0" y="420" text-anchor="middle" class="ttl">Refine</text>
+  <text x="564.0" y="438" text-anchor="middle" class="sub">diff · fit · classify</text>
+  <path d="M 420 424.0 H 360" fill="none" stroke="#8d8d8d" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arr-soft)"/>
+  <text x="390.0" y="416.0" text-anchor="middle" class="edge-soft">gap</text>
+
+  <!-- Collector bus -->
+  <path d="M 158.0 300 V 328.0 Q 158.0 334.0 164.0 334.0 H 616.0 Q 622.0 334.0 622.0 328.0 V 300" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 390.0 300 V 334.0" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 564.0 334.0 V 390" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <circle cx="390.0" cy="334.0" r="2.5" fill="#a3a3a3"/>
+  <circle cx="564.0" cy="334.0" r="2.5" fill="#a3a3a3"/>
+
+  <!-- Right rail (solid): Refine -> Schedule + Certify -->
+  <path d="M 708 424.0 H 742 Q 748 424.0 748 418.0 V 265.0" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 748 245.0 V 26 Q 748 20 742 20 H 396.0 Q 390.0 20 390.0 26 V 74" fill="none" stroke="#a3a3a3" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arr)"/>
+  <text x="748" y="259.0" text-anchor="middle" class="edge">fit</text>
+
+  <!-- Left rail (dashed): Structural Fix -> Quote -->
+  <path d="M 72 424.0 H 38 Q 32 424.0 32 418.0 V 265.0" fill="none" stroke="#8d8d8d" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4"/>
+  <path d="M 32 245.0 V 114.0 Q 32 108.0 38 108.0 H 72" fill="none" stroke="#8d8d8d" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="5 4" marker-end="url(#arr-soft)"/>
+  <text x="32" y="259.0" text-anchor="middle" class="edge-soft">edit</text>
+</svg>
