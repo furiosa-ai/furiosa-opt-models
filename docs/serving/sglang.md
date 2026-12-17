@@ -1,7 +1,7 @@
 # SGLang options
 
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md#return-the-rows-the-frontend-needs) explains which steps take their tokens from the device.
 
 ## Options
 

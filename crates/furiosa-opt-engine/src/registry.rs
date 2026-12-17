@@ -1363,10 +1363,12 @@ mod tests {
         }
     }
 
-    /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type
-    /// under fixed tiling.
     #[test]
     fn refuses_missing_output_only_after_the_default_checkpoint_is_valid() {
+        let empty = tempfile::tempdir().unwrap();
+        let source = |size: &str| {
+            Checkpoint::new(empty.path(), Some(serde_json::json!({ "size": size }))).unwrap()
+        };
         assert!(matches!(
             Implementation::choose_output("Causal", SIZES, &source("small"), Some(Output::Logits)),
             Err(LoadError::Unsupported { name, .. }) if name == "output"
@@ -1382,6 +1384,8 @@ mod tests {
         ));
     }
 
+    /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type
+    /// under fixed tiling.
     #[test]
     fn loads_by_tiling() {
         let empty = tempfile::tempdir().unwrap();
