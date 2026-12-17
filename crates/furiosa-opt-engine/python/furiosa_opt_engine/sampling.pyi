@@ -60,6 +60,21 @@ class LogitsSamplerSnapshot:
         Restore this RNG point with generated tokens retained by the frontend.
         """
 
+@typing.overload
+def observe_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    tokens: typing.Sequence[builtins.int],
+    *,
+    snapshots: typing.Literal[True],
+) -> builtins.list[LogitsSamplerSnapshot]: ...
+@typing.overload
+def observe_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    tokens: typing.Sequence[builtins.int],
+    *,
+    snapshots: typing.Literal[False] = False,
+) -> None: ...
+@typing.overload
 def observe_batch(
     samplers: typing.Sequence[LogitsSampler],
     tokens: typing.Sequence[builtins.int],
@@ -67,9 +82,29 @@ def observe_batch(
     snapshots: builtins.bool = False,
 ) -> builtins.list[LogitsSamplerSnapshot] | None:
     r"""
-    Observe framework-selected tokens without exposing native RNG or penalty-history internals.
+    Advance each sampler by one externally emitted token and record that actual token in its history.
+    Random samplers advance one RNG draw per token; greedy samplers only update token history.
+    Requested snapshots are captured immediately before each token. Duplicate sampler objects are
+    processed sequentially, so later snapshots include earlier tokens from the same invocation.
     """
 
+@typing.overload
+def sample_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    logits: typing.Sequence[numpy.typing.NDArray[numpy.float32]],
+    *,
+    allowed_token_masks: numpy.typing.NDArray[numpy.uint8] | None = None,
+    snapshots: typing.Literal[True],
+) -> tuple[builtins.list[builtins.int], builtins.list[LogitsSamplerSnapshot]]: ...
+@typing.overload
+def sample_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    logits: typing.Sequence[numpy.typing.NDArray[numpy.float32]],
+    *,
+    allowed_token_masks: numpy.typing.NDArray[numpy.uint8] | None = None,
+    snapshots: typing.Literal[False] = False,
+) -> tuple[builtins.list[builtins.int], None]: ...
+@typing.overload
 def sample_batch(
     samplers: typing.Sequence[LogitsSampler],
     logits: typing.Sequence[numpy.typing.NDArray[numpy.float32]],
@@ -78,9 +113,33 @@ def sample_batch(
     snapshots: builtins.bool = False,
 ) -> tuple[builtins.list[builtins.int], builtins.list[LogitsSamplerSnapshot] | None]:
     r"""
-    Sample selected rows with per-request Rust state in one Python/Rust call.
+    Sample one contiguous FP32 logit row per sampler, mutating its RNG and token history.
+    Rows must have equal nonzero width; optional LSB-first masks have one ceil(width/8) row each.
+    Requested snapshots capture every sampler before sampling. Samplers are then processed in order;
+    repeated sampler objects consume consecutive draws, but their returned snapshots are all pre-batch.
     """
 
+@typing.overload
+def sample_hbm_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    submissions: typing.Sequence[decoder.Submission],
+    *,
+    rows: typing.Sequence[tuple[builtins.int, builtins.int]] | None = None,
+    vocabulary: builtins.int | None = None,
+    allowed_token_masks: numpy.typing.NDArray[numpy.uint8] | None = None,
+    snapshots: typing.Literal[True],
+) -> tuple[builtins.list[builtins.int], builtins.list[LogitsSamplerSnapshot]]: ...
+@typing.overload
+def sample_hbm_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    submissions: typing.Sequence[decoder.Submission],
+    *,
+    rows: typing.Sequence[tuple[builtins.int, builtins.int]] | None = None,
+    vocabulary: builtins.int | None = None,
+    allowed_token_masks: numpy.typing.NDArray[numpy.uint8] | None = None,
+    snapshots: typing.Literal[False] = False,
+) -> tuple[builtins.list[builtins.int], None]: ...
+@typing.overload
 def sample_hbm_batch(
     samplers: typing.Sequence[LogitsSampler],
     submissions: typing.Sequence[decoder.Submission],
@@ -91,5 +150,7 @@ def sample_hbm_batch(
     snapshots: builtins.bool = False,
 ) -> tuple[builtins.list[builtins.int], builtins.list[LogitsSamplerSnapshot] | None]:
     r"""
-    Copy selected decoder outputs to host memory and sample their rows in one Rust call.
+    Copy FP32 decoder outputs to host memory and sample selected rows, mutating RNG and history.
+    Row pairs map sampler order to submission indexes and rows; widths and optional masks must agree.
+    Requested snapshots are pre-batch; repeated sampler objects then consume consecutive draws.
     """

@@ -21,6 +21,8 @@ from vllm.v1.watermarking import create_watermarker
 from vllm.v1.watermarking.watermarker import RandomSampler
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+import furiosa_opt_engine as engine
+from furiosa_opt_vllm import generation
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.generation import draw, greedy, report, sample
@@ -299,34 +301,8 @@ def test_reports_support(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert output.sampling_masks.to_nested_list() == [[5, 6, 7], []]
 
 
-@pytest.mark.parametrize("framework_only", [False, True], ids=["mixed", "eligibility-return"])
-@pytest.mark.parametrize("random", [False, True], ids=["penalty-history", "rng-stream"])
-def test_native_sampling_survives_mixed_and_framework_only_steps(
-    monkeypatch: pytest.MonkeyPatch, framework_only: bool, random: bool
-) -> None:
-    """Native state advances across a mixed or externally sampled step and remains rollbackable."""
-    import furiosa_opt_engine as engine
-
-    params = SamplingParams(
-        temperature=1.0 if random else 0.0, seed=37, frequency_penalty=0.0 if random else 1.0
-    )
-    request = admitted("native", [7], params)
-    other = admitted("scored", [7], SamplingParams(temperature=0, logprobs=1))
-    logits = np.array(
-        [3.0, 2.0, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf], dtype=np.float32
-    )
-    source = object()
-    monkeypatch.setattr(
-        engine.decoder, "read_outputs", lambda sources: [logits[None] for _ in sources]
-    )
-
-    def hbm(samplers, _submissions, **options):
-        return engine.sampling.sample_batch(
-            samplers, [logits], snapshots=options.get("snapshots", False)
-        )
-
-    monkeypatch.setattr(engine.sampling, "sample_hbm_batch", hbm)
-    runner = SimpleNamespace(
+def _routing_runner(requests):
+    return SimpleNamespace(
         selection=Sampling(Sampler()),
         pooler=None,
         vllm_config=SimpleNamespace(
@@ -334,37 +310,166 @@ def test_native_sampling_survives_mixed_and_framework_only_steps(
                 get_vocab_size=lambda: 8, return_sampling_mask=False, logits_processors=None
             )
         ),
-        requests={request.req_id: request, other.req_id: other},
+        requests={request.req_id: request for request in requests},
         draws={},
         rust_samplers={},
         rust_draws={},
-        input_batch=None,
-    )
-    reference = engine.sampling.LogitsSampler(
-        "native",
-        0,
-        [7],
-        seed=37,
-        temperature=params.temperature,
-        frequency_penalty=params.frequency_penalty,
+        input_batch=batch(requests),
     )
 
-    def reference_draw(sampler):
+
+def _device_readback(monkeypatch, sources):
+    monkeypatch.setattr(
+        engine.decoder,
+        "read_outputs",
+        lambda submissions: [sources[submission] for submission in submissions],
+    )
+
+    def sample_hbm(samplers, submissions, *, rows=None, snapshots=False, **_options):
+        selected = (
+            rows
+            if rows is not None
+            else [
+                (index, row)
+                for index, submission in enumerate(submissions)
+                for row in range(len(sources[submission]))
+            ]
+        )
+        logits = [sources[submissions[index]][row] for index, row in selected]
+        return engine.sampling.sample_batch(samplers, logits, snapshots=snapshots)
+
+    monkeypatch.setattr(engine.sampling, "sample_hbm_batch", sample_hbm)
+
+
+@pytest.mark.parametrize("mixed", [False, True], ids=["host", "mixed"])
+def test_grammar_forbids_unique_max_on_host_and_mixed_routes(monkeypatch, mixed):
+    constrained = admitted("grammar", [7], SamplingParams(temperature=0))
+    ordinary = admitted("ordinary", [7], SamplingParams(temperature=0))
+    runner = _routing_runner([ordinary, constrained] if mixed else [constrained])
+    runner.rust_samplers["grammar"] = engine.sampling.LogitsSampler("grammar", 0, [7])
+    forbidden, allowed = 1, 3
+    logits = np.full(8, -np.inf, dtype=np.float32)
+    logits[forbidden], logits[allowed] = 100.0, 1.0
+    source = object()
+    other = np.full(8, -np.inf, dtype=np.float32)
+    other[6] = 10.0
+    _device_readback(monkeypatch, {source: other[None]})
+
+    def grammar_mask(_scheduler, grammar, view, values):
+        for req_id in grammar.structured_output_request_ids:
+            if req_id in view.req_ids:
+                row = view.req_ids.index(req_id)
+                values[row, torch.arange(8) != allowed] = -math.inf
+
+    monkeypatch.setattr(generation, "apply_grammar_bitmask", grammar_mask)
+    values = {"grammar": [torch.from_numpy(logits)]}
+    if mixed:
+        values["ordinary"] = [DeviceLogit(source, 0)]
+    grammar = SimpleNamespace(
+        structured_output_request_ids=["grammar"],
+        grammar_bitmask=np.array([[1 << allowed]], dtype=np.int32),
+    )
+    emitted, _, _ = draw(runner, values, SchedulerOutput.make_empty(), grammar)
+    assert emitted["grammar"] == [allowed]
+    if mixed:
+        assert emitted["ordinary"] == [6]
+
+
+def test_mixed_routing_maps_distinct_host_device_rows_and_histories(monkeypatch):
+    requests = [
+        admitted(name, [7], SamplingParams(temperature=0, frequency_penalty=1))
+        for name in ["a", "c"]
+    ]
+    a, c = requests
+    scored = admitted("scored", [7], SamplingParams(temperature=0, logprobs=1))
+    runner = _routing_runner([c, scored, a])
+    runner.rust_samplers["c"] = engine.sampling.LogitsSampler("c", 0, [7], frequency_penalty=1)
+    source = object()
+    a_values = np.full(8, -np.inf, dtype=np.float32)
+    a_values[6] = 10
+    c_values = np.full(8, -np.inf, dtype=np.float32)
+    c_values[4] = 10
+    scored_values = np.full(8, -np.inf, dtype=np.float32)
+    scored_values[2] = 10
+    sources = {source: np.stack([scored_values, a_values])}
+    _device_readback(monkeypatch, sources)
+    forward = runner.selection.sampler.forward
+    framework_rows = []
+
+    def fallback(values, metadata):
+        framework_rows.append((values.shape[0], int(values.argmax(1)[0])))
+        return forward(values, metadata)
+
+    monkeypatch.setattr(runner.selection.sampler, "forward", fallback)
+    values = {
+        "a": [DeviceLogit(source, 1)],
+        "c": [torch.from_numpy(c_values)],
+        "scored": [DeviceLogit(source, 0)],
+    }
+    emitted, logprobs, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+    assert list(emitted) == ["c", "scored", "a"]
+    assert emitted == {"c": [4], "scored": [2], "a": [6]}
+    assert logprobs is not None and int(logprobs.logprob_token_ids[1, 0]) == 2
+    for request in [a, c, scored]:
+        request.output_token_ids.extend(emitted[request.req_id])
+    a_values[6], a_values[5] = 2, 1.5
+    c_values[4], c_values[3] = 2, 1.5
+    sources[source] = np.stack([scored_values, a_values])
+    runner.input_batch = batch([a, c, scored])
+    emitted, logprobs, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+    assert emitted == {"a": [5], "c": [3], "scored": [2]}
+    assert logprobs is not None and int(logprobs.logprob_token_ids[2, 0]) == 2
+    assert framework_rows == [(1, 2), (1, 2)]
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["penalty", "rng-with-penalty"])
+def test_external_token_and_later_rollback_preserve_actual_prefix_and_rng(monkeypatch, temperature):
+    params = SamplingParams(temperature=temperature, seed=37, frequency_penalty=1)
+    request = admitted("native", [7], params)
+    runner = _routing_runner([request])
+    source = object()
+    certain_one = np.full(8, -np.inf, dtype=np.float32)
+    certain_one[1] = 100
+    sources = {source: certain_one[None]}
+    _device_readback(monkeypatch, sources)
+    values = {"native": [DeviceLogit(source, 0)]}
+    reference = engine.sampling.LogitsSampler(
+        "native", 0, [7], seed=37, temperature=temperature, frequency_penalty=1
+    )
+
+    def token(sampler, logits):
         return engine.sampling.sample_batch([sampler], [logits])[0][0]
 
-    first, second, third = [reference_draw(reference) for _ in range(3)]
-    emitted = []
-    for step in range(3):
-        params.logprobs = 1 if framework_only and step == 1 else None
-        scheduled = [request, other] if step == 1 else [request]
-        runner.input_batch = batch(scheduled)
-        values = {current.req_id: [DeviceLogit(source, 0)] for current in scheduled}
-        result, _, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
-        emitted.append(result["native"][0])
-        request.output_token_ids.extend(result["native"])
-    assert emitted[0] == first
-    assert emitted[2] == third
-    if not random:
-        assert emitted == [0, 0, 1]
-    restored = runner.rust_draws["native"][1].restore([first])
-    assert reference_draw(restored) == second
+    assert token(reference, certain_one) == 1
+    emitted, _, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+    assert emitted["native"] == [1]
+    request.output_token_ids.extend(emitted["native"])
+    params.trace_decode_token_ids = [1, 0]
+    runner.input_batch = batch([request])
+    assert token(reference, certain_one) == 1
+    emitted, _, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+    assert emitted["native"] == [0]
+    request.output_token_ids.extend(emitted["native"])
+    actual_prefix = list(request.output_token_ids)
+    expected = reference.snapshot().restore(actual_prefix)
+    params.trace_decode_token_ids = None
+    runner.input_batch = batch([request])
+    first = np.full(8, -np.inf, dtype=np.float32)
+    first[:2] = [0.0, 0.5]
+    sources[source] = first[None]
+    emitted, _, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+    restored = runner.rust_draws["native"][2].restore(actual_prefix)
+    continuation = [emitted["native"][0]]
+    expected_tokens = [token(expected, first)]
+    assert token(restored, first) == continuation[0]
+    for logits in [
+        np.array([0.3, 0.0, 0.8, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf], dtype=np.float32),
+        np.zeros(8, dtype=np.float32),
+    ]:
+        actual = token(runner.rust_samplers["native"], logits)
+        assert token(restored, logits) == actual
+        continuation.append(actual)
+        expected_tokens.append(token(expected, logits))
+    assert continuation == expected_tokens
+    if temperature == 0:
+        assert continuation[0] == 1

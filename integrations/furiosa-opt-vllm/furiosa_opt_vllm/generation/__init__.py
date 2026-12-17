@@ -7,13 +7,20 @@ draft acceptance runs on the host.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, assert_never, final
 
+import numpy as np
 import torch
 from typing_extensions import override
 from vllm.sampling_params import SamplingType
-from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
+from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
+    LogprobsLists,
+    LogprobsTensors,
+    ModelRunnerOutput,
+)
 from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
@@ -26,7 +33,8 @@ from furiosa_opt_vllm.selection import Sampling, Speculation
 if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
+    from vllm.v1.outputs import KVConnectorOutput, SamplingMaskLists
+    from vllm.v1.sample.metadata import SamplingMetadata
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
     import furiosa_opt_engine as engine
@@ -231,6 +239,96 @@ def sample(
     return output
 
 
+def _native_eligible(
+    runner: Runner,
+    req_id: str,
+    rows: list[torch.Tensor | DeviceLogit] | None,
+    constrained: set[str],
+) -> bool:
+    if req_id in constrained or not rows or len(rows) != 1:
+        return False
+    request = runner.requests[req_id]
+    return (
+        (isinstance(rows[0], DeviceLogit) or req_id in runner.rust_samplers)
+        and rust_sampleable(request.sampling_params)
+        and request.prompt_token_ids is not None
+        and request.prompt_embeds is None
+        and not request.mm_features
+    )
+
+
+def _fallback_metadata(
+    metadata: SamplingMetadata, rows: list[int], requests: list[CachedRequestState]
+) -> SamplingMetadata:
+    """Project row-local metadata after routing excludes stateful processors and active budgets."""
+    positions = {old: new for new, old in enumerate(rows)}
+
+    def tensor(value):
+        return value[rows] if value is not None else None
+
+    def mapping(value):
+        return (
+            {positions[row]: item for row, item in value.items() if row in positions}
+            if value is not None
+            else None
+        )
+
+    greedy = [
+        request.sampling_params is not None
+        and request.sampling_params.sampling_type == SamplingType.GREEDY
+        for request in requests
+    ]
+    random = [
+        request.sampling_params is not None
+        and request.sampling_params.sampling_type != SamplingType.GREEDY
+        for request in requests
+    ]
+    frequency = tensor(metadata.frequency_penalties)
+    presence = tensor(metadata.presence_penalties)
+    repetition = tensor(metadata.repetition_penalties)
+    no_penalties = metadata.no_penalties or bool(
+        torch.all(frequency == 0) & torch.all(presence == 0) & torch.all(repetition == 1)
+    )
+    return replace(
+        metadata,
+        all_greedy=all(greedy),
+        all_random=all(random),
+        no_penalties=no_penalties,
+        temperature=tensor(metadata.temperature),
+        top_p=tensor(metadata.top_p),
+        top_k=tensor(metadata.top_k),
+        generators=mapping(metadata.generators),
+        prompt_token_ids=tensor(metadata.prompt_token_ids),
+        frequency_penalties=frequency,
+        presence_penalties=presence,
+        repetition_penalties=repetition,
+        output_token_ids=[metadata.output_token_ids[row] for row in rows],
+        allowed_token_ids_mask=tensor(metadata.allowed_token_ids_mask),
+        bad_words_token_ids=mapping(metadata.bad_words_token_ids),
+        logprob_token_ids=mapping(metadata.logprob_token_ids),
+        spec_token_ids=[metadata.spec_token_ids[row] for row in rows]
+        if metadata.spec_token_ids is not None
+        else None,
+    )
+
+
+def _scatter_logprobs(logprobs: LogprobsLists, rows: list[int], count: int) -> LogprobsLists:
+    """Restore one-row fallback logprobs to the framework's full request order."""
+
+    def scatter(values):
+        if not values.size:
+            return values
+        output = np.zeros((count, *values.shape[1:]), dtype=values.dtype)
+        output[rows] = values
+        return output
+
+    return LogprobsLists(
+        scatter(logprobs.logprob_token_ids),
+        scatter(logprobs.logprobs),
+        scatter(logprobs.sampled_token_ranks),
+    )
+
+
 def draw(
     runner: Runner,
     values: Mapping[str, list[torch.Tensor | DeviceLogit]],
@@ -250,24 +348,23 @@ def draw(
             position = len(runner.requests[ids[i]].output_token_ids)
             runner.draws.setdefault(ids[i], {})[position] = state
 
+    constrained = set(grammar_output.structured_output_request_ids) if grammar_output else set()
+    metadata = runner.input_batch.sampling_metadata
+    holder = metadata.thinking_budget_state_holder
     shared_sampling = (
         isinstance(runner.selection, Sampling)
         and runner.pooler is None
         and runner.selection.watermark is None
         and not runner.vllm_config.model_config.return_sampling_mask
         and not getattr(runner.vllm_config.model_config, "logits_processors", None)
+        and not metadata.logitsprocs.argmax_invariant
+        and not metadata.logitsprocs.non_argmax_invariant
+        and (holder is None or not holder.has_tracked_requests())
     )
     native_ids = [
         req_id
         for req_id in ids
-        if shared_sampling
-        and (rows := values.get(req_id))
-        and len(rows) == 1
-        and (isinstance(rows[0], DeviceLogit) or req_id in runner.rust_samplers)
-        and rust_sampleable((request := runner.requests[req_id]).sampling_params)
-        and request.prompt_token_ids is not None
-        and request.prompt_embeds is None
-        and not request.mm_features
+        if shared_sampling and _native_eligible(runner, req_id, values.get(req_id), constrained)
     ]
     device_rows = len(native_ids) == len(values) and all(
         isinstance(values[req_id][0], DeviceLogit) for req_id in native_ids
@@ -295,7 +392,6 @@ def draw(
             vocabulary=vocab,
             snapshots=True,
         )
-        assert snapshots is not None
         sampled = remember_native(runner, native_ids, native, snapshots)
         for req_id in native_ids:
             index = runner.input_batch.req_id_to_index[req_id]
@@ -329,45 +425,64 @@ def draw(
                 materialized.append(row)
         host_values[req_id] = materialized
     values = host_values
-    # The sampler draws for every batch row: a request without sampled rows takes a zero row,
-    # made only for it.
-    scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
-    logits = torch.stack([row for rows in scores for row in rows])
-    if grammar_output is not None:
-        apply_grammar_bitmask(scheduler, grammar_output, runner.input_batch, logits)
-    # Preserve each seeded request's random stream when the sampler draws for idle rows.
-    match runner.selection:
-        case Sampling() as sampling:
-            replay = Replay.of(
-                [runner.requests[req_id] for req_id in ids],
-                {row for row, req_id in enumerate(ids) if req_id in values},
-                runner.vllm_config.model_config.return_sampling_mask,
+    fallback_rows = [row for row, req_id in enumerate(ids) if req_id not in native_ids]
+    fallback_ids = [ids[row] for row in fallback_rows]
+    sampled: dict[str, list[int]] = {}
+    logprobs = masks = None
+    if fallback_ids:
+        scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in fallback_ids]
+        logits = torch.stack([row for rows in scores for row in rows])
+        if grammar_output is not None:
+            # This upstream adapter consumes only req_ids to align its request-scoped mask.
+            grammar_batch = (
+                runner.input_batch if not native_ids else SimpleNamespace(req_ids=fallback_ids)
             )
-            drawn, logprobs, masks = sampling.sample(logits, runner.input_batch, replay)
-        case Speculation() as speculation:
-            # vLLM serves neither trace replay nor sampling masks with speculative decoding.
-            drawn, logprobs = speculation.sample(
-                logits, [len(rows) for rows in scores], runner.input_batch
-            )
-            masks = None
-        case _:
-            assert_never(runner.selection)
+            apply_grammar_bitmask(scheduler, grammar_output, grammar_batch, logits)
+        match runner.selection:
+            case Sampling() as sampling:
+                replay = Replay.of(
+                    [runner.requests[req_id] for req_id in fallback_ids],
+                    {row for row, req_id in enumerate(fallback_ids) if req_id in values},
+                    runner.vllm_config.model_config.return_sampling_mask,
+                )
+                selected_metadata = (
+                    _fallback_metadata(
+                        metadata,
+                        fallback_rows,
+                        [runner.requests[req_id] for req_id in fallback_ids],
+                    )
+                    if native_ids
+                    else metadata
+                )
+                drawn, logprobs, masks = sampling.sample(
+                    logits, runner.input_batch, replay, metadata=selected_metadata
+                )
+                if native_ids and logprobs is not None:
+                    logprobs = _scatter_logprobs(logprobs, fallback_rows, len(ids))
+            case Speculation() as speculation:
+                drawn, logprobs = speculation.sample(
+                    logits, [len(rows) for rows in scores], runner.input_batch
+                )
+            case _:
+                assert_never(runner.selection)
+        sampled = {
+            req_id: tokens
+            for req_id, tokens in zip(fallback_ids, drawn, strict=True)
+            if req_id in values
+        }
     if native_ids:
         native, snapshots = engine.sampling.sample_batch(
             [rust_sampler(runner, req_id) for req_id in native_ids],
             [values[req_id][0].detach().float().contiguous().numpy() for req_id in native_ids],
             snapshots=True,
         )
-        assert snapshots is not None
         native_drawn = remember_native(runner, native_ids, native, snapshots)
 
     for i, state in saved.items():
         if ids[i] not in values or ids[i] in native_drawn:
             _ = runner.input_batch.generators[i].set_state(state)
-    sampled = {
-        req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values
-    }
     sampled.update(native_drawn)
+    sampled = {req_id: sampled[req_id] for req_id in ids if req_id in sampled}
     observed = [
         (req_id, token, len(runner.requests[req_id].output_token_ids) + offset)
         for req_id, tokens in sampled.items()
@@ -380,7 +495,6 @@ def draw(
             [token for _, token, _ in observed],
             snapshots=True,
         )
-        assert snapshots is not None
         for (req_id, _, position), snapshot in zip(observed, snapshots, strict=True):
             runner.rust_draws.setdefault(req_id, {})[position] = snapshot
     return sampled, logprobs, masks

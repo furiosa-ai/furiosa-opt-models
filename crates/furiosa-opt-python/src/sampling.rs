@@ -102,7 +102,10 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Sample selected rows with per-request Rust state in one Python/Rust call.
+/// Sample one contiguous FP32 logit row per sampler, mutating its RNG and token history.
+/// Rows must have equal nonzero width; optional LSB-first masks have one ceil(width/8) row each.
+/// Requested snapshots capture every sampler before sampling. Samplers are then processed in order;
+/// repeated sampler objects consume consecutive draws, but their returned snapshots are all pre-batch.
 #[gen_stub_pyfunction(module = "engine.sampling")]
 #[pyfunction(name = "sample_batch")]
 #[pyo3(signature = (samplers, logits, *, allowed_token_masks=None, snapshots=false))]
@@ -153,7 +156,9 @@ fn py_sample_batch(
     Ok((sampled, snapshots))
 }
 
-/// Copy selected decoder outputs to host memory and sample their rows in one Rust call.
+/// Copy FP32 decoder outputs to host memory and sample selected rows, mutating RNG and history.
+/// Row pairs map sampler order to submission indexes and rows; widths and optional masks must agree.
+/// Requested snapshots are pre-batch; repeated sampler objects then consume consecutive draws.
 #[gen_stub_pyfunction(module = "engine.sampling")]
 #[pyfunction(name = "sample_hbm_batch")]
 #[pyo3(signature = (samplers, submissions, *, rows=None, vocabulary=None, allowed_token_masks=None, snapshots=false))]
@@ -260,7 +265,10 @@ fn py_sample_hbm_batch(
     ))
 }
 
-/// Observe framework-selected tokens without exposing native RNG or penalty-history internals.
+/// Advance each sampler by one externally emitted token and record that actual token in its history.
+/// Random samplers advance one RNG draw per token; greedy samplers only update token history.
+/// Requested snapshots are captured immediately before each token. Duplicate sampler objects are
+/// processed sequentially, so later snapshots include earlier tokens from the same invocation.
 #[gen_stub_pyfunction(module = "engine.sampling")]
 #[pyfunction(name = "observe_batch")]
 #[pyo3(signature = (samplers, tokens, *, snapshots=false))]
