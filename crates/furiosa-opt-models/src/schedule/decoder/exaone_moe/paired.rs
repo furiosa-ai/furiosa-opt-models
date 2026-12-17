@@ -1,0 +1,114 @@
+//! Use the first half of the slices for queries and the second half for
+//! keys. Both follow the usual per-head RMS and rotary arithmetic.
+use super::*;
+
+axes![Dual = 2];
+type DualLanes<R> = m![Dual, {Layout<R>::Lanes}#8, LocalKvHeads, Groups];
+type Pick<R> = m![Dual=1#2, {Layout<R>::Lanes}#8, LocalKvHeads, Groups];
+type PickMut<R> = m![Dual=1#{!}2, {Layout<R>::Lanes}#8, LocalKvHeads, Groups];
+impl Attention {
+    pub(super) fn paired<R: AxisName, K: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &Input<R, K>,
+        cache: &mut Pool,
+        sliding: bool,
+        (q, k, v): (
+            impl Source<Chips = Chips>,
+            impl Source<Chips = Chips>,
+            impl Source<Chips = Chips>,
+        ),
+    ) -> Queries<R> {
+        let mut heads: Heads<R, DualLanes<R>> = DmTensor::new();
+        type Q<R> = m![Dual,{Layout<R>::Lanes}#8,LocalQuery/1024,LocalQuery%1024/128];
+        type KSlice<R> = m![Dual,{Layout<R>::Lanes}#8,LocalKv/128,Groups];
+        type QPart<R> = m![Dual=1#{!}2,{Layout<R>::Lanes}#8,LocalQuery/1024,LocalQuery%1024/128];
+        type KPart<R> = m![Dual=1#{!}2,{Layout<R>::Lanes}#8,LocalKv/128,Groups];
+        type HeadRows<R, H> = m![{PerSlice<R>}, H%128];
+        // SAFETY: each view names exactly the same two halves of 128
+        // slices. The first holds one slice per query, the second broadcasts
+        // each key to its eight queries. A head always has 128 features.
+        unsafe {
+            q.copy(
+                device,
+                heads
+                    .view_mut()
+                    .reshape::<Chips, BroadcastClusters, Q<R>, HeadRows<R, LocalQuery>>()
+                    .slice_tile::<m![Dual], 1, QPart<R>>(0),
+            );
+            k.copy(
+                device,
+                heads
+                    .view_mut()
+                    .reshape::<Chips, BroadcastClusters, KSlice<R>, HeadRows<R, LocalKv>>()
+                    .slice_tile::<m![Dual], 1, KPart<R>>(1),
+            );
+        }
+        let mut pair: DmTensor<
+            bf16,
+            Chips,
+            BroadcastClusters,
+            m![LocalKv/128,1#128],
+            m![R, KeyValue, LocalKv % 128],
+        > = DmTensor::new();
+        v.copy(
+            device,
+            pair.view_mut()
+                .tile::<m![KeyValue], 1, m![R,KeyValue=1#{!}2,LocalKv%128]>(1),
+        );
+        // SAFETY: reinterpret each consecutive 128-feature block as one head.
+        let mut pair: DmTensor<
+            bf16,
+            Chips,
+            BroadcastClusters,
+            m![LocalKvHeads,1#128],
+            m![R, KeyValue, Head],
+        > = unsafe { pair.reshape() };
+        let mut gain: DmTensor<bf16, Chips, BroadcastClusters, DualLanes<R>, m![Head]> =
+            DmTensor::new();
+        self.q_norm.weight().tensor().view().to_dm_view(
+            &mut device.tdma,
+            gain.view_mut().slice_tile::<m![Dual], 1, PickMut<R>>(0),
+        );
+        self.k_norm.weight().tensor().view().to_dm_view(
+            &mut device.tdma,
+            gain.view_mut().slice_tile::<m![Dual], 1, PickMut<R>>(1),
+        );
+        let heads = Norm::<Head>::head_rows::<DualLanes<R>, PerSlice<R>>(device, &heads, |_| gain);
+        let heads = if sliding {
+            crate::ops::rotary::rotate_heads::<DualLanes<R>, R, Head, Chips>(
+                device,
+                &heads,
+                &input.rotation.low,
+                &input.rotation.high,
+            )
+        } else {
+            // Both branches need their own output allocation. Retaining
+            // the input in this branch creates a scratchpad dependency cycle.
+            heads.to_dm(&mut device.tdma)
+        };
+        // SAFETY: in the key half all eight groups are replicas. Only
+        // the selected copy of each key is read into the KV cache.
+        let key = unsafe {
+            heads.view().reshape::<Chips,BroadcastClusters,m![Dual,{Layout<R>::Lanes}#8,LocalKvHeads,1#8],m![{PerSlice<R>},Head]>()
+        };
+        key.slice_tile::<m![Dual], 1, m![Dual=1#2,{Layout<R>::Lanes}#8,LocalKvHeads,1#8]>(1)
+            .to_dm_view(
+                &mut device.tdma,
+                pair.view_mut()
+                    .tile::<m![KeyValue], 1, m![R,KeyValue=1#{!}2,Head]>(0),
+            );
+        let live = if const { R::SIZE == 1 } {
+            Live::<(), R>::all()
+        } else {
+            Live::<(), R>::read(&input.live)
+        };
+        Scatter.forward(device, (&mut *cache, (&input.slots, live), &pair));
+        let mut out = Queries::new();
+        heads
+            .view()
+            .slice_tile::<m![Dual], 1, Pick<R>>(0)
+            .to_hbm_view(&mut device.tdma, out.view_mut());
+        out
+    }
+}

@@ -20,7 +20,10 @@ use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
 use crate::ops::vector::Zip;
-use crate::tensor::{axis::Lanes, parallel::Chip};
+use crate::tensor::{
+    axis::{Lanes, Single},
+    parallel::Chip,
+};
 use crate::tensor::{live::Live, mapping::Rows as Layout};
 
 use crate::ops::pointwise::multiply::QueryScale;
@@ -46,7 +49,7 @@ impl<Head: AxisName> AxisName for Row<Head> {
 type Table<Slice, Count, Row, Chips = Chip> =
     DmTensor<bf16, Chips, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
 
-type Coefficient<Slice, Count, Row> =
+type Coefficient<Slice, Count, Row, Chip = crate::tensor::parallel::Chip> =
     VrfTensor<f32, Chip, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
 
 /// Row groups one pass rotates; each group's two coefficient tables take 1 KiB of the shared
@@ -67,7 +70,7 @@ impl<Query, Key, Rows> RotaryEmbedding<Query, Key, Rows> {
 }
 
 /// The query and key heads, the coefficient rows of their positions and the live rows.
-pub type Input<'a, Slice, Query, Key, Rows, Head> = (
+pub type Input<'a, Slice, Query, Key, Rows, Head, Chip = crate::tensor::parallel::Chip> = (
     &'a DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Query> }, Head]>,
     &'a DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Key> }, Head]>,
     &'a HbmTensor<bf16, Chip, m![Rows, Head]>,
@@ -75,8 +78,9 @@ pub type Input<'a, Slice, Query, Key, Rows, Head> = (
     Live<(), Rows>,
 );
 
-impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisName>
-    crate::Op<Input<'a, Slice, Query, Key, Rows, Head>> for RotaryEmbedding<Query, Key, Rows>
+impl<'a, Chip: M, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisName>
+    crate::Op<Input<'a, Slice, Query, Key, Rows, Head, Chip>>
+    for RotaryEmbedding<Query, Key, Rows>
 {
     type Output = (
         DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Query> }, Head]>,
@@ -88,21 +92,10 @@ impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisNam
     fn forward(
         &self,
         device: &mut Device,
-        (query, key, low, high, live): Input<'a, Slice, Query, Key, Rows, Head>,
+        (query, key, low, high, live): Input<'a, Slice, Query, Key, Rows, Head, Chip>,
     ) -> Self::Output {
-        let table = |device: &mut Device,
-                     table: &HbmTensor<bf16, Chip, m![Rows, Head]>|
-         -> Table<Slice, Groups<Rows>, Row<Head>> {
-            // SAFETY: a coefficient row consists of its two consecutive output halves.
-            unsafe {
-                table
-                    .view()
-                    .reshape::<Chip, m![Rows, OutputHalf, { Symbol<Row<Head>> }]>()
-            }
-            .to_dm(&mut device.tdma)
-        };
-        let low = table(device, low);
-        let high = table(device, high);
+        let low = stage_table::<Slice, Rows, Head, Chip>(device, low);
+        let high = stage_table::<Slice, Rows, Head, Chip>(device, high);
         let mut rotated_query: DmTensor<
             bf16,
             Chip,
@@ -236,16 +229,16 @@ impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisNam
 
 struct Fetch<Count, Row>(PhantomData<(Count, Row)>);
 
-impl<Slice: M, Count: M, Element: M, Row: AxisName>
+impl<Chip: M, Slice: M, Count: M, Element: M, Row: AxisName>
     crate::Op<DmTensorView<'_, bf16, Chip, Cluster, Slice, Element>> for Fetch<Count, Row>
 {
-    type Output = Coefficient<Slice, Count, Row>;
+    type Output = Coefficient<Slice, Count, Row, Chip>;
 
     fn forward(
         &self,
         device: &mut Device,
         table: DmTensorView<'_, bf16, Chip, Cluster, Slice, Element>,
-    ) -> Coefficient<Slice, Count, Row> {
+    ) -> Coefficient<Slice, Count, Row, Chip> {
         device
             .sub
             .begin(table)
@@ -258,12 +251,12 @@ impl<Slice: M, Count: M, Element: M, Row: AxisName>
 
 struct RotateRows<Count, Group, Row>(PhantomData<(Count, Group, Row)>);
 
-impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
+impl<Chip: M, Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
     crate::Op<(
         DmTensorView<'_, bf16, Chip, Cluster, Slice, Input>,
         DmTensorViewMut<'_, bf16, Chip, Cluster, Slice, Output>,
-        &Coefficient<Slice, Count, Row>,
-        &Coefficient<Slice, Count, Row>,
+        &Coefficient<Slice, Count, Row, Chip>,
+        &Coefficient<Slice, Count, Row, Chip>,
     )> for RotateRows<Count, Group, Row>
 {
     type Output = ();
@@ -274,8 +267,8 @@ impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
         (input, output, low, high): (
             DmTensorView<'_, bf16, Chip, Cluster, Slice, Input>,
             DmTensorViewMut<'_, bf16, Chip, Cluster, Slice, Output>,
-            &Coefficient<Slice, Count, Row>,
-            &Coefficient<Slice, Count, Row>,
+            &Coefficient<Slice, Count, Row, Chip>,
+            &Coefficient<Slice, Count, Row, Chip>,
         ),
     ) {
         device
@@ -3382,4 +3375,88 @@ impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
         let value = unsafe { scaled.reshape() };
         (query.with(value), key)
     }
+}
+
+fn stage_table<Slice: M, Rows: AxisName, Head: AxisName, Chip: M>(
+    device: &mut Device,
+    table: &HbmTensor<bf16, Chip, m![Rows, Head]>,
+) -> Table<Slice, Groups<Rows>, Row<Head>, Chip> {
+    // SAFETY: a coefficient row consists of its two consecutive output halves.
+    unsafe {
+        table
+            .view()
+            .reshape::<Chip, m![Rows, OutputHalf, { Symbol<Row<Head>> }]>()
+    }
+    .to_dm(&mut device.tdma)
+}
+
+/// Rotate one head per slice. Each coefficient tile covers up to 32 rows.
+/// The query and key can occupy different slices of the same tile.
+pub(crate) fn rotate_heads<Slice: M, Rows: AxisName, Head: AxisName, Chip: M>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Single> }, Head]>,
+    low: &HbmTensor<bf16, Chip, m![Rows, Head]>,
+    high: &HbmTensor<bf16, Chip, m![Rows, Head]>,
+) -> DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Single> }, Head]> {
+    const {
+        assert!((Rows::SIZE <= 16 || Rows::SIZE == 256) && Head::SIZE == 128);
+    }
+    let low = stage_table::<Slice, Rows, Head, Chip>(device, low);
+    let high = stage_table::<Slice, Rows, Head, Chip>(device, high);
+
+    // SAFETY: the two consecutive half heads occupy the same row and slice.
+    type Elements<R, H> = m![{Groups<R>},Single, Half, {Symbol<Row<H>>}];
+    let source = unsafe {
+        input
+            .view()
+            .reshape::<Chip, Cluster, Slice, Elements<Rows, Head>>()
+    };
+    let mut output: DmTensor<
+        bf16,
+        Chip,
+        Cluster,
+        Slice,
+        m![{Groups<Rows>},Single,OutputHalf,{Symbol<Row<Head>>}],
+    > = DmTensor::new();
+    if const { Rows::SIZE <= 16 } {
+        let low = Fetch::<Groups<Rows>, Row<Head>>(PhantomData).forward(device, low.view());
+        let high = Fetch::<Groups<Rows>, Row<Head>>(PhantomData).forward(device, high.view());
+        RotateRows::<Groups<Rows>, m![Single], Row<Head>>(PhantomData)
+            .forward(device, (source, output.view_mut(), &low, &high));
+    } else {
+        #[unroll]
+        for tile in 0..<Tiles<Rows> as M>::SIZE {
+            let low = Fetch::<TileRows<Rows>, Row<Head>>(PhantomData).forward(
+                device,
+                low.view().tile::<Tiles<Rows>, 1, m![
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(tile),
+            );
+            let high = Fetch::<TileRows<Rows>, Row<Head>>(PhantomData).forward(
+                device,
+                high.view().tile::<Tiles<Rows>, 1, m![
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(tile),
+            );
+            RotateRows::<TileRows<Rows>, m![Single], Row<Head>>(PhantomData).forward(
+                device,
+                (
+                    source.clone().tile::<Tiles<Rows>, 1, m![
+                        { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Single, Half,
+                        { Symbol<Row<Head>> }
+                    ]>(tile),
+                    output.view_mut().tile::<Tiles<Rows>, 1, m![
+                        { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Single,
+                        OutputHalf, { Symbol<Row<Head>> }
+                    ]>(tile),
+                    &low,
+                    &high,
+                ),
+            );
+        }
+    }
+    // SAFETY: concatenate the two output halves on that same slice.
+    unsafe { output.reshape() }
 }

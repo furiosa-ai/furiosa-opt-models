@@ -114,7 +114,7 @@ impl<'a, A> Batch<'a, A> {
             .map(|group| match group {
                 Group {
                     pool,
-                    kind: Kind::Paged,
+                    kind: Kind::Paged | Kind::LayerPaged,
                     ..
                 } => Ok(limits.cache.pools[*pool].block),
                 _ => Err(unsupported("a call plans paged cache groups")),

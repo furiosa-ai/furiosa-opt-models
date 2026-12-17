@@ -402,7 +402,7 @@ where
 
 /// Each row's selected rows weighted by their probabilities, folded in FP32 in choice order and
 /// rounded once, on every chip of `C` its own rows.
-fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
+pub(super) fn fold<R: AxisName, K: AxisName, W: AxisName, C: M>(
     device: &mut Device,
     rows: &Rows<R, K, W, C>,
     probabilities: &Probabilities<R, K, C>,

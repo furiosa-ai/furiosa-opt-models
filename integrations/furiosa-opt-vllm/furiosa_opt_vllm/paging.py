@@ -13,6 +13,7 @@ from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.multimodal import Media
 
 if TYPE_CHECKING:
+    from vllm.config import CacheConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
     from furiosa_opt_vllm.runner import Runner
@@ -54,6 +55,31 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
     return specs
 
 
+def budget(config: CacheConfig, model_type: str, free: int, capacity: int) -> int:
+    """KV bytes per chip after workspace, before rounding down to whole cache blocks."""
+    if model_type == "exaone_moe":
+        # Leave room for resident K-EXAONE kernels and overlapping page tables and
+        # masks for two asynchronous calls, even with an explicit cache budget.
+        free -= 1_280_000_000
+    if config.kv_cache_memory_bytes is not None:
+        if config.kv_cache_memory_bytes > free:
+            raise ValueError("requested KV memory exceeds available memory after workspace")
+        return config.kv_cache_memory_bytes
+    return free - int(capacity * (1 - config.gpu_memory_utilization))
+
+
+def check_override(config: CacheConfig, model_type: str, blocks: int) -> None:
+    """vLLM replaces the profiled block count with a manual override after profiling."""
+    if (
+        model_type == "exaone_moe"
+        and (requested := config.num_gpu_blocks_override) is not None
+        and requested > blocks
+    ):
+        raise ValueError(
+            f"num_gpu_blocks_override={requested} exceeds the K-EXAONE KV budget of {blocks} blocks"
+        )
+
+
 def available(runner: Runner) -> int:
     model = runner.model
     if model is None:
@@ -61,22 +87,23 @@ def available(runner: Runner) -> int:
     spec = describe(runner)
     if not spec:
         return 0
-    config = runner.vllm_config.cache_config
+    config = runner.vllm_config
+    model_type = config.model_config.hf_text_config.model_type
     block_bytes = sum(layer.page_size_bytes for layer in spec.values())
     device = model.device
-    memory = device.available - runner.state.workspace
-    if config.kv_cache_memory_bytes is not None:
-        if config.kv_cache_memory_bytes > memory:
-            raise ValueError("requested KV memory exceeds available memory after workspace")
-        memory = config.kv_cache_memory_bytes
-    else:
-        memory -= int(device.capacity * (1 - config.gpu_memory_utilization))
+    memory = budget(
+        config.cache_config,
+        model_type,
+        device.available - runner.state.workspace,
+        device.capacity,
+    )
     # A cache layer addresses its pages by I32 byte offsets.
     max_blocks = min((2**31) // layer.page_size_bytes for layer in spec.values())
     match model:
         case Decoder():
-            blocks = min(max(0, memory) // block_bytes, max_blocks)
-            return runner.selection.capacity(blocks) * block_bytes
+            blocks = runner.selection.capacity(min(max(0, memory) // block_bytes, max_blocks))
+            check_override(config.cache_config, model_type, blocks)
+            return blocks * block_bytes
         case Media():
             return max(0, min(memory, max_blocks * block_bytes))
         case _:

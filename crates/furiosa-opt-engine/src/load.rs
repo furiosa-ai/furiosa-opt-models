@@ -171,6 +171,11 @@ impl LoadOptions {
                 ..
             } = self.configure(checkpoint)?;
             implementation.check(checkpoint)?;
+            if !implementation.is_pipeline() {
+                // `chips` in the options is optional. The device itself still has to match.
+                let chips = usize::from(device.topology().chips);
+                implementation.options(Some(chips), self.kv_cache, self.quantization, tiling)?;
+            }
             implementation.load(&mut Context::new(device), checkpoint, tiling)
         })
     }
@@ -273,10 +278,8 @@ impl LoadOptions {
             ) {
                 (Part::Encoder, ..) | (Part::Whole, None, None) => Dtype::BF16,
                 (_, Some(declared), _)
-                    if declared
-                        .get("quant_algo")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("NVFP4") =>
+                    if declared["quant_algo"] == "NVFP4"
+                        || declared["format"] == "nvfp4-pack-quantized" =>
                 {
                     Dtype::U8
                 }

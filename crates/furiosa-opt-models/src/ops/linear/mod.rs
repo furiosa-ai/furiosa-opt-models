@@ -23,6 +23,7 @@ use crate::tensor::{axis::Lanes, live::Live};
 
 pub mod affine;
 mod decode;
+pub mod exaone;
 pub(crate) mod experts;
 pub(crate) mod fp8;
 mod grouped;
@@ -240,7 +241,8 @@ where
             &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
         ),
     ) {
-        rows::Projection::new(self.tensor(), &()).forward(device, (input, output));
+        rows::Projection::<In, Out, Rows, Chips, _, _>::new(self.tensor(), &())
+            .forward(device, (input, output));
     }
 }
 
@@ -316,7 +318,8 @@ where
             &HbmTensor<bf16, Chips, m![Out, In]>,
             &HbmTensor<f32, Chips, m![Out]>,
         ) = (self.0.weight.borrow(), self.0.bias.borrow());
-        rows::Projection::new(weight, bias).forward(device, (input, &mut output));
+        rows::Projection::<In, Out, Rows, Chips, _, _>::new(weight, bias)
+            .forward(device, (input, &mut output));
         output
     }
 }
@@ -427,7 +430,8 @@ impl<'x, 'w, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
         input: &'x HbmTensor<bf16, Chips, m![Rows, In]>,
     ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
         let mut output = HbmTensor::new();
-        rows::Projection::new(self.weight, self.bias).forward(device, (input, &mut output));
+        rows::Projection::<In, Out, Rows, Chips, _, _>::new(self.weight, self.bias)
+            .forward(device, (input, &mut output));
         output
     }
 }

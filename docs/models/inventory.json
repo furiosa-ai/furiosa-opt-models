@@ -142,6 +142,11 @@
   ],
   "fixtures": [
     {
+      "id": "furiosa-ai/K-EXAONE-236B-A23B-NVFP4A16",
+      "revision": "46e15999ffc859fe8cbcfd790b25483472602b41",
+      "download": ["config.json"]
+    },
+    {
       "id": "unsloth/gemma-4-12b-it-NVFP4",
       "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
     },

@@ -20,6 +20,7 @@
 mod adapters;
 mod batch;
 mod cache;
+mod exaone_moe;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
@@ -162,6 +163,10 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 /// cache, the adapters its calls run with, and the launches of one call; an `Instance` of it
 /// serves requests on a cache, with adapters or without, as an `AsyncModule`.
 pub trait Decoder: Send + Sync {
+    /// Number of chips participating in each call.
+    const CHIPS: usize = 1;
+    /// Whether the projections and attention support fixed tiling across batch compositions.
+    const BATCH_INVARIANT: bool = true;
     /// What a call returns of each kept row.
     const OUTPUT: Output;
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections

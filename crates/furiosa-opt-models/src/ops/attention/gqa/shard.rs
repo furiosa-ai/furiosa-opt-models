@@ -1,5 +1,5 @@
 use crate::ops::attention::softmax::merge::merge;
-use crate::ops::vector::Zip;
+use crate::ops::pointwise::add::Add;
 use furiosa_opt_std::prelude::*;
 
 type Chip<G> = <G as Partition>::Chip;
@@ -98,11 +98,25 @@ pub(crate) trait Partition: Sized {
         rest: usize,
         mut window: impl FnMut(&mut Device, usize) -> (Partial<Self>, Local<Self>),
     ) -> Attended<Self> {
-        let (mut carry, mut running) = window(device, 0);
+        let (carry, running) = window(device, 0);
+        Self::remaining(device, rest, carry, running, window)
+    }
+
+    fn remaining(
+        device: &mut Device,
+        rest: usize,
+        mut carry: Partial<Self>,
+        mut running: Local<Self>,
+        mut window: impl FnMut(&mut Device, usize) -> (Partial<Self>, Local<Self>),
+    ) -> Attended<Self> {
         for at in 0..rest {
             let (partial, lse) = window(device, at + 1);
             (carry, running) = Self::fold(device, &carry, &running, &partial, &lse);
         }
+        Self::finish(device, carry, running)
+    }
+
+    fn finish(device: &mut Device, carry: Partial<Self>, running: Local<Self>) -> Attended<Self> {
         // Each of a head's shard slices adds its part of the epsilon, so it is added once.
         merge::<
             Self::Key,
@@ -134,10 +148,12 @@ pub(crate) trait Partition: Sized {
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
         let logits: Slots<Self, Count> =
-            qk_logits::<Self, Count, _, _, _>(device, query, key, bias)
-                .cast::<bf16, m![{Self::Keys} % 8 # 16]>()
-                .commit_trim::<m![{ Self::Keys } % 8]>()
-                .commit();
+            qk_logits::<Self, Count, Count, m![{ Count }, { Self::Groups }], _, _, _>(
+                device, query, key, bias,
+            )
+            .cast::<bf16, m![{Self::Keys} % 8 # 16]>()
+            .commit_trim::<m![{ Self::Keys } % 8]>()
+            .commit();
         // Shard-local softmax avoids broadcasting scores and three inter-slice reductions.
         // Its sum returns as a register operand for normalizing the shard's weighted values.
         let max: Statistics<Self, Count> = device
@@ -234,10 +250,11 @@ pub(crate) trait Partition: Sized {
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit_view(lse);
-        weighted_sum::<Self, Count, _, _>(device, &weight, &total, value, partial);
+        let value = values::<Self, Count, _>(device, value);
+        weighted_sum::<Self, Count, Count, _>(device, &weight, &total, &value, partial);
     }
 
-    fn attend_precise<Count: M, Q: M, K: M, B: M, P: M, L: M>(
+    fn attend_precise<Count: M, Histories: M, MaskRows: M, Q: M, K: M, B: M, P: M, L: M>(
         device: &mut Device,
         query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
         key: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
@@ -247,7 +264,7 @@ pub(crate) trait Partition: Sized {
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
         let logits: Slots<Self, Count, f32> =
-            qk_logits::<Self, Count, _, _, _>(device, query, key, bias)
+            qk_logits::<Self, Count, Histories, MaskRows, _, _, _>(device, query, key, bias)
                 .commit_trim::<m![{ Self::Keys } % 8]>()
                 .commit();
         let max: Statistics<Self, Count> = device
@@ -319,7 +336,6 @@ pub(crate) trait Partition: Sized {
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        let total = operand::<Self, Count>(device, &sum);
         device
             .main
             .begin(sum.view())
@@ -376,31 +392,30 @@ pub(crate) trait Partition: Sized {
             .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
             .commit_trim::<m![{ Self::Keys } % 8]>()
             .commit();
+        // Release the full-tile rounded weights before placing the divisor.
+        let total = operand::<Self, Count>(device, &sum);
         let mut a = Partial::<Self, Count>::new();
         let mut b = Partial::<Self, Count>::new();
-        weighted_sum::<Self, Count, _, _>(device, &high, &total, value.clone(), a.view_mut());
-        weighted_sum::<Self, Count, _, _>(device, &low, &total, value, b.view_mut());
-        device
-            .main
-            .begin_interleaved::<Summand, _, _, _, _, _>(a.view(), b.view())
-            .fetch::<
-                m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
-                m![{ Self::Head } % 8],
-            >()
-            .collect::<
-                m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
-                m![{ Self::Head } % 8],
-            >()
-            .vector_init()
-            .vector_zip::<
-                Summand,
-                m![{ Count }, { Self::Groups }, { Self::Head } / 8],
-                m![{ Count }, { Self::Groups }, { Self::Head } / 4],
-                m![{ Self::Head } % 4],
-            >(FpBinaryOp::AddF)
-            .vector_final()
-            .commit_trim::<m![{ Self::Head } % 8]>()
-            .commit_view(partial);
+        // The BF16 softmax and its rounding residual use the same value
+        // rows. Keep one transposed copy for both contractions.
+        let value = values::<Self, Histories, _>(device, value);
+        weighted_sum::<Self, Count, Histories, _>(device, &high, &total, &value, a.view_mut());
+        weighted_sum::<Self, Count, Histories, _>(device, &low, &total, &value, b.view_mut());
+        // Interleave complete head rows and sum the two FP32 terms in
+        // eight-wide packets, after normalizing each contraction.
+        Add::stream::<
+            f32,
+            m![{ Count }, { Self::Groups }, Summand, { Self::Head } / 8],
+            m![{ Count }, { Self::Groups }, { Self::Head } / 8],
+            m![{ Self::Head } % 8],
+            Summand,
+            _,
+            _,
+            _,
+            _,
+        >(device, (a.view(), b.view()))
+        .commit_trim::<m![{ Self::Head } % 8]>()
+        .commit_view(partial);
     }
 
     fn fold(
@@ -580,7 +595,18 @@ pub(crate) trait Partition: Sized {
 const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
-fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
+type Values<G, Count> = TrfTensor<
+    bf16,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Head } % 8],
+    m![{ Count }, { <G as Partition>::Head } / 8, {
+        <G as Partition>::Keys
+    }],
+>;
+
+fn qk_logits<'a, G: Partition, Count: M, Histories: M, MaskRows: M, Q: M, K: M, B: M>(
     device: &'a mut Device,
     query: DmTensorView<'a, bf16, Chip<G>, G::Cluster, G::Slices, Q>,
     chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
@@ -595,11 +621,20 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
     m![{ Count }, { G::Groups }, { G::Keys } / 8],
     m![{ G::Keys } % 8],
 > {
-    let mask: Mask<G, Count> = device
+    // The parallel paged path stores one mask per row and broadcasts it
+    // across all query heads. Other partitions may have head-specific masks.
+    type Shared<G, MaskRows> = VrfTensor<
+        f32,
+        Chip<G>,
+        <G as Partition>::Cluster,
+        <G as Partition>::Slices,
+        m![{ MaskRows }, { <G as Partition>::Keys }],
+    >;
+    let mask: Shared<G, MaskRows> = device
         .main
         .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ MaskRows }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ MaskRows }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Equal(0.0f32),
@@ -617,11 +652,11 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
         )
         .vector_final()
         .to_vrf(&mut device.sub);
-    let bias: Mask<G, Count> = device
+    let bias: Shared<G, MaskRows> = device
         .main
         .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ MaskRows }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ MaskRows }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(0.0f32); 4]))
         .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
@@ -640,19 +675,19 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
         G::Cluster,
         G::Slices,
         m![{ G::Keys } % 8],
-        m![{ Count }, { G::Keys } / 8, { G::Head }],
+        m![{ Histories }, { G::Keys } / 8, { G::Head }],
     > = device
         .sub
         .begin(chunk)
         .fetch::<m![
             { G::Keys } % 8,
-            { Count },
+            { Histories },
             { G::Keys } / 8,
             { G::Head } / 16
         ], m![{ G::Head } % 16]>()
         .collect::<m![
             { G::Keys } % 8,
-            { Count },
+            { Histories },
             { G::Keys } / 8,
             { G::Head } / 16
         ], m![{ G::Head } % 16]>()
@@ -690,13 +725,10 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M>(
         .vector_final()
 }
 
-fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
+fn values<G: Partition, Count: M, K: M>(
     device: &mut Device,
-    weight: &Slots<G, Count>,
-    total: &Statistics<G, Count>,
     chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
-    output: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, P>,
-) {
+) -> Values<G, Count> {
     let value: DmTensor<
         bf16,
         Chip<G>,
@@ -715,14 +747,7 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
             >()
             .commit_trim::<m![{ G::Keys } % 4]>()
             .commit();
-    let value: TrfTensor<
-        bf16,
-        Chip<G>,
-        G::Cluster,
-        G::Slices,
-        m![{ G::Head } % 8],
-        m![{ Count }, { G::Head } / 8, { G::Keys }],
-    > = device
+    device
         .sub
         .begin(value.view())
         .fetch::<m![
@@ -737,7 +762,16 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
             { G::Head } / 8,
             { G::Keys } / 16
         ], m![{ G::Keys } % 16]>()
-        .to_trf();
+        .to_trf()
+}
+
+fn weighted_sum<G: Partition, Count: M, Histories: M, P: M>(
+    device: &mut Device,
+    weight: &Slots<G, Count>,
+    total: &Statistics<G, Count>,
+    value: &Values<G, Histories>,
+    output: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, P>,
+) {
     device
         .main
         .begin(weight.view())
@@ -750,7 +784,7 @@ fn weighted_sum<G: Partition, Count: M, K: M, P: M>(
             _,
             _,
         >(
-            &value,
+            value,
         )
         .contract_packet::<m![1]>()
         .contract_time::<m![{ Count }, { G::Groups }, { G::Head } / 8]>()

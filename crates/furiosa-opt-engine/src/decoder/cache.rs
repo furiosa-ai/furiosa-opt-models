@@ -3,7 +3,7 @@
 //!
 //! - A spec lists pools, each the tokens a block holds and the bytes a block of one layer spans
 //!   (its page), and groups, each layers of one kind whose blocks come from one pool.
-//! - A `Cache` holds `blocks` pages of every layer of every group. Paged layers in a group occupy consecutive memory.
+//! - A `Cache` holds `blocks` pages of every layer of every group. A paged group can use one backing allocation or independent layer allocations.
 //! - A cache serves the decoders whose spec it was allocated for. A decoder's first call builds
 //!   its views of the layers; every later call borrows them, one call at a time.
 
@@ -51,6 +51,9 @@ pub struct Group {
 pub enum Kind {
     /// Keys and values of positions, a block of positions each, in the request's block order.
     Paged,
+    /// Same page format as `Paged`, with independent layer allocations. Only
+    /// for decoders whose reads and writes are relative to a single layer.
+    LayerPaged,
     /// A recurrent state a block: the current one, then one for each draft position.
     State,
     /// Keys and values of `length` encoder positions, which a call writes once and later calls
