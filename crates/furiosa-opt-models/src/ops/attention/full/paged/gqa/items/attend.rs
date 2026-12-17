@@ -226,7 +226,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let top = operand(context, &top);
         // Unnormalized probabilities, so each row's largest is exactly one in bf16; a masked
         // key's zero less infinity is negative infinity, whose probability is zero.
-        let probabilities: Self::ItemDm<S, bf16, m![{ R }, T]> = context
+        let mut probabilities: Self::ItemDm<S, bf16, m![{ R }, T]> = context
             .main
             .begin(raw.view())
             .fetch::<m![{ R }, T / 8], m![T % 8]>()
@@ -270,22 +270,27 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .commit();
         let mass = span(context, &local, InterSliceReduceOpF32::Add);
         let total = operand(context, &mass);
-        let weights: TrfTensor<
-            bf16,
-            Chip,
-            Self::ItemCluster,
-            S,
-            L,
-            m![KvHeads % ({ Local<KvHeads> }), T],
-        > = context
-            .sub
-            .begin(probabilities.view())
-            .fetch::<m![{ L }, KvHeads % ({ Local<KvHeads> }), T / 16], m![T % 16]>()
-            .collect::<m![{ L }, KvHeads % ({ Local<KvHeads> }), T / 16], m![T % 16]>()
-            .to_trf();
-        // Each row's attention in f32 on every slice of its group: the scored units' values
-        // weighted by every lane, reduced over the group and divided by the mass in one pass.
-        let output: Self::ItemDm<S, f32, m![{ R }, Head]> = context
+        // Keep the BF16 rounding residual in a second value contraction, as the precise
+        // shard-local attention does. A FP32 normalizer alone cannot recover rounded weights.
+        let weigh = |context: &mut Device,
+                     probabilities: &Self::ItemDm<S, bf16, m![{ R }, T]>|
+         -> Self::ItemDm<S, f32, m![{ R }, Head]> {
+            let weights: TrfTensor<
+                bf16,
+                Chip,
+                Self::ItemCluster,
+                S,
+                L,
+                m![KvHeads % ({ Local<KvHeads> }), T],
+            > = context
+                .sub
+                .begin(probabilities.view())
+                .fetch::<m![{ L }, KvHeads % ({ Local<KvHeads> }), T / 16], m![T % 16]>()
+                .collect::<m![{ L }, KvHeads % ({ Local<KvHeads> }), T / 16], m![T % 16]>()
+                .to_trf();
+            // Each row's unnormalized attention in FP32 on every slice of its group:
+            // the scored units' values weighted by every lane and reduced over the group.
+            context
             .main
             .begin(values.view())
             .fetch::<m![Head / 32, KvHeads % ({ Local<KvHeads> }), T], m![Head % 32]>()
@@ -311,15 +316,56 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .vector_init()
             .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, depth)
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), { L }, Head % 32 / 4],
-                m![Head % 4],
-            >()
+            .vector_final()
+            .commit_trim::<m![Head % 8]>()
+            .commit()
+        };
+        let high = weigh(context, &probabilities);
+        let rounded_weights: Self::ItemVrf<S, f32, m![{ R }, T]> = context
+            .sub
+            .begin(probabilities.view())
+            .fetch::<m![{ R }, T / 8], m![T % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ R }, T / 8], m![T % 8]>()
+            .to_vrf();
+        context
+            .main
+            .begin(raw.view())
+            .fetch::<m![{ R }, T / 8], m![T % 8]>()
+            .collect::<m![{ R }, T / 8], m![T % 8]>()
+            .vector_init()
+            .vector_tagged(&present)
+            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
+            .vector_narrow_split::<m![{ R }, T / 4], m![T % 4]>()
+            .vector_fp_binary(
+                FpBinaryOp::SubF,
+                Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, &top),
+            )
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_fp_binary(FpBinaryOp::SubF, &rounded_weights)
+            .vector_widen_concat::<m![{ R }, T / 8], m![T % 8]>()
+            .vector_final()
+            .cast::<bf16, m![T % 8 # 16]>()
+            .commit_trim::<m![T % 8]>()
+            .commit_view(probabilities.view_mut());
+        let low = weigh(context, &probabilities);
+        let correction: Self::ItemVrf<S, f32, m![{ R }, Head]> = context
+            .sub
+            .begin(low.view())
+            .fetch::<m![{ R }, Head / 8], m![Head % 8]>()
+            .collect::<m![{ R }, Head / 8], m![Head % 8]>()
+            .to_vrf();
+        let output: Self::ItemDm<S, f32, m![{ R }, Head]> = context
+            .main
+            .begin(high.view())
+            .fetch::<m![{ R }, Head / 8], m![Head % 8]>()
+            .collect::<m![{ R }, Head / 8], m![Head % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ R }, Head / 4], m![Head % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &correction)
             .vector_fp_div(&total)
-            .vector_widen_concat::<
-                m![Head / 32, KvHeads % ({ Local<KvHeads> }), { L }, Head % 32 / 8],
-                m![Head % 8],
-            >()
+            .vector_widen_concat::<m![{ R }, Head / 8], m![Head % 8]>()
             .vector_final()
             .commit_trim::<m![Head % 8]>()
             .commit();

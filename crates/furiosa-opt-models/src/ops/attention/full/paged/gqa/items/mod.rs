@@ -626,21 +626,37 @@ pub(crate) mod tests {
     async fn keeps_softmax_mass_in_fp32() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(attend_items.topology());
+        softmax_pair(&mut device, [0.0, 1.875], bf16::from_f32(1.3671875)).await;
+    }
+
+    /// A non-maximum key's exponential loses bits in BF16. Those bits must contribute to
+    /// the weighted value even when the denominator already uses FP32 exponentials.
+    #[tokio::test(flavor = "current_thread")]
+    async fn keeps_softmax_weight_rounding_residual() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(attend_items.topology());
+        softmax_pair(&mut device, [1.0, 0.0], bf16::from_f32(0.26953125)).await;
+    }
+
+    /// Two keys with BF16-exact queries, keys and values whose FP32 softmax distinguishes
+    /// rounding the denominator from rounding a weighted numerator; both item domains.
+    async fn softmax_pair(device: &mut Device, value: [f32; 2], expected: bf16) {
         let row_width = stride::<KvHeads, Single>();
         let width = KeyValue::SIZE * KvHeads::SIZE * Head::SIZE;
         let rows = (0..Block::SIZE * width)
             .map(|at| {
                 let (token, kind, channel) = (at / width, at / (width / 2) % 2, at % Head::SIZE);
                 bf16::from_f32(match (token, kind, channel) {
-                    (0, _, _) => 0.0,
+                    (0, 0, _) => 0.0,
+                    (0, 1, _) => value[0],
                     (1, 0, 0) => 1.4140625,
                     (1, 0, _) => 0.0,
-                    (1, 1, _) => 1.875,
+                    (1, 1, _) => value[1],
                     _ => f32::NAN,
                 })
             })
             .collect();
-        let mut pool = Pool::<KvHeads>::from_rows(&mut device, rows).await;
+        let mut pool = Pool::<KvHeads>::from_rows(device, rows).await;
         let mut values = vec![bf16::from_f32(0.0); Reach::SIZE * row_width];
         for head in 0..KvHeads::SIZE {
             values[head * Head::SIZE] = bf16::from_f32(8.0);
@@ -652,15 +668,16 @@ pub(crate) mod tests {
                 .unwrap();
         let layers = count(1).to_hbm(&mut device.pdma).await.unwrap();
         let score = f64::from(8.0 * 1.4140625 * SCALE);
-        let expected = bf16::from_f32((1.875 / (1.0 + (-score).exp())) as f32);
-        assert_eq!(expected, bf16::from_f32(1.3671875));
+        let weight = (-score).exp();
+        let exact = (weight * f64::from(value[0]) + f64::from(value[1])) / (1.0 + weight);
+        assert_eq!(bf16::from_f32(exact as f32), expected);
         for tiling in [Tiling::Adaptive, Tiling::Fixed] {
             let plan = Plan::new::<KvHeads, Single, Head, Waves<WAVES>, Reach>(
                 &[[0, 1, 1, 0, 1]],
                 &[0; 16],
                 tiling,
             );
-            let mut buffers = place(&mut device, plan.reads()).await;
+            let mut buffers = place(device, plan.reads()).await;
             let items: Items<KvHeads, Single, Head, Waves<WAVES>> =
                 Items::bind(|| Ok(buffers.next().unwrap())).unwrap();
             let unwritten_rows = vec![bf16::from_f32(UNWRITTEN); Reach::SIZE * row_width];
@@ -672,7 +689,7 @@ pub(crate) mod tests {
             launch(
                 attend_items,
                 (
-                    &mut device,
+                    &mut *device,
                     &queries,
                     &items,
                     &layers,
