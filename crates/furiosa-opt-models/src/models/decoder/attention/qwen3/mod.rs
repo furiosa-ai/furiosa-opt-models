@@ -596,7 +596,7 @@ pub mod diagnostics {
     impl<D, Cluster, Slice, Element> Buffer for DmTensor<D, Chip, Cluster, Slice, Element>
     where
         D: MaterializableScalar,
-        Cluster: M,
+        Cluster: M + AxisName,
         Slice: M,
         Element: M,
     {
