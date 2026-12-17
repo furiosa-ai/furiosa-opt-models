@@ -498,8 +498,25 @@ def test_multistage_inner_row_modulo_shift_and_unquote_ssa() -> None:
         ),
     )
     dm_n = dm_base.model_copy(update={"name": "norm_y"})
-    dm_sw = dm_base.model_copy(update={"name": "sw_y"})
-    dm_bc = dm_base.model_copy(update={"name": "bc_y"})
+    dm_sw = dm_base.model_copy(
+        update={
+            "name": "sw_y",
+            "slice": mapping.Pair(
+                left=mapping.Stride(inner=h_sym, stride=128),
+                right=mapping.Padding(inner=ONE, padding=8),
+            ),
+            "element": mapping.Pair(left=r_sym, right=mapping.Modulo(inner=h_sym, modulo=128)),
+        }
+    )
+    dm_bc = dm_sw.model_copy(
+        update={
+            "name": "bc_y",
+            "slice": mapping.Pair(
+                left=mapping.Broadcast(size=8),
+                right=mapping.Stride(inner=h_sym, stride=128),
+            ),
+        }
+    )
     dm_mm = dm_base.model_copy(update={"name": "mm_y"})
     h_out = h_in.model_copy(update={"name": "st"})
     r_ld = sc.Run(

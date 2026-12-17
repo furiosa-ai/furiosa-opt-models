@@ -111,9 +111,14 @@ class SsaEmitter:
             cargs = tuple((k, sa.rewrite_axis_text(v, ax, new_sym)) for k, v in cargs)
         t_it = iter(ssa.TensorRef(val=self.resolve_use(o.name, env)) for o in run.operands)
         op_ax = self.index.op_axes.get(run.named, ()) if src_op is not None else ()
+        pos_it = (
+            ()
+            if (src_op is None and run.synthesized_dst and run.op == "Transfer")
+            else run.position
+        )
         i_it = iter(
             ssa.IndexRef(index=sa.convert_pos(p, i, op_ax, axes, self.schedule))
-            for i, p in enumerate(run.position)
+            for i, p in enumerate(pos_it)
         )
         args: list[ssa.StepOperand] = []
         if src_op is not None:

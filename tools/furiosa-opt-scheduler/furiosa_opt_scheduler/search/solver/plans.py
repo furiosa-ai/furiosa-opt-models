@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ...ir.schedule import At, Each, Index, Run, ScheduleIr, Step
 from ...ir.schedule.format import strip_pipeline_suffix
 from ...ir.schedule.lower import collect_locals, collect_uses, unpack_names
+from ...ir.schedule.order import StepMeta
 from ..program import Assignment, Choice, Program
 
 __all__ = [
@@ -16,11 +17,13 @@ __all__ = [
     "build_plans",
     "can_pingpong",
     "find_each",
+    "flat_runs",
     "hoist_candidates",
     "hoisted_set",
     "is_shifted_each",
     "lookup_plan",
     "loop_shifts",
+    "step_meta_map",
 ]
 
 
@@ -216,3 +219,27 @@ def can_pingpong(
         and (p.choice.trf_live_to_consumers or any(c.trf > 0 for c in p.choice.costs))
         for b, _ in specs
     )
+
+
+def flat_runs(steps: tuple[Step, ...]) -> list[Run]:
+    """Flattens all `Run` nodes in tree pre-order across nested `Each` and `Branch` arms."""
+    return [
+        r
+        for s in steps
+        for r in (
+            (s,)
+            if isinstance(s, Run)
+            else flat_runs(s.body)
+            if isinstance(s, Each)
+            else (*flat_runs(s.then_body), *flat_runs(s.else_body))
+        )
+    ]
+
+
+def step_meta_map(plans: PlanMap, assignment: Assignment) -> dict[tuple[str, str], StepMeta]:
+    """Builds `StepMeta` ordering metadata with outer-loop modulo period for shifted runs."""
+    per_t = assignment.shapes[-1].period.to_ticks() if assignment.shapes else 0
+    return {
+        k: StepMeta(p.start, p.end, p.shift, 0 if p.inner_shift else per_t)
+        for k, p in plans.items()
+    }
