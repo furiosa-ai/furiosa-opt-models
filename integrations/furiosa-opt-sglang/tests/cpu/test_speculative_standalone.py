@@ -107,7 +107,7 @@ def test_model_drafts_batch_requests_and_dependent_steps(monkeypatch) -> None:
     prefill, first_step, second_step = draft.model.calls
     assert prefill[3]["host_token_ids"] == [1, 2, 3, 4, 5]
     assert [row.position for row in first_step[1]] == [3, 2]
-    assert [row.source_row for row in first_step[1]] == [0, 1]
+    assert [(row.source_index, row.source_row) for row in first_step[1]] == [(0, 0), (1, 0)]
     assert second_step[1][0].position == 3
     assert second_step[1][0].source_row == 1
     assert draft.held == {"a": 4, "b": 4}

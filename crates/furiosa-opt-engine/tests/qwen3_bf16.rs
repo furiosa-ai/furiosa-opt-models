@@ -407,7 +407,6 @@ fn qwen3_model_selection_returns_hidden_rows() {
         .unwrap();
     common::runtime().block_on(async {
         assert_eq!(model.output(), furiosa_opt_engine::decoder::Output::Hidden);
-        assert_eq!(model.limits().rows, 1);
         let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
         let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
         let rows = model

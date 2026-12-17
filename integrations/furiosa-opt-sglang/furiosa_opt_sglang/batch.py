@@ -21,9 +21,9 @@ class ScheduledBatch:
     def parse(
         cls, input_ids: torch.Tensor, lengths: Sequence[int], totals: Sequence[int]
     ) -> "ScheduledBatch":
-        """Snapshot framing metadata while retaining the framework's token tensor."""
+        """Snapshot token values and framing metadata before the scheduler reuses its inputs."""
         return cls(
-            input_ids,
+            input_ids.clone(),
             TokenFraming(input_ids.numel(), tuple(lengths), tuple(totals)),
         )
 

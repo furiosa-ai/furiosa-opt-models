@@ -35,7 +35,7 @@ def test_copies_scheduled_generation() -> None:
     batch.token_ids_logprobs[0][0] = 0
     request.full_untruncated_fill_ids[2] = 0
 
-    assert schedule.inputs.tokens == ((4, 5),)
+    assert schedule.inputs.host_token_ids([0, 1]) == [4, 5]
     assert schedule.inputs.cached == (1,)
     assert schedule.lengths == (2,)
     assert schedule.starts == (1,)

@@ -86,7 +86,7 @@ fn gemma4_unified_encoder_preserves_image_frame_and_audio_order() {
         panic!("encoder load returned a decoder");
     };
 
-    futures_executor::block_on(async {
+    common::runtime().block_on(async {
         let first_positions = vec![[3, 5], [7, 11]];
         let second_positions = vec![[13, 17], [19, 23], [29, 31]];
         let images = [
