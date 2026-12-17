@@ -142,10 +142,17 @@ def forward(
         scoring = runner.pooler is None and any(
             generation.scores_prompt(runner, request) for request in requests
         )
-        keep_all_rows = scoring or runner.pooler is not None
+        keep_all_rows = scoring or runner.pooler is not None or bool(drafts)
         planned = [
-            Row(req_id, position, position + 1 >= request.num_tokens)
-            for req_id, request, position in zip(ids, requests, positions, strict=True)
+            Row(
+                req_id,
+                position,
+                position + 1 >= request.num_tokens
+                and (row + 1 == len(ids) or ids[row + 1] != req_id),
+            )
+            for row, (req_id, request, position) in enumerate(
+                zip(ids, requests, positions, strict=True)
+            )
         ]
         batch_final = any(row.last_in_sequence_chunk for row in planned)
         match model:

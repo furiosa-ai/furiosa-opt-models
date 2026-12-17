@@ -28,7 +28,10 @@ class ScheduledResult:
     kept_rows: list[int]
 
 
-def test_forward_consumes_structured_chunk_results(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("drafts", [[], [5, 6]], ids=["prefill", "speculative"])
+def test_forward_consumes_structured_chunk_results(
+    monkeypatch: pytest.MonkeyPatch, drafts: list[int]
+) -> None:
     """Non-iterable native results preserve request progress and each kept output's local row."""
     tokens = [1, 2, 3, 4]
     request = SimpleNamespace(
@@ -41,8 +44,8 @@ def test_forward_consumes_structured_chunk_results(monkeypatch: pytest.MonkeyPat
         get_token_id=lambda position: tokens[position],
     )
     scheduler = SimpleNamespace(
-        num_scheduled_tokens={"a": 4},
-        scheduled_spec_decode_tokens={},
+        num_scheduled_tokens={"a": 4 + len(drafts)},
+        scheduled_spec_decode_tokens={"a": drafts},
     )
     runner = SimpleNamespace(
         requests={"a": request},
@@ -55,8 +58,8 @@ def test_forward_consumes_structured_chunk_results(monkeypatch: pytest.MonkeyPat
     )
     final = object()
     results = [
-        ScheduledResult(object(), range(0, 3), []),
-        ScheduledResult(final, range(3, 4), [3]),
+        ScheduledResult(object(), range(0, 3), list(range(3)) if drafts else []),
+        ScheduledResult(final, range(3, 4 + len(drafts)), list(range(3, 4 + len(drafts)))),
     ]
     loaded = SimpleNamespace(
         output=engine.decoder.Output.TOKENS,
@@ -65,8 +68,15 @@ def test_forward_consumes_structured_chunk_results(monkeypatch: pytest.MonkeyPat
     model = Decoder(loaded, None, None, None, None, 32)
     monkeypatch.setattr(generation, "device_argmax", lambda *args: object())
     monkeypatch.setattr(generation, "scores_prompt", lambda *args: False)
-    monkeypatch.setattr(paged, "forward", lambda *args: results)
+
+    def forward(*args):
+        rows, feed = args[-2:]
+        assert [row.last_in_sequence_chunk for row in rows] == [False] * (len(rows) - 1) + [True]
+        assert feed.keep_all_rows == bool(drafts)
+        return results
+
+    monkeypatch.setattr(paged, "forward", forward)
 
     assert sequence.forward(runner, model, scheduler) is None
-    assert request.num_computed_tokens == 4
-    assert runner.pending[1].values == {"a": [(final, 0)]}
+    assert request.num_computed_tokens == 4 + len(drafts)
+    assert runner.pending[1].values == {"a": [(final, row) for row in range(1 + len(drafts))]}
