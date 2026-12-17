@@ -1,5 +1,6 @@
-"""Opt in with FURIOSA_WAN_CHECKPOINT pointing to a local Wan 2.1 T2V 14B snapshot."""
+"""Set FURIOSA_WAN_CHECKPOINT to a local Wan 2.1 or Wan 2.2 T2V snapshot."""
 
+import json
 import os
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -17,6 +18,9 @@ def test_wan_omni_reuses_worker_across_video_lengths(monkeypatch: pytest.MonkeyP
         pytest.skip("set FURIOSA_WAN_CHECKPOINT to run Wan on four chips")
     if not (Path(checkpoint) / "model_index.json").is_file():
         pytest.fail("FURIOSA_WAN_CHECKPOINT must name a local Diffusers snapshot")
+    index = json.loads((Path(checkpoint) / "model_index.json").read_bytes())
+    # At shift 12 two steps stop above the switch. Three exercise both experts.
+    steps = 3 if index.get("transformer_2") else 2
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
     from vllm_omni.entrypoints.omni import Omni
@@ -49,7 +53,7 @@ def test_wan_omni_reuses_worker_across_video_lengths(monkeypatch: pytest.MonkeyP
         def generate(frames: int) -> npt.NDArray[np.float32]:
             prompt = OmniTextPrompt(prompt="A kite flies above a beach", negative_prompt="blur")
             params = OmniDiffusionSamplingParams(
-                width=832, height=480, num_frames=frames, fps=16, num_inference_steps=2, seed=0
+                width=832, height=480, num_frames=frames, fps=16, num_inference_steps=steps, seed=0
             )
             [result] = omni.generate(prompt, params, use_tqdm=False)
             assert result.finished and result.final_output_type == "video"

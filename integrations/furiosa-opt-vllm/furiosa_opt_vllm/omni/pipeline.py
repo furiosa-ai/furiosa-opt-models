@@ -32,11 +32,10 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     remote = not Path(od_config.model).is_dir()
     pipelines = ("MiniMaxH3Pipeline", "WanPipeline")
     supported = od_config.model_class_name in pipelines
-    if remote and supported:
-        validate(od_config)
     # Omni chooses the adapter, while the engine selects a pipeline from the index.
     # Reject a mismatch before fetching shards or opening the device.
     index = path / "model_index.json"
+    boundary_ratio = None
     if supported and index.is_file():
         document = json.loads(index.read_bytes())
         declared = document.get("_class_name") if isinstance(document, dict) else None
@@ -44,6 +43,12 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
             raise ValueError(
                 f"Omni selected {od_config.model_class_name} for a {declared} checkpoint"
             )
+        if declared == "WanPipeline":
+            # Both Wan checkpoints share a class. Only the index identifies the
+            # sampling profile before the engine checks all component documents.
+            boundary_ratio = document.get("boundary_ratio")
+    if remote and supported:
+        validate(od_config, boundary_ratio)
     options = engine.LoadOptions()
     # Preserve the registry's refusal for other architectures before fetching weights.
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
@@ -55,7 +60,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         fetch(od_config, path)
         checkpoint = engine.Checkpoint(path)
     else:
-        validate(od_config)
+        validate(od_config, boundary_ratio)
     if od_config.model_class_name == "WanPipeline":
         from transformers import T5Tokenizer
 
@@ -81,7 +86,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 
 
-def validate(od_config: OmniDiffusionConfig) -> None:
+def validate(od_config: OmniDiffusionConfig, boundary_ratio: float | None) -> None:
     """Refuse unsupported framework choices before fetching checkpoint weights."""
     wan = od_config.model_class_name == "WanPipeline"
     name = "Wan" if wan else "H3"
@@ -107,7 +112,7 @@ def validate(od_config: OmniDiffusionConfig) -> None:
     if wan:
         from .wan import validate_config
 
-        validate_config(od_config)
+        validate_config(od_config, boundary_ratio)
 
 
 def directory(od_config: OmniDiffusionConfig) -> Path:

@@ -54,7 +54,7 @@ CARGO=cargo-furiosa-opt uv pip install --torch-backend cpu ./integrations/furios
 <!-- --8<-- [end:vllm] -->
 
 Installation registers the platform plugin with vLLM.
-The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, also installs vLLM-Omni for [MiniMax H3 video with stereo audio](../serving/minimax-h3.md) and [Wan 2.1 text-to-video](../serving/wan.md).
+The `omni` extra, `./integrations/furiosa-opt-vllm[omni]`, also installs vLLM-Omni for [MiniMax H3 video with stereo audio](../serving/minimax-h3.md) and [Wan 2.1 and 2.2 text-to-video](../serving/wan.md).
 The plugin uses [vLLM's CPU build](https://docs.vllm.ai/en/stable/getting_started/installation/cpu/), whose torch comes from PyTorch's CPU index.
 
 ### SGLang

@@ -362,43 +362,61 @@ def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str,
 
 
 @pytest.mark.parametrize(
-    ("overrides", "reason"),
+    ("boundary_ratio", "overrides", "reason"),
     [
-        ({"max_num_seqs": 4}, "--max-num-seqs 1"),
-        ({"parallel_config": {"text_encoder_tp_size": 2}}, "text_encoder_tp_size=1"),
-        ({"parallel_config": {"vae_patch_parallel_size": 2}}, "vae_patch_parallel_size=1"),
-        ({"parallel_config": {"vae_parallel_mode": "spatial_shard_height"}}, "vae_parallel_mode"),
-        ({"step_execution": True}, "without step execution"),
-        ({"boundary_ratio": 0.875}, "single-transformer"),
-        ({"flow_shift": 5.0}, "flow_shift=3"),
-        ({"model_loaded": {"text_encoder": False}}, "text encoder"),
-        ({"enable_prompt_embed_cache": True}, "does not cache prompt embeddings"),
-        ({"diffusion_attention_config": {"default": "FLASH_ATTN"}}, "attention overrides"),
+        (None, {"max_num_seqs": 4}, "--max-num-seqs 1"),
+        (None, {"parallel_config": {"text_encoder_tp_size": 2}}, "text_encoder_tp_size=1"),
+        (None, {"parallel_config": {"vae_patch_parallel_size": 2}}, "vae_patch_parallel_size=1"),
         (
+            None,
+            {"parallel_config": {"vae_parallel_mode": "spatial_shard_height"}},
+            "vae_parallel_mode",
+        ),
+        (None, {"step_execution": True}, "without step execution"),
+        (None, {"boundary_ratio": 0.875}, "single-transformer"),
+        (None, {"flow_shift": 5.0}, "flow_shift=3"),
+        (0.875, {"boundary_ratio": 0.5}, "boundary_ratio=0.875"),
+        (0.875, {"flow_shift": 3.0}, "flow_shift=12"),
+        (
+            0.875,
+            {"boundary_ratio": 0.875, "model_loaded": {"transformer_2": False}},
+            "transformer_2",
+        ),
+        (None, {"model_loaded": {"text_encoder": False}}, "text encoder"),
+        (None, {"enable_prompt_embed_cache": True}, "does not cache prompt embeddings"),
+        (None, {"diffusion_attention_config": {"default": "FLASH_ATTN"}}, "attention overrides"),
+        (
+            None,
             {"diffusion_attention_config": {"per_role": {"cross": "SAGE_ATTN"}}},
             "attention overrides",
         ),
-        ({"diffusion_kv_cache_dtype": "fp8"}, "KV cache quantization"),
-        ({"diffusion_kv_cache_skip_steps": "0-2"}, "KV cache quantization"),
-        ({"diffusion_kv_cache_skip_layers": "1"}, "KV cache quantization"),
-        ({"omni_kv_config": {"need_recv_cache": True}}, "transferred KV caches"),
-        ({"cache_backend": "tea_cache"}, "Wan cache backend 'tea_cache'"),
-        ({"dtype": torch.float16}, "bfloat16"),
+        (None, {"diffusion_kv_cache_dtype": "fp8"}, "KV cache quantization"),
+        (None, {"diffusion_kv_cache_skip_steps": "0-2"}, "KV cache quantization"),
+        (None, {"diffusion_kv_cache_skip_layers": "1"}, "KV cache quantization"),
+        (None, {"omni_kv_config": {"need_recv_cache": True}}, "transferred KV caches"),
+        (None, {"cache_backend": "tea_cache"}, "Wan cache backend 'tea_cache'"),
+        (None, {"dtype": torch.float16}, "bfloat16"),
     ],
 )
 def test_refuses_wan_options_before_weights(
-    remote_checkpoint: tuple[Path, Path, list[str]], overrides: dict[str, object], reason: str
+    remote_checkpoint: tuple[Path, Path, list[str]],
+    boundary_ratio: float | None,
+    overrides: dict[str, object],
+    reason: str,
 ) -> None:
     repository, _, transferred = remote_checkpoint
-    _ = (repository / "model_index.json").write_text(json.dumps({"_class_name": "WanPipeline"}))
+    index: dict[str, object] = {"_class_name": "WanPipeline"}
+    if boundary_ratio is not None:
+        index["transformer_2"] = ["diffusers", "WanTransformer3DModel"]
+        index["boundary_ratio"] = boundary_ratio
+    _ = (repository / "model_index.json").write_text(json.dumps(index))
     config = remote_config("WanPipeline", overrides)
     with pytest.raises(NotImplementedError, match=reason):
         _ = build(od_config=config)
     assert "model_index.json" in transferred
 
 
-@pytest.fixture
-def wan() -> tuple[WanPipeline, Mock]:
+def wan(boundary_ratio: float | None = None) -> tuple[WanPipeline, Mock]:
     """Use a small real T5 vocabulary and replace only the native generation call."""
     import furiosa_opt_engine as engine
 
@@ -413,17 +431,17 @@ def wan() -> tuple[WanPipeline, Mock]:
         ],
         extra_ids=0,
     )
-    owner = Mock(spec=engine.wan.Pipeline)
+    owner = Mock(spec=engine.wan.Pipeline, boundary_ratio=boundary_ratio)
     return WanPipeline(cast(engine.wan.Pipeline, owner), tokenizer), owner.generate
 
 
-def test_wan_prompt_pair_noise_and_video(wan: tuple[WanPipeline, Mock]) -> None:
+def test_wan_prompt_pair_noise_and_video() -> None:
     from vllm_omni.diffusion.postprocess.device_reduction import (
         prepare_diffusion_media_for_transport,
     )
     from vllm_omni.diffusion.postprocess.media import finalize_diffusion_media
 
-    pipeline, generate = wan
+    pipeline, generate = wan()
     params = OmniDiffusionSamplingParams(
         width=832,
         height=480,
@@ -465,37 +483,48 @@ def test_wan_prompt_pair_noise_and_video(wan: tuple[WanPipeline, Mock]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("request_id", "params", "frames", "depth", "steps"),
+    ("boundary_ratio", "request_id", "params", "frames", "depth", "steps"),
     [
-        ("default", OmniDiffusionSamplingParams(), 81, 21, 50),
-        (DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionSamplingParams(num_frames=1), 81, 21, 50),
-        ("first", OmniDiffusionSamplingParams(num_frames=9, num_inference_steps=1), 9, 3, 1),
-        ("last", OmniDiffusionSamplingParams(num_frames=81, num_inference_steps=128), 81, 21, 128),
+        (None, "default", OmniDiffusionSamplingParams(), 81, 21, 50),
+        (0.875, "default", OmniDiffusionSamplingParams(), 81, 21, 40),
+        (None, DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionSamplingParams(num_frames=1), 81, 21, 50),
+        (None, "first", OmniDiffusionSamplingParams(num_frames=9, num_inference_steps=1), 9, 3, 1),
         (
-            DUMMY_DIFFUSION_REQUEST_ID,
+            None,
+            "last",
+            OmniDiffusionSamplingParams(num_frames=81, num_inference_steps=128),
+            81,
+            21,
+            128,
+        ),
+        (
+            0.875,
+            "explicit",
             OmniDiffusionSamplingParams(
-                width=512,
-                height=512,
-                num_frames=1,
-                guidance_scale=0.0,
-                num_inference_steps=2,
-                extra_args={"cfg_text_scale": 1.0, "cfg_img_scale": 1.0},
+                width=832,
+                height=480,
+                num_frames=9,
+                num_inference_steps=20,
+                guidance_scale=4.0,
+                guidance_scale_2=3.0,
+                boundary_ratio=0.875,
+                extra_args={"flow_shift": 12.0},
             ),
             9,
             3,
-            2,
+            20,
         ),
     ],
 )
-def test_wan_defaults_and_startup_warmup(
-    wan: tuple[WanPipeline, Mock],
+def test_wan_sampling_and_prompt_limits(
+    boundary_ratio: float | None,
     request_id: str,
     params: OmniDiffusionSamplingParams,
     frames: int,
     depth: int,
     steps: int,
 ) -> None:
-    pipeline, generate = wan
+    pipeline, generate = wan(boundary_ratio)
     params.generator = [torch.Generator().manual_seed(1)]
     prompt = OmniTextPrompt(
         prompt="red blue " * 255 + "red " + "blue blue red " * 30,
@@ -503,7 +532,8 @@ def test_wan_defaults_and_startup_warmup(
     )
     request = OmniDiffusionRequest(prompt, params, request_id)
     generate.return_value = np.zeros((frames, 1, 1, 3), dtype=np.float32)
-    _ = pipeline.forward(DiffusionRequestBatch([request]))
+    [output] = pipeline.forward(DiffusionRequestBatch([request]))
+    assert output.error is None
     positive, negative, noise = generate.call_args.args
     assert positive == [3, 4] * 255 + [3, 1]
     assert negative == [4, 3] * 255 + [4, 1]
@@ -511,39 +541,73 @@ def test_wan_defaults_and_startup_warmup(
     assert generate.call_args.kwargs == {"num_frames": frames, "num_inference_steps": steps}
 
 
+@pytest.mark.parametrize("boundary_ratio", [None, 0.875])
+def test_wan_startup_warmup(boundary_ratio: float | None) -> None:
+    pipeline, generate = wan(boundary_ratio)
+    params = OmniDiffusionSamplingParams(
+        width=512,
+        height=512,
+        num_frames=1,
+        guidance_scale=0.0,
+        num_inference_steps=2,
+        extra_args={"cfg_text_scale": 1.0, "cfg_img_scale": 1.0},
+        generator=torch.Generator().manual_seed(1),
+    )
+    prompt = OmniTextPrompt(prompt="dummy run")
+    request = OmniDiffusionRequest(prompt, params, DUMMY_DIFFUSION_REQUEST_ID)
+    generate.return_value = np.zeros((9, 1, 1, 3), dtype=np.float32)
+    [output] = pipeline.forward(DiffusionRequestBatch([request]))
+    assert output.error is None
+    assert generate.call_args.kwargs == {"num_frames": 9, "num_inference_steps": 2}
+    assert generate.call_args.args[2].shape == (16, 3, 60, 104)
+
+
 @pytest.mark.parametrize(
-    ("params", "reason"),
+    ("boundary_ratio", "params", "reason"),
     [
-        (OmniDiffusionSamplingParams(width=848), "832x480"),
-        (OmniDiffusionSamplingParams(num_frames=17), "9 or 81 frames"),
-        (OmniDiffusionSamplingParams(num_frames=True), "num_frames must be an integer"),
-        (OmniDiffusionSamplingParams(num_frames=cast(int, 1.0)), "num_frames must be an integer"),
-        (OmniDiffusionSamplingParams(num_inference_steps=0), "between 1 and 128"),
-        (OmniDiffusionSamplingParams(num_inference_steps=129), "between 1 and 128"),
-        (OmniDiffusionSamplingParams(num_outputs_per_prompt=2), "one output"),
-        (OmniDiffusionSamplingParams(num_outputs_per_prompt=True), "one output"),
-        (OmniDiffusionSamplingParams(num_outputs_per_prompt=cast(int, 1.0)), "one output"),
-        (OmniDiffusionSamplingParams(generator=[]), "one CPU generator"),
-        (OmniDiffusionSamplingParams(max_sequence_length=256), "max_sequence_length=512"),
-        (OmniDiffusionSamplingParams(guidance_scale=1.0), "guidance_scale=5"),
-        (OmniDiffusionSamplingParams(guidance_scale_2=4.0), "second transformer"),
-        (OmniDiffusionSamplingParams(extra_args={"flow_shift": 5}), "flow_shift=3"),
-        (OmniDiffusionSamplingParams(extra_args={"sample_solver": "euler"}), "UniPC"),
-        (OmniDiffusionSamplingParams(sigmas=[1.0, 0.0]), "timetable"),
-        (OmniDiffusionSamplingParams(output_type="latent"), "decoded video"),
-        (OmniDiffusionSamplingParams(extra_args={"video_path": "ref.mp4"}), "video_path"),
-        (OmniDiffusionSamplingParams(extra_args={"audio_path": "ref.wav"}), "audio_path"),
-        (OmniDiffusionSamplingParams(extra_args={"aspect_ratio": "1:1"}), "aspect_ratio"),
-        (OmniDiffusionSamplingParams(extra_args={"short_edge": 720}), "short_edge"),
-        (OmniDiffusionSamplingParams(extra_args={"start_time_seconds": 0.0}), "start_time_seconds"),
-        (OmniDiffusionSamplingParams(extra_args={"sound_duration": 2.0}), "sound_duration"),
-        (OmniDiffusionSamplingParams(extra_args={"preencode_mp4": True}), "MP4 encoding"),
+        (None, OmniDiffusionSamplingParams(width=848), "832x480"),
+        (None, OmniDiffusionSamplingParams(num_frames=17), "9 or 81 frames"),
+        (None, OmniDiffusionSamplingParams(num_frames=True), "num_frames must be an integer"),
+        (
+            None,
+            OmniDiffusionSamplingParams(num_frames=cast(int, 1.0)),
+            "num_frames must be an integer",
+        ),
+        (None, OmniDiffusionSamplingParams(num_inference_steps=0), "between 1 and 128"),
+        (None, OmniDiffusionSamplingParams(num_inference_steps=129), "between 1 and 128"),
+        (None, OmniDiffusionSamplingParams(num_outputs_per_prompt=2), "one output"),
+        (None, OmniDiffusionSamplingParams(num_outputs_per_prompt=True), "one output"),
+        (None, OmniDiffusionSamplingParams(num_outputs_per_prompt=cast(int, 1.0)), "one output"),
+        (None, OmniDiffusionSamplingParams(generator=[]), "one CPU generator"),
+        (None, OmniDiffusionSamplingParams(max_sequence_length=256), "max_sequence_length=512"),
+        (None, OmniDiffusionSamplingParams(guidance_scale=1.0), "guidance_scale=5"),
+        (None, OmniDiffusionSamplingParams(guidance_scale_2=4.0), "second transformer"),
+        (None, OmniDiffusionSamplingParams(boundary_ratio=0.875), "second transformer"),
+        (None, OmniDiffusionSamplingParams(extra_args={"flow_shift": 5}), "flow_shift=3"),
+        (0.875, OmniDiffusionSamplingParams(guidance_scale=5.0), "guidance_scale=4"),
+        (0.875, OmniDiffusionSamplingParams(guidance_scale_2=4.0), "guidance_scale_2=3"),
+        (0.875, OmniDiffusionSamplingParams(boundary_ratio=0.5), "boundary_ratio=0.875"),
+        (0.875, OmniDiffusionSamplingParams(extra_args={"flow_shift": 3}), "flow_shift=12"),
+        (None, OmniDiffusionSamplingParams(extra_args={"sample_solver": "euler"}), "UniPC"),
+        (None, OmniDiffusionSamplingParams(sigmas=[1.0, 0.0]), "timetable"),
+        (None, OmniDiffusionSamplingParams(output_type="latent"), "decoded video"),
+        (None, OmniDiffusionSamplingParams(extra_args={"video_path": "ref.mp4"}), "video_path"),
+        (None, OmniDiffusionSamplingParams(extra_args={"audio_path": "ref.wav"}), "audio_path"),
+        (None, OmniDiffusionSamplingParams(extra_args={"aspect_ratio": "1:1"}), "aspect_ratio"),
+        (None, OmniDiffusionSamplingParams(extra_args={"short_edge": 720}), "short_edge"),
+        (
+            None,
+            OmniDiffusionSamplingParams(extra_args={"start_time_seconds": 0.0}),
+            "start_time_seconds",
+        ),
+        (None, OmniDiffusionSamplingParams(extra_args={"sound_duration": 2.0}), "sound_duration"),
+        (None, OmniDiffusionSamplingParams(extra_args={"preencode_mp4": True}), "MP4 encoding"),
     ],
 )
 def test_wan_refuses_unsupported_requests_before_generation(
-    wan: tuple[WanPipeline, Mock], params: OmniDiffusionSamplingParams, reason: str
+    boundary_ratio: float | None, params: OmniDiffusionSamplingParams, reason: str
 ) -> None:
-    pipeline, generate = wan
+    pipeline, generate = wan(boundary_ratio)
     request = OmniDiffusionRequest(prompt="red", sampling_params=params, request_id="refused")
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error_status_code == 400 and output.error and reason in output.error
@@ -557,10 +621,8 @@ def test_wan_refuses_unsupported_requests_before_generation(
         OmniTextPrompt(prompt="red", additional_information={"negative_prompt_embeds": [1]}),
     ],
 )
-def test_wan_refuses_conditioned_prompts(
-    wan: tuple[WanPipeline, Mock], prompt: OmniTextPrompt
-) -> None:
-    pipeline, generate = wan
+def test_wan_refuses_conditioned_prompts(prompt: OmniTextPrompt) -> None:
+    pipeline, generate = wan()
     request = OmniDiffusionRequest(prompt, OmniDiffusionSamplingParams(), "conditioned")
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error_status_code == 400 and "accepts text" in (output.error or "")

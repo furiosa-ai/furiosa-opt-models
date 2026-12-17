@@ -1,8 +1,9 @@
-"""Wan 2.1 text-to-video requests over one resident four-chip pipeline."""
+"""Wan 2.1 and 2.2 text-to-video requests over one four-chip pipeline."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, final
 
 import torch
@@ -33,7 +34,32 @@ if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 
-def validate_config(config: OmniDiffusionConfig) -> None:
+@dataclass(frozen=True)
+class Sampling:
+    """The native UniPC and guidance settings accepted by Omni for one checkpoint."""
+
+    steps: int
+    flow_shift: int
+    guidance: int
+    guidance_2: int | None = None
+    boundary_ratio: float | None = None
+
+
+def sampling(boundary_ratio: float | None) -> Sampling:
+    if boundary_ratio is None:
+        return Sampling(steps=50, flow_shift=3, guidance=5)
+    # At 480p A14B uses shift 12 even though its stored scheduler declares 3.
+    # Omni's Wan denoising loop applies the first scale at and above the boundary.
+    return Sampling(
+        steps=40,
+        flow_shift=12,
+        guidance=4,
+        guidance_2=3,
+        boundary_ratio=boundary_ratio,
+    )
+
+
+def validate_config(config: OmniDiffusionConfig, boundary_ratio: float | None) -> None:
     # The scheduler lives outside the worker. Changing only the worker's copy cannot
     # narrow the request batches admitted by the stock Wan deploy configuration.
     if config.max_num_seqs != 1:
@@ -48,14 +74,21 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise NotImplementedError("Wan requires vae_patch_parallel_size=1, vae_parallel_mode=tile")
     if config.step_execution or config.streaming_output:
         raise NotImplementedError("Wan serves complete requests without step execution")
-    if config.task_type not in (None, "t2v") or config.boundary_ratio is not None:
-        raise NotImplementedError("Wan 2.1 serves single-transformer text-to-video only")
+    if config.task_type not in (None, "t2v"):
+        raise NotImplementedError("Wan serves text-to-video only")
+    if config.boundary_ratio not in (None, boundary_ratio):
+        if boundary_ratio is None:
+            raise NotImplementedError("Wan 2.1 serves single-transformer text-to-video only")
+        raise NotImplementedError(f"Wan 2.2 requires boundary_ratio={boundary_ratio}")
     if any(
         not config.model_loaded.get(name, True) for name in ("text_encoder", "transformer", "vae")
     ):
         raise NotImplementedError("Wan requires its text encoder, transformer and VAE")
-    if config.flow_shift not in (None, 3.0):
-        raise NotImplementedError("Wan 2.1 requires UniPC flow_shift=3")
+    if boundary_ratio is not None and not config.model_loaded.get("transformer_2", True):
+        raise NotImplementedError("Wan 2.2 requires transformer_2")
+    shift = sampling(boundary_ratio).flow_shift
+    if config.flow_shift not in (None, shift):
+        raise NotImplementedError(f"Wan requires UniPC flow_shift={shift}")
     if config.enable_prompt_embed_cache:
         raise NotImplementedError("Wan does not cache prompt embeddings")
     attention = config.diffusion_attention_config
@@ -88,6 +121,7 @@ class WanPipeline(nn.Module):
         super().__init__()
         self.owner = owner
         self.tokenizer = tokenizer
+        self.sampling = sampling(owner.boundary_ratio)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """The Omni loader calls this after the engine has loaded all components."""
@@ -102,7 +136,7 @@ class WanPipeline(nn.Module):
             return [DiffusionOutput.from_exception(error) for _ in batch.requests]
         request = batch.requests[0]
         try:
-            frames, steps = profile(request)
+            frames, steps = profile(request, self.sampling)
             prompt, negative = prompts(request)
             generator = request.sampling_params.generator
             if isinstance(generator, list) and len(generator) == 1:
@@ -172,10 +206,10 @@ def prompts(request: OmniDiffusionRequest) -> tuple[str, str]:
     return positive, negative or ""
 
 
-def profile(request: OmniDiffusionRequest) -> tuple[int, int]:
+def profile(request: OmniDiffusionRequest, defaults: Sampling) -> tuple[int, int]:
     """Resolve the frame and step counts before drawing noise or calling the engine."""
     params = request.sampling_params
-    steps = 50 if params.num_inference_steps is None else params.num_inference_steps
+    steps = defaults.steps if params.num_inference_steps is None else params.num_inference_steps
     if type(steps) is not int or not 1 <= steps <= 128:
         raise OmniClientError("Wan num_inference_steps must be between 1 and 128")
     if type(params.num_outputs_per_prompt) is not int or params.num_outputs_per_prompt != 1:
@@ -204,27 +238,37 @@ def profile(request: OmniDiffusionRequest) -> tuple[int, int]:
             raise OmniClientError("Wan requires 832x480 and 9 or 81 frames")
     if params.max_sequence_length not in (None, 512):
         raise OmniClientError("Wan requires max_sequence_length=512")
+    # Omni fills an omitted second scale from the first, even for the zero-guidance probe.
+    guidance = defaults.guidance
     if (
-        (not warmup and params.guidance_scale_provided and params.guidance_scale != 5.0)
+        (not warmup and params.guidance_scale_provided and params.guidance_scale != guidance)
         or params.guidance_rescale != 0.0
         or params.cfg_normalize
         or params.true_cfg_scale is not None
     ):
-        raise OmniClientError("Wan requires guidance_scale=5")
-    if params.guidance_scale_2_provided or params.boundary_ratio is not None:
-        raise OmniClientError("Wan 2.1 has no second transformer or guidance scale")
+        raise OmniClientError(f"Wan requires guidance_scale={guidance}")
+    if defaults.boundary_ratio is None:
+        if params.guidance_scale_2_provided or params.boundary_ratio is not None:
+            raise OmniClientError("Wan 2.1 has no second transformer or guidance scale")
+    else:
+        if params.guidance_scale_2_provided and params.guidance_scale_2 != defaults.guidance_2:
+            raise OmniClientError(f"Wan 2.2 requires guidance_scale_2={defaults.guidance_2}")
+        if params.boundary_ratio not in (None, defaults.boundary_ratio):
+            raise OmniClientError(f"Wan 2.2 requires boundary_ratio={defaults.boundary_ratio}")
     solver: object = params.extra_args.get("sample_solver", "unipc")
     if (
         not isinstance(solver, str)
         or solver.strip().lower() != "unipc"
-        or params.extra_args.get("flow_shift") not in (None, 3.0)
+        or params.extra_args.get("flow_shift") not in (None, defaults.flow_shift)
         or params.timesteps is not None
         or params.timestep is not None
         or params.sigmas is not None
         or params.extra_step_kwargs
         or params.eta != 0.0
     ):
-        raise OmniClientError("Wan requires UniPC with flow_shift=3 and its own timetable")
+        raise OmniClientError(
+            f"Wan requires UniPC with flow_shift={defaults.flow_shift} and its own timetable"
+        )
     if (
         params.latents is not None
         or params.image_latent is not None
@@ -246,9 +290,9 @@ def profile(request: OmniDiffusionRequest) -> tuple[int, int]:
         "sound_duration",
     ):
         if params.extra_args.get(name) is not None:
-            raise OmniClientError(f"Wan 2.1 text-to-video does not support {name}")
+            raise OmniClientError(f"Wan text-to-video does not support {name}")
     if params.extra_args.get("generate_sound"):
-        raise OmniClientError("Wan 2.1 generates video without audio")
+        raise OmniClientError("Wan generates video without audio")
     if params.extra_args.get("preencode_mp4"):
         raise OmniClientError("Wan leaves MP4 encoding to the server")
     return frames, steps

@@ -16,12 +16,18 @@ __all__ = [
 @typing.final
 class Pipeline:
     r"""
-    A loaded Wan 2.1 T2V 14B model. Calls on its four chips run one at a time.
+    A loaded Wan 2.1 T2V 14B or Wan 2.2 T2V A14B model. Calls on its four chips run one at a time.
     """
 
     chips: builtins.int
     @property
     def max_num_seqs(self) -> builtins.int: ...
+    @property
+    def boundary_ratio(self) -> builtins.float | None:
+        r"""
+        The fraction of training timesteps below which the low-noise expert runs.
+        Single-transformer checkpoints return None.
+        """
     @property
     def device(self) -> engine.Device: ...
     def generate(
@@ -37,6 +43,7 @@ class Pipeline:
         Generate one RGB video from two UMT5 ID sequences and a contiguous FP32 noise array.
 
         Each prompt includes EOS and has at most 512 IDs. For 9 or 81 frames, noise has
-        shape (16, 3 or 21, 60, 104). UniPC uses shift 3, guidance 5 and 50 steps by default.
+        shape (16, 3 or 21, 60, 104). Wan 2.1 uses 50 UniPC steps, shift 3 and guidance 5 by default.
+        Wan 2.2 uses 40 steps, shift 12 and high/low guidance 4 and 3.
         The result is a completed FP32 array of shape (frames, 480, 832, 3) with values in [-1, 1].
         """

@@ -79,8 +79,9 @@ Keep reference files and test logs in private storage.
 
 ### Wan pipeline test
 
-Set `FURIOSA_WAN_CHECKPOINT` to a local [Wan 2.1](../serving/wan.md#checkpoint-and-settings) snapshot to run the vLLM-Omni integration test.
-It serves 9, 81 and 9 frames in the same worker with two sampling steps per request.
+Set `FURIOSA_WAN_CHECKPOINT` to a local [Wan 2.1 or 2.2](../serving/wan.md#checkpoint-and-settings) snapshot to run the vLLM-Omni integration test.
+It serves 9, 81 and 9 frames in the same worker.
+The test uses two steps for Wan 2.1 and three for Wan 2.2 so that it exercises both experts.
 It checks the output range and shape and verifies that replaying the short request with the same seed reproduces the same frames.
 Without the checkpoint variable, this test is skipped.
 

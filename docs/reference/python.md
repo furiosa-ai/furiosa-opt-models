@@ -86,7 +86,7 @@ See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
-A [Wan 2.1](../serving/wan.md) load returns a four-chip `Pipeline` that accepts two sequences of UMT5 token IDs and the initial noise.
+A [Wan](../serving/wan.md) load returns a four-chip `Pipeline` that accepts two sequences of UMT5 token IDs and the initial noise.
 Its `generate` call returns a complete RGB video as a NumPy array.
 
 ::: furiosa_opt_engine.wan.Pipeline
