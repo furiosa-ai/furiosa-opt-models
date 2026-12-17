@@ -8,6 +8,7 @@ use crate::load::Load;
 use crate::ops::normalization::adaptive::blocks::{Block, Blocks, Halves, Lanes, Part};
 use crate::ops::pointwise::add::{Add, Term};
 use crate::specialize::diffusion::Run;
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use furiosa_opt_std::prelude::*;
 
 /// Affine-free layer normalization with a timestep-dependent shift and scale.
@@ -16,10 +17,11 @@ pub(super) struct AdaptiveNorm;
 
 /// Gate the self-attention residual and apply the learned cross-attention norm
 /// to the same rounded rows in SRAM. Both results feed the next branch.
-#[derive(DeviceSend, Load)]
-pub(super) struct GatedNorm {
-    weight: Feature,
-    bias: Feature,
+#[derive(DeviceSend, Load, Residency)]
+#[residency(memory(X))]
+pub(super) struct GatedNorm<X: Memory = Hbm> {
+    weight: X::Tensor<bf16, Chips, m![Hidden]>,
+    bias: X::Tensor<bf16, Chips, m![Hidden]>,
 }
 
 /// The two normalized branches and their output gates, in checkpoint order.

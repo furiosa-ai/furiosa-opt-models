@@ -1,6 +1,6 @@
-//! Request-local flow UniPC history and launch order for Wan 2.1.
+//! Request-local flow UniPC history and launch order for Wan.
 
-use super::Request;
+use super::{Request, experts::Expert};
 use crate::forward_four;
 use furiosa_opt_models::models::diffusion::wan::{
     sampling::{self, Advance, Estimate, Latent, Scalars, Step, Steps},
@@ -19,26 +19,48 @@ pub(super) struct History<R: AxisName> {
     older_model: Option<Latent<R>>,
 }
 
-/// Project all timesteps in one launch and borrow the resulting rows without copying HBM.
+/// Project each expert's contiguous span. The solver still uses the single
+/// schedule built over the entire interval, including the step across the switch.
 pub(super) async fn prepare(
     device: &mut Device,
-    conditioning: &Conditioning,
-    count: Steps,
+    steps: Vec<Step>,
+    first: &Conditioning,
+    low: Option<&Expert>,
 ) -> io::Result<Schedule> {
-    let steps = sampling::wan21(count);
+    let boundary = steps.partition_point(|step| !step.is_low_noise());
+    let mut rows = Vec::with_capacity(steps.len());
+    project(device, first, &steps[..boundary], &mut rows).await?;
+    if let Some(low) = low
+        && boundary < steps.len()
+    {
+        project(
+            device,
+            &low.stages.conditioning,
+            &steps[boundary..],
+            &mut rows,
+        )
+        .await?;
+    }
+    Ok(steps.into_iter().zip(rows).collect::<Vec<_>>().into_iter())
+}
+
+async fn project(
+    device: &mut Device,
+    conditioning: &Conditioning,
+    steps: &[Step],
+    rows: &mut Vec<Timestep>,
+) -> io::Result<()> {
+    let count = Steps::try_from(steps.len())?;
     let times: Vec<_> = steps.iter().map(|step| step.timestep() as f32).collect();
     let input = step_input(device, &times).await?;
     let projected = device
         .launch(forward_four, (conditioning, (), &mut (), &input))
         .await
         .map_err(io::Error::other)?;
-    let rows = Timestep::rows(projected, count);
-    steps
-        .into_iter()
-        .zip(rows)
-        .map(|(step, time)| Ok((step, time?)))
-        .collect::<io::Result<Vec<_>>>()
-        .map(Vec::into_iter)
+    for row in Timestep::rows(projected, count) {
+        rows.push(row?);
+    }
+    Ok(())
 }
 
 impl<const F: usize> Request<'_, F> {
@@ -59,12 +81,7 @@ impl<const F: usize> Request<'_, F> {
         let device = &mut *self.device;
         let (positive, negative) = self
             .denoiser
-            .predict(
-                device,
-                &self.pipeline.weights.transformer,
-                time,
-                &self.latent,
-            )
+            .predict(device, step.is_low_noise(), time, &self.latent)
             .await?;
         let scalars: Scalars = sampling::coefficients(step)
             .to_hbm(&mut device.pdma)

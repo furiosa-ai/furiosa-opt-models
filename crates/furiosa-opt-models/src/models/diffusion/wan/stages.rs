@@ -1,4 +1,4 @@
-//! Learned denoiser boundaries for the Wan 2.1 T2V 14B Diffusers transformer.
+//! Learned denoiser boundaries for the shared Wan T2V 14B Diffusers transformer.
 //!
 //! The launch entries share the block's four-chip layout. Video and prompt rows
 //! are contiguous across chips, and the boundary coefficients and timestep

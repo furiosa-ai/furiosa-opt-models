@@ -1,65 +1,88 @@
 //! Request-local conditioning and four-chip transformer submission.
 
+use super::experts::{Active, Expert, Loading};
 use crate::{forward_four, residency::Completion};
 use furiosa_opt_models::models::diffusion::wan::{
-    LAYERS, Transformer,
+    LAYERS,
     attention::{Prompt, PromptPack, Rows, Video},
     block::Condition,
     sampling::Latent,
-    stages::{HeadRows, Timestep},
-    text::{TokenIds, UMT5EncoderModel},
+    stages::{HeadRows, PromptInput, Timestep},
 };
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_std::{prelude::*, runtime::launch};
 use std::io;
 
-/// One set of prompt K/V for the entire schedule.
-pub(super) struct Branch(Vec<Prompt>);
+/// The UMT5 outputs remain valid across experts. Their projections do not.
+pub(super) struct Prompts {
+    pub positive: PromptInput,
+    pub negative: PromptInput,
+    pub pack: PromptPack,
+}
 
-impl Branch {
-    pub(super) async fn prepare(
+struct Phase<'a> {
+    weights: Active<'a>,
+    positive: Vec<Prompt>,
+    negative: Vec<Prompt>,
+}
+
+impl<'a> Phase<'a> {
+    async fn prepare(
         device: &mut Device,
-        text: &UMT5EncoderModel,
-        weights: &Transformer,
-        pack: &PromptPack,
-        ids: TokenIds<'_>,
+        weights: Loading<'a>,
+        prompts: &Prompts,
     ) -> io::Result<Self> {
-        let encoded = super::text::encode(device, text, ids).await?;
+        let weights = weights.ready().await?;
+        let positive = Self::project(device, &weights, &prompts.pack, &prompts.positive).await?;
+        let negative = Self::project(device, &weights, &prompts.pack, &prompts.negative).await?;
+        Ok(Self {
+            weights,
+            positive,
+            negative,
+        })
+    }
+
+    async fn project(
+        device: &mut Device,
+        weights: &Active<'_>,
+        pack: &PromptPack,
+        encoded: &PromptInput,
+    ) -> io::Result<Vec<Prompt>> {
+        let (stages, blocks) = weights.parts();
         let rows = device
-            .launch(
-                forward_four,
-                (&weights.stages.conditioning, (), &mut (), &encoded),
-            )
+            .launch(forward_four, (&stages.conditioning, (), &mut (), encoded))
             .await
             .map_err(io::Error::other)?;
         let mut cache = Vec::with_capacity(LAYERS);
-        for block in &weights.blocks {
+        for block in blocks {
             let kv = device
                 .launch(forward_four, (block, (), &mut (), (&rows, pack)))
                 .await
                 .map_err(io::Error::other)?;
             cache.push(kv);
         }
-        Ok(Self(cache))
+        Ok(cache)
     }
 }
 
 /// Both CFG branches share the video geometry and two rotating hidden buffers.
 /// Only the compact first prediction survives the second branch.
-pub(super) struct Denoiser<R: AxisName> {
+pub(super) struct Denoiser<'a, R: AxisName> {
     video: Video<R>,
-    positive: Branch,
-    negative: Branch,
+    phase: Option<Phase<'a>>,
+    next: Option<(&'a Expert, Prompts)>,
     hidden: [HbmBuffer; 2],
 }
 
-impl<R: AxisName> Denoiser<R> {
-    pub(super) fn new(
-        device: &Device,
+impl<'a, R: AxisName> Denoiser<'a, R> {
+    pub(super) async fn new(
+        device: &mut Device,
         video: Video<R>,
-        positive: Branch,
-        negative: Branch,
+        prompts: Prompts,
+        first: Loading<'a>,
+        low: Option<&'a Expert>,
     ) -> io::Result<Self> {
+        let phase = Phase::prepare(device, first, &prompts).await?;
         let reserve = || {
             Rows::<R>::alloc(device)
                 .map(HbmTensor::into_buffer)
@@ -67,8 +90,8 @@ impl<R: AxisName> Denoiser<R> {
         };
         Ok(Self {
             video,
-            positive,
-            negative,
+            phase: Some(phase),
+            next: low.map(|expert| (expert, prompts)),
             hidden: [reserve()?, reserve()?],
         })
     }
@@ -76,19 +99,32 @@ impl<R: AxisName> Denoiser<R> {
     pub(super) async fn predict(
         &mut self,
         device: &mut Device,
-        weights: &Transformer,
+        low_noise: bool,
         timestep: &Timestep,
         latent: &Latent<R>,
     ) -> io::Result<(HeadRows<R>, HeadRows<R>)> {
+        if low_noise && let Some((expert, prompts)) = &self.next {
+            // Both branches of the preceding step have retired. Free their weights
+            // and K/V before placement. Retain the inputs until a retry can succeed.
+            self.phase = None;
+            let loading = expert.prefetch(device)?;
+            self.phase = Some(Phase::prepare(device, loading, prompts).await?);
+            self.next = None;
+        }
+        let phase = self
+            .phase
+            .as_ref()
+            .expect("a prepared denoising step has an expert");
+        let (stages, _) = phase.weights.parts();
         let patches = device
-            .launch(forward_four, (&weights.stages.patch, (), &mut (), latent))
+            .launch(forward_four, (&stages.patch, (), &mut (), latent))
             .await
             .map_err(io::Error::other)?;
         let positive = self
-            .branch(device, weights, timestep, &self.positive, &patches)
+            .branch(device, &phase.weights, timestep, &phase.positive, &patches)
             .await?;
         let negative = self
-            .branch(device, weights, timestep, &self.negative, &patches)
+            .branch(device, &phase.weights, timestep, &phase.negative, &patches)
             .await?;
         Ok((positive, negative))
     }
@@ -96,13 +132,14 @@ impl<R: AxisName> Denoiser<R> {
     async fn branch(
         &self,
         device: &mut Device,
-        weights: &Transformer,
+        weights: &Active<'_>,
         timestep: &Timestep,
-        prompt: &Branch,
+        prompt: &[Prompt],
         patches: &Rows<R>,
     ) -> io::Result<HeadRows<R>> {
+        let (stages, blocks) = weights.parts();
         let mut flight = Flight(Vec::with_capacity(LAYERS));
-        for (index, block) in weights.blocks.iter().enumerate() {
+        for (index, block) in blocks.iter().enumerate() {
             // Device launches run in order. Each block reads the previous slot
             // and replaces the result two launches back, after its last reader.
             let previous: Rows<R>;
@@ -115,7 +152,7 @@ impl<R: AxisName> Denoiser<R> {
             let mut output: Rows<R> = alias(&self.hidden[index % 2], ..)?;
             let condition = Condition {
                 video: &self.video,
-                prompt: &prompt.0[index],
+                prompt: &prompt[index],
                 timestep,
             };
             let submitted = launch(
@@ -135,7 +172,7 @@ impl<R: AxisName> Denoiser<R> {
         device
             .launch(
                 forward_four,
-                (&weights.stages.head, (), &mut (), (timestep, &output)),
+                (&stages.head, (), &mut (), (timestep, &output)),
             )
             .await
             .map_err(io::Error::other)

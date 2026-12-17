@@ -6,23 +6,25 @@ use super::residual::{self, AdaptiveNorm, GatedNorm};
 use super::stages::{BlockModulation, Timestep};
 use crate::load::Load;
 use crate::modules::diffusion::Modulated;
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// Gated self-attention, normalized cross-attention and the gated feed-forward branch.
 ///
 /// Source: https://github.com/huggingface/diffusers/blob/f27949dad9f88a34eb22ff80956bbbb940cdbd2b/src/diffusers/models/transformers/transformer_wan.py
-#[derive(DeviceSend, Load)]
-pub struct Block {
-    scale_shift_table: BlockModulation,
+#[derive(DeviceSend, Load, Residency)]
+#[residency(memory(X))]
+pub struct Block<X: Memory = Hbm> {
+    scale_shift_table: BlockModulation<X>,
     #[load(rename = "attn1")]
-    self_attention: attention::VideoWeights,
+    self_attention: attention::VideoWeights<X>,
     #[load(rename = "norm2")]
-    cross_norm: GatedNorm,
+    cross_norm: GatedNorm<X>,
     #[load(rename = "attn2")]
-    cross_attention: attention::Weights,
+    cross_attention: attention::CrossWeights<X>,
     #[load(rename = "ffn")]
-    feed_forward: FeedForward,
+    feed_forward: FeedForward<super::Chips, X>,
 }
 
 /// Local row order, prompt keys and values, and the two residuals' modulation.

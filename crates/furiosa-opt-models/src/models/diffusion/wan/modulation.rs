@@ -2,18 +2,23 @@
 
 use super::{Chips, Hidden};
 use crate::load::{Checkpoint, Context, Load, LoadError};
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use furiosa_opt_std::prelude::*;
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(memory(X))]
 #[load(tree)]
-pub(super) struct Table<T: AxisName>(HbmTensor<f32, Chips, m![T, Hidden]>);
+pub(super) struct Table<T: AxisName, X: Memory = Hbm>(X::Tensor<f32, Chips, m![T, Hidden]>);
 
-impl<T: AxisName> Load<&Checkpoint> for Table<T> {
+impl<T: AxisName, X: Memory> Load<&Checkpoint> for Table<T, X>
+where
+    X::Tensor<f32, Chips, m![T, Hidden]>: Load<HostTensor<f32, m![T, Hidden]>>,
+{
     fn load(context: &mut Context<'_>, source: &Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(source, |cx| {
             let values = cx.floats(source, &[1, T::SIZE, Hidden::SIZE])?;
             let host = HostTensor::<f32, m![T, Hidden]>::from_vec(values);
-            HbmTensor::load(cx, host).map(Self)
+            Load::load(cx, host).map(Self)
         })
     }
 }

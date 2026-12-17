@@ -1,6 +1,6 @@
-//! Register one Wan 2.1 text-to-video implementation on the caller's placement.
+//! Register the Wan text-to-video family on the caller's placement.
 
-use super::Pipeline;
+use super::{Pipeline, experts::Model};
 use crate::{LoadOptions, Quantization};
 use furiosa_opt_models::load::{Checkpoint, Context, LoadError, Part};
 use furiosa_opt_models::models::diffusion::wan::{Chips, Inputs};
@@ -26,7 +26,9 @@ impl Pipeline {
         let prepared = options.prepare_pipeline::<Self>(source, device.placement())?;
         let weights = prepared.load(&mut Context::new(&mut *device))?;
         Ok(Self {
-            weights,
+            experts: Model::new(weights.experts)?,
+            text: weights.text,
+            decoder: weights.decoder,
             placement: device.placement().clone(),
         })
     }
@@ -90,7 +92,6 @@ impl crate::registry::Pipeline for Pipeline {
     }
 
     fn prepare(_: &Checkpoint, inputs: Inputs) -> Result<Inputs, LoadError> {
-        // Inputs keeps the checked mappings. This model needs no separate host weights.
         Ok(inputs)
     }
 

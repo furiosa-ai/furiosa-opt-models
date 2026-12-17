@@ -1,4 +1,4 @@
-//! Selection and config refusals for the four-chip Wan 2.1 T2V pipeline.
+//! Selection and config refusals for the four-chip Wan T2V pipelines.
 
 mod common;
 
@@ -13,22 +13,34 @@ use serde_json::{Value, json};
 use std::fs;
 use tempfile::TempDir;
 
-const WAN: Published = Published::new(
+const WAN21: Published = Published::new(
     "Wan-AI/Wan2.1-T2V-14B-Diffusers",
     "38ec498cb3208fb688890f8cc7e94ede2cbd7f68",
 );
 
+const WAN22: Published = Published::new(
+    "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+    "5be7df9619b54f4e2667b2755bc6a756675b5cd7",
+);
+
 /// Open the published metadata through the normal pipeline reader without any weights.
-fn snapshot(edit: impl Fn(&str, &mut Value)) -> TempDir {
+fn snapshot(published: &Published, edit: impl Fn(&str, &mut Value)) -> TempDir {
     let directory = tempfile::tempdir().unwrap();
-    for file in [
-        "model_index.json",
+    let index = published.document("model_index.json");
+    let mut files = vec![
         "scheduler/scheduler_config.json",
         "text_encoder/config.json",
         "transformer/config.json",
         "vae/config.json",
-    ] {
-        let mut document = WAN.document(file);
+    ];
+    if !index["transformer_2"].is_null() {
+        files.push("transformer_2/config.json");
+    }
+    for (file, mut document) in std::iter::once(("model_index.json", index)).chain(
+        files
+            .into_iter()
+            .map(|name| (name, published.document(name))),
+    ) {
         edit(file, &mut document);
         let path = directory.path().join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -38,30 +50,46 @@ fn snapshot(edit: impl Fn(&str, &mut Value)) -> TempDir {
 }
 
 #[test]
-fn selects_the_published_t2v_pipeline_without_reading_weights() {
-    let directory = snapshot(|_, _| {});
-    let source = Checkpoint::new(directory.path(), None).unwrap();
-    let model = LoadOptions::new().parse(&source).unwrap();
-    assert_eq!(model.architecture(), "WanPipeline");
-    assert_eq!(model.size(), "14B");
-    assert!(model.is_pipeline());
-    assert_eq!(model.chips(), 4);
+fn selects_both_published_t2v_pipelines_without_reading_weights() {
+    for published in [&WAN21, &WAN22] {
+        let directory = snapshot(published, |_, _| {});
+        let source = Checkpoint::new(directory.path(), None).unwrap();
+        let model = LoadOptions::new().parse(&source).unwrap();
+        assert_eq!(model.architecture(), "WanPipeline");
+        assert_eq!(model.size(), "14B");
+        assert!(model.is_pipeline());
+        assert_eq!(model.chips(), 4);
+    }
 }
 
 #[test]
-fn rejects_a_second_transformer_and_incompatible_component_configs() {
-    for (document, key, value) in [
+fn rejects_an_unpaired_expert_or_incompatible_component_config() {
+    for (model, document, key, value) in [
         (
+            &WAN21,
             "model_index.json",
             "transformer_2",
             json!(["diffusers", "WanTransformer3DModel"]),
         ),
-        ("transformer/config.json", "in_channels", json!(36)),
-        ("text_encoder/config.json", "d_model", json!(2048)),
-        ("vae/config.json", "z_dim", json!(48)),
-        ("scheduler/scheduler_config.json", "flow_shift", json!(5.0)),
+        (&WAN21, "model_index.json", "boundary_ratio", json!(0.875)),
+        (&WAN22, "model_index.json", "boundary_ratio", json!(0.5)),
+        (
+            &WAN22,
+            "transformer_2/config.json",
+            "in_channels",
+            json!(36),
+        ),
+        (&WAN21, "transformer/config.json", "in_channels", json!(36)),
+        (&WAN21, "text_encoder/config.json", "d_model", json!(2048)),
+        (&WAN21, "vae/config.json", "z_dim", json!(48)),
+        (
+            &WAN21,
+            "scheduler/scheduler_config.json",
+            "flow_shift",
+            json!(5.0),
+        ),
     ] {
-        let directory = snapshot(|name, config| {
+        let directory = snapshot(model, |name, config| {
             if name == document {
                 config[key] = value.clone();
             }
@@ -79,7 +107,7 @@ fn rejects_a_second_transformer_and_incompatible_component_configs() {
 
 #[test]
 fn reports_malformed_layer_counts_as_invalid_data() {
-    let directory = snapshot(|name, config| {
+    let directory = snapshot(&WAN21, |name, config| {
         if name == "transformer/config.json" {
             config["num_layers"] = json!("40");
         }
@@ -183,7 +211,7 @@ fn refuses_an_already_quantized_checkpoint_before_reading_documents() {
 
 #[test]
 fn refuses_missing_or_wrongly_shaped_patch_weights_without_upload() {
-    let directory = snapshot(|_, _| {});
+    let directory = snapshot(&WAN21, |_, _| {});
     let mut source = Checkpoint::new(directory.path(), None).unwrap();
     let placement = Placement {
         chips: vec![0, 1, 2, 3],
@@ -193,7 +221,7 @@ fn refuses_missing_or_wrongly_shaped_patch_weights_without_upload() {
         LoadOptions::new()
             .prepare_pipeline::<Pipeline>(source, &placement)
             .unwrap()
-            .load(&mut Context::new(None))
+            .load::<furiosa_opt_models::tensor::memory::Hbm>(&mut Context::new(None))
             .err()
             .expect("no valid patch can reach a device upload")
     };

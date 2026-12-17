@@ -13,7 +13,11 @@ use crate::ops::normalization::RmsNorm;
 use crate::ops::rotary::{Rotation, row_norm};
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::axis::Single;
-use crate::tensor::form::{Weight, grouped::Grouped};
+use crate::tensor::form::{
+    Weight,
+    grouped::{Grouped, Layout},
+};
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use crate::tensor::parallel::{Parallel, Part, Shard};
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -23,50 +27,61 @@ use std::marker::PhantomData;
 /// V and the output projection have a bias and no learned norm.
 ///
 /// Source: https://github.com/huggingface/diffusers/blob/f27949dad9f88a34eb22ff80956bbbb940cdbd2b/src/diffusers/models/transformers/transformer_wan.py
-#[derive(DeviceSend, Load)]
-pub(super) struct Weights<const ROTATED: bool = false, Kv = Dense> {
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Kv), memory(X))]
+pub(super) struct Weights<const ROTATED: bool = false, Kv = Dense, X: Memory = Hbm> {
     #[load(rename = "to_q")]
-    query: Projection<ROTATED, GroupedWeight>,
+    query: Projection<ROTATED, GroupedWeight<X>, Bias<X>>,
     #[load(rename = "to_k")]
-    key: Projection<ROTATED, Kv>,
+    key: Projection<ROTATED, Kv, Bias<X>>,
     #[load(rename = "to_v")]
-    value: Projection<false, Kv>,
+    value: Projection<false, Kv, Bias<X>>,
     #[load(rename = "norm_q")]
-    query_norm: Norm<ROTATED>,
+    query_norm: Norm<ROTATED, Gain<X>>,
     #[load(rename = "norm_k")]
-    key_norm: Norm<ROTATED>,
+    key_norm: Norm<ROTATED, Gain<X>>,
     #[load(rename = "to_out.0")]
-    output: Projection<false, GroupedWeight>,
+    output: Projection<false, GroupedWeight<X>, Bias<X>>,
 }
 
 /// A projection's result features name a different matrix axis from the input features.
 type Projected = crate::ops::linear::Outputs<Hidden>;
-type Dense = HbmTensor<bf16, Chips, m![Projected, Hidden]>;
-type GroupedWeight = Grouped<Hidden, Projected, Chips>;
-type Bias = HbmTensor<f32, Chips, m![Projected]>;
+type Dense<X = Hbm> = <X as Memory>::Tensor<bf16, Chips, m![Projected, Hidden]>;
+type GroupedWeight<X = Hbm> = Grouped<
+    Hidden,
+    Projected,
+    Chips,
+    <X as Memory>::Tensor<bf16, Chips, Layout<Hidden, Projected>>,
+>;
+type Bias<X = Hbm> = <X as Memory>::Tensor<f32, Chips, m![Projected]>;
+type Gain<X = Hbm> = <X as Memory>::Tensor<bf16, Chips, m![Hidden]>;
 type HostWeight = HostTensor<bf16, m![Projected, Hidden]>;
 
 /// Self-attention keeps all four projections grouped. Cross-attention retains dense prompt K/V.
-pub(super) type VideoWeights = Weights<true, GroupedWeight>;
+pub(super) type VideoWeights<X = Hbm> = Weights<true, GroupedWeight<X>, X>;
+pub(super) type CrossWeights<X = Hbm> = Weights<false, Dense<X>, X>;
 
-type Rms = RmsNorm<Hidden, { EPSILON.to_bits() as usize }, Chips>;
+type Rms<T> = RmsNorm<Hidden, { EPSILON.to_bits() as usize }, Chips, Weight<m![Hidden], Chips, T>>;
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(W, B))]
 #[load(tree)]
-struct Projection<const ROTATED: bool, W>(Affine<W, Bias>);
+struct Projection<const ROTATED: bool, W, B = Bias>(Affine<W, B>);
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(T))]
 #[load(tree)]
-struct Norm<const ROTATED: bool>(Rms);
+struct Norm<const ROTATED: bool, T>(Rms<T>);
 
 axes![Components = 2];
 type PairsPerHead = crate::ops::rotary::Row<Head>;
 
 /// Store adjacent rotary pairs as consecutive even and odd halves of each head. Q and K use
 /// the same permutation, so it leaves their dot product unchanged. V keeps checkpoint order.
-impl<'a, const ROTATED: bool, W> Load<&'a Checkpoint> for Projection<ROTATED, W>
+impl<'a, const ROTATED: bool, W, B> Load<&'a Checkpoint> for Projection<ROTATED, W, B>
 where
     W: Load<&'a Checkpoint> + Load<HostWeight>,
+    B: Load<&'a Checkpoint> + Load<HostTensor<f32, m![Projected]>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         if !ROTATED {
@@ -91,17 +106,20 @@ where
                     m![Heads, Components, PairsPerHead],
                     m![Projected],
                 >(cx, from)?;
-                HbmTensor::load(cx, host)
+                B::load(cx, host)
             })?;
             Ok(Self(Affine::new(matrix, bias)))
         })
     }
 }
 
-impl<const ROTATED: bool> Load<&Checkpoint> for Norm<ROTATED> {
-    fn load(context: &mut Context<'_>, from: &Checkpoint) -> Result<Self, LoadError> {
+impl<'a, const ROTATED: bool, T> Load<&'a Checkpoint> for Norm<ROTATED, T>
+where
+    T: Load<&'a Checkpoint> + Load<HostTensor<bf16, m![Hidden]>>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         if !ROTATED {
-            return Rms::load(context, from).map(Self);
+            return Rms::<T>::load(context, from).map(Self);
         }
         context.checkpoint(from, |cx| {
             cx.field("weight", "weight", |cx| {
@@ -111,7 +129,7 @@ impl<const ROTATED: bool> Load<&Checkpoint> for Norm<ROTATED> {
                     m![Heads, Components, PairsPerHead],
                     m![Hidden],
                 >(cx, from)?;
-                HbmTensor::load(cx, host).map(|weight| Self(Rms::new(Weight::new(weight))))
+                T::load(cx, host).map(|weight| Self(Rms::<T>::new(Weight::new(weight))))
             })
         })
     }

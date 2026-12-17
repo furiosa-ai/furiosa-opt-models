@@ -12,7 +12,7 @@ use crate::ops::pointwise::{
     cast::convert,
 };
 use crate::tensor::form::split::{Sides, Stacked};
-use crate::tensor::memory::alias;
+use crate::tensor::memory::{Hbm, alias};
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -95,7 +95,7 @@ impl<I: AxisName, O: AxisName>
 }
 
 /// Each block adds its learned FP32 table to the projected timestep.
-pub(in super::super) type BlockModulation = Table<BlockTerms>;
+pub(in super::super) type BlockModulation<X = Hbm> = Table<BlockTerms, X>;
 
 impl Op<&Timestep> for BlockModulation {
     type Output = Shifts;

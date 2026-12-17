@@ -1,14 +1,15 @@
-//! Wan 2.1 T2V 14B text-to-video components.
+//! Wan 2.1 T2V 14B and Wan 2.2 T2V A14B text-to-video components.
 
 use crate::load::{Checkpoint, Context, LoadError};
 use crate::models::Family;
 use crate::models::config::{self, Absent, Constant, Enabled, Literal, Size};
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::{Parallel, Parallelism};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::io;
 
-pub use inputs::{Inputs, Weights};
+pub use inputs::{Experts, Inputs, Weights};
 
 pub mod attention;
 pub mod block;
@@ -28,10 +29,10 @@ pub mod video;
 ///
 /// Source: https://github.com/huggingface/diffusers/blob/f27949dad9f88a34eb22ff80956bbbb940cdbd2b/src/diffusers/models/transformers/transformer_wan.py
 #[derive(crate::load::Load)]
-pub struct Transformer {
+pub struct Transformer<X: Memory = Hbm> {
     #[load(rename = "")]
     pub stages: stages::Stages,
-    pub blocks: [block::Block; LAYERS],
+    pub blocks: [block::Block<X>; LAYERS],
 }
 
 /// Four chip coordinates for the token-sharded transformer.
@@ -57,7 +58,7 @@ const ROTARY_LENGTH: usize = 1024;
 const PATCH: [usize; 3] = [1, 2, 2];
 const EPSILON: f32 = 1e-6;
 
-/// The checked Wan 2.1 T2V 14B transformer configuration.
+/// The shared configuration of a 14B Wan transformer.
 #[derive(Clone, Copy, Debug)]
 pub struct Config;
 
