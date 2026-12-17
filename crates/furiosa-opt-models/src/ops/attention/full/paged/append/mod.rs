@@ -1938,7 +1938,7 @@ mod tests {
                 .query
                 .view()
                 .reshape::<Chip, m![FixtureRows, KvHeads, G, Head]>()
-                .alias()
+                .alias::<Chip, m![FixtureRows, KvHeads, G, Head]>()
         };
         // A local: device code cannot read the constant that `&Attention {..}` is promoted to.
         let attention = Attention {
@@ -1992,7 +1992,7 @@ mod tests {
                 .query
                 .view()
                 .reshape::<Chip, m![FixtureRows, KvHeads, G, Head]>()
-                .alias()
+                .alias::<Chip, m![FixtureRows, KvHeads, G, Head]>()
         };
         let context = work.read::<FixtureRows>();
         let attention = Attention {
