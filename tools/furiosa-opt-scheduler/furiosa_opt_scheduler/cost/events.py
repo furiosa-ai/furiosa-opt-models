@@ -11,7 +11,9 @@ from ..ir.rl import RlIr
 from ..ir.schedule import ir as sc
 from ..ir.schedule.method import method_tu
 from ..ir.visa.ir import VisaIr
+from ..machine import Machine
 from .fold import LoopFold
+from .transfer import resolve_op_items
 
 __all__ = [
     "Coord", "Event", "EventGraph", "FOLD_THRESHOLD", "Shape", "TileScale",
@@ -158,10 +160,11 @@ def fold_trips(fold: sc.Fold, extents: PyMapping[str, int], loop_vals: PyMapping
 
 
 def expand(
-    schedule: sc.ScheduleIr, visa: VisaIr, shape: Shape, *, dpe_sat_rows: int = 0
-) -> EventGraph:
+    schedule: sc.ScheduleIr, visa: VisaIr, shape: Shape, *,
+    dpe_sat_rows: int = 0, machine: Machine | None = None,
+) -> EventGraph:  # fmt: skip
     """Expands `schedule` at `shape` with SSA RAW edges, `Op.aliases` WAR edges, and `Fold`s."""
-    extents, folds = dict(shape.axes), list[LoopFold]()
+    extents, folds, target = dict(shape.axes), list[LoopFold](), machine or Machine()
     events, edges, edge_set = list[Event](), list[tuple[int, int]](), set[tuple[int, int]]()
     producers: dict[sc.ValId, tuple[int, ...]] = {}
     readers: dict[sc.ValId, list[int]] = defaultdict(list)
@@ -182,9 +185,9 @@ def expand(
         st: sc.Op, coord: Coord, active: tuple[str, int] | None, carried: frozenset[sc.ValId]
     ) -> None:
         nonlocal peak_mem
-        ow, ts = visa.ops.get(st.id), TileScale.for_op(st, schedule, active)
+        ow, ts = visa.work_for(st.id, st.origin), TileScale.for_op(st, schedule, active)
         unit, e0 = method_tu(st.method), len(events)
-        for leaf in ow.items if ow is not None else ():
+        for leaf in resolve_op_items(st, visa, schedule, extents, target):
             fac = ts.factor(leaf, dpe_sat_rows) if ts is not None else 1.0
             s_it = leaf.scale(fac) if fac != 1.0 else leaf
             if unit is not None and isinstance(s_it, work.Dpe | work.Ve | work.Switch):
@@ -205,9 +208,8 @@ def expand(
         producers.update(dict.fromkeys(st.outs, created))
         op_mem = visa.static.combine(ow.scratch if ow is not None else work.Memory())
         live = {roots[v] for v in (*carried, *arg_vals, *st.outs)}
-        peak_mem = peak_mem.max(
-            replace(op_mem, dm=op_mem.dm + sum(dm_bytes(schedule.values[r]) for r in live))
-        )
+        live_dm = sum(dm_bytes(schedule.values[r]) for r in live)
+        peak_mem = peak_mem.max(replace(op_mem, dm=op_mem.dm + live_dm))
 
     def walk(
         stmts: tuple[sc.Stmt, ...], coord: Coord, loop_vals: dict[str, int],

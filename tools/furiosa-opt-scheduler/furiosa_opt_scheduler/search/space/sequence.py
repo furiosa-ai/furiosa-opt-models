@@ -71,8 +71,6 @@ def loop_nests(
                                 rules.append(rw.Fission(axis=ax, cut=cut, index=idx))
                         if len(body) == 1 and isinstance(body[0], Fold):
                             rules.append(rw.Interchange(outer=ax, inner=body[0].axis))
-                        if t is not None and t >= 16 and t % 2 == 0:
-                            rules.append(rw.Split(axis=ax, factor=t // 2, index=idx))
                         scan(body)
                     case Branch(then_body=tb, else_body=eb):
                         scan(tb)

@@ -6,6 +6,7 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Annotated
 
 from cyclopts import App, Parameter
 from cyclopts.exceptions import CycloptsError
@@ -62,10 +63,11 @@ class RunOpts:
 @Parameter(name="*")
 @dataclass(frozen=True, slots=True)
 class OptOutputs:
-    """Optional output paths for certified verbatim Rust and `ScheduleIr` JSON."""
+    """Optional output paths and extra Rust `--import` paths for `optimize`."""
 
     rust_out: Path | None = None
     ir_out: Path | None = None
+    imports: Annotated[tuple[str, ...], Parameter(name="--import")] = ()
 
 
 DEFAULT_RUN, DEFAULT_OUTS = RunOpts(), OptOutputs()
@@ -109,7 +111,7 @@ def optimize(
         return ctx_r
     if isinstance(cert_r := solve_and_certify(ctx_r.value), Err):
         return cert_r
-    rust_src = emit_rust(cert_r.value.schedule)
+    rust_src = emit_rust(cert_r.value.schedule, imports=outputs.imports)
     try:
         if outputs.rust_out is not None:
             outputs.rust_out.write_text(rust_src, encoding="utf-8")
@@ -167,8 +169,10 @@ def analyze(
     ]  # fmt: skip
     cf_out: dict[str, float | None] | None = None
     if dm_scale > 1.0:
-        cfg = BuildConfig(compiler=ctx.target.compiler)
-        prog = build_program(ctx.schedule, ctx.visa, ctx.envelope, ctx.target.machine, cfg)
+        prog = build_program(
+            ctx.schedule, ctx.visa, ctx.envelope, ctx.target.machine,
+            BuildConfig(compiler=ctx.target.compiler),
+        )  # fmt: skip
         r_res = analyze_mod.relax(prog, dm_scale, ctx.budget)
         if isinstance(r_res, Err):
             return Err(CliError(ExitCode.INPUT_ERROR, f"{r_res.error.site}: {r_res.error.reason}"))
@@ -221,11 +225,8 @@ def diff(*, upper: Path, lower: Path, chips: int = 1) -> Result[CliResult, CliEr
         case Err(derr):
             return Err(CliError(ExitCode.INPUT_ERROR, f"{derr.site}: {derr.reason}"))
         case Ok(sd):
-            return Ok(
-                CliResult(
-                    io.format_diff(sd), ExitCode.DRIFT_DETECTED if sd.has_drift else ExitCode.OK
-                )
-            )
+            code = ExitCode.DRIFT_DETECTED if sd.has_drift else ExitCode.OK
+            return Ok(CliResult(io.format_diff(sd), code))
 
 
 def run_cli(argv: Sequence[str] | None = None) -> ExitCode:

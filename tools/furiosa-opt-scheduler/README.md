@@ -1,11 +1,11 @@
 # furiosa-opt-scheduler
 
-Global schedule search, physical floor analysis, and CEGIS calibration for FuriosaAI RNGD models.
-See [Scheduler design](../../docs/design/scheduler.md) for the mathematical model and guarantees, and [Testing principles](../../docs/design/testing.md) for the test hierarchy.
+Global schedule search, physical floor analysis, and `OpId`-keyed trace comparison for FuriosaAI RNGD models.
+See [Scheduler design](../../docs/design/scheduler.md) for the mental model, mathematical formulation, and TCB guarantees, and [Testing principles](../../docs/design/testing.md) for the test hierarchy.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/scheduler-loop-dark.svg">
-  <img alt="furiosa-opt-scheduler dual-loop CEGIS architecture" src="../../docs/assets/scheduler-loop-light.svg">
+  <img alt="furiosa-opt-scheduler dual-loop architecture" src="../../docs/assets/scheduler-loop-light.svg">
 </picture>
 
 ## Package layout
@@ -15,48 +15,70 @@ Dependencies point strictly downward across domain layers (`machine -> ir -> cos
 ```text
 furiosa_opt_scheduler/
 ├── structures/             # DAG traversal and periodic interval sweep-line peak load
-├── optimization/           # Scalar minimization, breakpoint covers, and CP-SAT
-│   ├── scalar.py
-│   └── csp/                # CP-SAT rules, capacity, modulo wrap, and objectives
-├── machine/                # RNGD hardware physics, compiler debt, and unit-safe time
-├── ir/                     # ScheduleIr, VisaIr, and RlIr loaders, layouts, and work graph
-│   ├── rl/                 # Compiler rlir-structure loader and schema
-│   ├── schedule/           # Schedule AST, tensor layouts, and Rust renderer
-│   └── visa/               # Compiler --dump-visa schema, spans, lowering, and liveness
-├── cost/                   # Physics-only lower bounds, block durations, and timeline estimator
-├── search/                 # Scheduling program, solver, floor ladder, and TCB proof checker
-│   ├── program/            # Declarative laws, spacetime/, choices, loops, and fission
-│   └── solver/             # CP-SAT adapter, partition/ (sweep/validate/cegis), and synthesize/
-├── refine/                 # Measurement boundary, conservation diffs, rate fit, and CEGIS
-└── cli/                    # Symmetric `scheduler` and `refiner` CLI commands
+├── optimization/
+│   └── csp/                # Direct OR-Tools CP-SAT solver over `Program`
+├── machine/                # RNGD hardware physics (`Machine`), compiler debt (`Compiler`), unit-safe time
+├── ir/                     # Four-stage IR (`ScheduleIr -> VisaIr -> RlIr -> Trace`) joined by `OpId`
+│   ├── mapping/            # 5-level `Mapping` algebra and Rust syntax
+│   ├── schedule/           # Canonical SSA `ScheduleIr`, typed `ExecMethod`, 13-rule `rewrite/`, `unquote`
+│   ├── visa/               # Compiler `--dump-visa` loader and lowering into `VisaIr`
+│   ├── rl/                 # Compiler `rlir-structure` loader into `RlIr`
+│   ├── trace/              # `FURIOSA_OPT_PROFILE=trace` TSV parser (`scope=op:{id}`)
+│   └── work/               # Shared `Work` algebra and `Memory(dm, slice_dm, trf, vrf)` monoid
+├── cost/                   # Single `duration` law, `events`, physics-only `floor`, five-engine `timeline`
+├── search/                 # 3-axis `space/`, 4-part `program/`, `solver/`, independent TCB `certify`, `analyze`
+│   ├── space/              # Monadic `Space[T, Proof]` over `(Sequence, Tensor, Method)`
+│   ├── program/            # `Program(variables, parameters, constraints, objective)`
+│   ├── solver/             # `Partition -> LoopNest (B&B) -> CP-SAT -> Derivation`
+│   ├── certify.py          # Independent TCB proof checker (zero `solver`/`csp`/`ortools` imports)
+│   └── analyze.py          # `F0..F4` floor hierarchy and counterfactual relaxation
+├── refine/                 # `OpId`-keyed `compare(timeline, trace)` and cross-stage conservation `diff`
+└── cli/                    # `optimize`, `certify`, `analyze`, `compare`, and `diff` CLI commands
 ```
 
 ## Install
 
 ```bash
 uv pip install -e ./tools/furiosa-opt-scheduler
-uv pip install -e "./tools/furiosa-opt-scheduler[dev]"   # host tests & fuzzing
+uv pip install -e "./tools/furiosa-opt-scheduler[dev]"   # host tests & property checks
 ```
 
 ## Quick start
 
 ```bash
-# Synthesize an editable Rust schedule (Stage 1)
-cargo run -p furiosa-opt-models --bin quote -- decoder::prenorm \
-  | furiosa-opt-scheduler scheduler solve --visa prenorm.visa.json --budget 5s \
-  > crates/furiosa-opt-models/src/schedule/decoder/prenorm.rs
+# Synthesize, certify, and emit verbatim Rust `forward<S>`
+furiosa-opt-scheduler optimize \
+  --schedule model.schedule.json \
+  --visa model.visa.json \
+  --axis Row=1..1024 \
+  --budget 35s \
+  --import "crate::models::my_model::*" \
+  --rust-out crates/furiosa-opt-models/src/generated/my_model.rs
 
-# Inspect the F0..F4 floor ladder and counterfactual DM relaxation
-cargo run -p furiosa-opt-models --bin quote -- decoder::prenorm \
-  | furiosa-opt-scheduler scheduler analyze --visa prenorm.visa.json --budget 5s --dm-scale 2.0
+# Independently certify a candidate schedule through the TCB
+furiosa-opt-scheduler certify \
+  --schedule model.schedule.json \
+  --visa model.visa.json \
+  --candidate candidate.schedule.json \
+  --axis Row=1..1024
 
-# Isolate stage residuals, fit rates, and classify manual edits (Stages 2–4)
-furiosa-opt-scheduler refiner diff --upper visa.json --lower rlir.json
-furiosa-opt-scheduler refiner fit --rlir rlir.json --profile profile.json
-furiosa-opt-scheduler refiner classify \
-  --base base.json --edited edited.json --visa edited.visa.json \
-  --base-profile base.prof.json --edited-profile edited.prof.json
+# Inspect the F0..F4 floor hierarchy and counterfactual DM relaxation
+furiosa-opt-scheduler analyze \
+  --schedule model.schedule.json \
+  --visa model.visa.json \
+  --axis Row=1..1024 \
+  --dm-scale 2.0
+
+# Join predicted Timeline spans against a silicon trace by OpId
+furiosa-opt-scheduler compare \
+  --schedule optimized.schedule.json \
+  --visa model.visa.json \
+  --trace trace.tsv \
+  --axis Row=128
+
+# Check physical conservation across adjacent IR stages
+furiosa-opt-scheduler diff --upper model.visa.json --lower model.rlir.json
 
 # Run the host verification suite
-pytest tools/furiosa-opt-scheduler/tests/cpu
+pytest tools/furiosa-opt-scheduler/tests/cpu -n 16
 ```

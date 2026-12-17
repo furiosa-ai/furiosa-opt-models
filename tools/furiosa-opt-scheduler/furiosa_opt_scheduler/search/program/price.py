@@ -124,10 +124,10 @@ def price_items(
     method: ExecMethod | None,
     target: tuple[Machine, Compiler],
 ) -> Interval:
-    """Prices `items` scaled by `ratio` and multiplied by `trips` via `cost.duration.duration`."""
+    """Prices `items` by per-engine parallel `max` scaled by `ratio` and multiplied by `trips`."""
     machine, compiler = target
     tu = method.tu if isinstance(method, DirectMethod | SwitchMethod) else None
-    total = Interval.ZERO
+    by_eng: dict[Engine, Interval] = {}
     for it in items:
         cur = it.scale(ratio) if ratio != 1.0 else it
         if tu is not None and (
@@ -135,7 +135,11 @@ def price_items(
             or (isinstance(cur, work.Sram) and cur.slice_bytes is not None)
         ):
             cur = replace(cur, unit=tu)
-        total = total + duration(cur, MemoryContention.UNCONTENDED, machine, compiler)
+        dur = duration(cur, MemoryContention.UNCONTENDED, machine, compiler)
+        by_eng[cur.engine] = by_eng.get(cur.engine, Interval.ZERO) + dur
+    total = Interval.ZERO
+    for iv in by_eng.values():
+        total = total.max(iv)
     return total * max(1, trips)
 
 
@@ -145,7 +149,7 @@ def price_op(
     """Prices one `(op, layout, method)` at `ctx` using `cost/duration.py`."""
     if layout.elided:
         return ShapeCost(Interval.ZERO, Memory(), Memory(), frozenset())
-    ow = visa.ops.get(op.id)
+    ow = visa.work_for(op.id, op.origin)
     items = layout.work if layout.work is not None else (ow.items if ow is not None else ())
     ratio = ctx.tile / ctx.base_tile if ctx.base_tile > 0 and ctx.tile > 0 else 1.0
     dur = price_items(items, ratio, ctx.trips, method, (ctx.machine, ctx.compiler))
@@ -212,7 +216,7 @@ def physical_floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Ma
     ve_hw = chip.cluster.pe.tu.ve
     hbm_b = dpe_us = ve_us = link_b = 0.0
     for op in collect_ops(schedule.body):
-        ow = visa.ops.get(op.id)
+        ow = visa.work_for(op.id, op.origin)
         if ow is None:
             continue
         tr = op_trips.get(int(op.id), 1)

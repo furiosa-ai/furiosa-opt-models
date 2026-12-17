@@ -1521,6 +1521,19 @@
           "title": "Op",
           "type": "string"
         },
+        "origin": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Origin"
+        },
         "outs": {
           "default": [],
           "items": {

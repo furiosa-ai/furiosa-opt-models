@@ -36,6 +36,12 @@ class VisaIr:
     ops: PyMapping[OpId, OpWork]
     static: work.Memory = field(default_factory=work.Memory)
 
+    def work_for(self, op_id: OpId, origin: OpId | None = None) -> OpWork | None:
+        """Returns `OpWork` for `op_id`, falling back to cloned provenance `origin`."""
+        if (ow := self.ops.get(op_id)) is not None:
+            return ow
+        return self.ops.get(origin) if origin is not None else None
+
 
 def parse_visa_ir(raw: bytes | str, source: Path = Path("<memory>")) -> Result[VisaIr, ParseError]:
     """Parses `--dump-visa` JSON bytes/text and projects `"op:{id}"` scopes onto `OpId`."""

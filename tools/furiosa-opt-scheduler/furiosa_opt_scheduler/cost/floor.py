@@ -12,6 +12,7 @@ from ..ir.schedule import ir as sc
 from ..ir.visa.ir import VisaIr
 from ..machine import Duration, Machine
 from .events import Shape, TileScale, dm_bytes, fold_trips
+from .transfer import resolve_op_items
 
 __all__ = ["Floor", "FloorScope", "Resource", "WorkTotals", "floor"]
 
@@ -78,7 +79,12 @@ class WorkTotals:
         tu = chip.cluster.pe.tu
         match item:
             case work.Hbm():
-                return cls(hbm=item.bytes_count * eff)
+                hbm_hw = chip.hbm
+                r_sec = max(1, hbm_hw.read_sector // 2)
+                sec = hbm_hw.write_sector if item.direction.is_write else r_sec
+                burst = max(1, item.burst)
+                amp = (((burst + sec - 1) // sec) * sec) / burst
+                return cls(hbm=item.bytes_count * amp * eff)
             case work.Dpe():
                 pk = (
                     tu.dpe.peak_fp8
@@ -139,16 +145,17 @@ def floor(
                     for ai, oi in aliases:
                         if isinstance(a := args[ai], sc.Val):
                             roots[outs[oi]] = roots[a.val]
-                    ow = visa.ops.get(oid)
+                    ow = visa.work_for(oid, st.origin)
                     arg_vals = tuple(a.val for a in args if isinstance(a, sc.Val))
                     live_roots = {roots[v] for v in (*arg_vals, *outs)}
                     io_dm = sum(dm_bytes(schedule.values[r]) for r in live_roots)
                     scratch_dm = ow.scratch.dm if ow is not None else 0
                     peak_dm = max(peak_dm, visa.static.dm + scratch_dm + io_dm)
-                    if ow is None:
+                    items = resolve_op_items(st, visa, schedule, extents, machine)
+                    if not items:
                         continue
                     ts = TileScale.for_op(st, schedule, active)
-                    for item in ow.items:
+                    for item in items:
                         nf = math.prod(f for ax, f in narrow_facs if op_matches_axis(st, item, ax))
                         tf = ts.factor(item, dpe_sat) if ts is not None else 1.0
                         totals = totals.combine(WorkTotals.of(item, machine, mult, nf * tf))

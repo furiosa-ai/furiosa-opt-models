@@ -56,7 +56,12 @@ def apply_shift(ir: ScheduleIr, rule: Shift) -> Result[ScheduleIr, Violation]:
                 case Fold(axis=ax, carries=carries, body=body) if not done[0] and ax == rule.axis:
                     body_ops = {x.id for x in body if isinstance(x, Op)}
                     if not (shifted_ids <= body_ops):
-                        out.append(cur.model_copy(update={"body": walk(body)}))
+                        nbody = walk(body)
+                        ncarries = tuple(
+                            c.model_copy(update={"result": exit_subs.get(c.result, c.result)})
+                            for c in carries
+                        )
+                        out.append(cur.model_copy(update={"carries": ncarries, "body": nbody}))
                         continue
                     if not isinstance(cur.start, Start) or not isinstance(cur.end, End):
                         err.append(Violation("Shift", f"Fold {ax!r} needs Start..End bounds"))
@@ -124,11 +129,28 @@ def apply_shift(ir: ScheduleIr, rule: Shift) -> Result[ScheduleIr, Violation]:
                         exit_subs[c.out] = ep_env.get(c.result, c.out)
                     done[0] = True
                     out.extend((*pro, steady_fold, *ep))
-                case Fold(body=body):
-                    out.append(cur.model_copy(update={"body": walk(body)}))
-                case Branch(then_body=tb, else_body=eb):
+                case Fold(carries=carries, body=body):
+                    nbody = walk(body)
+                    ncarries = tuple(
+                        c.model_copy(update={"result": exit_subs.get(c.result, c.result)})
+                        for c in carries
+                    )
+                    out.append(cur.model_copy(update={"carries": ncarries, "body": nbody}))
+                case Branch(merges=merges, then_body=tb, else_body=eb):
+                    ntb, neb = walk(tb), walk(eb)
+                    nmerges = tuple(
+                        m.model_copy(
+                            update={
+                                "then_val": exit_subs.get(m.then_val, m.then_val),
+                                "else_val": exit_subs.get(m.else_val, m.else_val),
+                            }
+                        )
+                        for m in merges
+                    )
                     out.append(
-                        cur.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)})
+                        cur.model_copy(
+                            update={"merges": nmerges, "then_body": ntb, "else_body": neb}
+                        )
                     )
                 case Empty() | Op():
                     out.append(cur)

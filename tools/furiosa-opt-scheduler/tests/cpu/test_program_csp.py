@@ -274,7 +274,8 @@ def test_sequence_spaces_tiling_hoist_shift_and_nests() -> None:
     assert sh[OpId(5)] == 0
 
     nests = loop_nests(sched, visa, m)
-    assert len(nests.items) >= 2
+    assert len(nests.items) == 1
+    assert nests.log.funnel.raw >= 1
 
 
 def test_coalesced_load_and_store_via_unified_layout_and_edge_domain() -> None:

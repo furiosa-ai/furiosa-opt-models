@@ -85,6 +85,7 @@ class Op(StrictModel):
     args: tuple[Arg, ...] = ()
     outs: tuple[NonNegValId, ...] = ()
     aliases: tuple[tuple[int, int], ...] = ()
+    origin: NonNegOpId | None = None
 
 
 class Fold(StrictModel):

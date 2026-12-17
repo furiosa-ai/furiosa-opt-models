@@ -207,8 +207,14 @@ def test_single_regime_solve_certify_emit_rust() -> None:
     assert isinstance(cert_res, Ok), f"certify failed: {cert_res}"
     certified = cert_res.value
     assert certified.floor_ratio >= 1.0 - 1e-6
-    rust = emit_rust(certified.schedule)
-    assert "pub fn forward<S: Sequencer>" in rust
+    rust = emit_rust(certified.schedule, imports=("crate::demo::*",))
+    assert "pub fn forward<S: Sequencer, I0>(" in rust
+    assert "use crate::ops::prelude::*;" in rust
+    assert "use crate::schedule::prelude::*;" in rust
+    assert "use furiosa_opt_std::prelude::*;" in rust
+    assert "use crate::demo::*;" in rust
+    assert "I0: TensorDesc," in rust
+    assert "for<'a> Op<(&'a I0, usize), Output = mapping::" in rust
     assert "pub mod mapping" in rust
     assert isinstance(certified.schedule.check(), Ok)
 
@@ -559,10 +565,14 @@ def test_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
             str(rust_p),
             "--ir-out",
             str(ir_p),
+            "--import",
+            "crate::demo::*",
         ]
     )
     assert rc_opt is ExitCode.OK
-    assert "pub fn forward<S: Sequencer>" in rust_p.read_text(encoding="utf-8")
+    rust_txt = rust_p.read_text(encoding="utf-8")
+    assert "pub fn forward<S: Sequencer, I0>(" in rust_txt
+    assert "use crate::demo::*;" in rust_txt
     assert ir_p.exists()
 
     rc_cert = run_cli(

@@ -50,9 +50,15 @@ def clone_stmts(
                     nv = pool.fresh_val(pool.values[vid])
                     env[vid] = nv
                     nouts.append(nv)
+                orig = st.origin if st.origin is not None else st.id
                 out.append(
                     st.model_copy(
-                        update={"id": pool.fresh_op(), "args": nargs, "outs": tuple(nouts)}
+                        update={
+                            "id": pool.fresh_op(),
+                            "origin": orig,
+                            "args": nargs,
+                            "outs": tuple(nouts),
+                        }
                     )
                 )
             case Fold(carries=carries, body=body):

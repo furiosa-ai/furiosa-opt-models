@@ -8,7 +8,39 @@ from ..ir.schedule import ir as sc
 from ..ir.schedule.rewrite.common import IdPool
 from ..result import Err, Result
 
-__all__ = ["compose_branch"]
+__all__ = ["compose_branch", "moved_finals"]
+
+
+def moved_finals(
+    stmts: tuple[sc.Stmt, ...], inputs: tuple[sc.ValId, ...]
+) -> tuple[set[sc.ValId], dict[sc.ValId, sc.ValId]]:
+    """Tracks inputs moved by `Fold.carries`, `Op.aliases`, or nested `Branch` to final `ValId`."""
+    cur = {v: v for v in inputs}
+    rev = {v: v for v in inputs}
+    moved: set[sc.ValId] = set()
+
+    def advance(src: sc.ValId, dst: sc.ValId) -> None:
+        if (root := rev.get(src)) is not None:
+            moved.add(root)
+            cur[root] = dst
+            rev[dst] = root
+
+    for st in stmts:
+        match st:
+            case sc.Empty():
+                pass
+            case sc.Op(args=args, outs=outs, aliases=aliases):
+                for ai, oi in aliases:
+                    arg = args[ai]
+                    if isinstance(arg, sc.Val):
+                        advance(arg.val, outs[oi])
+            case sc.Fold(carries=carries):
+                for c in carries:
+                    advance(c.init, c.out)
+            case sc.Branch(inputs=b_inps, merges=b_ms):
+                for bi, bm in zip(b_inps, b_ms, strict=False):
+                    advance(bi, bm.out)
+    return moved, cur
 
 
 def compose_branch(
@@ -55,9 +87,15 @@ def compose_branch(
                         nv = pool.fresh_val(else_vals[vid])
                         env[vid] = nv
                         nouts.append(nv)
+                    orig = st.origin if st.origin is not None else st.id
                     out.append(
                         st.model_copy(
-                            update={"id": pool.fresh_op(), "args": nargs, "outs": tuple(nouts)}
+                            update={
+                                "id": pool.fresh_op(),
+                                "origin": orig,
+                                "args": nargs,
+                                "outs": tuple(nouts),
+                            }
                         )
                     )
                 case sc.Fold(carries=carries, body=body):
@@ -106,19 +144,38 @@ def compose_branch(
         return tuple(out), env
 
     else_body, e_env = clone_else(else_sched.body, {v: v for v in else_sched.inputs})
+    t_moved, t_cur = moved_finals(then_sched.body, then_sched.inputs)
+    e_moved, e_cur = moved_finals(else_body, then_sched.inputs)
+    moved_inps = tuple(v for v in then_sched.inputs if v in (t_moved | e_moved))
+
     merges: list[sc.Merge] = []
+    pair_out: dict[tuple[sc.ValId, sc.ValId], sc.ValId] = {}
+    for inp in moved_inps:
+        tv, ev = t_cur[inp], e_cur[inp]
+        if pool.values[tv] != pool.values[ev]:
+            return Err(sc.Violation("Branch", f"moved input ValId {inp} type mismatch across arms"))
+        m_out = pool.fresh_val(pool.values[tv])
+        merges.append(sc.Merge(then_val=tv, else_val=ev, out=m_out))
+        pair_out[(tv, ev)] = m_out
+
+    outs: list[sc.ValId] = []
     for t_o, e_o in zip(then_sched.outputs, else_sched.outputs, strict=True):
-        m_out = pool.fresh_val(then_sched.values[t_o])
-        merges.append(sc.Merge(then_val=t_o, else_val=e_env.get(e_o, e_o), out=m_out))
+        ev = e_env.get(e_o, e_o)
+        if (existing := pair_out.get((t_o, ev))) is not None:
+            outs.append(existing)
+        else:
+            m_out = pool.fresh_val(then_sched.values[t_o])
+            merges.append(sc.Merge(then_val=t_o, else_val=ev, out=m_out))
+            outs.append(m_out)
+
     branch = sc.Branch(
         axis=axis,
         threshold=threshold,
-        inputs=then_sched.inputs,
+        inputs=moved_inps,
         merges=tuple(merges),
         then_body=then_sched.body,
         else_body=else_body,
     )
-    outs = tuple(m.out for m in merges)
     return then_sched.model_copy(
-        update={"values": pool.values, "outputs": outs, "body": (branch,)}
+        update={"values": pool.values, "outputs": tuple(outs), "body": (branch,)}
     ).check()

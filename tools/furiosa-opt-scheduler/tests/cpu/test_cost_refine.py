@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+from furiosa_opt_scheduler.cost.duration import duration
 from furiosa_opt_scheduler.cost.events import FOLD_THRESHOLD, Shape, expand
 from furiosa_opt_scheduler.cost.floor import FloorScope, Resource, WorkTotals, floor
 from furiosa_opt_scheduler.cost.timeline import (
@@ -21,9 +22,11 @@ from furiosa_opt_scheduler.ir.rl.loops import UnsupportedCommand
 from furiosa_opt_scheduler.ir.rl.schema import RawRlCommand, RlSchema
 from furiosa_opt_scheduler.ir.schedule import ir as sc
 from furiosa_opt_scheduler.ir.schedule import method as mt
+from furiosa_opt_scheduler.ir.schedule import rewrite as rw
+from furiosa_opt_scheduler.ir.schedule.rewrite.common import collect_ops
 from furiosa_opt_scheduler.ir.trace import Trace, TraceError, WindowSample, parse_trace
 from furiosa_opt_scheduler.ir.visa.ir import OpWork, VisaIr
-from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine
+from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine.compare import CompareError, compare
 from furiosa_opt_scheduler.refine.diff import (
     BarrierExcess,
@@ -34,6 +37,8 @@ from furiosa_opt_scheduler.refine.diff import (
     diff_stages,
 )
 from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.search.branch import compose_branch
+from furiosa_opt_scheduler.search.program.price import price_items
 
 ONE = mapping.Broadcast(size=1)
 CL2 = mapping.Broadcast(size=2)
@@ -686,3 +691,161 @@ def test_refine_diff_detects_spill_barrier_transfer_overflow_and_returns_result(
     )
     bad_res = diff_stages(sched, rl_bad, machine)
     assert isinstance(bad_res, Err) and isinstance(bad_res.error, DiffError)
+
+
+def test_branch_and_shift_cloned_ops_preserve_origin_in_cost() -> None:
+    """`Branch`/`Shift`-cloned ops keep `Op.origin` and resolve non-zero spans on both arms."""
+    machine = Machine()
+    base = make_fold_schedule(axis="Row", tile=64, layout_rows=64)
+    visa = VisaIr(
+        "fn",
+        1,
+        {
+            sc.OpId(0): OpWork(
+                items=(work.Hbm("op:0", 524_288, 256, work.HbmDirection.READ, work.Engine.TDMA),)
+            ),
+            sc.OpId(1): OpWork(
+                items=(work.Ve("op:1", 10_000_000, 2, work.ComputeUnit.MAIN, dtype=BF16),)
+            ),
+        },
+    )
+
+    shifted_res = rw.apply(base, rw.Shift(axis="Row", shifts=((sc.OpId(0), 1),)), machine)
+    assert isinstance(shifted_res, Ok)
+    shifted = shifted_res.value
+    cloned_ops = [op for op in collect_ops(shifted.body) if op.id not in visa.ops]
+    assert cloned_ops and all(op.origin in visa.ops for op in cloned_ops)
+
+    branched_res = compose_branch("Row", 64, base, shifted)
+    assert isinstance(branched_res, Ok)
+    branched = branched_res.value
+    assert isinstance(branched.body[0], sc.Branch)
+    else_ops = collect_ops(branched.body[0].else_body)
+    assert else_ops and all(op.origin in visa.ops for op in else_ops)
+
+    for rows in (64, 256):
+        sh = Shape((("Row", rows),))
+        eg = expand(branched, visa, sh, machine=machine)
+        tl = estimate(branched, sh, machine, visa=visa, compiler=Compiler.ideal())
+        fl = floor(branched, visa, sh, machine)
+        assert len(eg.events) >= 2
+        assert len(tl.spans) == len(eg.events)
+        assert tl.total.midpoint.microseconds > 1.0
+        assert fl.duration.microseconds > 0.1
+
+
+def test_relayout_coalescing_and_insert_transfer_cost() -> None:
+    """`Relayout` `32 B -> 256 B` drops timeline & floor cost; `InsertTransfer` gets items."""
+    machine = Machine()
+    row_sym = mapping.Symbol(symbol="RowTile", size=64)
+    col_sym = mapping.Symbol(symbol="Hidden", size=4096)
+    hbm_ty = sc.Hbm(
+        scalar=BF16,
+        chip=ONE,
+        element=mapping.Pair(left=mapping.Symbol(symbol="RowCap", size=1024), right=col_sym),
+    )
+    dm_sub = sc.Dm(
+        scalar=BF16,
+        chip=ONE,
+        cluster=CL2,
+        slice=mapping.Stride(inner=col_sym, stride=16),
+        element=mapping.Pair(left=row_sym, right=mapping.Modulo(inner=col_sym, modulo=16)),
+    )
+    dm_coal = sc.Dm(
+        scalar=BF16,
+        chip=ONE,
+        cluster=CL2,
+        slice=mapping.Pair(
+            left=mapping.Stride(inner=col_sym, stride=128),
+            right=mapping.Modulo(inner=row_sym, modulo=8),
+        ),
+        element=mapping.Pair(
+            left=mapping.Stride(inner=row_sym, stride=8),
+            right=mapping.Modulo(inner=col_sym, modulo=128),
+        ),
+    )
+    sched = sc.ScheduleIr(
+        family="test::coal_cost",
+        chips=1,
+        inputs=(sc.ValId(0), sc.ValId(1)),
+        outputs=(sc.ValId(2),),
+        values={sc.ValId(0): hbm_ty, sc.ValId(1): dm_sub, sc.ValId(2): hbm_ty},
+        body=(
+            sc.Op(
+                id=sc.OpId(0),
+                op="Transfer",
+                method=mt.TdmaMethod(),
+                args=(sc.Val(val=sc.ValId(0)), sc.Val(val=sc.ValId(1))),
+                outs=(sc.ValId(2),),
+                aliases=((0, 0),),
+            ),
+        ),
+    )
+    visa = VisaIr(
+        "fn",
+        1,
+        {
+            sc.OpId(0): OpWork(
+                items=(
+                    work.Hbm(
+                        "op:0", 1_048_576, 32, work.HbmDirection.WRITE, work.Engine.TDMA,
+                        2, 8, 512, 2,
+                    ),  # fmt: skip
+                )
+            )
+        },
+    )
+    sh = Shape((("Row", 1),))
+    tl_before = estimate(sched, sh, machine, visa=visa, compiler=Compiler.ideal())
+    fl_before = floor(sched, visa, sh, machine)
+
+    coal_res = rw.apply(sched, rw.Relayout(val=sc.ValId(1), layout=dm_coal), machine)
+    assert isinstance(coal_res, Ok)
+    tl_after = estimate(coal_res.value, sh, machine, visa=visa, compiler=Compiler.ideal())
+    fl_after = floor(coal_res.value, visa, sh, machine)
+    assert tl_before.total.upper.microseconds == pytest.approx(165.81, rel=1e-2)
+    assert tl_after.total.upper.microseconds == pytest.approx(1.89, rel=1e-2)
+    assert fl_after.duration.microseconds == pytest.approx(
+        fl_before.duration.microseconds / 8.0, rel=1e-6
+    )
+
+    ins_res = rw.apply(
+        sched,
+        rw.InsertTransfer(
+            producer=sc.ValId(1),
+            consumers=(sc.OpId(0),),
+            val=sc.ValId(3),
+            layout=dm_coal,
+            method=mt.SwitchMethod(
+                tu=work.ComputeUnit.SUB, switch=mt.InterTranspose(slice1=32, slice0=8, time0=8)
+            ),
+        ),
+        machine,
+    )
+    assert isinstance(ins_res, Ok)
+    eg_ins = expand(ins_res.value, visa, sh, machine=machine)
+    synth_events = [ev for ev in eg_ins.events if ev.op_id == sc.OpId(1)]
+    assert len(synth_events) >= 2
+    assert any(isinstance(ev.item, work.Switch) for ev in synth_events)
+    assert any(isinstance(ev.item, work.Sram) for ev in synth_events)
+
+
+def test_price_items_takes_parallel_per_engine_max() -> None:
+    """`price_items` accumulates per `Engine` and returns parallel cross-engine `max`."""
+    machine, compiler = Machine(), Compiler.ideal()
+    it_main = work.Dpe("op:26", 4_294_967_296, BF16, work.ComputeUnit.MAIN)
+    it_tdma = work.Hbm("op:26", 8_388_608, 256, work.HbmDirection.READ, work.Engine.TDMA)
+    it_sub = work.Switch(
+        "op:26", 2_097_152, 8, "Broadcast01", slice0=8, slice_bytes=4096, unit=work.ComputeUnit.SUB
+    )
+    d_main = duration(it_main, MemoryContention.UNCONTENDED, machine, compiler)
+    d_tdma = duration(it_tdma, MemoryContention.UNCONTENDED, machine, compiler)
+    d_sub = duration(it_sub, MemoryContention.UNCONTENDED, machine, compiler)
+
+    got = price_items((it_main, it_tdma, it_sub), 1.0, 2, None, (machine, compiler))
+    expected = d_main.max(d_tdma).max(d_sub) * 2
+    serial = (d_main + d_tdma + d_sub) * 2
+    assert got.lower.microseconds == pytest.approx(expected.lower.microseconds, rel=1e-9)
+    assert got.upper.microseconds == pytest.approx(expected.upper.microseconds, rel=1e-9)
+    assert got.midpoint < serial.midpoint
+

@@ -211,8 +211,9 @@ def estimate(
         case sc.ScheduleIr():
             leaf_visa = visa if visa is not None else VisaIr(ir.family, ir.chips, {})
             graph = expand(
-                ir, leaf_visa, shape, dpe_sat_rows=machine.chip.cluster.pe.tu.dpe.fp8_cols
-            )
+                ir, leaf_visa, shape,
+                dpe_sat_rows=machine.chip.cluster.pe.tu.dpe.fp8_cols, machine=machine,
+            )  # fmt: skip
         case VisaIr():
             graph = EventGraph.from_visa(ir)
         case RlIr():
