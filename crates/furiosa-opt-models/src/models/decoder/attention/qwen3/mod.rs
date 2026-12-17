@@ -597,7 +597,7 @@ pub mod diagnostics {
     where
         D: MaterializableScalar,
         Cluster: M + AxisName,
-        Slice: M,
+        Slice: M + AxisName,
         Element: M,
     {
         fn buffer(&self, device: &mut Device) -> HbmBuffer {
