@@ -15,11 +15,61 @@ from ..certificate import (
     Proof,
     RegionSolved,
     SplitProof,
+    slice_envelope,
 )
 from .cegis import EvalCtx
 from .nest import NestQuery, solve_nests
 
-__all__ = ["polish_proof"]
+__all__ = ["dedup_proof", "polish_proof", "same_leaf_decisions"]
+
+
+def same_leaf_decisions(a: LeafProof, b: LeafProof) -> bool:
+    """Returns `True` iff two adjacent `LeafProof`s carry identical structural decisions."""
+    if a.derivation == b.derivation:
+        return True
+    sa, sb = a.solution, b.solution
+    return (
+        sa.sequence.tiles == sb.sequence.tiles
+        and sa.sequence.hoists == sb.sequence.hoists
+        and sa.sequence.shifts == sb.sequence.shifts
+        and sa.tensor.layouts == sb.tensor.layouts
+        and sa.tensor.edges == sb.tensor.edges
+        and sa.method.methods == sb.method.methods
+    )
+
+
+def dedup_proof(solved: PartitionSolved, ctx: EvalCtx) -> PartitionSolved | ModelInvalid:
+    """Collapses adjacent identical `LeafProof` siblings bottom-up when merged cover holds."""
+    match solved.proof:
+        case LeafProof():
+            return solved
+        case SplitProof(axis=ax, then_proof=tp, else_proof=ep):
+            if not isinstance(tp, LeafProof) or not isinstance(ep, LeafProof):
+                return solved
+            if not same_leaf_decisions(tp, ep):
+                return solved
+            ax_i = next((i for i, e in enumerate(tp.envelope.axes) if e.axis == ax), None)
+            if ax_i is None:
+                return solved
+            lo = tp.envelope.axes[ax_i].span.start
+            hi = ep.envelope.axes[ax_i].span.stop - 1
+            merged_env = slice_envelope(tp.envelope, ax_i, range(lo, hi + 1))
+            rem = max(0.1, ctx.deadline - time.monotonic())
+            res = solve_nests(
+                ctx.source,
+                ctx.visa,
+                NestQuery(merged_env, ctx.target, Duration(rem * 1e6), deadline=ctx.deadline),
+            )
+            if isinstance(res, ModelInvalid):
+                return res
+            limit = solved.primal_upper + ctx.tolerance
+            if isinstance(res, RegionSolved) and res.primal_upper <= limit:
+                leaf = LeafProof(merged_env, res.derivation, res.solution, res.corner_targets)
+                return PartitionSolved(
+                    res.schedule, leaf, res.dual_lower, res.primal_upper,
+                    res.optimal, (*solved.pruned, *res.pruned),
+                )  # fmt: skip
+            return solved
 
 
 def polish_proof(

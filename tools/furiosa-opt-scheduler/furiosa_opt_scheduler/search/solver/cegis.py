@@ -30,14 +30,7 @@ from ..space.sequence import collect_folds
 from .nest import NestQuery, solve_nests
 from .scalar import breakpoint_cover, collect_breakpoints, covers_within
 
-__all__ = [
-    "EvalCtx",
-    "MAX_CEGIS_ROUNDS",
-    "dedup_proof",
-    "eval_schedule_at",
-    "refine_proof",
-    "same_leaf_decisions",
-]
+__all__ = ["EvalCtx", "MAX_CEGIS_ROUNDS", "eval_schedule_at", "refine_proof"]
 
 MAX_CEGIS_ROUNDS = 2
 
@@ -90,55 +83,6 @@ def eval_schedule_at(
     val = tl.total.upper.microseconds
     ctx.memo[key] = val
     return val
-
-
-def same_leaf_decisions(a: LeafProof, b: LeafProof) -> bool:
-    """Returns `True` iff two adjacent `LeafProof`s carry identical structural decisions."""
-    if a.derivation == b.derivation:
-        return True
-    sa, sb = a.solution, b.solution
-    return (
-        sa.sequence.tiles == sb.sequence.tiles
-        and sa.sequence.hoists == sb.sequence.hoists
-        and sa.sequence.shifts == sb.sequence.shifts
-        and sa.tensor.layouts == sb.tensor.layouts
-        and sa.tensor.edges == sb.tensor.edges
-        and sa.method.methods == sb.method.methods
-    )
-
-
-def dedup_proof(solved: PartitionSolved, ctx: EvalCtx) -> PartitionSolved | ModelInvalid:
-    """Collapses adjacent identical `LeafProof` siblings bottom-up when merged cover holds."""
-    match solved.proof:
-        case LeafProof():
-            return solved
-        case SplitProof(axis=ax, then_proof=tp, else_proof=ep):
-            if not isinstance(tp, LeafProof) or not isinstance(ep, LeafProof):
-                return solved
-            if not same_leaf_decisions(tp, ep):
-                return solved
-            ax_i = next((i for i, e in enumerate(tp.envelope.axes) if e.axis == ax), None)
-            if ax_i is None:
-                return solved
-            lo = tp.envelope.axes[ax_i].span.start
-            hi = ep.envelope.axes[ax_i].span.stop - 1
-            merged_env = slice_envelope(tp.envelope, ax_i, range(lo, hi + 1))
-            rem = max(0.1, ctx.deadline - time.monotonic())
-            res = solve_nests(
-                ctx.source,
-                ctx.visa,
-                NestQuery(merged_env, ctx.target, Duration(rem * 1e6), deadline=ctx.deadline),
-            )
-            if isinstance(res, ModelInvalid):
-                return res
-            limit = solved.primal_upper + ctx.tolerance
-            if isinstance(res, RegionSolved) and res.primal_upper <= limit:
-                leaf = LeafProof(merged_env, res.derivation, res.solution, res.corner_targets)
-                return PartitionSolved(
-                    res.schedule, leaf, res.dual_lower, res.primal_upper,
-                    res.optimal, (*solved.pruned, *res.pruned),
-                )  # fmt: skip
-            return solved
 
 
 def refine_proof(solved: PartitionSolved, ctx: EvalCtx) -> PartitionOutcome:
@@ -204,15 +148,11 @@ def refine_proof(solved: PartitionSolved, ctx: EvalCtx) -> PartitionOutcome:
         th = min(hi - 1, max(lo, cov.threshold))
         e_lo = slice_envelope(env, ax_i, range(lo, th + 1))
         e_hi = slice_envelope(env, ax_i, range(th + 1, hi + 1))
-        half_b = Duration(max(0.1, (ctx.deadline - time.monotonic()) * 0.45) * 1e6)
-        r_lo = solve_nests(
-            ctx.source, ctx.visa, NestQuery(e_lo, ctx.target, half_b, (), ctx.deadline)
-        )
+        hb = Duration(max(0.1, (ctx.deadline - time.monotonic()) * 0.45) * 1e6)
+        r_lo = solve_nests(ctx.source, ctx.visa, NestQuery(e_lo, ctx.target, hb, (), ctx.deadline))
         if isinstance(r_lo, ModelInvalid):
             return r_lo
-        r_hi = solve_nests(
-            ctx.source, ctx.visa, NestQuery(e_hi, ctx.target, half_b, (), ctx.deadline)
-        )
+        r_hi = solve_nests(ctx.source, ctx.visa, NestQuery(e_hi, ctx.target, hb, (), ctx.deadline))
         if isinstance(r_hi, ModelInvalid):
             return r_hi
         if not isinstance(r_lo, RegionSolved) or not isinstance(r_hi, RegionSolved):
@@ -221,29 +161,61 @@ def refine_proof(solved: PartitionSolved, ctx: EvalCtx) -> PartitionOutcome:
         if isinstance(comp, Err):
             return PartitionSolved(sched, leaf, 0.0, 0.0, False)
         sp = SplitProof(
-            entry.axis,
-            th,
+            entry.axis, th,
             LeafProof(e_lo, r_lo.derivation, r_lo.solution, r_lo.corner_targets),
             LeafProof(e_hi, r_hi.derivation, r_hi.solution, r_hi.corner_targets),
-        )
+        )  # fmt: skip
         return PartitionSolved(
             comp.value, sp, max(r_lo.dual_lower, r_hi.dual_lower),
             max(r_lo.primal_upper, r_hi.primal_upper),
             r_lo.optimal and r_hi.optimal, (*r_lo.pruned, *r_hi.pruned),
         )  # fmt: skip
 
-    cur = solved
-    for _ in range(MAX_CEGIS_ROUNDS):
-        if time.monotonic() >= ctx.deadline - 0.1 or not isinstance(cur.proof, LeafProof):
-            break
-        nxt = refine_leaf(cur.proof, cur.schedule)
-        if isinstance(nxt, ModelInvalid):
-            return nxt
-        if isinstance(nxt, PartitionSolved) and nxt.proof != cur.proof:
-            cur = PartitionSolved(
-                nxt.schedule, nxt.proof, nxt.dual_lower, nxt.primal_upper,
-                nxt.optimal, (*cur.pruned, *nxt.pruned),
-            )  # fmt: skip
-        else:
-            break
-    return cur
+    def refine_tree(cur: PartitionSolved, rounds: int) -> PartitionOutcome:
+        if rounds <= 0 or time.monotonic() >= ctx.deadline - 0.1:
+            return cur
+        match cur.proof:
+            case LeafProof():
+                nxt = refine_leaf(cur.proof, cur.schedule)
+                if isinstance(nxt, ModelInvalid):
+                    return nxt
+                if not isinstance(nxt, PartitionSolved) or nxt.proof == cur.proof:
+                    return cur
+                merged = PartitionSolved(
+                    nxt.schedule, nxt.proof, nxt.dual_lower, nxt.primal_upper,
+                    nxt.optimal, (*cur.pruned, *nxt.pruned),
+                )  # fmt: skip
+                return refine_tree(merged, rounds - 1)
+            case SplitProof(axis=ax, threshold=th, then_proof=tp, else_proof=ep):
+                body = cur.schedule.body
+                if len(body) != 1 or not isinstance(br := body[0], sc.Branch):
+                    return cur
+                tr = refine_tree(
+                    PartitionSolved(
+                        cur.schedule.model_copy(update={"body": br.then_body}),
+                        tp, cur.dual_lower, cur.primal_upper, cur.optimal,
+                    ),  # fmt: skip
+                    rounds,
+                )
+                if isinstance(tr, ModelInvalid) or not isinstance(tr, PartitionSolved):
+                    return tr if isinstance(tr, ModelInvalid) else cur
+                er = refine_tree(
+                    PartitionSolved(
+                        cur.schedule.model_copy(update={"body": br.else_body}),
+                        ep, cur.dual_lower, cur.primal_upper, cur.optimal,
+                    ),  # fmt: skip
+                    rounds,
+                )
+                if isinstance(er, ModelInvalid) or not isinstance(er, PartitionSolved):
+                    return er if isinstance(er, ModelInvalid) else cur
+                if (tr.proof == tp and er.proof == ep) or isinstance(
+                    comp := compose_branch(ax, th, tr.schedule, er.schedule), Err
+                ):
+                    return cur
+                return PartitionSolved(
+                    comp.value, SplitProof(ax, th, tr.proof, er.proof),
+                    max(tr.dual_lower, er.dual_lower), max(tr.primal_upper, er.primal_upper),
+                    tr.optimal and er.optimal, (*cur.pruned, *tr.pruned, *er.pruned),
+                )  # fmt: skip
+
+    return refine_tree(solved, MAX_CEGIS_ROUNDS)

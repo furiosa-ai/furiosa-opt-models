@@ -25,9 +25,9 @@ from ..certificate import (
     slice_envelope,
 )
 from ..space.proof import Envelope
-from .cegis import EvalCtx, dedup_proof, eval_schedule_at, refine_proof
+from .cegis import EvalCtx, eval_schedule_at, refine_proof
 from .nest import NestQuery, solve_nests
-from .polish import polish_proof
+from .polish import dedup_proof, polish_proof
 from .scalar import (
     RegimeSplit,
     breakpoint_cover,
@@ -62,15 +62,16 @@ def partition(
     total_s = max(0.1, budget.microseconds * 1e-6)
     now0 = time.monotonic()
     deadline = now0 + total_s
-    phase1_dl = now0 + total_s * 0.45 if total_s >= 20.0 else deadline
+    phase1_dl = now0 + total_s * 0.55 if total_s >= 20.0 else deadline
     ctx = EvalCtx(source, visa, resolved, tolerance=0.03, deadline=phase1_dl)
     cache: dict[tuple[tuple[str, int, int], ...], RegionSolved] = {}
 
     def solve_single(
         env: Envelope, share: float, ct: tuple[tuple[Shape, Duration], ...] = (), dl: float = 0.0
     ) -> PartitionOutcome:
-        eff_dl = dl if dl > 0.0 else deadline
-        rem = max(0.05, (eff_dl - time.monotonic()) * share)
+        now = time.monotonic()
+        eff_dl = dl if dl > now + 1.5 else min(deadline, now + max(1.5, (deadline - now) * 0.4))
+        rem = max(0.05, (eff_dl - now) * share)
         res = solve_nests(source, visa, NestQuery(env, resolved, Duration(rem * 1e6), ct, eff_dl))
         match res:
             case RegionSolved():
@@ -88,7 +89,7 @@ def partition(
         if key in cache:
             return cache[key]
         eff_dl = dl if dl > 0.0 else deadline
-        rem = max(0.05, min(2.0, (eff_dl - time.monotonic()) * share))
+        rem = max(0.05, min(2.5, (eff_dl - time.monotonic()) * share))
         res = solve_nests(source, visa, NestQuery(env, resolved, Duration(rem * 1e6), (), eff_dl))
         if isinstance(res, RegionSolved):
             cache[key] = res
@@ -142,7 +143,6 @@ def partition(
                     }
                 )
             )
-            bps = collect_breakpoints(lo, hi, tiles)
             cap_th = find_threshold(
                 lo,
                 hi,
@@ -150,15 +150,17 @@ def partition(
                     eval_schedule_at(s, ctx, env, i, x)
                 ),
             )
+            is_cap = cap_th is not None and not math.isfinite(
+                eval_schedule_at(r_lo.schedule, ctx, env, ax_i, hi)
+            )
+            bp_hi = cap_th + 1 if is_cap and cap_th is not None else hi
+            bps = collect_breakpoints(lo, bp_hi, tiles)
             cov = breakpoint_cover(
                 (lo, hi),
                 lambda x, s=r_lo.schedule, i=ax_i: eval_schedule_at(s, ctx, env, i, x),
                 lambda x, s=r_hi.schedule, i=ax_i: eval_schedule_at(s, ctx, env, i, x),
                 breakpoints=(*bps, *((cap_th, cap_th + 1) if cap_th is not None else ())),
                 tolerance=ctx.tolerance,
-            )
-            is_cap = cap_th is not None and not math.isfinite(
-                eval_schedule_at(r_lo.schedule, ctx, env, ax_i, hi)
             )
             scored.append((ax_i, entry.axis, lo, hi, cov, is_cap, lo_ct, hi_ct))
 
@@ -170,7 +172,7 @@ def partition(
         if not forcing:
             return solve_single(env, 1.0, merged_ct, node_dl)
 
-        if all(not item[5] for item in forcing) and max(item[4].regret for item in forcing) <= 1.5:
+        if all(not item[5] for item in forcing) and max(item[4].regret for item in forcing) <= 1.15:
             full = solve_single(env, 0.35, merged_ct, node_dl)
             if isinstance(full, ModelInvalid):
                 return full

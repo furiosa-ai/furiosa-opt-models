@@ -9,6 +9,7 @@ from typing import TypeVar
 from ortools.sat.python import cp_model
 
 from .capacity import memory_fits
+from .list_sched import WarmPicks, asap_shape_schedule, lazy_topo_order
 from .modulo import ModelVars
 from .protocol import EdgeDomainLike, ProgramLike
 from .schema import Capacity, Precedence
@@ -29,11 +30,11 @@ def add_warmstart_hints(
     seq_v, params = program.variables.sequence, program.parameters
     edges = program.variables.tensor.edges
     raw_by_int = {int(oid): oid for oid in program.variables.op_ids}
-    pos = {op: idx for idx, op in enumerate(mv.op_ids)}
     mem_caps = [
         c for c in program.constraints if isinstance(c, Capacity) and c.enforce_zero_duration
     ]
-    hinted: set[int] = set()
+    order = lazy_topo_order(mv.op_ids, precs)
+    pos, hinted = {op: idx for idx, op in enumerate(order)}, set[int]()
 
     def hint_once(var: cp_model.IntVar, val: int) -> None:
         if var.index not in hinted:
@@ -204,45 +205,14 @@ def add_warmstart_hints(
         for pair, pidx, lit in plits:
             hint_once(lit, 1 if want == (pair, pidx) else 0)
 
-    z_precs = [
-        pr
-        for pr in precs
-        if pr.distance == 0
-        and pr.producer != pr.consumer
-        and pr.producer in pos
-        and pr.consumer in pos
-    ]
-    if all(pos[pr.producer] < pos[pr.consumer] for pr in z_precs):
-        order = list(mv.op_ids)
-    else:
-        indeg, adj = {op: 0 for op in mv.op_ids}, {op: list[int]() for op in mv.op_ids}
-        for pr in z_precs:
-            adj[pr.producer].append(pr.consumer)
-            indeg[pr.consumer] += 1
-        q, order = deque(op for op in mv.op_ids if indeg[op] == 0), list[int]()
-        while q:
-            u = q.popleft()
-            order.append(u)
-            for v in adj[u]:
-                indeg[v] -= 1
-                if indeg[v] == 0:
-                    q.append(v)
-        order = order if len(order) == len(mv.op_ids) else list(mv.op_ids)
-
+    picks = WarmPicks(
+        order, pick_tiles, pick_layouts, pick_methods, active_edge_plan, edge_by_w, mv.fold_of
+    )
     for s in range(mv.num_shapes):
-        t = 0
-        for op in order:
-            for e in edge_by_w.get(op, ()):
-                if (act_p := active_edge_plan.get(int(e.id))) is not None:
-                    (lu, lw), pidx = act_p
-                    edur, _ = edge_best_plan(e, lu, lw, s)
-                    if (es_var := mv.edge_starts.get((int(e.id), lu, lw, pidx, s))) is not None:
-                        hint_once(es_var, t)
-                    t += edur
-            fid = mv.fold_of[op]
-            tv = pick_tiles[fid] if fid is not None else 0
-            key = (tv, pick_layouts[op], pick_methods[op], False)
-            cost_row = params.op_costs[raw_by_int[op]].get(key)
-            hint_once(mv.starts[(op, s)], t)
-            t += cost_row[s].duration_ticks if cost_row is not None else 0
-        hint_once(mv.periods[s], t)
+        op_st, edge_st, period = asap_shape_schedule(program, precs, picks, s)
+        for (eid, lu, lw, pidx), et in edge_st.items():
+            if (es_var := mv.edge_starts.get((eid, lu, lw, pidx, s))) is not None:
+                hint_once(es_var, et)
+        for op, st in op_st.items():
+            hint_once(mv.starts[(op, s)], st)
+        hint_once(mv.periods[s], period)
