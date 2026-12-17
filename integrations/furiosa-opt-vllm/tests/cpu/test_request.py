@@ -269,3 +269,49 @@ def test_restores_pending(runner: Runner) -> None:
     assert runner.draws == {}
     update(runner, replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
     assert runner.requests == {} and runner.draws == {}
+
+
+@pytest.mark.parametrize("collect_first", [True, False], ids=["collected", "deferred"])
+def test_prefill_token_survives_first_decode(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, collect_first: bool
+) -> None:
+    """The first decode reads the prefill token before or after its deferred host collection."""
+    from types import SimpleNamespace
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_vllm import generation
+    from furiosa_opt_vllm.decoder import Decoder
+    from furiosa_opt_vllm.generation import paged, sequence
+
+    work = object()
+    feeds = []
+
+    def forward(*args):
+        rows, feed = args[-2:]
+        feeds.append(feed)
+        return [
+            SimpleNamespace(submission=work, input_rows=range(len(rows)), kept_rows=[len(rows) - 1])
+        ]
+
+    monkeypatch.setattr(paged, "forward", forward)
+    monkeypatch.setattr(generation, "read", lambda tokens: {key: [7] for key in tokens})
+    output = int(engine.decoder.Output.TOKENS)
+    assert output == engine.decoder.Output.TOKENS and output is not engine.decoder.Output.TOKENS
+    model = Decoder(
+        SimpleNamespace(output=output, forward_scheduled_batch=None), None, None, None, None, 32
+    )
+    step = schedule(runner, {"a": [1, 2]}, {}, {})
+    update(runner, step)
+    sequence.forward(runner, model, step)
+    result = generation.sample(runner, None)
+    if collect_first:
+        result.get_output()
+    step = schedule(runner, {}, {"a": 1}, {})
+    update(runner, step)
+    sequence.forward(runner, model, step)
+    assert runner.requests["a"].num_computed_tokens == 3
+    assert (feeds[-1].host_token_ids, feeds[-1].fed) == (
+        ([7], {}) if collect_first else (None, {0: (work, 0)})
+    )
+    if not collect_first:
+        assert result.get_output().sampled_token_ids == [[7]]

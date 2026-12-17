@@ -66,7 +66,7 @@ def forward(
     if loaded is None:
         raise RuntimeError(RELEASED)
     output = loaded.output
-    language = loaded if output is engine.decoder.Output.TOKENS else None
+    language = loaded if output == engine.decoder.Output.TOKENS else None
     scheduled = dict(scheduler.num_scheduled_tokens)
     greedy = generation.device_argmax(runner, language, scheduled)
     adapters = runner.adapters
@@ -153,9 +153,9 @@ def forward(
                 input_tokens = token_ids(input)
                 host_token_ids = input_tokens if len(fed) < len(input_tokens) else None
                 feed = paged.Feed(host_token_ids, fed, keep_all_rows, slots, model.vocabulary)
-                if output is engine.decoder.Output.SCORES:
+                if output == engine.decoder.Output.SCORES:
                     raise NotImplementedError("a sequence classifier's calls are not served")
-                if output is engine.decoder.Output.TOKENS and (
+                if output == engine.decoder.Output.TOKENS and (
                     scoring or (batch_final and greedy is None)
                 ):
                     raise NotImplementedError(
