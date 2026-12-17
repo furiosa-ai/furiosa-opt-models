@@ -14,6 +14,7 @@ from ..ir.trace import Trace
 from ..ir.visa.ir import VisaIr
 from ..machine import Interval
 from ..result import Err, Ok, Result
+from ..structures.interval import union_length
 
 __all__ = ["CompareError", "Comparison", "OpResidual", "compare"]
 
@@ -70,27 +71,14 @@ def compare(
 
     meas_by_op: dict[sc.OpId, float] = {w.op: w.elapsed.microseconds for w in trace.windows}
 
-    def union_cycles(spans_by_cl: dict[int, list[tuple[int, int]]]) -> int:
-        best = 0
-        for intervals in spans_by_cl.values():
-            ordered = sorted(intervals)
-            lo, hi = ordered[0]
-            covered = 0
-            for cur_lo, cur_hi in ordered[1:]:
-                if cur_lo <= hi:
-                    hi = max(hi, cur_hi)
-                else:
-                    covered += hi - lo
-                    lo, hi = cur_lo, cur_hi
-            best = max(best, covered + (hi - lo))
-        return best
-
     attributed_by_cl: dict[int, list[tuple[int, int]]] = defaultdict(list)
     for sp in trace.spans:
         if sp.op is not None and sp.end_cycle > sp.begin_cycle:
             attributed_by_cl[sp.cluster].append((sp.begin_cycle, sp.end_cycle))
     if attributed_by_cl:
-        attributed_us = union_cycles(attributed_by_cl) * (1e6 / trace.clock_hz)
+        attributed_us = max(union_length(ivs) for ivs in attributed_by_cl.values()) * (
+            1e6 / trace.clock_hz
+        )
     else:
         attributed_us = sum(meas_by_op.values())
 

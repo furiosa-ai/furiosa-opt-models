@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Annotated, Literal, NewType
 
 from pydantic import BeforeValidator, Field
@@ -14,16 +16,44 @@ from .method import ExecMethod
 from .tensors import DeviceTensor, Dm, Dpe, Hbm, Spm, Trf, UnscaledTensor, Vrf, unwrap_tagged
 
 __all__ = [
-    "Arg", "AxisParam", "DeviceTensor", "Dm", "Dpe", "End", "Hbm", "Idx", "IntParam", "Loop",
-    "LoopIndex", "MappingParam", "MethodField", "NonNegOpId", "NonNegValId", "OpId", "Opaque",
-    "Param", "Scaled", "Spm", "Start", "TensorParam", "Trf", "UnscaledTensor", "Val", "ValId",
-    "ValueType", "Violation", "Vrf", "render_value_type", "unwrap_tagged",
+    "OP_TAG_PREFIX", "Arg", "AxisParam", "DeviceTensor", "Dm", "Dpe", "End", "Hbm", "Idx",
+    "IntParam", "Loop", "LoopIndex", "MappingParam", "MethodField", "NonNegOpId", "NonNegValId",
+    "OpId", "OpName", "Opaque", "Param", "Scaled", "Spm", "Start", "TensorParam", "Trf",
+    "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "Vrf", "extract_op_tag",
+    "op_tag", "parse_op_id", "render_value_type", "unwrap_tagged",
 ]  # fmt: skip
 
 ValId = NewType("ValId", int)
 OpId = NewType("OpId", int)
 NonNegValId = Annotated[ValId, Field(ge=0)]
 NonNegOpId = Annotated[OpId, Field(ge=0)]
+OP_TAG_PREFIX = "op:"
+
+
+class OpName(StrEnum):
+    """Canonical scheduler-recognized `Op.op` names."""
+
+    TRANSFER = "Transfer"
+    CONTRACT = "Contract"
+
+
+def op_tag(op_id: OpId | int) -> str:
+    """Formats a canonical `"op:{id}"` provenance scope tag."""
+    return f"{OP_TAG_PREFIX}{int(op_id)}"
+
+
+def parse_op_id(origin: str) -> OpId | None:
+    """Extracts `OpId` from a canonical `"op:{id}"` scope tag, or `None` if absent."""
+    if origin.startswith(OP_TAG_PREFIX):
+        suffix = origin[len(OP_TAG_PREFIX) :]
+        if suffix.isdigit():
+            return OpId(int(suffix))
+    return None
+
+
+def extract_op_tag(tokens: Iterable[str]) -> str | None:
+    """Returns the first valid `"op:{id}"` scope tag from `tokens`, or `None`."""
+    return next((tok for tok in tokens if parse_op_id(tok) is not None), None)
 
 
 @dataclass(frozen=True, slots=True)

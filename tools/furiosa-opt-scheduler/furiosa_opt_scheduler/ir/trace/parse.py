@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from enum import StrEnum
 
 from ...machine import Duration
 from ...result import Err, Ok, Result
-from ..schedule.ir import OpId
+from ...structures.interval import union_length
+from ..schedule.ir import OpId, extract_op_tag, parse_op_id
 
-__all__ = ["Span", "Trace", "TraceError", "WindowSample", "parse_trace"]
+__all__ = ["Span", "Trace", "TraceError", "TraceKind", "WindowSample", "parse_trace"]
+
+
+class TraceKind(StrEnum):
+    """Canonical span kinds recognized in `FURIOSA_OPT_PROFILE=trace` TSV rows."""
+
+    TASK = "task"
+    SYNC = "sync"
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,8 +80,8 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
             for chunk in reversed(entry.split(","))
             for part in reversed(chunk.split("/"))
         )
-        hit = next((tok for tok in tokens if tok.startswith("op:") and tok[3:].isdigit()), None)
-        return OpId(int(hit[3:])) if hit is not None else None
+        hit = extract_op_tag(tokens)
+        return parse_op_id(hit) if hit is not None else None
 
     task_durs: list[int] = []
     span_bounds: dict[int, list[int]] = {}
@@ -110,7 +119,7 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
             dur = end - begin
 
         kind = fields.get("kind", "")
-        if kind == "task":
+        if kind == TraceKind.TASK:
             if dur is not None:
                 task_durs.append(dur)
             continue
@@ -134,7 +143,7 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
                     dur_cycles=dur,
                 )
             )
-        if op_id is not None and kind != "sync":
+        if op_id is not None and kind != TraceKind.SYNC:
             if has_span and begin is not None and end is not None:
                 scoped_ivs.setdefault((op_id, cluster), []).append((begin, end))
             elif dur is not None:
@@ -148,24 +157,12 @@ def parse_trace(text: str, clock_hz: float = 2.0e9) -> Result[Trace, TraceError]
     if total_cycles < 0:
         return Err(TraceError("trace TSV contained no timing spans", "root"))
 
-    def union_len(ivs: list[tuple[int, int]]) -> int:
-        ordered = sorted(ivs)
-        lo, hi = ordered[0]
-        total = 0
-        for b, e in ordered[1:]:
-            if b <= hi:
-                hi = max(hi, e)
-            else:
-                total += hi - lo
-                lo, hi = b, e
-        return total + (hi - lo)
-
     us_per_cycle = 1e6 / clock_hz
     by_op: dict[OpId, int] = {}
     for key in scoped_ivs.keys() | scoped_dur.keys():
         op_id = key[0]
         ivs = scoped_ivs.get(key)
-        elapsed = union_len(ivs) if ivs else scoped_dur[key]
+        elapsed = union_length(ivs) if ivs else scoped_dur[key]
         by_op[op_id] = max(by_op.get(op_id, 0), elapsed)
     windows = tuple(
         WindowSample(op=op_id, elapsed=Duration(by_op[op_id] * us_per_cycle))

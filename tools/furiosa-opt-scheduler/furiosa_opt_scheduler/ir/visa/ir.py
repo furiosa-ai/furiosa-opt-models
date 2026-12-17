@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from ...result import Err, Ok, Result
 from .. import work
-from ..schedule.ir import OpId
+from ..schedule.ir import OpId, parse_op_id
 from ..schema import ParseError
 from .liveness import DmLive
 from .schema import RawVisaDocument
@@ -61,9 +61,6 @@ def parse_visa_ir(raw: bytes | str, source: Path = Path("<memory>")) -> Result[V
     state = WalkState(fn_name, chips, None)
     state.walk(doc.functions[fn_name].body)
 
-    def is_op_origin(orig: str) -> bool:
-        return orig.startswith("op:") and orig[3:].isdigit()
-
     dm_lives = state.live.finalize()
     trf_lives = tuple(lv.as_slice() for lv in state.trf_live.finalize())
     vrf_lives = tuple(lv.as_slice() for lv in state.vrf_live.finalize())
@@ -76,17 +73,16 @@ def parse_visa_ir(raw: bytes | str, source: Path = Path("<memory>")) -> Result[V
 
     items_by_orig: dict[str, list[work.Item]] = {}
     for item in state.items:
-        if is_op_origin(item.origin):
+        if parse_op_id(item.origin) is not None:
             items_by_orig.setdefault(item.origin, []).append(item)
 
     op_origins = {
-        orig
+        orig: oid
         for orig in (*items_by_orig, *peak_dm, *out_dm, *peak_sl, *out_sl, *peak_trf, *peak_vrf)
-        if is_op_origin(orig)
+        if (oid := parse_op_id(orig)) is not None
     }
     ops: dict[OpId, OpWork] = {}
-    for orig in sorted(op_origins, key=lambda s: int(s[3:])):
-        oid = OpId(int(orig[3:]))
+    for orig, oid in sorted(op_origins.items(), key=lambda pair: pair[1]):
         scratch = work.Memory(
             dm=max(0, peak_dm.get(orig, 0) - out_dm.get(orig, 0)),
             slice_dm=max(0, peak_sl.get(orig, 0) - out_sl.get(orig, 0)),
@@ -95,10 +91,10 @@ def parse_visa_ir(raw: bytes | str, source: Path = Path("<memory>")) -> Result[V
         )
         ops[oid] = OpWork(items=tuple(items_by_orig.get(orig, ())), scratch=scratch)
 
-    static_dm = DmLive.sweep_peak(tuple(lv for lv in dm_lives if not is_op_origin(lv.origin)))
-    static_sl = DmLive.sweep_peak(tuple(lv for lv in sl_lives if not is_op_origin(lv.origin)))
-    static_trf = DmLive.sweep_peak(tuple(lv for lv in trf_lives if not is_op_origin(lv.origin)))
-    static_vrf = DmLive.sweep_peak(tuple(lv for lv in vrf_lives if not is_op_origin(lv.origin)))
+    static_dm = DmLive.sweep_peak(tuple(lv for lv in dm_lives if parse_op_id(lv.origin) is None))
+    static_sl = DmLive.sweep_peak(tuple(lv for lv in sl_lives if parse_op_id(lv.origin) is None))
+    static_trf = DmLive.sweep_peak(tuple(lv for lv in trf_lives if parse_op_id(lv.origin) is None))
+    static_vrf = DmLive.sweep_peak(tuple(lv for lv in vrf_lives if parse_op_id(lv.origin) is None))
     static = work.Memory(dm=static_dm, slice_dm=static_sl, trf=static_trf, vrf=static_vrf)
     return Ok(VisaIr(function=fn_name, chips=chips, ops=ops, static=static))
 

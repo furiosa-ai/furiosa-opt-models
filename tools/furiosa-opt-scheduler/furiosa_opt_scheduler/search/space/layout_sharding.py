@@ -164,7 +164,7 @@ def contraction_choices(
 ) -> tuple[LayoutChoice, ...]:
     """Proposes `(ClusterSharding, TrfOperand)` layouts for `Contract` (including `Trf` inputs)."""
     ow = visa.ops.get(op.id)
-    has_dpe = op.op == "Contract" or (
+    has_dpe = op.is_contract or (
         ow is not None and any(isinstance(it, work.Dpe) for it in ow.items)
     )
     if not has_dpe or not op.outs:

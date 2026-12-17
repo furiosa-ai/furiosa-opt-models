@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ...ir import mapping as mp
 from ...ir.schedule import ir as sc
+from ...ir.schedule.algebra import visit_stmts_ctx
 from ...ir.schedule.rewrite.common import collect_defs, collect_ops, collect_uses
 from ...ir.visa.ir import VisaIr
 from ...machine import Chip, Machine
@@ -57,46 +58,30 @@ def collect_folds(schedule: sc.ScheduleIr) -> tuple[FoldInfo, ...]:
         low = fold.axis.lower()
         return next((c for c in cands if low in c.lower()), cands[0])
 
-    def walk(stmts: tuple[sc.Stmt, ...], depth: int, parent: int | None) -> None:
-        for st in stmts:
-            match st:
-                case sc.Fold(axis=ax, tile=t, var=var, carries=carries, body=body):
-                    fid = len(folds)
-                    all_ops = tuple(op.id for op in collect_ops(body))
-                    direct = tuple(op.id for op in body if isinstance(op, sc.Op))
-                    defs = frozenset(collect_defs(body)) | frozenset(c.param for c in carries)
-                    vids = (
-                        defs
-                        | frozenset(collect_uses(body))
-                        | frozenset(v for c in carries for v in (c.init, c.result, c.out))
-                    )
-                    has_in = any(isinstance(sub, sc.Fold) and sub.tile is not None for sub in body)
-                    folds.append(
-                        FoldInfo(
-                            fid,
-                            ax,
-                            t,
-                            resolve_sym(st, vids),
-                            var,
-                            all_ops,
-                            direct,
-                            vids,
-                            defs,
-                            frozenset(c.param for c in carries),
-                            frozenset(c.result for c in carries),
-                            depth,
-                            parent,
-                            has_in,
-                        )  # fmt: skip
-                    )
-                    walk(body, depth + 1, fid)
-                case sc.Branch(then_body=tb, else_body=eb):
-                    walk(tb, depth, parent)
-                    walk(eb, depth, parent)
-                case sc.Empty() | sc.Op():
-                    pass
+    def enter(st: sc.Stmt, ctx: tuple[int, int | None]) -> tuple[int, int | None]:
+        depth, parent = ctx
+        if not isinstance(st, sc.Fold):
+            return ctx
+        fid = len(folds)
+        all_ops = tuple(op.id for op in collect_ops(st.body))
+        direct = tuple(op.id for op in st.body if isinstance(op, sc.Op))
+        defs = frozenset(collect_defs(st.body)) | frozenset(c.param for c in st.carries)
+        vids = (
+            defs
+            | frozenset(collect_uses(st.body))
+            | frozenset(v for c in st.carries for v in (c.init, c.result, c.out))
+        )
+        has_in = any(isinstance(sub, sc.Fold) and sub.tile is not None for sub in st.body)
+        folds.append(
+            FoldInfo(
+                fid, st.axis, st.tile, resolve_sym(st, vids), st.var, all_ops, direct, vids, defs,
+                frozenset(c.param for c in st.carries), frozenset(c.result for c in st.carries),
+                depth, parent, has_in,
+            )  # fmt: skip
+        )
+        return (depth + 1, fid)
 
-    walk(schedule.body, 0, None)
+    visit_stmts_ctx(schedule.body, (0, None), enter)
     return tuple(folds)
 
 
@@ -188,7 +173,7 @@ def fold_tiles(
     ops_by_id = {op.id: op for op in collect_ops(schedule.body)}
     fold_ops = tuple(ops_by_id[oid] for oid in info.op_ids if oid in ops_by_id)
     trf_in = frozenset(
-        a.val for op in fold_ops if op.op == "Contract" for a in op.args if isinstance(a, sc.Val)
+        a.val for op in fold_ops if op.is_contract for a in op.args if isinstance(a, sc.Val)
     )
     touched = tuple(
         (vid, schedule.values[vid])
@@ -227,7 +212,7 @@ def fold_tiles(
             for op in fold_ops:
                 ow = visa.ops.get(op.id)
                 if ow is not None and ow.scratch.vrf * cand > vrf_lim * base:
-                    return f"tile={cand} op:{op.id}: scaled VRF exceeds {vrf_lim}"
+                    return f"tile={cand} {op.tag}: scaled VRF exceeds {vrf_lim}"
         for vid, vt in touched:
             err = value_tile_error(
                 vt.rescale(sym, base, cand), sym, chip, ext, trf_half=vid in trf_in

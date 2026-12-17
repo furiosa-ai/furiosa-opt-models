@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import ir, method, rewrite, tensors, unquote, values
+from . import algebra, ir, method, rewrite, tensors, unquote, values
 from .ir import (
     Arg,
     AxisParam,
@@ -24,6 +24,7 @@ from .ir import (
     Op,
     Opaque,
     OpId,
+    OpName,
     Param,
     Scaled,
     ScheduleIr,
@@ -39,6 +40,9 @@ from .ir import (
     Violation,
     Vrf,
     export_schema,
+    extract_op_tag,
+    op_tag,
+    parse_op_id,
 )
 from .method import (
     Broadcast01,
@@ -66,10 +70,11 @@ __all__ = [
     "Arg", "AxisParam", "Branch", "Broadcast01", "Broadcast1", "Carry", "ClusterSwapMethod",
     "CustomBroadcast", "DeviceTensor", "DirectMethod", "Dm", "Dpe", "Empty", "End", "ExecMethod",
     "Fold", "Forwarding", "Hbm", "HbmMulticastMethod", "Idx", "IntParam", "InterTranspose",
-    "Loop", "LoopIndex", "MappingParam", "Merge", "Op", "OpId", "Opaque", "Param", "PdmaMethod",
-    "RustEmitter", "Scaled", "ScheduleIr", "SliceSwitch", "Spm", "Start", "Stmt", "SwitchConfig",
-    "SwitchMethod", "TdmaMethod", "TensorParam", "Transpose", "TransposedBroadcast1", "Trf",
-    "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "Vrf", "emit_rust",
-    "export_schema", "ir", "is_dma_method", "method", "method_tu", "pack_tuple",
-    "render_value_type", "rewrite", "tensors", "unquote", "values",
+    "Loop", "LoopIndex", "MappingParam", "Merge", "Op", "OpId", "OpName", "Opaque", "Param",
+    "PdmaMethod", "RustEmitter", "Scaled", "ScheduleIr", "SliceSwitch", "Spm", "Start", "Stmt",
+    "SwitchConfig", "SwitchMethod", "TdmaMethod", "TensorParam", "Transpose",
+    "TransposedBroadcast1", "Trf", "UnscaledTensor", "Val", "ValId", "ValueType", "Violation",
+    "Vrf", "algebra", "emit_rust", "export_schema", "extract_op_tag", "ir", "is_dma_method",
+    "method", "method_tu", "op_tag", "pack_tuple", "parse_op_id", "render_value_type", "rewrite",
+    "tensors", "unquote", "values",
 ]  # fmt: skip

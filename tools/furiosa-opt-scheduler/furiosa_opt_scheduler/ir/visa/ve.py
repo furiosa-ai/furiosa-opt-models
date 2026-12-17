@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 from pydantic import Field
 
@@ -10,7 +11,11 @@ from ..schema import InputModel
 
 __all__ = [
     "RawAlias",
+    "RawForBound",
+    "RawIntConst",
     "RawLaunchConfig",
+    "RawOtherStmt",
+    "RawOutputSpec",
     "RawPhi",
     "RawRedistPlacement",
     "RawRedistSource",
@@ -178,17 +183,47 @@ class RawWriteView(InputModel):
     result: int | None = None
 
 
+class RawOutputSpec(InputModel):
+    fresh: int | RawResultRef | None = Field(default=None, alias="Fresh")
+    write_view: RawWriteView | None = Field(default=None, alias="WriteView")
+
+    def output_var(self) -> int | None:
+        if isinstance(self.fresh, int):
+            return self.fresh
+        v = self.write_view
+        return self.fresh.result if self.fresh is not None else (v.result if v else None)
+
+    def write_view_target(self) -> int | None:
+        return self.write_view.target if self.write_view is not None else None
+
+
+class RawIntConst(InputModel):
+    int_val: dict[str, int] | None = Field(default=None, alias="Int")
+
+
+class RawForBound(InputModel):
+    const: RawIntConst | int | None = Field(default=None, alias="Const")
+
+
 class RawAlias(InputModel):
+    kind: Literal["Alias", "AliasMut"] = "Alias"
     src: int | None = None
     var: int | None = None
 
 
 class RawScalarFromTensor(InputModel):
+    kind: Literal["ScalarFromTensor"] = "ScalarFromTensor"
     tensor: int | None = None
 
 
 class RawReturn(InputModel):
+    kind: Literal["Return"] = "Return"
     values: tuple[int, ...] = ()
+
+
+class RawOtherStmt(InputModel):
+    kind: Literal["Other"] = "Other"
+    tag: str = ""
 
 
 class RawPhi(InputModel):

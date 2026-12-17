@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .parse import Span, Trace, TraceError, WindowSample, parse_trace
+from .parse import Span, Trace, TraceError, TraceKind, WindowSample, parse_trace
 
-__all__ = ["Span", "Trace", "TraceError", "WindowSample", "parse_trace"]
+__all__ = ["Span", "Trace", "TraceError", "TraceKind", "WindowSample", "parse_trace"]

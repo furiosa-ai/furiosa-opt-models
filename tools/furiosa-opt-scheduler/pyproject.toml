@@ -14,6 +14,7 @@ dependencies = [
     "lark>=1.2",
     "ortools>=9.11",
     "pydantic>=2.10",
+    "rustworkx>=0.15",
 ]
 
 [project.optional-dependencies]

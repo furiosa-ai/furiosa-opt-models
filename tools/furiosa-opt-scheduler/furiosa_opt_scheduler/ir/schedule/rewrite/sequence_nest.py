@@ -6,6 +6,7 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
 
 from ....result import Err, Ok, Result
+from ..algebra import rewrite_stmts_result
 from ..ir import (
     Branch,
     Carry,
@@ -60,63 +61,51 @@ class Elide:
 
 def apply_fission(ir: ScheduleIr, rule: Fission) -> Result[ScheduleIr, Violation]:
     """Splits a `Fold(axis)` body at `rule.cut` into two adjacent `Fold` loops."""
-    err, done, seen = list[Violation](), [False], [0]
+    done, seen = False, 0
 
-    def walk(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
-        out: list[Stmt] = []
-        for st in stmts:
-            match st:
-                case Fold(axis=ax, carries=carries, body=body) if not done[0] and ax == rule.axis:
-                    idx, seen[0] = seen[0], seen[0] + 1
-                    if rule.index is not None and idx != rule.index:
-                        out.append(st.model_copy(update={"body": walk(body)}))
-                        continue
-                    if rule.cut <= 0 or rule.cut >= len(body):
-                        err.append(Violation("Fission", f"cut {rule.cut} out of range"))
-                        out.append(st)
-                        continue
-                    p1, p2 = body[: rule.cut], body[rule.cut :]
-                    d1, u1 = collect_defs(p1), collect_uses(p1)
-                    d2, u2 = collect_defs(p2), collect_uses(p2)
-                    if d1 & u2:
-                        err.append(Violation("Fission", "cross-cut local dependency"))
-                        out.append(st)
-                        continue
-                    c1, c2 = list[Carry](), list[Carry]()
-                    for c in carries:
-                        in1 = c.param in u1 or c.result in d1
-                        in2 = c.param in u2 or c.result in d2
-                        if in1 and in2:
-                            err.append(Violation("Fission", f"carry ValId {c.param} crosses cut"))
-                            break
-                        (c1 if in1 else c2).append(c)
-                    if err:
-                        out.append(st)
-                        continue
-                    done[0] = True
-                    out.append(st.model_copy(update={"carries": tuple(c1), "body": p1}))
-                    out.append(st.model_copy(update={"carries": tuple(c2), "body": p2}))
-                case Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case Empty() | Op():
-                    out.append(st)
-        return tuple(out)
+    def step(st: Stmt) -> Result[tuple[Stmt, ...] | None, Violation]:
+        nonlocal done, seen
+        if not done and isinstance(st, Fold) and st.axis == rule.axis:
+            idx, seen = seen, seen + 1
+            if rule.index is not None and idx != rule.index:
+                return Ok(None)
+            if rule.cut <= 0 or rule.cut >= len(st.body):
+                return Err(Violation("Fission", f"cut {rule.cut} out of range"))
+            p1, p2 = st.body[: rule.cut], st.body[rule.cut :]
+            d1, u1 = collect_defs(p1), collect_uses(p1)
+            d2, u2 = collect_defs(p2), collect_uses(p2)
+            if d1 & u2:
+                return Err(Violation("Fission", "cross-cut local dependency"))
+            c1, c2 = list[Carry](), list[Carry]()
+            for c in st.carries:
+                in1 = c.param in u1 or c.result in d1
+                in2 = c.param in u2 or c.result in d2
+                if in1 and in2:
+                    return Err(Violation("Fission", f"carry ValId {c.param} crosses cut"))
+                (c1 if in1 else c2).append(c)
+            done = True
+            return Ok(
+                (
+                    st.model_copy(update={"carries": tuple(c1), "body": p1}),
+                    st.model_copy(update={"carries": tuple(c2), "body": p2}),
+                )
+            )
+        return Ok(None)
 
-    body = walk(ir.body)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(Violation("Fission", f"no Fold for axis {rule.axis!r}"))
-    return Ok(ir.model_copy(update={"body": body}))
+    match rewrite_stmts_result(ir.body, step):
+        case Err() as err:
+            return err
+        case Ok(body):
+            if not done:
+                return Err(Violation("Fission", f"no Fold for axis {rule.axis!r}"))
+            return Ok(ir.model_copy(update={"body": body}))
 
 
 def apply_interchange(ir: ScheduleIr, rule: Interchange) -> Result[ScheduleIr, Violation]:
     """Swaps two perfectly nested parallel `Fold` loops without shifted dependencies."""
     if rule.outer == rule.inner:
         return Err(Violation("Interchange", "cannot swap identical axes"))
-    err, done = list[Violation](), [False]
+    done = False
 
     def has_shifted(stmts: tuple[Stmt, ...], loop_vars: frozenset[str]) -> bool:
         return any(
@@ -128,45 +117,37 @@ def apply_interchange(ir: ScheduleIr, rule: Interchange) -> Result[ScheduleIr, V
             for a in op.args
         )
 
-    def walk(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
-        out: list[Stmt] = []
-        for st in stmts:
-            match st:
-                case Fold(axis=o_ax, body=(Fold(axis=i_ax) as inn,)) if (
-                    not done[0] and o_ax == rule.outer and i_ax == rule.inner
+    def step(st: Stmt) -> Result[tuple[Stmt, ...] | None, Violation]:
+        nonlocal done
+        match st:
+            case Fold(axis=o_ax, body=(Fold(axis=i_ax) as inn,)) if (
+                not done and o_ax == rule.outer and i_ax == rule.inner
+            ):
+                if has_shifted(inn.body, frozenset({st.var, inn.var})):
+                    return Err(Violation("Interchange", "shifted index blocks interchange"))
+                if (st.carries or inn.carries) and (
+                    len(st.carries) != len(inn.carries)
+                    or any(
+                        ci.init != co.param or co.result != ci.out
+                        for co, ci in zip(st.carries, inn.carries, strict=True)
+                    )
                 ):
-                    if has_shifted(inn.body, frozenset({st.var, inn.var})):
-                        err.append(Violation("Interchange", "shifted index blocks interchange"))
-                        out.append(st)
-                        continue
-                    if (st.carries or inn.carries) and (
-                        len(st.carries) != len(inn.carries)
-                        or any(
-                            ci.init != co.param or co.result != ci.out
-                            for co, ci in zip(st.carries, inn.carries, strict=True)
-                        )
-                    ):
-                        err.append(Violation("Interchange", "incompatible loop carries"))
-                        out.append(st)
-                        continue
-                    new_inner = st.model_copy(update={"carries": inn.carries, "body": inn.body})
-                    new_outer = inn.model_copy(update={"carries": st.carries, "body": (new_inner,)})
-                    done[0] = True
-                    out.append(new_outer)
-                case Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case Empty() | Op():
-                    out.append(st)
-        return tuple(out)
+                    return Err(Violation("Interchange", "incompatible loop carries"))
+                new_inner = st.model_copy(update={"carries": inn.carries, "body": inn.body})
+                new_outer = inn.model_copy(update={"carries": st.carries, "body": (new_inner,)})
+                done = True
+                return Ok((new_outer,))
+            case _:
+                return Ok(None)
 
-    body = walk(ir.body)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(Violation("Interchange", f"no nested Fold ({rule.outer!r}, {rule.inner!r})"))
-    return Ok(ir.model_copy(update={"body": body}))
+    match rewrite_stmts_result(ir.body, step):
+        case Err() as err:
+            return err
+        case Ok(body):
+            if not done:
+                msg = f"no nested Fold ({rule.outer!r}, {rule.inner!r})"
+                return Err(Violation("Interchange", msg))
+            return Ok(ir.model_copy(update={"body": body}))
 
 
 def apply_elide(

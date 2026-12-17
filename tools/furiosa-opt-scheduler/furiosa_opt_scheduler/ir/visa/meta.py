@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..schedule.values import extract_op_tag
 from ..schema import InputModel
 
 __all__ = [
@@ -84,7 +85,7 @@ class RawStatementMeta(InputModel):
     def scope_origin(self) -> str | None:
         """Returns innermost `"op:{id}"` scope tag from `Device::scope` metadata, if any."""
         scopes = self.operator.scopes if self.operator is not None else ()
-        return next((s for s in reversed(scopes) if s.startswith("op:") and s[3:].isdigit()), None)
+        return extract_op_tag(reversed(scopes))
 
 
 def extract_origin(

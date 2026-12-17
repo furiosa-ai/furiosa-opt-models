@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from ..ir import work
 from ..ir.rl import RlIr
 from ..ir.schedule import ir as sc
+from ..ir.schedule.ir import parse_op_id
 from ..ir.schedule.method import method_tu
 from ..ir.visa.ir import VisaIr
 from ..machine import Machine
@@ -128,11 +129,6 @@ class EventGraph:
         )  # fmt: skip
         dm_vals = (a.live for a in rl.graph.allocations if a.memory is work.MemorySpace.DM)
         return cls(events, edges, work.Memory(dm=max(dm_vals, default=0)))
-
-
-def parse_op_id(origin: str) -> sc.OpId | None:
-    """Extracts `OpId` from a canonical `"op:{id}"` origin tag, or `None` if absent."""
-    return sc.OpId(int(origin[3:])) if origin.startswith("op:") and origin[3:].isdigit() else None
 
 
 def dm_bytes(vtype: sc.ValueType) -> int:

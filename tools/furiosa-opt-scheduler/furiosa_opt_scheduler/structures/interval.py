@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from itertools import accumulate, chain
 from operator import itemgetter
 
-__all__ = ["DemandSpan", "peak_load"]
+__all__ = ["DemandSpan", "peak_load", "union_length"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,6 +17,22 @@ class DemandSpan:
     begin: int
     end: int
     amount: int
+
+
+def union_length(intervals: Iterable[tuple[int, int]]) -> int:
+    """Computes total covered length of a union of half-open `[begin, end)` intervals."""
+    ordered = sorted((lo, hi) for lo, hi in intervals if hi > lo)
+    if not ordered:
+        return 0
+    lo, hi = ordered[0]
+    total = 0
+    for cur_lo, cur_hi in ordered[1:]:
+        if cur_lo <= hi:
+            hi = max(hi, cur_hi)
+        else:
+            total += hi - lo
+            lo, hi = cur_lo, cur_hi
+    return total + (hi - lo)
 
 
 def peak_load(spans: Iterable[DemandSpan], period: int | None = None) -> int:

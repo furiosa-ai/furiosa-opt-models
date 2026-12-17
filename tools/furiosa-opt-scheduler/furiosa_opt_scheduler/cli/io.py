@@ -1,18 +1,18 @@
-"""CLI parsers, exit codes, and JSON serialization."""
+"""CLI boundary parsers, exit codes, and typed IR stage loaders."""
 
 from __future__ import annotations
 
-import json
 import math
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from ..ir.rl import RlIr
 from ..ir.rl import load as load_rl
 from ..ir.schedule.ir import ScheduleIr
+from ..ir.schema import InputModel, StrictModel
 from ..ir.visa.ir import VisaIr, load_visa_ir
 from ..machine import Compiler, Duration, Machine
 from ..refine.compare import Comparison
@@ -20,16 +20,28 @@ from ..refine.diff import StructuralDiff
 from ..result import Err, Ok, Result
 from ..search.certificate import Target
 from ..search.space.proof import AxisRange, Envelope
+from .schemas import CompareReport, DiffReport, render_model
 
 __all__ = [
-    "CliError", "ExitCode", "RunContext", "dump_json", "format_comparison",
-    "format_diff", "load_run_context", "load_schedule", "load_stage",
-    "load_visa", "parse_budget", "parse_envelope", "parse_target",
-]  # fmt: skip
+    "CliError",
+    "ExitCode",
+    "RunContext",
+    "StageProbe",
+    "format_comparison",
+    "format_diff",
+    "load_run_context",
+    "load_schedule",
+    "load_stage",
+    "load_visa",
+    "parse_budget",
+    "parse_envelope",
+    "parse_target",
+    "render_json",
+]
 
 
 class ExitCode(IntEnum):
-    """Process exit codes returned by the clean CLI."""
+    """Process exit codes returned by the CLI."""
 
     OK, INPUT_ERROR, INFEASIBLE, VERIFICATION_FAILED = 0, 1, 2, 3
     DRIFT_DETECTED, UNKNOWN, MODEL_INVALID = 4, 5, 6
@@ -54,9 +66,20 @@ class RunContext:
     budget: Duration
 
 
-def dump_json(payload: object) -> str:
-    """Formats a JSON-compatible payload with deterministic indentation and trailing newline."""
-    return json.dumps(payload, indent=2, sort_keys=False) + "\n"
+class StageProbe(InputModel):
+    """Typed boundary probe distinguishing `ScheduleIr`, `VisaIr`, and `RlIr` JSON roots."""
+
+    schema_version: int | None = None
+    body: tuple[InputModel, ...] | None = None
+    functions: dict[str, InputModel] | None = None
+    schema_id: str | None = Field(default=None, alias="schema")
+    commands: tuple[InputModel, ...] | None = None
+    blocks: tuple[InputModel, ...] | dict[str, InputModel] | None = None
+
+
+def render_json(model: StrictModel) -> str:
+    """Serializes a `StrictModel` payload to indented JSON with trailing newline."""
+    return render_model(model)
 
 
 def parse_budget(raw: str) -> Result[Duration, CliError]:
@@ -119,105 +142,57 @@ def load_schedule(path: Path) -> Result[ScheduleIr, CliError]:
         ir = ScheduleIr.model_validate_json(path.read_text(encoding="utf-8"))
     except (OSError, ValidationError) as exc:
         return Err(CliError(ExitCode.INPUT_ERROR, f"schedule error ({path}): {exc}"))
-    match ir.check():
-        case Err(viol):
-            return Err(
-                CliError(ExitCode.INPUT_ERROR, f"invalid schedule ({viol.rule}): {viol.reason}")
-            )
-        case Ok(valid):
-            return Ok(valid)
+    return ir.check().map_err(
+        lambda v: CliError(ExitCode.INPUT_ERROR, f"invalid schedule ({v.rule}): {v.reason}")
+    )
 
 
 def load_visa(path: Path) -> Result[VisaIr, CliError]:
     """Loads an `OpId`-keyed `VisaIr` JSON file."""
-    match load_visa_ir(path):
-        case Err(err):
-            return Err(CliError(ExitCode.INPUT_ERROR, f"visa error ({err.path}): {err.reason}"))
-        case Ok(v):
-            return Ok(v)
+    return load_visa_ir(path).map_err(
+        lambda e: CliError(ExitCode.INPUT_ERROR, f"visa error ({e.path}): {e.reason}")
+    )
 
 
 def load_run_context(
     schedule: Path, visa: Path, axis: tuple[str, ...], budget: str, sram_reserve: float
 ) -> Result[RunContext, CliError]:
     """Loads and validates `(ScheduleIr, VisaIr, Envelope, Target, Duration)` in one call."""
-    if isinstance(s_res := load_schedule(schedule), Err):
-        return s_res
-    if isinstance(v_res := load_visa(visa), Err):
-        return v_res
-    if isinstance(e_res := parse_envelope(axis), Err):
-        return e_res
-    if isinstance(b_res := parse_budget(budget), Err):
-        return b_res
-    if isinstance(t_res := parse_target(s_res.value.chips, sram_reserve), Err):
-        return t_res
-    return Ok(RunContext(s_res.value, v_res.value, e_res.value, t_res.value, b_res.value))
+    return load_schedule(schedule).bind(
+        lambda sched: load_visa(visa).bind(
+            lambda vis: parse_envelope(axis).bind(
+                lambda env: parse_budget(budget).bind(
+                    lambda bdg: parse_target(sched.chips, sram_reserve).map(
+                        lambda tgt: RunContext(sched, vis, env, tgt, bdg)
+                    )
+                )
+            )
+        )
+    )
 
 
 def load_stage(path: Path) -> Result[ScheduleIr | VisaIr | RlIr, CliError]:
-    """Loads a `ScheduleIr`, `VisaIr`, or `RlIr` JSON file by inspecting its top-level keys."""
+    """Loads a `ScheduleIr`, `VisaIr`, or `RlIr` JSON file via typed `StageProbe`."""
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        probe = StageProbe.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValidationError) as exc:
         return Err(CliError(ExitCode.INPUT_ERROR, f"stage read error ({path}): {exc}"))
-    if not isinstance(obj, dict):
-        return Err(CliError(ExitCode.INPUT_ERROR, f"stage root must be JSON object ({path})"))
-    if "schema_version" in obj and "body" in obj:
-        match load_schedule(path):
-            case Ok(sched):
-                return Ok(sched)
-            case Err(err):
-                return Err(err)
-    if "functions" in obj:
-        match load_visa(path):
-            case Ok(v):
-                return Ok(v)
-            case Err(err):
-                return Err(err)
-    if "schema" in obj or "commands" in obj or "blocks" in obj:
-        match load_rl(path):
-            case Err(err):
-                return Err(CliError(ExitCode.INPUT_ERROR, f"rlir error ({err.path}): {err.reason}"))
-            case Ok(rl_ir):
-                return Ok(rl_ir)
+    if probe.schema_version is not None and probe.body is not None:
+        return load_schedule(path)
+    if probe.functions is not None:
+        return load_visa(path)
+    if probe.schema_id is not None or probe.commands is not None or probe.blocks is not None:
+        return load_rl(path).map_err(
+            lambda e: CliError(ExitCode.INPUT_ERROR, f"rlir error ({e.path}): {e.reason}")
+        )
     return Err(CliError(ExitCode.INPUT_ERROR, f"unrecognized IR JSON format ({path})"))
 
 
 def format_comparison(comp: Comparison) -> str:
-    """Serializes `refine.compare.Comparison` to clean indented JSON."""
-    return dump_json(
-        {
-            "total_predicted_lower_us": comp.total_predicted.lower.microseconds,
-            "total_predicted_upper_us": comp.total_predicted.upper.microseconds,
-            "total_measured_us": comp.total_measured_us,
-            "unattributed_us": comp.unattributed_us,
-            "ops": [
-                {
-                    "op_id": int(r.op_id),
-                    "predicted_us": r.predicted_us,
-                    "measured_us": r.measured_us,
-                    "delta_us": r.delta_us,
-                    "rel_error": r.rel_error,
-                }
-                for r in comp.ops
-            ],
-        }
-    )
+    """Serializes `refine.compare.Comparison` through `CompareReport`."""
+    return render_model(CompareReport.of(comp))
 
 
 def format_diff(sd: StructuralDiff) -> str:
-    """Serializes `refine.diff.StructuralDiff` to indented JSON."""
-    return dump_json(
-        {
-            "has_drift": sd.has_drift,
-            "extra_hbm": [{"op_id": int(x.op_id), "bytes": x.bytes} for x in sd.extra_hbm],
-            "extra_barriers": [{"op_id": int(x.op_id), "kind": x.kind} for x in sd.extra_barriers],
-            "transfer_changes": [
-                {"op_id": int(x.op_id), "upper": x.upper, "lower": x.lower}
-                for x in sd.transfer_changes
-            ],
-            "overflow_pes": [
-                {"pe": x.pe, "actual": x.actual, "limit": x.limit} for x in sd.overflow_pes
-            ],
-        }
-    )
+    """Serializes `refine.diff.StructuralDiff` through `DiffReport`."""
+    return render_model(DiffReport.of(sd))

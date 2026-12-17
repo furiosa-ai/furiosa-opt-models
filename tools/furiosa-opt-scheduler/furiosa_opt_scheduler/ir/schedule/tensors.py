@@ -31,10 +31,10 @@ class RawSeq(Protocol):
     def __iter__(self) -> Iterator[object]: ...
 
 
-def unwrap_tagged(value: object) -> object:
-    """Normalizes externally-tagged `{Tag: body}` objects and freezes JSON lists to tuples."""
+def unwrap_tagged(value: object, *, freeze_lists: bool = True) -> object:
+    """Normalizes externally-tagged `{Tag: body}` objects and optionally freezes lists."""
     unwrapped = MappingNode.unwrap(value)
-    if not isinstance(unwrapped, RawDict):
+    if not freeze_lists or not isinstance(unwrapped, RawDict):
         return unwrapped
 
     def freeze(node: object) -> object:

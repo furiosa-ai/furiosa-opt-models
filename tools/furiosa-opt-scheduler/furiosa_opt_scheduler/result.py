@@ -9,8 +9,11 @@ from typing import Generic, Never, Protocol, Self, TypeVar
 __all__ = ["Derivation", "Err", "Monoid", "Ok", "Result", "collect", "fold"]
 
 T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 U = TypeVar("U")
 E = TypeVar("E")
+E_co = TypeVar("E_co", covariant=True)
+F = TypeVar("F")
 S = TypeVar("S")
 
 
@@ -24,30 +27,37 @@ W = TypeVar("W", bound=Monoid)
 
 
 @dataclass(frozen=True, slots=True)
-class Ok(Generic[T]):
-    value: T
+class Ok(Generic[T_co]):
+    value: T_co
 
-    def map(self, fn: Callable[[T], U]) -> Ok[U]:
+    def map(self, fn: Callable[[T_co], U]) -> Ok[U]:
         return Ok(fn(self.value))
 
-    def bind(self, fn: Callable[[T], Result[U, E]]) -> Result[U, E]:
+    def map_err(self, fn: Callable[[Never], F]) -> Ok[T_co]:
+        del fn
+        return self
+
+    def bind(self, fn: Callable[[T_co], Result[U, E]]) -> Result[U, E]:
         return fn(self.value)
 
 
 @dataclass(frozen=True, slots=True)
-class Err(Generic[E]):
-    error: E
+class Err(Generic[E_co]):
+    error: E_co
 
-    def map(self, fn: Callable[[Never], U]) -> Err[E]:
+    def map(self, fn: Callable[[Never], U]) -> Err[E_co]:
         del fn
         return self
 
-    def bind(self, fn: Callable[[Never], Result[U, E]]) -> Err[E]:
+    def map_err(self, fn: Callable[[E_co], F]) -> Err[F]:
+        return Err(fn(self.error))
+
+    def bind(self, fn: Callable[[Never], Result[U, E]]) -> Err[E_co]:
         del fn
         return self
 
 
-Result = Ok[T] | Err[E]
+Result = Ok[T_co] | Err[E_co]
 
 
 def fold(init: T, steps: Iterable[S], step: Callable[[T, S], Result[T, E]]) -> Result[T, E]:

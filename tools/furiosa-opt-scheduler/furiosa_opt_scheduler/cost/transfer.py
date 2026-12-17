@@ -90,7 +90,7 @@ def resolve_op_items(
         return leaf
 
     if ow is not None:
-        if st.op != "Transfer":
+        if not st.is_transfer:
             return ow.items
         arg_vals = tuple(schedule.values[a.val] for a in st.args if isinstance(a, sc.Val))
         out_vals = tuple(schedule.values[v] for v in st.outs)
@@ -99,13 +99,13 @@ def resolve_op_items(
             for it in ow.items
         )
 
-    if not visa.ops or st.op != "Transfer" or not st.outs:
+    if not visa.ops or not st.is_transfer or not st.outs:
         return ()
     src_v = next((schedule.values[a.val] for a in st.args if isinstance(a, sc.Val)), None)
     dst_v = schedule.values[st.outs[0]]
     if src_v is None:
         return ()
-    origin = f"op:{st.id}"
+    origin = st.tag
 
     def coords(
         t: sc.Hbm | sc.Dm | sc.Spm | sc.Trf | sc.Vrf | sc.Dpe,

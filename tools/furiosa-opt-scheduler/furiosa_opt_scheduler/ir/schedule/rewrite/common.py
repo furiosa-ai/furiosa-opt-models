@@ -6,6 +6,7 @@ from collections.abc import Callable
 from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
 
+from ..algebra import iter_ops, iter_stmts, map_children
 from ..ir import (
     Arg,
     Branch,
@@ -75,57 +76,39 @@ def next_op_id(ir: ScheduleIr) -> OpId:
 
 def collect_ops(stmts: tuple[Stmt, ...]) -> tuple[Op, ...]:
     """Collects all `Op` nodes in pre-order across `stmts`."""
-    out: list[Op] = []
-    for st in stmts:
-        match st:
-            case Op():
-                out.append(st)
-            case Fold(body=body):
-                out.extend(collect_ops(body))
-            case Branch(then_body=tb, else_body=eb):
-                out.extend(collect_ops(tb))
-                out.extend(collect_ops(eb))
-            case Empty():
-                pass
-    return tuple(out)
+    return tuple(iter_ops(stmts))
 
 
 def collect_defs(stmts: tuple[Stmt, ...]) -> set[ValId]:
     """Collects every `ValId` defined inside `stmts`."""
     defs: set[ValId] = set()
-    for st in stmts:
+    for st in iter_stmts(stmts):
         match st:
             case Empty(out=out):
                 defs.add(out)
             case Op(outs=outs):
                 defs.update(outs)
-            case Fold(carries=carries, body=body):
+            case Fold(carries=carries):
                 defs.update(v for c in carries for v in (c.param, c.out))
-                defs.update(collect_defs(body))
-            case Branch(merges=merges, then_body=tb, else_body=eb):
+            case Branch(merges=merges):
                 defs.update(m.out for m in merges)
-                defs.update(collect_defs(tb))
-                defs.update(collect_defs(eb))
     return defs
 
 
 def collect_uses(stmts: tuple[Stmt, ...]) -> set[ValId]:
     """Collects every `ValId` read inside `stmts`."""
     uses: set[ValId] = set()
-    for st in stmts:
+    for st in iter_stmts(stmts):
         match st:
             case Empty():
                 pass
             case Op(args=args):
                 uses.update(a.val for a in args if isinstance(a, Val))
-            case Fold(carries=carries, body=body):
+            case Fold(carries=carries):
                 uses.update(v for c in carries for v in (c.init, c.result))
-                uses.update(collect_uses(body))
-            case Branch(inputs=inps, merges=merges, then_body=tb, else_body=eb):
+            case Branch(inputs=inps, merges=merges):
                 uses.update(inps)
                 uses.update(v for m in merges for v in (m.then_val, m.else_val))
-                uses.update(collect_uses(tb))
-                uses.update(collect_uses(eb))
     return uses
 
 
@@ -201,15 +184,8 @@ def replace_loop_index(
                 ne = fn(end) if isinstance(end, Loop) and end.var == var else end
                 nb = body if fvar == var else replace_loop_index(body, var, fn)
                 out.append(st.model_copy(update={"start": ns, "end": ne, "body": nb}))
-            case Branch(then_body=tb, else_body=eb):
-                out.append(
-                    st.model_copy(
-                        update={
-                            "then_body": replace_loop_index(tb, var, fn),
-                            "else_body": replace_loop_index(eb, var, fn),
-                        }
-                    )
-                )
+            case Branch():
+                out.append(map_children(st, lambda blk: replace_loop_index(blk, var, fn)))
     return tuple(out)
 
 

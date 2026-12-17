@@ -76,7 +76,7 @@ def apply_shift(ir: ScheduleIr, rule: Shift) -> Result[ScheduleIr, Violation]:
                         if op.aliases or any(
                             isinstance(a, Val) and a.val in forbidden for a in op.args
                         ):
-                            err.append(Violation("Shift", f"op:{op.id} cannot be prologue-peeled"))
+                            err.append(Violation("Shift", f"{op.tag} cannot be prologue-peeled"))
                             break
                     if err:
                         out.append(cur)

@@ -133,7 +133,7 @@ def shift_caps(schedule: ScheduleIr, visa: VisaIr, envelope: Envelope) -> dict[O
     hoist_set = hoistable_ops(schedule)
 
     def is_blocked(op: Op) -> bool:
-        if op.aliases or op.op == "Contract":
+        if op.aliases or op.is_contract:
             return True
         if any(isinstance(schedule.values[v], Hbm) for v in op.outs):
             return True

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 from ....result import Err, Ok, Result
 from ...work import ComputeUnit
-from ..ir import Branch, Empty, Fold, Op, OpId, ScheduleIr, Stmt, Violation
+from ..algebra import rewrite_stmts_result
+from ..ir import Op, OpId, ScheduleIr, Stmt, Violation
 from ..method import (
     ClusterSwapMethod,
     DirectMethod,
@@ -33,11 +34,10 @@ MethodRewrite = Route
 
 def apply_method(ir: ScheduleIr, rule: MethodRewrite) -> Result[ScheduleIr, Violation]:
     """Applies `Route` onto `ir`, checking legal unit/method invariants with `Result`."""
-    err: list[Violation] = []
-    done = [False]
+    done = False
 
-    def check_legal(op_name: str, method: ExecMethod) -> Violation | None:
-        if op_name != "Contract":
+    def check_legal(op: Op, method: ExecMethod) -> Violation | None:
+        if not op.is_contract:
             return None
         match method:
             case DirectMethod(tu=ComputeUnit.MAIN) | SwitchMethod(tu=ComputeUnit.MAIN):
@@ -47,28 +47,19 @@ def apply_method(ir: ScheduleIr, rule: MethodRewrite) -> Result[ScheduleIr, Viol
             case TdmaMethod() | PdmaMethod() | HbmMulticastMethod() | ClusterSwapMethod():
                 return Violation("Route", f"Contract does not support DMA method {method.kind}")
 
-    def walk(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
-        out: list[Stmt] = []
-        for st in stmts:
-            match st:
-                case Op(id=oid, op=op_name) if not done[0] and oid == rule.op_id:
-                    if (bad := check_legal(op_name, rule.method)) is not None:
-                        err.append(bad)
-                        out.append(st)
-                    else:
-                        done[0] = True
-                        out.append(st.model_copy(update={"method": rule.method}))
-                case Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case Empty() | Op():
-                    out.append(st)
-        return tuple(out)
+    def step(st: Stmt) -> Result[tuple[Stmt, ...] | None, Violation]:
+        nonlocal done
+        if not done and isinstance(st, Op) and st.id == rule.op_id:
+            if (bad := check_legal(st, rule.method)) is not None:
+                return Err(bad)
+            done = True
+            return Ok((st.model_copy(update={"method": rule.method}),))
+        return Ok(None)
 
-    body = walk(ir.body)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(Violation("Route", f"unknown OpId {rule.op_id}"))
-    return Ok(ir.model_copy(update={"body": body}))
+    match rewrite_stmts_result(ir.body, step):
+        case Err() as err:
+            return err
+        case Ok(body):
+            if not done:
+                return Err(Violation("Route", f"unknown OpId {rule.op_id}"))
+            return Ok(ir.model_copy(update={"body": body}))

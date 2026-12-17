@@ -10,6 +10,7 @@ from ...cost.events import Shape
 from ...ir import work
 from ...ir.mapping import Broadcast, Mapping, Modulo, Pair, Stride, Symbol, contiguous_run
 from ...ir.schedule.ir import Dm, Hbm, Op, Opaque, ScheduleIr, Val, ValId, ValueType
+from ...ir.schedule.method import InterTranspose
 from ...ir.visa.ir import VisaIr
 from ...ir.work import Engine, HbmDirection
 from ...machine import Machine
@@ -106,14 +107,14 @@ def coalesce_dm(
         else switch.SliceDelta(dm.slice, dm.element, coal.slice, coal.element)
     )
     cfgs = switch.configs(delta, eff, machine)
-    return coal if any(c.kind == "InterTranspose" for c, _ in cfgs) else None
+    return coal if any(isinstance(c, InterTranspose) for c, _ in cfgs) else None
 
 
 def coalesce_choices(
     op: Op, schedule: ScheduleIr, shape: Shape, machine: Machine
 ) -> tuple[LayoutChoice, ...]:
     """Proposes `256 B`-burst coalesced `LayoutChoice`s for sub-sector HBM reads and writes."""
-    if op.op != "Transfer" or not op.outs:
+    if not op.is_transfer or not op.outs:
         return ()
     base_in = {a.val: schedule.values[a.val] for a in op.args if isinstance(a, Val)}
     out_t = schedule.values[op.outs[0]]
@@ -130,7 +131,7 @@ def coalesce_choices(
         act_pe = max(1, (act_sl + pe_sl - 1) // pe_sl)
         reps = act_cl if isinstance(coal.cluster, Broadcast) else 1
         it = work.Hbm(
-            f"op:{op.id}", max(1, coal.per_chip_size(eff)), sector,
+            op.tag, max(1, coal.per_chip_size(eff)), sector,
             HbmDirection.READ, Engine.TDMA, act_cl, act_pe, act_sl, reps,
         )  # fmt: skip
         return (LayoutChoice(MappingProxyType(base_in), coal, (it,)),)
@@ -147,7 +148,7 @@ def coalesce_choices(
         act_sl = act_cl * max(1, coal.slice.allocated(eff))
         act_pe = max(1, (act_sl + pe_sl - 1) // pe_sl)
         it = work.Hbm(
-            f"op:{op.id}", max(1, coal.per_chip_size(eff)), sector,
+            op.tag, max(1, coal.per_chip_size(eff)), sector,
             HbmDirection.WRITE, Engine.TDMA, act_cl, act_pe, act_sl,
         )  # fmt: skip
         return (LayoutChoice(MappingProxyType({**base_in, dm_vid: coal}), out_t, (it,)),)
@@ -158,7 +159,7 @@ def hbm_layout_choices(
     op: Op, schedule: ScheduleIr, shape: Shape, machine: Machine
 ) -> tuple[LayoutChoice, ...]:
     """Proposes `256 B`-sector-aligned `Hbm` layouts for non-external HBM intermediates."""
-    if op.op != "Transfer" or not op.outs:
+    if not op.is_transfer or not op.outs:
         return ()
     out_vid = op.outs[0]
     ext_vids = frozenset(schedule.inputs) | frozenset(schedule.outputs)
@@ -185,7 +186,7 @@ def hbm_layout_choices(
     act_sl = act_cl * max(1, src.slice.allocated(eff))
     act_pe = max(1, (act_sl + pe_sl - 1) // pe_sl)
     it = work.Hbm(
-        f"op:{op.id}", max(1, src.per_chip_size(eff)), sector,
+        op.tag, max(1, src.per_chip_size(eff)), sector,
         HbmDirection.WRITE, Engine.TDMA, act_cl, act_pe, act_sl,
     )  # fmt: skip
     return (LayoutChoice(MappingProxyType(base_in), cand, (it,)),)
@@ -195,7 +196,7 @@ def relayout_choices(
     op: Op, schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine
 ) -> tuple[LayoutChoice, ...]:
     """Proposes DM -> HBM `Relayout` spill choices for non-pinned `Dm` intermediates."""
-    if not op.outs or op.aliases or op.op == "Transfer":
+    if not op.outs or op.aliases or op.is_transfer:
         return ()
     out_vid = op.outs[0]
     if out_vid in schedule.inputs or out_vid in schedule.outputs:
@@ -215,7 +216,7 @@ def relayout_choices(
     act_sl = act_cl * max(1, out_t.slice.allocated(eff))
     act_pe = max(1, (act_sl + pe_sl - 1) // pe_sl)
     spill = work.Hbm(
-        f"op:{op.id}_spill", tot_b, machine.chip.hbm.write_sector,
+        f"{op.tag}_spill", tot_b, machine.chip.hbm.write_sector,
         HbmDirection.WRITE, Engine.TDMA, act_cl, act_pe, act_sl,
     )  # fmt: skip
     base_items = visa.ops[op.id].items if op.id in visa.ops else ()
