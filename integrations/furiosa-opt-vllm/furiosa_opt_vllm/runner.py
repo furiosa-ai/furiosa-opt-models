@@ -138,6 +138,7 @@ class Runner(SubmissionTracker[engine.decoder.Submission]):
         else:
             self.draws.pop(request.req_id, None)
 
+    @property
     def state(self) -> Decoder:
         match self.model:
             case Decoder():

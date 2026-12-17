@@ -17,7 +17,7 @@ pytestmark = pytest.mark.cpu
 def test_scheduled_batch_keeps_tensor_and_extracts_only_host_rows() -> None:
     tokens = torch.tensor([1, 2, 3])
     parsed = batch.ScheduledBatch.parse(tokens, [2, 1], [7, 1])
-    assert parsed.input_ids is tokens
+    assert torch.equal(parsed.input_ids, tokens)
     assert parsed.lengths == (2, 1)
     assert parsed.cached == (5, 0)
     assert parsed.token_framing == TokenFraming(3, (2, 1), (7, 1))

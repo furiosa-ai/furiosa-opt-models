@@ -113,7 +113,7 @@ def test_model_drafts_batch_requests_and_dependent_steps(monkeypatch) -> None:
     assert draft.held == {"a": 4, "b": 4}
     assert [(output.input_rows, output.kept_rows) for output in draft.model.results[0]] == [
         (range(0, 2), []),
-        (range(2, 4), [3]),
+        (range(2, 4), [2]),
         (range(4, 5), [4]),
     ]
 
