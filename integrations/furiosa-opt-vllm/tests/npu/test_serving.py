@@ -1,5 +1,5 @@
 """vLLM's OpenAI server answers a tool call and reports each request's timings, as the engine's
-generation steps feed its frontend; a test's server ends with every process it started."""
+generation steps feed its HTTP API; a test's server ends with every process it started."""
 
 from __future__ import annotations
 

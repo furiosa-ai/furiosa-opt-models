@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, final
 import torch
 from vllm import envs
 
-from furiosa_opt_engine.framework import OptionRefused
+from furiosa_opt_engine.frontend import OptionRefused
 
 if TYPE_CHECKING:
     from vllm.config import (

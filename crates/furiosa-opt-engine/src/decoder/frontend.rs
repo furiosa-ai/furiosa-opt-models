@@ -1,13 +1,13 @@
-//! Framework-neutral framing and row planning shared by decoder adapters.
+//! Frontend-neutral framing and row planning shared by decoder adapters.
 
 use super::Keep;
 use std::collections::HashSet;
 use std::ops::Range;
 
-/// Invalid framework batch framing or token IDs supplied to a decoder adapter.
+/// Invalid frontend batch framing or token IDs supplied to a decoder adapter.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanningError {
-    #[error("framework token batch has invalid framing")]
+    #[error("frontend token batch has invalid framing")]
     Framing {
         token_count: usize,
         scheduled: i64,
@@ -26,7 +26,7 @@ pub enum PlanningError {
     ScheduledRows(&'static str),
 }
 
-/// Which rows a framework adapter needs from each scheduled sequence.
+/// Which rows a frontend adapter needs from each scheduled sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RowSelection {
     /// Keep the final scheduled row of each sequence chunk.
@@ -69,7 +69,7 @@ pub struct ScheduledChunk {
     pub call: ScheduledCall,
 }
 
-/// Validate a framework's flat token count and sequence framing before execution.
+/// Validate a frontend's flat token count and sequence framing before execution.
 pub fn validate_framing(
     token_count: usize,
     lengths: &[i64],
@@ -164,7 +164,7 @@ impl ScheduledCall {
         }
     }
 
-    /// Partition a framework batch by decoder rows and prompt slots, then plan each slice.
+    /// Partition a frontend batch by decoder rows and prompt slots, then plan each slice.
     pub fn partition(
         rows: &[ScheduledRow],
         selection: RowSelection,
@@ -215,7 +215,7 @@ impl ScheduledCall {
     }
 }
 
-/// Validate framework row descriptors before the planner partitions them into device calls.
+/// Validate frontend row descriptors before the planner partitions them into device calls.
 fn validate_scheduled_rows(rows: &[ScheduledRow]) -> Result<(), PlanningError> {
     let mut sequences = HashSet::new();
     let mut start = 0;

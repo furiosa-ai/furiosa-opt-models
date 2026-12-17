@@ -1,5 +1,5 @@
 //! The engine's Python binding, the extension module `furiosa_opt_engine._native` that the
-//! `furiosa_opt_engine` wheel installs: devices, the tensors a framework moves between its host and
+//! `furiosa_opt_engine` wheel installs: devices, the tensors a frontend moves between its host and
 //! a device, checkpoints and the options that load a model from one, and the requests and cache of
 //! a decoder's calls.
 //!

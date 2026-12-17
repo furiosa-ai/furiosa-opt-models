@@ -10,7 +10,7 @@ import torch
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.framework import SubmissionTracker
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.decoder import Decoder

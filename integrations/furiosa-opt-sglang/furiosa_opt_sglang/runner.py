@@ -15,7 +15,7 @@ from sglang.srt.runtime_context import get_model, get_parallel, get_server_args,
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.framework import SubmissionTracker
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_sglang import load
 from furiosa_opt_sglang.cache import Attention
 from furiosa_opt_sglang.decoder import Decoder

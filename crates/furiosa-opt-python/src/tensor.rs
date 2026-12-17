@@ -1,6 +1,6 @@
-//! Devices, and the tensors and buffers a framework moves between its host and a device.
+//! Devices, and the tensors and buffers a frontend moves between its host and a device.
 //!
-//! A framework copies inputs to the device before a call and reads results back after it. A
+//! A frontend copies inputs to the device before a call and reads results back after it. A
 //! `HostBuffer` holds host bytes and an `HbmBuffer` device bytes; `to_hbm` and `to_host` copy
 //! between them and return the copy as a `Transfer` once it is submitted. A `HostTensor` or
 //! `HbmTensor` gives such bytes a shape and a dtype. For example,
@@ -67,7 +67,7 @@ impl Placement {
 
     /// The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
     /// the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
-    /// framework numbers the devices a process sees.
+    /// frontend numbers the devices a process sees.
     ///
     /// Raises:
     ///     ValueError: An entry of the variable is no chip index, or `pes` has a step other

@@ -7,7 +7,7 @@
 //! - `Batch::new` validates a call's requests and plans its operands, and nothing else validates
 //!   them; a request the decoder cannot serve is refused there as unsupported.
 //! - A call borrows the views its decoder keeps of the `Cache`; it reads no token ID on the host.
-//! - A framework serves every decoder as a `Served`, one object whatever its model: a call returns
+//! - A frontend serves every decoder as a `Served`, one object whatever its model: a call returns
 //!   the kept rows as an `HbmTensor` of their dtype.
 //! - A decoder serves requests as an `Instance`, with the tiling its load chose for its rows'
 //!   attention: under `Tiling::Fixed` a row's values do not depend on the other rows of its calls.
@@ -21,7 +21,7 @@ mod adapters;
 mod batch;
 mod cache;
 mod catalog;
-pub mod framework;
+pub mod frontend;
 pub(crate) use catalog::CatalogDecoder;
 pub use catalog::{Adapting, Place, Root};
 
@@ -192,7 +192,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
     }
 }
 
-/// A decoder root a framework serves: what its calls hold and return, the views it keeps of its
+/// A decoder root a frontend serves: what its calls hold and return, the views it keeps of its
 /// cache, the adapters its calls run with, and the launches of one call; an `Instance` of it
 /// serves requests on a cache, with adapters or without, as an `AsyncModule`.
 pub trait Decoder: Send + Sync {
@@ -336,7 +336,7 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
     }
 }
 
-/// A decoder as a framework serves it, one object whatever its model: what its calls hold and
+/// A decoder as a frontend serves it, one object whatever its model: what its calls hold and
 /// return, its adapters, and a call that returns the kept rows as an `HbmTensor`.
 pub trait Served: Send + Sync {
     fn limits(&self) -> Limits;

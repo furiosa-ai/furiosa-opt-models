@@ -1,10 +1,10 @@
 //! Serve a vision-language model's media encoder: a call turns images, video frames or audio into
-//! rows of the language model's width, which a framework places at the media's placeholder tokens.
+//! rows of the language model's width, which a frontend places at the media's placeholder tokens.
 //!
 //! - An [`Image`] is merged patches in HBM, one row each, with each patch's (x, y) position in its
 //!   frame; the frames of a video are one image each, or one image of all their patches.
 //! - [`Audio`] is frames of samples in HBM, one row each.
-//! - A framework serves every media encoder as an [`Encoder`], one object whatever its model: a call
+//! - A frontend serves every media encoder as an [`Encoder`], one object whatever its model: a call
 //!   packs its items into launches of a few compiled row counts and returns each item's rows in
 //!   order, a view of its launch's rows, once the device accepted the launches.
 
@@ -74,7 +74,7 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
     Rows::new(buffer, 0..count)
 }
 
-/// A vision-language model's media encoder as a framework serves it, one object whatever its
+/// A vision-language model's media encoder as a frontend serves it, one object whatever its
 /// model: each item's rows of the language model's input, `[rows, width]` BF16.
 pub trait Encoder: Send + Sync {
     /// Maximum number of patch or audio-frame rows accepted by one encoder call.

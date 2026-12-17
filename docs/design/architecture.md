@@ -20,10 +20,10 @@ No layer reaches back up.
 | --- | --- | --- |
 | Models | Module trees, their weights and how they load, the registry | Launches, requests, serving |
 | Engine | Load options, launches, decoder calls and their cache storage, the Python binding | Scheduling, block assignment, sampling |
-| Integrations | Framework conversions | Mathematics |
-| Framework | Scheduling, cache blocks, sampling | Models, engine |
+| Integrations | Frontend conversions | Mathematics |
+| Frontend | Scheduling, cache blocks, sampling | Models, engine |
 
-A loaded model is callable without a serving stack, and one engine serves frameworks that disagree on policy.
+A loaded model is callable without a serving stack, and one engine serves frontends that disagree on policy.
 
 ## 1. Checkpoint
 
@@ -67,7 +67,7 @@ Views retain their allocations, so a row slice remains valid after its source ob
 
 ## 6. Python surface
 
-A framework opens a `Checkpoint`, states its choices in `LoadOptions` and loads once onto a `Device` it opened.
+A frontend opens a `Checkpoint`, states its choices in `LoadOptions` and loads once onto a `Device` it opened.
 The load returns a `Decoder` as an object of the model type's class, such as `qwen3.ForCausalLM`, whose `forward` takes the requests and the cache.
 Checking the choices reads no weight and opens no device.
 

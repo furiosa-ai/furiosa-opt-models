@@ -1,7 +1,7 @@
 # SGLang options
 
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Options
 
@@ -49,7 +49,7 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
-[Integrating frameworks](../engine/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
+[Integrating serving frontends](../engine/frontends.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Speculative decoding
 

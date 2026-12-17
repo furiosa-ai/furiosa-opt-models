@@ -21,7 +21,7 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
-from furiosa_opt_engine.framework import OptionRefused
+from furiosa_opt_engine.frontend import OptionRefused
 
 if TYPE_CHECKING:
     from pydantic import JsonValue

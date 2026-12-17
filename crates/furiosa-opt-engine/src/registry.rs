@@ -6,7 +6,7 @@
 //! - `Implementation::listed` finds the first of some architecture names that the list holds, with
 //!   its implementations, and `choose` picks the one whose scope serves a checkpoint, from its
 //!   config and names alone; its `load` then reads the checkpoint strictly at that scope into HBM,
-//!   as the `Model` a framework serves.
+//!   as the `Model` a frontend serves.
 //! - A decoder reads a whole model, a media encoder a load of the encoder part alone; each refuses
 //!   a checkpoint read for the other part.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
@@ -187,12 +187,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "LlamaForCausalLM",
         &[
-            Implementation::tiled::<
-                CatalogDecoder<llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>>,
-                CatalogDecoder<llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>>,
+            Implementation::tiled_catalog::<
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
             >(),
-            Implementation::of::<CatalogDecoder<llama::fp8::ForCausalLM>>(),
-            Implementation::of::<CatalogDecoder<launch::Model<llama::Size<"8B">, form::Affine>>>(),
+            Implementation::catalog::<llama::fp8::ForCausalLM>(),
+            Implementation::catalog::<launch::Model<llama::Size<"8B">, form::Affine>>(),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -232,8 +232,8 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Ministral3ForCausalLM", &[]),
     (
         "MistralForCausalLM",
-        &[Implementation::of::<
-            CatalogDecoder<launch::Model<llama::Size<"Mistral-7B">, form::Affine>>,
+        &[Implementation::catalog::<
+            launch::Model<llama::Size<"Mistral-7B">, form::Affine>,
         >()],
     ),
     ("MistralForCausalLMEagle", &[]),
@@ -295,47 +295,33 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"0.6B">, form::Affine>>>(
-            ),
-            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"1.7B">, form::Affine>>>(
-            ),
-            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"4B">, form::Affine>>>(),
-            Implementation::of::<CatalogDecoder<launch::Model<qwen3::Size<"8B">, form::Affine>>>(),
-            Implementation::of::<CatalogDecoder<qwen3::fp8::ForCausalLM>>(),
-            Implementation::of::<
-                CatalogDecoder<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>,
-            >(),
-            Implementation::of::<
-                CatalogDecoder<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>,
-            >(),
-            Implementation::of::<
-                CatalogDecoder<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>,
-            >(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::catalog::<qwen3::fp8::ForCausalLM>(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
+            Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
         ],
     ),
     ("Qwen3ForRewardModel", &[]),
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::of::<
-                CatalogDecoder<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>,
-            >(),
-            Implementation::of::<
-                CatalogDecoder<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>,
-            >(),
-            Implementation::of::<CatalogDecoder<launch::Classifier<qwen3::Size<"4B">, form::Affine>>>(
-            ),
-            Implementation::of::<CatalogDecoder<launch::Classifier<qwen3::Size<"8B">, form::Affine>>>(
-            ),
+            Implementation::catalog::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::catalog::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::catalog::<launch::Classifier<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::catalog::<launch::Classifier<qwen3::Size<"8B">, form::Affine>>(),
         ],
     ),
     (
         "Qwen3Model",
         &[
-            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"0.6B">, form::Affine>>>(),
-            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"1.7B">, form::Affine>>>(),
-            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"4B">, form::Affine>>>(),
-            Implementation::of::<CatalogDecoder<launch::Base<qwen3::Size<"8B">, form::Affine>>>(),
+            Implementation::catalog::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::catalog::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::catalog::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::catalog::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
         ],
     ),
     ("Qwen3MoeForCausalLM", &[]),
@@ -847,7 +833,7 @@ enum Loader {
 type PipelineOptions =
     fn(Option<usize>, Option<Dtype>, Option<Quantization>, Tiling) -> Result<(), LoadError>;
 
-/// A model a load returns, as a framework serves it.
+/// A model a load returns, as a frontend serves it.
 pub enum Model {
     /// A decoder of requests on a cache.
     Decoder(Box<dyn Served>),
@@ -873,7 +859,7 @@ pub trait Listed: Implements + for<'a> Load<&'a Checkpoint> + Sized + 'static {
     /// Refuses a load of `part`, which the type does not read.
     fn reads(part: Part) -> Result<(), LoadError>;
 
-    /// The type as a framework serves it, its calls attending tiled as `tiling` says.
+    /// The type as a frontend serves it, its calls attending tiled as `tiling` says.
     fn served(self, tiling: Tiling) -> Model;
 }
 
@@ -933,6 +919,23 @@ impl Implementation {
     /// The implementation the type `T` is.
     pub const fn of<T: Listed>() -> Self {
         Self::tiled::<T, T>()
+    }
+
+    /// Register a built-in model root through the shared one-launch decoder adapter.
+    pub(crate) const fn catalog<R: crate::decoder::Root>() -> Self
+    where
+        CatalogDecoder<R>: Listed,
+    {
+        Self::of::<CatalogDecoder<R>>()
+    }
+
+    /// Register adaptive and fixed variants through that same decoder adapter.
+    pub(crate) const fn tiled_catalog<A: crate::decoder::Root, F: crate::decoder::Root>() -> Self
+    where
+        CatalogDecoder<A>: Listed,
+        CatalogDecoder<F>: Listed,
+    {
+        Self::tiled::<CatalogDecoder<A>, CatalogDecoder<F>>()
     }
 
     /// The implementation backed by `A` under adaptive tiling and `F` under fixed tiling.

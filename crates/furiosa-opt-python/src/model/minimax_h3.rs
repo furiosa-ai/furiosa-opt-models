@@ -232,7 +232,7 @@ impl Pipeline {
     }
 }
 
-/// Transformer evaluations and optional retained rows, with solver updates in the framework.
+/// Transformer evaluations and optional retained rows, with solver updates in the frontend.
 #[gen_stub_pyclass]
 #[pyclass(frozen, extends = Component, module = "engine.minimax_h3")]
 pub(super) struct Transformer;
@@ -434,7 +434,7 @@ impl TextEncoder {
         prepare_text(slf, input_ids, media)
     }
 
-    /// Streaming places each layer before its call; the framework has nothing to move here.
+    /// Streaming places each layer before its call; the frontend has nothing to move here.
     fn load_to_device(&self) {}
 }
 
@@ -519,7 +519,7 @@ impl Encoded {
         })
     }
 
-    /// Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
+    /// Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the frontend.
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.uint16]", imports = ("numpy", "numpy.typing")))]
     fn to_host(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         let Admitted {

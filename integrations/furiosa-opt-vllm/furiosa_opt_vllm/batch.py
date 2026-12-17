@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
-from furiosa_opt_engine.framework import ScheduledInputRow, ScheduledSequence
+from furiosa_opt_engine.frontend import ScheduledInputRow, ScheduledSequence
 
 Identity = TypeVar("Identity", int, str)
 

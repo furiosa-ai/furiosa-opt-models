@@ -46,7 +46,7 @@ impl Pool {
         Ok(self.bytes / self.block)
     }
 
-    /// Validate the key/value row geometry expected by a full-attention framework adapter.
+    /// Validate the key/value row geometry expected by a full-attention frontend adapter.
     pub fn validate_full_attention_row_stride(
         self,
         kv_heads: usize,
@@ -106,7 +106,7 @@ impl CacheSpec {
         model.limits(Tiling::default()).cache
     }
 
-    /// Resolve the single full-history paged group used by framework block-table adapters.
+    /// Resolve the single full-history paged group used by frontend block-table adapters.
     pub fn single_full_history_paged(&self) -> io::Result<FullHistoryPagedCache> {
         let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
         let [group] = self.groups.as_slice() else {

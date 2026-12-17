@@ -37,7 +37,7 @@ class Adapter:
     r"""
     A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
     module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
-    place; a framework makes it active by putting it in a slot of the list a call takes.
+    place; a frontend makes it active by putting it in a slot of the list a call takes.
     """
     def __new__(cls, spec: AdapterSpec, checkpoint: engine.Checkpoint) -> Adapter:
         r"""
@@ -73,7 +73,7 @@ class AdapterSpec:
 class Cache:
     r"""
     The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-    decoder it describes. The framework assigns the blocks to sequences.
+    decoder it describes. The frontend assigns the blocks to sequences.
     """
     @property
     def blocks(self) -> builtins.int:
@@ -363,7 +363,7 @@ class Request:
         overrides: typing.Sequence[tuple[builtins.int, engine.HbmTensor]] = [],
     ) -> Request:
         r"""
-        `tokens` lie on the model's device. The engine never reads an ID, so the framework keeps
+        `tokens` lie on the model's device. The engine never reads an ID, so the frontend keeps
         every ID within the model's vocabulary: an ID outside it reads other device memory.
 
         Raises:

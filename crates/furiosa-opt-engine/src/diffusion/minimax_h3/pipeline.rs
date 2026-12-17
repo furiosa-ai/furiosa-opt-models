@@ -39,7 +39,7 @@ impl<
     /// selecting the encoder prefix. Measure actual call allocations and reserve the maximum
     /// completed prompt memo while sizing the encoder.
     /// `limits.beside` can additionally reserve a caller's larger external stage.
-    /// Model loading and framework option parsing remain separate checked boundaries.
+    /// Model loading and frontend option parsing remain separate checked boundaries.
     pub(super) async fn from_prepared(
         prepared: weights::Prepared,
         device: SharedDevice,
@@ -100,7 +100,7 @@ impl<
             ..limits
         };
         // This real allocation set subtracts the memo's cost while the encoder chooses its
-        // prefix. It is retired before returning; later framework calls retain the real memo.
+        // prefix. It is retired before returning; later frontend calls retain the real memo.
         let encoder = Arc::new(text::Encoder::from_prepared(text, device.clone(), limits).await?);
         drop(reserved);
         Ok(Arc::new(Self {
@@ -153,7 +153,7 @@ impl<
             .collect())
     }
 
-    /// The framework boundary supplies one checked plan and contiguous BF16 prompt rows.
+    /// The frontend boundary supplies one checked plan and contiguous BF16 prompt rows.
     /// Preserve that boundary without running the encoder again. One replicated upload supplies
     /// row views to the same conditioner used by token-ID preparation.
     pub(super) async fn prepare_encoded(
@@ -244,7 +244,7 @@ pub(super) struct Request<const N: usize, R: AxisName, K: AxisName, T: AxisName,
     _lease: tokio::sync::OwnedMutexGuard<()>,
 }
 
-/// Completed preparation retained by the framework's prompt/position memo between calls.
+/// Completed preparation retained by the frontend's prompt/position memo between calls.
 /// It keeps the whole pipeline alive, but holds no admission while another component runs.
 /// The serving adapter retains only its current memo and retires it before preparing another.
 pub(super) struct Retained<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
@@ -281,7 +281,7 @@ impl<
     V: AxisName + Send + Sync,
 > Request<N, R, K, T, A, V>
 {
-    /// Keep completed preparation across framework calls without blocking sibling components.
+    /// Keep completed preparation across frontend calls without blocking sibling components.
     /// Preparation has completed before this conversion; pending step results retain the request.
     pub(super) fn retain(self) -> Retained<N, R, K, T, A, V> {
         let Self {

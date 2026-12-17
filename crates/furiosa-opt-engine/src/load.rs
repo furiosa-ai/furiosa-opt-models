@@ -3,7 +3,7 @@
 //! config and names before any weight is read.
 //!
 //! - The architecture is the one the options name, else the first of the config's `architectures`,
-//!   then its `_class_name`, that the registry lists, since a framework's fallback names may precede
+//!   then its `_class_name`, that the registry lists, since a frontend's fallback names may precede
 //!   the native one; the registry then chooses the one implementation of it whose scope serves the
 //!   checkpoint.
 //! - A load reads the whole model, or its media encoder alone, which the registry lists as an
@@ -159,7 +159,7 @@ impl LoadOptions {
     }
 
     /// The implementation `checkpoint` loads as with these choices, loaded strictly into HBM of
-    /// `device` as the model a framework serves: a decoder, or the media encoder of a load of the
+    /// `device` as the model a frontend serves: a decoder, or the media encoder of a load of the
     /// encoder alone; a refused choice is reported before any weight is read. A decoder serves its
     /// calls with the config's tiling. Dropping the model frees its device memory, and a new load
     /// of the same implementation serves the caches the dropped one did.

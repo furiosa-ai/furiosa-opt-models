@@ -10,7 +10,7 @@ from sglang.srt.runtime_context import get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.framework import SubmissionTracker
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_sglang.batch import ScheduledInputRow, ScheduledSequence
 from furiosa_opt_sglang.checkpoint import checkout
 from furiosa_opt_sglang.decoder import RELEASED, Decoder, Location

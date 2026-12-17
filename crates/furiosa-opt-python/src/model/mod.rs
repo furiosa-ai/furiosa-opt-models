@@ -1,7 +1,7 @@
 //! Checkpoints, the options that load a registry model from one onto a device, and the decoder or
 //! media encoder a load returns.
 //!
-//! A framework opens a `Checkpoint`, states its choices in `LoadOptions` and loads once; a refused
+//! A frontend opens a `Checkpoint`, states its choices in `LoadOptions` and loads once; a refused
 //! choice raises before any weight is read. A load returns a `Decoder`, which serves every model
 //! alike, as an object of its model type's class in a submodule of its own, such as
 //! `qwen3.ForCausalLM`; a load of the media encoder alone returns an `Encoder`, whatever its model.
@@ -377,13 +377,13 @@ impl Decoder {
         decoder::forward(py, &*self.served, &self.context, cache, requests, adapters)
     }
 
-    /// Plan one framework batch, split it by decoder row and prompt-slot limits, and submit all
+    /// Plan one frontend batch, split it by decoder row and prompt-slot limits, and submit all
     /// slices in one Python/Rust call. Each `scheduled_row` names a local sequence index, position,
     /// chunk-final marker, token-source index and source row. Each `sequence_input` names its cache
     /// blocks and adapter slot. Optional host token IDs are validated and uploaded in this call;
     /// their source index follows `token_sources`. Optional framing is checked before submission.
     /// Each result exposes its `submission`, half-open `input_rows` range and indexes of retained
-    /// output rows in the original framework batch.
+    /// output rows in the original frontend batch.
     #[pyo3(signature = (*, token_sources, scheduled_rows, sequence_inputs, keep_all_rows, cache, host_token_ids=None, vocabulary_size=None, token_framing=None, adapters=None))]
     #[gen_stub(override_return_type(type_repr = "list[decoder.ScheduledBatchResult]"))]
     fn forward_scheduled_batch(
@@ -395,13 +395,13 @@ impl Decoder {
         ))]
         token_sources: Vec<Py<PyAny>>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledInputRow]",
-            imports = ("collections.abc", "furiosa_opt_engine.framework")
+            type_repr = "collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledInputRow]",
+            imports = ("collections.abc", "furiosa_opt_engine.frontend")
         ))]
         scheduled_rows: Vec<ScheduledInputRowTuple>,
         #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledSequence]",
-            imports = ("collections.abc", "furiosa_opt_engine.framework")
+            type_repr = "collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledSequence]",
+            imports = ("collections.abc", "furiosa_opt_engine.frontend")
         ))]
         sequence_inputs: Vec<ScheduledSequenceTuple>,
         keep_all_rows: bool,
@@ -410,8 +410,8 @@ impl Decoder {
         host_token_ids: Option<Vec<i64>>,
         vocabulary_size: Option<usize>,
         #[gen_stub(override_type(
-            type_repr = "furiosa_opt_engine.framework.TokenFraming | None",
-            imports = ("furiosa_opt_engine.framework",)
+            type_repr = "furiosa_opt_engine.frontend.TokenFraming | None",
+            imports = ("furiosa_opt_engine.frontend",)
         ))]
         token_framing: Option<TokenFramingTuple>,
         #[gen_stub(override_type(

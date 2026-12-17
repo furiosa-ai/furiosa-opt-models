@@ -7,7 +7,7 @@ from typing import cast, final
 import torch
 from typing_extensions import override
 
-from furiosa_opt_engine.framework import ScheduledInputRow, ScheduledSequence, TokenFraming
+from furiosa_opt_engine.frontend import ScheduledInputRow, ScheduledSequence, TokenFraming
 
 
 @dataclass(frozen=True, slots=True)

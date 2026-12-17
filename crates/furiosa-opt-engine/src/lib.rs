@@ -1,4 +1,4 @@
-//! Load `furiosa-opt-models` weight trees onto the device and run them for a serving framework.
+//! Load `furiosa-opt-models` weight trees onto the device and run them for a serving frontend.
 //!
 //! - `Checkpoint` maps a checkpoint directory; a weight tree loads from it into HBM tensor by
 //!   tensor.
@@ -16,8 +16,8 @@
 //!   model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
 //!   `furiosa_opt_engine` wheel.
-//! - `embedding` validates and finalizes pooled output shared by framework adapters.
-//! - Scheduling, cache block assignment and sampling stay in the framework.
+//! - `embedding` validates and finalizes pooled output shared by frontend adapters.
+//! - Scheduling, cache block assignment and sampling stay in the frontend.
 
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]

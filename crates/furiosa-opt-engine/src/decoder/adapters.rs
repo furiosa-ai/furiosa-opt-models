@@ -1,7 +1,7 @@
 //! The LoRA adapters a decoder's calls run their requests with.
 //!
 //! - An adapter is a PEFT checkpoint loaded into HBM as the decoder's adapter tree
-//!   (`Decoder::Adapter`). Nothing changes it, so a call reads it where it lies: a framework makes
+//!   (`Decoder::Adapter`). Nothing changes it, so a call reads it where it lies: a frontend makes
 //!   an adapter active by putting it in a slot of the list it calls with, without a copy.
 //! - A call holds at most [`SLOTS`] adapters, and each slot's update runs on every row: a slot no
 //!   request names reads another slot's adapter, its selection zero on every row.

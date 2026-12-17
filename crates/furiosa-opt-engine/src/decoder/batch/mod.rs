@@ -2,7 +2,7 @@
 //! staged on the device.
 //!
 //! - `Batch::new` is the only place a request is validated. It reads no token ID: the IDs stay on
-//!   the device, and the framework keeps each one in the vocabulary.
+//!   the device, and the frontend keeps each one in the vocabulary.
 //! - The call's rows are the appended rows of its one-row requests, then of the others, each in
 //!   request order; its compact history names each request's rows, its cached positions and the
 //!   blocks they use. A call returns its kept rows in request order.
@@ -461,7 +461,7 @@ mod tests {
     }
 
     /// A request's blocks past those its positions use are not checked: a block ID outside the
-    /// cache there, as a framework pads its block table, is accepted.
+    /// cache there, as a frontend pads its block table, is accepted.
     #[test]
     fn accepts_any_block_past_the_used_ones() -> io::Result<()> {
         let device = device()?;

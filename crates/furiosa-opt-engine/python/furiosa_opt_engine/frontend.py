@@ -1,4 +1,4 @@
-"""Shared framing, option refusal and completion retention for framework adapters."""
+"""Shared framing, option refusal and completion retention for frontend adapters."""
 
 from collections.abc import Sequence
 from typing import ClassVar, Generic, NamedTuple, Protocol, TypeVar
@@ -40,7 +40,7 @@ class ScheduledSequence(NamedTuple):
 class OptionRefused(ValueError):
     """Identify an unsupported option and the requirement that refused it."""
 
-    framework: ClassVar[str]
+    frontend: ClassVar[str]
 
     def __init__(self, option: str, requirement: str) -> None:
         super().__init__(option, requirement)
@@ -48,7 +48,7 @@ class OptionRefused(ValueError):
         self.requirement = requirement
 
     def __str__(self) -> str:
-        return f"{self.framework} {self.requirement}"
+        return f"{self.frontend} {self.requirement}"
 
 
 SubmissionT = TypeVar("SubmissionT")

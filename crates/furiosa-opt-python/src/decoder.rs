@@ -1,8 +1,8 @@
-//! The requests and cache of a decoder's calls, as a framework builds them.
+//! The requests and cache of a decoder's calls, as a frontend builds them.
 //!
 //! - A `Request` appends token IDs to one sequence, in the cache blocks its `rows` name.
 //! - A loaded decoder describes its cache as a `CacheSpec` on its device; `Cache(spec, blocks)`
-//!   allocates `blocks` blocks of every layer there, which the framework assigns to sequences.
+//!   allocates `blocks` blocks of every layer there, which the frontend assigns to sequences.
 //! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`;
 //!   `Adapter(spec, checkpoint)` loads a PEFT checkpoint onto its device as one.
 //! - A decoder's `forward(requests, cache, adapters)` takes a list of requests, the cache they
@@ -14,8 +14,8 @@ use super::model::Checkpoint;
 use super::tensor::{HbmBuffer, HbmTensor};
 use super::{CompletionLease, Context, Error, Shared};
 use furiosa_opt_engine::Submission as EngineSubmission;
-use furiosa_opt_engine::decoder::framework::{
-    self as framework, PlanningError, RowSelection, ScheduledCall, ScheduledRow,
+use furiosa_opt_engine::decoder::frontend::{
+    self as frontend, PlanningError, RowSelection, ScheduledCall, ScheduledRow,
 };
 use furiosa_opt_engine::decoder::{self, Served};
 use furiosa_opt_models::tensor::memory::Dtype;
@@ -65,7 +65,7 @@ fn planning_error(py: Python<'_>, error: PlanningError) -> PyErr {
             lengths,
             totals,
         } => {
-            let error = PyValueError::new_err("framework batch framing is invalid");
+            let error = PyValueError::new_err("frontend batch framing is invalid");
             let value = error.value(py);
             value.setattr("tokens", token_count).unwrap();
             value.setattr("scheduled", scheduled).unwrap();
@@ -83,7 +83,7 @@ fn admit_host_token_ids(
     vocabulary: Option<usize>,
 ) -> PyResult<Option<Vec<i32>>> {
     ids.map(|ids| {
-        framework::token_operand(&ids, vocabulary)
+        frontend::token_operand(&ids, vocabulary)
             .map_err(|error| PyValueError::new_err(error.to_string()))
     })
     .transpose()
@@ -93,7 +93,7 @@ fn admit_host_token_ids(
 #[gen_stub_pyfunction(module = "engine.decoder")]
 #[pyfunction(name = "admit_token_ids")]
 fn py_admit_token_ids(ids: Vec<i64>, vocabulary: Option<usize>) -> PyResult<()> {
-    framework::admit_token_ids(&ids, vocabulary)
+    frontend::admit_token_ids(&ids, vocabulary)
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
@@ -106,7 +106,7 @@ fn py_validate_framing(
     lengths: Vec<i64>,
     totals: Vec<i64>,
 ) -> PyResult<()> {
-    framework::validate_framing(token_count, &lengths, &totals)
+    frontend::validate_framing(token_count, &lengths, &totals)
         .map_err(|error| planning_error(py, error))
 }
 
@@ -278,7 +278,7 @@ pub(super) type ScheduledInputRowTuple = (usize, usize, bool, usize, usize);
 /// One scheduled sequence's cache blocks and adapter slot.
 pub(super) type ScheduledSequenceTuple = (Vec<Vec<u32>>, Option<usize>);
 
-/// Framework token count, scheduled row lengths and total sequence lengths.
+/// Frontend token count, scheduled row lengths and total sequence lengths.
 pub(super) type TokenFramingTuple = (usize, Vec<i64>, Vec<i64>);
 
 /// One request's owned execution fields after tuple-shaped Python input is unpacked.
@@ -515,7 +515,7 @@ fn construction_error(
     }
 }
 
-/// Convert one flat framework descriptor into the engine's owning request views.
+/// Convert one flat frontend descriptor into the engine's owning request views.
 fn batch_request_on(
     py: Python<'_>,
     context: &Shared,
@@ -639,7 +639,7 @@ fn scheduled_requests(
     Ok((requests, kept_rows))
 }
 
-/// Plan one framework batch, upload host IDs once, and submit decoder-sized slices without
+/// Plan one frontend batch, upload host IDs once, and submit decoder-sized slices without
 /// returning to Python between them.
 pub(super) fn forward_scheduled_batch(
     py: Python<'_>,
@@ -656,7 +656,7 @@ pub(super) fn forward_scheduled_batch(
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
 ) -> Result<Vec<Py<ScheduledBatchResult>>, Error> {
     if let Some((token_count, lengths, totals)) = token_framing {
-        framework::validate_framing(token_count, &lengths, &totals)
+        frontend::validate_framing(token_count, &lengths, &totals)
             .map_err(|error| planning_error(py, error))?;
     }
     let mut token_sources = token_sources;
@@ -878,7 +878,7 @@ pub(super) struct Request {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Request {
-    /// `tokens` lie on the model's device. The engine never reads an ID, so the framework keeps
+    /// `tokens` lie on the model's device. The engine never reads an ID, so the frontend keeps
     /// every ID within the model's vocabulary: an ID outside it reads other device memory.
     ///
     /// Raises:
@@ -1225,7 +1225,7 @@ pub(super) enum Kind {
 }
 
 /// The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-/// decoder it describes. The framework assigns the blocks to sequences.
+/// decoder it describes. The frontend assigns the blocks to sequences.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Cache {
@@ -1314,7 +1314,7 @@ impl AdapterSpec {
 
 /// A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
 /// module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
-/// place; a framework makes it active by putting it in a slot of the list a call takes.
+/// place; a frontend makes it active by putting it in a slot of the list a call takes.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Adapter {

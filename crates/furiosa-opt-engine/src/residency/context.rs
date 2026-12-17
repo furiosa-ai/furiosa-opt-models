@@ -1,4 +1,4 @@
-//! Residency bound to the framework's already opened device and its shared context owner.
+//! Residency bound to the frontend's already opened device and its shared context owner.
 
 use super::parameter::{Destination, Owner};
 use super::resident::{Admitted, Launches, Ready, Resident};
@@ -9,7 +9,7 @@ use furiosa_opt_std::prelude::{Device, Placement};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{any::Any, io};
 
-/// A framework context containing one opened device, optionally beside its executor or state.
+/// A frontend context containing one opened device, optionally beside its executor or state.
 /// Implementations lend that same device for their lifetime; binding never opens another one.
 pub trait DeviceContext: Send + 'static {
     fn device(&mut self) -> &mut Device;
@@ -21,7 +21,7 @@ impl DeviceContext for Device {
     }
 }
 
-/// Retains and serializes access to an existing framework context. Clones and independent
+/// Retains and serializes access to an existing frontend context. Clones and independent
 /// bindings of the same Arc have the same residency identity, including the original executor.
 /// Pinned upload/launch submission uses the lock; their completion waits and eviction run outside
 /// it. Initial pageable placement retains its existing fully copied, blocking load behavior.
@@ -105,18 +105,18 @@ mod tests {
     type Chips = m![{ Symbol<Shard<4>> }];
     type Values = HbmTensor<f32, Chips, m![64]>;
 
-    struct Framework {
+    struct Frontend {
         device: Device,
         dropped: Arc<AtomicBool>,
     }
 
-    impl DeviceContext for Framework {
+    impl DeviceContext for Frontend {
         fn device(&mut self) -> &mut Device {
             &mut self.device
         }
     }
 
-    impl Drop for Framework {
+    impl Drop for Frontend {
         fn drop(&mut self) {
             self.dropped.store(true, Ordering::SeqCst);
         }
@@ -134,9 +134,9 @@ mod tests {
     }
 
     #[test]
-    fn residency_uses_and_retains_the_original_framework_context() {
+    fn residency_uses_and_retains_the_original_frontend_context() {
         let dropped = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(Framework {
+        let shared = Arc::new(Mutex::new(Frontend {
             device: furiosa_opt_models::tests::open(Topology { chips: 4, pes: 8 }),
             dropped: Arc::clone(&dropped),
         }));

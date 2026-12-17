@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "furiosa-opt-engine"
 version = "0.1.0"
-description = "Serving-framework backend for FuriosaAI NPUs"
+description = "Model execution backend for FuriosaAI NPUs"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

@@ -1,4 +1,4 @@
-//! The media a vision-language model's encoder takes, as a framework's processor gives them.
+//! The media a vision-language model's encoder takes, as a frontend's processor gives them.
 //!
 //! - An `Image` is merged patches on the model's device, one row each, and each patch's (x, y)
 //!   position in its frame; a video's frames are one image each, or one image of all of them.

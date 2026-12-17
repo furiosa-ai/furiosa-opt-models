@@ -1,4 +1,7 @@
-//! Catalog roots adapt model launches to the framework-neutral decoder API.
+//! Adapt the registered built-in model roots to the common decoder API.
+//!
+//! The model catalog is the set of compiled model roots already named by `registry`;
+//! this module implements their launches, while `registry` selects and loads them.
 
 use super::*;
 use furiosa_opt_models::modules::language::Input;
@@ -16,10 +19,11 @@ pub trait Root {
     type Adapting: Adapting<Self::Size>;
 }
 
-/// A catalog root adapted to the generic one-launch decoder contract.
+/// Adapt a registered model root to `Decoder` without changing the model's own implementation.
 ///
-/// Keeping the adapter on a wrapper leaves `Decoder` open for model-specific implementations that
-/// need different cache layouts or launch sequences, including tensor-parallel roots.
+/// This wrapper delegates model identity and loading, and owns the shared one-launch/cache-layout
+/// implementation. Applying that implementation to the wrapper rather than every `Root` lets a
+/// model with its own cache layout implement `Decoder` directly.
 pub(crate) struct CatalogDecoder<R>(R);
 
 impl<R: Implements> Implements for CatalogDecoder<R> {
