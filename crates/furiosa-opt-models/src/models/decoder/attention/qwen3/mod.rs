@@ -572,12 +572,12 @@ pub mod diagnostics {
     use crate::Module;
     use crate::load::Load;
     use crate::tensor::memory::residency::Residency;
-    use furiosa_opt_std::prelude::{Device, DeviceSend, HbmBuffer};
+    use furiosa_opt_std::prelude::{Device, DeviceSend, DmTensor, HbmBuffer};
     use std::sync::{Mutex, OnceLock};
 
     /// A tensor whose backing buffer can be retained for a test to read after its launch.
     pub trait Buffer {
-        fn buffer(&self) -> HbmBuffer;
+        fn buffer(&self, device: &mut Device) -> HbmBuffer;
     }
 
     impl<D, Element> Buffer for HbmTensor<D, Chip, Element>
@@ -585,11 +585,31 @@ pub mod diagnostics {
         D: MaterializableScalar,
         Element: M,
     {
-        fn buffer(&self) -> HbmBuffer {
+        fn buffer(&self, _: &mut Device) -> HbmBuffer {
             // Keep an owning alias to the same device bytes. The diagnostic reads the alias only
             // after the model launch finishes, when these attention intermediates have no writers.
             let tensor: HbmTensor<D, Chip, Element> = unsafe { self.view().alias() };
             tensor.into_buffer()
+        }
+    }
+
+    impl<D, Cluster, Slice, Element> Buffer for DmTensor<D, Chip, Cluster, Slice, Element>
+    where
+        D: MaterializableScalar,
+        Cluster: M,
+        Slice: M,
+        Element: M,
+    {
+        fn buffer(&self, device: &mut Device) -> HbmBuffer {
+            let tensor: HbmTensor<D, Chip, m![Cluster, Slice, Element]> =
+                self.to_hbm(&mut device.tdma);
+            tensor.into_buffer()
+        }
+    }
+
+    impl<T: Buffer, R: AxisName> Buffer for crate::tensor::live::Live<T, R> {
+        fn buffer(&self, device: &mut Device) -> HbmBuffer {
+            self.value().buffer(device)
         }
     }
 
@@ -613,11 +633,11 @@ pub mod diagnostics {
         type Output = Y;
 
         fn forward(&self, device: &mut Device, env: E, _: &'s mut (), input: (&Q, C, R)) -> Y {
-            let query = input.0.buffer();
+            let query = input.0.buffer(device);
             let output = self.inner.forward(device, env, &mut (), input);
             let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
             if captured.is_none() {
-                *captured = Some((query, output.buffer()));
+                *captured = Some((query, output.buffer(device)));
             }
             output
         }
@@ -639,25 +659,6 @@ pub mod diagnostics {
         fn stack(layers: [Self; N], context: &mut crate::load::Context<'_>) -> Self::Storage {
             Inner::stack(layers.map(|layer| layer.inner), context)
         }
-    }
-
-    static CAPTURE: OnceLock<Mutex<Option<(HbmBuffer, HbmBuffer)>>> = OnceLock::new();
-
-    fn slot() -> &'static Mutex<Option<(HbmBuffer, HbmBuffer)>> {
-        CAPTURE.get_or_init(|| Mutex::new(None))
-    }
-
-    /// Clears the previous layer-0 capture before a diagnostic model call.
-    pub fn clear() {
-        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    }
-
-    /// Takes the captured rotated-query and pre-output-projection attention buffers.
-    pub fn take() -> Option<(HbmBuffer, HbmBuffer)> {
-        slot()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
     }
 
     /// The ordinary Qwen3 checkpoint tree with only its attention child wrapped for diagnostics.
@@ -689,6 +690,25 @@ pub mod diagnostics {
         LmHead<S, X>,
         P,
     >;
+
+    static CAPTURE: OnceLock<Mutex<Option<(HbmBuffer, HbmBuffer)>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<(HbmBuffer, HbmBuffer)>> {
+        CAPTURE.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Clears the previous layer-0 capture before a diagnostic model call.
+    pub fn clear() {
+        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    /// Takes the captured rotated-query and pre-output-projection attention buffers.
+    pub fn take() -> Option<(HbmBuffer, HbmBuffer)> {
+        slot()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
 }
 
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
