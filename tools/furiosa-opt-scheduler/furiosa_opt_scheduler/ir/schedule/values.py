@@ -1,0 +1,220 @@
+"""Canonical SSA value types, typed op parameters, loop indices, and operands."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from collections.abc import Mapping as PyMapping
+from dataclasses import dataclass
+from typing import Annotated, Literal, NewType, Protocol, runtime_checkable
+
+from pydantic import BeforeValidator, Field
+
+from ..mapping.nodes import Mapping, MappingNode, RawDict, Symbol
+from ..schema import StrictModel
+from .layout import DmTensor, DpeTensor, HbmTensor, SpmTensor, TrfTensor, VrfTensor
+from .method import ExecMethod
+
+__all__ = [
+    "Arg", "AxisParam", "End", "Idx", "IntParam", "Loop", "LoopIndex", "MappingParam",
+    "MethodField", "NonNegOpId", "NonNegValId", "OpId", "Opaque", "Param", "Scaled", "Start",
+    "TensorParam", "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "unwrap_tagged",
+]  # fmt: skip
+
+ValId = NewType("ValId", int)
+OpId = NewType("OpId", int)
+NonNegValId = Annotated[ValId, Field(ge=0)]
+NonNegOpId = Annotated[OpId, Field(ge=0)]
+
+
+@dataclass(frozen=True, slots=True)
+class Violation:
+    """Failed schedule validation or rewrite precondition."""
+
+    rule: str
+    reason: str
+
+
+@runtime_checkable
+class RawSeq(Protocol):
+    def __iter__(self) -> Iterator[object]: ...
+
+
+def unwrap_tagged(value: object) -> object:
+    """Normalizes externally-tagged `{Tag: body}` objects and freezes JSON lists to tuples."""
+    unwrapped = MappingNode.unwrap(value)
+    if not isinstance(unwrapped, RawDict):
+        return unwrapped
+
+    def freeze(node: object) -> object:
+        if isinstance(node, RawDict):
+            return {str(k): freeze(v) for k, v in node.items()}
+        if isinstance(node, RawSeq) and not isinstance(node, str | bytes):
+            return tuple(freeze(x) for x in node)
+        return node
+
+    return freeze(unwrapped)
+
+
+UnscaledTensor = Annotated[
+    HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor,
+    Field(discriminator="kind"),
+    BeforeValidator(unwrap_tagged),
+]
+
+
+class Scaled(StrictModel):
+    """Quantized value pairing structured `data` and `scale` device layouts."""
+
+    kind: Literal["Scaled"] = "Scaled"
+    name: str
+    data: UnscaledTensor
+    scale: UnscaledTensor
+
+    def axes(self) -> frozenset[str]:
+        return self.data.axes() | self.scale.axes()
+
+    def axis_sizes(self) -> dict[str, int]:
+        out = self.data.axis_sizes()
+        for sym, sz in self.scale.axis_sizes().items():
+            out[sym] = max(out.get(sym, 0), sz)
+        return out
+
+    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        return self.data.slice_size(sizes) + self.scale.slice_size(sizes)
+
+    def per_chip_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        return self.data.per_chip_size(sizes) + self.scale.per_chip_size(sizes)
+
+    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        return self.data.total_size(sizes) + self.scale.total_size(sizes)
+
+    def rescale(self, axis: str, old: int, new: int) -> Scaled:
+        data_new = self.data.rescale(axis, old, new)
+        scale_new = self.scale.rescale(axis, old, new)
+        if data_new is self.data and scale_new is self.scale:
+            return self
+        return Scaled(name=self.name, data=data_new, scale=scale_new)
+
+
+class Opaque(StrictModel):
+    """Opaque host/model handle (for example a weight tree) passed unchanged through ops."""
+
+    kind: Literal["Opaque"] = "Opaque"
+    name: str
+    rust_type: str = Field(min_length=1)
+
+    def axes(self) -> frozenset[str]:
+        return frozenset()
+
+    def axis_sizes(self) -> dict[str, int]:
+        return {}
+
+    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        del sizes
+        return 0
+
+    def per_chip_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        del sizes
+        return 0
+
+    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        del sizes
+        return 0
+
+    def rescale(self, axis: str, old: int, new: int) -> Opaque:
+        del axis, old, new
+        return self
+
+
+ValueType = Annotated[
+    HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor | Scaled | Opaque,
+    Field(discriminator="kind"),
+    BeforeValidator(unwrap_tagged),
+]
+
+
+class AxisParam(StrictModel):
+    """Typed axis-symbol parameter on an `Op`."""
+
+    kind: Literal["Axis"] = "Axis"
+    axis: Symbol
+
+
+class MappingParam(StrictModel):
+    """Typed `Mapping` parameter on an `Op`."""
+
+    kind: Literal["Mapping"] = "Mapping"
+    mapping: Mapping
+
+
+class TensorParam(StrictModel):
+    """Typed destination or auxiliary `ValueType` parameter on an `Op`."""
+
+    kind: Literal["Tensor"] = "Tensor"
+    tensor: ValueType
+
+
+class IntParam(StrictModel):
+    """Typed integer compile-time parameter on an `Op`."""
+
+    kind: Literal["Int"] = "Int"
+    value: int
+
+
+Param = Annotated[
+    AxisParam | MappingParam | TensorParam | IntParam,
+    Field(discriminator="kind"),
+    BeforeValidator(unwrap_tagged),
+]
+
+
+class Start(StrictModel):
+    """Range start index `axis.start + off`."""
+
+    kind: Literal["Start"] = "Start"
+    axis: str = Field(min_length=1)
+    off: int = 0
+
+
+class Loop(StrictModel):
+    """Enclosing fold loop index `var + off`."""
+
+    kind: Literal["Loop"] = "Loop"
+    var: str = Field(min_length=1)
+    off: int = 0
+
+
+class End(StrictModel):
+    """Range end index `axis.end + off`."""
+
+    kind: Literal["End"] = "End"
+    axis: str = Field(min_length=1)
+    off: int = 0
+
+
+LoopIndex = Annotated[
+    Start | Loop | End,
+    Field(discriminator="kind"),
+    BeforeValidator(unwrap_tagged),
+]
+
+
+class Val(StrictModel):
+    """SSA value operand reference."""
+
+    kind: Literal["Val"] = "Val"
+    val: NonNegValId
+
+
+class Idx(StrictModel):
+    """Loop or boundary index operand."""
+
+    kind: Literal["Idx"] = "Idx"
+    index: LoopIndex
+
+
+Arg = Annotated[Val | Idx, Field(discriminator="kind"), BeforeValidator(unwrap_tagged)]
+MethodField = Annotated[ExecMethod, BeforeValidator(unwrap_tagged)]
+
+for model in (Scaled, Opaque, AxisParam, MappingParam, TensorParam, IntParam, Idx):
+    model.model_rebuild()

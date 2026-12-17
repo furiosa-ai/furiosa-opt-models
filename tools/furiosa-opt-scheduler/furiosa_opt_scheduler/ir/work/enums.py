@@ -13,6 +13,7 @@ __all__ = [
     "Engine",
     "HbmDirection",
     "LinkKind",
+    "Memory",
     "MemorySpace",
     "scale_count",
     "scale_opt",
@@ -100,3 +101,31 @@ class Allocation:
     live: int
     axes: tuple[str, ...] = ()
     slice_allocated: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Memory:
+    """On-chip memory footprint across chip DM, per-slice DM, TRF, and VRF."""
+
+    dm: int = 0
+    slice_dm: int = 0
+    trf: int = 0
+    vrf: int = 0
+
+    def combine(self, other: Memory) -> Memory:
+        """Additive monoid combination across co-resident allocations."""
+        return Memory(
+            dm=self.dm + other.dm,
+            slice_dm=self.slice_dm + other.slice_dm,
+            trf=self.trf + other.trf,
+            vrf=self.vrf + other.vrf,
+        )
+
+    def max(self, other: Memory) -> Memory:
+        """Componentwise peak across sequential or disjoint lifetimes."""
+        return Memory(
+            dm=max(self.dm, other.dm),
+            slice_dm=max(self.slice_dm, other.slice_dm),
+            trf=max(self.trf, other.trf),
+            vrf=max(self.vrf, other.vrf),
+        )
