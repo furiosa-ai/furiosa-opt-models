@@ -624,17 +624,24 @@ pub mod diagnostics {
 
     impl<X, Inner> !crate::Op<&X> for CaptureAttention<Inner> {}
 
-    impl<'s, E, Q, C, R, Y, Inner> Module<(&Q, C, R), E, &'s mut ()> for CaptureAttention<Inner>
+    impl<'query, 'state, E, Q, C, R, Y, Inner> Module<(&'query Q, C, R), E, &'state mut ()>
+        for CaptureAttention<Inner>
     where
         Q: Buffer,
         Y: Buffer,
-        Inner: for<'q, 'state> Module<(&'q Q, C, R), E, &'state mut (), Output = Y>,
+        Inner: Module<(&'query Q, C, R), E, &'state mut (), Output = Y>,
     {
         type Output = Y;
 
-        fn forward(&self, device: &mut Device, env: E, _: &'s mut (), input: (&Q, C, R)) -> Y {
+        fn forward(
+            &self,
+            device: &mut Device,
+            env: E,
+            state: &'state mut (),
+            input: (&'query Q, C, R),
+        ) -> Y {
             let query = input.0.buffer(device);
-            let output = self.inner.forward(device, env, &mut (), input);
+            let output = self.inner.forward(device, env, state, input);
             let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
             if captured.is_none() {
                 *captured = Some((query, output.buffer(device)));
