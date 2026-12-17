@@ -411,8 +411,7 @@ fn captures_channel_scaled_qwen3_layer0_attention_inputs_and_output() {
         .quantized(Granularity::Channel)
         .unwrap();
     let mut device = device();
-    type Diagnostic =
-        qwen3::diagnostics::Model<qwen3::Size<"0.6B">, form::ChannelScaled, bf16, Hbm, 28>;
+    type Diagnostic = launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>;
     let model: Diagnostic = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
     let instance = Instance::new(model, Tiling::Adaptive);
     let limits = instance.limits();

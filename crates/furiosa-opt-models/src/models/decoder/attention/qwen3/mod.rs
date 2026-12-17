@@ -563,16 +563,11 @@ pub type Catalog<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>
 /// The catalog's body: the embedding, the layers and the final norm.
 pub type CatalogBody<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>>::Body;
 
-/// Test-only model bindings used to retain the first layer's rotated query and attention result.
-/// The production catalog remains `Catalog`; this separate tree changes only the attention
-/// wrapper and otherwise loads the same checkpoint paths and uses the same operations.
+/// Test-only capture hooks for retaining a Qwen3 attention call's query and result.
 #[doc(hidden)]
 pub mod diagnostics {
     use super::*;
-    use crate::Module;
-    use crate::load::Load;
-    use crate::tensor::memory::residency::Residency;
-    use furiosa_opt_std::prelude::{Device, DeviceSend, DmTensor, HbmBuffer};
+    use furiosa_opt_std::prelude::{Device, DmTensor, HbmBuffer};
     use std::sync::{Mutex, OnceLock};
 
     /// A tensor whose backing buffer can be retained for a test to read after its launch.
@@ -613,108 +608,40 @@ pub mod diagnostics {
         }
     }
 
-    /// A wrapper for one attention operation. Each model call retains only its first invocation,
-    /// which is layer 0, while forwarding the original query and attention result unchanged.
-    #[derive(DeviceSend, Load, Residency)]
-    #[residency(children(Inner))]
-    pub struct CaptureAttention<Inner> {
-        #[load(rename = "")]
-        pub inner: Inner,
+    #[derive(Default)]
+    struct Capture {
+        armed: bool,
+        buffers: Option<(HbmBuffer, HbmBuffer)>,
     }
 
-    impl<X, Inner> !crate::Op<&X> for CaptureAttention<Inner> {}
+    static CAPTURE: OnceLock<Mutex<Capture>> = OnceLock::new();
 
-    impl<'query, 'state, E, Q, C, R, Y, Inner> Module<(&'query Q, C, R), E, &'state mut ()>
-        for CaptureAttention<Inner>
-    where
-        Q: Buffer,
-        Y: Buffer,
-        Inner: Module<(&'query Q, C, R), E, &'state mut (), Output = Y>,
-    {
-        type Output = Y;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            env: E,
-            state: &'state mut (),
-            input: (&'query Q, C, R),
-        ) -> Y {
-            let query = input.0.buffer(device);
-            let output = self.inner.forward(device, env, state, input);
-            let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
-            if captured.is_none() {
-                *captured = Some((query, output.buffer(device)));
-            }
-            output
-        }
+    fn slot() -> &'static Mutex<Capture> {
+        CAPTURE.get_or_init(|| Mutex::new(Capture::default()))
     }
 
-    impl<Inner, const N: usize> View<N> for CaptureAttention<Inner>
-    where
-        Inner: View<N>,
-    {
-        type Storage = Inner::Storage;
-        type Layer = CaptureAttention<Inner::Layer>;
-
-        fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
-            CaptureAttention {
-                inner: Inner::view(storage, layer),
-            }
+    /// Retains the first query and attention output produced after [`clear`]. Capturing at the
+    /// production attention call keeps the decoder's catalog type unchanged, which is required by
+    /// its specialized scheduler implementation.
+    pub fn capture<Q: Buffer, Y: Buffer>(device: &mut Device, query: &Q, output: &Y) {
+        let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
+        if captured.armed && captured.buffers.is_none() {
+            captured.buffers = Some((query.buffer(device), output.buffer(device)));
         }
-
-        fn stack(layers: [Self; N], context: &mut crate::load::Context<'_>) -> Self::Storage {
-            Inner::stack(layers.map(|layer| layer.inner), context)
-        }
-    }
-
-    /// The ordinary Qwen3 checkpoint tree with only its attention child wrapped for diagnostics.
-    pub type Catalog<S, P, C, X, const N: usize> = super::Qwen3ForCausalLM<
-        Embed<S, X>,
-        Qkv<S, P, X>,
-        QueryNorm<S, X>,
-        KeyNorm<S, X>,
-        Rotary<HeadOf<S>, HeadOf<S>, C>,
-        Scatter,
-        Gather,
-        CaptureAttention<Attend<S>>,
-        Named<"o_proj", <P as Form>::Output<<S as Geometry>::Queries, Hidden<S>, X>>,
-        Ffn<S, P, X>,
-        Norm<S, Hidden<S>, X>,
-        Add,
-        LmHead<S, X>,
-        N,
-        Stack,
-    >;
-
-    /// The layer body expected by a Qwen3 launch, derived from the diagnostic catalog above.
-    pub type CatalogBody<S, P, C, X, const N: usize> = Catalog<S, P, C, X, N>::Body;
-
-    /// A causal decoder using the diagnostic layer body and otherwise the ordinary launch path.
-    pub type Model<S, P, C, X, const N: usize> = crate::models::decoder::attention::ForCausalLM<
-        S,
-        crate::models::decoder::launch::Over<S, CatalogBody<S, P, C, X, N>, P>,
-        LmHead<S, X>,
-        P,
-    >;
-
-    static CAPTURE: OnceLock<Mutex<Option<(HbmBuffer, HbmBuffer)>>> = OnceLock::new();
-
-    fn slot() -> &'static Mutex<Option<(HbmBuffer, HbmBuffer)>> {
-        CAPTURE.get_or_init(|| Mutex::new(None))
     }
 
     /// Clears the previous layer-0 capture before a diagnostic model call.
     pub fn clear() {
-        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
+        captured.buffers = None;
+        captured.armed = true;
     }
 
     /// Takes the captured rotated-query and pre-output-projection attention buffers.
     pub fn take() -> Option<(HbmBuffer, HbmBuffer)> {
-        slot()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
+        let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
+        captured.armed = false;
+        captured.buffers.take()
     }
 }
 
