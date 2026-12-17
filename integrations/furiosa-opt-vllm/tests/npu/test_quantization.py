@@ -108,6 +108,14 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
                 for step in actual.outputs[0].logprobs
             ]
         )
+        Reference.capture_logits(
+            f"online-fp8:{reference.config.name_or_path}",
+            measured,
+            logits[:-1],
+            (measured.exp() - expected.exp()).abs().sum(-1) / 2,
+            tokens[0].tolist(),
+            generated,
+        )
         assert (measured.exp() - expected.exp()).abs().sum(-1).max() / 2 < 0.02, (prompt, generated)
         # BF16 rounding can tie the two highest scores; compare each chosen probability.
         chosen = expected[torch.arange(len(generated)), torch.tensor(generated)]
@@ -181,7 +189,11 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     assert (actual[:, vocabulary:] == torch.finfo(torch.bfloat16).min).all()
     actual = actual[:, :vocabulary]
     assert actual.shape == expected.shape
-    total_variation = (actual.softmax(-1) - expected.softmax(-1)).abs().sum(-1).max() / 2
+    row_variation = (actual.softmax(-1) - expected.softmax(-1)).abs().sum(-1) / 2
+    Reference.capture_logits(
+        "channel-scaled:Qwen/Qwen3-0.6B", actual, expected, row_variation, tokens[0].tolist()
+    )
+    total_variation = row_variation.max()
     assert total_variation < 0.02
     actual_centered = actual - actual.mean(dim=-1, keepdim=True)
     expected_centered = expected - expected.mean(dim=-1, keepdim=True)

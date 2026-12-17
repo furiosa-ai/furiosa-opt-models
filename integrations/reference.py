@@ -358,12 +358,34 @@ class Reference:
 
         return rotate(query), rotate(key)
 
+    @staticmethod
+    def qwen3_position_coefficients(
+        frequencies: torch.Tensor,
+        positions: torch.Tensor,
+        amplitude: float,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The served host table: FP32 phases, FP64 trigonometry, FP32 then output rounding."""
+        import torch
+
+        phase = (positions.float()[..., None] * frequencies.float()).double()
+        phase = torch.cat((phase, phase), -1)
+        factor = torch.tensor(amplitude, dtype=torch.float32, device=phase.device).double()
+        cosine = (phase.cos() * factor).float().to(dtype)
+        sine = (phase.sin() * factor).float().to(dtype)
+        return cosine, sine
+
     @classmethod
     def qwen3_norms(cls, model: PreTrainedModel) -> None:
         """Use the served Qwen3 norm and rotary rounding contracts on this model only."""
         from types import FunctionType, MethodType
 
-        from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention, Qwen3RMSNorm
+        import torch
+        from transformers.models.qwen3.modeling_qwen3 import (
+            Qwen3Attention,
+            Qwen3RMSNorm,
+            Qwen3RotaryEmbedding,
+        )
 
         for name, module in list(model.named_modules()):
             if isinstance(module, Qwen3RMSNorm):
@@ -382,6 +404,89 @@ class Reference:
                 )
                 forward.__kwdefaults__ = original.__kwdefaults__
                 module.forward = MethodType(forward, module)
+            elif isinstance(module, Qwen3RotaryEmbedding) and module.rope_type == "default":
+                # PairFrequencies binds FP64 powers as FP32 frequencies. HF's FP32 power
+                # and reciprocal are a different rounding path even before rotation.
+                parameters = getattr(module.config, "rope_parameters", None)
+                theta = (
+                    parameters["rope_theta"]
+                    if isinstance(parameters, dict)
+                    else module.config.rope_theta
+                )
+                width = 2 * module.inv_freq.numel()
+                base = torch.tensor(theta, dtype=torch.float32, device=module.inv_freq.device)
+                exponents = (
+                    -2 * torch.arange(width // 2, dtype=torch.float64, device=base.device) / width
+                )
+                frequencies = base.double().pow(exponents).float()
+                # Keep frequency buffers in FP32, including when model.to(BF16) was used.
+                module.register_buffer("inv_freq", frequencies, persistent=False)
+                module.register_buffer("original_inv_freq", frequencies.clone(), persistent=False)
+
+                def coefficients(
+                    self: Qwen3RotaryEmbedding, x: torch.Tensor, position_ids: torch.Tensor
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    return cls.qwen3_position_coefficients(
+                        self.inv_freq.to(x.device), position_ids, self.attention_scaling, x.dtype
+                    )
+
+                module.forward = MethodType(coefficients, module)
+
+    @staticmethod
+    def capture_logits(
+        label: str,
+        actual: torch.Tensor,
+        expected: torch.Tensor,
+        row_variation: torch.Tensor,
+        input_ids: Sequence[int],
+        generated_ids: Sequence[int] = (),
+    ) -> None:
+        """Optional CPU-tensor evidence; diagnostic I/O never replaces the test assertion."""
+        directory = os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
+        if not directory:
+            return
+
+        import sys
+
+        import numpy as np
+        import torch
+
+        try:
+            tensors = (actual, expected, row_variation)
+            if any(tensor.device.type != "cpu" for tensor in tensors):
+                print(
+                    "logit diagnostics skipped: only existing CPU tensors are captured",
+                    file=sys.stderr,
+                )
+                return
+            identity = {
+                "label": label,
+                "input_ids": list(input_ids),
+                "generated_ids": list(generated_ids),
+            }
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+            destination = Path(directory)
+            destination.mkdir(parents=True, exist_ok=True)
+            stem = f"{digest}-{os.getpid()}"
+            np.savez_compressed(
+                destination / f"{stem}.npz",
+                actual=actual.detach().float().numpy(),
+                expected=expected.detach().float().numpy(),
+                row_variation=row_variation.detach().float().numpy(),
+                input_ids=np.asarray(input_ids, dtype=np.int64),
+                generated_ids=np.asarray(generated_ids, dtype=np.int64),
+            )
+            metadata = identity | {
+                "actual_shape": list(actual.shape),
+                "expected_shape": list(expected.shape),
+                "actual_dtype": str(actual.dtype),
+                "expected_dtype": str(expected.dtype),
+                "row_variation": row_variation.detach().float().tolist(),
+                "threshold": 0.02,
+            }
+            (destination / f"{stem}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            print(f"logit diagnostics could not be saved: {error}", file=sys.stderr)
 
     @staticmethod
     def cached_logits(

@@ -402,3 +402,81 @@ def test_qwen3_rotary_rounds_products_and_sum_once_without_global_patch() -> Non
     assert torch.equal(key, -expected)
     assert not torch.equal(original(query, -query, cosine, sine)[0], expected)
     assert Qwen3Attention.forward.__globals__["apply_rotary_pos_emb"] is original
+
+
+def test_qwen3_coefficients_match_the_served_host_table() -> None:
+    """FP64 powers bind FP32 frequencies and phases before the host's BF16 coefficient round."""
+    import math
+    import struct
+
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
+
+    def fp32(value: float) -> float:
+        return struct.unpack("f", struct.pack("f", value))[0]
+
+    config = Qwen3Config(
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=128,
+        vocab_size=16,
+        rope_theta=1000000.0,
+    )
+    model = Qwen3ForCausalLM(config).to(torch.bfloat16)
+    other = Qwen3ForCausalLM(config)
+    original = Qwen3RotaryEmbedding.forward
+    original_frequency = other.model.rotary_emb.inv_freq.clone()
+    positions = torch.tensor([[0, 1, 6, 9, 10, 32, 41, 127, 255, 2047, 8191]])
+    values = torch.empty((1, positions.numel(), 8), dtype=torch.bfloat16)
+
+    Reference.qwen3_norms(model)
+
+    cosine, sine = model.model.rotary_emb(values, position_ids=positions)
+    frequencies = [fp32(math.pow(fp32(1000000.0), -2 * pair / 128)) for pair in range(64)]
+    phases = [
+        [fp32(float(position) * frequency) for frequency in frequencies]
+        for position in positions[0]
+    ]
+    expected_cosine = torch.tensor(
+        [[fp32(math.cos(phase)) for phase in row] * 2 for row in phases], dtype=torch.float32
+    ).bfloat16()[None]
+    expected_sine = torch.tensor(
+        [[fp32(math.sin(phase)) for phase in row] * 2 for row in phases], dtype=torch.float32
+    ).bfloat16()[None]
+    assert torch.equal(cosine, expected_cosine)
+    assert torch.equal(sine, expected_sine)
+    assert model.model.rotary_emb.inv_freq.dtype == torch.float32
+    assert Qwen3RotaryEmbedding.forward is original
+    assert torch.equal(other.model.rotary_emb.inv_freq, original_frequency)
+
+
+def test_logit_diagnostics_capture_full_rows_in_a_new_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The optional evidence includes every row and token ID without changing numerical values."""
+    import json
+
+    import numpy as np
+
+    directory = tmp_path / "new" / "diagnostics"
+    monkeypatch.setenv("FURIOSA_OPT_LOGIT_DIAGNOSTICS", str(directory))
+    actual = torch.tensor([[1.0, -2.0, 0.0], [2.0, 1.0, -3.0]], dtype=torch.bfloat16)
+    expected = actual.float() + 0.125
+    variation = torch.tensor([0.0, 0.0246])
+
+    Reference.capture_logits("qwen3", actual, expected, variation, [11, 12, 13], [17, 19])
+
+    files = list(directory.glob("*.npz"))
+    assert len(files) == 1
+    with np.load(files[0]) as data:
+        assert np.array_equal(data["actual"], actual.float().numpy())
+        assert np.array_equal(data["expected"], expected.numpy())
+        assert np.array_equal(data["row_variation"], variation.numpy())
+        assert data["input_ids"].tolist() == [11, 12, 13]
+        assert data["generated_ids"].tolist() == [17, 19]
+    metadata = json.loads(files[0].with_suffix(".json").read_text())
+    assert metadata["actual_shape"] == [2, 3]
+    assert metadata["generated_ids"] == [17, 19]

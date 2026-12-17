@@ -186,9 +186,23 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
             reference, [*prompt[0].tolist(), *actual.token_ids], prefill=prompt.shape[1]
         )
         expected_rows = rows[:-1].softmax(-1)
-        for scores, expected in zip(actual.logprobs, expected_rows, strict=True):
+        measured_values: list[torch.Tensor] = []
+        for scores in actual.logprobs:
             assert scores is not None
-            measured = torch.tensor([scores[index].logprob for index in range(expected.numel())])
+            measured_values.append(
+                torch.tensor([scores[index].logprob for index in range(expected_rows.shape[1])])
+            )
+        measured_rows = torch.stack(measured_values)
+        row_variation = (measured_rows.exp() - expected_rows).abs().sum(-1) / 2
+        Reference.capture_logits(
+            QWEN3_8B_FP8,
+            measured_rows,
+            rows[:-1],
+            row_variation,
+            prompt[0].tolist(),
+            actual.token_ids,
+        )
+        for measured, expected in zip(measured_rows, expected_rows, strict=True):
             assert (measured.exp() - expected).abs().sum() / 2 < 0.02
     finally:
         llm.llm_engine.engine_core.shutdown()
