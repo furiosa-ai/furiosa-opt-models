@@ -98,7 +98,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     ) -> torch.Tensor:
         tokens = engine.HostTensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_hbm(device)
         request = engine.decoder.Request([blocks], cached, tokens, keep)
-        return torch.as_tensor(model.forward([request], storage).output.to_host().numpy())
+        return torch.as_tensor(model.forward([request], storage).to_host().numpy())
 
     def prefill(blocks: list[int], ids: list[int]) -> None:
         for start in range(0, len(ids), decoder.rows):

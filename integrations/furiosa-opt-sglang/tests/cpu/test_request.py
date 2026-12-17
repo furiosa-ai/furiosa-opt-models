@@ -111,8 +111,7 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
-REFUSED = "serves one sampled sequence with opt-engine sampling and SGLang grammar masks"
-SCORES = "does not return per-token or prompt logprobs and sampling-mask outputs"
+REFUSED = "serves only greedy decoding, without logprobs or logit changes"
 
 
 @pytest.mark.parametrize(
@@ -122,7 +121,7 @@ SCORES = "does not return per-token or prompt logprobs and sampling-mask outputs
             {"temperature": 0.8},
             "top_k",
             f"requires temperature 0 or top_k 1: {REFUSED}",
-            marks=pytest.mark.feature("Sampling and logit controls", when="unsupported"),
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="top_k",
         ),
         *(
@@ -130,7 +129,9 @@ SCORES = "does not return per-token or prompt logprobs and sampling-mask outputs
                 {field: value},
                 field,
                 REFUSED,
-                marks=pytest.mark.feature("Sampling and logit controls", when="unsupported"),
+                marks=pytest.mark.feature(
+                    "Sampling, logprobs and logit controls", when="unsupported"
+                ),
                 id=field,
             )
             for field, value in (
@@ -169,7 +170,7 @@ SCORES = "does not return per-token or prompt logprobs and sampling-mask outputs
             {"logit_bias": {}},
             "logit_bias",
             REFUSED,
-            marks=pytest.mark.feature("Sampling and logit controls", when="unsupported"),
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="logit_bias-empty",
         ),
     ],
@@ -187,7 +188,7 @@ def test_refuses_sampling(
 
 
 @pytest.mark.feature("Text generation")
-@pytest.mark.feature("Sampling and logit controls", when="unsupported")
+@pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported")
 def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
     """The server's preferred sampling counts where a request leaves a parameter out."""
     manager.preferred_sampling_params = {"temperature": 0.7}
@@ -210,7 +211,7 @@ def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
             True,
             marks=[
                 pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Logprobs and sampling masks", when="unsupported"),
+                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             ],
         ),
         pytest.param(
@@ -218,7 +219,7 @@ def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
             True,
             marks=[
                 pytest.mark.feature("Text generation"),
-                pytest.mark.feature("Logprobs and sampling masks", when="unsupported"),
+                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             ],
         ),
     ],
@@ -230,8 +231,7 @@ def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bo
     setattr(request, option, value)
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
-    requirement = SCORES if option in {"return_logprob", "return_sampling_mask"} else REFUSED
-    assert (error.value.option, error.value.requirement) == (option, requirement)
+    assert (error.value.option, error.value.requirement) == (option, REFUSED)
 
 
 @pytest.mark.parametrize(

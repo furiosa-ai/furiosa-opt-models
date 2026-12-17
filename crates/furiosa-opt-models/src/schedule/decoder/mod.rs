@@ -37,7 +37,7 @@ use crate::models::decoder::attention::{
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
-use crate::modules::generic::collection::{Stacked, StackedRange, View};
+use crate::modules::generic::collection::View;
 use crate::modules::language::{Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::residual::Residual;
@@ -108,27 +108,7 @@ type QueryRows<Z> =
 type KeyRows<Z> = HbmTensor<bf16, Chip, m![{ Symbol<Reach<Z>> }, KvHeads, Head]>;
 type Norm<Z> = <Z as Geometry>::Norm<Width<Z>, Hbm>;
 /// The final norm, where the head starts.
-type FinalNorm<N> = Named<"norm", N>;
-struct NoFinalNorm;
-
-trait Finalize<Z: Geometry + Decode + 'static> {
-    fn finish(&self, device: &mut Device, rows: RowTile<Z>) -> RowTile<Z>;
-}
-
-impl<Z: Geometry + Decode + 'static, N> Finalize<Z> for FinalNorm<N>
-where
-    FinalNorm<N>: for<'r, 'x> Module<&'r RowTile<Z>, (), &'x mut (), Output = RowTile<Z>>,
-{
-    fn finish(&self, device: &mut Device, rows: RowTile<Z>) -> RowTile<Z> {
-        self.forward(device, (), &mut (), &rows)
-    }
-}
-
-impl<Z: Geometry + Decode + 'static> Finalize<Z> for NoFinalNorm {
-    fn finish(&self, _: &mut Device, rows: RowTile<Z>) -> RowTile<Z> {
-        rows
-    }
-}
+type FinalNorm<Z> = Named<"norm", Norm<Z>>;
 /// A norm's gain staged for a tile's rows.
 type Gain<Z> = <Stage as crate::Op<&'static Norm<Z>>>::Output;
 /// A launch's call as its layers read it: the context its rotary table prepares and its token IDs.
@@ -195,25 +175,6 @@ impl<Z: Geometry + Decode> Places<Z> {
             },
             attended: Attended(HbmTensor::new()),
         }
-    }
-}
-
-/// A local, contiguous layer collection whose indices start at zero.
-trait LayerAt<L, const N: usize> {
-    fn layer(&self, index: usize) -> L;
-}
-
-impl<V: View<N>, const N: usize> LayerAt<V::Layer, N> for Stacked<V, N> {
-    fn layer(&self, index: usize) -> V::Layer {
-        Stacked::layer(self, index)
-    }
-}
-
-impl<V: View<N>, const TOTAL: usize, const START: usize, const N: usize> LayerAt<V::Layer, N>
-    for StackedRange<V, TOTAL, START, N>
-{
-    fn layer(&self, index: usize) -> V::Layer {
-        StackedRange::layer(self, index)
     }
 }
 
@@ -827,15 +788,14 @@ impl<
     X: Cut<Z, T, Landed = L, First = F>,
     L,
     F,
-    N,
 >
     Module<
         (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity<Z>>),
         Launched<'c, 'a, Z>,
         (&'s mut T, &'f F),
-    > for Tokenwise<&'l X, &'l N>
+    > for Tokenwise<&'l X, &'l FinalNorm<Z>>
 where
-    N: Finalize<Z>,
+    FinalNorm<Z>: for<'r, 'x> Module<&'r RowTile<Z>, (), &'x mut (), Output = RowTile<Z>>,
 {
     type Output = RowTile<Z>;
 
@@ -850,7 +810,7 @@ where
         let staged = layer.end(device, output, input, adapters);
         let exchanging = layer.exchange(device, staged, first);
         let rows = layer.update(device, exchanging, adapters);
-        norm.finish(device, rows)
+        norm.forward(device, (), &mut (), &rows)
     }
 }
 
@@ -923,6 +883,7 @@ where
             tokens: &input.tokens,
         };
         let ((embedded, (blocks, slots)), ()) = body;
+        let range = blocks.tokens.len() / DEPTH;
         let Then(Backbone { embedding, body }, norm) = &model.body;
         let launch = embedding::Launch {
             ids: call.tokens,
@@ -930,444 +891,105 @@ where
             output: &mut *embedded,
         };
         crate::Op::forward(&embedding.0, &mut *device, launch);
-        run_layers::<Z, P, T, DEPTH, H, E, C, L, OL, DF, _, FinalNorm<Norm<Z>>>(
-            device,
-            call,
-            live,
-            embedded,
-            blocks,
-            slots,
-            &body.layers.0,
-            norm,
-        )
-    }
-}
-
-/// Run Qwen3's first PP slice from token IDs, without applying the model's final norm.
-impl<
-    'm,
-    'i,
-    'a,
-    's,
-    'b,
-    Z,
-    P,
-    T,
-    const TOTAL: usize,
-    const DEPTH: usize,
-    H,
-    const E: usize,
-    const C: usize,
-    const L: usize,
-    OL,
-    DF,
-    Env,
->
-    Module<
-        &'i mut launch::Input<'a, Z>,
-        Env,
-        launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
-    > for Decoder<&'m qwen3::stages::FirstLaunch<Z, P, TOTAL, DEPTH>>
-where
-    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Hbm> = RmsNorm<H, E, Chip>>
-        + Decode
-        + qwen3::Front
-        + 'static,
-    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
-    P: Form,
-    T: States,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>> + Cut<Z, T, Landed = OL, First = DF>,
-    OutputProjection<P, Z>: for<'x> Module<Begin<()>, (), &'x mut (), Output = OL>,
-    DownProjection<P, Z>: for<'x> Module<Begin<Begin<()>>, (), &'x mut (), Output = DF>
-        + for<'d, 'g> Module<&'g mut DF, (), &'d mut (), Output = ()>,
-{
-    type Output = Loops<'a, Z>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        body: launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
-        input: &'i mut launch::Input<'a, Z>,
-    ) -> Self::Output {
-        let model = self.0;
-        let live = Live::<(), Capacity<Z>>::read(&input.count);
-        let context = model
-            .rotary_emb
-            .forward(&mut *device, (), &mut (), (live, &mut input.cache));
-        let call = Call {
-            context: &context,
-            tokens: &input.tokens,
+        let (layers, spans) = (&body.layers.0, live.count::<Span>());
+        // A layer's attention once every tile stored its rows: the rows attended as items written
+        // to its range of the cache before, the deferred rows after.
+        let attend = |device: &mut Device,
+                      layer: &Catalog<P, Z>,
+                      mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
+                      places: &mut Places<Z>| {
+            let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
+            let Attention {
+                cache: stage,
+                attend,
+                ..
+            } = &attention.0;
+            let (_, down) = mlp.0.parts();
+            let context = &call.context.0;
+            let operands = (&context.write, &context.read);
+            let deferred = stage.forward(
+                &mut *device,
+                (),
+                &mut pool,
+                (&places.stored.retained, operands, live),
+            );
+            let history = Retained {
+                pool: pool.read(),
+                key: &places.stored.retained.0,
+                value: &places.stored.retained.1,
+                read: &stage.read,
+            };
+            let rows = (&places.stored.queries, &history, &context.read);
+            // The down projection's first panel lands while the attention's last history is in
+            // flight; the output projection's weights landed in the layer before's last period.
+            let mut panel = down.forward(&mut *device, (), &mut (), Begin(Begin(())));
+            let boundary = (down, &mut panel);
+            let rows = (rows.0, rows.1, rows.2, boundary, &mut places.attended.0);
+            attend.forward(&mut *device, (), &mut (), rows);
+            let rows = (deferred, &places.stored.retained, &context.write);
+            stage.forward(device, (), &mut pool, rows);
+            panel
         };
-        let ((embedded, (blocks, slots)), ()) = body;
-        let Named(Backbone { embedding, body }) = &model.stage.inner;
-        let launch = embedding::Launch {
-            ids: call.tokens,
-            count: live,
-            output: &mut *embedded,
-        };
-        crate::Op::forward(&embedding.0, &mut *device, launch);
-        let norm = NoFinalNorm;
-        run_layers::<Z, P, T, DEPTH, _, _, _, _, _, _, _, _>(
-            device,
-            call,
-            live,
-            embedded,
-            blocks,
-            slots,
-            &body.layers.0,
-            &norm,
-        )
-    }
-}
-
-/// Run Qwen3's final PP slice from the prior stage's full row-major BF16 activations.
-impl<
-    'm,
-    'i,
-    'a,
-    's,
-    'b,
-    Z,
-    P,
-    T,
-    const TOTAL: usize,
-    const START: usize,
-    const DEPTH: usize,
-    H,
-    const E: usize,
-    const C: usize,
-    const L: usize,
-    OL,
-    DF,
-    Env,
->
-    Module<
-        &'i mut launch::Input<'a, Z>,
-        Env,
-        launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
-    > for Decoder<&'m qwen3::stages::LastLaunch<Z, P, TOTAL, START, DEPTH>>
-where
-    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Hbm> = RmsNorm<H, E, Chip>>
-        + Decode
-        + qwen3::Front
-        + 'static,
-    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
-    P: Form,
-    T: States,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>> + Cut<Z, T, Landed = OL, First = DF>,
-    OutputProjection<P, Z>: for<'x> Module<Begin<()>, (), &'x mut (), Output = OL>,
-    DownProjection<P, Z>: for<'x> Module<Begin<Begin<()>>, (), &'x mut (), Output = DF>
-        + for<'d, 'g> Module<&'g mut DF, (), &'d mut (), Output = ()>,
-{
-    type Output = Loops<'a, Z>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        body: launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
-        input: &'i mut launch::Input<'a, Z>,
-    ) -> Self::Output {
-        let model = self.0;
-        let live = Live::<(), Capacity<Z>>::read(&input.count);
-        let context = model
-            .rotary_emb
-            .forward(&mut *device, (), &mut (), (live, &mut input.cache));
-        let call = Call {
-            context: &context,
-            tokens: &input.tokens,
-        };
-        let ((_, (blocks, slots)), ()) = body;
-        let source = crate::tensor::memory::alias::<
-            bf16,
-            Chip,
-            m![{ Symbol<Capacity<Z>> }, { Symbol<Width<Z>> }],
-        >(&input.stage_activations, ..)
-        .expect("engine validates pipeline activation storage");
-        let embedded = crate::tensor::mapping::Relayout::<Blocked<Width<Z>, Capacity<Z>>>::default(
-        )
-        .forward(device, (), &mut (), &source);
-        let qwen3::stages::LastTree { body, .. } = &model.stage.inner;
-        let Then(Named(layers), norm) = body;
-        run_layers::<Z, P, T, DEPTH, _, _, _, _, _, _, _, _>(
-            device,
-            call,
-            live,
-            &embedded,
-            blocks,
-            slots,
-            &layers.layers.0,
-            norm,
-        )
-    }
-}
-
-/// Expose the first PP slice's selected hidden rows as this launch's output.
-impl<'i, 'a, 's, 'b, Z, P, const TOTAL: usize, const DEPTH: usize, Env>
-    Module<
-        &'i mut launch::Input<'a, Z>,
-        Env,
-        launch::State<'s, Z, launch::Stack<'b, [launch::Layer; DEPTH]>, launch::Values<Z>>,
-    > for qwen3::stages::FirstLaunch<Z, P, TOTAL, DEPTH>
-where
-    Z: Geometry + Decode + qwen3::Front + 'static,
-    P: Form,
-    Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>>,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    for<'m> Decoder<&'m Self>: Module<
-            &'i mut launch::Input<'a, Z>,
-            Env,
-            launch::Body<'s, Z, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-            Output = Loops<'a, Z>,
-        >,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, rows): launch::State<
-            's,
-            Z,
-            launch::Stack<'b, [launch::Layer; DEPTH]>,
-            launch::Values<Z>,
-        >,
-        input: &'i mut launch::Input<'a, Z>,
-    ) {
-        let (hidden, selected) = Decoder(self).forward(device, env, body, input);
-        selected.hidden(device, &hidden, rows);
-    }
-}
-
-/// Expose the final PP slice's greedy tokens as this launch's output.
-impl<'i, 'a, 's, 'b, Z, P, const TOTAL: usize, const START: usize, const DEPTH: usize, Env>
-    Module<
-        &'i mut launch::Input<'a, Z>,
-        Env,
-        launch::State<'s, Z, launch::Stack<'b, [launch::Layer; DEPTH]>, launch::Tokens<Z>>,
-    > for qwen3::stages::LastLaunch<Z, P, TOTAL, START, DEPTH>
-where
-    Z: Geometry + Decode + qwen3::Front + 'static,
-    P: Form,
-    Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>>,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    for<'m> Decoder<&'m Self>: Module<
-            &'i mut launch::Input<'a, Z>,
-            Env,
-            launch::Body<'s, Z, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-            Output = Loops<'a, Z>,
-        >,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, tokens): launch::State<
-            's,
-            Z,
-            launch::Stack<'b, [launch::Layer; DEPTH]>,
-            launch::Tokens<Z>,
-        >,
-        input: &'i mut launch::Input<'a, Z>,
-    ) {
-        let (hidden, selected) = Decoder(self).forward(device, env, body, input);
-        self.stage
-            .inner
-            .lm_head
-            .read_tokens(device, &hidden, selected, tokens);
-    }
-}
-
-/// Expose the final PP slice's vocabulary logits for host-side sampling.
-impl<'i, 'a, 's, 'b, Z, P, const TOTAL: usize, const START: usize, const DEPTH: usize, Env>
-    Module<
-        &'i mut launch::Input<'a, Z>,
-        Env,
-        launch::State<'s, Z, launch::Stack<'b, [launch::Layer; DEPTH]>, launch::Logits<Z>>,
-    > for qwen3::stages::LastLaunch<Z, P, TOTAL, START, DEPTH>
-where
-    Z: Geometry + Decode + qwen3::Front + 'static,
-    P: Form,
-    Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>>,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    for<'m> Decoder<&'m Self>: Module<
-            &'i mut launch::Input<'a, Z>,
-            Env,
-            launch::Body<'s, Z, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-            Output = Loops<'a, Z>,
-        >,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, logits): launch::State<
-            's,
-            Z,
-            launch::Stack<'b, [launch::Layer; DEPTH]>,
-            launch::Logits<Z>,
-        >,
-        input: &'i mut launch::Input<'a, Z>,
-    ) {
-        let (hidden, selected) = Decoder(self).forward(device, env, body, input);
-        self.stage
-            .inner
-            .lm_head
-            .read(device, &hidden, selected, logits);
-    }
-}
-
-/// Run a contiguous catalog layer view over token rows and return normalized hidden rows.
-fn run_layers<
-    'c,
-    'a,
-    'b,
-    's,
-    Z,
-    P,
-    T,
-    const DEPTH: usize,
-    H,
-    const E: usize,
-    const C: usize,
-    const L: usize,
-    OL,
-    DF,
-    Collection,
-    N,
->(
-    device: &mut Device,
-    call: Launched<'c, 'a, Z>,
-    live: Live<(), Capacity<Z>>,
-    embedded: &Rows<Z>,
-    blocks: &mut Blocks<KvHeads, Head>,
-    slots: &mut [launch::Layer<T>; DEPTH],
-    layers: &Collection,
-    norm: &N,
-) -> (Rows<Z>, &'a Selected<Capacity<Z>>)
-where
-    Z: Geometry<KvHeads = KvHeads, Head = Head, Hidden = H, Norm<H, Hbm> = RmsNorm<H, E, Chip>>
-        + Decode
-        + qwen3::Front
-        + 'static,
-    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
-    P: Form,
-    T: States,
-    swiglu::Down<Intermediate<Z>>: AxisName,
-    Collection: LayerAt<Catalog<P, Z>, DEPTH>,
-    Catalog<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
-    OutputProjection<P, Z>: for<'x> Module<Begin<()>, (), &'x mut (), Output = OL>,
-    DownProjection<P, Z>: for<'x> Module<Begin<Begin<()>>, (), &'x mut (), Output = DF>
-        + for<'d, 'g> Module<&'g mut DF, (), &'d mut (), Output = ()>,
-    N: Finalize<Z>,
-{
-    const { assert!(DEPTH > 0, "a decoder stage must own at least one layer") };
-    let spans = live.count::<Span>();
-    let range = blocks.tokens.len() / DEPTH;
-    let mut places = Places::new();
-    let first = LayerAt::layer(layers, 0);
-    let mut adapters = slots[0].1;
-    // Land every layer's output projection as late as its preceding layer permits.
-    let Sequential(Residual(_, attention, _), _) = &first;
-    let mut projecting = attention
-        .0
-        .output
-        .forward(&mut *device, (), &mut (), Begin(()));
-    let last = |span: usize| 1 - (spans - 1 - span).min(1);
-    for span in 0..spans {
-        let tile = live.tile::<Span>(span);
-        let tokenwise = Tokenwise(embedded, &first);
-        let state = (
-            &mut places.stored,
-            &mut adapters,
-            (&mut projecting, last(span)),
-        );
-        tokenwise.forward(&mut *device, call, state, tile);
-    }
-    let attend = |device: &mut Device,
-                  layer: &Catalog<P, Z>,
-                  mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
-                  places: &mut Places<Z>| {
-        let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
-        let Attention {
-            cache: stage,
-            attend,
-            ..
-        } = &attention.0;
-        let (_, down) = mlp.0.parts();
-        let context = &call.context.0;
-        let operands = (&context.write, &context.read);
-        let deferred = stage.forward(
-            &mut *device,
-            (),
-            &mut pool,
-            (&places.stored.retained, operands, live),
-        );
-        let history = Retained {
-            pool: pool.read(),
-            key: &places.stored.retained.0,
-            value: &places.stored.retained.1,
-            read: &stage.read,
-        };
-        let rows = (&places.stored.queries, &history, &context.read);
-        let mut panel = down.forward(&mut *device, (), &mut (), Begin(Begin(())));
-        let boundary = (down, &mut panel);
-        let rows = (rows.0, rows.1, rows.2, boundary, &mut places.attended.0);
-        attend.forward(&mut *device, (), &mut (), rows);
-        stage.forward(
-            device,
-            (),
-            &mut pool,
-            (deferred, &places.stored.retained, &context.write),
-        );
-        panel
-    };
-    for index in 0..DEPTH - 1 {
-        let (layer, next) = (
-            LayerAt::layer(layers, index),
-            LayerAt::layer(layers, index + 1),
-        );
-        let pool = cache::Layer {
-            blocks: &mut *blocks,
-            entry: index * range,
-        };
-        let panel = attend(&mut *device, &layer, pool, &mut places);
-        let (mut adapters, mut following) = (slots[index].1, slots[index + 1].1);
+        let mut places = Places::new();
+        let first = layers.layer(0);
+        let mut adapters = slots[0].1;
+        // Every layer's output projection lands in one place, during the last tile's last period
+        // of the layer before, once that layer's own has been read there.
+        let Sequential(Residual(_, attention, _), _) = &first;
+        let mut projecting = attention
+            .0
+            .output
+            .forward(&mut *device, (), &mut (), Begin(()));
+        // Of the launch's tiles, the last lands what each layer's attention reads once all stored.
+        let last = |span: usize| 1 - (spans - 1 - span).min(1);
         for span in 0..spans {
             let tile = live.tile::<Span>(span);
-            let tokenwise = Tokenwise(&layer, &next);
-            let output = (tile.with(&places.attended), &mut projecting);
-            let ahead = (&panel, last(span));
-            let state = (&mut places.stored, (&mut adapters, &mut following), ahead);
-            tokenwise.forward(&mut *device, call, state, output);
+            let tokenwise = Tokenwise(&*embedded, &first);
+            let state = (
+                &mut places.stored,
+                &mut adapters,
+                (&mut projecting, last(span)),
+            );
+            tokenwise.forward(&mut *device, call, state, tile);
         }
+        for index in 0..DEPTH - 1 {
+            let (layer, next) = (layers.layer(index), layers.layer(index + 1));
+            let pool = cache::Layer {
+                blocks: &mut **blocks,
+                entry: index * range,
+            };
+            let panel = attend(&mut *device, &layer, pool, &mut places);
+            let (mut adapters, mut following) = (slots[index].1, slots[index + 1].1);
+            // In place, so the loop carries one state: a tile overwrites only its own rows, read
+            // just before, and the attention has read every store.
+            for span in 0..spans {
+                let tile = live.tile::<Span>(span);
+                let tokenwise = Tokenwise(&layer, &next);
+                let output = (tile.with(&places.attended), &mut projecting);
+                let ahead = (&panel, last(span));
+                let state = (&mut places.stored, (&mut adapters, &mut following), ahead);
+                tokenwise.forward(&mut *device, call, state, output);
+            }
+        }
+        let final_layer = layers.layer(DEPTH - 1);
+        let pool = cache::Layer {
+            blocks: &mut **blocks,
+            entry: (DEPTH - 1) * range,
+        };
+        let panel = attend(&mut *device, &final_layer, pool, &mut places);
+        let mut adapters = slots[DEPTH - 1].1;
+        let mut head: Rows<Z> = HbmTensor::new();
+        for span in 0..spans {
+            let tile = live.tile::<Span>(span);
+            let input = tile.with(&places.stored.rows);
+            let output = (tile.with(&places.attended), &mut projecting);
+            let tokenwise = Tokenwise(&final_layer, norm);
+            let state = (&mut adapters, &panel);
+            let rows = tokenwise.forward(&mut *device, call, state, (output, input));
+            head.spill(&mut *device, rows.value(), tile);
+        }
+        (head, call.context.1)
     }
-    let final_layer = LayerAt::layer(layers, DEPTH - 1);
-    let pool = cache::Layer {
-        blocks: &mut *blocks,
-        entry: (DEPTH - 1) * range,
-    };
-    let panel = attend(&mut *device, &final_layer, pool, &mut places);
-    let mut adapters = slots[DEPTH - 1].1;
-    let mut output_rows: Rows<Z> = HbmTensor::new();
-    for span in 0..spans {
-        let tile = live.tile::<Span>(span);
-        let input = tile.with(&places.stored.rows);
-        let output = (tile.with(&places.attended), &mut projecting);
-        let tokenwise = Tokenwise(&final_layer, norm);
-        let state = (&mut adapters, &panel);
-        let rows = tokenwise.forward(&mut *device, call, state, (output, input));
-        output_rows.spill(&mut *device, rows.value(), tile);
-    }
-    (output_rows, call.context.1)
 }
 
 /// The base model's loops over a launch of size `Z`: the head's rows and the rows it selects.
@@ -1394,29 +1016,6 @@ where
         let (body, tokens) = state;
         let (head, selected) = Decoder(&self.model).forward(&mut *device, env, body, input);
         self.lm_head.read(device, &head, selected, tokens);
-    }
-}
-
-/// A launch of the catalog's causal model: its base model's loops, then the selected rows' logits.
-impl<'i, 'a, 's, Z: Geometry + Decode + 'static, B, P: Form, L, Env>
-    Module<&'i mut launch::Input<'a, Z>, Env, launch::State<'s, Z, L, launch::Logits<Z>>>
-    for ForCausalLM<Z, launch::Over<Z, B, P>, qwen3::LogitsHead<Z, Hbm>, P>
-where
-    for<'m> Decoder<&'m launch::Over<Z, B, P>>:
-        Module<&'i mut launch::Input<'a, Z>, Env, launch::Body<'s, Z, L>, Output = Loops<'a, Z>>,
-{
-    type Output = ();
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: launch::State<'s, Z, L, launch::Logits<Z>>,
-        input: &'i mut launch::Input<'a, Z>,
-    ) {
-        let (body, logits) = state;
-        let (head, selected) = Decoder(&self.model).forward(&mut *device, env, body, input);
-        self.lm_head.read(device, &head, selected, logits);
     }
 }
 
