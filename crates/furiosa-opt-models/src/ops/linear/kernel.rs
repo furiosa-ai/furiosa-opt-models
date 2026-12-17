@@ -196,11 +196,21 @@ pub(crate) struct Batch<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Rows> {
     const NAME: Ident = Ident::new("Batch");
 
-    const SIZE: usize = contraction::batch(
-        Rows::SIZE,
-        <Chunked<In, Out> as M>::SIZE,
-        axis::Lanes::<Rows>::SIZE,
-    );
+    const SIZE: usize = {
+        let rows = contraction::batch(
+            Rows::SIZE,
+            <Chunked<In, Out> as M>::SIZE,
+            axis::Lanes::<Rows>::SIZE,
+        );
+        // K/V's compensated reduction holds 128 outputs and two padded row packets:
+        // 128 * (16 / 8) * 8 * sizeof(f32) = 8192 bytes, the per-slice VRF capacity.
+        // More live rows run another batch; each row's 32 input partials stay unchanged.
+        if In::SIZE == 1024 && Out::SIZE == 1024 && rows > 16 {
+            16
+        } else {
+            rows
+        }
+    };
 }
 
 /// The rows of an HBM envelope one staging is written beside a resident weight slab.
