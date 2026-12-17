@@ -311,3 +311,94 @@ def test_verify_greedy_threads_cache_and_checks_ratio(tmp_path: Path) -> None:
     assert loads == 1
     cache.verify("m", [10, 11], [1, 1], revision="r", load_reference=load_ref, use_cache=True)
     assert loads == 1
+
+
+@pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
+def test_native_block_fp8_keeps_activation_codes_and_fp32_scales(scale_name: str) -> None:
+    """A group midpoint uses E4M3 code224 and scales multiply each FP64 block sum once."""
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    class Source(NamedTuple):
+        value: torch.Tensor
+
+        def get_tensor(self, name: str) -> torch.Tensor:
+            return self.value
+
+    model = PreTrainedModel(PretrainedConfig())
+    model.linear = torch.nn.Linear(512, 256, bias=False, dtype=torch.bfloat16)
+    table = torch.tensor([1.0, -0.5, 0.25, -2.0, 3.0, -4.0, 6.0, -8.0])
+    indices = (torch.arange(256)[:, None] * 3 + torch.arange(512)[None, :]) % len(table)
+    codes = table[indices].to(torch.float8_e4m3fn)
+    scales = torch.tensor([[0.017, 0.21, 0.125, 0.3], [0.13, 0.019, 0.2, 0.0625]])
+    state: dict[str, torch.Tensor] = {}
+    Reference.load_parameter(
+        model,
+        state,
+        {"linear.weight": Source(codes), f"linear.{scale_name}": Source(scales)},
+        "linear.weight",
+        "linear.weight",
+    )
+    model.load_state_dict(state, strict=True, assign=True)
+    assert model.linear.weight.dtype == torch.float8_e4m3fn
+    assert torch.equal(model.linear.weight_scale, scales)
+    block_codes = torch.tensor([448.0, 224.0, -112.0, 56.0, -28.0, 14.0, -7.0, 3.5]).repeat(16)
+    activation_scales = torch.tensor([1.0, 0.25, 2.0, 0.0625])
+    values = block_codes.expand(4, -1).clone()
+    values[:, 1] = 232.0  # An E4M3 tie rounds to224; the group maximum remains448.
+    values = (values * activation_scales[:, None]).flatten().bfloat16()
+    inputs = torch.stack((values, -values, torch.zeros_like(values)))
+    actual = model.linear(inputs)
+    # The explicit224 codes above are independent of the implementation's quantizer.
+    products = torch.einsum(
+        "gk,ogk->go", block_codes.double().expand(4, -1), codes.double().reshape(256, 4, 128)
+    )
+    expected = (
+        (
+            (products * activation_scales.double()[:, None])
+            * scales.double().repeat_interleave(128, 0).T
+        )
+        .sum(0)
+        .bfloat16()
+    )
+    expected = torch.stack((expected, -expected, torch.zeros_like(expected)))
+    assert torch.equal(actual, expected)
+    assert actual.dtype == torch.bfloat16
+    assert torch.isfinite(actual).all()
+    dequantized = (
+        codes.float() * scales.repeat_interleave(128, 0).repeat_interleave(128, 1)
+    ).bfloat16()
+    assert not torch.equal(torch.nn.functional.linear(inputs, dequantized), expected)
+
+
+def test_qwen3_rotary_rounds_products_and_sum_once_without_global_patch() -> None:
+    """The model-local oracle preserves the served FP32 product sum and other HF models."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention
+
+    original = Qwen3Attention.forward.__globals__["apply_rotary_pos_emb"]
+    model = Qwen3ForCausalLM(
+        Qwen3Config(
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            head_dim=8,
+            vocab_size=16,
+        )
+    )
+    Reference.qwen3_norms(model)
+    rotary = model.model.layers[0].self_attn.forward.__func__.__globals__["apply_rotary_pos_emb"]
+    query = (torch.arange(1, 17).reshape(1, 1, 2, 8).float() / 7).bfloat16()
+    cosine = torch.tensor([0.7, 0.4, 0.9, 0.1, 0.3, 0.8, 0.2, 0.6]).expand(1, 2, -1).bfloat16()
+    sine = 1 - cosine
+    actual, key = rotary(query, -query, cosine, sine)
+    first, second = query.double().chunk(2, -1)
+    rotated = torch.cat((-second, first), -1)
+    expected = (
+        query.double() * cosine[:, None].double() + rotated * sine[:, None].double()
+    ).bfloat16()
+    assert torch.equal(actual, expected)
+    assert torch.equal(key, -expected)
+    assert not torch.equal(original(query, -query, cosine, sine)[0], expected)
+    assert Qwen3Attention.forward.__globals__["apply_rotary_pos_emb"] is original

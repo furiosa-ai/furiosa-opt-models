@@ -267,6 +267,45 @@ class Reference:
         return Linear()
 
     @staticmethod
+    def fp8_block_linear(
+        weight: torch.Tensor, weight_scale: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.nn.Module:
+        """Native 128-by-128 FP8 blocks, including their dynamic activation quantization."""
+        import torch
+        from typing_extensions import override
+
+        group = 128
+        outputs, inputs = weight.shape
+        assert weight_scale.shape == (outputs // group, inputs // group)
+        assert outputs % group == inputs % (2 * group) == 0
+
+        class Linear(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("weight", weight)
+                self.register_buffer("weight_scale", weight_scale.float())
+                self.register_buffer("bias", bias)
+
+            @override
+            def forward(self, value: torch.Tensor) -> torch.Tensor:
+                blocks = value.float().reshape(-1, inputs // group, group)
+                scale = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-10) * (1.0 / 448.0)
+                codes = (blocks / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+                weights = self.get_buffer("weight").float().reshape(outputs, inputs // group, group)
+                products = torch.einsum("mgk,ogk->mgo", codes, weights)
+                scales = self.get_buffer("weight_scale").repeat_interleave(group, 0).T
+                products = (products * scale) * scales
+                # The served kernel sums each input half before adding the two halves.
+                half = inputs // (2 * group)
+                result = products[:, :half].sum(1) + products[:, half:].sum(1)
+                stored_bias = getattr(self, "bias", None)
+                if stored_bias is not None and isinstance(stored_bias, torch.Tensor):
+                    result = result + stored_bias.float()
+                return result.to(value.dtype).reshape(*value.shape[:-1], outputs)
+
+        return Linear()
+
+    @staticmethod
     def fp8_weight(weight: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
         """Restore online E4M3 codes under FP32 maximum/448 scales and their reciprocals."""
         import torch
@@ -296,14 +335,53 @@ class Reference:
 
         return RmsNorm()
 
+    @staticmethod
+    def qwen3_rotary(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 coefficients, FP32 products and addition, then one BF16 output round."""
+        cosine, sine = (
+            cosine.unsqueeze(unsqueeze_dim).float(),
+            sine.unsqueeze(unsqueeze_dim).float(),
+        )
+
+        def rotate(value: torch.Tensor) -> torch.Tensor:
+            wide = value.float()
+            first, second = wide.chunk(2, -1)
+            from torch import cat
+
+            return (wide * cosine + cat((-second, first), -1) * sine).to(value.dtype)
+
+        return rotate(query), rotate(key)
+
     @classmethod
     def qwen3_norms(cls, model: PreTrainedModel) -> None:
-        """Use the served Qwen3 norm contract instead of Torch's extra BF16 round before gain."""
-        from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+        """Use the served Qwen3 norm and rotary rounding contracts on this model only."""
+        from types import FunctionType, MethodType
+
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3Attention, Qwen3RMSNorm
 
         for name, module in list(model.named_modules()):
             if isinstance(module, Qwen3RMSNorm):
                 model.set_submodule(name, cls.rms_norm(module.weight, module.variance_epsilon))
+            elif isinstance(module, Qwen3Attention):
+                original = module.forward.__func__
+                # Bind a model-local forward. Changing Transformers' module globals would
+                # alter another reference evaluated concurrently in the same process.
+                namespace = dict(original.__globals__, apply_rotary_pos_emb=cls.qwen3_rotary)
+                forward = FunctionType(
+                    original.__code__,
+                    namespace,
+                    original.__name__,
+                    original.__defaults__,
+                    original.__closure__,
+                )
+                forward.__kwdefaults__ = original.__kwdefaults__
+                module.forward = MethodType(forward, module)
 
     @staticmethod
     def cached_logits(
@@ -428,6 +506,14 @@ class Reference:
                 state[name] = value
                 state[module + ".input_scale"] = input_scale
                 state[module + ".weight_scale"] = scale
+                return
+            if scale.dim() == 2 and tuple(count * 128 for count in scale.shape) == value.shape:
+                module = name.removesuffix(".weight")
+                bias = getattr(model.get_submodule(module), "bias", None)
+                assert bias is None or isinstance(bias, torch.Tensor)
+                model.set_submodule(module, cls.fp8_block_linear(value, scale, bias))
+                state[name] = value
+                state[module + ".weight_scale"] = scale.float()
                 return
             if scale.dim() == value.dim():
                 # Each scale covers an equal block of the weight's rows and columns.
