@@ -691,8 +691,32 @@ pub(super) fn forward_scheduled_batch(
     } else {
         RowSelection::ChunkFinal
     };
-    let chunks = ScheduledCall::partition(&scheduled, selection, limits.rows, limits.prompt_slots)
-        .map_err(|error| planning_error(py, error))?;
+    let sequence_blocks = sequences
+        .iter()
+        .map(|sequence| sequence.cache_blocks.as_slice())
+        .collect::<Vec<_>>();
+    let block_sizes = limits
+        .cache
+        .groups
+        .iter()
+        .map(|group| {
+            limits
+                .cache
+                .pools
+                .get(group.pool)
+                .map(|pool| pool.block)
+                .ok_or_else(|| PyValueError::new_err("cache group names no pool"))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let chunks = ScheduledCall::partition_cached(
+        &scheduled,
+        selection,
+        limits.rows,
+        limits.prompt_slots,
+        &sequence_blocks,
+        &block_sizes,
+    )
+    .map_err(|error| planning_error(py, error))?;
     let mut request_chunks = Vec::with_capacity(chunks.len());
     let mut source_chunks = Vec::with_capacity(chunks.len());
     let mut input_ranges = Vec::with_capacity(chunks.len());

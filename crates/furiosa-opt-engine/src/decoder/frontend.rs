@@ -69,6 +69,69 @@ pub struct ScheduledChunk {
     pub call: ScheduledCall,
 }
 
+#[derive(Default)]
+struct CacheAccesses {
+    read: HashSet<(usize, u32)>,
+    written: HashSet<(usize, u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct CacheLayout<'a> {
+    sequences: &'a [&'a [Vec<u32>]],
+    block_sizes: &'a [usize],
+}
+
+impl CacheLayout<'_> {
+    fn accesses(&self, rows: &[ScheduledRow]) -> Result<CacheAccesses, PlanningError> {
+        let blocks =
+            self.sequences
+                .get(rows[0].sequence_index)
+                .ok_or(PlanningError::ScheduledRows(
+                    "sequence cache table is missing",
+                ))?;
+        if blocks.len() != self.block_sizes.len() || self.block_sizes.contains(&0) {
+            return Err(PlanningError::ScheduledRows(
+                "cache group geometry is invalid",
+            ));
+        }
+        let cached = rows[0].position;
+        let end = rows
+            .last()
+            .unwrap()
+            .position
+            .checked_add(1)
+            .ok_or(PlanningError::ScheduledRows("sequence position overflows"))?;
+        let mut access = CacheAccesses::default();
+        for (group, (ids, &block)) in blocks.iter().zip(self.block_sizes).enumerate() {
+            if ids.len() < end.div_ceil(block) {
+                return Err(PlanningError::ScheduledRows(
+                    "sequence cache table is too short",
+                ));
+            }
+            access
+                .read
+                .extend(ids[..cached.div_ceil(block)].iter().map(|&id| (group, id)));
+            access.written.extend(
+                ids[cached / block..end.div_ceil(block)]
+                    .iter()
+                    .map(|&id| (group, id)),
+            );
+        }
+        Ok(access)
+    }
+}
+
+impl CacheAccesses {
+    fn conflicts(&self, other: &Self) -> bool {
+        !self.read.is_disjoint(&other.written) || !self.written.is_disjoint(&other.read)
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.read.extend(other.read);
+        self.written.extend(other.written);
+    }
+}
+
 /// Validate a frontend's flat token count and sequence framing before execution.
 pub fn validate_framing(
     token_count: usize,
@@ -171,6 +234,42 @@ impl ScheduledCall {
         row_limit: usize,
         prompt_slots: Option<usize>,
     ) -> Result<Vec<ScheduledChunk>, PlanningError> {
+        Self::partition_on(rows, selection, row_limit, prompt_slots, None)
+    }
+
+    /// Partition scheduled cache-backed rows without treating another request's fresh blocks as
+    /// committed history in the same launch. Preserve request order across dependent calls.
+    ///
+    /// `sequences` holds each sequence's physical block lists, one per cache group; `block_sizes`
+    /// gives tokens per block in the same group order. Shared blocks are conservatively separated
+    /// whenever one request writes and another reads them, including partial-block accesses.
+    pub fn partition_cached(
+        rows: &[ScheduledRow],
+        selection: RowSelection,
+        row_limit: usize,
+        prompt_slots: Option<usize>,
+        sequences: &[&[Vec<u32>]],
+        block_sizes: &[usize],
+    ) -> Result<Vec<ScheduledChunk>, PlanningError> {
+        Self::partition_on(
+            rows,
+            selection,
+            row_limit,
+            prompt_slots,
+            Some(CacheLayout {
+                sequences,
+                block_sizes,
+            }),
+        )
+    }
+
+    fn partition_on(
+        rows: &[ScheduledRow],
+        selection: RowSelection,
+        row_limit: usize,
+        prompt_slots: Option<usize>,
+        cache: Option<CacheLayout<'_>>,
+    ) -> Result<Vec<ScheduledChunk>, PlanningError> {
         validate_scheduled_rows(rows)?;
         if row_limit == 0 {
             return if rows.is_empty() {
@@ -185,6 +284,7 @@ impl ScheduledCall {
             let limit = start.saturating_add(row_limit).min(rows.len());
             let mut end = start;
             let mut used_slots = 0;
+            let mut access = CacheAccesses::default();
             while end < limit {
                 let sequence_index = rows[end].sequence_index;
                 let run_end = rows[end..limit]
@@ -198,6 +298,15 @@ impl ScheduledCall {
                         end += 1;
                     }
                     break;
+                }
+                let added = cache
+                    .map(|cache| cache.accesses(&rows[end..run_end]))
+                    .transpose()?;
+                if let Some(added) = added {
+                    if end > start && access.conflicts(&added) {
+                        break;
+                    }
+                    access.extend(added);
                 }
                 if run_len > 1 {
                     used_slots += 1;
@@ -369,6 +478,85 @@ mod tests {
         assert_eq!(call.requests[1].source_index, 4);
         assert_eq!(call.requests[1].source_rows, 3..4);
         assert_eq!(call.kept_rows, [1]);
+    }
+
+    #[test]
+    fn separates_fresh_shared_prefixes_and_keeps_committed_readers_batched() {
+        // Reset/cleared-cache scoring: one full prompt writes the prefix the other three reuse.
+        let spans = [(0, 128), (112, 16), (112, 18), (112, 17)];
+        let rows = spans
+            .iter()
+            .enumerate()
+            .flat_map(|(sequence, &(cached, count))| {
+                (0..count).map(move |offset| {
+                    row(sequence, cached + offset, offset + 1 == count, 0, offset)
+                })
+            })
+            .collect::<Vec<_>>();
+        let shared = (142..149).collect::<Vec<_>>();
+        let tables = [
+            vec![(142..150).collect()],
+            vec![[shared.clone(), vec![150]].concat()],
+            vec![[shared.clone(), vec![151, 152]].concat()],
+            vec![[shared, vec![153, 154]].concat()],
+        ];
+        let sequences = tables.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let partition = |rows: &[ScheduledRow]| {
+            ScheduledCall::partition_cached(
+                rows,
+                RowSelection::ChunkFinal,
+                512,
+                Some(4),
+                &sequences,
+                &[16],
+            )
+            .unwrap()
+        };
+        let chunks = partition(&rows);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.input_rows.clone())
+                .collect::<Vec<_>>(),
+            [0..128, 128..179]
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .flat_map(|chunk| chunk
+                    .call
+                    .kept_rows
+                    .iter()
+                    .map(|row| chunk.input_rows.start + *row))
+                .collect::<Vec<_>>(),
+            [127, 143, 161, 178]
+        );
+        assert_eq!(
+            chunks[1]
+                .call
+                .requests
+                .iter()
+                .map(|request| request.cached)
+                .collect::<Vec<_>>(),
+            [112, 112, 112]
+        );
+        let readers = partition(&rows[128..]);
+        assert_eq!(readers.len(), 1);
+
+        // A reader must also finish before a later request overwrites its committed prefix.
+        let reversed = rows[128..144]
+            .iter()
+            .chain(&rows[..128])
+            .copied()
+            .collect::<Vec<_>>();
+        let reversed = partition(&reversed);
+        assert_eq!(
+            reversed
+                .iter()
+                .map(|chunk| chunk.input_rows.clone())
+                .collect::<Vec<_>>(),
+            [0..16, 16..144]
+        );
     }
 
     #[test]
