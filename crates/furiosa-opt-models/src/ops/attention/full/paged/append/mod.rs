@@ -1897,7 +1897,9 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::super::chunks::{self, Words};
+    use super::super::{Waves, Work};
     use super::*;
+    use crate::ops::attention::Heads;
     use crate::tensor::axis::Rows;
     use crate::tensor::cache::{Blocks, Layer};
     use crate::tensor::live::tests::count;
@@ -1976,6 +1978,49 @@ mod tests {
         );
     }
 
+    #[device(chip = 1)]
+    fn attend_cached<G: AxisName>(
+        device: &mut Device,
+        chunk: &Chunk<G>,
+        work: &Work<Sequences, KvHeads, G, Head, Waves<8>, Windows>,
+        blocks: &mut Blocks<KvHeads, Head>,
+        output: &mut Output<G>,
+    ) {
+        // SAFETY: the fixture uses the same contiguous query rows as attend_chunk.
+        let query = unsafe {
+            chunk
+                .query
+                .view()
+                .reshape::<Chip, m![FixtureRows, KvHeads, G, Head]>()
+                .alias()
+        };
+        let context = work.read::<FixtureRows>();
+        let attention = Attention {
+            heads: PhantomData::<(KvHeads, G, Head)>,
+            scale: 0.08837890625f32,
+        };
+        let heads: Heads<FixtureRows, KvHeads, G, Head> = query.to_dm(&mut device.tdma);
+        let query = context.items().with(heads);
+        let attended = Module::forward(
+            &attention,
+            &mut *device,
+            (),
+            &mut (),
+            (
+                &query,
+                Layer {
+                    blocks: &*blocks,
+                    entry: 0,
+                },
+                &context,
+            ),
+        );
+        attended
+            .value()
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+    }
+
     fn kv(k: usize, head: usize) -> f32 {
         ((k * 3 + head * 5) % 29) as f32 / 32.0 - 0.4375
     }
@@ -2001,6 +2046,15 @@ mod tests {
         context: &mut Device,
         (q, h, gain): (usize, usize, f32),
         (past, nan): (Option<f32>, Option<usize>),
+    ) -> Vec<bf16> {
+        attend_mode::<G>(context, (q, h, gain), (past, nan), false).await
+    }
+
+    async fn attend_mode<G: AxisName>(
+        context: &mut Device,
+        (q, h, gain): (usize, usize, f32),
+        (past, nan): (Option<f32>, Option<usize>),
+        cached: bool,
     ) -> Vec<bf16> {
         let scratch = |row: usize, own: f32, next: f32| {
             bf16::from_f32(if row < q { own } else { past.unwrap_or(next) })
@@ -2120,17 +2174,140 @@ mod tests {
             lanes,
             slots,
         };
-        launch(
-            attend_chunk,
-            (&mut *context, &chunk, &mut allocation, &mut output),
-        )
-        .await
-        .expect("device launch");
+        if cached {
+            // The same logical K/V prefix is already in the pool. Each item sees 0..=h+j,
+            // so its query, values, and causal mask are identical to the fresh chunk's.
+            let segments: Vec<_> = (0..q)
+                .map(|row| {
+                    [row, 1, h + row, 0, (h + row + 1).div_ceil(16)]
+                        .map(|field| i32::try_from(field).unwrap())
+                })
+                .collect();
+            let used = (q + h).div_ceil(16);
+            let ids: Vec<_> = (0..used.next_multiple_of(16))
+                .map(|block| i32::try_from(physical(block.min(used - 1))).unwrap())
+                .collect();
+            let reads = Work::<Sequences, KvHeads, G, Head, Waves<8>, Windows>::sequential::<
+                FixtureRows,
+            >(&segments, &ids, super::super::Tiling::Fixed)
+            .unwrap();
+            let mut buffers = super::super::gqa::items::tests::place(
+                context,
+                reads.iter().map(|(read, words)| (&read[..], *words)),
+            )
+            .await;
+            let masks = chunks::Masks::<Windows>::new(context).await.unwrap();
+            let work =
+                Work::bind(|| Ok(buffers.next().expect("one buffer per array")), &masks).unwrap();
+            launch(
+                attend_cached,
+                (&mut *context, &chunk, &work, &mut allocation, &mut output),
+            )
+            .await
+            .expect("cached device launch");
+        } else {
+            launch(
+                attend_chunk,
+                (&mut *context, &chunk, &mut allocation, &mut output),
+            )
+            .await
+            .expect("fresh device launch");
+        }
         output
             .to_host::<m![FixtureRows, KvHeads, G, Head]>(&mut context.pdma)
             .await
             .expect("host transfer")
             .into_vec()
+    }
+
+    /// A direct attention experiment with identical BF16 Q/K/V and F32 scale. Report each row
+    /// before applying the existing attention fixture's 0.004 absolute-error bound.
+    #[tokio::test(flavor = "current_thread")]
+    async fn diagnoses_prefill_and_cached_normalization_with_same_inputs() {
+        let _lease = DEVICE.lock().await;
+        let mut context = crate::tests::open(attend_chunk.topology());
+        normalization_errors::<Pairs>(&mut context).await;
+        normalization_errors::<Groups>(&mut context).await;
+    }
+
+    async fn normalization_errors<G: AxisName>(context: &mut Device) {
+        let q = 33;
+        let width = 8 * G::SIZE * 128;
+        for gain in [1.0, 32.0] {
+            let fresh = attend_mode::<G>(context, (q, 0, gain), (None, None), false).await;
+            let cached = attend_mode::<G>(context, (q, 0, gain), (None, None), true).await;
+            let mut expected = Vec::with_capacity(q * width);
+            let mut rows = Vec::new();
+            let mut largest = 0.0f32;
+            for row in 0..q {
+                for head in 0..8 {
+                    for group in 0..G::SIZE {
+                        let query = bf16::from_f32(gain * query_value(row, head, group)).to_f32();
+                        let scores: Vec<_> = (0..=row)
+                            .map(|key| query * kv(key, head) * 128.0 * 0.08837890625f32)
+                            .collect();
+                        let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        let weights: Vec<_> =
+                            scores.iter().map(|score| (score - maximum).exp()).collect();
+                        let mass: f32 = weights.iter().sum();
+                        for channel in 0..128 {
+                            let weighted: f32 = weights
+                                .iter()
+                                .enumerate()
+                                .map(|(key, weight)| {
+                                    weight
+                                        * bf16::from_f32(value(key, head) * scale(channel)).to_f32()
+                                })
+                                .sum();
+                            expected.push(weighted / mass);
+                        }
+                    }
+                }
+                let start = row * width;
+                let mut maxima = [0.0f32; 3];
+                let mut squares = [0.0f64; 2];
+                for at in start..start + width {
+                    let (fresh, cached) = (fresh[at].to_f32(), cached[at].to_f32());
+                    assert!(
+                        fresh.is_finite() && cached.is_finite(),
+                        "row {row}, at {at}"
+                    );
+                    let errors = [(fresh - expected[at]).abs(), (cached - expected[at]).abs()];
+                    for path in 0..2 {
+                        maxima[path] = maxima[path].max(errors[path]);
+                        squares[path] += f64::from(errors[path]).powi(2);
+                    }
+                    maxima[2] = maxima[2].max((fresh - cached).abs());
+                }
+                largest = largest.max(maxima[0]).max(maxima[1]);
+                let metrics = serde_json::json!({
+                    "row": row, "groups": G::SIZE, "gain": gain,
+                    "fresh_max_abs": maxima[0], "cached_max_abs": maxima[1],
+                    "path_max_abs": maxima[2],
+                    "fresh_rms": (squares[0] / width as f64).sqrt(),
+                    "cached_rms": (squares[1] / width as f64).sqrt(),
+                });
+                println!("attention normalization {metrics}");
+                rows.push(metrics);
+            }
+            if let Some(directory) = std::env::var_os("FURIOSA_OPT_ATTENTION_DIAGNOSTICS") {
+                let directory = std::path::PathBuf::from(directory);
+                std::fs::create_dir_all(&directory).unwrap();
+                let report = serde_json::json!({
+                    "shape": [q, 8, G::SIZE, 128], "gain": gain, "scale": 0.08837890625f32,
+                    "rows": rows, "expected_fp32": expected,
+                    "fresh": fresh[..q * width].iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+                    "cached": cached[..q * width].iter().map(|x| x.to_f32()).collect::<Vec<_>>(),
+                });
+                let path = directory.join(format!("normalization-g{}-gain{gain}.json", G::SIZE));
+                std::fs::write(path, serde_json::to_vec(&report).unwrap()).unwrap();
+            }
+            assert!(
+                largest <= 0.004,
+                "groups {} gain={gain} max_error={largest}",
+                G::SIZE
+            );
+        }
     }
 
     /// Scratch rows of NaN or infinities past live rows that end inside a 128-key panel give the
