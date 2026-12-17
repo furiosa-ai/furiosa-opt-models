@@ -6,11 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from ..work import Allocation, Dpe, Edge, Item, MemorySpace, Ve
+from . import schema as vs
 from .arms import for_static_trips
 from .liveness import RETURN_ORIGIN
 from .lower import lower_op, sram_alloc
 from .meta import CallerSpan, OriginKey, extract_origin, lookup_axis_size
-from .schema import RawBranch, RawFor, RawStatement, RawTensorOp, VisaOpKind
 from .tracker import LiveTracker
 
 __all__ = ["WalkState", "lookup_axis_size"]
@@ -46,50 +46,53 @@ class WalkState:
             it.macs if isinstance(it, Dpe) else (it.ops if isinstance(it, Ve) else it.bytes_count)
         )
 
-    def walk(self, stmts: tuple[RawStatement, ...]) -> None:
+    def walk(self, stmts: tuple[vs.RawStatement, ...]) -> None:
         """Walks VISA statements in order, emitting work items, edges, allocations, and lives."""
         rt_arms: dict[str, list[tuple[int, int]]] = {}
         for stmt in stmts:
             si, self.stmt_idx = self.stmt_idx, self.stmt_idx + 1
             origin, spans = extract_origin(stmt.metadata, self.fn_name, self.origin_map)
-            kind = stmt.kind
-            if (alias := kind.alias or kind.alias_mut) is not None:
-                if alias.src is not None:
-                    for tr in self.trackers:
-                        tr.use(alias.src, si, origin)
-                    if alias.var is not None:
+            match stmt.kind:
+                case vs.RawAlias(src=src, var=var):
+                    if src is not None:
                         for tr in self.trackers:
-                            tr.alias(alias.var, alias.src)
-                        if alias.src in self.producers:
-                            self.producers[alias.var] = self.producers[alias.src]
-            elif kind.decl is not None:
-                if (
-                    alloc := sram_alloc(origin, kind.decl.shape, kind.decl.element_type)
-                ) is not None:
-                    self.allocs.append(alloc)
-                if (var_id := kind.decl.var) is not None:
-                    self.producers[var_id] = origin
-                    if alloc is not None:
-                        for tr in self.trackers:
-                            tr.define(var_id, alloc, si)
-            elif kind.tensor_op is not None and len(kind.tensor_op) == 1:
-                self.walk_tensor_op(kind.tensor_op, origin, spans, si)
-            elif kind.scalar_from_tensor is not None:
-                for tr in self.trackers:
-                    tr.use(kind.scalar_from_tensor.tensor, si, origin)
-            elif kind.ret is not None:
-                for rv in kind.ret.values:
+                            tr.use(src, si, origin)
+                        if var is not None:
+                            for tr in self.trackers:
+                                tr.alias(var, src)
+                            if src in self.producers:
+                                self.producers[var] = self.producers[src]
+                case vs.RawDecl(shape=shape, element_type=elem_type, var=var_id):
+                    if (alloc := sram_alloc(origin, shape, elem_type)) is not None:
+                        self.allocs.append(alloc)
+                    if var_id is not None:
+                        self.producers[var_id] = origin
+                        if alloc is not None:
+                            for tr in self.trackers:
+                                tr.define(var_id, alloc, si)
+                case vs.RawTensorOpStmt(ops=ops):
+                    if len(ops) == 1:
+                        self.walk_tensor_op(ops, origin, spans, si)
+                case vs.RawScalarFromTensor(tensor=tensor):
                     for tr in self.trackers:
-                        tr.use(rv, si, RETURN_ORIGIN)
-            elif kind.for_loop is not None:
-                s_it = len(self.items)
-                self.walk_for(kind.for_loop, si)
-                if for_static_trips(kind.for_loop) is None and len(self.items) > s_it:
-                    origs = {x.origin for x in self.items[s_it:] if x.origin != self.fn_name}
-                    if len(origs) == 1:
-                        rt_arms.setdefault(next(iter(origs)), []).append((s_it, len(self.items)))
-            elif kind.branch is not None:
-                self.walk_branch(kind.branch)
+                        tr.use(tensor, si, origin)
+                case vs.RawReturn(values=values):
+                    for rv in values:
+                        for tr in self.trackers:
+                            tr.use(rv, si, RETURN_ORIGIN)
+                case vs.RawFor() as loop:
+                    s_it = len(self.items)
+                    self.walk_for(loop, si)
+                    if for_static_trips(loop) is None and len(self.items) > s_it:
+                        origs = {x.origin for x in self.items[s_it:] if x.origin != self.fn_name}
+                        if len(origs) == 1:
+                            rt_arms.setdefault(next(iter(origs)), []).append(
+                                (s_it, len(self.items))
+                            )
+                case vs.RawBranch() as branch:
+                    self.walk_branch(branch)
+                case vs.RawOtherStmt():
+                    pass
         drop: set[int] = set()
         for arms in rt_arms.values():
             if len(arms) > 1:
@@ -111,7 +114,7 @@ class WalkState:
             ]
 
     def walk_tensor_op(
-        self, op_wrap: dict[VisaOpKind | str, RawTensorOp],
+        self, op_wrap: dict[vs.VisaOpKind | str, vs.RawTensorOp],
         origin: str, spans: tuple[CallerSpan, ...], si: int,
     ) -> None:  # fmt: skip
         """Lowers one `TensorOp` statement and updates dataflow edges and SSA liveness."""
@@ -138,7 +141,7 @@ class WalkState:
                 tr.define(tmp_var, lowered.scratch, si)
                 tr.use(tmp_var, si, origin)
         out_v = op.output_var()
-        if op_tag is VisaOpKind.LOW_LEVEL_RESHAPE and op.input is not None and out_v is not None:
+        if op_tag is vs.VisaOpKind.LOW_LEVEL_RESHAPE and op.input is not None and out_v is not None:
             for tr in self.trackers:
                 tr.alias(out_v, op.input)
         elif (tgt := op.write_view_target()) is not None and out_v is not None:
@@ -150,7 +153,7 @@ class WalkState:
         if out_v is not None:
             self.producers[out_v] = origin
 
-    def walk_for(self, loop: RawFor, si: int) -> None:
+    def walk_for(self, loop: vs.RawFor, si: int) -> None:
         """Walks a VISA `For` loop, scaling static-trip bodies and extending loop-carried lives."""
         for phi in loop.phi_functions:
             if phi.rhs1 is not None:
@@ -182,11 +185,11 @@ class WalkState:
                 tr.use(phi.rhs2, end_inner, self.fn_name)
             tr.extend_loop(start_inner, end_inner, frozenset(handed_off))
 
-    def walk_branch(self, branch: RawBranch) -> None:
+    def walk_branch(self, branch: vs.RawBranch) -> None:
         """Walks mutually exclusive `Branch` arms, keeping both arms at disjoint indices."""
         start_idx = self.stmt_idx
 
-        def fork_arm(stmts: tuple[RawStatement, ...], arm_start: int) -> WalkState:
+        def fork_arm(stmts: tuple[vs.RawStatement, ...], arm_start: int) -> WalkState:
             arm = WalkState(
                 self.fn_name, self.chips, self.origin_map, producers=dict(self.producers),
                 live=self.live.clone(), trf_live=self.trf_live.clone(),

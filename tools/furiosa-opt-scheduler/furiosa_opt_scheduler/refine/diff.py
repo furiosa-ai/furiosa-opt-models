@@ -13,7 +13,7 @@ from ..ir.schedule import method as sm
 from ..ir.visa.ir import VisaIr
 from ..machine import Machine
 from ..result import Err, Ok, Result
-from ..structures.graph import reachable
+from ..structures.graph import reachability
 
 __all__ = [
     "BarrierExcess", "CodeOverflow", "DiffError", "HbmExcess",
@@ -196,8 +196,7 @@ def diff_stages(
                             )
 
         walk(sched.body)
-        edge_t = tuple(dict.fromkeys(edges))
-        reach = {src: reachable((src,), edge_t) for src in {s for s, _ in edge_t}}
+        reach = reachability(edges)
         return {oid: frozenset(e) for oid, e in engs.items()}, on_chip, reach
 
     if isinstance(lower, VisaIr):

@@ -17,9 +17,17 @@ from furiosa_opt_scheduler.ir.schedule import method as mt
 from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.schedule import unquote as em
 from furiosa_opt_scheduler.ir.trace import TraceError, TraceKind, parse_trace
+from furiosa_opt_scheduler.ir.visa import schema as vs
 from furiosa_opt_scheduler.ir.visa.ir import load_visa_ir
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.structures.graph import (
+    break_cycles,
+    longest_path,
+    reachability,
+    reachable,
+    toposort,
+)
 from furiosa_opt_scheduler.structures.interval import union_length
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -939,3 +947,53 @@ def test_stmt_algebra_op_tags_and_trace_union() -> None:
     assert isinstance(tr_res, Ok)
     assert len(tr_res.value.windows) == 1
     assert tr_res.value.windows[0].elapsed.microseconds == pytest.approx(100.0)
+
+
+def test_visa_statement_kind_discriminated_union_variants() -> None:
+    """`RawStatementKind` parses externally-tagged VISA statements into typed union variants."""
+    samples: tuple[tuple[dict[str, object], type[object]], ...] = (
+        ({"kind": {"Alias": {"var": 1, "src": 0}}}, vs.RawAlias),
+        ({"kind": {"AliasMut": {"var": 2, "src": 1}}}, vs.RawAlias),
+        ({"kind": {"Decl": {"var": 3, "element_type": "BFloat16"}}}, vs.RawDecl),
+        ({"kind": {"TensorOp": {"Dma": {"output": 4}}}}, vs.RawTensorOpStmt),
+        ({"kind": {"ScalarFromTensor": {"tensor": 4}}}, vs.RawScalarFromTensor),
+        ({"kind": {"Return": {"values": [4]}}}, vs.RawReturn),
+        ({"kind": {"For": {"count": 2, "inner": []}}}, vs.RawFor),
+        ({"kind": {"Branch": {"then_branch": [], "else_branch": []}}}, vs.RawBranch),
+        ({"kind": {"ScalarOp": {"op": "Add"}}}, vs.RawOtherStmt),
+        ({"kind": "Nop"}, vs.RawOtherStmt),
+    )
+    for payload, expected in samples:
+        stmt = vs.RawStatement.model_validate(payload)
+        assert isinstance(stmt.kind, expected)
+    alias_mut = vs.RawStatement.model_validate({"kind": {"AliasMut": {"var": 2, "src": 1}}})
+    assert isinstance(alias_mut.kind, vs.RawAlias) and alias_mut.kind.kind == "AliasMut"
+    other = vs.RawStatement.model_validate({"kind": {"ScalarLoad": {"var": 9}}})
+    assert isinstance(other.kind, vs.RawOtherStmt) and other.kind.tag == "ScalarLoad"
+
+
+def test_graph_rustworkx_deterministic_semantics() -> None:
+    """`structures.graph` preserves exact DFS back-edge removal, tie-breaking, and DAG DP."""
+    assert break_cycles([("a", "a"), ("a", "b"), ("a", "c"), ("b", "c"), ("c", "a")]) == (
+        ("a", "b"),
+        ("a", "c"),
+        ("b", "c"),
+    )
+    assert toposort(["c", "a", "b", "d"], [("a", "d"), ("c", "b")]) == ("c", "a", "b", "d")
+    assert toposort(["x", "y", "z"], [("y", "z"), ("z", "y")]) == ("x", "y", "z")
+    assert reachable(["a", "solo"], [("a", "b"), ("b", "c"), ("d", "e")]) == frozenset(
+        {"a", "b", "c", "solo"}
+    )
+    assert reachability([("a", "b"), ("b", "c"), ("d", "e")]) == {
+        "a": frozenset({"a", "b", "c"}),
+        "b": frozenset({"b", "c"}),
+        "d": frozenset({"d", "e"}),
+    }
+    weights = {"a": 2.5, "b": 3.0, "c": 1.5, "d": 4.0}
+    lp = longest_path(
+        ["a", "b", "c", "d"], [("a", "b"), ("b", "c"), ("a", "d")], lambda n: weights[n]
+    )
+    assert lp == pytest.approx(7.0)
+    neg = {"a": -2.0, "b": -5.0}
+    assert longest_path(["a", "b"], [("a", "b")], lambda n: neg[n]) == pytest.approx(-2.0)
+    assert longest_path([], [], lambda _: 1.0) == 0.0

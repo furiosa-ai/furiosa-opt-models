@@ -1,22 +1,22 @@
-"""Generic deterministic topological sort, reachability, and DAG longest path."""
+"""Generic deterministic topological sort, reachability, and DAG longest path via `rustworkx`."""
 
 from __future__ import annotations
 
-import heapq
-from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import TypeVar
 
-__all__ = ["break_cycles", "longest_path", "reachable", "toposort"]
+import rustworkx as rx
+from rustworkx.visit import DFSVisitor
+
+__all__ = ["break_cycles", "longest_path", "reachability", "reachable", "toposort"]
 
 T = TypeVar("T", bound=Hashable)
 
 
 def break_cycles(edges: Sequence[tuple[T, T]]) -> tuple[tuple[T, T], ...]:
     """Drops self-loops and DFS back-edges deterministically in input order to form a DAG."""
-    adj: dict[T, list[T]] = {}
     order: list[T] = []
-    seen_n: set[T] = set()
+    idx_of: dict[T, int] = {}
     dedup: list[tuple[T, T]] = []
     seen_e: set[tuple[T, T]] = set()
     for src, dst in edges:
@@ -24,33 +24,24 @@ def break_cycles(edges: Sequence[tuple[T, T]]) -> tuple[tuple[T, T], ...]:
             continue
         seen_e.add((src, dst))
         dedup.append((src, dst))
-        adj.setdefault(src, []).append(dst)
         for node in (src, dst):
-            if node not in seen_n:
-                seen_n.add(node)
+            if node not in idx_of:
+                idx_of[node] = len(order)
                 order.append(node)
-    state: dict[T, int] = {}
+    if not dedup:
+        return ()
+    graph: rx.PyDiGraph[T, None] = rx.PyDiGraph(multigraph=False)
+    graph.add_nodes_from(order)
+    # petgraph prepends outgoing edges; reversed insertion preserves forward neighbor order.
+    for src, dst in reversed(dedup):
+        graph.add_edge(idx_of[src], idx_of[dst], None)
     bad: set[tuple[T, T]] = set()
-    for root in order:
-        if root in state:
-            continue
-        stack: list[tuple[T, int]] = [(root, 0)]
-        state[root] = 1
-        while stack:
-            node, idx = stack[-1]
-            nbrs = adj.get(node, ())
-            if idx < len(nbrs):
-                stack[-1] = (node, idx + 1)
-                nxt = nbrs[idx]
-                st = state.get(nxt, 0)
-                if st == 0:
-                    state[nxt] = 1
-                    stack.append((nxt, 0))
-                elif st == 1:
-                    bad.add((node, nxt))
-            else:
-                state[node] = 2
-                stack.pop()
+
+    class BackEdgeVisitor(DFSVisitor[None]):
+        def back_edge(self, e: tuple[int, int, None]) -> None:
+            bad.add((order[e[0]], order[e[1]]))
+
+    rx.digraph_dfs_search(graph, None, BackEdgeVisitor())
     return tuple(e for e in dedup if e not in bad)
 
 
@@ -60,44 +51,65 @@ def toposort(nodes: Sequence[T], edges: Iterable[tuple[T, T]]) -> tuple[T, ...]:
     if len(unique) <= 1:
         return unique
     order_idx = {node: idx for idx, node in enumerate(unique)}
-    indeg: dict[T, int] = {node: 0 for node in unique}
-    adj: dict[T, list[T]] = {node: [] for node in unique}
-    seen_edges: set[tuple[T, T]] = set()
+    graph: rx.PyDiGraph[int, None] = rx.PyDiGraph(multigraph=False)
+    graph.add_nodes_from(range(len(unique)))
     for src, dst in edges:
-        if src in order_idx and dst in order_idx and src != dst and (src, dst) not in seen_edges:
-            seen_edges.add((src, dst))
-            adj[src].append(dst)
-            indeg[dst] += 1
+        if src in order_idx and dst in order_idx and src != dst:
+            graph.add_edge(order_idx[src], order_idx[dst], None)
 
-    ready = [idx for idx, node in enumerate(unique) if indeg[node] == 0]
-    ordered: list[T] = []
-    while ready:
-        cur = unique[heapq.heappop(ready)]
-        ordered.append(cur)
-        for nxt in adj[cur]:
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                heapq.heappush(ready, order_idx[nxt])
-    if len(ordered) < len(unique):
-        visited = set(ordered)
-        ordered.extend(node for node in unique if node not in visited)
-    return tuple(ordered)
+    width = len(str(len(unique) - 1))
+    ordered_idx = rx.lexicographical_topological_sort(graph, key=lambda i: f"{i:0{width}d}")
+    if len(ordered_idx) == len(unique):
+        return tuple(unique[i] for i in ordered_idx)
+    visited = set(ordered_idx)
+    return tuple(unique[i] for i in ordered_idx) + tuple(
+        node for idx, node in enumerate(unique) if idx not in visited
+    )
 
 
 def reachable(starts: Iterable[T], edges: Iterable[tuple[T, T]]) -> frozenset[T]:
     """Returns every node reachable from `starts` along directed `(source, target)` edges."""
-    adj: dict[T, list[T]] = {}
+    start_nodes = tuple(dict.fromkeys(starts))
+    if not start_nodes:
+        return frozenset()
+    graph: rx.PyDiGraph[T, None] = rx.PyDiGraph(multigraph=False)
+    idx_of: dict[T, int] = {}
+
+    def intern(node: T) -> int:
+        if (idx := idx_of.get(node)) is None:
+            idx = graph.add_node(node)
+            idx_of[node] = idx
+        return idx
+
+    start_idx = [intern(node) for node in start_nodes]
     for src, dst in edges:
-        adj.setdefault(src, []).append(dst)
-    visited: set[T] = set(starts)
-    frontier: deque[T] = deque(visited)
-    while frontier:
-        cur = frontier.popleft()
-        for nxt in adj.get(cur, ()):
-            if nxt not in visited:
-                visited.add(nxt)
-                frontier.append(nxt)
-    return frozenset(visited)
+        graph.add_edge(intern(src), intern(dst), None)
+    layers = rx.digraph_bfs_layers(graph, start_idx)
+    return frozenset(graph[idx] for layer in layers for idx in layer)
+
+
+def reachability(edges: Iterable[tuple[T, T]]) -> dict[T, frozenset[T]]:
+    """Returns `{source: reachable_set}` for every edge source over a single `PyDiGraph`."""
+    graph: rx.PyDiGraph[T, None] = rx.PyDiGraph(multigraph=False)
+    idx_of: dict[T, int] = {}
+    sources: list[T] = []
+    seen_src: set[T] = set()
+
+    def intern(node: T) -> int:
+        if (idx := idx_of.get(node)) is None:
+            idx = graph.add_node(node)
+            idx_of[node] = idx
+        return idx
+
+    for src, dst in edges:
+        if src not in seen_src:
+            seen_src.add(src)
+            sources.append(src)
+        graph.add_edge(intern(src), intern(dst), None)
+    return {
+        src: frozenset((src, *(graph[idx] for idx in rx.descendants(graph, idx_of[src]))))
+        for src in sources
+    }
 
 
 def longest_path(
@@ -109,15 +121,33 @@ def longest_path(
     unique = tuple(dict.fromkeys(nodes))
     if not unique:
         return 0.0
-    edge_list = tuple(edges)
-    order = toposort(unique, edge_list)
-    node_set = set(unique)
+    weights = [weight(node) for node in unique]
+    order_idx = {node: idx for idx, node in enumerate(unique)}
+    edge_pairs = tuple(
+        dict.fromkeys(
+            (order_idx[src], order_idx[dst])
+            for src, dst in edges
+            if src in order_idx and dst in order_idx and src != dst
+        )
+    )
+    if min(weights) >= 0.0:
+        graph: rx.PyDiGraph[int, float] = rx.PyDiGraph(multigraph=False)
+        source = graph.add_node(-1)
+        node_ids = [graph.add_node(i) for i in range(len(unique))]
+        for i, nid in enumerate(node_ids):
+            graph.add_edge(source, nid, weights[i])
+        for u, v in edge_pairs:
+            graph.add_edge(node_ids[u], node_ids[v], weights[v])
+        try:
+            return float(rx.dag_weighted_longest_path_length(graph, lambda _u, _v, w: w))
+        except rx.DAGHasCycle:
+            pass
+    order = toposort(unique, ((unique[u], unique[v]) for u, v in edge_pairs))
     preds: dict[T, list[T]] = {node: [] for node in unique}
-    for src, dst in edge_list:
-        if src in node_set and dst in node_set and src != dst:
-            preds[dst].append(src)
+    for u, v in edge_pairs:
+        preds[unique[v]].append(unique[u])
     dist: dict[T, float] = {}
     for node in order:
         pred_dists = [dist[src] for src in preds[node] if src in dist]
-        dist[node] = weight(node) + (max(pred_dists) if pred_dists else 0.0)
+        dist[node] = weights[order_idx[node]] + (max(pred_dists) if pred_dists else 0.0)
     return max(dist.values(), default=0.0)
