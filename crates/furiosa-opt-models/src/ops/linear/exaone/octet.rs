@@ -13,13 +13,11 @@ use furiosa_opt_std::prelude::*;
 // In 16-row units, active rows plus padding occupy at most 288
 // slots at 256 inputs and 400 at 512. The long allocation keeps an
 // extra 16 slots to fit 13 whole steps including the final lookahead.
-// At 1024 inputs 960 units suffice. ExtendedStorage holds one more
-// 64-row step of 16 experts. See split() and fill() for the bounds.
+// At 1024 inputs use the same long allocation with 32-row units.
+// See split() and fill() for the bounds.
 axes![
     Storage = 288,
     LongStorage = 416,
-    ExtendedStorage = 1024,
-    ExtendedBlocks = 256,
     LongPairs = 208,
     PackedPairs = 144,
     Decode = 8,
@@ -39,7 +37,19 @@ type C<Q> = m![Q % 2];
 type GateRows<Q> = m![L % (L / (128 / Q))];
 type DownRows<Q, H> = m![H % (H / (512 / Q))];
 type GateSlices<Q, H> = m![Q / 2, L / (L / (128 / Q)), H / 1536];
-type Reduced<Q> = m![Q/2,L/(L/(128/Q)),1#4];
+// In prefill, reduce each input partition and move two high output bits
+// from time into the four contributing slices. Each slice then supplies
+// sixteen channels in the down projection broadcast. Decode retains one
+// sender per four slices, including the eight-group tail.
+#[derive(Clone, Debug)]
+struct SenderStride<R>(core::marker::PhantomData<R>);
+impl<R: AxisName> AxisName for SenderStride<R> {
+    const NAME: Ident = Ident::new("SenderStride");
+    const SIZE: usize = if R::SIZE >= 16 { 1 } else { 4 };
+}
+type Senders<Q, R> = m![L / (L / (512 / Q / ({ Symbol<SenderStride<R>> })))];
+type Reduced<Q, R> = m![Q / 2, { Senders<Q, R> }, 1 # ({ Symbol<SenderStride<R>> })];
+type Activated<Q, R> = m![L % (L / (512 / Q / ({ Symbol<SenderStride<R>> })))];
 type DownSlices<Q, H> = m![Q / 2, H / (H / (512 / Q))];
 type Tile<Q> = HbmTensor<i32, Chips, m![Q]>;
 type Rows<H, R, A> = HbmTensor<bf16, Chips, m![A / 2, A % 2, R, H]>;
@@ -48,12 +58,17 @@ type Offsets<N> = HbmTensor<i32, Chips, m![N]>;
 // R names the group width (four rows directly, or eight for 16 inputs).
 // Prompt groups can need the full transfer table including lookahead.
 #[derive(Clone, Debug)]
-pub(super) struct MaxGroups<R>(std::marker::PhantomData<R>);
-impl<R: AxisName> AxisName for MaxGroups<R> {
+pub(super) struct MaxGroups<R, Inputs = R>(std::marker::PhantomData<(R, Inputs)>);
+impl<R: AxisName, Inputs: AxisName> AxisName for MaxGroups<R, Inputs> {
     const NAME: Ident = Ident::new("MaxGroups");
     const SIZE: usize = match R::SIZE {
-        1 | 4 => R::SIZE * Eight::SIZE,
-        8 => 16 * Eight::SIZE,
+        1 | 2 | 4 => R::SIZE * Eight::SIZE,
+        // Keep narrow batches in their original 128-entry transfer map.
+        8 if Inputs::SIZE <= 16 => 128,
+        // At 64 rows, each occupied expert needs one route for its
+        // first group and eight per additional group. This gives at
+        // most 128 + (512 - 128) / 8 = 176 groups in the table.
+        8 => 192,
         _ => super::balance::Capacity::SIZE,
     };
 }
@@ -64,11 +79,11 @@ struct Scale<Q: AxisName, N: AxisName>(
     DmTensor<f32, Chips, C<Q>, m![Q / 2, (512 / Q)], m![N/Q,Part,1#2]>,
 );
 impl<Q: AxisName, N: AxisName> Scale<Q, N> {
-    // Paired scales cover all three decode maps. Prompt maps keep
+    // Paired scales cover the decode maps. Prompt maps keep
     // the original reciprocal and use a wider transfer table.
-    const WIDE_DECODE: bool = Q::SIZE == 16 && matches!(N::SIZE, 32 | 128);
+    const WIDE_DECODE: bool = Q::SIZE == 16 && matches!(N::SIZE, 16 | 32 | 128 | 192);
     const SPLIT: bool =
-        (Q::SIZE == Decode::SIZE && matches!(N::SIZE, 8 | 128)) || Self::WIDE_DECODE;
+        (Q::SIZE == Decode::SIZE && matches!(N::SIZE, 8 | 128 | 192)) || Self::WIDE_DECODE;
     fn read(
         device: &mut Device,
         bank: &HbmTensor<f32, Chips, m![E, 8]>,
@@ -282,9 +297,19 @@ impl<H: AxisName> Experts<H> {
         );
         let (us, uc) = pending_up.unwrap_or_else(|| read_up(device));
         let gate = |d: &mut Device, x: &Activation<Q, Slab<R>, H, GateSlices<Q, H>, 1536>| {
-            dot::<Q, Slab<R>, N, H, L, GateSlices<Q, H>, Reduced<Q>, 1536, GateRows<Q>, GATE, EARLY>(
-                d, &gw, x, factors, tile,
-            )
+            dot::<
+                Q,
+                Slab<R>,
+                N,
+                H,
+                L,
+                GateSlices<Q, H>,
+                Reduced<Q, Slab<R>>,
+                1536,
+                GateRows<Q>,
+                GATE,
+                EARLY,
+            >(d, &gw, x, factors, tile)
         };
         let down_code = |device: &mut Device| {
             codes::<Q, L, H, DownSlices<Q, H>, 512, DownRows<Q, H>>(
@@ -335,9 +360,19 @@ impl<H: AxisName> Experts<H> {
             tile,
         );
         let up = |d: &mut Device, x: &Activation<Q, Slab<R>, H, GateSlices<Q, H>, 1536>| {
-            dot::<Q, Slab<R>, N, H, L, GateSlices<Q, H>, Reduced<Q>, 1536, GateRows<Q>, UP, EARLY>(
-                d, &uw, x, factors, tile,
-            )
+            dot::<
+                Q,
+                Slab<R>,
+                N,
+                H,
+                L,
+                GateSlices<Q, H>,
+                Reduced<Q, Slab<R>>,
+                1536,
+                GateRows<Q>,
+                UP,
+                EARLY,
+            >(d, &uw, x, factors, tile)
         };
         let (lanes, dc, ds) = match pending {
             Some(dc) => {
@@ -370,7 +405,7 @@ impl<H: AxisName> Experts<H> {
         };
         let u = up(device, &lanes);
         let prepared = next(device);
-        let mut act = Rounded::<Q, R, L, Reduced<Q>, GateRows<Q>>::new();
+        let mut act = Rounded::<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>::new();
         multiply(device, &g, &u, &mut act, 0);
         if let Some(g) = second {
             let x = broadcast(device, input, 1);
@@ -397,10 +432,10 @@ impl<H: AxisName> Experts<H> {
         type Band<T> = crate::tensor::axis::Tile<T, 32>;
         type Count<T> = m![T / ({ Symbol<Band<T>> })];
         type Shape<T> = m![{ Count<T> }, { Symbol<Band<T>> }];
-        type LocalCols<Q, L> = m![L % (L / (128 / Q)) / 4, L % 4];
+        type LocalCols<Q, R> = m![{ Activated<Q, R> } / 4, L % 4];
         type HiddenCols<Q, H> = m![H % (H / (512 / Q)) / 4, H % 4];
-        type ReadBand<R, Q, L> =
-            m![{Count<R>}=1#({Count<R>}),{ Symbol<Band<R>> }, { LocalCols<Q, L> }];
+        type ReadBand<R, Q> =
+            m![{Count<R>}=1#({Count<R>}),{ Symbol<Band<R>> }, { LocalCols<Q, R> }];
         type WriteBand<R, Q, H, Y> =
             m![Y=1#{!}Y,{Count<R>}=1#{!}({Count<R>}),{ Symbol<Band<R>> }, { HiddenCols<Q, H> }];
         // Direct decode accumulates rows in consecutive tiles of one buffer.
@@ -414,15 +449,15 @@ impl<H: AxisName> Experts<H> {
             // consecutive bands. The reads cover every input row once.
             let rows = unsafe {
                 act.view()
-                    .reshape::<Chips, C<Q>, Reduced<Q>, m![{ Shape<R> }, { LocalCols<Q, L> }]>()
+                    .reshape::<Chips, C<Q>, Reduced<Q, Slab<R>>, m![{ Shape<R> }, { LocalCols<Q, R> }]>()
             }
-            .tile::<Count<R>, 1, ReadBand<R, Q, L>>(i);
+            .tile::<Count<R>, 1, ReadBand<R, Q>>(i);
             type Pass<R> = Layout<Band<R>>;
             let ax: Activation<Q, Band<R>, L, DownSlices<Q, H>, 512> = device
                 .sub
                 .begin(rows)
-                .fetch::<m![{ Pass<R>::Lanes }, { Pass<R>::Groups }], m![L % (L/(128/Q))]>()
-                .switch::<DownSlices<Q,H>, m![{ Pass<R>::Lanes }, { Pass<R>::Groups }, L / (L/(128/Q))]>(
+                .fetch::<m![{ Pass<R>::Lanes }, { Pass<R>::Groups }], Activated<Q, R>>()
+                .switch::<DownSlices<Q,H>, m![{ Pass<R>::Lanes }, { Pass<R>::Groups }, {Senders<Q, R>}]>(
                     SwitchConfig::CustomBroadcast { ring_size: 512/Q::SIZE },
                 )
                 .collect::<m![{ Pass<R>::Lanes }, { Pass<R>::Groups }, L / 16], m![L % 16]>()
@@ -451,13 +486,14 @@ impl<H: AxisName> Experts<H> {
                 DownRows<Q, H>,
                 DOWN,
                 EARLY,
+                DownRows<Q, H>,
                 _,
             >(device, &dw, &ax, factors, tile, target);
         }
         prepared
     }
     /// All eight experts selected for one token share one projection step.
-    /// At batch four, each pair of rows shares a step. Avoiding dynamic
+    /// At batch two or four, each pair shares a step. Avoiding dynamic
     /// compaction saves the routing prefix, scatter and output gather.
     /// In a four-row batch a common expert can be loaded repeatedly.
     pub(super) fn octet<R: AxisName, T, U, F: FnOnce(&mut Device) -> U>(
@@ -471,7 +507,7 @@ impl<H: AxisName> Experts<H> {
         next: impl FnOnce(&mut Device) -> T,
     ) -> (Partials<R, H>, U, T) {
         const {
-            assert!(matches!(R::SIZE, 1 | 4));
+            assert!(matches!(R::SIZE, 1 | 2 | 4));
             assert!(Scale::<Direct<R>, MaxGroups<R>>::SPLIT);
         }
         let factors = Scale::<Direct<R>, MaxGroups<R>>::read(device, &self.decode_factors, order);
@@ -479,10 +515,10 @@ impl<H: AxisName> Experts<H> {
         // Broadcast the selected factors while the gate codes arrive.
         let factors = Scale::<Direct<R>, MaxGroups<R>>::broadcast(device, factors);
         let finish_shared = project_shared(device);
-        // B1 uses a single tile of one row, B4 two tiles of two rows.
+        // One step holds one row at B1 and two rows at B2 or B4.
         // Keep the R axis on both parts so output DMA restores row order.
-        type Tiles<R> = m![R/({Symbol<Steps<R>>})];
-        type RowsPerTile<R> = m![R%({Symbol<Steps<R>>})];
+        type Tiles<R> = m![R/(R/({Symbol<Steps<R>>}))];
+        type RowsPerTile<R> = m![R%(R/({Symbol<Steps<R>>}))];
         type Cols<Q, H> = m![H % (H / (512 / Q))];
         type Slices<R, H, Q> = m![{RowsPerTile<R>}, Eight/2, H/(H/(512/Q))];
         type Input<R, H> = DmTensor<
@@ -547,6 +583,7 @@ impl<H: AxisName> Experts<H> {
         (y.to_dm(&mut device.tdma), shared, staged)
     }
     pub(super) fn fill<
+        Inputs: AxisName,
         R: AxisName,
         N: AxisName,
         G: AxisName,
@@ -575,18 +612,18 @@ impl<H: AxisName> Experts<H> {
             assert!(N::SIZE * R::SIZE == A::SIZE * G::SIZE);
             assert!(R::SIZE != 8 || (Q::SIZE == 16 && G::SIZE == 8 && N::SIZE == A::SIZE));
         }
-        // Sixteen tokens select 128 slots in groups of at most eight
-        // activations each. This requires 16..=128 groups, or 2..=16
-        // octets. Every group has an offset, including the padding in
-        // the last octet. Only the factor gather reads every offset.
-        let codes = select::<MaxGroups<R>, _>(&transfer.codes, 0);
-        let scales = select::<MaxGroups<R>, _>(&transfer.scales, 0);
-        let order = select::<MaxGroups<R>, _>(&transfer.factors, 0);
+        // Decode gathers up to 176 eight-row groups and may use
+        // a half-sized final step.
+        // Every group has an offset, including the padding in the
+        // last octet. Only the factor gather reads every offset.
+        let codes = prefix::<MaxGroups<R, Inputs>, _>(&transfer.codes);
+        let scales = prefix::<MaxGroups<R, Inputs>, _>(&transfer.scales);
+        let order = prefix::<MaxGroups<R, Inputs>, _>(&transfer.factors);
         let factors = self.factors(device, &order);
 
         // Paired groups occupy the high end of the same sorted rows.
         let position = |tile: usize| {
-            if const { R::SIZE >= 32 } {
+            if const { R::SIZE > G::SIZE } {
                 (N::SIZE / Q::SIZE - 1) - tile
             } else {
                 tile
@@ -625,12 +662,15 @@ impl<H: AxisName> Experts<H> {
         // occupy 8 of 9 steps. At 512 rows an expert with k pairs
         // needs at least 32*k - 15 routes. At most (4096+128*15)/32
         // = 188 initial pairs occupy 12 of 13 steps. At 1024 inputs
-        // k large groups require at least 64*k - 47 routes. At most
-        // (8192+128*47)/64 = 222 groups occupy 14 of 16 steps. Moving tails
+        // k large groups require at least 64*k - 31 routes. At most
+        // (8192+128*31)/64 = 190 groups occupy 12 of 13 steps. Moving tails
         // into vacant slots cannot increase these step counts.
         // The single tails occupy at most 128 groups (8 steps).
-        // Decode uses at most 128 groups. Other prefill widths can use
-        // up to 240 groups, leaving at least one step for lookahead.
+        // With 64 prefill rows, each expert needs one route for its
+        // first group and 16 more per additional group. This bounds
+        // the total at 128 + (64*8-128)/16 = 152 groups (10 steps).
+        // Other prefill widths can use up to 240 groups, leaving at
+        // least one step for lookahead.
         // Exactly one source supplies rows. Shared inputs live through
         // the loop, while sorted inputs are prefetched with each gate.
         let (sorted, shared_rows) = match source {
@@ -653,7 +693,11 @@ impl<H: AxisName> Experts<H> {
         // finishing its down projection. This leaves the next layer's
         // query transfer under the last full step in both cases.
         let octets = if const { R::SIZE == 8 } {
-            count.extent::<m![N / 8]>()
+            let n = count.extent::<m![N / 8]>();
+            // A batch of eight may choose just eight unique experts.
+            // Execute one full step with the unused groups pointing at
+            // expert zero, just as in a partially filled final octet.
+            if n < 2 { 2 } else { n }
         } else {
             0
         };
@@ -667,7 +711,7 @@ impl<H: AxisName> Experts<H> {
                 // output gather and the eight-way weighted fold are unchanged.
                 let tile = octets - 1;
                 let gate = self.prepare_group::<Decode, _>(device, &codes, &scales, tile);
-                // SAFETY: only sixteen-token decode takes this branch. Its
+                // SAFETY: only grouped decode takes this branch. Its
                 // sorted rows and destination have the same group order.
                 let x = unsafe {
                     sorted
@@ -751,11 +795,29 @@ impl<H: AxisName> Experts<H> {
 
             (shared, query)
         } else {
-            if const { R::SIZE >= 32 } {
+            if const { R::SIZE > G::SIZE } {
                 *carry = Some(prepared.0);
             }
             (shared, successor(device))
         }
+    }
+}
+
+/// Eight-row groups use the first 192 entries of the transfer table.
+/// All other prefixes divide the table into equal-size steps.
+fn prefix<Q: AxisName, N: AxisName>(values: &Offsets<N>) -> Tile<Q> {
+    if const { Q::SIZE == 192 && N::SIZE == 256 } {
+        // SAFETY: name the contiguous selected prefix before dropping
+        // the unused tail padding from the view.
+        unsafe {
+            values
+                .view()
+                .tile::<m![N], 192, m![N=192#N]>(0)
+                .reshape::<Chips, m![Q # N]>()
+                .alias()
+        }
+    } else {
+        select::<Q, N>(values, 0)
     }
 }
 
@@ -796,7 +858,7 @@ pub(super) fn chain(
     singles: &Transfers,
 ) {
     // The lookahead fits even at 1024 tokens, as proved in fill().
-    let n = pair_count.extent::<m![ExtendedBlocks / Prefill]>();
+    let n = pair_count.extent::<m![LongPairs / Prefill]>();
     append::<Prefill, _>(device, &mut pairs.scales, &singles.scales, n);
     append::<Prefill, _>(device, &mut pairs.codes, &singles.codes, n);
 }
@@ -1038,9 +1100,9 @@ fn dot<
     input: &Activation<Q, R, I, S, K>,
     scale: &Scale<Q, N>,
     tile: usize,
-) -> Rounded<Q, R, O, T, B> {
-    let mut output = Rounded::<Q, R, O, T, B>::new();
-    dot_into::<Q, R, N, I, O, S, T, K, B, P, EARLY, _>(
+) -> Rounded<Q, R, O, T, Activated<Q, R>> {
+    let mut output = Rounded::<Q, R, O, T, Activated<Q, R>>::new();
+    dot_into::<Q, R, N, I, O, S, T, K, B, P, EARLY, Activated<Q, R>, _>(
         device,
         weight,
         input,
@@ -1062,6 +1124,7 @@ fn dot_into<
     B: M,
     const P: usize,
     const EARLY: bool,
+    LocalRows: M,
     V: M,
 >(
     device: &mut Device,
@@ -1088,12 +1151,14 @@ fn dot_into<
     >(device, weight, input);
     let sums = sums
         .vector_init()
-        .vector_inter_slice_reduce::<T, m![{B}, { Layout<R>::Groups }]>(InterSliceReduceOpF32::Add);
+        .vector_inter_slice_reduce::<T, m![{LocalRows}, { Layout<R>::Groups }]>(
+            InterSliceReduceOpF32::Add,
+        );
     let values = if let Some(ref global) = global {
         let stream = sums
             .vector_intra_slice_tag(TagMode::Zero)
                 .vector_narrow_split::<
-                m![{B}, { Layout<R>::Groups }, { Layout<R>::Lanes } # 8 / 4],
+                m![{LocalRows}, { Layout<R>::Groups }, { Layout<R>::Lanes } # 8 / 4],
                 m![{ Layout<R>::Lanes } # 8 % 4],
             >()
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), global);
@@ -1107,18 +1172,18 @@ fn dot_into<
                     BinaryArgMode::Mode10,
                     Stash,
                 )
-                .vector_widen_concat::<m![{B},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
+                .vector_widen_concat::<m![{LocalRows},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
                 .vector_final()
         } else {
             stream
-                .vector_widen_concat::<m![{B},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
+                .vector_widen_concat::<m![{LocalRows},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
                 .vector_final()
         }
     } else if P == GATE {
         sums.vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{B}, { Layout<R>::Groups }, { Layout<R>::Lanes }#8/4], m![{ Layout<R>::Lanes }#8%4]>()
+            .vector_narrow_split::<m![{LocalRows}, { Layout<R>::Groups }, { Layout<R>::Lanes }#8/4], m![{ Layout<R>::Lanes }#8%4]>()
             .vector_silu()
-            .vector_widen_concat::<m![{B}, { Layout<R>::Groups }], m![{ Layout<R>::Lanes }#8]>()
+            .vector_widen_concat::<m![{LocalRows}, { Layout<R>::Groups }], m![{ Layout<R>::Lanes }#8]>()
             .vector_final()
     } else {
         sums.vector_final()
@@ -1130,7 +1195,7 @@ fn dot_into<
         _,
         _,
         m![{ Layout<R>::Lanes }],
-        m![{B} / 4, { Layout<R>::Groups }, { Layout<R>::Lanes }],
+        m![{LocalRows} / 4, { Layout<R>::Groups }, { Layout<R>::Lanes }],
         m![O % 4],
         _,
     >(values)
@@ -1139,22 +1204,22 @@ fn dot_into<
 
 fn multiply<Q: AxisName, T: AxisName, R: AxisName>(
     device: &mut Device,
-    gate: &Rounded<Q, R, L, Reduced<Q>, GateRows<Q>>,
-    up: &Rounded<Q, R, L, Reduced<Q>, GateRows<Q>>,
-    out: &mut Rounded<Q, T, L, Reduced<Q>, GateRows<Q>>,
+    gate: &Rounded<Q, R, L, Reduced<Q, R>, Activated<Q, R>>,
+    up: &Rounded<Q, R, L, Reduced<Q, R>, Activated<Q, R>>,
+    out: &mut Rounded<Q, T, L, Reduced<Q, R>, Activated<Q, R>>,
     at: usize,
 ) {
     const {
         assert!(R::SIZE == Slab::<T>::SIZE);
     }
-    type Pack<Q, R> = m![R, L % (L / (128 / Q)) / 4];
+    type Pack<Q, R> = m![R, {Activated<Q, R>} / 4];
     let up = device
         .sub
         .begin(up.view())
         .fetch::<Pack<Q, R>, m![L % 4]>()
         .fetch_cast::<f32>()
         .collect::<Pack<Q, R>, m![L%4 #8]>()
-        .to_vrf::<m![R,L % (L/(128/Q))/4,L%4 #8]>();
+        .to_vrf::<m![R,{Activated<Q, R>}/4,L%4 #8]>();
     device
         .main
         .begin(gate.view())
@@ -1174,9 +1239,9 @@ fn multiply<Q: AxisName, T: AxisName, R: AxisName>(
             // every slab once before the full down projection reads them.
             unsafe {
                 out.view_mut()
-                    .reshape::<Chips, C<Q>, Reduced<Q>, m![{Slabs<T>},R,L % (L/(128/Q))/4,L%4]>()
+                    .reshape::<Chips, C<Q>, Reduced<Q, R>, m![{Slabs<T>},R,{Activated<Q, R>}/4,L%4]>()
             }
-            .tile::<Slabs<T>, 1, m![{Slabs<T>}=1#{!}({Slabs<T>}),R,L % (L/(128/Q))/4,L%4]>(at),
+            .tile::<Slabs<T>, 1, m![{Slabs<T>}=1#{!}({Slabs<T>}),R,{Activated<Q, R>}/4,L%4]>(at),
         );
 }
 pub(super) fn replicate<H: AxisName, R: AxisName, G: AxisName>(

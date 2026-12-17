@@ -50,7 +50,63 @@ impl<A> Batch<'_, A> {
                 .zip(Staged::<R, B, Chips>::capacities()),
             reads.iter().map(|(values, words)| (&values[..], *words)),
         );
-        let bytes = R::SIZE * Rows::<i32, m![1]>::bytes();
+        let (tokens, buffer) = self
+            .transfer::<Chips>(device, R::SIZE, &staging, &[])
+            .await?;
+        let mut ranges = staging.ranges.into_iter();
+        let [segments, blocks, selected, extents, count] =
+            <[_; 5]>::try_from(ranges.by_ref().take(5).collect::<Vec<_>>())
+                .unwrap_or_else(|_| unreachable!("the history stages five arrays"));
+        let history = History {
+            segments: alias(&buffer, segments)?,
+            blocks: alias(&buffer, blocks)?,
+            selected: alias(&buffer, selected)?,
+            extents: alias(&buffer, extents)?,
+        };
+        let count = alias(&buffer, count)?;
+        let views = ranges
+            .map(|range| buffer.alias(range).map_err(io::Error::other))
+            .collect::<io::Result<_>>()?;
+        let staged = Staged {
+            history,
+            count,
+            tokens,
+        };
+        Ok((staged, views))
+    }
+
+    /// Launches that already have their attention operands in `reads` need only
+    /// the token IDs. Copy each padded row's ID from the corresponding live row.
+    pub(in crate::decoder) async fn stage_reads<Chips: M>(
+        &self,
+        device: &mut Device,
+        padding: &[usize],
+        reads: &[(Vec<i32>, usize)],
+    ) -> io::Result<(HbmBuffer, Vec<HbmBuffer>)> {
+        let staging = Staging::new(
+            [],
+            reads.iter().map(|(values, words)| (&values[..], *words)),
+        );
+        let rows = self.compact[0].rows() + padding.len();
+        let (tokens, buffer) = self
+            .transfer::<Chips>(device, rows, &staging, padding)
+            .await?;
+        let views = staging
+            .ranges
+            .into_iter()
+            .map(|range| buffer.alias(range).map_err(io::Error::other))
+            .collect::<io::Result<_>>()?;
+        Ok((tokens, views))
+    }
+
+    async fn transfer<Chips: M>(
+        &self,
+        device: &mut Device,
+        rows: usize,
+        staging: &Staging,
+        padding: &[usize],
+    ) -> io::Result<(HbmBuffer, HbmBuffer)> {
+        let bytes = rows * Rows::<i32, m![1]>::bytes();
         // A lone request of the envelope's rows is read in place, sparing a copy launch.
         let lone = match &self.tokens[..] {
             [(tokens, _)] if tokens.buffer().size() == bytes => {
@@ -71,20 +127,6 @@ impl<A> Batch<'_, A> {
         };
         // A row past the call's reads token 0: the lookup gathers every row's embedding.
         let buffer = staging.to_hbm::<Chips>(device, target.as_mut()).await?;
-        let mut ranges = staging.ranges.into_iter();
-        let [segments, blocks, selected, extents, count] =
-            <[_; 5]>::try_from(ranges.by_ref().take(5).collect::<Vec<_>>())
-                .unwrap_or_else(|_| unreachable!("the history stages five arrays"));
-        let history = History {
-            segments: alias(&buffer, segments)?,
-            blocks: alias(&buffer, blocks)?,
-            selected: alias(&buffer, selected)?,
-            extents: alias(&buffer, extents)?,
-        };
-        let count = alias(&buffer, count)?;
-        let views = ranges
-            .map(|range| buffer.alias(range).map_err(io::Error::other))
-            .collect::<io::Result<_>>()?;
         let tokens = match target {
             Some(target) => {
                 let bytes = Rows::<i32, m![1]>::bytes();
@@ -93,7 +135,24 @@ impl<A> Batch<'_, A> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(io::Error::other)?;
                 let sources = self.tokens.iter().map(|(tokens, _)| tokens.buffer());
-                let pairs = sources.zip(&mut targets);
+                let live = self.compact[0].rows();
+                let mut repeated = Vec::with_capacity(padding.len());
+                for (offset, &row) in padding.iter().enumerate() {
+                    let (ids, span) = self
+                        .tokens
+                        .iter()
+                        .find(|(_, span)| span.contains(&row))
+                        .expect("padding selects an existing token");
+                    let start = (row - span.start) * bytes;
+                    repeated.push(
+                        ids.buffer()
+                            .alias(start..start + bytes)
+                            .map_err(io::Error::other)?,
+                    );
+                    let to = (live + offset) * bytes;
+                    targets.push(target.alias(to..to + bytes).map_err(io::Error::other)?);
+                }
+                let pairs = sources.chain(&repeated).zip(&mut targets);
                 match Chips::SIZE {
                     4 => copy_four(device, pairs)?,
                     _ => copy(device, pairs)?,
@@ -104,12 +163,7 @@ impl<A> Batch<'_, A> {
                 lone.unwrap_or_else(|| unreachable!("a call without a copy target reads in place"))
             }
         };
-        let staged = Staged {
-            history,
-            count,
-            tokens,
-        };
-        Ok((staged, views))
+        Ok((tokens, buffer))
     }
 }
 
@@ -137,11 +191,10 @@ impl Staging {
         written: impl IntoIterator<Item = (&'a [i32], usize)>,
         read: impl IntoIterator<Item = (&'a [i32], usize)>,
     ) -> Self {
-        let arrays: Vec<_> = (written.into_iter().map(|array| (array, true)))
-            .chain(read.into_iter().map(|array| (array, false)))
-            .collect();
-        let bytes = Self::extent(arrays.iter().map(|&((_, capacity), _)| capacity));
-        let mut ranges = Vec::with_capacity(arrays.len());
+        let arrays = (written.into_iter().map(|array| (array, true)))
+            .chain(read.into_iter().map(|array| (array, false)));
+        let mut ranges = Vec::with_capacity(arrays.size_hint().0);
+        let mut bytes = 0;
         let mut filled: Vec<Range<usize>> = Vec::new();
         let mut host = Vec::new();
         let mut next = 0_usize;
@@ -154,6 +207,9 @@ impl Staging {
             let range = start..start + capacity * size_of::<i32>();
             let end = range.start + size_of_val(values);
             next = if alone { range.end } else { end };
+            // The unused tails of read views overlap. A long view can extend
+            // past all later arrays, even if it has no values in this call.
+            bytes = bytes.max(range.end);
             ranges.push(range.clone());
             match filled.last_mut() {
                 _ if values.is_empty() => continue,
@@ -171,7 +227,7 @@ impl Staging {
         }
         Self {
             ranges,
-            bytes,
+            bytes: bytes.next_multiple_of(ALIGNMENT),
             filled,
             host,
         }
@@ -218,16 +274,6 @@ impl Staging {
         (device.pdma.to_hbm(transfers).await).map_err(io::Error::other)?;
         Ok(buffer)
     }
-
-    /// Bytes of a buffer that holds arrays of `capacities` words, each from an aligned start past
-    /// the capacity of the one before: the most any values of theirs take.
-    fn extent(capacities: impl IntoIterator<Item = usize>) -> usize {
-        (capacities.into_iter())
-            .fold(0, |end: usize, capacity| {
-                end.next_multiple_of(ALIGNMENT) + capacity * size_of::<i32>()
-            })
-            .next_multiple_of(ALIGNMENT)
-    }
 }
 
 #[cfg(test)]
@@ -237,6 +283,27 @@ mod tests {
     use furiosa_opt_models::tensor::parallel::Chip;
 
     axes![Envelope = 8, Tables = 64];
+
+    #[test]
+    fn read_tails_share_space_without_shrinking_the_longest_view() {
+        let staged = Staging::new([(&[7][..], 65)], [(&[11][..], 257), (&[13][..], 4)]);
+        assert_eq!(staged.ranges, [0..260, 512..1540, 768..784]);
+        assert_eq!(staged.bytes, 1792);
+        assert_eq!(staged.filled, [0..4, 512..772]);
+        assert_eq!(&staged.host[..4], &7_i32.to_le_bytes());
+        assert_eq!(&staged.host[4..8], &11_i32.to_le_bytes());
+        assert_eq!(&staged.host[260..], &13_i32.to_le_bytes());
+    }
+
+    #[test]
+    fn empty_read_reserves_its_view_but_sends_only_later_values() {
+        let staged = Staging::new([], [(&[][..], 1025), (&[9][..], 1)]);
+        assert_eq!(staged.ranges, [0..4100, 0..4]);
+        assert_eq!(staged.bytes, 4352);
+        assert_eq!(staged.filled.len(), 1);
+        assert_eq!(staged.filled[0], 0..4);
+        assert_eq!(staged.host, 9_i32.to_le_bytes());
+    }
 
     /// The I32 words of `buffer`, read back once the writes submitted before it completed.
     async fn words(device: &mut Device, buffer: &HbmBuffer) -> io::Result<Vec<i32>> {

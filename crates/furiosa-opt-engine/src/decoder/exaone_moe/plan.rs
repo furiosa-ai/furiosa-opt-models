@@ -4,12 +4,16 @@ use furiosa_opt_models::models::decoder::attention::exaone_moe::{
     Chips, Head, Hidden, LocalKvHeads, Sliding, THETA, WINDOW, Windows,
 };
 use furiosa_opt_models::ops::{
-    attention::gqa::Cache as Span,
+    attention::gqa::{Cache as Span, DIRECT_ROWS, Stream},
     index::table::{BlockIndex, FIELDS},
     rotary::Rotation,
 };
-use furiosa_opt_models::tensor::cache::{Block, Blocks};
+use furiosa_opt_models::tensor::{
+    cache::{Block, Blocks},
+    memory::alias,
+};
 use furiosa_opt_std::prelude::*;
+use std::io;
 
 pub(crate) type Layer = Blocks<LocalKvHeads, Head, bf16, Chips>;
 pub(crate) type Plan<'a> = (&'a [[i32; FIELDS]], &'a [i32]);
@@ -43,19 +47,111 @@ pub(crate) fn reads<K: AxisName>(
     [low, high, slots, keep]
         .into_iter()
         .chain(history::<Sliding>((segments, blocks), WINDOW))
-        .chain(history::<Windows>(
-            (segments, blocks),
-            Windows::SIZE * Span::SIZE,
-        ))
+        .map(sized)
+        .chain(global((segments, blocks)))
         .chain([
-            vec![i32::from(shared_prefix((segments, blocks)))],
-            vec![i32::from(shared_local_prefix((segments, blocks)))],
+            sized(vec![i32::from(shared_prefix((segments, blocks)))]),
+            sized(vec![i32::from(shared_local_prefix((segments, blocks)))]),
         ])
-        .map(|v| {
-            let len = v.len();
-            (v, len)
-        })
         .collect()
+}
+
+fn sized(words: Vec<i32>) -> (Vec<i32>, usize) {
+    let len = words.len();
+    (words, len)
+}
+
+pub(crate) fn full<R: AxisName>(
+    next: &mut impl FnMut() -> HbmBuffer,
+) -> io::Result<Stream<R, Windows, Chips>> {
+    Ok(Stream {
+        table: alias(&next(), ..)?,
+        lists: alias(&next(), ..)?,
+        lengths: alias(&next(), ..)?,
+        bias: alias(&next(), ..)?,
+        masks: alias(&next(), ..)?,
+        rest: alias(&next(), ..)?,
+    })
+}
+
+/// Prefill packs each request's physical block list once. Decode lays out the
+/// active partitions contiguously so the device can read a tile directly.
+/// Only the final partition of a row needs a partial mask. The other partitions
+/// share an all-visible or all-hidden mask, even in a mixed-length batch.
+fn global((segments, blocks): Plan<'_>) -> [(Vec<i32>, usize); 6] {
+    let rows = segments.len();
+    let windows = segments
+        .iter()
+        .map(|row| row[2] as usize / Span::SIZE + 1)
+        .max()
+        .unwrap();
+    let direct = rows <= DIRECT_ROWS;
+    let mut table = Vec::new();
+    let mut lists = Vec::new();
+    if direct {
+        table.resize(rows * windows * BlockIndex::SIZE, 0);
+    } else {
+        lists.resize(rows * windows, 0);
+    }
+    let mut lengths = vec![0; rows * windows];
+    let mut masks = vec![0; rows * windows];
+    let hidden = f32::NEG_INFINITY.to_bits() as i32;
+    // Requests decoding in step have the same visible length. Send one
+    // mask per distinct length, including the two constant masks if needed.
+    let mut bias = Vec::new();
+    let mut offsets = [None; Span::SIZE + 1];
+    let mut row = 0;
+    // Segments of the same request are adjacent, including in a sliced launch.
+    for request in segments.chunk_by(|a, b| a[3] == b[3]) {
+        let start = request[0][3] as usize;
+        let count = request.iter().map(|s| s[4] as usize).max().unwrap();
+        let base = table.len();
+        let ids = &blocks[start..start + count];
+        if !direct {
+            table.extend(ids.iter().map(|id| id * Layer::BLOCK_STRIDE));
+            table.resize(
+                base + count.next_multiple_of(BlockIndex::SIZE),
+                ids[0] * Layer::BLOCK_STRIDE,
+            );
+        }
+        for &[_, _, position, _, _] in request {
+            let end = position as usize + 1;
+            let last = (end - 1) / Span::SIZE;
+            for window in 0..windows {
+                let index = window * rows + row;
+                let used = end.saturating_sub(window * Span::SIZE).min(Span::SIZE);
+                let length = used.div_ceil(Block::SIZE);
+                lengths[index] = length as i32;
+                if direct {
+                    let slot = &mut table[index * BlockIndex::SIZE..][..BlockIndex::SIZE];
+                    let first = window * BlockIndex::SIZE;
+                    for (i, offset) in slot[..length].iter_mut().enumerate() {
+                        *offset = ids[first + i] * Layer::BLOCK_STRIDE;
+                    }
+                    slot[length..].fill(ids[0] * Layer::BLOCK_STRIDE);
+                } else {
+                    let at = base + window.min(last) * BlockIndex::SIZE;
+                    lists[index] = (at * size_of::<i32>()) as i32;
+                }
+                masks[index] = *offsets[used].get_or_insert_with(|| {
+                    let offset = bias.len();
+                    bias.resize(offset + used, 0);
+                    bias.resize(offset + Span::SIZE, hidden);
+                    (offset * size_of::<f32>()) as i32
+                });
+            }
+            row += 1;
+        }
+    }
+    let capacity = rows * Windows::SIZE;
+    [
+        (table, capacity * BlockIndex::SIZE),
+        (lists, capacity),
+        (lengths, capacity),
+        (bias, (rows + 2) * Span::SIZE),
+        (masks, capacity),
+        sized(vec![(windows - 1) as i32]),
+    ]
 }
 
 /// Relative end of the visible interval and the physical blocks of a row.
@@ -74,7 +170,9 @@ fn pages(
 }
 
 fn covers((end, pages): (usize, &[i32]), (position, prefix): (usize, &[i32])) -> bool {
-    position <= end && pages.starts_with(prefix)
+    position <= end
+        && (pages.as_ptr() == prefix.as_ptr() && pages.len() >= prefix.len()
+            || pages.starts_with(prefix))
 }
 
 /// The global kernel groups eight queries on each of 16 lanes.
@@ -143,7 +241,10 @@ mod tests {
     // Requests draw from different, interleaved physical pages and use disjoint table
     // regions. Consecutive logical pages of a request are in descending physical order.
     fn physical(request: usize, position: usize) -> i32 {
-        let page = (159 - position / 16) * 16 + request;
+        // The first 512 pages accommodate sixteen requests. The longer
+        // history tests interleave up to seven requests.
+        let prefix = (position / 16).min(512);
+        let page = Layer::MAX_BLOCKS - 1 - prefix * 16 - (position / 16 - prefix) * 7 - request;
         ((page * 16 + position % 16) * 2 * 2 * 128 * 2) as i32
     }
 
@@ -162,17 +263,17 @@ mod tests {
             blocks.extend((0..count).map(|i| physical(request, i * 16) / 16384));
         }
         let reads = reads::<Rows<K>>((&segments, &blocks), kept);
-        assert_eq!(reads.len(), 14);
+        assert_eq!(reads.len(), 16);
         assert_eq!(
-            reads[13].0,
+            reads[15].0,
             [i32::from(shared_local_prefix((&segments, &blocks)))]
         );
         assert_eq!(
-            reads[12].0,
+            reads[14].0,
             [i32::from(shared_prefix((&segments, &blocks)))]
         );
         for (array, capacity) in &reads {
-            assert_eq!(array.len(), *capacity);
+            assert!(array.len() <= *capacity);
         }
         let kept_bytes: Vec<i32> = kept.iter().map(|&row| row as i32 * 12288).collect();
         assert_eq!(&reads[3].0[..kept.len()], kept_bytes);
@@ -180,27 +281,43 @@ mod tests {
         for (row, &(request, position)) in positions.iter().enumerate() {
             assert_eq!(reads[2].0[row], physical(request, position));
         }
-        for (offset, windows, limit) in [(4, 1, 128), (8, 5, 2560)] {
+        for (offset, limit) in [(4, 128), (8, 262144)] {
             let table = &reads[offset].0;
-            let lengths = &reads[offset + 1].0;
-            let mask = &reads[offset + 2].0;
+            let global = offset == 8;
+            let lengths = &reads[if global { 10 } else { 5 }].0;
+            let mask = &reads[if global { 11 } else { 6 }].0;
             let after_first = positions
                 .iter()
                 .map(|&(_, p)| p.min(limit - 1) / 512)
                 .max()
                 .unwrap();
-            assert_eq!(reads[offset + 3].0, [after_first as i32]);
+            assert_eq!(reads[if global { 13 } else { 7 }].0, [after_first as i32]);
+            assert_eq!(lengths.len(), positions.len() * (after_first + 1));
             for (row, &(request, position)) in positions.iter().enumerate() {
                 let mut visible = Vec::new();
-                for window in 0..windows {
-                    let length = lengths[window * positions.len() + row] as usize;
+                for window in 0..=after_first {
+                    let index = window * positions.len() + row;
+                    let length = lengths[index] as usize;
+                    let (list, bias_at) = if global {
+                        (
+                            if positions.len() <= DIRECT_ROWS {
+                                assert!(reads[9].0.is_empty());
+                                index * 32
+                            } else {
+                                reads[9].0[index] as usize / 4
+                            },
+                            reads[12].0[index] as usize / 4,
+                        )
+                    } else {
+                        (row * 32, row * 512)
+                    };
+                    assert!(list + 32 <= table.len());
                     let mut last = 0;
                     for i in 0..512 {
-                        let word = (row * windows + window) * 512 + i;
-                        let bias = f32::from_bits(mask[word] as u32);
+                        let bias = f32::from_bits(mask[bias_at + i] as u32);
                         if bias == 0.0 {
                             last = i / 16 + 1;
-                            let block = table[word / 16];
+                            let block = table[list + i / 16];
                             visible.push(block + (i % 16) as i32 * 1024);
                         } else {
                             assert_eq!(bias, f32::NEG_INFINITY);
@@ -234,13 +351,13 @@ mod tests {
             blocks.extend((0..count).map(|i| physical(request, i as usize * 16) / 16384));
         }
         assert!(shared_prefix((&segments, &blocks)));
-        assert_eq!(reads::<Rows<1>>((&segments, &blocks), &[])[12].0, [1]);
+        assert_eq!(reads::<Rows<1>>((&segments, &blocks), &[])[14].0, [1]);
         assert!(!shared_prefix((&segments[..16], &blocks)));
 
         let page = (segments[203][3] + 7) as usize;
         blocks[page] ^= 1;
         assert!(!shared_prefix((&segments, &blocks)));
-        assert_eq!(reads::<Rows<1>>((&segments, &blocks), &[])[12].0, [0]);
+        assert_eq!(reads::<Rows<1>>((&segments, &blocks), &[])[14].0, [0]);
         blocks[page] ^= 1;
 
         // One earlier query reaches beyond the final query in that lane,
@@ -261,10 +378,10 @@ mod tests {
             };
             let aligned = rows(512);
             assert!(shared_local_prefix((&aligned, &blocks)));
-            assert_eq!(reads::<Rows<1>>((&aligned, &blocks), &[])[13].0, [1]);
+            assert_eq!(reads::<Rows<1>>((&aligned, &blocks), &[])[15].0, [1]);
             let offset = rows(513);
             assert!(!shared_local_prefix((&offset, &blocks)));
-            assert_eq!(reads::<Rows<1>>((&offset, &blocks), &[])[13].0, [0]);
+            assert_eq!(reads::<Rows<1>>((&offset, &blocks), &[])[15].0, [0]);
             // Each half of a lane pair is consistent on its own, but the
             // two halves read distinct physical pages.
             let mut split = aligned.clone();
@@ -272,7 +389,7 @@ mod tests {
                 row[3] = 1;
             }
             assert!(!shared_local_prefix((&split, &blocks)));
-            assert_eq!(reads::<Rows<1>>((&split, &blocks), &[])[13].0, [0]);
+            assert_eq!(reads::<Rows<1>>((&split, &blocks), &[])[15].0, [0]);
 
             let mut mixed = aligned;
             mixed[1][3] = 1;
@@ -282,8 +399,7 @@ mod tests {
 
     #[test]
     fn every_prompt_chunk_and_decode_boundary_preserve_causality() {
-        // Include the whole 2048-token workload and 128 generated positions, through the
-        // maximum history, crossing 128-token local and 512-token attention boundaries.
+        // Include the whole 2048-token workload and partition boundaries.
         for start in (0..2560).step_by(128) {
             let rows: Vec<_> = (start..start + 128).map(|p| (3, p)).collect();
             check::<1>(&rows, &[127]);
@@ -297,5 +413,47 @@ mod tests {
         .enumerate()
         .collect();
         check::<16>(&mixed, &[15, 0, 3, 2]);
+        assert_eq!(Windows::SIZE * Span::SIZE, 262144);
+        check::<4>(&[(1, 2559), (2, 2560), (3, 4095), (4, 4096)], &[1, 3]);
+        check::<4>(
+            &[(0, 15), (1, 511), (2, 262142), (3, 262143)],
+            &[3, 0, 1, 2],
+        );
+    }
+
+    #[test]
+    fn decode_uploads_one_mask_per_distinct_visible_length() {
+        let blocks = vec![0; 16 * 160];
+        for (position, distinct) in [(0, 1), (511, 1), (2047, 1), (2048, 2)] {
+            let rows: Vec<_> = (0..16)
+                .map(|i| [i, 1, position, i * 160, position / 16 + 1])
+                .collect();
+            let [_, _, _, bias, masks, _] = global((&rows, &blocks));
+            assert_eq!(bias.0.len(), distinct * 512);
+            assert!(
+                masks
+                    .0
+                    .chunks_exact(16)
+                    .all(|lane| lane.iter().all(|&v| v == lane[0]))
+            );
+        }
+    }
+
+    #[test]
+    fn global_page_list_is_shared_across_a_long_prompt_chunk() {
+        let blocks: Vec<_> = (0..16384).rev().collect();
+        let rows: Vec<_> = (262144 - 256..262144)
+            .map(|p| [p, 1, p, 0, p / 16 + 1])
+            .collect();
+        let [table, lists, lengths, bias, masks, rest] = global((&rows, &blocks));
+        assert_eq!(table.0.len(), 16384);
+        assert_eq!(rest.0, [511]);
+        assert_eq!(bias.0.len(), 256 * 512);
+        assert_eq!(lists.0.len(), 512 * 256);
+        for (w, selection) in lists.0.chunks_exact(256).enumerate() {
+            assert!(selection.iter().all(|&at| at == (w * 32 * 4) as i32));
+        }
+        assert_eq!(lengths.0.last(), Some(&32));
+        assert_eq!(masks.0.last(), Some(&0));
     }
 }

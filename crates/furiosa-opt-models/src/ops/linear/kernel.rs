@@ -1052,6 +1052,28 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         }
     }
 
+    /// Reuse a prefetched projection across all batches of a resident input.
+    pub(crate) fn prefetched_rows<R: AxisName, V: Source>(
+        device: &mut Device,
+        weight: &Resident<In, Out, V::Chips>,
+        input: V,
+    ) -> Result<In, Out, R, V::Chips> {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let rows = Stage::<In, Out, R, Batch<In, Out, R>>(PhantomData).forward(&mut *device, input);
+        let mut result = DmTensor::new();
+        Self::batches::<R, Batch<In, Out, R>, _, _>(
+            device,
+            &rows,
+            weight,
+            &Rounded,
+            &mut result,
+            0,
+        );
+        result
+    }
+
     /// One resident group of rows on every chip, with one final rounding to BF16.
     pub(crate) fn rounded<Rows: AxisName, W, V: Source>(
         device: &mut Device,
@@ -1135,24 +1157,47 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         input.copy(device, rows.view_mut());
         let lhs = first.tile::<Self>(device, 0);
         let rhs = second.tile::<Self>(device, 0);
+        Self::pair_staged::<R, _, GATE>(device, &lhs, &rhs, &rows)
+    }
+
+    /// Contract the shared gate and up projections staged during routing.
+    pub(crate) fn gate_up_rows<R: AxisName, V: Source>(
+        device: &mut Device,
+        first: &Resident<In, Out, V::Chips>,
+        second: &Resident<In, Out, V::Chips>,
+        input: V,
+    ) -> (Result<In, Out, R, V::Chips>, Result<In, Out, R, V::Chips>) {
+        const {
+            assert!(<Passes<In, Out> as M>::SIZE == 1);
+        }
+        let mut rows = DmTensor::new();
+        input.copy(device, rows.view_mut());
+        Self::pair_staged::<R, _, true>(device, first, second, &rows)
+    }
+
+    fn pair_staged<R: AxisName, X: M, const GATE: bool>(
+        device: &mut Device,
+        lhs: &Resident<In, Out, X>,
+        rhs: &Resident<In, Out, X>,
+        rows: &Interleaved<In, Out, R, X, 48, 16, 1>,
+    ) -> (Result<In, Out, R, X>, Result<In, Out, R, X>) {
         let mut a = DmTensor::new();
         let mut b = DmTensor::new();
         for at in 0..<m![R / ({ Symbol<Batch<In, Out, R>> })] as M>::SIZE {
-            let lanes =
-                interleave::<In, Out, R, Batch<In, Out, R>, V::Chips, 48, 16, 1>(device, &rows, at);
-            let sums = Self::sums(device, &lhs, &lanes);
+            let lanes = interleave::<In, Out, R, Batch<In, Out, R>, X, 48, 16, 1>(device, rows, at);
+            let sums = Self::sums(device, lhs, &lanes);
             if const { GATE } {
-                <Silu as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+                <Silu as Epilogue<In, Out, R, Batch<In, Out, R>, X>>::store(
                     &Silu, sums, &mut a, 0, at,
                 );
             } else {
-                <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+                <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, X>>::store(
                     &Rounded, sums, &mut a, 0, at,
                 );
             }
-            <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, V::Chips>>::store(
+            <Rounded as Epilogue<In, Out, R, Batch<In, Out, R>, X>>::store(
                 &Rounded,
-                Self::sums(device, &rhs, &lanes),
+                Self::sums(device, rhs, &lanes),
                 &mut b,
                 0,
                 at,

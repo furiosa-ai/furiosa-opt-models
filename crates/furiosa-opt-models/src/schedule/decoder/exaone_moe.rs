@@ -5,9 +5,9 @@ use crate::Op;
 use crate::models::decoder::attention::exaone_moe::{Chips, *};
 use crate::modules::feedforward::exaone::Routed;
 use crate::ops::{
-    attention::{self, gqa::Pages},
+    attention::{self, gqa::PageSource},
     collective::AllReduce,
-    embedding::Ids,
+    embedding::{Embedding, Ids},
     index::{gather::Gather, scatter::Scatter},
     linear::{
         self, Matrix,
@@ -82,6 +82,25 @@ where
     }
 }
 
+impl<V: AxisName> Embeddings<V> {
+    /// Reassemble each selected embedding in checkpoint column order. This
+    /// exchanges only the selected BF16 rows and performs no arithmetic.
+    pub fn forward<R: AxisName>(&self, device: &mut Device, tokens: &Tokens<R>) -> Rows<R> {
+        const {
+            assert!(Hidden::SIZE == Chips::SIZE * LocalHidden::SIZE);
+        }
+        let mut ids = Ids::<R, Chips>::new();
+        tokens.view().to_hbm_view(&mut device.tdma, ids.view_mut());
+        let embedding = Embedding::<V, LocalHidden, Chips, _>::new(self.weight.tensor());
+        let local: Rows<R, LocalHidden> = embedding.forward(device, &ids).to_hbm(&mut device.tdma);
+        let mut rows: HbmTensor<bf16, m![4], m![R, { Chips }, LocalHidden]> = HbmTensor::new();
+        local.view().to_hbm_view(&mut device.tdma, rows.view_mut());
+        // SAFETY: the four consecutive column shards form one complete
+        // Hidden vector for each row, replicated across all four chips.
+        unsafe { rows.reshape() }
+    }
+}
+
 impl Model<Routed<Hidden>> {
     pub fn forward<R: AxisName, K: AxisName>(
         &self,
@@ -90,18 +109,10 @@ impl Model<Routed<Hidden>> {
         cache: &mut Cache,
     ) -> Rows<K> {
         let rest = input.full.rest.extent::<m![Windows]>();
-        let mut ids = Ids::<R, Chips>::new();
-        input
-            .ids
-            .view()
-            .to_hbm_view(&mut device.tdma, ids.view_mut());
-        let embedded: Rows<R> = self
-            .embed_tokens
-            .forward(device, &ids)
-            .to_hbm(&mut device.tdma);
+        let embedded = self.embed_tokens.forward(device, &input.ids);
         // Full-width continuations share one expert dispatch while
         // preserving the BF16 partitions and scaling used by decode.
-        let mut rows = if const { R::SIZE == 128 && K::SIZE == 128 } {
+        let mut rows = if const { matches!(R::SIZE, 32 | 64 | 128) && K::SIZE == R::SIZE } {
             self.layers
                 .dense
                 .verify(device, input, &mut cache[0], embedded, true)
@@ -145,7 +156,29 @@ impl Model<Routed<Hidden>> {
                     next,
                 );
             }
-        } else if const { R::SIZE == 128 && K::SIZE == 128 } {
+        } else if const { matches!(R::SIZE, 32 | 64) && K::SIZE == R::SIZE } {
+            let layers = &self.layers.sparse;
+            let stage = |d: &mut Device, i: usize| load_weight(d, &layers[i].self_attn.q_proj);
+            let mut query = stage(device, 0);
+            for i in 1..DEPTH {
+                let next = |d: &mut Device| {
+                    if i < DEPTH - 1 {
+                        stage(d, i)
+                    } else {
+                        QueryTile::new()
+                    }
+                };
+                (rows, query) = layers[i - 1].grouped(
+                    device,
+                    input,
+                    &mut cache[i],
+                    rows,
+                    i % 4 != 3,
+                    query,
+                    next,
+                );
+            }
+        } else if const { R::SIZE == 128 && K::SIZE == R::SIZE } {
             for i in 1..DEPTH {
                 rows = self.layers.sparse[i - 1].verify(
                     device,
@@ -262,12 +295,19 @@ fn pack<R: AxisName>(device: &mut Device, normalized: &Spread<Hidden, R, Chips>)
 
 fn normalize<R: AxisName>(device: &mut Device, norm: &Norm<Hidden>, rows: &Rows<R>) -> Rows<R> {
     if const { R::SIZE >= 128 } {
-        return normalize_prefill(device, norm, rows, |_| ()).0;
+        return normalize_prefill(device, norm, rows, |_| ())
+            .0
+            .to_hbm(&mut device.tdma);
     }
     let spread: Spread<Hidden, R, Chips> = rows.to_dm(&mut device.tdma);
     let normalized = norm.forward(device, &spread);
     pack::<R>(device, &normalized).to_hbm(&mut device.tdma)
 }
+
+type Half<R> = linear::rows::Half<R>;
+type Clusters<R> = m![R / ({Symbol<Half<R>>})];
+type NormTile<R> =
+    DmTensor<bf16, Chips, Clusters<R>, PackedSlices, m![R % ({Symbol<Half<R>>}), Hidden % 256]>;
 
 /// Issue the next weight transfer once the rows and RMS gain are in DM.
 /// The contraction can consume those coefficients after normalization.
@@ -276,11 +316,9 @@ fn normalize_prefill<R: AxisName, T>(
     norm: &Norm<Hidden>,
     rows: &Rows<R>,
     prefetch: impl FnOnce(&mut Device) -> T,
-) -> (Rows<R>, T) {
+) -> (NormTile<R>, T) {
     // Divide prefill rows between the two clusters. Each retains a
     // complete RMS reduction for its own rows, up to 128 per cluster.
-    type Half<R> = linear::rows::Half<R>;
-    type Clusters<R> = m![R / ({Symbol<Half<R>>})];
     type Stripe<R> = DmTensor<
         bf16,
         Chips,
@@ -288,12 +326,35 @@ fn normalize_prefill<R: AxisName, T>(
         m![Hidden / 32 # 256],
         m![R % ({Symbol<Half<R>>}), Hidden % 32],
     >;
-    type Output<R> =
-        DmTensor<bf16, Chips, Clusters<R>, PackedSlices, m![R % ({Symbol<Half<R>>}), Hidden % 256]>;
     const {
         assert!(R::SIZE == 2 * Half::<R>::SIZE);
     }
-    let stripe: Stripe<R> = rows.to_dm(&mut device.tdma);
+    // Read 128 adjacent features per slice. Each ring of four slices
+    // takes four row bands, then exchanges 32-feature strips so RMSNorm
+    // sees the original feature order and reduction tree for every row.
+    type Band<R> = m![{Symbol<Half<R>>} / 4];
+    type Groups<R> = m![R % ({Symbol<Half<R>>}) / ({Band<R>})];
+    type Input<R> = DmTensor<
+        bf16,
+        Chips,
+        Clusters<R>,
+        m![Hidden / 128 # 64, {Groups<R>}],
+        m![R % ({Band<R>}), Hidden % 128],
+    >;
+    type Packets<R> = m![R % ({Band<R>}), Hidden % 32 / 16, {Groups<R>}];
+    let input: Input<R> = rows.to_dm(&mut device.tdma);
+    let stripe: Stripe<R> = device
+        .main
+        .begin(input.view())
+        .fetch::<m![R % ({Band<R>}), Hidden % 128 / 32, Hidden % 32 / 16], m![Hidden % 16]>()
+        .switch::<m![Hidden / 32 # 256], Packets<R>>(SwitchConfig::InterTranspose {
+            slice1: 4,
+            slice0: 1,
+            time0: 2,
+        })
+        .collect::<Packets<R>, m![Hidden % 16]>()
+        .commit_trim::<m![Hidden % 16]>()
+        .commit();
     // SAFETY: the cluster coordinate is fixed and each slice holds
     // all of that cluster's rows in their original order.
     let spread: Spread<Hidden, Half<R>, Chips> = unsafe { stripe.reshape() };
@@ -302,8 +363,8 @@ fn normalize_prefill<R: AxisName, T>(
     let next = prefetch(device);
     let normalized = norm.forward(device, &spread);
     // SAFETY: restore the cluster coordinate after normalization.
-    let out: Output<R> = unsafe { pack(device, &normalized).reshape() };
-    (out.to_hbm(&mut device.tdma), next)
+    let out: NormTile<R> = unsafe { pack(device, &normalized).reshape() };
+    (out, next)
 }
 
 impl Attention {
@@ -418,7 +479,7 @@ impl Attention {
             assert!(LocalKv::SIZE == LocalKvHeads::SIZE * Head::SIZE);
             assert!(LocalQuery::SIZE == LocalKv::SIZE * Groups::SIZE);
         }
-        if const { R::SIZE <= 16 } {
+        if const { R::SIZE <= 16 || R::SIZE == 256 } {
             return self.paired(device, input, cache, sliding, (q, k, v));
         }
         let mut query: DmTensor<
@@ -483,7 +544,14 @@ impl Attention {
             pair.view_mut()
                 .tile::<m![KeyValue], 1, m![R,KeyValue = 1 #{!} 2, Head]>(0),
         );
-        Scatter.forward(device, (&mut *cache, (&input.slots, live), &pair));
+        Scatter.forward(
+            device,
+            (
+                &mut *cache,
+                (&input.slots, Live::<(), R>::read(&input.live)),
+                &pair,
+            ),
+        );
         query.to_hbm(&mut device.tdma)
     }
 
@@ -561,6 +629,7 @@ impl Attention {
             let (rows, weight) = normalize_prefill(device, norm, residual, |device| {
                 self.q_proj.weight.tensor().tile::<Query>(device, 0)
             });
+            let rows = rows.to_hbm(&mut device.tdma);
             let projected = linear::rows::qkv::<Hidden, LocalKv, LocalQuery, Tile, Chips, R>(
                 device,
                 &weight,
@@ -593,37 +662,15 @@ impl Attention {
         }
         if const { R::SIZE >= 128 } {
             type Tile = crate::tensor::axis::Rows<128>;
-            type Out = linear::rows::Chunked<LocalQuery, Hidden, Tile>;
-            let (result, weight) = if sliding {
-                Attend::default().sliding_prefetched(
-                    device,
-                    &query,
-                    cache,
-                    &input.sliding,
-                    input.shared_local_prefix.extent::<m![2]>() != 0,
-                    |device| self.o_proj.weight.tensor().tile::<Out>(device, 0),
-                )
-            } else {
-                let mut weight = linear::rows::Weight::<LocalQuery, Hidden, Tile, Chips>::new();
-                let result = Attend::default().global_prefetched(
-                    device,
-                    &query,
-                    cache,
-                    &input.full,
-                    rest,
-                    input.shared_prefix.extent::<m![2]>() != 0,
-                    |device| {
-                        self.o_proj
-                            .weight
-                            .tensor()
-                            .view()
-                            .to_dm_view(&mut device.tdma, weight.view_mut())
-                    },
-                );
-                (result, weight)
-            };
-            // SAFETY: concatenate the local query heads in projection order.
-            let attended: Rows<R, LocalQuery> = unsafe { result.reshape() };
+            let mut weight = linear::rows::Weight::<LocalQuery, Hidden, Tile, Chips>::new();
+            let attended =
+                Self::attend_prefill(device, input, cache, query, sliding, rest, |device| {
+                    self.o_proj
+                        .weight
+                        .tensor()
+                        .view()
+                        .to_dm_view(&mut device.tdma, weight.view_mut());
+                });
             return linear::rows::prefetched::<LocalQuery, Hidden, Tile, Chips, R>(
                 device, &weight, &attended,
             );
@@ -635,15 +682,50 @@ impl Attention {
         };
         project(device, &self.o_proj, &attended)
     }
+
+    fn attend_prefill<R: AxisName, K: AxisName>(
+        device: &mut Device,
+        input: &Input<R, K>,
+        cache: &Pool,
+        query: Queries<R>,
+        sliding: bool,
+        rest: usize,
+        prefetch: impl FnMut(&mut Device),
+    ) -> Rows<R, LocalQuery> {
+        let result = if sliding {
+            Attend::default()
+                .sliding_prefetched(
+                    device,
+                    &query,
+                    cache,
+                    &input.sliding,
+                    input.shared_local_prefix.extent::<m![2]>() != 0,
+                    prefetch,
+                )
+                .0
+        } else {
+            Attend::default().global_prefetched(
+                device,
+                &query,
+                cache,
+                &input.full,
+                rest,
+                input.shared_prefix.extent::<m![2]>() != 0,
+                prefetch,
+            )
+        };
+        // SAFETY: concatenate the local query heads in projection order.
+        unsafe { result.reshape() }
+    }
 }
 
 type Queries<R> = HbmTensor<bf16, Chips, m![R, LocalKvHeads, Groups, Head]>;
 
-fn attend<R: AxisName, W: AxisName>(
+fn attend<R: AxisName>(
     device: &mut Device,
     query: &Queries<R>,
     cache: &Pool,
-    pages: &Pages<R, W, Chips>,
+    pages: &impl PageSource<R, Chips>,
     rest: usize,
 ) -> Rows<R, LocalQuery> {
     let result = Attend::default().forward(device, (query, cache, pages, rest));
@@ -671,13 +753,21 @@ impl<W: AxisName, L: AxisName, R: AxisName> Op<&Rows<R>> for Mlp<W, L> {
             return project(device, &self.down_proj, &hidden);
         }
         if const { L::SIZE == LocalShared::SIZE && R::SIZE >= 128 } {
-            let hidden = linear::rows::gated::<Hidden, L, crate::tensor::axis::Rows<128>, Chips, R>(
+            type Tile = crate::tensor::axis::Rows<128>;
+            let hidden = linear::rows::gated::<Hidden, L, Tile, Chips, R>(
                 device,
                 weight,
                 self.up_proj.weight.tensor(),
                 rows,
             );
-            return project(device, &self.down_proj, &hidden);
+            // This down projection fits in one slab. Stage each activation
+            // tile once, including the last tile of a long input.
+            let down = self
+                .down_proj
+                .weight
+                .tensor()
+                .tile::<linear::rows::Chunked<L, Hidden, Tile>>(device, 0);
+            return linear::rows::prefetched::<L, Hidden, Tile, Chips, R>(device, &down, &hidden);
         }
         let gate: Rows<R, L> = if const { R::SIZE <= 64 } {
             Contraction::<Hidden, L>::silu::<R, _, _>(device, weight, rows.view())
@@ -737,21 +827,21 @@ impl Moe<Routed<Hidden>> {
     ) -> (Rows<R>, T) {
         let expert = &self.shared_experts;
         let (routed, shared, staged) = if const { R::SIZE <= 16 } {
-            // Start the router transfer once the normalization inputs
-            // are resident. The shared expert later reuses the DM rows.
+            // Transfer the router and shared gate during normalization
+            // and the router projection. Both reuse the normalized rows.
             let spread: Spread<Hidden, R, Chips> = residual.to_dm(&mut device.tdma);
             let gain: InDm<Hidden, Chips> = norm.weight().tensor().to_dm(&mut device.tdma);
             let norm = RmsNorm::<Hidden, EPSILON, Chips, _>::new(gain);
             let weight = self.routed.router.stage(device);
+            let gate = load_weight(device, &expert.gate_proj);
             let x = norm.forward(device, &spread);
             let rows = pack::<R>(device, &x).to_hbm(&mut device.tdma);
             let logits = self.routed.router.normalized(device, &weight, &x);
-            // Read all three shared matrices during router selection.
+            // Read the remaining two matrices during router selection.
             // Stage the shared activation while the first routed weights load.
             // For direct decode, do the shared down projection during the next
             // query transfer. Its output stays on chip until the routed sum.
             let activate = |device: &mut Device| {
-                let gate = load_weight(device, &expert.gate_proj);
                 let up = load_weight(device, &expert.up_proj);
                 let down = load_weight(device, &expert.down_proj);
                 move |device: &mut Device| {

@@ -16,7 +16,7 @@ use furiosa_opt_std::prelude::*;
 // This keeps all sixteen 32-token shards on the same reduction tree while
 // doubling the number of rows evaluated in a single pass.
 #[derive(Clone, Debug)]
-struct Heads<R, H>(PhantomData<(R, H)>);
+pub struct Heads<R, H>(PhantomData<(R, H)>);
 impl<R: AxisName, H: AxisName> AxisName for Heads<R, H> {
     const NAME: Ident = Ident::new("HeadsPerCluster");
     const SIZE: usize = if H::SIZE == 2 && R::SIZE.is_multiple_of(16) {
@@ -29,7 +29,7 @@ type Cluster<R, H> = m![H / ({Symbol<Heads<R,H>>}) # 2];
 type Local<R, H> = m![H % ({Symbol<Heads<R,H>>})];
 
 #[derive(Clone, Debug)]
-struct Layout<R, H>(PhantomData<(R, H)>);
+pub struct Layout<R, H>(PhantomData<(R, H)>);
 impl<R: AxisName, H: AxisName> AxisName for Layout<R, H> {
     const NAME: Ident = Ident::new("QueryRows");
     const SIZE: usize = if Heads::<R, H>::SIZE < H::SIZE {
@@ -43,11 +43,13 @@ impl<R: AxisName, H: AxisName> AxisName for Layout<R, H> {
 // each of the 16 hardware lanes carries eight rows, sharing the command
 // overhead of the gather and the softmax merge.
 #[derive(Clone, Debug)]
-struct Tile<R, H>(PhantomData<(R, H)>);
+pub struct Tile<R, H>(PhantomData<(R, H)>);
 impl<R: AxisName, H: AxisName> AxisName for Tile<R, H> {
     const NAME: Ident = Ident::new("QueryTile");
     const SIZE: usize = if H::SIZE == 2 && R::SIZE.is_multiple_of(128) {
         128
+    } else if H::SIZE == 2 && matches!(R::SIZE, 32 | 64) {
+        R::SIZE
     } else {
         Layout::<R, H>::SIZE
     };
@@ -55,10 +57,10 @@ impl<R: AxisName, H: AxisName> AxisName for Tile<R, H> {
 
 impl<R: AxisName, H: AxisName> Layout<R, H> {
     type Groups = m![R / ({ Symbol<Tile<R,H>> })];
-    type Rows = m![R % ({ Symbol<Tile<R,H>> })];
+    pub type Rows = m![R % ({ Symbol<Tile<R,H>> })];
     // Rows per lane, outermost in the tile to preserve query order.
-    type Count = m![{ Self::Rows } / ({ Symbol<Self> })];
-    type Lanes = m![R % ({ Symbol<Self> })];
+    pub type Count = m![{ Self::Rows } / ({ Symbol<Self> })];
+    pub type Lanes = m![R % ({ Symbol<Self> })];
     type Selected = m![{Self::Groups} = 1 # ({Self::Groups})];
     type Elements<Inner: M> = m![{ Self::Selected }, { Self::Rows }, { Inner }];
     type GroupMut<Inner: M> = m![{Self::Groups} = 1 #{!} ({Self::Groups}), {Self::Rows}, {Inner}];
@@ -89,13 +91,220 @@ type Mask<R, H, X> =
     DmTensor<f32, X, Cluster<R, H>, Slices<R, H>, m![{Layout<R,H>::Count}, Cache % 32]>;
 type Rows<R, H, G, D, X> = HbmTensor<bf16, X, m![R, H, G, D]>;
 
-impl<R: AxisName, H: AxisName, G: AxisName, D: AxisName, W: AxisName, X: M, const SCALE: usize>
-    Op<(
-        &Rows<R, H, G, D, X>,
-        &Blocks<H, D, bf16, X>,
-        &Pages<R, W, X>,
-        usize,
-    )> for Windowed<H, G, D, SCALE>
+/// Through one decode tile, reading a contiguous table is cheaper than
+/// issuing a descriptor gather for every partition in every global layer.
+pub const DIRECT_ROWS: usize = 16;
+
+/// Global causal histories with shared physical page lists. Only the active
+/// prefix of each window-major array, up through `rest`, is read.
+#[derive(DeviceSend)]
+pub struct Stream<R: AxisName, W: AxisName, X: M> {
+    /// For up to DIRECT_ROWS queries, block offsets in window-major order.
+    /// For larger tiles, per-request block lists packed into whole partitions.
+    pub table: HbmTensor<i32, X, m![W, R, BlockIndex]>,
+    /// Byte offset of each query's block list in the packed table.
+    /// Unused for direct reads.
+    pub lists: HbmTensor<i32, X, m![W, R]>,
+    /// Number of visible blocks, zero for partitions past a query's end.
+    pub lengths: HbmTensor<i32, X, m![W, R]>,
+    /// Up to one partial mask per row, plus the two constant masks.
+    pub bias: HbmTensor<f32, X, m![{ Symbol<Masks<R>> }, Cache]>,
+    /// Byte offsets selecting the additive mask of each query.
+    pub masks: HbmTensor<i32, X, m![W, R]>,
+    pub rest: HbmTensor<i32, X, m![1]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Masks<R>(PhantomData<R>);
+impl<R: AxisName> AxisName for Masks<R> {
+    const NAME: Ident = Ident::new("Masks");
+    const SIZE: usize = R::SIZE + 2;
+}
+
+type PartitionData<R, H, D, X, Histories> = (KeysValues<R, H, D, X, Histories>, Mask<R, H, X>);
+
+/// A single partition in the placement used by both contractions.
+pub trait PageSource<R: AxisName, X: M> {
+    const WINDOWS: usize;
+
+    fn load<H: AxisName, D: AxisName, Histories: M>(
+        &self,
+        device: &mut Device,
+        pool: &Blocks<H, D, bf16, X>,
+        group: usize,
+        window: usize,
+    ) -> PartitionData<R, H, D, X, Histories>;
+}
+
+impl<R: AxisName, W: AxisName, X: M> PageSource<R, X> for Pages<R, W, X> {
+    const WINDOWS: usize = W::SIZE;
+
+    fn load<H: AxisName, D: AxisName, Histories: M>(
+        &self,
+        device: &mut Device,
+        pool: &Blocks<H, D, bf16, X>,
+        group: usize,
+        window: usize,
+    ) -> PartitionData<R, H, D, X, Histories> {
+        let kv: DmTensor<
+            bf16,
+            X,
+            Cluster<R, H>,
+            m![{Local<R,H>}, { Layout<R,H>::Lanes } # (16 / ({Symbol<Heads<R,H>>})), BlockIndex / 2],
+            m![{ Histories }, KeyValue, BlockIndex % 2, Block, D],
+        > = if const { W::SIZE == 1 && <Layout<R, H>::Groups as M>::SIZE == 1 } {
+            // One local window and one row tile already occupy the
+            // complete tables. Gather without staging another HBM copy.
+            pool.tokens
+                .gather::<m![1], m![Block, KeyValue, H, D]>()
+                .by_byte_offsets(&self.table)
+                .prefix::<m![BlockIndex], _>(&self.lengths, 0)
+                .to_dm(&mut device.tdma)
+        } else {
+            type Counts<R, H, W> = m![W = 1 # W, { Layout<R,H>::Selected }, { Layout<R,H>::Rows }];
+            let table = self
+                .table
+                .view()
+                .tile::<m![W], 1, m![R, W = 1 # W, BlockIndex]>(window)
+                .tile::<Layout<R, H>::Groups, 1, Layout<R, H>::Elements<m![W = 1 # W, BlockIndex]>>(
+                    group,
+                );
+            let counts = self
+                .lengths
+                .view()
+                .tile::<m![W], 1, m![W = 1 # W, R]>(window)
+                .tile::<Layout<R, H>::Groups, 1, Counts<R, H, W>>(group);
+            let mut offsets: HbmTensor<i32, X, m![{ReadRows<R,H,Histories>}, BlockIndex]> =
+                HbmTensor::new();
+            let mut lengths: HbmTensor<i32, X, ReadRows<R, H, Histories>> = HbmTensor::new();
+            if const { Histories::SIZE == Layout::<R, H>::Count::SIZE } {
+                table.to_hbm_view(&mut device.tdma, offsets.view_mut());
+                counts.to_hbm_view(&mut device.tdma, lengths.view_mut());
+            } else {
+                // Read only the final list of each lane. Both contractions
+                // can reuse one copy of K and V across all eight queries.
+                type Last<R, H> = m![{ Layout<R,H>::Selected }, { Layout<R,H>::Count } = 1 # ({ Layout<R,H>::Count }), { Layout<R,H>::Lanes }];
+                let last = Layout::<R, H>::Count::SIZE - 1;
+                table
+                    .tile::<Layout<R, H>::Count, 1, m![{ Last<R,H> }, W = 1 # W, BlockIndex]>(last)
+                    .to_hbm_view(&mut device.tdma, offsets.view_mut());
+                counts
+                    .tile::<Layout<R, H>::Count, 1, m![W = 1 # W, { Last<R,H> }]>(last)
+                    .to_hbm_view(&mut device.tdma, lengths.view_mut());
+            }
+            pool.tokens
+                .gather::<m![1], m![Block, KeyValue, H, D]>()
+                .by_byte_offsets(&offsets)
+                .prefix::<m![BlockIndex], _>(&lengths, 0)
+                .to_dm(&mut device.tdma)
+        };
+        // SAFETY: each shard holds two consecutive blocks of 16 tokens.
+        let kv: KeysValues<R, H, D, X, Histories> = unsafe { kv.reshape() };
+        let bias: Mask<R, H, X> = self
+            .bias
+            .view()
+            .tile::<m![W], 1, m![R,W = 1 # W,Cache]>(window)
+            .tile::<Layout<R, H>::Groups, 1, Layout<R, H>::Elements<m![W = 1 # W,Cache]>>(group)
+            .to_dm(&mut device.tdma);
+        (kv, bias)
+    }
+}
+
+type ReadRows<R, H, Histories> = m![{Histories}, {Layout<R,H>::Lanes}];
+
+impl<R: AxisName, W: AxisName, X: M> PageSource<R, X> for Stream<R, W, X> {
+    const WINDOWS: usize = W::SIZE;
+
+    fn load<H: AxisName, D: AxisName, Histories: M>(
+        &self,
+        device: &mut Device,
+        pool: &Blocks<H, D, bf16, X>,
+        group: usize,
+        window: usize,
+    ) -> PartitionData<R, H, D, X, Histories> {
+        const {
+            assert!(H::SIZE == 2);
+        }
+        let offsets: HbmTensor<i32, X, m![{ ReadRows<R,H,Histories> },BlockIndex]> = if const {
+            R::SIZE <= DIRECT_ROWS
+        } {
+            let mut offsets = HbmTensor::new();
+            self.table.view()
+                    .tile::<m![W],1,m![W = 1 # W, R, BlockIndex]>(window)
+                    .tile::<Layout<R,H>::Groups,1,m![W = 1 # W, {Layout<R,H>::Selected}, {Layout<R,H>::Rows}, BlockIndex]>(group)
+                    .to_hbm_view(&mut device.tdma, offsets.view_mut());
+            offsets
+        } else {
+            let lists = select::<R, W, X, H, Histories>(device, &self.lists, group, window);
+            // Expand only the lists needed by this tile.
+            let entries: DmTensor<
+                i32,
+                X,
+                m![1 # 2],
+                m![{ ReadRows<R,H,Histories> } # 256],
+                m![BlockIndex],
+            > = self
+                .table
+                .gather::<m![W, R], m![BlockIndex]>()
+                .by_byte_offsets(&lists)
+                .to_dm(&mut device.tdma);
+            entries.to_hbm(&mut device.tdma)
+        };
+        let lengths = select::<R, W, X, H, Histories>(device, &self.lengths, group, window);
+        let kv: DmTensor<
+            bf16,
+            X,
+            Cluster<R, H>,
+            m![{Local<R,H>}, { Layout<R,H>::Lanes } # (16 / ({Symbol<Heads<R,H>>})), BlockIndex / 2],
+            m![{ Histories }, KeyValue, BlockIndex % 2, Block, D],
+        > = pool
+            .tokens
+            .gather::<m![1], m![Block, KeyValue, H, D]>()
+            .by_byte_offsets(&offsets)
+            .prefix::<m![BlockIndex], _>(&lengths, 0)
+            .to_dm(&mut device.tdma);
+        let masks = select::<R, W, X, H, Layout<R, H>::Count>(device, &self.masks, group, window);
+        let bias = self
+            .bias
+            .gather::<m![{ Symbol<Masks<R>> }], m![Cache]>()
+            .by_byte_offsets(&masks);
+        // The same causal mask applies to both KV heads. Duplicate across
+        // clusters for wide tiles or within one cluster for small decode.
+        let bias: Mask<R, H, X> = if const { Heads::<R, H>::SIZE == 1 } {
+            let mask: DmTensor<
+                f32,
+                X,
+                m![2],
+                m![{Layout<R,H>::Lanes} # 16, Cache / 32],
+                m![{Layout<R,H>::Count},Cache % 32],
+            > = bias.to_dm(&mut device.tdma);
+            // SAFETY: each cluster holds one head and the identical row lanes.
+            unsafe { mask.reshape() }
+        } else {
+            let mask: DmTensor<
+                f32,
+                X,
+                m![1 # 2],
+                m![2,{Layout<R,H>::Lanes} # 8, Cache / 32],
+                m![{Layout<R,H>::Count},Cache % 32],
+            > = bias.to_dm(&mut device.tdma);
+            // SAFETY: the two copies coincide with the two local head slices.
+            unsafe { mask.reshape() }
+        };
+        // SAFETY: each shard holds two consecutive blocks of 16 tokens.
+        (unsafe { kv.reshape() }, bias)
+    }
+}
+
+impl<
+    R: AxisName,
+    H: AxisName,
+    G: AxisName,
+    D: AxisName,
+    P: PageSource<R, X>,
+    X: M,
+    const SCALE: usize,
+> Op<(&Rows<R, H, G, D, X>, &Blocks<H, D, bf16, X>, &P, usize)> for Windowed<H, G, D, SCALE>
 {
     type Output = Rows<R, H, G, D, X>;
 
@@ -104,16 +313,11 @@ impl<R: AxisName, H: AxisName, G: AxisName, D: AxisName, W: AxisName, X: M, cons
     fn forward(
         &self,
         device: &mut Device,
-        (query, pool, pages, rest): (
-            &Rows<R, H, G, D, X>,
-            &Blocks<H, D, bf16, X>,
-            &Pages<R, W, X>,
-            usize,
-        ),
+        (query, pool, pages, rest): (&Rows<R, H, G, D, X>, &Blocks<H, D, bf16, X>, &P, usize),
     ) -> Self::Output {
         let mut output = HbmTensor::new();
         for group in 0..<Layout<R, H>::Groups as M>::SIZE {
-            self.group::<R, W, X, false, Layout<R, H>::Count>(
+            self.group::<R, P, X, false, Layout<R, H>::Count>(
                 device,
                 query,
                 pool,
@@ -133,12 +337,12 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
     /// their respective lanes when every earlier list is a matching prefix.
     /// The caller checks this condition before setting `shared_prefix`.
     /// Every query retains its own mask, including in partial windows.
-    pub fn global_prefill<R: AxisName, W: AxisName, X: M>(
+    pub fn global_prefill<R: AxisName, P: PageSource<R, X>, X: M>(
         &self,
         device: &mut Device,
         query: &Rows<R, H, G, D, X>,
         pool: &Blocks<H, D, bf16, X>,
-        pages: &Pages<R, W, X>,
+        pages: &P,
         rest: usize,
         shared_prefix: bool,
     ) -> Rows<R, H, G, D, X> {
@@ -147,23 +351,23 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
 
     /// Invoke the transfer once, after the first gather when the prefix
     /// is shared, or after attention when each row needs its own history.
-    pub(crate) fn global_prefetched<R: AxisName, W: AxisName, X: M>(
+    pub(crate) fn global_prefetched<R: AxisName, P: PageSource<R, X>, X: M>(
         &self,
         device: &mut Device,
         query: &Rows<R, H, G, D, X>,
         pool: &Blocks<H, D, bf16, X>,
-        pages: &Pages<R, W, X>,
+        pages: &P,
         rest: usize,
         shared_prefix: bool,
         mut prefetch: impl FnMut(&mut Device),
     ) -> Rows<R, H, G, D, X> {
         const {
-            assert!(R::SIZE.is_multiple_of(128) && H::SIZE == 2 && W::SIZE > 1);
+            assert!(R::SIZE.is_multiple_of(128) && H::SIZE == 2 && P::WINDOWS > 1);
         }
         if shared_prefix {
             let mut output = HbmTensor::new();
             for group in 0..<Layout<R, H>::Groups as M>::SIZE {
-                self.group::<R, W, X, false, m![1]>(
+                self.group::<R, P, X, false, m![1]>(
                     device,
                     query,
                     pool,
@@ -188,12 +392,12 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
 
     /// For a single group of decode rows, issue the transfer of the output
     /// coefficients immediately after gathering the final window.
-    pub(crate) fn prefetched<R: AxisName, W: AxisName, X: M>(
+    pub(crate) fn prefetched<R: AxisName, P: PageSource<R, X>, X: M>(
         &self,
         device: &mut Device,
         query: &Rows<R, H, G, D, X>,
         pool: &Blocks<H, D, bf16, X>,
-        pages: &Pages<R, W, X>,
+        pages: &P,
         rest: usize,
         prefetch: impl FnMut(&mut Device),
     ) -> Rows<R, H, G, D, X> {
@@ -201,7 +405,7 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
             assert!(<Layout<R, H>::Groups as M>::SIZE == 1);
         }
         let mut output = HbmTensor::new();
-        self.group::<R, W, X, true, Layout<R, H>::Count>(
+        self.group::<R, P, X, true, Layout<R, H>::Count>(
             device,
             query,
             pool,
@@ -214,12 +418,12 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         output
     }
 
-    fn group<R: AxisName, W: AxisName, X: M, const LAST: bool, Histories: M>(
+    fn group<R: AxisName, P: PageSource<R, X>, X: M, const LAST: bool, Histories: M>(
         &self,
         device: &mut Device,
         query: &Rows<R, H, G, D, X>,
         pool: &Blocks<H, D, bf16, X>,
-        pages: &Pages<R, W, X>,
+        pages: &P,
         rest: usize,
         group: usize,
         output: &mut Rows<R, H, G, D, X>,
@@ -229,10 +433,10 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
             assert!(
                 16 % H::SIZE == 0 && Layout::<R, H>::Lanes::SIZE <= 16 / <Local<R, H> as M>::SIZE
             );
-            assert!(W::SIZE > 0);
+            assert!(P::WINDOWS > 0);
             assert!(
                 Histories::SIZE == Layout::<R, H>::Count::SIZE
-                    || (Histories::SIZE == 1 && Layout::<R, H>::Count::SIZE == 8 && W::SIZE > 1)
+                    || (Histories::SIZE == 1 && Layout::<R, H>::Count::SIZE == 8 && P::WINDOWS > 1)
             );
         }
         let q: DmTensor<bf16, X, Cluster<R, H>, Agreed<R, H>, m![{Layout<R,H>::Count}, G, D]> =
@@ -244,69 +448,7 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         let q: DmTensor<bf16, X, Cluster<R, H>, Slices<R, H>, m![{Layout<R,H>::Count}, G, D]> =
             unsafe { q.reshape() };
         let load = |device: &mut Device, window: usize| {
-            let kv: DmTensor<
-                bf16,
-                X,
-                Cluster<R, H>,
-                m![{Local<R,H>}, { Layout<R,H>::Lanes } # (16 / ({Symbol<Heads<R,H>>})), BlockIndex / 2],
-                m![{ Histories }, KeyValue, BlockIndex % 2, Block, D],
-            > = if const { W::SIZE == 1 && <Layout<R, H>::Groups as M>::SIZE == 1 } {
-                // One local window and one row tile already occupy the
-                // complete tables. Gather without staging another HBM copy.
-                pool.tokens
-                    .gather::<m![1], m![Block, KeyValue, H, D]>()
-                    .by_byte_offsets(&pages.table)
-                    .prefix::<m![BlockIndex], _>(&pages.lengths, 0)
-                    .to_dm(&mut device.tdma)
-            } else {
-                type Counts<R, H, W> =
-                    m![W = 1 # W, { Layout<R,H>::Selected }, { Layout<R,H>::Rows }];
-                let table = pages
-                    .table
-                    .view()
-                    .tile::<m![W], 1, m![R, W = 1 # W, BlockIndex]>(window)
-                    .tile::<Layout<R, H>::Groups, 1, Layout<R, H>::Elements<m![W = 1 # W, BlockIndex]>>(group);
-                let counts = pages
-                    .lengths
-                    .view()
-                    .tile::<m![W], 1, m![W = 1 # W, R]>(window)
-                    .tile::<Layout<R, H>::Groups, 1, Counts<R, H, W>>(group);
-                type ReadRows<R, H, Histories> = m![{Histories}, {Layout<R,H>::Lanes}];
-                let mut offsets: HbmTensor<i32, X, m![{ReadRows<R,H,Histories>}, BlockIndex]> =
-                    HbmTensor::new();
-                let mut lengths: HbmTensor<i32, X, ReadRows<R, H, Histories>> = HbmTensor::new();
-                if const { Histories::SIZE == Layout::<R, H>::Count::SIZE } {
-                    table.to_hbm_view(&mut device.tdma, offsets.view_mut());
-                    counts.to_hbm_view(&mut device.tdma, lengths.view_mut());
-                } else {
-                    // Read only the final list of each lane. Both contractions
-                    // can reuse one copy of K and V across all eight queries.
-                    type Last<R, H> = m![{ Layout<R,H>::Selected }, { Layout<R,H>::Count } = 1 # ({ Layout<R,H>::Count }), { Layout<R,H>::Lanes }];
-                    let last = Layout::<R, H>::Count::SIZE - 1;
-                    table
-                        .tile::<Layout<R, H>::Count, 1, m![{ Last<R,H> }, W = 1 # W, BlockIndex]>(
-                            last,
-                        )
-                        .to_hbm_view(&mut device.tdma, offsets.view_mut());
-                    counts
-                        .tile::<Layout<R, H>::Count, 1, m![W = 1 # W, { Last<R,H> }]>(last)
-                        .to_hbm_view(&mut device.tdma, lengths.view_mut());
-                }
-                pool.tokens
-                    .gather::<m![1], m![Block, KeyValue, H, D]>()
-                    .by_byte_offsets(&offsets)
-                    .prefix::<m![BlockIndex], _>(&lengths, 0)
-                    .to_dm(&mut device.tdma)
-            };
-            // SAFETY: each shard holds two consecutive blocks of 16 tokens.
-            let kv: KeysValues<R, H, D, X, Histories> = unsafe { kv.reshape() };
-            let bias: Mask<R, H, X> = pages
-                .bias
-                .view()
-                .tile::<m![W], 1, m![R,W = 1 # W,Cache]>(window)
-                .tile::<Layout<R, H>::Groups, 1, Layout<R, H>::Elements<m![W = 1 # W,Cache]>>(group)
-                .to_dm(&mut device.tdma);
-            (kv, bias)
+            pages.load::<H, D, Histories>(device, pool, group, window)
         };
         let compute =
             |device: &mut Device, kv: KeysValues<R, H, D, X, Histories>, bias: Mask<R, H, X>| {
@@ -338,7 +480,7 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         // For decode, issuing it after the last gather prevents earlier
         // windows from blocking subsequent KV reads on the DMA engine.
         let (kv, bias) = load(device, 0);
-        if (const { !LAST || W::SIZE == 1 }) || rest == 0 {
+        if (const { !LAST || P::WINDOWS == 1 }) || rest == 0 {
             prefetch(device);
         }
         let (partial, lse) = compute(device, kv, bias);
@@ -349,7 +491,7 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
             lse,
             |device, window| {
                 let (kv, bias) = load(device, window);
-                if (const { LAST && W::SIZE > 1 }) && window == rest {
+                if (const { LAST && P::WINDOWS > 1 }) && window == rest {
                     prefetch(device);
                 }
                 compute(device, kv, bias)
@@ -559,6 +701,30 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
             );
         (merged.to_hbm(&mut device.tdma), weight)
     }
+}
+
+/// Select this tile's words for a partition. The KV read may use a
+/// common prefix from the last row in each lane. Masks always use all rows.
+fn select<R: AxisName, W: AxisName, X: M, H: AxisName, Histories: M>(
+    device: &mut Device,
+    array: &HbmTensor<i32, X, m![W, R]>,
+    group: usize,
+    window: usize,
+) -> HbmTensor<i32, X, ReadRows<R, H, Histories>> {
+    type Words<R, H, W> = m![W = 1 # W, {Layout<R,H>::Selected}, {Layout<R,H>::Rows}];
+    let tile = array
+        .view()
+        .tile::<m![W], 1, m![W = 1 # W, R]>(window)
+        .tile::<Layout<R, H>::Groups, 1, Words<R, H, W>>(group);
+    let mut result = HbmTensor::new();
+    if const { Histories::SIZE == Layout::<R, H>::Count::SIZE } {
+        tile.to_hbm_view(&mut device.tdma, result.view_mut());
+    } else {
+        type Last<R, H, W> = m![W = 1 # W, { Layout<R,H>::Selected }, { Layout<R,H>::Count } = 1 # ({ Layout<R,H>::Count }), { Layout<R,H>::Lanes }];
+        tile.tile::<Layout<R, H>::Count, 1, Last<R, H, W>>(Layout::<R, H>::Count::SIZE - 1)
+            .to_hbm_view(&mut device.tdma, result.view_mut());
+    }
+    result
 }
 
 /// The full merge adds one sixteenth of epsilon on each shard *before* the

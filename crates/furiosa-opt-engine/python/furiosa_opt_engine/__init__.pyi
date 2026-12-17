@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
+from . import decoder, exaone_moe, llama, minimax_h3, mistral, qwen3, vision_language
 
 __all__ = [
     "Checkpoint",
@@ -26,6 +26,7 @@ __all__ = [
     "Placement",
     "Transfer",
     "decoder",
+    "exaone_moe",
     "llama",
     "minimax_h3",
     "mistral",

@@ -3390,7 +3390,7 @@ fn stage_table<Slice: M, Rows: AxisName, Head: AxisName, Chip: M>(
     .to_dm(&mut device.tdma)
 }
 
-/// Rotate one head per slice in a single pass over all live decode rows.
+/// Rotate one head per slice. Each coefficient tile covers up to 32 rows.
 /// The query and key can occupy different slices of the same tile.
 pub(crate) fn rotate_heads<Slice: M, Rows: AxisName, Head: AxisName, Chip: M>(
     device: &mut Device,
@@ -3399,7 +3399,7 @@ pub(crate) fn rotate_heads<Slice: M, Rows: AxisName, Head: AxisName, Chip: M>(
     high: &HbmTensor<bf16, Chip, m![Rows, Head]>,
 ) -> DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Single> }, Head]> {
     const {
-        assert!(Rows::SIZE <= 16 && Head::SIZE == 128);
+        assert!((Rows::SIZE <= 16 || Rows::SIZE == 256) && Head::SIZE == 128);
     }
     let low = stage_table::<Slice, Rows, Head, Chip>(device, low);
     let high = stage_table::<Slice, Rows, Head, Chip>(device, high);
@@ -3418,10 +3418,45 @@ pub(crate) fn rotate_heads<Slice: M, Rows: AxisName, Head: AxisName, Chip: M>(
         Slice,
         m![{Groups<Rows>},Single,OutputHalf,{Symbol<Row<Head>>}],
     > = DmTensor::new();
-    let low = Fetch::<Groups<Rows>, Row<Head>>(PhantomData).forward(device, low.view());
-    let high = Fetch::<Groups<Rows>, Row<Head>>(PhantomData).forward(device, high.view());
-    RotateRows::<Groups<Rows>, m![Single], Row<Head>>(PhantomData)
-        .forward(device, (source, output.view_mut(), &low, &high));
+    if const { Rows::SIZE <= 16 } {
+        let low = Fetch::<Groups<Rows>, Row<Head>>(PhantomData).forward(device, low.view());
+        let high = Fetch::<Groups<Rows>, Row<Head>>(PhantomData).forward(device, high.view());
+        RotateRows::<Groups<Rows>, m![Single], Row<Head>>(PhantomData)
+            .forward(device, (source, output.view_mut(), &low, &high));
+    } else {
+        #[unroll]
+        for tile in 0..<Tiles<Rows> as M>::SIZE {
+            let low = Fetch::<TileRows<Rows>, Row<Head>>(PhantomData).forward(
+                device,
+                low.view().tile::<Tiles<Rows>, 1, m![
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(tile),
+            );
+            let high = Fetch::<TileRows<Rows>, Row<Head>>(PhantomData).forward(
+                device,
+                high.view().tile::<Tiles<Rows>, 1, m![
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(tile),
+            );
+            RotateRows::<TileRows<Rows>, m![Single], Row<Head>>(PhantomData).forward(
+                device,
+                (
+                    source.clone().tile::<Tiles<Rows>, 1, m![
+                        { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Single, Half,
+                        { Symbol<Row<Head>> }
+                    ]>(tile),
+                    output.view_mut().tile::<Tiles<Rows>, 1, m![
+                        { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Single,
+                        OutputHalf, { Symbol<Row<Head>> }
+                    ]>(tile),
+                    &low,
+                    &high,
+                ),
+            );
+        }
+    }
     // SAFETY: concatenate the two output halves on that same slice.
     unsafe { output.reshape() }
 }

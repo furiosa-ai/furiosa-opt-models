@@ -32,6 +32,7 @@ from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.model_runner import FuriosaModelRunner
 from furiosa_opt_vllm.multimodal import Media
+from furiosa_opt_vllm.platform import FuriosaPlatform
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
@@ -70,6 +71,9 @@ class FuriosaWorker(WorkerBase):
 
     @override
     def init_device(self) -> None:
+        # A spawned engine receives the driver's config, but get_supported_tasks inspects
+        # architectures in the worker's own process-local model registry.
+        FuriosaPlatform.pre_register_and_update()
         # Publish the chips vLLM assigns this data-parallel replica, as its own workers do, so the
         # replica's local ranks map into them.
         if (chips := self.parallel_config.assigned_physical_gpu_ids) is not None:

@@ -36,16 +36,28 @@ impl<H: AxisName, R: AxisName> Op<&Tokens<R, H>> for Routed<H> {
 }
 
 impl<H: AxisName> Routed<H> {
-    /// Evaluate draft tokens with the decode coefficient rounding order.
-    /// The 128-row layout still shares each restoration across its chosen
+    /// Evaluate grouped rows with the decode coefficient rounding order.
+    /// The grouped layout shares each restoration across its chosen
     /// tokens, but the global reciprocal precedes the BF16 conversion.
     pub fn verify<R: AxisName>(&self, device: &mut Device, input: &Tokens<R, H>) -> Tokens<R, H> {
         const {
-            assert!(R::SIZE == 128);
+            assert!(matches!(R::SIZE, 32 | 64 | 128));
         }
+        if const { R::SIZE == 128 } {
+            self.verify_groups::<R, Sixteen>(device, input)
+        } else {
+            self.verify_groups::<R, Eight>(device, input)
+        }
+    }
+
+    fn verify_groups<R: AxisName, Group: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &Tokens<R, H>,
+    ) -> Tokens<R, H> {
         let (ids, weights, ()) = self.router.route(device, input, None, |_| ());
         self.experts
-            .grouped::<R, Sixteen, _, _, true>(
+            .grouped::<R, Group, _, _, true>(
                 device,
                 input,
                 &ids,
@@ -86,7 +98,7 @@ impl<H: AxisName> Routed<H> {
                 |device| project_shared(device)(device),
                 next,
             )
-        } else if const { R::SIZE == 16 } {
+        } else if const { matches!(R::SIZE, 8 | 16) } {
             self.experts.grouped::<R, Eight, _, _, true>(
                 device,
                 input,

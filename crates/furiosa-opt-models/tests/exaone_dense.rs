@@ -8,7 +8,7 @@ use furiosa_opt_models::load::{Checkpoint, Named};
 use furiosa_opt_models::models::Family;
 use furiosa_opt_models::models::decoder::attention::exaone_moe::{Chips, *};
 use furiosa_opt_models::ops::{
-    attention::gqa::{self, Pages},
+    attention::gqa::{self, Pages, Stream},
     index::table::BlockIndex,
     rotary::Rotation,
 };
@@ -99,10 +99,19 @@ async fn compare<R: AxisName>(
         )
         .await,
         sliding: pages(device, cached, 128).await,
-        full: pages(device, cached, usize::MAX).await,
-        shared_local_prefix: upload(device, vec![i32::from(R::SIZE == 128)]).await,
+        // Only the sliding path runs on the first layer.
+        full: Stream {
+            table: upload(device, vec![0; Windows::SIZE * R::SIZE * BlockIndex::SIZE]).await,
+            lists: upload(device, vec![0; Windows::SIZE * R::SIZE]).await,
+            lengths: upload(device, vec![0; Windows::SIZE * R::SIZE]).await,
+            bias: upload(device, vec![0.; (R::SIZE + 2) * gqa::Cache::SIZE]).await,
+            masks: upload(device, vec![0; Windows::SIZE * R::SIZE]).await,
+            rest: upload(device, vec![0]).await,
+        },
+        shared_local_prefix: upload(device, vec![i32::from(matches!(R::SIZE, 128 | 256))]).await,
         shared_prefix: upload(device, vec![0]).await,
         keep: upload(device, vec![0]).await,
+        live: upload(device, vec![R::SIZE as i32]).await,
     };
     let read = |name: &str| {
         fs::read(oracle.join(name))
@@ -169,12 +178,15 @@ async fn dense_matches_torch() {
             HbmBuffer::alloc(&mut device, 16 * Pool::BLOCK_STRIDE as usize).unwrap(),
         ])
         .unwrap();
-    // Re-evaluating a prefix writes the same slots. The final 128-row call
+    // Re-evaluating a prefix writes the same slots. The final 256-row call
     // at offset zero leaves the complete prefix available to the second pass.
     for cached in [0, 128] {
         compare::<Rows<1>>(&mut device, &first.0, oracle, &mut pool, cached).await;
         compare::<Rows<4>>(&mut device, &first.0, oracle, &mut pool, cached).await;
         compare::<Rows<16>>(&mut device, &first.0, oracle, &mut pool, cached).await;
         compare::<Rows<128>>(&mut device, &first.0, oracle, &mut pool, cached).await;
+        if cached == 0 {
+            compare::<Rows<256>>(&mut device, &first.0, oracle, &mut pool, cached).await;
+        }
     }
 }

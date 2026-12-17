@@ -11,6 +11,8 @@ use std::marker::PhantomData;
 
 use crate::ops::linear;
 pub use paged::{Pages, Read};
+pub(crate) use parallel::PageSource;
+pub use parallel::{DIRECT_ROWS, Stream};
 
 pub mod causal;
 mod paged;
