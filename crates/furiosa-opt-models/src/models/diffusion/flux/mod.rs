@@ -44,6 +44,7 @@ macro_rules! axis {
     };
 }
 
+pub mod clip;
 pub mod text;
 pub mod transformer;
 

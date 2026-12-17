@@ -818,7 +818,7 @@ fn reordered<T: Copy>(values: &[T], width: usize) -> Vec<T> {
 }
 
 /// The tensor at the context's name as FP32, checked against `shape`.
-fn read(
+pub(super) fn read(
     source: &Checkpoint,
     context: &mut Context<'_>,
     shape: &[usize],
