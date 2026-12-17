@@ -429,9 +429,49 @@ def test_mixed_routing_maps_distinct_host_device_rows_and_histories(monkeypatch)
     assert framework_rows == [(1, 2), (1, 2)]
 
 
-def test_mixed_active_bias_keeps_framework_rows_at_original_indexes(monkeypatch):
+ACTIVE_POLICIES = pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({"temperature": 0, "logit_bias": {3: 10}}, 3),
+        ({"temperature": 1, "seed": 37, "min_p": 1}, 2),
+        ({"temperature": 0, "min_tokens": 2, "stop_token_ids": [2]}, 3),
+    ],
+    ids=["logit-bias", "min-p", "min-tokens"],
+)
+
+
+@ACTIVE_POLICIES
+def test_native_active_policies_match_framework(monkeypatch, settings, expected):
+    """Native and independent framework sampling honor policies that constrain the winner."""
+    logits = torch.full((8,), -math.inf)
+    logits[2], logits[3] = 2.0, 1.0
+    outputs = []
+    framework_rows = []
+    for name, options in [("native", settings), ("framework", settings | {"logprobs": 1})]:
+        request = admitted(name, [7], SamplingParams(**options))
+        runner = _routing_runner([request])
+        runner.input_batch = batch([request], processors=_inactive_processors(1))
+        if name == "native":
+            _ = rust_sampler(runner, name)
+        forward = runner.selection.sampler.forward
+
+        def fallback(values, metadata, forward=forward):
+            framework_rows.append(values.shape[0])
+            return forward(values, metadata)
+
+        monkeypatch.setattr(runner.selection.sampler, "forward", fallback)
+        emitted, _, _ = draw(runner, {name: [logits.clone()]}, SchedulerOutput.make_empty(), None)
+        outputs.append(emitted[name])
+    assert outputs == [[expected], [expected]]
+    assert framework_rows == [1]
+
+
+@ACTIVE_POLICIES
+def test_mixed_active_policies_keep_framework_rows_at_original_indexes(
+    monkeypatch, settings, expected
+):
     native = admitted("native", [7], SamplingParams(temperature=0))
-    scored = admitted("scored", [7], SamplingParams(temperature=0, logprobs=1, logit_bias={3: 10}))
+    scored = admitted("scored", [7], SamplingParams(**settings, logprobs=1))
     runner = _routing_runner([native, scored])
     runner.input_batch = batch([native, scored], processors=_inactive_processors(2))
     source = object()
@@ -443,7 +483,7 @@ def test_mixed_active_bias_keeps_framework_rows_at_original_indexes(monkeypatch)
 
     def fallback(values, metadata):
         framework_rows.append(values.shape[0])
-        # The active processor's bias belongs to scored's original row 1, not compacted row 0.
+        # Active policy state belongs to scored's original row 1, not compacted row 0.
         assert metadata is runner.input_batch.sampling_metadata
         return forward(values, metadata)
 
@@ -454,8 +494,8 @@ def test_mixed_active_bias_keeps_framework_rows_at_original_indexes(monkeypatch)
         SchedulerOutput.make_empty(),
         None,
     )
-    assert emitted == {"native": [6], "scored": [3]}
-    assert logprobs is not None and int(logprobs.logprob_token_ids[1, 0]) == 3
+    assert emitted == {"native": [6], "scored": [expected]}
+    assert logprobs is not None and int(logprobs.logprob_token_ids[1, 0]) == expected
     assert framework_rows == [2]
 
 

@@ -268,26 +268,6 @@ def _native_eligible(
     )
 
 
-def _projectable_metadata(metadata: SamplingMetadata) -> bool:
-    """Only inactive built-ins retain their meaning when framework rows are compacted."""
-    holder = metadata.thinking_budget_state_holder
-    if holder is not None and holder.has_tracked_requests():
-        return False
-    for processor in metadata.logitsprocs.all:
-        if type(processor) is MinPLogitsProcessor:
-            if processor.min_p_count:
-                return False
-        elif type(processor) is LogitBiasLogitsProcessor:
-            if processor.biases:
-                return False
-        elif type(processor) is MinTokensLogitsProcessor:
-            if processor.min_toks:
-                return False
-        else:
-            return False
-    return True
-
-
 def _fallback_metadata(
     metadata: SamplingMetadata, rows: list[int], requests: list[CachedRequestState]
 ) -> SamplingMetadata:
@@ -601,3 +581,23 @@ def device_argmax(
         for params in (runner.requests[req_id].sampling_params for req_id in scheduled)
     )
     return model if runner.pooler is None and unmodified else None
+
+
+def _projectable_metadata(metadata: SamplingMetadata) -> bool:
+    """Only inactive built-ins retain their meaning when framework rows are compacted."""
+    holder = metadata.thinking_budget_state_holder
+    if holder is not None and holder.has_tracked_requests():
+        return False
+    for processor in metadata.logitsprocs.all:
+        if type(processor) is MinPLogitsProcessor:
+            if processor.min_p_count:
+                return False
+        elif type(processor) is LogitBiasLogitsProcessor:
+            if processor.biases:
+                return False
+        elif type(processor) is MinTokensLogitsProcessor:
+            if processor.min_toks:
+                return False
+        else:
+            return False
+    return True
