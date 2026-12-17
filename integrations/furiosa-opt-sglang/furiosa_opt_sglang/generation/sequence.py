@@ -50,6 +50,12 @@ def forward(
         paged(model, model.core, pool, batch, snapshot, keep_all_rows=keep_all_rows, feed=feed)
     )
     runner.retain_many([submission for _, submission in calls])
+    unused = [submission for kept, submission in calls if not kept]
+    if unused:
+        # No sampling/readback will wait for empty prefill outputs; finish them before
+        # the scheduler can accumulate more full-size logit output allocations.
+        engine.decoder.wait_submissions(unused)
+        runner.retain_many([])
     yield from calls
 
 

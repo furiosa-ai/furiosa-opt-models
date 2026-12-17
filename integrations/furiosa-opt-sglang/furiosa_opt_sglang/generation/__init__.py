@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, assert_never, cast, final
 
 import numpy as np
@@ -213,7 +213,9 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     # own, which keeps changing.
     if sampling.penalizer_orchestrator is not None:
         sampling = sampling.copy_for_forward()
-    sampling.update_regex_vocab_mask()
+    delayed_grammar = overlap and batch.has_grammar
+    if not delayed_grammar:
+        sampling.update_regex_vocab_mask()
     loaded = model.core.model
     if loaded is None:
         raise RuntimeError(RELEASED)
@@ -237,7 +239,7 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     slots = integers(batch.req_pool_indices)
     grammar_masks = (
         grammar_token_masks(sampling, len(batch.reqs), model.core.vocabulary)
-        if logits
+        if logits and not delayed_grammar
         else [None] * len(batch.reqs)
     )
     choices = {
@@ -273,8 +275,22 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
         calls, len(slots), choices, logits=logits, vocabulary=model.core.vocabulary, runner=runner
     )
     if logits:
-        # Resolve host sampling before an overlap step can read its dependent token.
-        result.collect()
+        if delayed_grammar:
+            # SGLang processes the previous result/FSM before invoking delayed sampling,
+            # then publishes this token before the next scheduler iteration consumes it.
+            def collect_grammar() -> Sampled:
+                sampling.update_regex_vocab_mask()
+                masks = grammar_token_masks(sampling, len(choices), model.core.vocabulary)
+                result.choices = {
+                    row: replace(choice, allowed_mask=masks[row]) for row, choice in choices.items()
+                }
+                result.collect()
+                return result
+
+            result.delay_sample_func = collect_grammar
+        else:
+            # Resolve host sampling before an overlap step can read its dependent token.
+            result.collect()
     issued.append(result)
     return result
 
