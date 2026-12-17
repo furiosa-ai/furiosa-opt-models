@@ -413,8 +413,11 @@ SPEC_LONG: Final = "Explain briefly. " * 24 + "The capital of France is"
 def speculative_baseline(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
-    """Ordinary greedy answers for the speculative parity requests, computed once per module."""
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
+    """Ordinary greedy answers for the speculative parity requests, computed once per module from
+    the batch-invariant load speculation verifies on."""
+    with chips.serve(
+        tmp_path_factory, DEFAULT | {"flags": ["--enable-deterministic-inference"]}
+    ) as send:
         with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
             length = len(json.load(response)["tokens"])
         # The context holds 128 tokens; the last request's final chains run out of room.
@@ -430,7 +433,7 @@ def speculative_baseline(
     return requests, expected
 
 
-@pytest.mark.parametrize("algorithm", ["ngram", "standalone", "parallel-mask"])
+@pytest.mark.parametrize("algorithm", ["ngram", "standalone"])
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
     tmp_path_factory: pytest.TempPathFactory,
@@ -445,11 +448,29 @@ def test_speculative_parity(
     flags = (
         [*NGRAM, "--speculative-num-draft-tokens", "4"]
         if algorithm == "ngram"
-        else [
-            *STANDALONE,
-            INVENTORY.snapshot(PARALLEL if algorithm == "parallel-mask" else "Qwen/Qwen3-0.6B"),
-        ]
+        else [*STANDALONE, INVENTORY.snapshot("Qwen/Qwen3-0.6B")]
     )
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
+        answers = []
+        for texts, tokens in requests:
+            body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
+            with send("/generate", body) as response:
+                answers.append(json.load(response))
+    assert [[item["output_ids"] for item in answer] for answer in answers] == expected
+    assert max(item["meta_info"]["spec_accept_length"] for answer in answers for item in answer) > 1
+
+
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_parallel_draft_parity(
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    speculative_baseline: tuple[list[tuple[list[str], int]], list[list[list[int]]]],
+) -> None:
+    """A parallel draft named by its remote ID and pinned revision is accepted and returns the
+    greedy tokens of ordinary generation."""
+    requests, expected = speculative_baseline
+    revision = ("--speculative-draft-model-revision", INVENTORY.revisions[PARALLEL])
+    flags = [*STANDALONE, PARALLEL, *revision]
     with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
         answers = []
         for texts, tokens in requests:

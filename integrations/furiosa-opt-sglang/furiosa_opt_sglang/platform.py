@@ -476,7 +476,8 @@ class Platform(SRTPlatform):
                 model_config,
                 tensor,
                 resolved.kv_cache_dtype,
-                deterministic=resolved.enable_deterministic_inference,
+                deterministic=resolved.enable_deterministic_inference
+                or getattr(server_args, "speculative_algorithm", None) is not None,
             ).parse(configured(server_args.model_path, server_args.revision, overrides))
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None

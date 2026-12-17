@@ -34,7 +34,9 @@ from furiosa_opt_sglang.platform import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Set
+    from collections.abc import Callable, Set
+
+    from sglang.srt.server_args import ServerArgs
 
     from furiosa_opt_sglang.platform import Standalone
     from furiosa_opt_sglang.speculative import Decoding
@@ -44,6 +46,31 @@ class Config(BaseModel):
     """The config fields read from a draft checkpoint."""
 
     vocab_size: int
+
+
+def pinned(handle: Callable[[ServerArgs], None], arguments: ServerArgs) -> None:
+    """SGLang's handling of the speculative options, reading the draft's config at the draft's
+    revision where it resolves the algorithm's alias."""
+    from sglang.srt.arg_groups import speculative_hook
+
+    # SGLang resolves the alias by a private function that drops the revision.
+    name = "_resolve_speculative_algorithm_alias"
+    resolve = cast("Callable[..., str | None]", getattr(speculative_hook, name))
+    revision = cast("str | None", getattr(arguments, "speculative_draft_model_revision", None))
+
+    def revised(
+        algorithm: str | None,
+        path: str | None,
+        trust_remote_code: bool = False,
+        kwargs: dict[str, object] | None = None,
+    ) -> str | None:
+        return resolve(algorithm, path, trust_remote_code, {**(kwargs or {}), "revision": revision})
+
+    setattr(speculative_hook, name, revised)
+    try:
+        handle(arguments)
+    finally:
+        setattr(speculative_hook, name, resolve)
 
 
 @final
@@ -61,6 +88,7 @@ class Draft:
             tokenizer_mode=serving.tokenizer_mode,
             trust_remote_code=model.trust_remote_code,
             tokenizer_revision=revision,
+            revision=revision,
             tokenizer_backend=serving.tokenizer_backend,
         ).get_vocab()
         target_vocabulary = get_tokenizer(

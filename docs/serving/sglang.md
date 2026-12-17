@@ -55,7 +55,7 @@ A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `flo
 
 ## Speculative decoding
 
-The plugin verifies one chain of drafts a request on a causal attention language model:
+The plugin verifies one chain of drafts a request on a causal attention language model, which it loads [batch invariant](index.md#keep-outputs-independent-of-the-batch) with or without `--enable-deterministic-inference`, so that verifying drafts reads each row as an ordinary step does:
 
 ```bash
 python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \

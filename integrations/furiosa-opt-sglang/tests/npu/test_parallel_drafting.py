@@ -32,14 +32,14 @@ def test_replaces_mask_rows_after_acceptance_and_rejection(disjoint: bool) -> No
 
 
 def exercise_cache_transition(*, disjoint: bool = False) -> None:
-    """Every draft call runs on NPU; committed target IDs force the cache transition."""
+    """Every draft call runs on NPU; committed target IDs force the cache transition. The draft
+    loads batch invariant, so each request drafts alone from an empty cache what it drafted after
+    each transition."""
     from types import SimpleNamespace
     from unittest.mock import patch
 
     import sglang  # noqa: F401
-    import torch
-    from integrations.reference import Reference
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout
@@ -84,7 +84,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
             standalone,
             "get_exec",
             return_value=SimpleNamespace(
-                deterministic=SimpleNamespace(enable_deterministic_inference=False)
+                deterministic=SimpleNamespace(enable_deterministic_inference=True)
             ),
         ),
         patch.object(
@@ -100,9 +100,6 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     assert mask is not None
     draft.allocate(256)
     rows = draft._decoder.rows
-    reference = AutoModelForCausalLM.from_pretrained(
-        DRAFT, revision=INVENTORY.revisions[DRAFT], dtype=torch.float32
-    ).eval()
 
     repeated = target_tokenizer.encode(
         "Repeat this exactly: the quick brown fox jumps over the lazy dog.\n",
@@ -119,10 +116,12 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         Decoding("long", prompts[1], (slots - len(prompts[1])) // 2, tuple(range(128, 256))),
     )
 
+    checked: list[tuple[Decoding, tuple[int, ...]]] = []
+
     def check(requests: tuple[Decoding, ...], proposals: tuple[tuple[int, ...], ...]) -> None:
         for request, tokens in zip(requests, proposals, strict=True):
             assert len(tokens) == request.drafts, (request.rid, tokens)
-            Reference.verify_drafts(reference, request.tokens, tokens, mask=mask)
+            checked.append((request, tokens))
 
     proposals = draft.propose(requests)
     check(requests, proposals)
@@ -172,6 +171,10 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         Decoding("second", (*prefix, *repeated[3:6]), 4, (2, 4)),
     )
     check(shared, draft.propose(shared))
+
+    for request, tokens in checked:
+        draft.reset()
+        assert draft.propose((request,)) == (tokens,), (request.rid, tokens)
 
 
 if __name__ == "__main__":

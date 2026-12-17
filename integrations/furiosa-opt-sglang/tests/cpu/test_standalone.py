@@ -9,6 +9,7 @@ import pytest
 # Plugin entry points load after SGLang startup; mirror that order for standalone test runs.
 import sglang  # noqa: F401
 import torch
+from integrations.conftest import INVENTORY
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -19,7 +20,7 @@ from furiosa_opt_engine.speculative import DraftRequest, DraftSession
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.speculative import Decoding, Speculative
 from furiosa_opt_sglang.speculative import Worker as SpeculativeWorker
-from furiosa_opt_sglang.speculative.standalone import Draft
+from furiosa_opt_sglang.speculative.standalone import Draft, pinned
 
 
 @pytest.mark.parametrize("room", [0, -1])
@@ -132,3 +133,36 @@ def test_speculative_worker_invalidates_draft_state_on_extend_and_reset() -> Non
 
     assert proposer.forgotten == [{"reused", "other"}]
     assert proposer.resets == 1
+
+
+def test_reads_the_draft_config_at_its_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SGLang resolves the speculative algorithm from a remote draft's config at the pinned
+    revision, not at the default branch."""
+    from sglang.srt.arg_groups import speculative_hook
+    from sglang.srt.server_args import prepare_server_args
+    from sglang.srt.utils import hf_transformers_utils
+
+    draft = "amd/PARD-Qwen3-0.6B"
+    reads: list[tuple[str, str | None]] = []
+
+    def get_config(model: str, revision: str | None = None, **_kwargs: object) -> SimpleNamespace:
+        reads.append((model, revision))
+        return SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+
+    monkeypatch.setattr(hf_transformers_utils, "get_config", get_config)
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            draft,
+            "--speculative-draft-model-revision",
+            INVENTORY.revisions[draft],
+        ]
+    )
+    pinned(speculative_hook.handle_speculative_decoding, arguments)
+    assert [read for read in reads if read[0] == draft] == [(draft, INVENTORY.revisions[draft])]
