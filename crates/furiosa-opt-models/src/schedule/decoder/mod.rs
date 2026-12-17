@@ -250,6 +250,7 @@ trait Cut<Z: Geometry + Decode + 'static, A: States> {
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut A,
+        diagnostics: Option<&mut launch::Diagnostics<Z>>,
     ) -> RowTile<Z>;
 }
 
@@ -638,12 +639,16 @@ where
         device: &mut Device,
         exchanging: Self::Exchanging,
         adapters: &mut T,
+        diagnostics: Option<&mut launch::Diagnostics<Z>>,
     ) -> RowTile<Z> {
         let Sequential(_, Residual(_, mlp, sum)) = self;
         let (_, down) = mlp.0.parts();
         let Staged { ready, attended } = exchanging;
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (), adapters.down(), tile.with(ready)));
+        if let Some(diagnostics) = diagnostics {
+            super::rows::store(device, fed.value(), &mut diagnostics.mlp_output, tile);
+        }
         sum.forward(device, (), &mut (), (&attended, &fed))
     }
 }
@@ -738,7 +743,12 @@ impl<
     Module<
         Output<'p, Z, L>,
         Launched<'c, 'a, Z>,
-        (&'s mut Stored<Z>, (&'s mut T, &'s mut T), (&'f F, usize)),
+        (
+            &'s mut Stored<Z>,
+            (&'s mut T, &'s mut T),
+            (&'f F, usize),
+            Option<&'s mut launch::Diagnostics<Z>>,
+        ),
     > for Tokenwise<&'l X, &'l X>
 {
     type Output = ();
@@ -747,10 +757,11 @@ impl<
         &self,
         device: &mut Device,
         call: Launched<'c, 'a, Z>,
-        (stored, (adapters, following), (first, last)): (
+        (stored, (adapters, following), (first, last), diagnostics): (
             &'s mut Stored<Z>,
             (&'s mut T, &'s mut T),
             (&'f F, usize),
+            Option<&'s mut launch::Diagnostics<Z>>,
         ),
         (attended, landed): Output<'p, Z, L>,
     ) -> Self::Output {
@@ -761,7 +772,7 @@ impl<
         let begun = next.front(device, tile);
         let exchanging = layer.exchange(device, staged, first);
         let front = next.land(device, tile, begun);
-        let rows = layer.update(device, exchanging, adapters);
+        let rows = layer.update(device, exchanging, adapters, diagnostics);
         next.start(
             device,
             call,
@@ -793,7 +804,7 @@ impl<
     Module<
         (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity<Z>>),
         Launched<'c, 'a, Z>,
-        (&'s mut T, &'f F),
+        (&'s mut T, &'f F, Option<&'s mut launch::Diagnostics<Z>>),
     > for Tokenwise<&'l X, &'l FinalNorm<Z>>
 where
     FinalNorm<Z>: for<'r, 'x> Module<&'r RowTile<Z>, (), &'x mut (), Output = RowTile<Z>>,
@@ -804,13 +815,13 @@ where
         &self,
         device: &mut Device,
         _: Launched<'c, 'a, Z>,
-        (adapters, first): (&'s mut T, &'f F),
+        (adapters, first, diagnostics): (&'s mut T, &'f F, Option<&'s mut launch::Diagnostics<Z>>),
         (output, input): (Output<'p, Z, L>, Live<&'i Rows<Z>, Capacity<Z>>),
     ) -> Self::Output {
         let Self(layer, norm) = *self;
         let staged = layer.end(device, output, input, adapters);
         let exchanging = layer.exchange(device, staged, first);
-        let rows = layer.update(device, exchanging, adapters);
+        let rows = layer.update(device, exchanging, adapters, diagnostics);
         norm.forward(device, (), &mut (), &rows)
     }
 }
@@ -875,6 +886,7 @@ where
         body: launch::Body<'s, Z, launch::Stack<'b, [launch::Layer<T>; DEPTH]>>,
         input: &'i mut launch::Input<'a, Z>,
     ) -> Self::Output {
+        let mut diagnostics = input.extra_mut().take();
         let model = self.0;
         let live = Live::<(), Capacity<Z>>::read(&input.count);
         let context =
@@ -953,6 +965,13 @@ where
             );
             tokenwise.forward(&mut *device, call, state, tile);
         }
+        if let Some(trace) = diagnostics.as_deref_mut() {
+            places
+                .stored
+                .queries
+                .view()
+                .to_hbm_view(&mut device.tdma, trace.rotated_query.view_mut());
+        }
         for index in 0..DEPTH - 1 {
             let (layer, next) = (layers.layer(index), layers.layer(index + 1));
             let pool = cache::Layer {
@@ -960,6 +979,15 @@ where
                 entry: index * range,
             };
             let panel = attend(&mut *device, &layer, pool, &mut places);
+            if index == 0 {
+                if let Some(trace) = diagnostics.as_deref_mut() {
+                    places
+                        .attended
+                        .0
+                        .view()
+                        .to_hbm_view(&mut device.tdma, trace.attention_output.view_mut());
+                }
+            }
             let (mut adapters, mut following) = (slots[index].1, slots[index + 1].1);
             // In place, so the loop carries one state: a tile overwrites only its own rows, read
             // just before, and the attention has read every store.
@@ -968,7 +996,17 @@ where
                 let tokenwise = Tokenwise(&layer, &next);
                 let output = (tile.with(&places.attended), &mut projecting);
                 let ahead = (&panel, last(span));
-                let state = (&mut places.stored, (&mut adapters, &mut following), ahead);
+                let trace = if index == 0 {
+                    diagnostics.as_deref_mut()
+                } else {
+                    None
+                };
+                let state = (
+                    &mut places.stored,
+                    (&mut adapters, &mut following),
+                    ahead,
+                    trace,
+                );
                 tokenwise.forward(&mut *device, call, state, output);
             }
         }
@@ -985,7 +1023,7 @@ where
             let input = tile.with(&places.stored.rows);
             let output = (tile.with(&places.attended), &mut projecting);
             let tokenwise = Tokenwise(&final_layer, norm);
-            let state = (&mut adapters, &panel);
+            let state = (&mut adapters, &panel, None);
             let rows = tokenwise.forward(&mut *device, call, state, (output, input));
             head.spill(&mut *device, rows.value(), tile);
         }

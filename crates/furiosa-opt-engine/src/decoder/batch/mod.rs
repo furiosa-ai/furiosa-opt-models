@@ -250,6 +250,15 @@ impl<'a, A> Batch<'a, A> {
         &self.kept
     }
 
+    /// The live rows in this call, in the order the decoder stages them.
+    pub fn rows(&self) -> usize {
+        self.tokens
+            .iter()
+            .map(|(_, rows)| rows.end)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The adapters the call runs, bound to its slots and rows; none when no row runs with one.
     pub fn adapters(&self) -> Option<&Binding<'a, A>> {
         self.adapters.as_ref()

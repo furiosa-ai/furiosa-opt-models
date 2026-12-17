@@ -62,6 +62,9 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static QWEN3_LAYER_ZERO_CAPTURE: AtomicU64 = AtomicU64::new(0);
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
@@ -639,6 +642,8 @@ impl Decoder {
 /// each selected row's output, `Row` elements, into `Place` in order, its projections running
 /// with the adapters `Adapting` gives.
 pub trait Root {
+    /// Whether this root uses the ordinary row-scaled Qwen layer-zero diagnostic sidecar.
+    const QWEN3_LAYER_ZERO_CAPTURE: bool = false;
     type Size: Geometry + Decode + 'static;
     type Place: Place;
     /// State-place specialization used only for vocabulary score requests.
@@ -651,6 +656,7 @@ pub trait Root {
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     for ForCausalLM<S, launch::Over<S, B, P>, LmHead<S, Hbm>, P>
 {
+    const QWEN3_LAYER_ZERO_CAPTURE: bool = true;
     type Size = S;
     type Place = launch::Tokens<S>;
     type LogitsPlace = LogitsOutput<launch::Capacity<S>, <S as Geometry>::Vocabulary>;
@@ -1132,6 +1138,19 @@ where
             } = prepare_call::<R::Size, _>(device, &batch, tiling).await?;
             let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
             let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
+            let diagnostic_directory = R::QWEN3_LAYER_ZERO_CAPTURE
+                .then(|| std::env::var_os("FURIOSA_OPT_QWEN3_LAYER0_CAPTURE"))
+                .flatten()
+                .map(std::path::PathBuf::from);
+            let diagnostic_rows = batch.rows();
+            let mut diagnostics = if diagnostic_directory.is_some() && diagnostic_rows > 1 {
+                Some(launch::Diagnostics::<R::Size>::allocate(device)?)
+            } else {
+                None
+            };
+            if let Some(trace) = diagnostics.as_mut() {
+                input.extra_mut().attach(trace);
+            }
             let kept = batch.kept().len();
             let (place, buffer) = R::LogitsPlace::allocate(device, kept)?;
             let place = match batch.adapters() {
@@ -1163,9 +1182,90 @@ where
                     submit_and_wait(device, root, &mut input, (layers, slots), place)?
                 }
             };
+            drop(input);
+            if let (Some(directory), Some(trace)) = (diagnostic_directory, diagnostics.as_ref()) {
+                write_qwen3_layer_zero_capture(device, trace, &directory, diagnostic_rows).await?;
+            }
             place.into_logits(buffer)
         }
     }
+}
+
+/// Saves the opt-in raw BF16 sidecars written by the ordinary Qwen launch scheduler.
+async fn write_qwen3_layer_zero_capture<S: Geometry + Decode + 'static>(
+    device: &mut Device,
+    trace: &launch::Diagnostics<S>,
+    directory: &std::path::Path,
+    rows: usize,
+) -> io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let sequence = QWEN3_LAYER_ZERO_CAPTURE.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("qwen3-layer0-{}-{sequence}", std::process::id());
+    write_bf16_capture(
+        device,
+        &trace.rotated_query,
+        &directory.join(format!("{stem}-rotated-query.bf16")),
+    )
+    .await?;
+    write_bf16_capture(
+        device,
+        &trace.attention_output,
+        &directory.join(format!("{stem}-attention-output.bf16")),
+    )
+    .await?;
+    write_bf16_capture(
+        device,
+        &trace.mlp_output,
+        &directory.join(format!("{stem}-mlp-output.bf16")),
+    )
+    .await?;
+    let metadata = serde_json::json!({
+        "valid_rows": rows,
+        "rotated_query_buffer_shape": [
+            <S as Decode>::Reach::SIZE,
+            <S as Geometry>::KvHeads::SIZE,
+            <S as Geometry>::Groups::SIZE,
+            <S as Geometry>::Head::SIZE,
+        ],
+        "attention_output_buffer_shape": [
+            <S as Decode>::Reach::SIZE,
+            <S as Geometry>::KvHeads::SIZE,
+            <S as Geometry>::Groups::SIZE,
+            <S as Geometry>::Head::SIZE,
+        ],
+        "mlp_output_buffer_shape": [
+            <S as Decode>::Capacity::SIZE,
+            <S as Geometry>::Hidden::SIZE,
+        ],
+        "dtype": "bf16",
+        "layout": "files contain full compiled buffers in each HBM mapping order; use valid_rows for the initialized prefix",
+        "query_semantics": "rotated query rows before attention",
+        "attention_semantics": "attention context before output projection",
+        "mlp_semantics": "down-projection branch after row exchange and before residual addition",
+        "mlp_layout": "Blocked<Hidden, Capacity>",
+    });
+    std::fs::write(
+        directory.join(format!("{stem}.json")),
+        serde_json::to_vec_pretty(&metadata).map_err(io::Error::other)?,
+    )?;
+    Ok(())
+}
+
+async fn write_bf16_capture<Axes: M>(
+    device: &mut Device,
+    tensor: &furiosa_opt_std::prelude::HbmTensor<bf16, Chip, Axes>,
+    destination: &std::path::Path,
+) -> io::Result<()> {
+    let values = tensor
+        .to_host(&mut device.pdma)
+        .await
+        .map_err(io::Error::other)?
+        .into_vec();
+    let bytes = values
+        .into_iter()
+        .flat_map(|value| value.to_bits().to_le_bytes())
+        .collect::<Vec<_>>();
+    std::fs::write(destination, bytes)
 }
 
 /// What each layer's projections of the root `R` run with in a call of adapters.
