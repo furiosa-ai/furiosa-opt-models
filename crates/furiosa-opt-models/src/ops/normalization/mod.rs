@@ -2,6 +2,7 @@
 //! types, beside one file per norm.
 
 pub use adaptive::{AdaptiveRms, FinalNorm, Shift};
+pub use channels::ChannelAffine;
 pub use gain::{Centered, Epsilon};
 pub use group_norm::GroupNorm;
 pub use layer_norm::LayerNorm;
@@ -16,6 +17,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) mod adaptive;
+mod channels;
 mod gain;
 mod group_norm;
 mod layer_norm;

@@ -67,6 +67,30 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
     }
 }
 
+/// 1 / sqrt(x) on a single-chip tensor, in FP32.
+#[derive(Default, Clone, Copy, DeviceSend, Load)]
+pub struct InverseRoot;
+
+impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for InverseRoot {
+    type Output = HbmTensor<D, Chips, S>;
+
+    /// Each window's square root, then its reciprocal.
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        Window::<S>::map(device, input, |device, input| {
+            Window::<S>::stream(&mut device.main, &input)
+                .vector_fp_unary(FpUnaryOp::Sqrt)
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+                .vector_widen_concat::<
+                    m![{ Width<S> } % ({ Segment<S> }) / 8],
+                    m![{ Width<S> } % 8],
+                >()
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit()
+        })
+    }
+}
+
 /// Exact x * Phi(x) on a single-chip tensor.
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct Gelu;

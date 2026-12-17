@@ -47,6 +47,7 @@ macro_rules! axis {
 pub mod clip;
 pub mod text;
 pub mod transformer;
+pub mod vae;
 
 /// Latent velocity predictor with learned-guidance embedding `G`, or `()` without one.
 pub type Model<I, T, G> = diffusion::Transformer<
