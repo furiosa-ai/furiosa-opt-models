@@ -4,17 +4,34 @@ hide: [toc]
 
 # Llama 3.1 8B NVFP4
 
-The verified checkpoint is `nvidia/Llama-3.1-8B-Instruct-NVFP4` at revision
-`bdb54e24298451af785c0ac63c1b485e9b7400a2`. It loads native NVFP4 projection weights and keeps
-activations and the KV cache in BF16. Support covers the Llama 3.1 8B configuration the engine
-compiles; startup refuses a different geometry or quantization declaration.
+`nvidia/Llama-3.1-8B-Instruct-NVFP4` declares NVFP4 weights and activations (W4A4). The engine runs its
+weights with BF16 activations (W4A16), so startup refuses the checkpoint unless the command names W4A16
+explicitly. Outputs can differ from W4A4.
 
-The checkpoint metadata declares an FP8 KV cache scheme. vLLM derives FP8 from that metadata when
-`--kv-cache-dtype` is `auto`, so its command explicitly selects BF16, the cache format compiled for
-this model. The SGLang command also spells out BF16 to make the shared model requirement clear.
+Cross-request prefix caching must be disabled for this model, as both commands do.
 
-Cross-request prefix caching must be disabled for this model. Use
-`--no-enable-prefix-caching` with vLLM or `--disable-radix-cache` with SGLang.
-Each request retains its own BF16 KV cache.
+=== "vLLM"
 
-{% include "benchmarks.md" %}
+    ```bash
+    vllm serve nvidia/Llama-3.1-8B-Instruct-NVFP4 \
+      --revision bdb54e24298451af785c0ac63c1b485e9b7400a2 \
+      --kv-cache-dtype bfloat16 --max-model-len 40960 --no-enable-prefix-caching \
+      --hf-overrides '{"quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4",
+      "ignore": ["lm_head"], "config_groups": {"group_0": {"targets": ["Linear"],
+      "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+      "input_activations": null}},
+      "kv_cache_scheme": {"dynamic": false, "num_bits": 8, "type": "float"}}}'
+    ```
+
+=== "SGLang"
+
+    ```bash
+    python -m sglang.launch_server --model-path nvidia/Llama-3.1-8B-Instruct-NVFP4 \
+      --revision bdb54e24298451af785c0ac63c1b485e9b7400a2 \
+      --kv-cache-dtype bfloat16 --context-length 40960 --disable-radix-cache \
+      --json-model-override-args '{"quantization_config": {"quant_method": "modelopt", "quant_algo": "W4A16_NVFP4",
+      "ignore": ["lm_head"], "config_groups": {"group_0": {"targets": ["Linear"],
+      "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
+      "input_activations": null}},
+      "kv_cache_scheme": {"dynamic": false, "num_bits": 8, "type": "float"}}}'
+    ```

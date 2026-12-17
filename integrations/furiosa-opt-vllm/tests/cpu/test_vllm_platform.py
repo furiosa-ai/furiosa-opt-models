@@ -720,10 +720,28 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         assert arguments.create_engine_config().model_config.quantization == "compressed-tensors"
 
 
+# The pinned NVFP4 checkpoint declares W4A4; the operator names the W4A16 the engine runs.
+W4A16 = {
+    "quantization_config": {
+        "quant_method": "modelopt",
+        "quant_algo": "W4A16_NVFP4",
+        "ignore": ["lm_head"],
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+                "input_activations": None,
+            }
+        },
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+    }
+}
+
+
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
 def test_admits_nvfp4(named: str | None, tmp_path: Path) -> None:
-    """The pinned ModelOpt NVFP4 config loads from its declaration or vLLM's native option."""
+    """The pinned ModelOpt NVFP4 config, named W4A16, loads by default or with vLLM's option."""
     AutoConfig.from_pretrained(
         "nvidia/Llama-3.1-8B-Instruct-NVFP4",
         revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
@@ -735,6 +753,7 @@ def test_admits_nvfp4(named: str | None, tmp_path: Path) -> None:
         skip_tokenizer_init=True,
         enable_prefix_caching=False,
         quantization=named,
+        hf_overrides=W4A16,
     )
     config = arguments.create_engine_config()
     assert config.model_config.quantization == "modelopt_fp4"
@@ -762,7 +781,11 @@ def test_refuses_fp8_cache(tmp_path: Path) -> None:
         "nvidia/Llama-3.1-8B-Instruct-NVFP4",
         revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
     ).save_pretrained(tmp_path)
-    refusal = refused(EngineArgs(model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True))
+    refusal = refused(
+        EngineArgs(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, hf_overrides=W4A16
+        )
+    )
     assert refusal.option == "model"
     assert "every implementation caches keys and values in BF16" in refusal.requirement
 

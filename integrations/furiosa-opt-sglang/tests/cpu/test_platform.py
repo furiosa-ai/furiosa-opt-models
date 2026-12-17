@@ -182,17 +182,36 @@ def test_refuses_fp8_mismatch() -> None:
         arguments.resolve_once()
 
 
+# The pinned NVFP4 checkpoint declares W4A4; the operator names the W4A16 the engine runs.
+W4A16 = {
+    "quantization_config": {
+        "quant_method": "modelopt",
+        "quant_algo": "W4A16_NVFP4",
+        "ignore": ["lm_head"],
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+                "input_activations": None,
+            }
+        },
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+    }
+}
+OVERRIDE = ["--json-model-override-args", json.dumps(W4A16)]
+
+
 @pytest.mark.parametrize(
-    ("model", "quantization"),
+    ("model", "quantization", "override"),
     [
-        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", None),
-        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt"),
-        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp4"),
-        ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "compressed-tensors"),
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", None, OVERRIDE),
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt", OVERRIDE),
+        ("nvidia/Llama-3.1-8B-Instruct-NVFP4", "modelopt_fp4", OVERRIDE),
+        ("RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "compressed-tensors", []),
     ],
     ids=["auto", "modelopt", "native-option", "compressed-tensors"],
 )
-def test_admits_own_method(model: str, quantization: str | None) -> None:
+def test_admits_own_method(model: str, quantization: str | None, override: list[str]) -> None:
     """The checkpoint config works by default and with SGLang's matching native option."""
     flags = [
         "--model-path",
@@ -202,6 +221,7 @@ def test_admits_own_method(model: str, quantization: str | None) -> None:
         "--kv-cache-dtype",
         "bf16",
         "--disable-radix-cache",
+        *override,
     ]
     if quantization is not None:
         flags.extend(["--quantization", quantization])

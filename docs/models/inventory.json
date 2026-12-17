@@ -107,15 +107,6 @@
       "measured_as": "Qwen/Qwen3-8B"
     },
     {
-      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "architecture": "LlamaForCausalLM", "task": "text",
-      "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
-      "forward": "llama31_8b_nvfp4_forward",
-      "chat": true,
-      "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
-      "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
-      "download": ["*.json", "*.safetensors"]
-    },
-    {
       "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
       "doc": "llama3.1-8b-fp8", "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
       "forward": "llama31_8b_fp8_forward",
@@ -141,6 +132,11 @@
     }
   ],
   "fixtures": [
+    {
+      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+      "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+      "download": ["*.json", "*.safetensors"]
+    },
     {
       "id": "unsloth/gemma-4-12b-it-NVFP4",
       "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"

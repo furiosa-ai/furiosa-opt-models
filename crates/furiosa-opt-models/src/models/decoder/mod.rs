@@ -858,7 +858,7 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4);
+        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4Bf16);
 
         type Caches = (bf16,);
     }
@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     /// A layer requires the declaration its quantized projections read, which covers those that
-    /// read none, and no declaration where none reads one; NVFP4 inputs read either way share one.
+    /// read none, and no declaration where none reads one; NVFP4 inputs read each way have their own.
     const _: () = {
         use crate::tensor::form::nvfp4::W4A16;
         use form::{Affine, BlockScaled, ChannelScaled, Nvfp4, Nvfp4BlockScaled, Nvfp4Summed};
@@ -1037,11 +1037,7 @@ mod tests {
         ));
         assert!(matches!(
             <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
-            Requirement::Declared(Scheme::Nvfp4)
-        ));
-        assert!(matches!(
-            <Projections<Nvfp4BlockScaled, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
-            Requirement::Declared(Scheme::Nvfp4)
+            Requirement::Declared(Scheme::Nvfp4Bf16)
         ));
         assert!(matches!(
             <Projections<ChannelScaled, BlockScaled, BlockScaled, Affine, Affine> as Forms>::REQUIREMENT,
@@ -1097,6 +1093,38 @@ mod tests {
         match Requirement::Unquantized.admits(&source(Some(json!(5)))) {
             Err(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
             other => panic!("{other:?} is not `InvalidData`"),
+        }
+    }
+
+    /// NVFP4 projections admit only the inputs they read: W4A4 ones quantized, W4A16 ones in BF16.
+    #[test]
+    fn admits_nvfp4_inputs_only_as_declared() {
+        use crate::tensor::form::nvfp4::W4A16;
+        use serde_json::json;
+        let directory = tempfile::tempdir().unwrap();
+        let values = json!({"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16});
+        let source = |algorithm: &str, inputs: serde_json::Value| {
+            let config = json!({"quantization_config": {
+                "quant_method": "modelopt", "quant_algo": algorithm, "ignore": ["lm_head"],
+                "config_groups": {"group_0": {
+                    "targets": ["Linear"], "weights": values, "input_activations": inputs,
+                }},
+            }});
+            Checkpoint::new(directory.path(), Some(config)).unwrap()
+        };
+        let w4a4 = source("NVFP4", values.clone());
+        let w4a16 = source("W4A16_NVFP4", serde_json::Value::Null);
+        let quantized = <form::Nvfp4BlockScaled as Form>::REQUIREMENT;
+        let bf16 = <form::Nvfp4BlockScaled<W4A16> as Form>::REQUIREMENT;
+        assert!(quantized.admits(&w4a4).is_ok());
+        assert!(bf16.admits(&w4a16).is_ok());
+        for (requirement, source) in [(quantized, &w4a16), (bf16, &w4a4)] {
+            match requirement.admits(source) {
+                Err(LoadError::Unsupported { name, .. }) => {
+                    assert_eq!(name, "config.json:quantization_config");
+                }
+                other => panic!("{other:?} is not `Unsupported`"),
+            }
         }
     }
 

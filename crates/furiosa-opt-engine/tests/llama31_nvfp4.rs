@@ -40,7 +40,12 @@ fn checkpoint() -> Checkpoint {
         .expect("hf downloads the pinned checkpoint");
     assert!(output.status.success());
     let path: PathBuf = String::from_utf8(output.stdout).unwrap().trim().into();
-    Checkpoint::new(path, None).unwrap()
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path.join("config.json")).unwrap()).unwrap();
+    config["quantization_config"]["quant_algo"] = "W4A16_NVFP4".into();
+    config["quantization_config"]["config_groups"]["group_0"]["input_activations"] =
+        serde_json::Value::Null;
+    Checkpoint::new(path, Some(config)).unwrap()
 }
 async fn request(
     device: &mut Device,
