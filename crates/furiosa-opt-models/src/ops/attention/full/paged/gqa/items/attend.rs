@@ -245,17 +245,23 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .cast::<bf16, m![T % 8 # 16]>()
             .commit_trim::<m![T % 8]>()
             .commit();
-        // Each row's mass over its group, the rounded probabilities summed so the weights
-        // divide to one; an empty row's mass is the epsilon, so its output is zero.
+        // Keep the softmax normalizer in FP32. Reducing BF16 value weights here changes both
+        // a row's normalization and the log-sum-exp used to merge its items.
+        // An empty row's mass is the epsilon, so its output is zero.
         let local: Self::ItemDm<S, f32, m![{ R }, 1 # 8]> = context
             .main
-            .begin(probabilities.view())
+            .begin(raw.view())
             .fetch::<m![{ R }, T / 8], m![T % 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![{ R }, T / 8], m![T % 8]>()
             .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_tagged(&present)
+            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
             .vector_narrow_split::<m![{ R }, T / 4], m![T % 4]>()
+            .vector_fp_binary(
+                FpBinaryOp::SubF,
+                Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, &top),
+            )
+            .vector_fp_unary(FpUnaryOp::Exp)
             .vector_intra_slice_reduce::<T, R, m![1 # 4]>(IntraSliceReduceOpF32::Add)
             .vector_widen_pad::<m![1 # 8]>()
             .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
