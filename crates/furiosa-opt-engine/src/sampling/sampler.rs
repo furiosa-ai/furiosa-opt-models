@@ -110,6 +110,16 @@ impl HostLogitsSampler {
         result
     }
 
+    /// Observe a token selected by a frontend while advancing this request's native RNG stream.
+    /// The next native sample follows one draw per externally emitted token and its actual history.
+    pub fn observe(&mut self, token_id: u32) {
+        if self.config.temperature >= GREEDY_TEMPERATURE_THRESHOLD {
+            let _ = self.rng.random::<f64>();
+        }
+        self.history
+            .record_generated(token_id, penalties_enabled(&self.config));
+    }
+
     fn sample_inner(
         &mut self,
         logits: &[f32],

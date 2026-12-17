@@ -250,30 +250,32 @@ def draw(
             position = len(runner.requests[ids[i]].output_token_ids)
             runner.draws.setdefault(ids[i], {})[position] = state
 
-    device_rows = (
+    shared_sampling = (
         isinstance(runner.selection, Sampling)
         and runner.pooler is None
         and runner.selection.watermark is None
-        and grammar_output is None
         and not runner.vllm_config.model_config.return_sampling_mask
-        and not runner.input_batch.logitsprocs.all
-        and runner.input_batch.sampling_metadata.max_num_logprobs is None
-        and not runner.input_batch.sampling_metadata.logprob_token_ids
-        and all(
-            len(rows) == 1
-            and isinstance(rows[0], DeviceLogit)
-            and rust_sampleable(request.sampling_params)
-            and request.prompt_token_ids is not None
-            and request.prompt_embeds is None
-            and not request.mm_features
-            for req_id, rows in values.items()
-            if (request := runner.requests[req_id]) is not None
-        )
+        and not getattr(runner.vllm_config.model_config, "logits_processors", None)
     )
+    native_ids = [
+        req_id
+        for req_id in ids
+        if shared_sampling
+        and (rows := values.get(req_id))
+        and len(rows) == 1
+        and (isinstance(rows[0], DeviceLogit) or req_id in runner.rust_samplers)
+        and rust_sampleable((request := runner.requests[req_id]).sampling_params)
+        and request.prompt_token_ids is not None
+        and request.prompt_embeds is None
+        and not request.mm_features
+    ]
+    device_rows = len(native_ids) == len(values) and all(
+        isinstance(values[req_id][0], DeviceLogit) for req_id in native_ids
+    )
+    native_drawn: dict[str, list[int]] = {}
     if device_rows:
         import furiosa_opt_engine as engine
 
-        native_ids = [req_id for req_id in ids if req_id in values]
         samplers = [rust_sampler(runner, req_id) for req_id in native_ids]
         submissions: list[engine.decoder.Submission] = []
         submission_indexes: dict[int, int] = {}
@@ -294,11 +296,7 @@ def draw(
             snapshots=True,
         )
         assert snapshots is not None
-        sampled = {}
-        for req_id, token, snapshot in zip(native_ids, native, snapshots, strict=True):
-            sampled[req_id] = [token]
-            position = len(runner.requests[req_id].output_token_ids)
-            runner.rust_draws.setdefault(req_id, {})[position] = snapshot
+        sampled = remember_native(runner, native_ids, native, snapshots)
         for req_id in native_ids:
             index = runner.input_batch.req_id_to_index[req_id]
             if (state := saved.get(index)) is not None:
@@ -354,14 +352,52 @@ def draw(
             masks = None
         case _:
             assert_never(runner.selection)
+    if native_ids:
+        native, snapshots = engine.sampling.sample_batch(
+            [rust_sampler(runner, req_id) for req_id in native_ids],
+            [values[req_id][0].detach().float().contiguous().numpy() for req_id in native_ids],
+            snapshots=True,
+        )
+        assert snapshots is not None
+        native_drawn = remember_native(runner, native_ids, native, snapshots)
+
     for i, state in saved.items():
-        if ids[i] not in values:
+        if ids[i] not in values or ids[i] in native_drawn:
             _ = runner.input_batch.generators[i].set_state(state)
-    return (
-        {req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values},
-        logprobs,
-        masks,
-    )
+    sampled = {
+        req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values
+    }
+    sampled.update(native_drawn)
+    observed = [
+        (req_id, token, len(runner.requests[req_id].output_token_ids) + offset)
+        for req_id, tokens in sampled.items()
+        if req_id not in native_drawn and req_id in runner.rust_samplers
+        for offset, token in enumerate(tokens)
+    ]
+    if observed:
+        snapshots = engine.sampling.observe_batch(
+            [runner.rust_samplers[req_id] for req_id, _, _ in observed],
+            [token for _, token, _ in observed],
+            snapshots=True,
+        )
+        assert snapshots is not None
+        for (req_id, _, position), snapshot in zip(observed, snapshots, strict=True):
+            runner.rust_draws.setdefault(req_id, {})[position] = snapshot
+    return sampled, logprobs, masks
+
+
+def remember_native(
+    runner: Runner,
+    ids: list[str],
+    tokens: list[int],
+    snapshots: list[engine.sampling.LogitsSamplerSnapshot],
+) -> dict[str, list[int]]:
+    sampled = {}
+    for req_id, token, snapshot in zip(ids, tokens, snapshots, strict=True):
+        sampled[req_id] = [token]
+        position = len(runner.requests[req_id].output_token_ids)
+        runner.rust_draws.setdefault(req_id, {})[position] = snapshot
+    return sampled
 
 
 def scores_prompt(runner: Runner, request: CachedRequestState) -> bool:

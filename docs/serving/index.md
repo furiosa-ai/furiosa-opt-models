@@ -395,7 +395,7 @@ Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `
 
 ## Sampling
 
-Ordinary generation selects a registered single-chip logits root for BF16 Llama, Mistral and Qwen3 models and Qwen3 online-quantized variants. Other checkpoints retain their token output and accept only plain greedy generation. Speculative verification also keeps its existing token-output path.
+Ordinary generation selects a registered single-chip logits root for BF16 Llama, Mistral and Qwen3 models and Qwen3 online-quantized variants. Other checkpoints retain their token output and accept only plain greedy generation. vLLM speculative targets use registered logits for non-greedy rejection; token-only models retain greedy verification. SGLang speculative verification keeps its original token-output path.
 
 The engine applies temperature, top-k, top-p, min-p, repetition/presence/frequency penalties, minimum-token stop suppression, logit bias and token constraints in Rust. Frontends keep scheduling and policy selection. The Python bridge copies FP32 logits from device memory before sampling; it does not remove that transfer or claim a speedup over device argmax.
 

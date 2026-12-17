@@ -1,6 +1,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal, assert_never
 
 import numpy as np
@@ -22,8 +23,8 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
-from furiosa_opt_vllm.generation import greedy, report, sample
-from furiosa_opt_vllm.runner import Logits, Runner
+from furiosa_opt_vllm.generation import draw, greedy, report, sample
+from furiosa_opt_vllm.runner import DeviceLogit, Logits, Runner
 from furiosa_opt_vllm.selection import Sampling, Speculation, accepted, choose
 
 
@@ -296,3 +297,74 @@ def test_reports_support(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert isinstance(output, ModelRunnerOutput) and output.sampling_masks is not None
     assert output.sampling_masks.to_nested_list() == [[5, 6, 7], []]
+
+
+@pytest.mark.parametrize("framework_only", [False, True], ids=["mixed", "eligibility-return"])
+@pytest.mark.parametrize("random", [False, True], ids=["penalty-history", "rng-stream"])
+def test_native_sampling_survives_mixed_and_framework_only_steps(
+    monkeypatch: pytest.MonkeyPatch, framework_only: bool, random: bool
+) -> None:
+    """Native state advances across a mixed or externally sampled step and remains rollbackable."""
+    import furiosa_opt_engine as engine
+
+    params = SamplingParams(
+        temperature=1.0 if random else 0.0, seed=37, frequency_penalty=0.0 if random else 1.0
+    )
+    request = admitted("native", [7], params)
+    other = admitted("scored", [7], SamplingParams(temperature=0, logprobs=1))
+    logits = np.array(
+        [3.0, 2.0, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf], dtype=np.float32
+    )
+    source = object()
+    monkeypatch.setattr(
+        engine.decoder, "read_outputs", lambda sources: [logits[None] for _ in sources]
+    )
+
+    def hbm(samplers, _submissions, **options):
+        return engine.sampling.sample_batch(
+            samplers, [logits], snapshots=options.get("snapshots", False)
+        )
+
+    monkeypatch.setattr(engine.sampling, "sample_hbm_batch", hbm)
+    runner = SimpleNamespace(
+        selection=Sampling(Sampler()),
+        pooler=None,
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                get_vocab_size=lambda: 8, return_sampling_mask=False, logits_processors=None
+            )
+        ),
+        requests={request.req_id: request, other.req_id: other},
+        draws={},
+        rust_samplers={},
+        rust_draws={},
+        input_batch=None,
+    )
+    reference = engine.sampling.LogitsSampler(
+        "native",
+        0,
+        [7],
+        seed=37,
+        temperature=params.temperature,
+        frequency_penalty=params.frequency_penalty,
+    )
+
+    def reference_draw(sampler):
+        return engine.sampling.sample_batch([sampler], [logits])[0][0]
+
+    first, second, third = [reference_draw(reference) for _ in range(3)]
+    emitted = []
+    for step in range(3):
+        params.logprobs = 1 if framework_only and step == 1 else None
+        scheduled = [request, other] if step == 1 else [request]
+        runner.input_batch = batch(scheduled)
+        values = {current.req_id: [DeviceLogit(source, 0)] for current in scheduled}
+        result, _, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+        emitted.append(result["native"][0])
+        request.output_token_ids.extend(result["native"])
+    assert emitted[0] == first
+    assert emitted[2] == third
+    if not random:
+        assert emitted == [0, 0, 1]
+    restored = runner.rust_draws["native"][1].restore([first])
+    assert reference_draw(restored) == second

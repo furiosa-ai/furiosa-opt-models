@@ -12,6 +12,8 @@ from furiosa_opt_engine import decoder
 __all__ = [
     "LogitsSampler",
     "LogitsSamplerSnapshot",
+    "observe_batch",
+    "sample_batch",
     "sample_hbm_batch",
 ]
 
@@ -57,6 +59,27 @@ class LogitsSamplerSnapshot:
         r"""
         Restore this RNG point with generated tokens retained by the frontend.
         """
+
+def observe_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    tokens: typing.Sequence[builtins.int],
+    *,
+    snapshots: builtins.bool = False,
+) -> builtins.list[LogitsSamplerSnapshot] | None:
+    r"""
+    Observe framework-selected tokens without exposing native RNG or penalty-history internals.
+    """
+
+def sample_batch(
+    samplers: typing.Sequence[LogitsSampler],
+    logits: typing.Sequence[numpy.typing.NDArray[numpy.float32]],
+    *,
+    allowed_token_masks: numpy.typing.NDArray[numpy.uint8] | None = None,
+    snapshots: builtins.bool = False,
+) -> tuple[builtins.list[builtins.int], builtins.list[LogitsSamplerSnapshot] | None]:
+    r"""
+    Sample selected rows with per-request Rust state in one Python/Rust call.
+    """
 
 def sample_hbm_batch(
     samplers: typing.Sequence[LogitsSampler],

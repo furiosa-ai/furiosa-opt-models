@@ -2,7 +2,7 @@ use furiosa_opt_engine::sampling::{
     HostLogitsSampler, HostLogitsSamplerSnapshot, LogitsSamplerConfig, RequestId, SamplerContext,
     TokenConstraint,
 };
-use numpy::PyReadonlyArray2;
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
@@ -95,9 +95,62 @@ impl PyLogitsSamplerSnapshot {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_sample_hbm_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(py_sample_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(py_observe_batch, module)?)?;
     module.add_class::<PyLogitsSampler>()?;
     module.add_class::<PyLogitsSamplerSnapshot>()?;
     Ok(())
+}
+
+/// Sample selected rows with per-request Rust state in one Python/Rust call.
+#[gen_stub_pyfunction(module = "engine.sampling")]
+#[pyfunction(name = "sample_batch")]
+#[pyo3(signature = (samplers, logits, *, allowed_token_masks=None, snapshots=false))]
+fn py_sample_batch(
+    py: Python<'_>,
+    samplers: Vec<Py<PyLogitsSampler>>,
+    logits: Vec<PyReadonlyArray1<'_, f32>>,
+    allowed_token_masks: Option<PyReadonlyArray2<'_, u8>>,
+    snapshots: bool,
+) -> Result<(Vec<u32>, Option<Vec<Py<PyLogitsSamplerSnapshot>>>), Error> {
+    if samplers.len() != logits.len() {
+        return Err(PyValueError::new_err("sampler and logit row counts must match").into());
+    }
+    let logit_views = logits.iter().map(|row| row.as_array()).collect::<Vec<_>>();
+    let vocabulary = logit_views.first().map_or(0, |row| row.len());
+    if !samplers.is_empty() && vocabulary == 0 {
+        return Err(PyValueError::new_err("logit rows must have a vocabulary").into());
+    }
+    if logit_views.iter().any(|row| row.len() != vocabulary) {
+        return Err(
+            PyValueError::new_err("batch sampler logit rows must have equal widths").into(),
+        );
+    }
+    let logit_slices = logit_views
+        .iter()
+        .map(|row| {
+            row.as_slice()
+                .ok_or_else(|| PyValueError::new_err("batch sampler logits must be contiguous"))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let mask_view = allowed_token_masks.as_ref().map(|masks| masks.as_array());
+    if mask_view
+        .as_ref()
+        .is_some_and(|masks| masks.shape() != [samplers.len(), vocabulary.div_ceil(8)])
+    {
+        return Err(PyValueError::new_err("batch sampler mask shape does not match logits").into());
+    }
+    let masks = mask_view
+        .as_ref()
+        .map(|masks| {
+            masks
+                .as_slice()
+                .ok_or_else(|| PyValueError::new_err("batch sampler masks must be contiguous"))
+        })
+        .transpose()?;
+    let snapshots = sampler_snapshots(py, &samplers, snapshots)?;
+    let sampled = sample_rows(py, &samplers, &logit_slices, vocabulary, masks)?;
+    Ok((sampled, snapshots))
 }
 
 /// Copy selected decoder outputs to host memory and sample their rows in one Rust call.
@@ -205,6 +258,30 @@ fn py_sample_hbm_batch(
         sample_rows(py, &samplers, &logits, vocabulary, masks)?,
         snapshots,
     ))
+}
+
+/// Observe framework-selected tokens without exposing native RNG or penalty-history internals.
+#[gen_stub_pyfunction(module = "engine.sampling")]
+#[pyfunction(name = "observe_batch")]
+#[pyo3(signature = (samplers, tokens, *, snapshots=false))]
+fn py_observe_batch(
+    py: Python<'_>,
+    samplers: Vec<Py<PyLogitsSampler>>,
+    tokens: Vec<u32>,
+    snapshots: bool,
+) -> Result<Option<Vec<Py<PyLogitsSamplerSnapshot>>>, Error> {
+    if samplers.len() != tokens.len() {
+        return Err(PyValueError::new_err("sampler and observed token counts must match").into());
+    }
+    let mut retained = snapshots.then(|| Vec::with_capacity(samplers.len()));
+    for (sampler, token) in samplers.iter().zip(tokens) {
+        if let Some(retained) = &mut retained {
+            let inner = sampler.borrow(py).inner.snapshot();
+            retained.push(Py::new(py, PyLogitsSamplerSnapshot { inner })?);
+        }
+        sampler.borrow_mut(py).inner.observe(token);
+    }
+    Ok(retained)
 }
 
 fn sampler_snapshots(

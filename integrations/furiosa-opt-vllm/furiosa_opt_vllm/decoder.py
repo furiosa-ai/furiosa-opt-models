@@ -62,7 +62,7 @@ class Decoder:
         located = checkpoint.located(model, config.load_config.download_dir)
         mapped = located.mapped()
         loads = options(config)
-        if model.runner_type == "generate" and config.speculative_config is None:
+        if model.runner_type == "generate":
             loads = prefer_logits(loads, mapped)
         copy = mapped.read() if model.enable_sleep_mode else None
         device = engine.Device(engine.Placement(chips, PES))

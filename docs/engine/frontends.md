@@ -44,7 +44,7 @@ A scheduler step can hold more rows than one call takes, so the plugin splits it
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row the frontend samples from |
 | Prompt logprobs or pooling | `Keep.ALL`: every appended row |
 
-Token-output roots keep greedy tokens on the device, including speculative verification.
+Token-output roots keep greedy tokens on the device, including SGLang speculative verification and vLLM token-only fallback.
 For ordinary generation, a plugin selects a registered `Output.LOGITS` root when one exists.
 `sampling.sample_hbm_batch` waits for those submissions, copies their FP32 logits to host memory, and applies request-local Rust sampling in one Python/Rust call; it does not sample on the device.
 The optional `vocabulary` excludes padded output columns, and packed masks use LSB-first bytes.
@@ -68,3 +68,5 @@ Evicting a request releases its block assignments, not the cache allocation, and
 - Mixed chunks interleave prompt chunks with the running requests' decode rows in one step.
 
 The full step logic is in [`generation/sequence.py` of vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/sequence.py) and [of SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/sequence.py).
+
+The vLLM adapter selects the shared sampler per request, so a scored or constrained sibling does not switch another request's RNG or penalty implementation. Mixed batches copy each used submission once and pass already-host rows through `sample_batch`; all-native device rows use `sample_hbm_batch`. A previously native request that needs framework-only handling calls `observe_batch` with the actual emitted tokens, advancing its native stream and history and retaining pre-step rollback snapshots. It can return to native sampling without stale state.
