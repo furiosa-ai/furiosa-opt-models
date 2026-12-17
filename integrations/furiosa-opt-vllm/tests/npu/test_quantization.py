@@ -65,6 +65,70 @@ def _capture_channel_key_values(
         print(f"NPU K/V diagnostics could not be saved: {error}", file=sys.stderr)
 
 
+def _capture_channel_reference_layer0(reference: PreTrainedModel, tokens: torch.Tensor) -> None:
+    """Save the matching HF rotated Q and pre-o_proj attention output when diagnostics are on."""
+    import hashlib
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    if not os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS"):
+        return
+
+    import numpy as np
+    import torch
+
+    layer = reference.model.layers[0].self_attn
+    namespace = layer.forward.__globals__
+    rotate = namespace.get("apply_rotary_pos_emb")
+    if rotate is None:
+        print("HF layer-0 diagnostic skipped: Qwen attention has no rotary helper", file=sys.stderr)
+        return
+
+    captured: dict[str, torch.Tensor] = {}
+
+    def capture_rotated(query: torch.Tensor, key: torch.Tensor, *args: object, **kwargs: object):
+        query, key = rotate(query, key, *args, **kwargs)
+        captured["rotated_query"] = query.detach().transpose(1, 2).float().cpu().contiguous()
+        return query, key
+
+    def capture_attention(_module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]) -> None:
+        captured["attention_output"] = inputs[0].detach().float().cpu().contiguous()
+
+    namespace["apply_rotary_pos_emb"] = capture_rotated
+    hook = layer.o_proj.register_forward_pre_hook(capture_attention)
+    try:
+        with torch.inference_mode():
+            reference(input_ids=tokens, use_cache=False)
+    finally:
+        hook.remove()
+        namespace["apply_rotary_pos_emb"] = rotate
+
+    if set(captured) != {"rotated_query", "attention_output"}:
+        print(f"HF layer-0 diagnostic incomplete: {sorted(captured)}", file=sys.stderr)
+        return
+
+    directory = Path(os.environ["FURIOSA_OPT_LOGIT_DIAGNOSTICS"])
+    directory.mkdir(parents=True, exist_ok=True)
+    input_ids = tokens[0].tolist()
+    identity = {"label": "channel-scaled:Qwen/Qwen3-0.6B:HF-layer0", "input_ids": input_ids}
+    stem = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    path = directory / f"hf-layer0-{stem}.npz"
+    np.savez_compressed(
+        path,
+        rotated_query=captured["rotated_query"].numpy(),
+        attention_output=captured["attention_output"].numpy(),
+        input_ids=np.asarray(input_ids, dtype=np.int64),
+    )
+    metadata = identity | {
+        "layout": "row,query_head,head_dimension; attention is row,query_feature",
+        "dtype": "float32",
+        "shapes": {name: list(value.shape) for name, value in captured.items()},
+    }
+    path.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
+
+
 @pytest.fixture(scope="module", params=["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"])
 def checkpoint(request: pytest.FixtureRequest) -> str:
     """Each Qwen3 size this quantization serves that RNGD verifies."""
@@ -195,6 +259,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
                 magnitude = weight.float().abs().amax(dim=1, keepdim=True)
                 weight.copy_(Reference.fp8_weight(weight, magnitude))
     Reference.qwen3_norms(reference)
+    _capture_channel_reference_layer0(reference, tokens)
 
     chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])
     device = engine.Device(engine.Placement([chip], range(8)))

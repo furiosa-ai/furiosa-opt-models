@@ -16,6 +16,7 @@ use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError,
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
+use furiosa_opt_models::tensor::form::fp8::Granularity;
 use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Symbol, Topology, bf16, m};
 use safetensors::Dtype;
 
@@ -390,6 +391,86 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
             argmax(&scores(&mut device, output).await[0]),
             QWEN3_0_6B.continuation[1] as usize
         );
+    });
+}
+
+/// Captures the real channel-scaled Qwen3-0.6B layer-0 rotated query and pre-o_proj attention
+/// output for comparison with the matching Transformers intermediates. Run only with
+/// `FURIOSA_OPT_LOGIT_DIAGNOSTICS` set to a persistent output directory.
+#[test]
+#[ignore = "focused NPU diagnostic for channel-scaled Qwen3 layer-0 intermediates"]
+fn captures_channel_scaled_qwen3_layer0_attention_inputs_and_output() {
+    const INPUT: [i32; 33] = [
+        785, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 576, 3974, 13876, 38835, 34208,
+        916, 279, 15678, 5562, 13, 576, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 576,
+        3974, 13876,
+    ];
+    let directory = std::env::var_os("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
+        .expect("set FURIOSA_OPT_LOGIT_DIAGNOSTICS to save layer-0 captures");
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision))
+        .quantized(Granularity::Channel)
+        .unwrap();
+    let mut device = device();
+    type Diagnostic =
+        qwen3::diagnostics::Model<qwen3::Size<"0.6B">, form::ChannelScaled, bf16, Hbm, 28>;
+    let model: Diagnostic = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
+    let instance = Instance::new(model, Tiling::Adaptive);
+    let limits = instance.limits();
+    let cache = Cache::new(&device, &limits.cache, CACHED).unwrap();
+    qwen3::diagnostics::clear();
+
+    runtime().block_on(async {
+        let prompt = request(&mut device, &BLOCKS, (0, &INPUT), Keep::All).await;
+        let served: &dyn Served = &instance;
+        served
+            .forward(&mut device, &cache, std::slice::from_ref(&prompt), &[])
+            .await
+            .unwrap();
+        let (query, attention) =
+            qwen3::diagnostics::take().expect("layer 0 captured rotated query and attention");
+
+        let mut query_bytes = vec![0; query.size()];
+        query
+            .to_host(&mut device.pdma)
+            .output(&mut query_bytes[..])
+            .await
+            .unwrap();
+        let mut attention_bytes = vec![0; attention.size()];
+        attention
+            .to_host(&mut device.pdma)
+            .output(&mut attention_bytes[..])
+            .await
+            .unwrap();
+
+        let directory = std::path::PathBuf::from(directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("channel-qwen3-0.6b-layer0-rotated-query.bf16"),
+            &query_bytes,
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("channel-qwen3-0.6b-layer0-attention-output.bf16"),
+            &attention_bytes,
+        )
+        .unwrap();
+        let row_bytes = 16 * 128 * std::mem::size_of::<bf16>();
+        let metadata = serde_json::json!({
+            "checkpoint": "Qwen/Qwen3-0.6B",
+            "input_ids": INPUT,
+            "layout": "row,query_head,head_dimension",
+            "dtype": "bfloat16",
+            "live_rows": INPUT.len(),
+            "query_shape": [query.size() / row_bytes, 16, 128],
+            "attention_shape": [attention.size() / row_bytes, 16, 128],
+            "query_file": "channel-qwen3-0.6b-layer0-rotated-query.bf16",
+            "attention_file": "channel-qwen3-0.6b-layer0-attention-output.bf16",
+        });
+        std::fs::write(
+            directory.join("channel-qwen3-0.6b-layer0-attention.json"),
+            serde_json::to_vec_pretty(&metadata).unwrap(),
+        )
+        .unwrap();
     });
 }
 

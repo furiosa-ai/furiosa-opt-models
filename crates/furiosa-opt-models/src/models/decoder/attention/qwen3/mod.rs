@@ -563,6 +563,113 @@ pub type Catalog<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>
 /// The catalog's body: the embedding, the layers and the final norm.
 pub type CatalogBody<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>>::Body;
 
+/// Test-only model bindings used to retain the first layer's rotated query and attention result.
+/// The production catalog remains `Catalog`; this separate tree changes only the attention
+/// wrapper and otherwise loads the same checkpoint paths and uses the same operations.
+#[doc(hidden)]
+pub mod diagnostics {
+    use super::*;
+    use crate::Module;
+    use crate::load::Load;
+    use crate::tensor::memory::residency::Residency;
+    use furiosa_opt_std::prelude::{Device, DeviceSend, HbmBuffer};
+    use std::sync::{Mutex, OnceLock};
+
+    /// A tensor whose backing buffer can be retained for a test to read after its launch.
+    pub trait Buffer: Clone + Send + 'static {
+        fn buffer(&self) -> HbmBuffer;
+    }
+
+    impl<D, Element> Buffer for HbmTensor<D, Chip, Element>
+    where
+        D: MaterializableScalar,
+        Element: M,
+    {
+        fn buffer(&self) -> HbmBuffer {
+            self.clone().into_buffer()
+        }
+    }
+
+    static CAPTURE: OnceLock<Mutex<Option<(HbmBuffer, HbmBuffer)>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<(HbmBuffer, HbmBuffer)>> {
+        CAPTURE.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Clears the previous layer-0 capture before a diagnostic model call.
+    pub fn clear() {
+        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    /// Takes the captured rotated-query and pre-output-projection attention buffers.
+    pub fn take() -> Option<(HbmBuffer, HbmBuffer)> {
+        slot()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
+    }
+
+    /// A wrapper for one attention operation. Each model call retains only its first invocation,
+    /// which is layer 0, while forwarding the original query and attention result unchanged.
+    #[derive(DeviceSend, Load, Residency)]
+    #[residency(children(Inner))]
+    pub struct CaptureAttention<Inner> {
+        #[load(rename = "")]
+        pub inner: Inner,
+    }
+
+    impl<X, Inner> !crate::Op<&X> for CaptureAttention<Inner> {}
+
+    impl<'s, E, Q, C, R, Y, Inner> Module<(&Q, C, R), E, &'s mut ()> for CaptureAttention<Inner>
+    where
+        Q: Buffer,
+        Y: Buffer,
+        Inner: for<'q, 'state> Module<(&'q Q, C, R), E, &'state mut (), Output = Y>,
+    {
+        type Output = Y;
+
+        fn forward(&self, device: &mut Device, env: E, _: &'s mut (), input: (&Q, C, R)) -> Y {
+            let query = input.0.buffer();
+            let output = self.inner.forward(device, env, &mut (), input);
+            let mut captured = slot().lock().unwrap_or_else(|poison| poison.into_inner());
+            if captured.is_none() {
+                *captured = Some((query, output.buffer()));
+            }
+            output
+        }
+    }
+
+    /// The ordinary Qwen3 checkpoint tree with only its attention child wrapped for diagnostics.
+    pub type Catalog<S, P, C, X, const N: usize> = super::Qwen3ForCausalLM<
+        Embed<S, X>,
+        Qkv<S, P, X>,
+        QueryNorm<S, X>,
+        KeyNorm<S, X>,
+        Rotary<HeadOf<S>, HeadOf<S>, C>,
+        Scatter,
+        Gather,
+        CaptureAttention<Attend<S>>,
+        Named<"o_proj", <P as Form>::Output<<S as Geometry>::Queries, Hidden<S>, X>>,
+        Ffn<S, P, X>,
+        Norm<S, Hidden<S>, X>,
+        Add,
+        LmHead<S, X>,
+        N,
+        Stack,
+    >;
+
+    /// The layer body expected by a Qwen3 launch, derived from the diagnostic catalog above.
+    pub type CatalogBody<S, P, C, X, const N: usize> = Catalog<S, P, C, X, N>::Body;
+
+    /// A causal decoder using the diagnostic layer body and otherwise the ordinary launch path.
+    pub type Model<S, P, C, X, const N: usize> = crate::models::decoder::attention::ForCausalLM<
+        S,
+        crate::models::decoder::launch::Over<S, CatalogBody<S, P, C, X, N>, P>,
+        LmHead<S, X>,
+        P,
+    >;
+}
+
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
