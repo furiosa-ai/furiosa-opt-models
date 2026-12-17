@@ -48,11 +48,11 @@ type Pass<R, T> = m![R / ({Symbol<T>})];
 type Stacked<R, T, W> = m![{Pass<R,T>},{Shape<T,W>}];
 
 #[derive(Clone, Debug)]
-struct Tile<R, const SPLIT: bool>(PhantomData<R>);
+struct Tile<R, W, const SPLIT: bool>(PhantomData<(R, W)>);
 
-impl<R: AxisName, const SPLIT: bool> AxisName for Tile<R, SPLIT> {
+impl<R: AxisName, W: AxisName, const SPLIT: bool> AxisName for Tile<R, W, SPLIT> {
     const NAME: Ident = Ident::new("ReduceRows");
-    const SIZE: usize = collective::residual_rows(R::SIZE, SPLIT);
+    const SIZE: usize = collective::residual_rows(R::SIZE, SPLIT, W::SIZE / stripes(512, W::SIZE));
 }
 
 axes![Four = 4];
@@ -109,14 +109,14 @@ impl<R: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<R, W>, P)> for AllRed
             assert!(W::SIZE.is_multiple_of(64) && W::SIZE <= 64 * 256);
         }
         if const { R::SIZE >= 16 } {
-            tiled::<R, Tile<R, true>, W>(device, input, residual, |device, tile, prior| {
-                self.quarters::<Packets<Tile<R, true>, W>, Lanes<Tile<R, true>, W>, _>(
+            tiled::<R, Tile<R, W, true>, W>(device, input, residual, |device, tile, prior| {
+                self.quarters::<Packets<Tile<R, W, true>, W>, Lanes<Tile<R, W, true>, W>, _>(
                     device, tile, prior,
                 )
             })
         } else {
-            tiled::<R, Tile<R, false>, W>(device, input, residual, |device, tile, prior| {
-                self.whole::<Packets<Tile<R, false>, W>, Lanes<Tile<R, false>, W>, _>(
+            tiled::<R, Tile<R, W, false>, W>(device, input, residual, |device, tile, prior| {
+                self.whole::<Packets<Tile<R, W, false>, W>, Lanes<Tile<R, W, false>, W>, _>(
                     device, tile, prior,
                 )
             })
@@ -234,7 +234,7 @@ impl AllReduce<Parallel<4>> {
         shared: DmTensor<bf16, Chips, C, S, W>,
     ) -> Rows<R, H> {
         const {
-            assert!(matches!(R::SIZE, 1 | 4) && H::SIZE == 6144);
+            assert!(matches!(R::SIZE, 1 | 2 | 4) && H::SIZE == 6144);
         }
         type Slice<R, H> = Local<bf16, ExpertPackets, ExpertSlices<R>, m![H / 3072]>;
         let prior: ExpertRows<R, H> = residual.to_dm(&mut device.tdma);

@@ -4,7 +4,9 @@
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::models::{Class, Family, Implements};
 use crate::ops::{
-    attention::gqa::Pages, embedding::Embedding, linear::Affine, normalization::RmsNorm,
+    attention::gqa::{Pages, Stream},
+    linear::Affine,
+    normalization::RmsNorm,
     rotary::Rotation,
 };
 use crate::tensor::{
@@ -29,10 +31,18 @@ pub struct ForCausalLM<E = crate::modules::feedforward::exaone::Routed<Hidden>, 
     pub lm_head: H,
 }
 
+/// One contiguous quarter of each BF16 embedding row lives on each chip.
+/// Gather the selected rows before exchanging the four parts.
+#[derive(DeviceSend, Load)]
+pub struct Embeddings<V: AxisName = Vocabulary> {
+    pub weight:
+        Sharded<LocalHidden, V, Hidden, V, Chips, HbmTensor<bf16, Chips, m![V, LocalHidden]>>,
+}
+
 /// The dense first layer and the remaining sparse layers have different weight trees.
 #[derive(DeviceSend, Load)]
 pub struct Model<E> {
-    pub embed_tokens: Embedding<Vocabulary, Hidden, Chips>,
+    pub embed_tokens: Embeddings,
     pub layers: Layers<E>,
     pub norm: Norm<Hidden>,
 }
@@ -111,7 +121,7 @@ pub struct Input<R: AxisName, Keep: AxisName = R> {
     pub rotation: Rotation<Head, Chips, R>,
     pub slots: Tokens<R>,
     pub sliding: Pages<R, Sliding, Chips>,
-    pub full: Pages<R, Windows, Chips>,
+    pub full: Stream<R, Windows, Chips>,
     /// Set to one only when, in each 128-row tile, the final 16 global
     /// histories cover the block lists and visible keys of the earlier
     /// rows in their respective columns. Zero permits arbitrary histories.
@@ -121,6 +131,9 @@ pub struct Input<R: AxisName, Keep: AxisName = R> {
     /// prefix in that pair. The final row always has a separate read.
     pub shared_local_prefix: HbmTensor<i32, Chips, m![1]>,
     pub keep: Tokens<Keep>,
+    /// Number of real rows, including those whose tokens are discarded.
+    /// A padded suffix repeats the final query but must never write KV.
+    pub live: HbmTensor<i32, Chips, m![1]>,
 }
 
 /// Ordered prefill chunks share one expert dispatch. Each has its
@@ -142,6 +155,7 @@ pub const THETA: f32 = 1_000_000.;
 pub const WINDOW: usize = 128;
 axes![
     Hidden = 6144,
+    LocalHidden = 1536,
     Vocabulary = 153600,
     Dense = 18432,
     DenseLocal = 4608,
@@ -154,7 +168,7 @@ axes![
     LocalQuery = 2048,
     Kv = 1024,
     LocalKv = 256,
-    Windows = 5,
+    Windows = 512, // 262,144 keys in partitions of 512
     Sliding = 1
 ];
 

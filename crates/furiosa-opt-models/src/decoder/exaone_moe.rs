@@ -2,21 +2,23 @@
 //! physical cache addresses for the full history and another for the sliding window.
 //! Both attend through the current token, even in the middle of a prompt chunk.
 
-use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows, Table};
+use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
 use crate::{Tiling, forward_four};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::models::decoder::attention::exaone_moe::{
     Cache, Chips, DEPTH, ForCausalLM, Hidden, Input, Segmented, Tokens, Windows,
 };
 use furiosa_opt_models::ops::attention::gqa::{Cache as Span, Pages};
-use furiosa_opt_models::ops::index::table::BlockIndex;
+use furiosa_opt_models::ops::index::copy_four;
 use furiosa_opt_models::ops::rotary::Rotation;
 use furiosa_opt_models::tensor::{axis::Rows as Count, cache::Block, memory::alias};
 use furiosa_opt_std::prelude::*;
-use std::{convert::Infallible, io, marker::PhantomData};
+use std::{convert::Infallible, io, ops::Range};
 
+mod dispatch;
 mod plan;
 
+use dispatch::{Dispatch, Launch};
 use plan::{Layer, Plan, reads};
 
 /// The engine dispatches the prompt and decode widths compiled for the four-chip tree.
@@ -25,18 +27,18 @@ impl<E, H> Decoder for ForCausalLM<E, H>
 where
     Self: DeviceSend + Send + Sync,
     for<'a, 'b> Self: Module<&'a Input<Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>
+        + Module<&'a Input<Count<2>>, (), &'b mut Cache, Output = Tokens<Count<2>>>
         + Module<&'a Input<Count<4>>, (), &'b mut Cache, Output = Tokens<Count<4>>>
+        + Module<&'a Input<Count<8>>, (), &'b mut Cache, Output = Tokens<Count<8>>>
         + Module<&'a Input<Count<16>>, (), &'b mut Cache, Output = Tokens<Count<16>>>
+        + Module<&'a Input<Count<32>>, (), &'b mut Cache, Output = Tokens<Count<32>>>
+        + Module<&'a Input<Count<64>>, (), &'b mut Cache, Output = Tokens<Count<64>>>
         + Module<&'a Input<Count<256>, Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>
-        + Module<&'a Input<Count<256>, Count<2>>, (), &'b mut Cache, Output = Tokens<Count<2>>>
+        + Module<&'a Input<Count<256>, Count<64>>, (), &'b mut Cache, Output = Tokens<Count<64>>>
         + Module<&'a Input<Count<128>>, (), &'b mut Cache, Output = Tokens<Count<128>>>
-        + Module<
-            &'a Segmented<Count<16>, 8, Count<128>>,
-            (),
-            &'b mut Cache,
-            Output = Tokens<Count<16>>,
-        > + Module<&'a Segmented<Count<1>, 4>, (), &'b mut Cache, Output = Tokens<Count<1>>>
-        + Module<&'a Segmented<Count<4>>, (), &'b mut Cache, Output = Tokens<Count<4>>>
+        + Module<&'a Segmented<Count<64>, 4>, (), &'b mut Cache, Output = Tokens<Count<64>>>
+        + Module<&'a Segmented<Count<1>, 4>, (), &'b mut Cache, Output = Tokens<Count<1>>>
+        + Module<&'a Segmented<Count<64>>, (), &'b mut Cache, Output = Tokens<Count<64>>>
         + Module<&'a Input<Count<128>, Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>,
 {
     const CHIPS: usize = Chips::SIZE;
@@ -59,7 +61,9 @@ where
                 groups: vec![Group {
                     pool: 0,
                     layers: 0..DEPTH,
-                    kind: Kind::Paged,
+                    // Each layer has its own KV base, so a full context can
+                    // span more than one contiguous HBM allocation.
+                    kind: Kind::LayerPaged,
                     window: None,
                 }],
             },
@@ -90,83 +94,172 @@ where
                 "K-EXAONE only serves adaptive tiling",
             ));
         }
-        let (segments, blocks) = batch.row_segments(0);
-        let plan = (&segments[..], blocks);
-        match (segments.len(), batch.kept().len()) {
-            (1, _) => call::<Count<1>, Count<1>, _>(self, device, layers, &batch, plan).await,
-            (4, _) => call::<Count<4>, Count<4>, _>(self, device, layers, &batch, plan).await,
-            (16, _) => call::<Count<16>, Count<16>, _>(self, device, layers, &batch, plan).await,
-            (1024, 0..=1) => {
-                combined::<Count<1024>, Count<1>, 4, Count<256>, _>(
-                    self, device, layers, &batch, plan,
-                )
-                .await
-            }
-            (1024, 2..=16) => {
-                combined::<Count<1024>, Count<16>, 8, Count<128>, _>(
-                    self, device, layers, &batch, plan,
-                )
-                .await
-            }
-            (512, 0..=4) => {
-                combined::<Count<512>, Count<4>, 2, Count<256>, _>(
-                    self, device, layers, &batch, plan,
-                )
-                .await
-            }
-            (256, 2) => call::<Count<256>, Count<2>, _>(self, device, layers, &batch, plan).await,
-            (256, 0..=1) => {
-                call::<Count<256>, Count<1>, _>(self, device, layers, &batch, plan).await
-            }
-            (128, 128) => {
-                call::<Count<128>, Count<128>, _>(self, device, layers, &batch, plan).await
-            }
-            (128, 0..=1) => {
-                call::<Count<128>, Count<1>, _>(self, device, layers, &batch, plan).await
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "K-EXAONE supports 1, 4, 16 rows or 128/256/512/1024 rows keeping at most one/two/four/sixteen respectively, or all 128 rows for verification",
-            )),
+        let (mut segments, blocks) = batch.row_segments(0);
+        let live = segments.len();
+        let dispatch = Dispatch::new(live, batch.kept(), layers[0].tokens.len());
+        let last = dispatch
+            .launches
+            .last()
+            .expect("a validated batch has rows");
+        // Copy each padded row's history and ID together. The scatter
+        // prefix excludes these rows even on a partial tile.
+        let padding = last.padding(live);
+        for &row in &padding {
+            segments.push(segments[row]);
         }
+        let mut arrays = Vec::new();
+        for part in &dispatch.launches {
+            let plan = (&segments[part.rows.clone()], blocks);
+            arrays.extend(part.reads(plan, (live - part.rows.start).min(part.rows.len())));
+        }
+        let (ids, views) = batch
+            .stage_reads::<Chips>(device, &padding, &arrays)
+            .await?;
+        let mut views = views.into_iter();
+        let count = last.output.end;
+        let storage =
+            HbmBuffer::alloc(device, count * size_of::<i32>()).map_err(io::Error::other)?;
+        for part in &dispatch.launches {
+            let tokens = ids.alias(bytes(&part.rows)).map_err(io::Error::other)?;
+            let output = storage
+                .alias(bytes(&part.output))
+                .map_err(io::Error::other)?;
+            let args = (
+                self,
+                &mut *device,
+                &mut *layers,
+                &tokens,
+                &output,
+                &mut views,
+            );
+            match (part.rows.len(), part.output.len()) {
+                (1, 1) => call::<1, 1, _>(args),
+                (2, 2) => call::<2, 2, _>(args),
+                (4, 4) => call::<4, 4, _>(args),
+                (8, 8) => call::<8, 8, _>(args),
+                (16, 16) => call::<16, 16, _>(args),
+                (32, 32) => call::<32, 32, _>(args),
+                (64, 64) => call::<64, 64, _>(args),
+                (128, 1) => call::<128, 1, _>(args),
+                (128, 128) => call::<128, 128, _>(args),
+                (256, 1) => call::<256, 1, _>(args),
+                (256, 64) => call::<256, 64, _>(args),
+                (512, 64) => combined::<64, 2, _>(args),
+                (1024, 1) => combined::<1, 4, _>(args),
+                (1024, 64) => combined::<64, 4, _>(args),
+                _ => unreachable!("dispatch emits only compiled forms"),
+            }?;
+        }
+        select(device, &storage, &dispatch.selected)
     }
 }
 
-/// Maximum words of the compact block tables of one call, including a full final window.
-#[derive(Debug, Clone)]
-struct Tables<R>(PhantomData<R>);
-impl<R: AxisName> AxisName for Tables<R> {
-    const NAME: Ident = Ident::new("Tables");
-    const SIZE: usize = R::SIZE * Windows::SIZE * BlockIndex::SIZE;
+fn bytes(rows: &Range<usize>) -> Range<usize> {
+    rows.start * size_of::<i32>()..rows.end * size_of::<i32>()
 }
 
-async fn call<R: AxisName, K: AxisName, M>(
-    model: &M,
+/// A single launch gathers in request order. Across launches, the one-row
+/// requests may have moved ahead of earlier prompts, and head outputs can
+/// have unused rows. Compact only when the IDs are not already contiguous.
+fn select(
     device: &mut Device,
-    cache: &mut Cache,
-    batch: &Batch<'_, Infallible>,
-    plan: Plan<'_>,
-) -> io::Result<Rows<i32, m![1]>>
+    storage: &HbmBuffer,
+    selected: &[usize],
+) -> io::Result<Rows<i32, m![1]>> {
+    let first = selected.first().copied().unwrap_or(0);
+    let range = first..first + selected.len();
+    if selected.iter().copied().eq(range.clone()) {
+        return Rows::new(storage, range);
+    }
+    let packed =
+        HbmBuffer::alloc(device, selected.len() * size_of::<i32>()).map_err(io::Error::other)?;
+    let view =
+        |buffer: &HbmBuffer, i: usize| buffer.alias(bytes(&(i..i + 1))).map_err(io::Error::other);
+    let sources = selected
+        .iter()
+        .map(|&i| view(storage, i))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut targets = (0..selected.len())
+        .map(|i| view(&packed, i))
+        .collect::<io::Result<Vec<_>>>()?;
+    copy_four(device, sources.iter().zip(&mut targets))?;
+    Rows::new(&packed, 0..selected.len())
+}
+
+impl Launch {
+    /// Repeating one query can force another weight fetch for each
+    /// eight padded rows that select its experts. Spread duplicates
+    /// across the live queries of a grouped decode launch instead.
+    fn padding(&self, live: usize) -> Vec<usize> {
+        let source = if matches!(self.rows.len(), 16 | 32 | 64) {
+            self.rows.start..live
+        } else {
+            live - 1..live
+        };
+        source.cycle().take(self.rows.end - live).collect()
+    }
+
+    fn reads(&self, plan: Plan<'_>, live: usize) -> Vec<(Vec<i32>, usize)> {
+        let capacity = self.output.len();
+        if self.rows.len() < 512 {
+            let mut arrays = match capacity {
+                1 => reads::<Count<1>>(plan, &self.kept),
+                2 => reads::<Count<2>>(plan, &self.kept),
+                4 => reads::<Count<4>>(plan, &self.kept),
+                8 => reads::<Count<8>>(plan, &self.kept),
+                16 => reads::<Count<16>>(plan, &self.kept),
+                32 => reads::<Count<32>>(plan, &self.kept),
+                64 => reads::<Count<64>>(plan, &self.kept),
+                128 => reads::<Count<128>>(plan, &self.kept),
+                _ => unreachable!("compiled output width"),
+            };
+            arrays.push((vec![live as i32], 1));
+            return arrays;
+        }
+        // Attention is tiled, but the final gather addresses all hidden
+        // rows of this launch in their original order.
+        let (segments, blocks) = plan;
+        let tile = 256;
+        let mut arrays = Vec::new();
+        for (i, chunk) in segments.chunks_exact(tile).enumerate() {
+            let count = live.saturating_sub(i * tile).min(tile);
+            arrays.extend(reads::<Count<1>>((chunk, blocks), &[]));
+            arrays.push((vec![count as i32], 1));
+        }
+        let mut selected = vec![0; capacity];
+        for (&index, offset) in self.kept.iter().zip(&mut selected) {
+            *offset = (index * Hidden::SIZE * size_of::<bf16>()) as i32;
+        }
+        arrays.push((selected, capacity));
+        arrays
+    }
+}
+
+type Args<'a, M> = (
+    &'a M,
+    &'a mut Device,
+    &'a mut Cache,
+    &'a HbmBuffer,
+    &'a HbmBuffer,
+    &'a mut std::vec::IntoIter<HbmBuffer>,
+);
+
+fn call<const R: usize, const K: usize, M>(
+    (model, device, cache, ids, storage, views): Args<'_, M>,
+) -> io::Result<()>
 where
     M: DeviceSend + Sync,
-    for<'a, 'b> M: Module<&'a Input<R, K>, (), &'b mut Cache, Output = Tokens<K>>,
+    for<'a, 'b> M:
+        Module<&'a Input<Count<R>, Count<K>>, (), &'b mut Cache, Output = Tokens<Count<K>>>,
 {
-    let reads = reads::<K>(plan, batch.kept());
-    let (staged, views) = batch
-        .stage::<R, Tables<R>, Chips>(device, &reads, (0, Table::Blocks))
-        .await?;
-    let input = operands::<R, K>(alias(&staged.tokens, ..)?, &mut views.into_iter())?;
-    // Each chip writes its own identical greedy tokens. Use local storage so the next call
-    // can consume them without a peer-memory fence.
-    let storage = HbmBuffer::alloc(device, K::SIZE * size_of::<i32>()).map_err(io::Error::other)?;
-    let mut output = alias(&storage, ..)?;
+    let input = operands::<Count<R>, Count<K>>(alias(ids, ..)?, views)?;
+    let mut output = alias(storage, ..)?;
     launch(forward_four, (device, model, (), cache, &input))
         .output(&mut output)
         .submit()
         .accepted()
         .map(drop)
-        .map_err(io::Error::other)?;
-    Rows::new(&storage, 0..batch.kept().len())
+        .map_err(io::Error::other)
 }
 
 fn pages<R: AxisName, W: AxisName>(
@@ -194,61 +287,119 @@ fn operands<R: AxisName, K: AxisName>(
         slots: alias(&next(), ..)?,
         keep: alias(&next(), ..)?,
         sliding: pages(&mut next)?,
-        full: pages(&mut next)?,
+        full: plan::full(&mut next)?,
         shared_prefix: alias(&next(), ..)?,
         shared_local_prefix: alias(&next(), ..)?,
+        live: alias(&next(), ..)?,
     })
 }
 
-/// The attention chunks keep independent per-row histories. Token indices
-/// sent to the final gather refer to the concatenation in original row order.
-async fn combined<Full: AxisName, K: AxisName, const N: usize, Tile: AxisName, M>(
-    model: &M,
-    device: &mut Device,
-    cache: &mut Cache,
-    batch: &Batch<'_, Infallible>,
-    (segments, blocks): Plan<'_>,
-) -> io::Result<Rows<i32, m![1]>>
+fn combined<const K: usize, const N: usize, M>(
+    (model, device, cache, ids, storage, views): Args<'_, M>,
+) -> io::Result<()>
 where
     M: DeviceSend + Sync,
-    for<'a, 'b> M: Module<&'a Segmented<K, N, Tile>, (), &'b mut Cache, Output = Tokens<K>>,
+    for<'a, 'b> M: Module<&'a Segmented<Count<K>, N>, (), &'b mut Cache, Output = Tokens<Count<K>>>,
 {
-    const {
-        assert!(Full::SIZE == N * Tile::SIZE);
-    }
-    let mut reads: Vec<_> = segments
-        .chunks_exact(Tile::SIZE)
-        .flat_map(|half| reads::<Count<1>>((half, blocks), &[]))
-        .collect();
-    let mut selected = vec![0; K::SIZE];
-    for (&index, offset) in batch.kept().iter().zip(&mut selected) {
-        *offset = (index * Hidden::SIZE * size_of::<bf16>()) as i32;
-    }
-    reads.push((selected, K::SIZE));
-    let (staged, views) = batch
-        .stage::<Full, Tables<Full>, Chips>(device, &reads, (0, Table::Blocks))
-        .await?;
-    let mut views = views.into_iter();
-    let split = Tile::SIZE * size_of::<i32>();
+    let split = 256 * size_of::<i32>();
     let chunks = (0..N)
-        .map(|index| {
-            operands(
-                alias(&staged.tokens, index * split..(index + 1) * split)?,
-                &mut views,
-            )
-        })
+        .map(|index| operands(alias(ids, index * split..(index + 1) * split)?, views))
         .collect::<io::Result<Vec<_>>>()?;
-    let input = Segmented::<K, N, Tile> {
+    let input = Segmented::<Count<K>, N> {
         chunks: chunks.try_into().unwrap_or_else(|_| unreachable!()),
         keep: alias(&views.next().expect("one selection array"), ..)?,
     };
-    let storage = HbmBuffer::alloc(device, K::SIZE * size_of::<i32>()).map_err(io::Error::other)?;
-    let mut output = alias(&storage, ..)?;
+    let mut output = alias(storage, ..)?;
     launch(forward_four, (device, model, (), cache, &input))
         .output(&mut output)
         .submit()
         .accepted()
         .map(drop)
-        .map_err(io::Error::other)?;
-    Rows::new(&storage, 0..batch.kept().len())
+        .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padding_stays_within_the_final_launch() {
+        for (start, width, live, expected) in [
+            (0, 32, 29, vec![0, 1, 2]),
+            (64, 16, 77, vec![64, 65, 66]),
+            (8, 64, 68, vec![8, 9, 10, 11]),
+            (16, 16, 32, vec![]),
+            (0, 256, 253, vec![252, 252, 252]),
+        ] {
+            let launch = Launch {
+                rows: start..start + width,
+                kept: vec![],
+                output: 0..width,
+            };
+            assert_eq!(launch.padding(live), expected);
+        }
+    }
+
+    #[test]
+    fn padding_stops_cache_writes_at_the_final_live_row_of_each_tile() {
+        // Start between both logical block and global partition boundaries.
+        // Consecutive pages have descending physical IDs.
+        let blocks: Vec<_> = (0..160).rev().collect();
+        let cached = 1023;
+        for (width, capacity, tile) in [
+            (2, 2, 2),
+            (4, 4, 4),
+            (8, 8, 8),
+            (16, 16, 16),
+            (32, 32, 32),
+            (64, 64, 64),
+            (128, 1, 128),
+            (128, 128, 128),
+            (256, 64, 256),
+            (512, 64, 256),
+            (1024, 1, 256),
+            (1024, 64, 256),
+        ] {
+            for padding in [0, 1, 127.min(tile - 1)] {
+                let live = width - padding;
+                let segments: Vec<_> = (0..width)
+                    .map(|i| {
+                        let p = cached + i.min(live - 1) as i32;
+                        [i as i32, 1, p, 0, p / 16 + 1]
+                    })
+                    .collect();
+                let launch = Launch {
+                    rows: 0..width,
+                    kept: (0..live).rev().take(capacity).collect(),
+                    output: 0..capacity,
+                };
+                let views = launch.reads((&segments, &blocks), live);
+                let operands = reads::<Count<1>>((&segments[..1], &blocks), &[]).len() + 1;
+                let mut tiles = views.chunks_exact(operands);
+                assert_eq!(tiles.len(), width / tile);
+                let mut written = 0;
+                for chunk in &mut tiles {
+                    let count = chunk.last().unwrap().0[0] as usize;
+                    assert_eq!(count, tile.min(live - written));
+                    assert_ne!(count, 0);
+                    let slots = &chunk[2].0;
+                    assert_eq!(slots.len(), tile);
+                    for (i, &offset) in slots.iter().enumerate() {
+                        let p = cached + (written + i.min(count - 1)) as i32;
+                        assert_eq!(offset, blocks[(p / 16) as usize] * 16384 + p % 16 * 1024);
+                    }
+                    written += count;
+                }
+                assert_eq!(written, live);
+                let offsets = if tile == width {
+                    &views[3].0
+                } else {
+                    &tiles.remainder()[0].0
+                };
+                for (&row, &offset) in launch.kept.iter().zip(offsets) {
+                    assert_eq!(offset, row as i32 * 12288);
+                }
+            }
+        }
+    }
 }

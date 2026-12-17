@@ -98,10 +98,12 @@ impl Attention {
                 pair.view_mut()
                     .tile::<m![KeyValue], 1, m![R,KeyValue=1#{!}2,Head]>(0),
             );
-        Scatter.forward(
-            device,
-            (&mut *cache, (&input.slots, Live::<(), R>::all()), &pair),
-        );
+        let live = if const { R::SIZE == 1 } {
+            Live::<(), R>::all()
+        } else {
+            Live::<(), R>::read(&input.live)
+        };
+        Scatter.forward(device, (&mut *cache, (&input.slots, live), &pair));
         let mut out = Queries::new();
         heads
             .view()

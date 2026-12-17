@@ -79,7 +79,7 @@ impl<H: AxisName> Router<H> {
     ) -> (Slots<i32, R>, Slots<f32, R>, T) {
         let logits = if let Some(logits) = logits {
             logits
-        } else if const { R::SIZE >= 128 } {
+        } else if const { R::SIZE >= 32 } {
             router_input::scores(device, input, self.gate.tensor())
         } else {
             let weight = self.stage(device);
@@ -146,6 +146,12 @@ fn row_table<D: MaterializableScalar, R: AxisName, C: M>(
         load::<D, R, C, m![1#64,4]>(device, table)
     } else if const { R::SIZE <= 16 } {
         load::<D, R, C, m![1#16,16]>(device, table)
+    } else if const { R::SIZE <= 32 } {
+        load::<D, R, C, m![1#8,32]>(device, table)
+    } else if const { R::SIZE <= 64 } {
+        load::<D, R, C, m![1#4,64]>(device, table)
+    } else if const { R::SIZE <= 128 } {
+        load::<D, R, C, m![1#2,128]>(device, table)
     } else {
         load::<D, R, C, m![256]>(device, table)
     }
@@ -309,11 +315,22 @@ fn select<R: AxisName, C: M, T>(
     ranks: &HbmTensor<i32, Chips, m![E]>,
     prefetch: impl FnOnce(&mut Device) -> T,
 ) -> (Slots<i32, R, C>, Slots<f32, R, C>, T) {
+    let bias = row_table::<f32, R, C>(device, bias);
+    let ranks = row_table::<i32, R, C>(device, ranks);
+    select_resident(device, logits, &bias, &ranks, prefetch)
+}
+
+fn select_resident<R: AxisName, C: M, T>(
+    device: &mut Device,
+    logits: &Each<f32, R, C>,
+    bias: &Each<f32, R, C>,
+    ranks: &Each<i32, R, C>,
+    prefetch: impl FnOnce(&mut Device) -> T,
+) -> (Slots<i32, R, C>, Slots<f32, R, C>, T) {
     const {
         assert!(R::SIZE <= 256);
     }
-    let bias = row_table::<f32, R, C>(device, bias);
-    let ranks = row_table::<i32, R, C>(device, ranks);
+
     // Selection has no remaining HBM reads. Start independent transfers
     // before the sigmoid and the pairwise comparisons.
     let pending = prefetch(device);
@@ -331,7 +348,7 @@ fn select<R: AxisName, C: M, T>(
         .commit_trim::<Packet>()
         .commit();
 
-    let bias = register(device, &bias);
+    let bias = register(device, bias);
     let scores: Each<f32, R, C> = device
         .main
         .begin(values.view())
@@ -372,7 +389,7 @@ fn select<R: AxisName, C: M, T>(
         .commit_trim::<Packet>()
         .commit();
 
-    let selected = winners(device, &scores, &ranks, &payload);
+    let selected = winners(device, &scores, ranks, &payload);
     let ids: Slots<i32, R, C> = device
         .main
         .begin(selected.view())

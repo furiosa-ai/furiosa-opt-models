@@ -156,11 +156,11 @@ fn mixed<R: AxisName>(
     }
 }
 #[device(chip = 4)]
-fn verify(
+fn verify<R: AxisName>(
     device: &mut Device,
     block: &Routed<Hidden>,
-    input: &Tokens<VerifyRows, Hidden>,
-) -> Tokens<VerifyRows, Hidden> {
+    input: &Tokens<R, Hidden>,
+) -> Tokens<R, Hidden> {
     block.verify(device, input)
 }
 
@@ -240,7 +240,11 @@ async fn check_mixed<R: AxisName>(
     }
     let input: Tokens<R, Hidden> = replicated(device, &x).await;
     let start = std::time::Instant::now();
-    let output = launch(mixed, (&mut *device, block, &input)).await.unwrap();
+    let output = if const { matches!(R::SIZE, 32 | 64) } {
+        launch(verify, (&mut *device, block, &input)).await.unwrap()
+    } else {
+        launch(mixed, (&mut *device, block, &input)).await.unwrap()
+    };
     eprintln!("{} local MoE rows {:?}", R::SIZE, start.elapsed());
     let output = output
         .to_host::<m![{ Chips }, R, Hidden]>(&mut device.pdma)
@@ -304,11 +308,16 @@ async fn routes_restored_experts_and_combines_local_partials() {
         },
     };
     check_mixed::<Single>(&mut device, &block, |_| None).await;
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<2>>(&mut device, &block, |_| None).await;
     check_mixed::<Rows>(&mut device, &block, |_| None).await;
+    // All eight rows choose the same experts, filling only one octet.
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<8>>(&mut device, &block, |_| None).await;
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<32>>(&mut device, &block, |_| None).await;
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<64>>(&mut device, &block, |_| None).await;
     check_mixed::<furiosa_opt_models::tensor::axis::Rows<128>>(&mut device, &block, |_| None).await;
 
     // Send each row r to its own eight consecutive experts. These
-    // force two or eight full projection steps. Experts 24 and 127
+    // force one to eight full projection steps. Experts 24 and 127
     // produce nonzero outputs in the respective final steps. All
     // weights stay zero outside ACTIVE.
     let mut gate = vec![bf16::from_f32(0.); E::SIZE * Hidden::SIZE];
@@ -317,8 +326,15 @@ async fn routes_restored_experts_and_combines_local_partials() {
     }
     block.router.gate = Linear::new(Weight::new(replicated(&mut device, &gate).await));
     block.router.e_score_correction_bias = replicated(&mut device, &[0.; E::SIZE]).await;
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<2>>(&mut device, &block, Some).await;
     check_mixed::<Rows>(&mut device, &block, Some).await;
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<8>>(&mut device, &block, Some).await;
     check_mixed::<furiosa_opt_models::tensor::axis::Rows<16>>(&mut device, &block, Some).await;
+    // Hit every expert, then send all remaining rows to the first
+    // eight. The maximum group counts are 144 and 176 respectively.
+    let skewed = |r| Some(if r < 16 { r } else { 0 });
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<32>>(&mut device, &block, skewed).await;
+    check_mixed::<furiosa_opt_models::tensor::axis::Rows<64>>(&mut device, &block, skewed).await;
     // Leave 120 groups. Experts 122 and 127 must use the short step.
     // Select group 15 twice to check distinct rows in the same expert.
     check_mixed::<furiosa_opt_models::tensor::axis::Rows<16>>(&mut device, &block, |r| {
@@ -509,7 +525,6 @@ fn first_sparse_layer<R: AxisName>(
                     }
                 }
 
-                // At 64 rows prefill uses eight experts per step, as in decode.
                 // All prefill widths must retain the same coefficient rounding.
                 use furiosa_opt_models::tensor::axis::Rows as Width;
                 assert_prefill_rows::<Width<64>>(&mut device, &block, &x, &actual).await?;
@@ -605,7 +620,32 @@ async fn decode_dispatch_matches_serial_prefix() {
     let mut device = furiosa_opt_models::tests::open(place_compact.topology());
     let ranks = replicated(&mut device, &(0..E::SIZE as i32).rev().collect::<Vec<_>>()).await;
     decode_offsets::<Rows<4>>(&mut device, &ranks, 4).await;
+    decode_offsets::<Rows<8>>(&mut device, &ranks, 8).await;
     decode_offsets::<Rows<16>>(&mut device, &ranks, 8).await;
+    wide_offsets::<Rows<32>>(&mut device, &ranks).await;
+    wide_offsets::<Rows<64>>(&mut device, &ranks).await;
+}
+
+/// Exercise the fewest groups, all experts evenly occupied, and the
+/// largest possible number of groups with only eight experts repeated.
+async fn wide_offsets<R: AxisName>(device: &mut Device, ranks: &HbmTensor<i32, Chips, m![E]>) {
+    for distinct in [1, R::SIZE, 16] {
+        let mut seen = [0; E::SIZE];
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for r in 0..R::SIZE {
+            let bank = if r < distinct { r % 16 } else { 0 };
+            for k in 0..Eight::SIZE {
+                let e = bank * Eight::SIZE + k;
+                input.extend([e as i32, 0]);
+                expected.push(((e * R::SIZE + seen[e]) * Hidden::SIZE * 2) as i32);
+                seen[e] += 1;
+            }
+        }
+        let groups = seen.map(|n| n.div_ceil(8) as i32);
+        let ids = replicated(device, &input).await;
+        check_offsets::<R>(device, &ids, ranks, &expected, &groups, 8).await;
+    }
 }
 
 async fn decode_offsets<R: AxisName>(
@@ -634,7 +674,7 @@ async fn decode_offsets<R: AxisName>(
                 };
                 input.extend([e as i32, 0]);
                 // At width four every expert evaluates all rows in place.
-                let lane = if width == R::SIZE { r } else { seen[e] };
+                let lane = if width == 4 { r } else { seen[e] };
                 expected.push(((e * R::SIZE + lane) * Hidden::SIZE * 2) as i32);
                 seen[e] += 1;
             }
@@ -683,8 +723,8 @@ async fn check_offsets<R: AxisName>(
         ordered.extend(std::iter::repeat_n((e * 32) as i32, *n as usize));
     }
     for chip in 0..4 {
-        // The compact planner returns octets, including one possible half-step.
-        assert_eq!(iterations[chip], ordered.len().div_ceil(8) as i32);
+        let step = if width == 16 { 16 } else { 8 };
+        assert_eq!(iterations[chip], ordered.len().div_ceil(step) as i32);
         assert!(
             factors[chip * 256 + ordered.len()..(chip + 1) * 256]
                 .iter()
@@ -735,18 +775,19 @@ async fn check_split<R: AxisName>(device: &mut Device) {
     // tails. Moving 15 tails leaves 34, saving one 16-group step.
     // With 512 rows seed 10 reaches 188 original pairs. Seed 11
     // needs all 400 padded units, including 12 steps of pairs.
-    // At 1024 rows seed 12 reaches 222 long groups and seed 13
-    // leaves a nonempty tail in every one of the 128 experts.
+    // At 1024 rows seed 12 reaches 190 long groups and seed 13
+    // leaves a nonempty tail in every one of the 128 experts. Seed 14
+    // needs all 400 padded units after moving 15 tails.
     let width = if R::SIZE == 1024 { 64 } else { 32 };
     let max_pairs = match R::SIZE {
-        1024 => 240,
-        512 => 192,
+        512 | 1024 => 192,
         _ => 128,
     };
-    let blocks = |len: usize| (len + width - 17) / width;
+    let half = width / 2;
+    let blocks = |len: usize| (len + half - 1) / width;
 
     let cases = match R::SIZE {
-        1024 => 14,
+        1024 => 15,
         512 => 12,
         _ => 10,
     };
@@ -758,8 +799,11 @@ async fn check_split<R: AxisName>(device: &mut Device) {
             for k in 0..8 {
                 let slot = r * 8 + k;
                 let e = match seed {
-                    12 if slot < 128 * 17 => slot % 128,
-                    12 => (slot - 128 * 17) % 94,
+                    14 if slot < 128 => slot,
+                    14 if slot < 128 + 102 * 32 => (slot - 128) % 102,
+                    14 => (slot - 128 - 102 * 32) % 75,
+                    12 if slot < 128 * 33 => slot % 128,
+                    12 => (slot - 128 * 33) % 62,
                     13 if slot < 128 * 16 => slot % 128,
                     13 => (slot - 128 * 16) % 96,
                     10 if slot < 128 * 17 => slot % 128,
@@ -830,7 +874,7 @@ async fn check_split<R: AxisName>(device: &mut Device) {
         let mut limits = [0; 128];
         for (e, len) in seen.iter().enumerate() {
             start[e] = large.len() * width;
-            tail[e] = small.len() * 16;
+            tail[e] = small.len() * half;
             let orphan = usize::from(*len > blocks(*len) * width);
             let extra = spare.min(orphan);
             spare -= extra;
@@ -842,7 +886,10 @@ async fn check_split<R: AxisName>(device: &mut Device) {
         assert_eq!(large.len().div_ceil(16), total.div_ceil(16));
         assert!(large.len() <= max_pairs);
         if seed == 12 {
-            assert_eq!((total, large.len(), small.len()), (222, 222, 0));
+            assert_eq!((total, large.len(), small.len()), (190, 190, 0));
+        }
+        if seed == 14 {
+            assert_eq!((total, large.len(), small.len()), (177, 192, 11));
         }
         if seed == 13 {
             assert_eq!((total, large.len(), small.len()), (96, 96, 128));
@@ -865,10 +912,9 @@ async fn check_split<R: AxisName>(device: &mut Device) {
             assert_eq!(&f[chip * 256..chip * 256 + large.len()], &large);
             assert_eq!(&h[chip * 256..chip * 256 + small.len()], &small);
             assert!(
-                (width as i32 / 16 * n[chip] + m[chip]) * 16
+                (2 * n[chip] + m[chip]) * 16
                     <= match R::SIZE {
-                        1024 => 960,
-                        512 => 400,
+                        512 | 1024 => 400,
                         _ => 288,
                     }
             );

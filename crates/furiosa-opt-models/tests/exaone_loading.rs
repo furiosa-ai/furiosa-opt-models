@@ -1,11 +1,58 @@
 //! K-EXAONE checkpoint and four-chip input placement.
 
 #![cfg(feature = "test-support")]
+#![feature(register_tool)]
+#![register_tool(furiosa_opt)]
 
 use furiosa_opt_models::load::{Checkpoint, Context, Load};
-use furiosa_opt_models::models::decoder::attention::exaone_moe::{Chips, Hidden};
+use furiosa_opt_models::models::decoder::attention::exaone_moe::{
+    Chips, Embeddings, Hidden, Tokens,
+};
 use furiosa_opt_models::tensor::form::exaone::{Count, Experts, Projection};
 use furiosa_opt_std::prelude::*;
+
+axes![Entries = 17, Samples = 4];
+
+#[device(chip = 4)]
+fn embed(
+    device: &mut Device,
+    embeddings: &Embeddings<Entries>,
+    tokens: &Tokens<Samples>,
+) -> HbmTensor<bf16, Chips, m![Samples, Hidden]> {
+    embeddings.forward(device, tokens)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn embedding_reassembles_checkpoint_columns() -> Result<(), Box<dyn std::error::Error>> {
+    use furiosa_opt_models::tensor::memory::Dtype;
+    let values = (0..Entries::SIZE * Hidden::SIZE)
+        .map(|at| bf16::from_f32((at % 251) as f32))
+        .collect::<Vec<_>>();
+    let mut source = Checkpoint::default();
+    source.insert(
+        "weight",
+        Dtype::BF16,
+        &[Entries::SIZE, Hidden::SIZE],
+        bf16::to_buf(&values),
+    )?;
+    let mut device = furiosa_opt_models::tests::open(embed.topology());
+    let embeddings = source.load::<Embeddings<Entries>>(&mut device)?;
+    let ids = [16, 0, 11, 0];
+    let tokens: Tokens<Samples> =
+        HostTensor::<i32, m![{ Chips }, Samples]>::from_vec(ids.repeat(Chips::SIZE))
+            .to_hbm(&mut device.pdma)
+            .await?;
+    let output = launch(embed, (&mut device, &embeddings, &tokens))
+        .await?
+        .to_host::<m![{ Chips }, Samples, Hidden]>(&mut device.pdma)
+        .await?
+        .into_vec();
+    for (at, row) in output.chunks_exact(Hidden::SIZE).enumerate() {
+        let start = ids[at % Samples::SIZE] as usize * Hidden::SIZE;
+        assert_eq!(row, &values[start..start + Hidden::SIZE]);
+    }
+    Ok(())
+}
 
 /// Exercise the real checkpoint without loading all 47 expert banks. Sample the beginning,
 /// middle and end of each local matrix and recover the corresponding original bytes.
@@ -273,7 +320,8 @@ fn validates_checkpoint_semantics() {
 }
 
 /// Load every primary-model tensor under strict name accounting, then reserve the entire KV
-/// store for 16 requests of 2048 prompt and 128 generated tokens each.
+/// store for a full-length request, a null page and a small surplus. Each layer
+/// is a separate allocation, as in the decoder's layer-relative cache.
 #[cfg(backend = "npu")]
 #[test]
 #[ignore = "requires EXAONE_CHECKPOINT and four RNGDs"]
@@ -300,14 +348,22 @@ fn full_checkpoint_fits() -> Result<(), Box<dyn std::error::Error>> {
         loaded.available,
         loaded.largest
     );
-    let pages = 16 * (2048 + 128) / Block::SIZE;
-    let bytes = DEPTH * pages * Blocks::<LocalKvHeads, Head, bf16, Chips>::BLOCK_STRIDE as usize;
-    let cache = HbmBuffer::alloc(&device, bytes)?;
+    let pages = 16500;
+    assert!(pages > 262144 / Block::SIZE);
+    type Layer = Blocks<LocalKvHeads, Head, bf16, Chips>;
+    let bytes = pages * Layer::BLOCK_STRIDE as usize;
+    let cache = (0..DEPTH)
+        .map(|_| {
+            Layer::from_buffers([HbmBuffer::alloc(&device, bytes).map_err(std::io::Error::other)?])
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let bytes = bytes * DEPTH;
     let with_cache = device.memory().usage();
     println!(
         "KV: {bytes} bytes per chip, {} free, largest span {}",
         with_cache.available, with_cache.largest
     );
+    assert!(with_cache.available > 1 << 30);
     drop((cache, model));
     Ok(())
 }

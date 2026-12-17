@@ -20,7 +20,7 @@ type Ordered = DmTensor<i32, Chips, Cluster, One, m![Capacity,1#2]>;
 // At most 128 experts plus a full group for every extra 16 rows routed.
 // For up to 256 rows with eight slots each, the total is less than 256
 // (every expert must use a row to claim its first group). Decode uses
-// eight-row groups, but has only 16 * 8 slots in total.
+// eight-row groups and has at most 128 + (64*8 - 128)/8 = 176 groups.
 axes![Capacity = 256];
 pub(super) type ByteTable = HbmTensor<i32, Chips, m![Capacity]>;
 pub(super) struct Transfers {
@@ -204,8 +204,9 @@ fn bank<const WIDTH: i32>(device: &mut Device, ordered: &Ordered) -> ByteTable {
     y.to_hbm(&mut device.tdma)
 }
 
-/// Count compact work in octets. Sixteen-token decode combines each
-/// pair of octets into a single step. An odd octet can execute by itself.
+/// Count compact work in units of eight or sixteen groups. Groups of eight
+/// activation rows can execute an odd octet separately. Groups of
+/// sixteen rows always run in full steps of sixteen experts.
 /// The exclusive prefix in activation rows gives each expert a disjoint slab.
 /// Counts and start offsets stay on the same slice as their expert.
 pub(super) fn plan<const WIDTH: i32>(
@@ -214,24 +215,31 @@ pub(super) fn plan<const WIDTH: i32>(
     ranks: &HbmTensor<i32, Chips, m![E]>,
 ) -> Plan {
     const {
-        assert!(matches!(WIDTH, 4 | 8 | 16 | 32));
+        assert!(matches!(WIDTH, 4 | 8 | 16));
     }
     let rank: Lane = ranks.to_dm(&mut device.tdma);
     let total = prefix(device, counts, &rank);
-    finish::<WIDTH, 3>(device, counts, &rank, &total)
+    if const { WIDTH == 16 } {
+        finish::<WIDTH, 4>(device, counts, &rank, &total)
+    } else {
+        finish::<WIDTH, 3>(device, counts, &rank, &total)
+    }
 }
 
 /// Count large groups and single tails in one prefix sum. The upper 16 bits
 /// carry the number of large groups and the lower 16 bits carry the tails.
-pub(super) fn split<const WIDTH: i32>(
+pub(super) fn split<const WIDTH: i32, const HALF: i32>(
     device: &mut Device,
     large: &Lane,
     singles: &Lane,
     ranks: &HbmTensor<i32, Chips, m![E]>,
 ) -> (Plan, Plan, Lane) {
+    const {
+        assert!(WIDTH == 2 * HALF);
+    }
     let rank: Lane = ranks.to_dm(&mut device.tdma);
     // Prefix sums cannot carry between fields. There are at most 128
-    // single groups and at most 222 large groups across all experts.
+    // single groups and at most 190 large groups across all experts.
     let lo = lane(device, singles);
     let counts: Lane = device
         .main
@@ -371,7 +379,7 @@ pub(super) fn split<const WIDTH: i32>(
     let singles = update(device, singles, &promoted, FxpBinaryOp::SubFxp);
     (
         finish::<WIDTH, 4>(device, &large, &rank, &blocks),
-        finish::<16, 4>(device, &singles, &rank, &tails),
+        finish::<HALF, 4>(device, &singles, &rank, &tails),
         large,
     )
 }
