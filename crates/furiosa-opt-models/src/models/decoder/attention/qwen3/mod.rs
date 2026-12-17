@@ -576,7 +576,7 @@ pub mod diagnostics {
     use std::sync::{Mutex, OnceLock};
 
     /// A tensor whose backing buffer can be retained for a test to read after its launch.
-    pub trait Buffer: Clone + Send + 'static {
+    pub trait Buffer {
         fn buffer(&self) -> HbmBuffer;
     }
 
@@ -586,7 +586,10 @@ pub mod diagnostics {
         Element: M,
     {
         fn buffer(&self) -> HbmBuffer {
-            self.clone().into_buffer()
+            // Keep an owning alias to the same device bytes. The diagnostic reads the alias only
+            // after the model launch finishes, when these attention intermediates have no writers.
+            let tensor: HbmTensor<D, Chip, Element> = unsafe { self.view().alias() };
+            tensor.into_buffer()
         }
     }
 
