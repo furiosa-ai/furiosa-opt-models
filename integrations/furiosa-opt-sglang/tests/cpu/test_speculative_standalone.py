@@ -1,5 +1,5 @@
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import NamedTuple
 
 import pytest
 
@@ -11,7 +11,8 @@ class Submission:
         self.tokens = tokens
 
 
-class ScheduledBatchResult(NamedTuple):
+@dataclass(frozen=True)
+class ScheduledBatchResult:
     submission: Submission
     input_rows: range
     kept_rows: list[int]

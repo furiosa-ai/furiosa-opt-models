@@ -351,9 +351,8 @@ impl Decoder {
 
     /// The rows `requests` keep, in request order and then position order, as `output` names
     /// them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-    /// `[rows, columns]` FP32 scores with the label columns first. The returned `Submission` owns
-    /// the completion lease for this accepted call; retain it until `read_outputs`,
-    /// `prune_submissions`, or `wait_submissions` observes completion.
+    /// `[rows, columns]` FP32 scores with the label columns first. The returned tensor retains
+    /// the accepted call's completion lease; `to_host` and `wait` observe its completion.
     /// A request with an `adapter` runs with that slot of `adapters`, a list of at most
     /// `AdapterSpec.SLOTS`.
     ///
@@ -373,7 +372,7 @@ impl Decoder {
             imports = ("collections.abc",)
         ))]
         adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
-    ) -> Result<Py<decoder::Submission>, Error> {
+    ) -> Result<Py<HbmTensor>, Error> {
         let adapters = adapters.unwrap_or_default();
         decoder::forward(py, &*self.served, &self.context, cache, requests, adapters)
     }

@@ -7,6 +7,8 @@ import typing
 import numpy
 import numpy.typing
 
+__all__ = ["finalize_embedding_rows"]
+
 def finalize_embedding_rows(
     values: numpy.typing.NDArray[numpy.float32],
     dimensions: typing.Sequence[builtins.int | None],

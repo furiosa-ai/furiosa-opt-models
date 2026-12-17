@@ -6,8 +6,9 @@
 //! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`;
 //!   `Adapter(spec, checkpoint)` loads a PEFT checkpoint onto its device as one.
 //! - A decoder's `forward(requests, cache, adapters)` takes a list of requests, the cache they
-//!   append to and the adapters they run with, which a request names by index, and returns a
-//!   `Submission`: the kept output rows and the completion lease for that accepted call.
+//!   append to and the adapters they run with, which a request names by index, and returns kept
+//!   rows as an `HbmTensor` retaining the accepted call's completion lease. Scheduled batches
+//!   return structured `Submission` results for batched completion and output mapping.
 
 use super::model::Checkpoint;
 use super::tensor::{HbmBuffer, HbmTensor};
@@ -259,11 +260,13 @@ pub(super) fn forward(
     cache: &Cache,
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
-) -> Result<Py<Submission>, Error> {
+) -> Result<Py<HbmTensor>, Error> {
     let requests = (requests.iter())
         .map(|request| request.on(context))
         .collect::<Result<Vec<_>, Error>>()?;
-    submit(py, model, context, cache, requests, &adapters, Vec::new())
+    let submission = submit(py, model, context, cache, requests, &adapters, Vec::new())?;
+    let output = submission.borrow(py).output.clone_ref(py);
+    Ok(output)
 }
 
 /// One scheduled row's sequence, position, chunk-final marker, token source and source row.

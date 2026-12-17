@@ -136,7 +136,7 @@ class Draft(SubmissionTracker[engine.decoder.Submission]):
             host_token_ids=host_token_ids,
             vocabulary_size=decoder.vocabulary,
         )
-        self.retain_many([submission for submission, _, _ in calls])
+        self.retain_many([result.submission for result in calls])
         draft_rows: dict[int, list[tuple[engine.decoder.Submission, int]]] = {
             index: [] for index, _ in active
         }
@@ -178,7 +178,7 @@ class Draft(SubmissionTracker[engine.decoder.Submission]):
                 keep_all_rows=False,
                 cache=cache,
             )
-            self.retain_many([submission for submission, _, _ in calls])
+            self.retain_many([result.submission for result in calls])
             step_outputs = {}
             for output in calls:
                 for output_row, input_row in enumerate(output.kept_rows):

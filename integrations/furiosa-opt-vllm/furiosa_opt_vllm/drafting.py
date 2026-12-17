@@ -198,7 +198,7 @@ class Drafting(SubmissionTracker[engine.decoder.Submission]):
                 keep_all_rows=False,
                 cache=self.cache,
             )
-            self.retain_many([submission for submission, _, _ in outputs])
+            self.retain_many([result.submission for result in outputs])
             for output in outputs:
                 for output_row, input_row in enumerate(output.kept_rows):
                     drafts[live[input_row]].append((output.submission, output_row))
@@ -254,7 +254,7 @@ class Drafting(SubmissionTracker[engine.decoder.Submission]):
             host_token_ids=ids,
             vocabulary_size=self.drafter.vocabulary,
         )
-        self.retain_many([submission for submission, _, _ in outputs])
+        self.retain_many([result.submission for result in outputs])
         for output in outputs:
             for output_row, input_row in enumerate(output.kept_rows):
                 drafts[rows[input_row].sequence].append((output.submission, output_row))

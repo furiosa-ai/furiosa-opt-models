@@ -25,6 +25,7 @@ __all__ = [
     "Request",
     "ScheduledBatchResult",
     "Submission",
+    "_validate_framing",
     "admit_token_ids",
     "prune_submissions",
     "read_outputs",

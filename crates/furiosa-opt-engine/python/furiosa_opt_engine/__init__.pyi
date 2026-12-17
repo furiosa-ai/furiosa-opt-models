@@ -118,13 +118,12 @@ class Decoder:
         requests: typing.Sequence[decoder.Request],
         cache: decoder.Cache,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
-    ) -> decoder.Submission:
+    ) -> HbmTensor:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
         them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-        `[rows, columns]` FP32 scores with the label columns first. The returned `Submission` owns
-        the completion lease for this accepted call; retain it until `read_outputs`,
-        `prune_submissions`, or `wait_submissions` observes completion.
+        `[rows, columns]` FP32 scores with the label columns first. The returned tensor retains
+        the accepted call's completion lease; `to_host` and `wait` observe its completion.
         A request with an `adapter` runs with that slot of `adapters`, a list of at most
         `AdapterSpec.SLOTS`.
 

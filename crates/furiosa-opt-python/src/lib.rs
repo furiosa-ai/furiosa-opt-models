@@ -8,10 +8,10 @@
 //! - A load returns a `Decoder`, which serves every model alike, as an object of its model type's
 //!   class: each model type that loads has a submodule of its own for its classes, such as `qwen3`.
 //!   A load of a model's media encoder alone returns an `Encoder`, whatever its model.
-//! - The submodule `decoder` holds the requests and cache a decoder's calls take, and returns each
-//!   call's output with a `Submission` completion lease; observe completion through the batched
-//!   `read_outputs`, `prune_submissions`, and `wait_submissions` helpers before releasing its model
-//!   or cache. `vision_language` holds media inputs and exposes its own completion methods.
+//! - The submodule `decoder` holds the requests and cache a decoder's calls take. Legacy calls
+//!   return tensors retaining their completion lease; scheduled batches return `Submission`s for
+//!   batched `read_outputs`, `prune_submissions`, and `wait_submissions`. `vision_language` holds
+//!   media inputs and exposes its own completion methods.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
 //!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
 //!   cannot be read.
