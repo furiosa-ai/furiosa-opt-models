@@ -46,7 +46,9 @@ def test_loads_gemma4_decoder_and_encoder(tmp_path: Path) -> None:
     assert decoder.architecture == "Gemma4UnifiedForConditionalGeneration"
     assert decoder.output == engine.decoder.Output.TOKENS
     assert len(decoder.cache.groups) == 6
-    assert encoder.architecture == decoder.architecture
+    assert encoder.output_width == 3840
+    assert encoder.vision_input_width == 6912
+    assert encoder.audio_input_width == 640
 
 
 @pytest.mark.usefixtures("platform_env")

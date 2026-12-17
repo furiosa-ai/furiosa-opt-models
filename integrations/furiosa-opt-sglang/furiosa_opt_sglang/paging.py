@@ -38,7 +38,7 @@ class Limits:
 
 def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
     """Lend the framework a token pool over `pages` of `decoder`'s cache."""
-    runner.kv_cache_dtype = pages.dtype
+    runner.kv_cache_dtype = pages.layers[0].dtype
     runner.kv_cache_dtype_str = (
         "fp8_e4m3" if runner.kv_cache_dtype == torch.float8_e4m3fn else "auto"
     )
