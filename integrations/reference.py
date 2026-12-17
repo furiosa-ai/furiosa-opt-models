@@ -451,7 +451,6 @@ class Reference:
         import sys
 
         import numpy as np
-        import torch
 
         try:
             tensors = (actual, expected, row_variation)
