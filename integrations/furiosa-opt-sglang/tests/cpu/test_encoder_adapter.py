@@ -241,6 +241,11 @@ def test_audio_epd_uses_native_mask_through_sglang_loader() -> None:
             ),
             category=DeprecationWarning,
         )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"^Triton is not supported on current platform, roll back to CPU\.$",
+            category=UserWarning,
+        )
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
 
     audios = [np.arange(640, dtype=np.float32), np.arange(1280, dtype=np.float32)]
