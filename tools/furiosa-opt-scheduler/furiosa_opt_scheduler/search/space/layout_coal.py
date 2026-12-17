@@ -10,7 +10,7 @@ from ...cost.events import Shape
 from ...ir import work
 from ...ir.mapping import Broadcast, Mapping, Modulo, Pair, Stride, Symbol, contiguous_run
 from ...ir.schedule.ir import Dm, Hbm, Op, Opaque, ScheduleIr, Val, ValId, ValueType
-from ...ir.schedule.method import InterTranspose
+from ...ir.schedule.method import InterTranspose, TdmaMethod
 from ...ir.visa.ir import VisaIr
 from ...ir.work import Engine, HbmDirection
 from ...machine import Machine
@@ -195,8 +195,8 @@ def hbm_layout_choices(
 def relayout_choices(
     op: Op, schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine
 ) -> tuple[LayoutChoice, ...]:
-    """Proposes DM -> HBM `Relayout` spill choices for non-pinned `Dm` intermediates."""
-    if not op.outs or op.aliases or op.is_transfer:
+    """Proposes DM -> HBM `Relayout` spill choices only on TDMA `Transfer` ops."""
+    if not op.outs or op.aliases or not op.is_transfer or not isinstance(op.method, TdmaMethod):
         return ()
     out_vid = op.outs[0]
     if out_vid in schedule.inputs or out_vid in schedule.outputs:

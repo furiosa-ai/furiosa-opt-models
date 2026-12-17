@@ -18,6 +18,7 @@ from ...ir.work import ComputeUnit, Engine, Memory
 from ...machine import Compiler, Duration, Interval, Machine, MemoryContention
 from ..space.sequence import collect_folds
 from ..space.tensor import LayoutChoice, TransferPlan
+from ..space.tiles import SELF_TILED_VRF_OPS
 from .law import ResourceId
 from .model import ShapeCost
 
@@ -145,14 +146,13 @@ def price_op(
         return ShapeCost(Interval.ZERO, Memory(), Memory(), frozenset())
     ow = visa.work_for(op.id, op.origin)
     items = layout.work if layout.work is not None else (ow.items if ow is not None else ())
-    ext = dict(ctx.shape.axes)
-    is_tiled = ctx.base_tile > 0 and ctx.tile > 0
-    ratio = ctx.tile / ctx.base_tile if is_tiled else 1.0
-    nt_scale = (
-        1.0
-        if is_tiled
-        else non_tiled_row_scale((*layout.in_layouts.values(), layout.out_layout), items, ext)
+    ext, is_tiled = dict(ctx.shape.axes), ctx.base_tile > 0 and ctx.tile > 0
+    vals = (*layout.in_layouts.values(), layout.out_layout)
+    touches = bool(ctx.tile_sym) and any(
+        not isinstance(v, Hbm | Opaque) and ctx.tile_sym in v.axes() for v in vals
     )
+    ratio = (ctx.tile / ctx.base_tile) if (is_tiled and touches) else 1.0
+    nt_scale = 1.0 if is_tiled else non_tiled_row_scale(vals, items, ext)
     dur = price_items(items, ratio, ctx.trips, method, (ctx.machine, ctx.compiler)) * nt_scale
     if ctx.tile > 0 and ctx.tile_sym:
         ext[ctx.tile_sym] = ctx.tile
@@ -162,17 +162,13 @@ def price_op(
         else layout.out_layout
     )
     out_mem = output_memory(out_vt, {**out_vt.axis_sizes(), **ext})
-    raw_scr = ow.scratch if ow is not None else Memory()
-    scr = (
-        raw_scr
-        if ratio == 1.0
-        else Memory(
-            dm=math.ceil(raw_scr.dm * ratio),
-            slice_dm=math.ceil(raw_scr.slice_dm * ratio),
-            trf=math.ceil(raw_scr.trf * ratio),
-            vrf=math.ceil(raw_scr.vrf * ratio),
-        )
+    raw_scr, vrf_r = (ow.scratch if ow is not None else Memory()), (
+        1.0 if op.op in SELF_TILED_VRF_OPS else ratio
     )
+    scr = raw_scr if ratio == 1.0 else Memory(
+        dm=math.ceil(raw_scr.dm * ratio), slice_dm=math.ceil(raw_scr.slice_dm * ratio),
+        trf=math.ceil(raw_scr.trf * ratio), vrf=math.ceil(raw_scr.vrf * vrf_r),
+    )  # fmt: skip
     return ShapeCost(dur, out_mem, scr, item_engines(items, method))
 
 

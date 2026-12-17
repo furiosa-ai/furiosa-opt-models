@@ -8,9 +8,10 @@ from typing import TypeVar
 
 from ortools.sat.python import cp_model
 
+from .capacity import memory_fits
 from .modulo import ModelVars
 from .protocol import EdgeDomainLike, ProgramLike
-from .schema import Precedence
+from .schema import Capacity, Precedence
 
 __all__ = ["add_warmstart_hints"]
 
@@ -28,6 +29,10 @@ def add_warmstart_hints(
     seq_v, params = program.variables.sequence, program.parameters
     edges = program.variables.tensor.edges
     raw_by_int = {int(oid): oid for oid in program.variables.op_ids}
+    pos = {op: idx for idx, op in enumerate(mv.op_ids)}
+    mem_caps = [
+        c for c in program.constraints if isinstance(c, Capacity) and c.enforce_zero_duration
+    ]
     hinted: set[int] = set()
 
     def hint_once(var: cp_model.IntVar, val: int) -> None:
@@ -35,26 +40,26 @@ def add_warmstart_hints(
             hinted.add(var.index)
             model.add_hint(var, val)
 
-    pick_tiles: dict[int, int] = {}
+    pick_tiles: dict[int, int] = {fid: dom[0] for fid, dom in seq_v.folds.items()}
     n_shapes = max(1, len(params.shapes))
     for fid, dom in seq_v.folds.items():
         fold_ops = [op for op in mv.op_ids if mv.fold_of[op] == fid]
         best_t, best_cost = dom[0], 10**18
         for t in dom:
             rows = [params.op_costs[raw_by_int[op]].get((t, 0, 0, False)) for op in fold_ops]
-            if not all(
-                row is not None
+            ok = all(
+                r is not None
                 and all(
                     amt <= mv.resource_limits.get(rid, amt)
-                    for sc in row
+                    for sc in r
                     for rid, amt in sc.resource_demands
                 )
-                for row in rows
-            ):
+                for r in rows
+            )
+            if not ok or not memory_fits(mem_caps, {**pick_tiles, fid: t}, mv, pos):
                 continue
             cost = max(
-                sum(row[s].duration_ticks for row in rows if row is not None)
-                for s in range(n_shapes)
+                sum(r[s].duration_ticks for r in rows if r is not None) for s in range(n_shapes)
             )
             if cost < best_cost:
                 best_t, best_cost = t, cost
@@ -199,13 +204,14 @@ def add_warmstart_hints(
         for pair, pidx, lit in plits:
             hint_once(lit, 1 if want == (pair, pidx) else 0)
 
-    pos = {op: idx for idx, op in enumerate(mv.op_ids)}
     z_precs = [
         pr
         for pr in precs
-        if pr.distance == 0 and pr.producer != pr.consumer
-        and pr.producer in pos and pr.consumer in pos
-    ]  # fmt: skip
+        if pr.distance == 0
+        and pr.producer != pr.consumer
+        and pr.producer in pos
+        and pr.consumer in pos
+    ]
     if all(pos[pr.producer] < pos[pr.consumer] for pr in z_precs):
         order = list(mv.op_ids)
     else:
@@ -221,26 +227,22 @@ def add_warmstart_hints(
                 indeg[v] -= 1
                 if indeg[v] == 0:
                     q.append(v)
-        if len(order) != len(mv.op_ids):
-            order = list(mv.op_ids)
+        order = order if len(order) == len(mv.op_ids) else list(mv.op_ids)
 
     for s in range(mv.num_shapes):
         t = 0
         for op in order:
             for e in edge_by_w.get(op, ()):
-                eid = int(e.id)
-                if (act_p := active_edge_plan.get(eid)) is not None:
+                if (act_p := active_edge_plan.get(int(e.id))) is not None:
                     (lu, lw), pidx = act_p
                     edur, _ = edge_best_plan(e, lu, lw, s)
-                    if (es_var := mv.edge_starts.get((eid, lu, lw, pidx, s))) is not None:
+                    if (es_var := mv.edge_starts.get((int(e.id), lu, lw, pidx, s))) is not None:
                         hint_once(es_var, t)
                     t += edur
             fid = mv.fold_of[op]
             tv = pick_tiles[fid] if fid is not None else 0
-            cost_row = params.op_costs[raw_by_int[op]].get(
-                (tv, pick_layouts[op], pick_methods[op], False)
-            )
-            dur = cost_row[s].duration_ticks if cost_row is not None else 0
+            key = (tv, pick_layouts[op], pick_methods[op], False)
+            cost_row = params.op_costs[raw_by_int[op]].get(key)
             hint_once(mv.starts[(op, s)], t)
-            t += dur
+            t += cost_row[s].duration_ticks if cost_row is not None else 0
         hint_once(mv.periods[s], t)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 
 from ortools.sat.python import cp_model
 
@@ -10,7 +11,7 @@ from .modulo import ModelVars, SpanKey, guard_literal, span_vars
 from .schema import Capacity, Demand, Span
 from .wrap import WrapSpec, add_exact_wrap
 
-__all__ = ["add_capacity", "add_unmatched_edge_caps"]
+__all__ = ["add_capacity", "add_unmatched_edge_caps", "memory_fits"]
 
 
 def add_capacity(model: cp_model.CpModel, rule: Capacity, idx: int, mv: ModelVars) -> None:
@@ -186,3 +187,39 @@ def add_unmatched_edge_caps(model: cp_model.CpModel, mv: ModelVars) -> None:
             model.add_cumulative(
                 [iv for iv, _ in entries], [amt // g for _, amt in entries], limit // g
             )
+
+
+def memory_fits(
+    caps: Sequence[Capacity],
+    tiles: Mapping[int, int],
+    mv: ModelVars,
+    pos: Mapping[int, int],
+) -> bool:
+    """Checks whether serial live-span memory peaks satisfy every `caps` limit for `tiles`."""
+    n_ops = len(mv.op_ids)
+    for cap in caps:
+        diff = [0] * (n_ops + 1)
+        for d in cap.demands:
+            g = d.guard
+            ofid = mv.fold_of.get(int(d.owner)) if d.owner is not None else None
+            ot = tiles[ofid] if ofid is not None else 0
+            if (
+                (g.tile is not None and g.tile != ot)
+                or g.layout not in (None, 0)
+                or g.method not in (None, 0)
+                or g.hoist is True
+            ):
+                continue
+            if d.span.begin is None:
+                u, v = 0, n_ops - 1
+            else:
+                u = pos.get(int(d.span.begin), 0)
+                v = max((pos.get(int(e), u) for e in d.span.ends), default=u)
+            diff[u] += d.amount
+            diff[v + 1] -= d.amount
+        cur = 0
+        for dv in diff[:-1]:
+            cur += dv
+            if cur > cap.limit:
+                return False
+    return True

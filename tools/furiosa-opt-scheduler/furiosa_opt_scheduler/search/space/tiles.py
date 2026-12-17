@@ -14,7 +14,9 @@ from ...machine import Chip, Machine
 from ...space import Space
 from .proof import Envelope, Proof, dedup_space, filter_space, of_space, pure_space
 
-__all__ = ["FoldInfo", "collect_folds", "fold_tiles", "value_tile_error"]
+__all__ = ["SELF_TILED_VRF_OPS", "FoldInfo", "collect_folds", "fold_tiles", "value_tile_error"]
+
+SELF_TILED_VRF_OPS = frozenset({"Normalize", "RmsNorm", "Rotary"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,9 +209,14 @@ def fold_tiles(
         if any(cap % cand != 0 for cap in hbm_caps):
             return f"tile={cand}: Hbm Cap % Tile != 0"
         ext = {info.axis: cand, sym: cand}
-        vrf_lim = chip.cluster.pe.sram.vrf_usable
+        vrf_lim, touched_ids = chip.cluster.pe.sram.vrf_usable, {vid for vid, _ in touched}
         if visa is not None and cand > base:
             for op in fold_ops:
+                if op.op in SELF_TILED_VRF_OPS:
+                    continue
+                op_vals = (*op.outs, *(a.val for a in op.args if isinstance(a, sc.Val)))
+                if not any(v in touched_ids for v in op_vals):
+                    continue
                 ow = visa.ops.get(op.id)
                 if ow is not None and ow.scratch.vrf * cand > vrf_lim * base:
                     return f"tile={cand} {op.tag}: scaled VRF exceeds {vrf_lim}"
