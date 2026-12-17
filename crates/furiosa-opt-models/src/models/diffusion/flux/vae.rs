@@ -167,6 +167,18 @@ pub struct Conv<I: AxisName, O: AxisName> {
     pub bias: HbmTensor<f32, m![1], m![O]>,
 }
 
+axis!(
+    /// The image's red, green and blue channels.
+    Rgb = 3
+);
+
+/// Selects a convolution's three color rows of a band, before the bias, as its output.
+#[derive(Clone, Copy, Debug, DeviceSend)]
+pub struct Colored;
+
+/// A band's three color rows, each one's pixels in order.
+pub type ColorRows = HbmTensor<bf16, m![1], m![Rgb, Pixels]>;
+
 /// A band's channels, each one's pixels in order.
 pub type ChannelMajor<C> = HbmTensor<bf16, m![1], m![C, Pixels]>;
 
@@ -184,7 +196,18 @@ pub trait Level {
         device: &mut Device,
         border: &mut Bordered<Self::Bordered, Self::Padded, I>,
         bands: (&Flat<I>, &Flat<I>, &Flat<I>),
-    ) -> Flat<O>;
+    ) -> Flat<O> {
+        let channels = Self::channels(conv, &mut *device, border, bands);
+        pixel_rows(device, &channels, &conv.bias)
+    }
+
+    /// [`Self::convolve`] before its bias, every output channel's pixels in order.
+    fn channels<I: AxisName, O: AxisName>(
+        conv: &Conv<I, O>,
+        device: &mut Device,
+        border: &mut Bordered<Self::Bordered, Self::Padded, I>,
+        bands: (&Flat<I>, &Flat<I>, &Flat<I>),
+    ) -> ChannelMajor<O>;
 }
 
 impl<I: AxisName, O: AxisName> Conv<I, O> {
@@ -212,12 +235,12 @@ macro_rules! level {
             type Bordered = $b;
             type Padded = $p;
 
-            fn convolve<I: AxisName, O: AxisName>(
+            fn channels<I: AxisName, O: AxisName>(
                 conv: &Conv<I, O>,
                 device: &mut Device,
                 border: &mut Bordered<$b, $p, I>,
                 (above, this, below): (&Flat<I>, &Flat<I>, &Flat<I>),
-            ) -> Flat<O> {
+            ) -> ChannelMajor<O> {
                 type R = $r;
                 type W = $w;
                 type B = $b;
@@ -278,8 +301,38 @@ macro_rules! level {
                 // The channels as rows and the pixels as outputs: a row block's fixed cost is paid
                 // per output channel block rather than per 256 pixels.
                 let mut channels: ChannelMajor<O> = HbmTensor::new();
-                rows::Projection::new(&columns, &()).forward(&mut *device, (&conv.weight, &mut channels));
-                pixel_rows(device, &channels, &conv.bias)
+                rows::Projection::new(&columns, &()).forward(device, (&conv.weight, &mut channels));
+                channels
+            }
+        }
+
+        /// The image's three color rows of a band, before the bias: the first channels of
+        /// [`Level::channels`], for the host to read alone.
+        impl<'b>
+            crate::Module<
+                (&'b Flat<Narrow>, &'b Flat<Narrow>, &'b Flat<Narrow>),
+                Colored,
+                &mut Bordered<$b, $p, Narrow>,
+            > for Conv<Narrow, Colors>
+        {
+            type Output = ColorRows;
+
+            fn forward(
+                &self,
+                device: &mut Device,
+                _: Colored,
+                border: &mut Bordered<$b, $p, Narrow>,
+                bands: (&'b Flat<Narrow>, &'b Flat<Narrow>, &'b Flat<Narrow>),
+            ) -> ColorRows {
+                let channels = $level::channels(self, &mut *device, border, bands);
+                let source = channels
+                    .view()
+                    .tile::<m![Colors], { Rgb::SIZE }, m![Colors = Rgb # Colors, Pixels]>(0);
+                // SAFETY: the tile is the first three channels' rows; only the axis is renamed.
+                let source = unsafe { source.reshape::<m![1], m![Rgb # Colors, Pixels]>() };
+                let mut colors: ColorRows = HbmTensor::new();
+                source.to_hbm_view(&mut device.tdma, colors.view_mut());
+                colors
             }
         }
 

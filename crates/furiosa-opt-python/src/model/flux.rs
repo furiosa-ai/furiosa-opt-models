@@ -108,6 +108,31 @@ impl Pipeline {
         )?)
     }
 
+    /// Computes every step's modulations of one generation ahead, so each later `velocity` of the
+    /// same `pooled_projections` and `guidance` at one of `timesteps` skips its own: `timesteps`
+    /// as the pipeline passes them to the transformer, at most 128.
+    ///
+    /// Raises:
+    ///     ValueError: `pooled_projections` is not 768 floats, or `timesteps` is empty or longer
+    ///         than 128.
+    ///     RuntimeError: The device fails.
+    fn schedule(
+        &self,
+        py: Python<'_>,
+        timesteps: Vec<f32>,
+        pooled_projections: &Bound<'_, PyAny>,
+        guidance: f32,
+    ) -> Result<(), Error> {
+        let pooled = floats(
+            pooled_projections,
+            engine::Pipeline::POOLED,
+            "pooled_projections",
+        )?;
+        let pipeline = Arc::clone(&self.0);
+        py.detach(|| pipeline.schedule(&timesteps, &pooled, guidance))?;
+        Ok(())
+    }
+
     /// The VAE decoder's image `[3, 1024, 1024]` of `[16, 128, 128]` latents, unscaled and
     /// unshifted as the pipeline passes them to `vae.decode`.
     ///

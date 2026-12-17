@@ -17,15 +17,16 @@ use furiosa_opt_models::models::diffusion::flux::text::{
     PositionBias, Tokens as T5Tokens,
 };
 use furiosa_opt_models::models::diffusion::flux::transformer::{
-    self as dit, Batch, Encoded, Frequencies, Image, Latent, Operands, Pooled, Rows, Text,
+    self as dit, Batch, Encoded, Frequencies, Image, Latent, Operands, Pooled, Rows, Tables, Text,
 };
 use furiosa_opt_models::models::diffusion::flux::vae::{
     self, Activated, Bordered, Bordered18, Bordered34, Bordered66, Bordered128, Colors, Decoder,
     Flat, Half, Latent as VaeLatent, Level128, Level256, Level512, Narrow, Padded128, Padded258,
     Padded514, Padded1026, Pixels, Upsample, Wide,
 };
+use furiosa_opt_models::tensor::memory::blocks;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::launch;
+use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -38,6 +39,10 @@ const T5_BLOCKS: usize = 24;
 /// The transformer's paired and joint blocks.
 const PAIRED: usize = 19;
 const JOINT: usize = 38;
+/// Bytes of one step's modulation table.
+const TABLE_BYTES: usize = dit::Group::SIZE * dit::Hidden::SIZE * size_of::<bf16>();
+/// Generations whose modulations stay computed ahead, the latest kept.
+const SCHEDULES: usize = 2;
 /// The latent grid's side: 1024 pixels over the VAE's 8 and the transformer's 2 by 2 patches.
 const SIDE: usize = 64;
 /// Latent channels the VAE decodes, and the side of their grid.
@@ -68,6 +73,7 @@ impl Prepared {
         Ok(Arc::new(Pipeline {
             device,
             weights,
+            schedules: Mutex::new(Vec::new()),
             buffers: Mutex::new(buffers),
         }))
     }
@@ -285,6 +291,30 @@ macro_rules! run {
     };
 }
 
+/// Every batch row's table of one modulation into `tables`' elements, one a row.
+#[device(chip = 1)]
+fn modulations<const N: usize>(
+    device: &mut Device,
+    modulation: &dit::Modulation<N>,
+    conditioning: &dit::Conditioning,
+    tables: &mut Tables,
+) {
+    let packed = modulation.packed(&mut *device, conditioning);
+    #[unroll]
+    for at in 0..Batch::SIZE {
+        dit::step(&mut *device, &packed, at, &mut tables[at]);
+    }
+}
+
+/// [`modulations`]' launch, `?` on its refusal.
+macro_rules! fill {
+    ($device:expr, $modulation:expr, $conditioning:expr, $tables:expr) => {
+        launch(modulations, ($device, $modulation, $conditioning, $tables))
+            .await
+            .map_err(io::Error::other)?
+    };
+}
+
 /// A 3x3 convolution over every band, each band's neighbours or zeros beside it, plus the
 /// residual bands when given.
 macro_rules! convolve {
@@ -408,7 +438,36 @@ macro_rules! upsample {
 pub struct Pipeline {
     device: SharedDevice,
     weights: Weights,
+    schedules: Mutex<Vec<Schedule>>,
     buffers: Mutex<Buffers>,
+}
+
+/// One generation's every step's modulations, computed ahead: batch row `s` is step `s`'s.
+struct Schedule {
+    timesteps: Vec<f32>,
+    pooled: Vec<f32>,
+    guidance: f32,
+    paired: Vec<(Tables, Tables)>,
+    joint: Vec<Tables>,
+    output: Tables,
+}
+
+/// Element `at` of `tables` alone, as a step's launch reads it.
+fn picked(tables: &Tables, at: usize) -> io::Result<Tables> {
+    // SAFETY: the launches that read the alias run after the one that wrote the tables.
+    unsafe { tables.pick(&[at]) }.map_err(io::Error::other)
+}
+
+impl Schedule {
+    /// The step of `timestep` when this schedule is for `pooled` and `guidance`.
+    fn step(&self, pooled: &[f32], timestep: f32, guidance: f32) -> Option<usize> {
+        if self.guidance.to_bits() != guidance.to_bits() || self.pooled != pooled {
+            return None;
+        }
+        self.timesteps
+            .iter()
+            .position(|t| t.to_bits() == timestep.to_bits())
+    }
 }
 
 impl Pipeline {
@@ -475,6 +534,89 @@ impl Pipeline {
     /// `FluxTransformer2DModel(hidden_states, timestep, guidance, pooled_projections,
     /// encoder_hidden_states, ..)`: `timestep` and `guidance` as the pipeline passes them, before
     /// the transformer's own scaling by 1000.
+    /// Computes every step's modulations of one generation ahead, in one launch per adaptive norm:
+    /// a later [`Self::velocity`] of the same `pooled` and `guidance` at one of `timesteps` reads
+    /// them instead of projecting its own. Keeps the latest few generations.
+    pub fn schedule(&self, timesteps: &[f32], pooled: &[f32], guidance: f32) -> io::Result<()> {
+        if timesteps.is_empty() || timesteps.len() > Batch::SIZE {
+            return Err(invalid("a schedule holds 1 to 128 timesteps"));
+        }
+        if pooled.len() != Pooled::SIZE {
+            return Err(invalid("pooled_projections must be [768]"));
+        }
+        let weights = &self.weights;
+        let schedule = self.device.with_device(|device| {
+            block_on(async {
+                let rows = |row: &dyn Fn(usize) -> Vec<f32>| {
+                    bf16s(
+                        &(0..Batch::SIZE)
+                            .flat_map(|at| row(at.min(timesteps.len() - 1)))
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let timestep: Rows<Batch, Frequencies> =
+                    upload(device, rows(&|at| dit::sinusoid(timesteps[at] * 1000.0))).await?;
+                let guidance_rows: Rows<Batch, Frequencies> =
+                    upload(device, rows(&|_| dit::sinusoid(guidance * 1000.0))).await?;
+                let pooled_rows: Rows<Batch, Pooled> =
+                    upload(device, rows(&|_| pooled.to_vec())).await?;
+                let embed = &weights.embeddings.time_text_embed;
+                let conditioning = run!(
+                    &mut *device,
+                    embed,
+                    (),
+                    &mut (),
+                    (&timestep, &guidance_rows, &pooled_rows)
+                );
+                let count = (2 * PAIRED + JOINT + 1) * Batch::SIZE;
+                let storage =
+                    HbmBuffer::alloc(device, count * TABLE_BYTES).map_err(io::Error::other)?;
+                let mut storage = blocks::<dit::Table>(storage, TABLE_BYTES)?.into_iter();
+                // Each modulation's launch writes every element, its batch row's table.
+                let mut fresh = || -> Tables { storage.by_ref().take(Batch::SIZE).collect() };
+                let mut paired = Vec::with_capacity(PAIRED);
+                for block in &weights.paired {
+                    let (mut image, mut text) = (fresh(), fresh());
+                    fill!(&mut *device, &block.norm1, &conditioning, &mut image);
+                    fill!(&mut *device, &block.norm1_context, &conditioning, &mut text);
+                    paired.push((image, text));
+                }
+                let mut joint = Vec::with_capacity(JOINT);
+                for block in &weights.joint {
+                    let mut tables = fresh();
+                    fill!(&mut *device, &block.norm, &conditioning, &mut tables);
+                    joint.push(tables);
+                }
+                let mut output = fresh();
+                fill!(
+                    &mut *device,
+                    &weights.output.norm_out,
+                    &conditioning,
+                    &mut output
+                );
+                device.synchronize().await.map_err(io::Error::other)?;
+                Ok::<_, io::Error>(Schedule {
+                    timesteps: timesteps.to_vec(),
+                    pooled: pooled.to_vec(),
+                    guidance,
+                    paired,
+                    joint,
+                    output,
+                })
+            })
+        })?;
+        let mut schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        schedules.retain(|kept| kept.pooled != schedule.pooled || kept.guidance != guidance);
+        if schedules.len() == SCHEDULES {
+            schedules.remove(0);
+        }
+        schedules.push(schedule);
+        Ok(())
+    }
+
     pub fn velocity(
         &self,
         latents: &[f32],
@@ -494,6 +636,13 @@ impl Pipeline {
         }
         let weights = &self.weights;
         let step = &weights.rotary;
+        let schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ahead = schedules
+            .iter()
+            .find_map(|kept| Some((kept, kept.step(pooled, timestep, guidance)?)));
         self.device.with_device(|device| {
             block_on(async {
                 let latents: Rows<Image, Latent> = upload(device, bf16s(latents)).await?;
@@ -511,32 +660,64 @@ impl Pipeline {
                     &mut (),
                     (&latents, &encoded, &timestep, &guidance, &pooled)
                 );
-                for block in &weights.paired {
-                    (text, image) = run!(
-                        &mut *device,
-                        block,
-                        (step, &conditioning),
-                        &mut (),
-                        (&text, &image)
-                    );
+                if let Some((kept, at)) = ahead {
+                    for (block, (image_tables, text_tables)) in
+                        weights.paired.iter().zip(&kept.paired)
+                    {
+                        let image_table = picked(image_tables, at)?;
+                        let text_table = picked(text_tables, at)?;
+                        let tables = (&image_table, &text_table);
+                        (text, image) = run!(
+                            &mut *device,
+                            block,
+                            (step, tables),
+                            &mut (),
+                            (&text, &image)
+                        );
+                    }
+                } else {
+                    for block in &weights.paired {
+                        (text, image) = run!(
+                            &mut *device,
+                            block,
+                            (step, &conditioning),
+                            &mut (),
+                            (&text, &image)
+                        );
+                    }
                 }
                 let mut sequence = run!(&mut *device, &dit::Join, (), &mut (), (&text, &image));
-                for block in &weights.joint {
-                    sequence = run!(
+                let velocity = if let Some((kept, at)) = ahead {
+                    for (block, tables) in weights.joint.iter().zip(&kept.joint) {
+                        let table = picked(tables, at)?;
+                        sequence = run!(&mut *device, block, (step, &table), &mut (), &sequence);
+                    }
+                    let table = picked(&kept.output, at)?;
+                    run!(
                         &mut *device,
-                        block,
+                        &weights.output,
+                        (step, &table),
+                        &mut (),
+                        &sequence
+                    )
+                } else {
+                    for block in &weights.joint {
+                        sequence = run!(
+                            &mut *device,
+                            block,
+                            (step, &conditioning),
+                            &mut (),
+                            &sequence
+                        );
+                    }
+                    run!(
+                        &mut *device,
+                        &weights.output,
                         (step, &conditioning),
                         &mut (),
                         &sequence
-                    );
-                }
-                let velocity = run!(
-                    &mut *device,
-                    &weights.output,
-                    (step, &conditioning),
-                    &mut (),
-                    &sequence
-                );
+                    )
+                };
                 download::<Image, Latent>(device, velocity).await
             })
         })
@@ -628,17 +809,38 @@ impl Pipeline {
                     x = resnet!(device, block, b1024, &*zero_narrow, x, 64);
                 }
                 let y = normalize!(device, &decoder.norm_out, &x, 64);
-                let bands: Vec<Flat<Colors>> =
-                    convolve!(device, &decoder.conv_out, b1024, &*zero_narrow, &y);
+                // The image's three color rows of each band, read without the padded channels;
+                // the bias is added here.
+                let bias = decoder
+                    .conv_out
+                    .bias
+                    .to_host::<m![Colors]>(&mut device.pdma)
+                    .await
+                    .map_err(io::Error::other)?
+                    .into_vec();
                 let mut image = vec![0.0; 3 * IMAGE_SIDE * IMAGE_SIDE];
-                let mut pixel = 0;
-                for band in bands {
-                    let band = download::<Pixels, Colors>(device, band).await?;
-                    for colors in band.chunks_exact(Colors::SIZE) {
-                        for (channel, value) in colors[..3].iter().enumerate() {
-                            image[channel * IMAGE_SIDE * IMAGE_SIDE + pixel] = *value;
+                for at in 0..y.len() {
+                    let above = if at == 0 { &*zero_narrow } else { &y[at - 1] };
+                    let below = if at + 1 == y.len() {
+                        &*zero_narrow
+                    } else {
+                        &y[at + 1]
+                    };
+                    let colors = run!(
+                        &mut *device,
+                        &decoder.conv_out,
+                        vae::Colored,
+                        &mut *b1024,
+                        (above, &y[at], below)
+                    );
+                    let colors = download::<vae::Rgb, Pixels>(device, colors).await?;
+                    for (channel, row) in colors.chunks_exact(Pixels::SIZE).enumerate() {
+                        let start = channel * IMAGE_SIDE * IMAGE_SIDE + at * Pixels::SIZE;
+                        for (target, value) in
+                            image[start..start + Pixels::SIZE].iter_mut().zip(row)
+                        {
+                            *target = value + bias[channel];
                         }
-                        pixel += 1;
                     }
                 }
                 Ok(image)

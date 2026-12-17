@@ -47,6 +47,22 @@ class Pipeline:
             ValueError: A tensor's size or dtype is not the transformer's.
             RuntimeError: The device fails.
         """
+    def schedule(
+        self,
+        timesteps: typing.Sequence[builtins.float],
+        pooled_projections: typing.Any,
+        guidance: builtins.float,
+    ) -> None:
+        r"""
+        Computes every step's modulations of one generation ahead, so each later `velocity` of the
+        same `pooled_projections` and `guidance` at one of `timesteps` skips its own: `timesteps`
+        as the pipeline passes them to the transformer, at most 128.
+
+        Raises:
+            ValueError: `pooled_projections` is not 768 floats, or `timesteps` is empty or longer
+                than 128.
+            RuntimeError: The device fails.
+        """
     def decode(self, latents: typing.Any) -> typing.Any:
         r"""
         The VAE decoder's image `[3, 1024, 1024]` of `[16, 128, 128]` latents, unscaled and

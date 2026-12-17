@@ -36,6 +36,9 @@ class Engine:
         self.calls.append(("velocity", (latents, prompt, pooled, timestep, guidance)))
         return latents.numpy() * 2
 
+    def schedule(self, timesteps: list[float], pooled: torch.Tensor, guidance: float) -> None:
+        self.calls.append(("schedule", (timesteps, pooled, guidance)))
+
     def decode(self, latents: torch.Tensor) -> np.ndarray:
         self.calls.append(("decode", (latents,)))
         return np.full((3, 1024, 1024), float(latents[0, 0, 0]), dtype=np.float32)
@@ -58,6 +61,25 @@ class Pipeline(nn.Module):
 
     def forward(self, batch: SimpleNamespace) -> list[tuple[int, int]]:
         return [(r.sampling_params.width, r.sampling_params.height) for r in batch.requests]
+
+    def diffuse(
+        self,
+        pooled_prompt_embeds: torch.Tensor,
+        latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        guidance: torch.Tensor,
+    ) -> torch.Tensor:
+        """The framework's loop, passing the transformer each step's `timestep` as it does."""
+        for t in timesteps:
+            timestep = t.expand(latents.shape[0]).to(dtype=latents.dtype)
+            _ = self.transformer(
+                hidden_states=latents,
+                encoder_hidden_states=torch.zeros(latents.shape[0], 512, 4096),
+                pooled_projections=pooled_prompt_embeds,
+                timestep=timestep / 1000,
+                guidance=guidance,
+            )
+        return latents
 
 
 @pytest.fixture
@@ -139,3 +161,20 @@ def test_pipeline_warms_up_at_the_engine_size_and_refuses_others(
     assert pipeline.forward(served) == [(None, None), (1024, 1024)]
     with pytest.raises(NotImplementedError, match="1024x1024 images, not 768x768"):
         _ = pipeline.forward(SimpleNamespace(requests=[request("c", 768)]))
+
+
+def test_diffusion_schedules_each_row_at_the_timesteps_the_transformer_receives(
+    composed: tuple[Pipeline, Engine],
+) -> None:
+    pipeline, engine = composed
+    latents = torch.randn(2, 4096, 64, dtype=torch.bfloat16)
+    pooled = torch.randn(2, 768, dtype=torch.bfloat16)
+    timesteps = torch.tensor([1000.0, 987.3, 501.25, 3.1])
+    guidance = torch.full([1], 3.5).expand(2)
+    _ = pipeline.diffuse(pooled, latents, timesteps, guidance)
+    schedules = [call for name, call in engine.calls if name == "schedule"]
+    assert [scale for _, _, scale in schedules] == [3.5, 3.5]
+    for (steps, row, _), expected in zip(schedules, pooled, strict=True):
+        assert torch.equal(torch.as_tensor(row), expected.float())
+        velocities = [call for name, call in engine.calls if name == "velocity"]
+        assert sorted({timestep for *_, timestep, _ in velocities}) == sorted(steps)

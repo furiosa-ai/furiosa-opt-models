@@ -31,12 +31,12 @@ Measured through vLLM-Omni's offline `Omni.generate` on one chip, one 1024 × 10
 | Stage | Time |
 | --- | --- |
 | Load and warm-up | 28 s |
-| One image, end to end | 19.7 s |
-| One transformer step | 0.61 s |
-| VAE decoder | 1.1 s |
+| One image, end to end | 18.3 s |
+| One transformer step | 0.59 s |
+| VAE decoder | 0.73 s |
 | T5-XXL encoder | 0.86 s |
 
-The rest of an image is CLIP and the framework's host work, about 0.5 s together.
+The rest of an image, about 0.3 s, is CLIP, the framework's host work, and one launch per adaptive norm that computes every step's modulation ahead.
 
 Each component agrees with diffusers' and Transformers' FP32 computation of the same inputs: the transformer's velocity within 1.3% relative RMS, the VAE's image within 0.6%, CLIP's pooled embedding within 0.9%.
 T5-XXL's rows are within 6.4%, as Transformers' own BF16 encoder is within 5.5%.

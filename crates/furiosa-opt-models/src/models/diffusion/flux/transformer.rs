@@ -302,27 +302,36 @@ pub type Operands = Step<Sequence, KeySpans>;
 /// A step's conditioning, `temb`, in BF16, in every row of the batch a modulation projects.
 pub type Conditioning = Rows<Batch>;
 
+/// Every batch row's modulation outputs: with a conditioning row per step, every step's at once.
+pub type Packed<const N: usize> = Rows<Batch, Chunked<N>>;
+
+/// Every batch row's sinusoids of the timestep and guidance scale (each times 1,000) and CLIP's
+/// pooled embedding: what the conditioning embeds.
+pub type Timing<'a> = (
+    &'a Rows<Batch, Frequencies>,
+    &'a Rows<Batch, Frequencies>,
+    &'a Rows<Batch, Pooled>,
+);
+
+/// Batch row `at` of a [`Packed`], its chunks in order.
+pub type StepRow<'a, const N: usize> =
+    HbmTensorView<'a, bf16, m![1], m![Batch = 1 # Batch, { Symbol<Chunks<N>> }, Hidden]>;
+
+/// One modulation's table of every batch row: with a conditioning row per step, element `s` is
+/// step `s`'s. A step's launch takes a one-element [`Slice::pick`] of it and reads element 0.
+pub type Tables = Slice<Table>;
+
 impl<const N: usize> Modulation<N> {
     /// The table of `silu(temb) · W + b`, its first `N` rows the chunks, in order.
     pub fn forward(&self, device: &mut Device, conditioning: &Conditioning) -> Table {
+        let packed = self.packed(&mut *device, conditioning);
+        table(device, step_table(&packed, 0))
+    }
+
+    /// `silu(temb) · W + b` of every batch row.
+    pub fn packed(&self, device: &mut Device, conditioning: &Conditioning) -> Packed<N> {
         let activated = Silu.forward(&mut *device, conditioning);
-        let packed: Rows<Batch, Chunked<N>> = self.linear.forward(&mut *device, &activated);
-        let mut table: Table = HbmTensor::new();
-        // SAFETY: a projected row is its chunks in order, each the hidden width.
-        let source = unsafe {
-            packed
-                .view()
-                .reshape::<m![1], m![Batch, { Symbol<Chunks<N>> }, Hidden]>()
-        }
-        .tile::<m![Batch], 1, m![Batch = 1 # Batch, { Symbol<Chunks<N>> }, Hidden]>(0);
-        let target = table
-            .view_mut()
-            .tile::<m![Group], N, m![Group = ({ Symbol<Chunks<N>> }) #{!} Group, Hidden]>(0);
-        // SAFETY: the tile's rows are the table's first rows in order.
-        let target =
-            unsafe { target.reshape::<m![1], m![{ Symbol<Chunks<N>> } #{!} Group, Hidden]>() };
-        source.to_hbm_view(&mut device.tdma, target);
-        table
+        self.linear.forward(device, &activated)
     }
 }
 
@@ -341,13 +350,11 @@ impl Paired {
         &self,
         device: &mut Device,
         step: &Operands,
-        conditioning: &Conditioning,
+        (image_table, text_table): (&Table, &Table),
         (text, image): (&Rows<Text>, &Rows<Image>),
     ) -> (Rows<Text>, Rows<Image>) {
-        let image_table = self.norm1.forward(&mut *device, conditioning);
-        let text_table = self.norm1_context.forward(&mut *device, conditioning);
-        let image_normed = modulate(&mut *device, step, (&image_table, 0, 1), image);
-        let text_normed = modulate(&mut *device, step, (&text_table, 0, 1), text);
+        let image_normed = modulate(&mut *device, step, (image_table, 0, 1), image);
+        let text_normed = modulate(&mut *device, step, (text_table, 0, 1), text);
         let a = &self.attn;
         let (iq, ik, iv) = project(&mut *device, &a.image, &image_normed);
         let (tq, tk, tv) = project(&mut *device, &a.text, &text_normed);
@@ -365,14 +372,14 @@ impl Paired {
         let image_attended: Rows<Image> = take(&mut *device, &attended, Text::SIZE);
         let image_branch = square(&mut *device, &a.image_out, &image_attended);
         let text_branch = square(&mut *device, &a.text_out, &text_attended);
-        let image = gated::<_, 2>(&mut *device, &image_table, (image, &image_branch));
-        let text = gated::<_, 2>(&mut *device, &text_table, (text, &text_branch));
-        let image_normed = modulate(&mut *device, step, (&image_table, 3, 4), &image);
-        let text_normed = modulate(&mut *device, step, (&text_table, 3, 4), &text);
+        let image = gated::<_, 2>(&mut *device, image_table, (image, &image_branch));
+        let text = gated::<_, 2>(&mut *device, text_table, (text, &text_branch));
+        let image_normed = modulate(&mut *device, step, (image_table, 3, 4), &image);
+        let text_normed = modulate(&mut *device, step, (text_table, 3, 4), &text);
         let image_branch = self.ff.forward(&mut *device, &image_normed);
         let text_branch = self.ff_context.forward(&mut *device, &text_normed);
-        let image = gated::<_, 5>(&mut *device, &image_table, (&image, &image_branch));
-        let text = gated::<_, 5>(device, &text_table, (&text, &text_branch));
+        let image = gated::<_, 5>(&mut *device, image_table, (&image, &image_branch));
+        let text = gated::<_, 5>(device, text_table, (&text, &text_branch));
         (text, image)
     }
 }
@@ -383,11 +390,10 @@ impl Joint {
         &self,
         device: &mut Device,
         step: &Operands,
-        conditioning: &Conditioning,
+        table: &Table,
         rows: &Rows<Sequence>,
     ) -> Rows<Sequence> {
-        let table = self.norm.forward(&mut *device, conditioning);
-        let normed = modulate(&mut *device, step, (&table, 0, 1), rows);
+        let normed = modulate(&mut *device, step, (table, 0, 1), rows);
         let a = &self.attention;
         let (query, key, value) = project(&mut *device, a, &normed);
         let attended = attend(&mut *device, step, (&query, &key, &value));
@@ -413,7 +419,7 @@ impl Joint {
             activated.view().to_hbm_view(&mut device.tdma, target);
         }
         let branch = self.proj_out.forward(&mut *device, &fused);
-        gated::<_, 2>(device, &table, (rows, &branch))
+        gated::<_, 2>(device, table, (rows, &branch))
     }
 }
 
@@ -467,13 +473,26 @@ impl Embeddings {
     ) -> (Rows<Text>, Rows<Image>, Conditioning) {
         let image = self.x_embedder.forward(&mut *device, latents);
         let text = self.context_embedder.forward(&mut *device, encoded);
-        let t = &self.time_text_embed;
-        let timestep = t.timestep_embedder.forward(&mut *device, timestep);
-        let guidance = t.guidance_embedder.forward(&mut *device, guidance);
-        let pooled = t.text_embedder.forward(&mut *device, pooled);
-        let conditioning = Add.forward(&mut *device, (&timestep, &guidance));
-        let conditioning = Add.forward(device, (&conditioning, &pooled));
+        let conditioning = self
+            .time_text_embed
+            .forward(device, (timestep, guidance, pooled));
         (text, image, conditioning)
+    }
+}
+
+impl TimeTextEmbed {
+    /// The conditioning of every batch row: its timestep's, guidance scale's and pooled prompt's
+    /// embeddings, summed.
+    pub fn forward(
+        &self,
+        device: &mut Device,
+        (timestep, guidance, pooled): Timing<'_>,
+    ) -> Conditioning {
+        let timestep = self.timestep_embedder.forward(&mut *device, timestep);
+        let guidance = self.guidance_embedder.forward(&mut *device, guidance);
+        let pooled = self.text_embedder.forward(&mut *device, pooled);
+        let conditioning = Add.forward(&mut *device, (&timestep, &guidance));
+        Add.forward(device, (&conditioning, &pooled))
     }
 }
 
@@ -512,12 +531,11 @@ impl Output {
         &self,
         device: &mut Device,
         step: &Operands,
-        conditioning: &Conditioning,
+        table: &Table,
         sequence: &Rows<Sequence>,
     ) -> Rows<Image, Latent> {
-        let table = self.norm_out.forward(&mut *device, conditioning);
         let image: Rows<Image> = take(&mut *device, sequence, Text::SIZE);
-        let normed = modulate(&mut *device, step, (&table, 1, 0), &image);
+        let normed = modulate(&mut *device, step, (table, 1, 0), &image);
         let widened: Rows<Image, Widened> = self.proj_out.0.forward(&mut *device, &normed);
         let source = widened
             .view()
@@ -536,6 +554,7 @@ impl<I, X: Memory> !Op<I> for Joint<X> {}
 impl<I, X: Memory> !Op<I> for Embeddings<X> {}
 impl<I> !Op<I> for Join {}
 impl<I, X: Memory> !Op<I> for Output<X> {}
+impl<I, X: Memory> !Op<I> for TimeTextEmbed<X> {}
 
 impl<'i> crate::Module<Embedded<'i>, (), &mut ()> for Embeddings {
     type Output = (Rows<Text>, Rows<Image>, Conditioning);
@@ -577,7 +596,23 @@ impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Conditioning),
         _: &mut (),
         rows: &'i Rows<Sequence>,
     ) -> Self::Output {
-        Output::forward(self, device, step, conditioning, rows)
+        let table = self.norm_out.forward(&mut *device, conditioning);
+        Output::forward(self, device, step, &table, rows)
+    }
+}
+
+/// The output with its step's modulation computed ahead, element 0 of `tables`.
+impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Tables), &mut ()> for Output {
+    type Output = Rows<Image, Latent>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (step, tables): (&'e Operands, &'e Tables),
+        _: &mut (),
+        rows: &'i Rows<Sequence>,
+    ) -> Self::Output {
+        Output::forward(self, device, step, &tables[0], rows)
     }
 }
 
@@ -594,7 +629,30 @@ impl<'i, 'e>
         _: &mut (),
         rows: (&'i Rows<Text>, &'i Rows<Image>),
     ) -> Self::Output {
-        Paired::forward(self, device, step, conditioning, rows)
+        let image_table = self.norm1.forward(&mut *device, conditioning);
+        let text_table = self.norm1_context.forward(&mut *device, conditioning);
+        Paired::forward(self, device, step, (&image_table, &text_table), rows)
+    }
+}
+
+/// A paired block with its step's image and text modulations computed ahead, element 0 of each.
+impl<'i, 'e>
+    crate::Module<
+        (&'i Rows<Text>, &'i Rows<Image>),
+        (&'e Operands, (&'e Tables, &'e Tables)),
+        &mut (),
+    > for Paired
+{
+    type Output = (Rows<Text>, Rows<Image>);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (step, (image, text)): (&'e Operands, (&'e Tables, &'e Tables)),
+        _: &mut (),
+        rows: (&'i Rows<Text>, &'i Rows<Image>),
+    ) -> Self::Output {
+        Paired::forward(self, device, step, (&image[0], &text[0]), rows)
     }
 }
 
@@ -610,7 +668,32 @@ impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Conditioning),
         _: &mut (),
         rows: &'i Rows<Sequence>,
     ) -> Self::Output {
-        Joint::forward(self, device, step, conditioning, rows)
+        let table = self.norm.forward(&mut *device, conditioning);
+        Joint::forward(self, device, step, &table, rows)
+    }
+}
+
+/// A joint block with its step's modulation computed ahead, element 0 of `tables`.
+impl<'i, 'e> crate::Module<&'i Rows<Sequence>, (&'e Operands, &'e Tables), &mut ()> for Joint {
+    type Output = Rows<Sequence>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (step, tables): (&'e Operands, &'e Tables),
+        _: &mut (),
+        rows: &'i Rows<Sequence>,
+    ) -> Self::Output {
+        Joint::forward(self, device, step, &tables[0], rows)
+    }
+}
+
+/// The conditioning of every batch row: with a timestep per row, a generation's every step.
+impl<'i> crate::Module<Timing<'i>, (), &mut ()> for TimeTextEmbed {
+    type Output = Conditioning;
+
+    fn forward(&self, device: &mut Device, _: (), _: &mut (), inputs: Timing<'i>) -> Conditioning {
+        TimeTextEmbed::forward(self, device, inputs)
     }
 }
 
@@ -1036,4 +1119,37 @@ pub fn gelu<R: AxisName>(device: &mut Device, input: &Rows<R, Expanded>) -> Rows
         store(&mut *device, &kept, windows - 1);
     }
     output
+}
+
+/// Batch row `at` of `packed` into `table`: with a conditioning row per step, step `at`'s.
+pub fn step<const N: usize>(device: &mut Device, packed: &Packed<N>, at: usize, table: &mut Table) {
+    write(device, step_table(packed, at), table);
+}
+
+/// Batch row `at` of `packed` as its chunks.
+fn step_table<const N: usize>(packed: &Packed<N>, at: usize) -> StepRow<'_, N> {
+    // SAFETY: a projected row is its chunks in order, each the hidden width.
+    unsafe {
+        packed
+            .view()
+            .reshape::<m![1], m![Batch, { Symbol<Chunks<N>> }, Hidden]>()
+    }
+    .tile::<m![Batch], 1, m![Batch = 1 # Batch, { Symbol<Chunks<N>> }, Hidden]>(at)
+}
+
+/// The table of one step's modulation chunks, its first `N` rows the chunks, in order.
+fn table<const N: usize>(device: &mut Device, source: StepRow<'_, N>) -> Table {
+    let mut table: Table = HbmTensor::new();
+    write(device, source, &mut table);
+    table
+}
+
+/// `source`'s chunks into the first rows of `table`.
+fn write<const N: usize>(device: &mut Device, source: StepRow<'_, N>, table: &mut Table) {
+    let target = table
+        .view_mut()
+        .tile::<m![Group], N, m![Group = ({ Symbol<Chunks<N>> }) #{!} Group, Hidden]>(0);
+    // SAFETY: the tile's rows are the table's first rows in order.
+    let target = unsafe { target.reshape::<m![1], m![{ Symbol<Chunks<N>> } #{!} Group, Hidden]>() };
+    source.to_hbm_view(&mut device.tdma, target);
 }

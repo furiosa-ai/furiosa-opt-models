@@ -7,6 +7,7 @@ component returns, one batch row per engine call: the engine computes one 1024 b
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
@@ -36,6 +37,8 @@ IMAGE_ROWS: Final = 4096
 #: The image's side, in pixels.
 IMAGE_SIDE: Final = 1024
 LATENT: Final = 64
+#: The most steps whose modulations the engine computes ahead in one schedule.
+SCHEDULED_STEPS: Final = 128
 
 
 class _Component(nn.Module):
@@ -239,4 +242,35 @@ def compose(pipeline: nn.Module, engine_pipeline: engine.flux.Pipeline) -> nn.Mo
         return forward(batch)
 
     pipeline.forward = served
+    diffuse = pipeline.diffuse
+
+    def scheduled(*args: object, **kwargs: object) -> torch.Tensor:
+        bound = inspect.signature(diffuse).bind(*args, **kwargs)
+        _schedule(engine_pipeline, bound.arguments)
+        return diffuse(*args, **kwargs)
+
+    pipeline.diffuse = scheduled
     return pipeline
+
+
+def _schedule(engine_pipeline: engine.flux.Pipeline, arguments: dict[str, object]) -> None:
+    """Every step's modulations of each batch row computed ahead, with the timesteps exactly as
+    the loop will pass them to the transformer: `t` in the latents' dtype, over 1000."""
+    latents = arguments["latents"]
+    timesteps = arguments["timesteps"]
+    pooled = arguments["pooled_prompt_embeds"]
+    guidance = arguments["guidance"]
+    if (
+        not (
+            isinstance(latents, torch.Tensor)
+            and isinstance(timesteps, torch.Tensor)
+            and isinstance(pooled, torch.Tensor)
+            and isinstance(guidance, torch.Tensor)
+        )
+        or len(timesteps) > SCHEDULED_STEPS
+    ):
+        return
+    steps = [float(t.to(dtype=latents.dtype) / 1000) for t in timesteps]
+    scales = guidance.detach().float().cpu().expand(pooled.shape[0])
+    for row, scale in zip(_floats(pooled), scales, strict=True):
+        engine_pipeline.schedule(steps, row, float(scale))
