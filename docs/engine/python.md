@@ -79,7 +79,9 @@ import json
 
 spec = decoder.adapters
 config = json.loads(open("/path/to/adapter/adapter_config.json").read())
-adapter = engine.decoder.Adapter(spec, device, engine.Checkpoint("/path/to/adapter", config))  # (1)!
+adapter = engine.decoder.Adapter(
+    spec, device, engine.Checkpoint("/path/to/adapter", config)
+)  # (1)!
 request = engine.decoder.Request([[0]], 0, prompt, adapter=0)  # (2)!
 token = decoder.forward(weights, cache, [request], [adapter])
 ```

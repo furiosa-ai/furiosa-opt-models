@@ -204,26 +204,6 @@ class Encoder:
     `Weights`, and each supported modality mapped to rows of the model's output width.
     """
     @property
-    def architecture(self) -> builtins.str:
-        r"""
-        The upstream architecture name the encoder implements.
-        """
-    @property
-    def size(self) -> builtins.str:
-        r"""
-        The checkpoint's size, as the hub spells it.
-        """
-    @property
-    def precision(self) -> builtins.str:
-        r"""
-        The dtype of the projection weights.
-        """
-    @property
-    def chips(self) -> builtins.int:
-        r"""
-        The chips the encoder runs on.
-        """
-    @property
     def vision_input_width(self) -> builtins.int | None:
         r"""
         The number of BF16 values in each image or video patch row, if this model embeds vision.

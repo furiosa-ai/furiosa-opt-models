@@ -300,30 +300,6 @@ impl Encoder {
         Ok(Self { inner })
     }
 
-    /// The upstream architecture name the encoder implements.
-    #[getter]
-    fn architecture(&self) -> &'static str {
-        self.inner.architecture()
-    }
-
-    /// The checkpoint's size, as the hub spells it.
-    #[getter]
-    fn size(&self) -> &'static str {
-        self.inner.size()
-    }
-
-    /// The dtype of the projection weights.
-    #[getter]
-    fn precision(&self) -> Element {
-        Element(self.inner.precision())
-    }
-
-    /// The chips the encoder runs on.
-    #[getter]
-    fn chips(&self) -> usize {
-        self.inner.chips()
-    }
-
     /// The number of BF16 values in each image or video patch row, if this model embeds vision.
     #[getter]
     fn vision_input_width(&self) -> Option<usize> {

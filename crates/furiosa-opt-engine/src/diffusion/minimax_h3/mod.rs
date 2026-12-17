@@ -50,18 +50,20 @@ impl Pipeline {
         chosen.check(checkpoint)
     }
 
-    /// Check registry selection and `placement`, validate component documents, and load host
-    /// weights for placement onto a shared four-chip device.
-    pub fn prepare(checkpoint: &Checkpoint, placement: &Placement) -> Result<Prepared, LoadError> {
-        Self::check_entry(checkpoint)?;
-        <Self as RegistryPipeline>::check_placement(placement)?;
-        let inputs = <Self as RegistryPipeline>::inputs(checkpoint)?;
-        <Self as RegistryPipeline>::prepare(checkpoint, inputs)
-    }
-
     fn check_entry(checkpoint: &Checkpoint) -> Result<&'static Implementation, LoadError> {
         let (name, implementations) = load::resolve_architecture(checkpoint, None)?;
         Implementation::choose_pipeline::<Self>(name, implementations, checkpoint)
+    }
+}
+
+impl Prepared {
+    /// Check registry selection and `placement`, validate component documents, and load host
+    /// weights for placement onto a shared four-chip device.
+    pub fn load(checkpoint: &Checkpoint, placement: &Placement) -> Result<Self, LoadError> {
+        Pipeline::check_entry(checkpoint)?;
+        <Pipeline as RegistryPipeline>::check_placement(placement)?;
+        let inputs = <Pipeline as RegistryPipeline>::inputs(checkpoint)?;
+        <Pipeline as RegistryPipeline>::prepare(checkpoint, inputs)
     }
 }
 

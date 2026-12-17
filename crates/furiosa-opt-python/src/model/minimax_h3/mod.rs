@@ -214,8 +214,7 @@ impl Pipeline {
         device: &Device,
     ) -> Result<Py<Pipeline>, Error> {
         let shared = py.detach(|| SharedDevice::bind(device.0.clone()));
-        let prepared =
-            py.detach(|| engine::Pipeline::prepare(&checkpoint.0, shared.placement()))?;
+        let prepared = py.detach(|| engine::Prepared::load(&checkpoint.0, shared.placement()))?;
         let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
         Ok(object(py, pipeline, device.0.clone())?)
     }
@@ -325,7 +324,7 @@ impl Transformer {
         let component = slf.into_super();
         let admission = component.admit()?;
         let pipeline = Arc::clone(&component.pipeline);
-        let call = py.detach(|| block_on(pipeline.prepare_step(values)))?;
+        let call = py.detach(|| block_on(pipeline.prepare(values)))?;
         Ok(PreparedStep {
             call: Mutex::new(Some(Admitted {
                 work: (call, pipeline),
