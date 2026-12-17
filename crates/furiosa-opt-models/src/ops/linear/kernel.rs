@@ -202,11 +202,15 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Ro
             <Chunked<In, Out> as M>::SIZE,
             axis::Lanes::<Rows>::SIZE,
         );
-        // K/V's compensated reduction holds 128 outputs and two padded row packets:
-        // 128 * (16 / 8) * 8 * sizeof(f32) = 8192 bytes, the per-slice VRF capacity.
+        // K/V's compensated reduction holds at most two whole row packets, padded to
+        // eight lanes:128 outputs * 2 packets * 8 lanes * sizeof(f32) =8192 VRF bytes.
         // More live rows run another batch; each row's 32 input partials stay unchanged.
-        if In::SIZE == 1024 && Out::SIZE == 1024 && rows > 16 {
-            16
+        if In::SIZE == 1024 && Out::SIZE == 1024 {
+            let lanes = axis::Lanes::<Rows>::SIZE;
+            let groups = Rows::SIZE / lanes;
+            // A batch is one or two whole lane groups and divides the row envelope.
+            let limit = lanes * if groups.is_multiple_of(2) { 2 } else { 1 };
+            if rows > limit { limit } else { rows }
         } else {
             rows
         }
@@ -1626,6 +1630,36 @@ mod tests {
     type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
     type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
     type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
+
+    /// The actual partial-panel schema fits the hardware VRF without padding extra rows.
+    #[test]
+    fn compensated_batches_preserve_row_groups_and_fit_vrf() {
+        axes![PrimeRows = 17, OddPackets = 24, WholePackets = 64];
+
+        fn check<R: AxisName>() {
+            type Footprint<R> = m![
+                Narrow % ({ Block<Narrow, Narrow> }),
+                { Count<R, Batch<Narrow, Narrow, R>> },
+                { Layout<R>::Lanes } # 8
+            ];
+            let batch = Batch::<Narrow, Narrow, R>::SIZE;
+            let lanes = axis::Lanes::<R>::SIZE;
+            assert!(
+                R::SIZE.is_multiple_of(batch),
+                "row envelope must contain whole batches"
+            );
+            assert!(
+                batch.is_multiple_of(lanes),
+                "every batch must contain whole row packets"
+            );
+            let bytes = <Footprint<R> as M>::SIZE * core::mem::size_of::<f32>();
+            assert!(bytes <= 8192, "partial-panel VRF is {bytes} bytes");
+        }
+
+        check::<PrimeRows>();
+        check::<OddPackets>();
+        check::<WholePackets>();
+    }
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.
     #[device(chip = 1)]
