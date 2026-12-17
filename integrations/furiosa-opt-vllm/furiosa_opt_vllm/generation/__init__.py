@@ -139,7 +139,9 @@ def greedy(params: SamplingParams) -> bool:
         and not params.bad_words
         and params.structured_outputs is None
         and params.trace_decode_token_ids is None
-        and not params.extra_args
+        # A producer's transfer parameters say where a prompt's cache comes from, not how its
+        # tokens are chosen.
+        and not (params.extra_args or {}).keys() - {"kv_transfer_params"}
     )
 
 
