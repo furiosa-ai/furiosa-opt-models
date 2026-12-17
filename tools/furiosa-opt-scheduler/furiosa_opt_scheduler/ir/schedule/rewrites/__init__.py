@@ -8,9 +8,8 @@ from collections.abc import Sequence
 from ....machine import Machine
 from ....result import Derivation, Result, fold
 from ..ir import ScheduleIr, Violation
-from .method import MethodRewrite, SetMethod, apply_method
+from .method import MethodRewrite, Route, apply_method
 from .sequence import (
-    CaseSplit,
     Elide,
     Fission,
     Fuse,
@@ -23,10 +22,9 @@ from .sequence import (
     Tile,
     apply_sequence,
 )
-from .tensor import InsertTransfer, RemoveTransfer, SetTensor, TensorRewrite, apply_tensor
+from .tensor import InsertTransfer, Relayout, RemoveTransfer, TensorRewrite, apply_tensor
 
 __all__ = [
-    "CaseSplit",
     "Elide",
     "Fission",
     "Fuse",
@@ -34,12 +32,12 @@ __all__ = [
     "InsertTransfer",
     "Interchange",
     "MethodRewrite",
+    "Relayout",
     "RemoveTransfer",
     "Reorder",
     "Rewrite",
+    "Route",
     "SequenceRewrite",
-    "SetMethod",
-    "SetTensor",
     "Shift",
     "Split",
     "TensorRewrite",
@@ -67,15 +65,14 @@ def apply(
             | Fission()
             | Interchange()
             | Elide()
-            | Reorder()
             | Hoist()
             | Shift()
-            | CaseSplit()
+            | Reorder()
         ):
             return apply_sequence(ir, rule, target, bounds)
-        case SetTensor() | InsertTransfer() | RemoveTransfer():
+        case Relayout() | InsertTransfer() | RemoveTransfer():
             return apply_tensor(ir, rule, target, bounds)
-        case SetMethod():
+        case Route():
             return apply_method(ir, rule)
 
 

@@ -12,7 +12,11 @@ from ..schema import StrictModel
 from .values import (
     Arg,
     AxisParam,
+    DeviceTensor,
+    Dm,
+    Dpe,
     End,
+    Hbm,
     Idx,
     IntParam,
     Loop,
@@ -25,21 +29,24 @@ from .values import (
     OpId,
     Param,
     Scaled,
+    Spm,
     Start,
     TensorParam,
+    Trf,
     UnscaledTensor,
     Val,
     ValId,
     ValueType,
     Violation,
+    Vrf,
     unwrap_tagged,
 )
 
 __all__ = [
-    "Arg", "AxisParam", "Branch", "Carry", "Empty", "End", "Fold", "Idx", "IntParam", "Loop",
-    "LoopIndex", "MappingParam", "Merge", "Op", "OpId", "Opaque", "Param", "Scaled", "ScheduleIr",
-    "Start", "Stmt", "TensorParam", "UnscaledTensor", "Val", "ValId", "ValueType", "Violation",
-    "export_schema",
+    "Arg", "AxisParam", "Branch", "Carry", "DeviceTensor", "Dm", "Dpe", "Empty", "End", "Fold",
+    "Hbm", "Idx", "IntParam", "Loop", "LoopIndex", "MappingParam", "Merge", "Op", "OpId", "Opaque",
+    "Param", "Scaled", "ScheduleIr", "Spm", "Start", "Stmt", "TensorParam", "Trf",
+    "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "Vrf", "export_schema",
 ]  # fmt: skip
 
 

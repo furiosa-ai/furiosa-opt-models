@@ -1,4 +1,4 @@
-"""Axis 2 (`Tensor`) pure monadic rewrites: `SetTensor`, `InsertTransfer`, `RemoveTransfer`."""
+"""Axis 2 (`Tensor`) pure monadic rewrites: `Relayout`, `InsertTransfer`, `RemoveTransfer`."""
 
 from __future__ import annotations
 
@@ -8,18 +8,17 @@ from dataclasses import dataclass
 from ....machine import Machine
 from ....result import Err, Ok, Result
 from .. import ir as sc
-from .. import layout as ly
 from ..method import ExecMethod
-from .clone import check_capacity, same_layout
+from .clone import check_capacity
 from .common import collect_uses, next_op_id, subst_vals
 
-__all__ = ["InsertTransfer", "RemoveTransfer", "SetTensor", "TensorRewrite", "apply_tensor"]
+__all__ = ["InsertTransfer", "Relayout", "RemoveTransfer", "TensorRewrite", "apply_tensor"]
 
 BlockPath = tuple[tuple[int, int], ...]
 
 
 @dataclass(frozen=True, slots=True)
-class SetTensor:
+class Relayout:
     """Rewrites the `ValueType` layout/residency of `val` in `ScheduleIr.values`."""
 
     val: sc.ValId
@@ -44,7 +43,7 @@ class RemoveTransfer:
     op_id: sc.OpId
 
 
-TensorRewrite = SetTensor | InsertTransfer | RemoveTransfer
+TensorRewrite = Relayout | InsertTransfer | RemoveTransfer
 
 
 def apply_tensor(
@@ -55,15 +54,15 @@ def apply_tensor(
 ) -> Result[sc.ScheduleIr, sc.Violation]:
     """Applies one Axis-2 `TensorRewrite` to `ir`, enforcing hardware capacity and SSA dominance."""
     match rule:
-        case SetTensor(val=vid, layout=new_layout):
+        case Relayout(val=vid, layout=new_layout):
             if vid not in ir.values:
-                return Err(sc.Violation("SetTensor", f"unknown ValId {vid}"))
+                return Err(sc.Violation("Relayout", f"unknown ValId {vid}"))
             cur = ir.values[vid]
-            if isinstance(cur, ly.DpeTensor):
-                return Err(sc.Violation("SetTensor", f"cannot relocate DpeTensor ValId {vid}"))
+            if isinstance(cur, sc.Dpe):
+                return Err(sc.Violation("Relayout", f"cannot relocate Dpe ValId {vid}"))
             if isinstance(cur, sc.Opaque) != isinstance(new_layout, sc.Opaque):
-                return Err(sc.Violation("SetTensor", f"cannot switch Opaque status on ValId {vid}"))
-            if (bad := check_capacity(new_layout, "SetTensor", target, bounds)) is not None:
+                return Err(sc.Violation("Relayout", f"cannot switch Opaque status on ValId {vid}"))
+            if (bad := check_capacity(new_layout, "Relayout", target, bounds)) is not None:
                 return Err(bad)
             values = dict(ir.values)
             values[vid] = new_layout
@@ -204,7 +203,7 @@ def apply_tensor(
             if len(op.outs) != 1:
                 return Err(sc.Violation("RemoveTransfer", f"op:{oid} must have exactly 1 output"))
             src_val, out_val = op.args[0].val, op.outs[0]
-            if not same_layout(ir.values[src_val], ir.values[out_val]):
+            if ir.values[src_val] != ir.values[out_val]:
                 return Err(
                     sc.Violation(
                         "RemoveTransfer", f"mismatched layout ValId {src_val} -> {out_val}"

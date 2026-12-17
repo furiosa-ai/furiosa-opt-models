@@ -1,4 +1,4 @@
-"""Axis 3 (`Method`) pure monadic rewrite: `SetMethod`."""
+"""Axis 3 (`Method`) pure monadic rewrite: `Route`."""
 
 from __future__ import annotations
 
@@ -17,22 +17,22 @@ from ..method import (
     TdmaMethod,
 )
 
-__all__ = ["MethodRewrite", "SetMethod", "apply_method"]
+__all__ = ["MethodRewrite", "Route", "apply_method"]
 
 
 @dataclass(frozen=True, slots=True)
-class SetMethod:
+class Route:
     """Assigns a typed `ExecMethod` onto `Op(id=op_id)`."""
 
     op_id: OpId
     method: ExecMethod
 
 
-MethodRewrite = SetMethod
+MethodRewrite = Route
 
 
 def apply_method(ir: ScheduleIr, rule: MethodRewrite) -> Result[ScheduleIr, Violation]:
-    """Applies `SetMethod` onto `ir`, checking legal unit/method invariants with `Result`."""
+    """Applies `Route` onto `ir`, checking legal unit/method invariants with `Result`."""
     err: list[Violation] = []
     done = [False]
 
@@ -43,9 +43,9 @@ def apply_method(ir: ScheduleIr, rule: MethodRewrite) -> Result[ScheduleIr, Viol
             case DirectMethod(tu=ComputeUnit.MAIN) | SwitchMethod(tu=ComputeUnit.MAIN):
                 return None
             case DirectMethod() | SwitchMethod():
-                return Violation("SetMethod", "Contract only supports Main tensor unit")
+                return Violation("Route", "Contract only supports Main tensor unit")
             case TdmaMethod() | PdmaMethod() | HbmMulticastMethod() | ClusterSwapMethod():
-                return Violation("SetMethod", f"Contract does not support DMA method {method.kind}")
+                return Violation("Route", f"Contract does not support DMA method {method.kind}")
 
     def walk(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
         out: list[Stmt] = []
@@ -70,5 +70,5 @@ def apply_method(ir: ScheduleIr, rule: MethodRewrite) -> Result[ScheduleIr, Viol
     if err:
         return Err(err[0])
     if not done[0]:
-        return Err(Violation("SetMethod", f"unknown OpId {rule.op_id}"))
+        return Err(Violation("Route", f"unknown OpId {rule.op_id}"))
     return Ok(ir.model_copy(update={"body": body}))

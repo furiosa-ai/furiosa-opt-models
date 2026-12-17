@@ -1,4 +1,4 @@
-"""Axis 1 (`Sequence`) software pipelining (`Shift`) and runtime `CaseSplit` rewrites."""
+"""Axis 1 (`Sequence`) software pipelining (`Shift`) rewrite."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from ..ir import (
     Fold,
     Idx,
     Loop,
-    Merge,
     Op,
     OpId,
     ScheduleIr,
@@ -27,7 +26,7 @@ from ..ir import (
 from .clone import clone_stmts
 from .common import IdPool, collect_defs, replace_loop_index, subst_vals
 
-__all__ = ["CaseSplit", "Shift", "apply_case_split", "apply_shift"]
+__all__ = ["Shift", "apply_shift"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,14 +35,6 @@ class Shift:
 
     axis: str
     shifts: tuple[tuple[OpId, int], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class CaseSplit:
-    """Wraps schedule body into a runtime `Branch(axis, threshold)` with cloned SSA arms."""
-
-    axis: str
-    threshold: int
 
 
 def apply_shift(ir: ScheduleIr, rule: Shift) -> Result[ScheduleIr, Violation]:
@@ -150,25 +141,3 @@ def apply_shift(ir: ScheduleIr, rule: Shift) -> Result[ScheduleIr, Violation]:
         return Err(Violation("Shift", f"no Fold {rule.axis!r} containing shifted ops"))
     new_outs = tuple(exit_subs.get(v, v) for v in ir.outputs)
     return ir.model_copy(update={"values": pool.values, "outputs": new_outs, "body": body}).check()
-
-
-def apply_case_split(ir: ScheduleIr, rule: CaseSplit) -> Result[ScheduleIr, Violation]:
-    """Wraps `ir.body` into a runtime `Branch(axis, threshold)` with fresh SSA `else_body`."""
-    if rule.threshold < 0:
-        return Err(Violation("CaseSplit", f"negative threshold {rule.threshold}"))
-    pool = IdPool.of(ir)
-    else_body, else_env = clone_stmts(ir.body, pool, {})
-    merges: list[Merge] = []
-    for out_v in ir.outputs:
-        mv = pool.fresh_val(pool.values[out_v])
-        merges.append(Merge(then_val=out_v, else_val=else_env.get(out_v, out_v), out=mv))
-    br = Branch(
-        axis=rule.axis,
-        threshold=rule.threshold,
-        inputs=ir.inputs,
-        merges=tuple(merges),
-        then_body=ir.body,
-        else_body=else_body,
-    )
-    new_outs = tuple(m.out for m in merges)
-    return ir.model_copy(update={"values": pool.values, "outputs": new_outs, "body": (br,)}).check()

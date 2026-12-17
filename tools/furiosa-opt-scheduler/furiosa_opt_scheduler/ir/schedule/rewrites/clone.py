@@ -1,15 +1,15 @@
-"""Pure SSA cloning, structural layout comparison, and hardware capacity checks."""
+"""Pure SSA cloning and hardware capacity checks."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping as PyMapping
 
 from ....machine import Machine
-from .. import layout as ly
 from ..ir import (
     Arg,
     Branch,
     Carry,
+    Dm,
     Empty,
     Fold,
     Merge,
@@ -17,14 +17,16 @@ from ..ir import (
     Opaque,
     Scaled,
     Stmt,
+    Trf,
     Val,
     ValId,
     ValueType,
     Violation,
+    Vrf,
 )
 from .common import IdPool
 
-__all__ = ["check_capacity", "clone_stmts", "same_layout"]
+__all__ = ["check_capacity", "clone_stmts"]
 
 
 def clone_stmts(
@@ -99,17 +101,6 @@ def clone_stmts(
     return tuple(out), env
 
 
-def same_layout(a: ValueType, b: ValueType) -> bool:
-    """Returns `True` iff `a` and `b` have identical physical layout ignoring `.name`."""
-    if isinstance(a, Scaled) and isinstance(b, Scaled):
-        return same_layout(a.data, b.data) and same_layout(a.scale, b.scale)
-    if isinstance(a, Opaque) and isinstance(b, Opaque):
-        return a.rust_type == b.rust_type
-    if isinstance(a, Scaled | Opaque) or isinstance(b, Scaled | Opaque):
-        return False
-    return a.model_copy(update={"name": ""}) == b.model_copy(update={"name": ""})
-
-
 def check_capacity(
     val: ValueType,
     rule: str,
@@ -126,18 +117,18 @@ def check_capacity(
         if (err := check_capacity(val.scale, rule, target, bounds)) is not None:
             return err
         if (
-            isinstance(val.data, ly.DmTensor)
-            and isinstance(val.scale, ly.DmTensor)
+            isinstance(val.data, Dm)
+            and isinstance(val.scale, Dm)
             and (val.slice_size(bounds) > sram.dm or val.per_chip_size(bounds) > target.chip.dm)
         ):
-            return Violation(rule, f"{val.name} scaled DM exceeds chip capacity")
+            return Violation(rule, "scaled DM exceeds chip capacity")
         return None
-    if isinstance(val, ly.TrfTensor) and val.slice_size(bounds) > sram.trf:
-        return Violation(rule, f"{val.name} TRF {val.slice_size(bounds)} > {sram.trf}")
-    if isinstance(val, ly.VrfTensor) and val.slice_size(bounds) > sram.vrf_usable:
-        return Violation(rule, f"{val.name} VRF {val.slice_size(bounds)} > {sram.vrf_usable}")
-    if isinstance(val, ly.DmTensor) and (
+    if isinstance(val, Trf) and val.slice_size(bounds) > sram.trf:
+        return Violation(rule, f"TRF {val.slice_size(bounds)} > {sram.trf}")
+    if isinstance(val, Vrf) and val.slice_size(bounds) > sram.vrf_usable:
+        return Violation(rule, f"VRF {val.slice_size(bounds)} > {sram.vrf_usable}")
+    if isinstance(val, Dm) and (
         val.slice_size(bounds) > sram.dm or val.per_chip_size(bounds) > target.chip.dm
     ):
-        return Violation(rule, f"{val.name} DM exceeds chip capacity")
+        return Violation(rule, "DM exceeds chip capacity")
     return None

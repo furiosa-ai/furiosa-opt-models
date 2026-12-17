@@ -323,7 +323,7 @@
       "title": "DirectMethod",
       "type": "object"
     },
-    "DmTensor": {
+    "Dm": {
       "additionalProperties": false,
       "description": "Exact mirror of `DmTensor<D, Chip, Cluster, Slice, Element>`.",
       "properties": {
@@ -471,10 +471,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         },
@@ -526,17 +522,16 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
         "slice",
         "element"
       ],
-      "title": "DmTensor",
+      "title": "Dm",
       "type": "object"
     },
-    "DpeTensor": {
+    "Dpe": {
       "additionalProperties": false,
       "description": "Exact mirror of `DpeTensor<D, Chip, Cluster, Slice, Time, Lane, Packet>`.",
       "properties": {
@@ -684,10 +679,6 @@
           ],
           "title": "Lane"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "packet": {
           "discriminator": {
             "mapping": {
@@ -831,7 +822,6 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
@@ -840,7 +830,7 @@
         "lane",
         "packet"
       ],
-      "title": "DpeTensor",
+      "title": "Dpe",
       "type": "object"
     },
     "Empty": {
@@ -1030,21 +1020,7 @@
       "title": "Forwarding",
       "type": "object"
     },
-    "HbmMulticastMethod": {
-      "additionalProperties": false,
-      "description": "DM -> HBM -> replicated DM multicast via TDMA.",
-      "properties": {
-        "kind": {
-          "const": "HbmMulticast",
-          "default": "HbmMulticast",
-          "title": "Kind",
-          "type": "string"
-        }
-      },
-      "title": "HbmMulticastMethod",
-      "type": "object"
-    },
-    "HbmTensor": {
+    "Hbm": {
       "additionalProperties": false,
       "description": "Exact mirror of `HbmTensor<D, Chip, Element>`.",
       "properties": {
@@ -1146,21 +1122,30 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "element"
       ],
-      "title": "HbmTensor",
+      "title": "Hbm",
+      "type": "object"
+    },
+    "HbmMulticastMethod": {
+      "additionalProperties": false,
+      "description": "DM -> HBM -> replicated DM multicast via TDMA.",
+      "properties": {
+        "kind": {
+          "const": "HbmMulticast",
+          "default": "HbmMulticast",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "HbmMulticastMethod",
       "type": "object"
     },
     "Idx": {
@@ -1594,10 +1579,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "rust_type": {
           "minLength": 1,
           "title": "Rust Type",
@@ -1605,7 +1586,6 @@
         }
       },
       "required": [
-        "name",
         "rust_type"
       ],
       "title": "Opaque",
@@ -1909,33 +1889,33 @@
         "data": {
           "discriminator": {
             "mapping": {
-              "Dm": "#/$defs/DmTensor",
-              "Dpe": "#/$defs/DpeTensor",
-              "Hbm": "#/$defs/HbmTensor",
-              "Spm": "#/$defs/SpmTensor",
-              "Trf": "#/$defs/TrfTensor",
-              "Vrf": "#/$defs/VrfTensor"
+              "Dm": "#/$defs/Dm",
+              "Dpe": "#/$defs/Dpe",
+              "Hbm": "#/$defs/Hbm",
+              "Spm": "#/$defs/Spm",
+              "Trf": "#/$defs/Trf",
+              "Vrf": "#/$defs/Vrf"
             },
             "propertyName": "kind"
           },
           "oneOf": [
             {
-              "$ref": "#/$defs/HbmTensor"
+              "$ref": "#/$defs/Hbm"
             },
             {
-              "$ref": "#/$defs/DmTensor"
+              "$ref": "#/$defs/Dm"
             },
             {
-              "$ref": "#/$defs/SpmTensor"
+              "$ref": "#/$defs/Spm"
             },
             {
-              "$ref": "#/$defs/TrfTensor"
+              "$ref": "#/$defs/Trf"
             },
             {
-              "$ref": "#/$defs/VrfTensor"
+              "$ref": "#/$defs/Vrf"
             },
             {
-              "$ref": "#/$defs/DpeTensor"
+              "$ref": "#/$defs/Dpe"
             }
           ],
           "title": "Data"
@@ -1946,47 +1926,42 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scale": {
           "discriminator": {
             "mapping": {
-              "Dm": "#/$defs/DmTensor",
-              "Dpe": "#/$defs/DpeTensor",
-              "Hbm": "#/$defs/HbmTensor",
-              "Spm": "#/$defs/SpmTensor",
-              "Trf": "#/$defs/TrfTensor",
-              "Vrf": "#/$defs/VrfTensor"
+              "Dm": "#/$defs/Dm",
+              "Dpe": "#/$defs/Dpe",
+              "Hbm": "#/$defs/Hbm",
+              "Spm": "#/$defs/Spm",
+              "Trf": "#/$defs/Trf",
+              "Vrf": "#/$defs/Vrf"
             },
             "propertyName": "kind"
           },
           "oneOf": [
             {
-              "$ref": "#/$defs/HbmTensor"
+              "$ref": "#/$defs/Hbm"
             },
             {
-              "$ref": "#/$defs/DmTensor"
+              "$ref": "#/$defs/Dm"
             },
             {
-              "$ref": "#/$defs/SpmTensor"
+              "$ref": "#/$defs/Spm"
             },
             {
-              "$ref": "#/$defs/TrfTensor"
+              "$ref": "#/$defs/Trf"
             },
             {
-              "$ref": "#/$defs/VrfTensor"
+              "$ref": "#/$defs/Vrf"
             },
             {
-              "$ref": "#/$defs/DpeTensor"
+              "$ref": "#/$defs/Dpe"
             }
           ],
           "title": "Scale"
         }
       },
       "required": [
-        "name",
         "data",
         "scale"
       ],
@@ -2060,7 +2035,7 @@
       "title": "Shift",
       "type": "object"
     },
-    "SpmTensor": {
+    "Spm": {
       "additionalProperties": false,
       "description": "Exact mirror of `SpmTensor<D, Chip, Cluster, Pe, Element>`.",
       "properties": {
@@ -2208,10 +2183,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "pe": {
           "discriminator": {
             "mapping": {
@@ -2263,14 +2234,13 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
         "pe",
         "element"
       ],
-      "title": "SpmTensor",
+      "title": "Spm",
       "type": "object"
     },
     "Start": {
@@ -2468,35 +2438,35 @@
         "tensor": {
           "discriminator": {
             "mapping": {
-              "Dm": "#/$defs/DmTensor",
-              "Dpe": "#/$defs/DpeTensor",
-              "Hbm": "#/$defs/HbmTensor",
+              "Dm": "#/$defs/Dm",
+              "Dpe": "#/$defs/Dpe",
+              "Hbm": "#/$defs/Hbm",
               "Opaque": "#/$defs/Opaque",
               "Scaled": "#/$defs/Scaled",
-              "Spm": "#/$defs/SpmTensor",
-              "Trf": "#/$defs/TrfTensor",
-              "Vrf": "#/$defs/VrfTensor"
+              "Spm": "#/$defs/Spm",
+              "Trf": "#/$defs/Trf",
+              "Vrf": "#/$defs/Vrf"
             },
             "propertyName": "kind"
           },
           "oneOf": [
             {
-              "$ref": "#/$defs/HbmTensor"
+              "$ref": "#/$defs/Hbm"
             },
             {
-              "$ref": "#/$defs/DmTensor"
+              "$ref": "#/$defs/Dm"
             },
             {
-              "$ref": "#/$defs/SpmTensor"
+              "$ref": "#/$defs/Spm"
             },
             {
-              "$ref": "#/$defs/TrfTensor"
+              "$ref": "#/$defs/Trf"
             },
             {
-              "$ref": "#/$defs/VrfTensor"
+              "$ref": "#/$defs/Vrf"
             },
             {
-              "$ref": "#/$defs/DpeTensor"
+              "$ref": "#/$defs/Dpe"
             },
             {
               "$ref": "#/$defs/Scaled"
@@ -2568,7 +2538,7 @@
       "title": "TransposedBroadcast1",
       "type": "object"
     },
-    "TrfTensor": {
+    "Trf": {
       "additionalProperties": false,
       "description": "Exact mirror of `TrfTensor<D, Chip, Cluster, Slice, Lane, Element>`.",
       "properties": {
@@ -2762,10 +2732,6 @@
           ],
           "title": "Lane"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         },
@@ -2817,7 +2783,6 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
@@ -2825,7 +2790,7 @@
         "lane",
         "element"
       ],
-      "title": "TrfTensor",
+      "title": "Trf",
       "type": "object"
     },
     "Val": {
@@ -2850,7 +2815,7 @@
       "title": "Val",
       "type": "object"
     },
-    "VrfTensor": {
+    "Vrf": {
       "additionalProperties": false,
       "description": "Exact mirror of `VrfTensor<D, Chip, Cluster, Slice, Element>`.",
       "properties": {
@@ -2998,10 +2963,6 @@
           "title": "Kind",
           "type": "string"
         },
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "scalar": {
           "$ref": "#/$defs/Scalar"
         },
@@ -3053,14 +3014,13 @@
         }
       },
       "required": [
-        "name",
         "scalar",
         "chip",
         "cluster",
         "slice",
         "element"
       ],
-      "title": "VrfTensor",
+      "title": "Vrf",
       "type": "object"
     }
   },
@@ -3134,35 +3094,35 @@
       "additionalProperties": {
         "discriminator": {
           "mapping": {
-            "Dm": "#/$defs/DmTensor",
-            "Dpe": "#/$defs/DpeTensor",
-            "Hbm": "#/$defs/HbmTensor",
+            "Dm": "#/$defs/Dm",
+            "Dpe": "#/$defs/Dpe",
+            "Hbm": "#/$defs/Hbm",
             "Opaque": "#/$defs/Opaque",
             "Scaled": "#/$defs/Scaled",
-            "Spm": "#/$defs/SpmTensor",
-            "Trf": "#/$defs/TrfTensor",
-            "Vrf": "#/$defs/VrfTensor"
+            "Spm": "#/$defs/Spm",
+            "Trf": "#/$defs/Trf",
+            "Vrf": "#/$defs/Vrf"
           },
           "propertyName": "kind"
         },
         "oneOf": [
           {
-            "$ref": "#/$defs/HbmTensor"
+            "$ref": "#/$defs/Hbm"
           },
           {
-            "$ref": "#/$defs/DmTensor"
+            "$ref": "#/$defs/Dm"
           },
           {
-            "$ref": "#/$defs/SpmTensor"
+            "$ref": "#/$defs/Spm"
           },
           {
-            "$ref": "#/$defs/TrfTensor"
+            "$ref": "#/$defs/Trf"
           },
           {
-            "$ref": "#/$defs/VrfTensor"
+            "$ref": "#/$defs/Vrf"
           },
           {
-            "$ref": "#/$defs/DpeTensor"
+            "$ref": "#/$defs/Dpe"
           },
           {
             "$ref": "#/$defs/Scaled"

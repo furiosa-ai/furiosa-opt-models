@@ -1,17 +1,18 @@
-"""TDD suite for clean `ScheduleIr`, 3-axis `rewrites`, `emit_rust`, `VisaIr`, and `Trace`."""
+"""TDD suite for clean `ScheduleIr`, 13-rule `rewrites`, `emit_rust`, `VisaIr`, and `Trace`."""
 
 from __future__ import annotations
 
 import ast
 import json
 from pathlib import Path
+from typing import get_args
 
 import pytest
+from pydantic import ValidationError
 
 from furiosa_opt_scheduler.ir import mapping, work
 from furiosa_opt_scheduler.ir.schedule import emit_rust as em
 from furiosa_opt_scheduler.ir.schedule import ir as sc
-from furiosa_opt_scheduler.ir.schedule import layout as ly
 from furiosa_opt_scheduler.ir.schedule import method as mt
 from furiosa_opt_scheduler.ir.schedule import rewrites as rw
 from furiosa_opt_scheduler.ir.trace import TraceError, parse_trace
@@ -28,32 +29,28 @@ BF16 = mapping.Scalar.BF16
 FP8 = mapping.Scalar.F8E4M3
 
 
-def make_dm(name: str, rows: int = 16, cols: int = 64, sl: int = 8) -> ly.DmTensor:
-    """Builds a small DM tensor mapped over `(RowTile, Hidden)`."""
+def make_dm(rows: int = 16, cols: int = 64, sl: int = 8) -> sc.Dm:
+    """Builds a nameless DM tensor mapped over `(RowTile, Hidden)`."""
     el = mapping.Pair(
         left=mapping.Symbol(symbol="RowTile", size=rows),
         right=mapping.Symbol(symbol="Hidden", size=cols),
     )
-    return ly.DmTensor(
-        name=name, scalar=BF16, chip=ONE, cluster=CL2, slice=mapping.Broadcast(size=sl), element=el
-    )
+    return sc.Dm(scalar=BF16, chip=ONE, cluster=CL2, slice=mapping.Broadcast(size=sl), element=el)
 
 
-def make_hbm(name: str, rows: int = 64, cols: int = 64) -> ly.HbmTensor:
-    """Builds a small HBM tensor mapped over `(Row, Hidden)`."""
+def make_hbm(rows: int = 64, cols: int = 64) -> sc.Hbm:
+    """Builds a nameless HBM tensor mapped over `(Row, Hidden)`."""
     el = mapping.Pair(
         left=mapping.Symbol(symbol="Row", size=rows),
         right=mapping.Symbol(symbol="Hidden", size=cols),
     )
-    return ly.HbmTensor(name=name, scalar=BF16, chip=ONE, element=el)
+    return sc.Hbm(scalar=BF16, chip=ONE, element=el)
 
 
-def make_scaled_hbm(name: str) -> sc.Scaled:
-    """Builds an FP8 block-scaled HBM tensor pairing data and scale layouts."""
+def make_scaled_hbm() -> sc.Scaled:
+    """Builds a nameless FP8 block-scaled HBM tensor pairing data and scale layouts."""
     return sc.Scaled(
-        name=name,
-        data=ly.HbmTensor(
-            name=f"{name}_data",
+        data=sc.Hbm(
             scalar=FP8,
             chip=ONE,
             element=mapping.Pair(
@@ -61,8 +58,7 @@ def make_scaled_hbm(name: str) -> sc.Scaled:
                 right=mapping.Symbol(symbol="Hidden", size=128),
             ),
         ),
-        scale=ly.HbmTensor(
-            name=f"{name}_scale",
+        scale=sc.Hbm(
             scalar=BF16,
             chip=ONE,
             element=mapping.Stride(inner=mapping.Symbol(symbol="Hidden", size=128), stride=16),
@@ -73,13 +69,13 @@ def make_scaled_hbm(name: str) -> sc.Scaled:
 def make_tiled_loop_ir() -> sc.ScheduleIr:
     """Builds a tiled `Fold` with `Empty`, `Transfer`, `Contract`, and `Opaque` weights."""
     values: dict[sc.ValId, sc.ValueType] = {
-        sc.ValId(0): make_hbm("x_hbm"),
-        sc.ValId(1): sc.Opaque(name="weights", rust_type="BlockWeights"),
-        sc.ValId(2): make_dm("acc_init"),
-        sc.ValId(3): make_dm("acc_p"),
-        sc.ValId(4): make_dm("x_dm"),
-        sc.ValId(5): make_dm("acc_next"),
-        sc.ValId(6): make_dm("acc_out"),
+        sc.ValId(0): make_hbm(),
+        sc.ValId(1): sc.Opaque(rust_type="BlockWeights"),
+        sc.ValId(2): make_dm(),
+        sc.ValId(3): make_dm(),
+        sc.ValId(4): make_dm(),
+        sc.ValId(5): make_dm(),
+        sc.ValId(6): make_dm(),
     }
     body: tuple[sc.Stmt, ...] = (
         sc.Empty(out=sc.ValId(2)),
@@ -101,7 +97,7 @@ def make_tiled_loop_ir() -> sc.ScheduleIr:
                 sc.Op(
                     id=sc.OpId(0),
                     op="Transfer",
-                    params=(sc.TensorParam(tensor=make_dm("x_dm")),),
+                    params=(sc.TensorParam(tensor=make_dm()),),
                     method=mt.TdmaMethod(),
                     args=(sc.Val(val=sc.ValId(0)), sc.Idx(index=sc.Loop(var="r"))),
                     outs=(sc.ValId(4),),
@@ -146,7 +142,10 @@ def test_clean_schema_sot_and_validation() -> None:
 
     base = make_tiled_loop_ir()
     assert isinstance(base.check(), Ok)
-    roundtrip = sc.ScheduleIr.model_validate_json(base.model_dump_json())
+    assert base.values[sc.ValId(2)] == base.values[sc.ValId(4)]
+    dumped = base.model_dump_json()
+    assert '"name"' not in dumped
+    roundtrip = sc.ScheduleIr.model_validate_json(dumped)
     assert roundtrip == base
 
     # Invalid alias bounds returns Err(Violation) rather than raising ValueError
@@ -163,12 +162,243 @@ def test_clean_schema_sot_and_validation() -> None:
         chips=1,
         inputs=(sc.ValId(0),),
         outputs=(sc.ValId(1),),
-        values={sc.ValId(0): make_dm("a"), sc.ValId(1): make_dm("b")},
+        values={sc.ValId(0): make_dm(), sc.ValId(1): make_dm()},
         body=(bad_op,),
     )
     res = bad_ir.check()
     assert isinstance(res, Err)
     assert "alias" in res.error.reason
+
+
+def test_rewrite_calculus_has_exact_13_rules() -> None:
+    """`Rewrite` consists of 9 Sequence + 3 Tensor + 1 Method rules with zero `CaseSplit`."""
+    seq_rules = set(get_args(rw.SequenceRewrite))
+    ten_rules = set(get_args(rw.TensorRewrite))
+    meth_rules = {rw.MethodRewrite}
+    assert seq_rules == {
+        rw.Tile,
+        rw.Split,
+        rw.Fuse,
+        rw.Fission,
+        rw.Interchange,
+        rw.Elide,
+        rw.Hoist,
+        rw.Shift,
+        rw.Reorder,
+    }
+    assert ten_rules == {rw.Relayout, rw.InsertTransfer, rw.RemoveTransfer}
+    assert meth_rules == {rw.Route}
+    assert len(seq_rules | ten_rules | meth_rules) == 13
+    assert set(get_args(rw.Rewrite)) == (seq_rules | ten_rules | meth_rules)
+    assert not hasattr(rw, "CaseSplit")
+    assert not hasattr(rw, "SetTensor")
+    assert not hasattr(rw, "SetMethod")
+
+
+def test_rust_format_nameless_schema_parity() -> None:
+    """Nameless Rust `ScheduleIr` JSON parses verbatim, passes `check()`, and emits Rust."""
+    raw = {
+        "schema_version": 1,
+        "family": "decoder::parity",
+        "chips": 1,
+        "inputs": [0, 1, 2],
+        "outputs": [9],
+        "values": {
+            "0": {
+                "kind": "Hbm",
+                "scalar": "bf16",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "element": {
+                    "kind": "Pair",
+                    "left": {"kind": "Symbol", "symbol": "Row", "size": 64},
+                    "right": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+                },
+            },
+            "1": {
+                "kind": "Scaled",
+                "data": {
+                    "kind": "Hbm",
+                    "scalar": "f8e4m3",
+                    "chip": {"kind": "Broadcast", "size": 1},
+                    "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+                },
+                "scale": {
+                    "kind": "Hbm",
+                    "scalar": "f32",
+                    "chip": {"kind": "Broadcast", "size": 1},
+                    "element": {
+                        "kind": "Stride",
+                        "inner": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+                        "stride": 128,
+                    },
+                },
+            },
+            "2": {"kind": "Opaque", "rust_type": "KvState<Heads, Head, Reach, 5>"},
+            "3": {
+                "kind": "Dm",
+                "scalar": "bf16",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+            },
+            "4": {
+                "kind": "Trf",
+                "scalar": "f8e4m3",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "lane": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+            },
+            "5": {
+                "kind": "Vrf",
+                "scalar": "f32",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Broadcast", "size": 16},
+            },
+            "6": {
+                "kind": "Dm",
+                "scalar": "bf16",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+            },
+            "7": {
+                "kind": "Dm",
+                "scalar": "bf16",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+            },
+            "8": {
+                "kind": "Dm",
+                "scalar": "bf16",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+            },
+            "9": {
+                "kind": "Dm",
+                "scalar": "bf16",
+                "chip": {"kind": "Broadcast", "size": 1},
+                "cluster": {"kind": "Broadcast", "size": 2},
+                "slice": {"kind": "Broadcast", "size": 8},
+                "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+            },
+        },
+        "body": [
+            {"kind": "Empty", "out": 3},
+            {
+                "kind": "Branch",
+                "axis": "Row",
+                "threshold": 32,
+                "inputs": [0, 1, 2, 3],
+                "merges": [{"then_val": 7, "else_val": 8, "out": 9}],
+                "then_body": [
+                    {
+                        "kind": "Fold",
+                        "axis": "Layer",
+                        "tile": None,
+                        "start": {"kind": "Start", "axis": "Layer", "off": 0},
+                        "end": {"kind": "End", "axis": "Layer", "off": 0},
+                        "var": "l",
+                        "carries": [{"init": 3, "param": 6, "result": 6, "out": 7}],
+                        "body": [
+                            {
+                                "kind": "Op",
+                                "id": 0,
+                                "op": "Transfer",
+                                "params": [],
+                                "method": {"kind": "Tdma"},
+                                "args": [
+                                    {"kind": "Val", "val": 1},
+                                    {
+                                        "kind": "Idx",
+                                        "index": {"kind": "Loop", "var": "l", "off": 0},
+                                    },
+                                ],
+                                "outs": [4],
+                                "aliases": [],
+                            },
+                            {
+                                "kind": "Op",
+                                "id": 1,
+                                "op": "Normalize",
+                                "params": [
+                                    {"kind": "Axis", "axis": {"symbol": "Hidden", "size": 128}},
+                                    {"kind": "Int", "value": 897988541},
+                                    {
+                                        "kind": "Mapping",
+                                        "mapping": {"kind": "Broadcast", "size": 8},
+                                    },
+                                ],
+                                "method": {"kind": "Direct", "tu": "Main"},
+                                "args": [{"kind": "Val", "val": 6}, {"kind": "Val", "val": 4}],
+                                "outs": [5],
+                                "aliases": [],
+                            },
+                        ],
+                    }
+                ],
+                "else_body": [
+                    {
+                        "kind": "Op",
+                        "id": 2,
+                        "op": "Contract",
+                        "params": [
+                            {
+                                "kind": "Tensor",
+                                "tensor": {
+                                    "kind": "Dm",
+                                    "scalar": "bf16",
+                                    "chip": {"kind": "Broadcast", "size": 1},
+                                    "cluster": {"kind": "Broadcast", "size": 2},
+                                    "slice": {"kind": "Broadcast", "size": 8},
+                                    "element": {"kind": "Symbol", "symbol": "Hidden", "size": 128},
+                                },
+                            }
+                        ],
+                        "method": {
+                            "kind": "Switch",
+                            "tu": "Main",
+                            "switch": {"kind": "Broadcast1", "slice1": 8, "slice0": 1},
+                        },
+                        "args": [
+                            {"kind": "Val", "val": 3},
+                            {"kind": "Val", "val": 0},
+                            {"kind": "Val", "val": 2},
+                        ],
+                        "outs": [8],
+                        "aliases": [[0, 0]],
+                    }
+                ],
+            },
+        ],
+    }
+    ir = sc.ScheduleIr.model_validate_json(json.dumps(raw))
+    assert isinstance(ir.check(), Ok)
+    assert ir.values[sc.ValId(3)] == ir.values[sc.ValId(6)]
+    assert '"name"' not in ir.model_dump_json()
+
+    rust = em.emit_rust(ir)
+    assert "s.empty::<mapping::V3Dm>()" in rust
+    assert "s.branch(" in rust
+    assert "s.fold(layers" in rust
+    assert "Transfer::<mapping::V4Trf, Tdma>::new()" in rust
+    assert "Contract::<mapping::V8Dm, Switch<Main>>::new()" in rust
+    assert "(v3, &v0, &v2)" in rust
+
+    # Stray `name` field on ValueType is refused fail-closed by `extra="forbid"`
+    bad_raw = json.loads(json.dumps(raw))
+    bad_raw["values"]["0"]["name"] = "legacy"
+    with pytest.raises(ValidationError):
+        sc.ScheduleIr.model_validate_json(json.dumps(bad_raw))
 
 
 def test_memory_monoid_laws() -> None:
@@ -183,15 +413,15 @@ def test_memory_monoid_laws() -> None:
     assert a.max(b) == work.Memory(dm=2048, slice_dm=128, trf=8192, vrf=512)
 
 
-def test_tensor_axis_set_insert_and_remove_transfer() -> None:
-    """`SetTensor`, `InsertTransfer` (multi-consumer), and `RemoveTransfer` preserve SSA."""
+def test_tensor_axis_relayout_insert_and_remove_transfer() -> None:
+    """`Relayout`, `InsertTransfer` (multi-consumer), and `RemoveTransfer` preserve SSA."""
     mach = Machine()
     values: dict[sc.ValId, sc.ValueType] = {
-        sc.ValId(0): make_hbm("x_hbm"),
-        sc.ValId(1): make_scaled_hbm("w_fp8"),
-        sc.ValId(2): make_dm("h0"),
-        sc.ValId(3): make_dm("h1"),
-        sc.ValId(4): make_dm("out"),
+        sc.ValId(0): make_hbm(),
+        sc.ValId(1): make_scaled_hbm(),
+        sc.ValId(2): make_dm(),
+        sc.ValId(3): make_dm(),
+        sc.ValId(4): make_dm(),
     }
     base = sc.ScheduleIr(
         family="tensor::axis",
@@ -225,18 +455,18 @@ def test_tensor_axis_set_insert_and_remove_transfer() -> None:
     )
     assert isinstance(base.check(), Ok)
 
-    # SetTensor: DM -> SliceFactor 16, and Scaled update
-    repacked = make_dm("h0_sl16", sl=16)
+    # Relayout: DM -> SliceFactor 16, then InsertTransfer
+    repacked = make_dm(sl=16)
     sw = mt.SwitchMethod(tu=work.ComputeUnit.MAIN, switch=mt.Forwarding())
     res = rw.replay(
         base,
         (
-            rw.SetTensor(val=sc.ValId(2), layout=repacked),
+            rw.Relayout(val=sc.ValId(2), layout=repacked),
             rw.InsertTransfer(
                 producer=sc.ValId(2),
                 consumers=(sc.OpId(1), sc.OpId(2)),
                 val=sc.ValId(5),
-                layout=make_dm("h0_sw", sl=8),
+                layout=make_dm(sl=8),
                 method=sw,
             ),
         ),
@@ -252,13 +482,13 @@ def test_tensor_axis_set_insert_and_remove_transfer() -> None:
     assert ops[2].args[0] == sc.Val(val=sc.ValId(5))
     assert ops[3].args[0] == sc.Val(val=sc.ValId(5))
 
-    # RemoveTransfer rejects mismatched layouts, succeeds once layouts match
+    # RemoveTransfer rejects mismatched layouts, succeeds once layouts match via `==`
     bad_rm = rw.apply(ir1, rw.RemoveTransfer(op_id=sc.OpId(3)))
     assert isinstance(bad_rm, Err)
     match_res = rw.replay(
         ir1,
         (
-            rw.SetTensor(val=sc.ValId(5), layout=repacked),
+            rw.Relayout(val=sc.ValId(5), layout=repacked),
             rw.RemoveTransfer(op_id=sc.OpId(3)),
         ),
         target=mach,
@@ -273,9 +503,8 @@ def test_tensor_axis_set_insert_and_remove_transfer() -> None:
     ]
     assert sc.ValId(5) not in ir2.values
 
-    # SetTensor rejects TRF overflow on RNGD
-    huge_trf = ly.TrfTensor(
-        name="too_big",
+    # Relayout rejects TRF overflow on RNGD
+    huge_trf = sc.Trf(
         scalar=BF16,
         chip=ONE,
         cluster=CL2,
@@ -283,15 +512,15 @@ def test_tensor_axis_set_insert_and_remove_transfer() -> None:
         lane=mapping.Broadcast(size=8),
         element=mapping.Broadcast(size=16384),
     )
-    assert isinstance(rw.apply(base, rw.SetTensor(sc.ValId(2), huge_trf), target=mach), Err)
+    assert isinstance(rw.apply(base, rw.Relayout(sc.ValId(2), huge_trf), target=mach), Err)
 
 
-def test_method_axis_set_method_and_contract_guard() -> None:
-    """`SetMethod` updates legal methods and refuses `Sub`/DMA on `Contract` via `Err`."""
+def test_method_axis_route_and_contract_guard() -> None:
+    """`Route` updates legal methods and refuses `Sub`/DMA on `Contract` via `Err`."""
     base = make_tiled_loop_ir()
     ok = rw.apply(
         base,
-        rw.SetMethod(
+        rw.Route(
             op_id=sc.OpId(1),
             method=mt.SwitchMethod(
                 tu=work.ComputeUnit.MAIN, switch=mt.Broadcast1(slice1=4, slice0=2)
@@ -302,12 +531,12 @@ def test_method_axis_set_method_and_contract_guard() -> None:
     assert isinstance(ok.value.check(), Ok)
 
     bad_sub = rw.apply(
-        base, rw.SetMethod(op_id=sc.OpId(1), method=mt.DirectMethod(tu=work.ComputeUnit.SUB))
+        base, rw.Route(op_id=sc.OpId(1), method=mt.DirectMethod(tu=work.ComputeUnit.SUB))
     )
     assert isinstance(bad_sub, Err)
     assert "Main" in bad_sub.error.reason
 
-    bad_dma = rw.apply(base, rw.SetMethod(op_id=sc.OpId(1), method=mt.TdmaMethod()))
+    bad_dma = rw.apply(base, rw.Route(op_id=sc.OpId(1), method=mt.TdmaMethod()))
     assert isinstance(bad_dma, Err)
 
 
@@ -341,7 +570,7 @@ def test_sequence_tile_and_split() -> None:
         chips=1,
         inputs=(sc.ValId(0),),
         outputs=(sc.ValId(2),),
-        values={sc.ValId(0): make_dm("a"), sc.ValId(1): make_dm("p"), sc.ValId(2): make_dm("o")},
+        values={sc.ValId(0): make_dm(), sc.ValId(1): make_dm(), sc.ValId(2): make_dm()},
         body=(
             sc.Fold(
                 axis="Seq",
@@ -364,7 +593,7 @@ def test_sequence_tile_and_split() -> None:
 
 def test_sequence_fission_fuse_interchange_elide() -> None:
     """`Fission`, `Fuse`, `Interchange`, and `Elide` preserve SSA and reject illegal cases."""
-    values: dict[sc.ValId, sc.ValueType] = {sc.ValId(i): make_dm(f"v{i}") for i in range(9)}
+    values: dict[sc.ValId, sc.ValueType] = {sc.ValId(i): make_dm() for i in range(9)}
     base = sc.ScheduleIr(
         family="loop::nest",
         chips=1,
@@ -429,7 +658,7 @@ def test_sequence_fission_fuse_interchange_elide() -> None:
         chips=1,
         inputs=(sc.ValId(0),),
         outputs=(sc.ValId(3),),
-        values={sc.ValId(i): make_dm(f"n{i}") for i in range(5)},
+        values={sc.ValId(i): make_dm() for i in range(5)},
         body=(
             sc.Fold(
                 axis="Outer",
@@ -469,15 +698,15 @@ def test_sequence_fission_fuse_interchange_elide() -> None:
     assert swapped.value.body[0].body[0].axis == "Outer"
 
 
-def test_sequence_reorder_hoist_shift_case_split_and_emit_rust() -> None:
-    """`Reorder`, `Hoist`, `Shift` (`1+n+1`), `CaseSplit`, and `emit_rust` work end-to-end."""
+def test_sequence_reorder_hoist_shift_and_emit_rust() -> None:
+    """`Reorder`, `Hoist`, `Shift` (`1+n+1`), and `emit_rust` work end-to-end."""
     # Hoist + Reorder
     ir_h = sc.ScheduleIr(
         family="hoist::demo",
         chips=1,
         inputs=(sc.ValId(0), sc.ValId(1)),
         outputs=(sc.ValId(5),),
-        values={sc.ValId(i): make_dm(f"t{i}") for i in range(6)},
+        values={sc.ValId(i): make_dm() for i in range(6)},
         body=(
             sc.Fold(
                 axis="Layer",
@@ -524,7 +753,7 @@ def test_sequence_reorder_hoist_shift_case_split_and_emit_rust() -> None:
         chips=1,
         inputs=(sc.ValId(0),),
         outputs=(sc.ValId(3),),
-        values={sc.ValId(i): make_dm(f"r{i}") for i in range(4)},
+        values={sc.ValId(i): make_dm() for i in range(4)},
         body=(
             sc.Op(
                 id=sc.OpId(0),
@@ -554,7 +783,7 @@ def test_sequence_reorder_hoist_shift_case_split_and_emit_rust() -> None:
     bad_ord = rw.apply(ir_r, rw.Reorder(scope="", order=(sc.OpId(2), sc.OpId(0), sc.OpId(1))))
     assert isinstance(bad_ord, Err)
 
-    # Shift (1+n+1) + CaseSplit + emit_rust
+    # Shift (1+n+1) + emit_rust
     base = make_tiled_loop_ir()
     shifted = rw.apply(base, rw.Shift(axis="Row", shifts=((sc.OpId(0), 1),)))
     assert isinstance(shifted, Ok)
@@ -568,14 +797,7 @@ def test_sequence_reorder_hoist_shift_case_split_and_emit_rust() -> None:
     assert "Transfer::<mapping::" in rust_src
     assert "TileLoad" not in rust_src and "TileStore" not in rust_src and "HbmTile" not in rust_src
     # Op(1) has aliases=((0, 0),) -> arg 0 by value, args 1 & 2 by &
-    assert "(acc_p, &x_dm, &weights)" in rust_src
-
-    # CaseSplit after Shift
-    branched = rw.apply(ir_s, rw.CaseSplit(axis="Row", threshold=32))
-    assert isinstance(branched, Ok)
-    assert isinstance(branched.value.check(), Ok)
-    br_rust = em.emit_rust(branched.value)
-    assert "s.branch(" in br_rust
+    assert "(v3, &v4, &v1)" in rust_src
 
 
 def test_visa_ir_loader_projects_op_ids_and_static_memory(tmp_path: Path) -> None:
@@ -664,6 +886,7 @@ def test_zero_raise_value_error_in_clean_ir_modules() -> None:
     """Clean IR modules use `Result` exclusively and never execute `raise`."""
     pkg = ROOT / "furiosa_opt_scheduler"
     clean_files = (
+        pkg / "ir/schedule/tensors.py",
         pkg / "ir/schedule/values.py",
         pkg / "ir/schedule/ir.py",
         pkg / "ir/schedule/emit_rust.py",

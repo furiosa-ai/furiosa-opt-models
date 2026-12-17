@@ -1,4 +1,4 @@
-"""Axis 1 (`Sequence`) unified dispatcher over all 10 sequence rewrite primitives."""
+"""Axis 1 (`Sequence`) unified dispatcher over all 9 sequence rewrite primitives."""
 
 from __future__ import annotations
 
@@ -16,11 +16,10 @@ from .sequence_nest import (
     apply_fission,
     apply_interchange,
 )
-from .sequence_pipe import CaseSplit, Shift, apply_case_split, apply_shift
+from .sequence_pipe import Shift, apply_shift
 from .sequence_tile import Split, Tile, apply_split, apply_tile
 
 __all__ = [
-    "CaseSplit",
     "Elide",
     "Fission",
     "Fuse",
@@ -34,9 +33,7 @@ __all__ = [
     "apply_sequence",
 ]
 
-SequenceRewrite = (
-    Tile | Split | Fuse | Fission | Interchange | Elide | Reorder | Hoist | Shift | CaseSplit
-)
+SequenceRewrite = Tile | Split | Fuse | Fission | Interchange | Elide | Hoist | Shift | Reorder
 
 
 def apply_sequence(
@@ -59,11 +56,9 @@ def apply_sequence(
             return apply_interchange(ir, rule)
         case Elide():
             return apply_elide(ir, rule, bounds)
-        case Reorder():
-            return apply_reorder(ir, rule)
         case Hoist():
             return apply_hoist(ir, rule)
         case Shift():
             return apply_shift(ir, rule)
-        case CaseSplit():
-            return apply_case_split(ir, rule)
+        case Reorder():
+            return apply_reorder(ir, rule)

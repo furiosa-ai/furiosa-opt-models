@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
-from typing import Annotated, Literal, NewType, Protocol, runtime_checkable
+from typing import Annotated, Literal, NewType
 
 from pydantic import BeforeValidator, Field
 
-from ..mapping.nodes import Mapping, MappingNode, RawDict, Symbol
+from ..mapping.nodes import Mapping, Symbol
 from ..schema import StrictModel
-from .layout import DmTensor, DpeTensor, HbmTensor, SpmTensor, TrfTensor, VrfTensor
 from .method import ExecMethod
+from .tensors import DeviceTensor, Dm, Dpe, Hbm, Spm, Trf, UnscaledTensor, Vrf, unwrap_tagged
 
 __all__ = [
-    "Arg", "AxisParam", "End", "Idx", "IntParam", "Loop", "LoopIndex", "MappingParam",
-    "MethodField", "NonNegOpId", "NonNegValId", "OpId", "Opaque", "Param", "Scaled", "Start",
-    "TensorParam", "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "unwrap_tagged",
+    "Arg", "AxisParam", "DeviceTensor", "Dm", "Dpe", "End", "Hbm", "Idx", "IntParam", "Loop",
+    "LoopIndex", "MappingParam", "MethodField", "NonNegOpId", "NonNegValId", "OpId", "Opaque",
+    "Param", "Scaled", "Spm", "Start", "TensorParam", "Trf", "UnscaledTensor", "Val", "ValId",
+    "ValueType", "Violation", "Vrf", "unwrap_tagged",
 ]  # fmt: skip
 
 ValId = NewType("ValId", int)
@@ -34,39 +34,10 @@ class Violation:
     reason: str
 
 
-@runtime_checkable
-class RawSeq(Protocol):
-    def __iter__(self) -> Iterator[object]: ...
-
-
-def unwrap_tagged(value: object) -> object:
-    """Normalizes externally-tagged `{Tag: body}` objects and freezes JSON lists to tuples."""
-    unwrapped = MappingNode.unwrap(value)
-    if not isinstance(unwrapped, RawDict):
-        return unwrapped
-
-    def freeze(node: object) -> object:
-        if isinstance(node, RawDict):
-            return {str(k): freeze(v) for k, v in node.items()}
-        if isinstance(node, RawSeq) and not isinstance(node, str | bytes):
-            return tuple(freeze(x) for x in node)
-        return node
-
-    return freeze(unwrapped)
-
-
-UnscaledTensor = Annotated[
-    HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor,
-    Field(discriminator="kind"),
-    BeforeValidator(unwrap_tagged),
-]
-
-
 class Scaled(StrictModel):
     """Quantized value pairing structured `data` and `scale` device layouts."""
 
     kind: Literal["Scaled"] = "Scaled"
-    name: str
     data: UnscaledTensor
     scale: UnscaledTensor
 
@@ -93,14 +64,16 @@ class Scaled(StrictModel):
         scale_new = self.scale.rescale(axis, old, new)
         if data_new is self.data and scale_new is self.scale:
             return self
-        return Scaled(name=self.name, data=data_new, scale=scale_new)
+        return Scaled(data=data_new, scale=scale_new)
+
+    def format_rust(self) -> str:
+        return f"Scaled<{self.data.format_rust()}, {self.scale.format_rust()}, Fp8Block>"
 
 
 class Opaque(StrictModel):
     """Opaque host/model handle (for example a weight tree) passed unchanged through ops."""
 
     kind: Literal["Opaque"] = "Opaque"
-    name: str
     rust_type: str = Field(min_length=1)
 
     def axes(self) -> frozenset[str]:
@@ -125,9 +98,12 @@ class Opaque(StrictModel):
         del axis, old, new
         return self
 
+    def format_rust(self) -> str:
+        return self.rust_type
+
 
 ValueType = Annotated[
-    HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor | Scaled | Opaque,
+    Hbm | Dm | Spm | Trf | Vrf | Dpe | Scaled | Opaque,
     Field(discriminator="kind"),
     BeforeValidator(unwrap_tagged),
 ]

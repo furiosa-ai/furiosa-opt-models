@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 from ....machine import Machine
 from ....result import Err, Ok, Result
-from .. import layout as ly
 from ..ir import (
     AxisParam,
     Branch,
@@ -15,6 +14,7 @@ from ..ir import (
     Empty,
     End,
     Fold,
+    Hbm,
     MappingParam,
     Op,
     Opaque,
@@ -70,7 +70,7 @@ def apply_tile(
             case MappingParam(mapping=m):
                 nm = m.rescale(sym, old, new)
                 return p if nm is m else MappingParam(mapping=nm)
-            case TensorParam(tensor=t) if not isinstance(t, ly.HbmTensor | Opaque):
+            case TensorParam(tensor=t) if not isinstance(t, Hbm | Opaque):
                 nt = t.rescale(sym, old, new)
                 return p if nt is t else TensorParam(tensor=nt)
             case _:
@@ -80,7 +80,7 @@ def apply_tile(
         sizes: dict[str, int] = {}
         for v in vids:
             t = ir.values[v]
-            if not isinstance(t, ly.HbmTensor | Opaque):
+            if not isinstance(t, Hbm | Opaque):
                 for sym, sz in t.axis_sizes().items():
                     sizes[sym] = max(sizes.get(sym, 0), sz)
         if fold.axis in sizes:
@@ -134,7 +134,7 @@ def apply_tile(
     values = dict(ir.values)
     for vid in vids:
         cur = values[vid]
-        if isinstance(cur, ly.HbmTensor | Opaque):
+        if isinstance(cur, Hbm | Opaque):
             continue
         upd = cur.rescale(sym, old_t, rule.factor)
         if upd != cur and (bad := check_capacity(upd, "Tile", target, t_bounds)) is not None:

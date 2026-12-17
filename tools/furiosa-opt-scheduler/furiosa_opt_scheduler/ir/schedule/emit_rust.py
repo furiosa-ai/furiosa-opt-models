@@ -8,8 +8,6 @@ from dataclasses import dataclass
 
 from ..mapping import render as render_mapping
 from . import ir as sc
-from .format import render_tensor_type, tensor_alias
-from .rewrites.clone import same_layout
 
 __all__ = ["RustEmitter", "emit_rust", "pack_tuple", "render_value_type"]
 
@@ -22,12 +20,8 @@ def pack_tuple(items: tuple[str, ...]) -> str:
 
 
 def render_value_type(val: sc.ValueType) -> str:
-    """Renders a `ValueType` (`Tensor | Scaled | Opaque`) into Rust type syntax."""
-    if isinstance(val, sc.Opaque):
-        return val.rust_type
-    if isinstance(val, sc.Scaled):
-        return render_tensor_type(val.data, val.scale)
-    return render_tensor_type(val)
+    """Renders a nameless `ValueType` (`Hbm | Dm | ... | Scaled | Opaque`) into Rust type syntax."""
+    return val.format_rust()
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,13 +46,8 @@ class RustEmitter:
         return low if low.endswith("s") else f"{low}s"
 
     @staticmethod
-    def alias_for(val: sc.ValueType) -> str:
-        if isinstance(val, sc.Opaque):
-            return "".join(p.capitalize() for p in val.name.split("_") if p) or "Handle"
-        if isinstance(val, sc.Scaled):
-            pascal = "".join(p.capitalize() for p in val.name.split("_") if p) or "Scaled"
-            return pascal if pascal.endswith("Scaled") else f"{pascal}Scaled"
-        return tensor_alias(val.name, val)
+    def alias_for(vid: sc.ValId, val: sc.ValueType) -> str:
+        return f"V{vid}{val.kind}"
 
     @classmethod
     def of(cls, schedule: sc.ScheduleIr) -> RustEmitter:
@@ -100,17 +89,10 @@ class RustEmitter:
             tiled_vars[(ax, tile)] = tname
             axis_tile_var.setdefault(ax, tname)
 
-        used_vars, used_aliases = set[str](), set[str]()
-        val_name, val_alias = dict[sc.ValId, str](), dict[sc.ValId, str]()
-        for vid, vtype in sorted(schedule.values.items()):
-            vn = vtype.name if vtype.name not in used_vars else f"{vtype.name}_{vid}"
-            used_vars.add(vn)
-            val_name[vid] = vn
-            al = cls.alias_for(vtype)
-            while al in used_aliases:
-                al = f"{al}{vid}"
-            used_aliases.add(al)
-            val_alias[vid] = al
+        val_name = {vid: f"v{vid}" for vid in sorted(schedule.values)}
+        val_alias = {
+            vid: cls.alias_for(vid, vtype) for vid, vtype in sorted(schedule.values.items())
+        }
         return cls(
             schedule, tuple(axes), axis_range, tiled_vars, axis_tile_var, val_name, val_alias
         )
@@ -155,7 +137,7 @@ class RustEmitter:
                 return render_mapping(m)
             case sc.TensorParam(tensor=t):
                 for vid in op.outs:
-                    if same_layout(self.schedule.values[vid], t):
+                    if self.schedule.values[vid] == t:
                         return f"mapping::{self.val_alias[vid]}"
                 return render_value_type(t)
             case sc.IntParam(value=v):

@@ -141,8 +141,8 @@ Schedules stay ordinary Rust, and the design follows two lines of prior work:
 | `Quote` | Schedule extraction | Evaluates `forward<S>` in under 1 ms on host CPU to emit `ScheduleIr` JSON conforming to `schema/schedule-ir.schema.json` |
 | `VisaIr` | Leaf hardware work (`ir/visa`) | `VisaIr(function, chips, ops: Mapping[OpId, OpWork], static: Memory)` with `OpWork(items: tuple[Work, ...], scratch: Memory)`; zero `pinned_ppns`, `dumped_axes`, or `edges` |
 | `Trace` | Silicon trace parser (`ir/trace`) | Parses `FURIOSA_OPT_PROFILE=trace` TSV (`scope=op:{id}` -> `OpId`) into `Trace` spans and `WindowSample`s, refusing `lost_hits > 0` |
-| `Schedule` | Global search | Builds `Program(parameters, variables, constraints, objective)`, solves via CP-SAT over `Space[T, Proof]` monadic chains, and emits a single-witness `Derivation` (`tuple[Rewrite, ...]`) |
-| `Certify` | Independent proof check | Imports zero `search/solver` code; verifies all `constraints`, replays `Derivation` forward via `Result`/`fold` (`replay(source, derivation) == emitted`), and checks SSA scope |
+| `Schedule` | Global search | Runs `Partition -> LoopNest (Branch-and-Bound) -> Program(variables, parameters, constraints, objective) -> Solution(sequence, tensor, method) -> Derivation` over `Space[T, Proof]` monadic chains, emitting an inductive `Proof = Leaf(envelope, derivation, solution) | Split(axis, threshold, then_proof, else_proof)` |
+| `Certify` | Independent proof check | Imports zero `search/solver` code; verifies all `constraints`, walks inductive `Proof = Leaf | Split`, replays each `Leaf.derivation` forward via `Result`/`fold` (`replay(source, derivation) == emitted`), and checks SSA scope |
 | `Unquote` | Verbatim Rust emission | `unquote(certified)` emits `forward<S>` Rust directly from `Certified` over the 4-method `Sequencer` |
 | `Eval` | Device compilation | Runs `forward<S>` on `Device`, wrapping `Eval::op` in `device.scope("op:{id}", ...)` (zero `scope` lines in model code) |
 
@@ -157,7 +157,7 @@ The Layer 1 Rust `Sequencer` DSL and Python `ScheduleIr` form a strict 1:1 dual 
     - Four `Sequencer` methods: `empty<T>()`, `op(op, args)`, `fold(range, init, body)`, and `branch(range, threshold, input, then_arm, else_arm)`.
 - **Canonical SSA `ScheduleIr` (SoT: `schema/schedule-ir.schema.json`, `schema_version = 1`, `extra = "forbid"` / `deny_unknown_fields`):**
     - Shares externally-tagged JSON encoding and the exact `Mapping` AST (`Symbol`, `Broadcast`, `Stride`, `Modulo`, `Padding`, `Pair`, `Shift`) with `VisaIr`.
-    - `values` maps `ValId` to `ValueType = Tensor | Scaled | Opaque` where `Tensor = Hbm | Dm | Trf | Vrf | Spm | Dpe`, `Scaled(name, data, scale)`, and `Opaque(name, rust_type)` (zero `_scales` suffix conventions, zero string `const_args`).
+    - `values` maps `ValId` to nameless `ValueType = Tensor | Scaled | Opaque` (`ValId` is sole identity, so layout equality is direct `t1 == t2`) where `Tensor = Hbm | Dm | Trf | Vrf | Spm | Dpe`, `Scaled(data, scale)`, and `Opaque(rust_type)` (zero `_scales` suffix conventions, zero string `const_args`, zero `Reshape`/`Noop`).
     - `Stmt` has four variants:
         - `Empty(out)` — storage allocation.
         - `Op(id, op, params: tuple[Param, ...], method, args: tuple[Arg, ...], outs, aliases: tuple[tuple[int, int], ...])` — open `op: str`, typed `Param = Axis | Mapping | Tensor | int`, `Arg = Val(ValId) | Idx(LoopIndex)` where `LoopIndex = Start(axis, off) | Loop(var, off) | End(axis, off)`, and XLA/MLIR-style `aliases` pairs `(arg_idx, out_idx)` replacing `Read`/`Move` arg modes.
@@ -291,30 +291,32 @@ Prose, equations, and code share one vocabulary: seven canonical terms, one `Dem
 
 | Term | Role |
 | --- | --- |
-| `Program` | Mathematical program `(parameters, variables, constraints, objective)` built from `(ScheduleIr, VisaIr, Envelope, Target)` |
+| `Program` | Mathematical program `(variables, parameters, constraints, objective)` built from `(ScheduleIr, VisaIr, Envelope, Target)` |
 | `Operation` | One schedulable leaf `Op` keyed by `OpId` |
 | `Choice` | One legal realization (`LayoutChoice(in_layouts, out_layout, work)`, unit, bus, memory, tile, shift cap) |
 | `ResourceId` | One bounded hardware pool (`Main`, `Sub`, `Dpe`, `Ve`, `Tdma`, `Pdma`, `Pcie`, `HbmBus`, `Dm`, `DmPpn`, `DmPort`, `Switch`, `DmaFifo`, `Trf`, `Vrf`, `SliceDm`) |
 | `Shape` | One runtime extent point $s$ inside an `Envelope` |
 | `Demand` | Resource occupation over its active interval (see Resource capacity below) |
 | `Constraint` | Four-variant constraint union: `Duration`, `Precedence`, `Capacity`, `Allowed` |
-| `Assignment` | Witness mapping each operation to $(\mathrm{choice}, \mathrm{shift})$, each layout boundary to a `BoundaryTransfer`, and each shape to timing and modulo bounds |
+| `Solution` | Witness `(sequence, tensor, method)` mapping each operation to its solved schedule, layout/boundary transfers, execution method, and per-shape timing and modulo bounds |
+| `Proof` | Inductive certificate tree `Leaf(envelope, derivation, solution) | Split(axis, threshold, then_proof, else_proof)` |
 
 ### Operational semantics and the 3-axis rewrite calculus
 
-- External schedules keep readable `Empty`, `Op`, `Fold`, and `Branch` blocks.
-- Every transformation executes through pure monadic `ir/schedule/rewrite/{sequence,tensor,method}` (`apply` / `replay` over `Result`, `Derivation`, and `fold` with zero pipeline `raise ValueError`) — never via an uncertified imperative synthesizer — and preserves value-producing dependencies, reduction order, and carried state across all valid runtime extents.
-- Rewrites and search spaces align 1:1 across **three orthogonal axes `(Sequence, Tensor, Method)`** mirroring Rust (`Sequencer`, `Tensor`, `Method`), Python `ir/schedule/rewrite/{sequence,tensor,method}`, and `search/space/{sequence,tensor,method}` over one shared `Mapping` algebra (`Symbol`, `Stride`, `Modulo`, `Padding`, `Pair`, `Broadcast`, `Shift`):
+- External schedules keep readable `Empty`, `Op`, `Fold`, and `Branch` blocks with zero `Reshape` or `Noop` nodes.
+- Every single-regime transformation executes through 13 pure monadic rewrites under `ir/schedule/rewrites/{sequence,tensor,method}` (`apply` / `replay` over `Result`, `Derivation`, and `fold` with zero pipeline `raise ValueError`) — never via an uncertified imperative synthesizer — and preserves value-producing dependencies, reduction order, and carried state across all valid runtime extents.
+- Rewrites and search spaces align 1:1 across **three orthogonal axes `(Sequence, Tensor, Method)`** mirroring Rust (`Sequencer`, `Tensor`, `Method`), Python `ir/schedule/rewrites/{sequence,tensor,method}`, and `search/space/{sequence,tensor,method}` over one shared `Mapping` algebra (`Symbol`, `Stride`, `Modulo`, `Padding`, `Pair`, `Broadcast`, `Shift`):
 
-| Axis | Primitives | Soundness invariant |
+| Axis | Primitives (13 total) | Soundness invariant |
 | --- | --- | --- |
-| **1. Sequence** (`rewrite/sequence`) | `Tile`, `Split`, `Fuse`, `Fission`, `Interchange`, `Elide`, `Reorder`, `Hoist`, `Shift`, `CaseSplit` | Preserves loop-carried reductions, SSA def-before-use, precedence (display below), exact $(q, r)$ periodic wrap occupancy, `1+n+1` peeling via `Range<Axis>::tiled::<N>()`, and disjoint complete `Envelope` covers. |
-| **2. Tensor** (`rewrite/tensor`) | `SetTensor`, `InsertTransfer`, `RemoveTransfer` | Enforces per-chip DM, per-slice DM (`<= 512 KiB`), `TRF <= 32 KiB`, `VRF <= 7 KiB`, and `256 B` HBM alignment on every shape. Inserts minimal unified `Transfer<Dst, Method>` on any `u -> v` edge via one `LayoutChoice(in_layouts, out_layout, work)` + `BoundaryTransfer` pipeline, and elides matching-layout transfers. |
-| **3. Method** (`rewrite/method`) | `SetMethod` | Assigns a legal typed `ExecMethod` (`Direct`, `Switch`, `ClusterSwap`, `HbmMulticast`, `Tdma`, `Pdma`) to an `Op`, keeping illegal combinations unrepresentable. |
+| **1. Sequence** (`rewrites/sequence`, 9) | `Tile`, `Split`, `Fuse`, `Fission`, `Interchange`, `Elide`, `Hoist`, `Shift`, `Reorder` | Preserves loop-carried reductions, SSA def-before-use, precedence (display below), exact $(q, r)$ periodic wrap occupancy, and `1+n+1` peeling via `Range<Axis>::tiled::<N>()`. Multi-regime `Branch` composition lives strictly in `Partition` and the inductive `Proof` tree (zero `CaseSplit` in `Rewrite`). |
+| **2. Tensor** (`rewrites/tensor`, 3) | `Relayout`, `InsertTransfer`, `RemoveTransfer` | Enforces per-chip DM, per-slice DM (`<= 512 KiB`), `TRF <= 32 KiB`, `VRF <= 7 KiB`, and `256 B` HBM alignment on every shape. Rewrites nameless `ValueType` via `Relayout(val, layout)`, inserts minimal unified `Transfer<Dst, Method>` on any `u -> v` edge, and elides matching-layout transfers (`t1 == t2`). |
+| **3. Method** (`rewrites/method`, 1) | `Route` | Assigns a legal typed `ExecMethod` (`Direct`, `Switch`, `ClusterSwap`, `HbmMulticast`, `Tdma`, `Pdma`) to an `Op` via `Route(op_id, method)`, keeping illegal combinations unrepresentable. |
 
-Single-witness and unified-monad contracts across search and certification:
+Single-witness search pipeline and inductive `Proof` contracts:
 
-- `Topology(schedule, rewrites)` and `RegimeProof(envelope, assignment, corner_targets, derivation)` share one witness field (`derivation: tuple[Rewrite, ...]`) with zero duplicate replay payloads.
+- Search executes strictly along one pipeline: `Partition -> LoopNest (Branch-and-Bound) -> Program(variables, parameters, constraints, objective) -> Solution(sequence, tensor, method) -> Derivation`.
+- `Proof` is an inductive tree `Leaf(envelope, derivation, solution) | Split(axis, threshold, then_proof, else_proof)` where each `Leaf` carries one `Derivation` (`tuple[Rewrite, ...]`) and its `Solution(sequence, tensor, method)` with zero duplicate replay payloads, and each `Split` lowers directly to a runtime `Branch(axis, threshold, ...)` over disjoint complete `Envelope` covers.
 - Candidate generation composes strictly through `Space[T, Proof]` monadic chains (`map`, `bind`, `filter`, `dedup`, `reduce`) paired with `Result` / `Derivation` / `fold` (zero pipeline `raise ValueError`).
 
 Temporal precedence (Sequence axis `Shift`):
@@ -515,19 +517,20 @@ $$
 
 `search/certify.py` is the sole trusted computing base (**TCB**) [[Pnueli et al. 1998](#references), [McConnell et al. 2011](#references)].
 
-- It works with `search/cover.py` and `search/proof.py`, replaying typed `Derivation` sequences forward through `ir/schedule/rewrite` (`replay`).
+- It works with `search/cover.py` and `search/proof.py`, walking the inductive `Proof = Leaf | Split` tree and replaying each `Leaf`'s typed `Derivation` forward through `ir/schedule/rewrites` (`replay`).
 - It never imports `search/solver`, `ortools`, or `optimization.csp`.
 - It checks two things:
-    - **Modeled assignment legality:** all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint `Envelope` covers.
-    - **Forward proof replay and realization equivalence** (`search/proof.py::check_realization`): replays `RegimeProof.derivation` forward from the source `ScheduleIr` (`replay(source, derivation) == emitted`) and verifies each rewrite's local side condition, assignment choices, and SSA scope.
+    - **Modeled solution legality:** all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint complete `Envelope` covers across `Split` nodes.
+    - **Forward proof replay and realization equivalence** (`search/proof.py::check_realization`): replays every `Leaf.derivation` forward from the source `ScheduleIr` (`replay(source, derivation) == emitted`) and verifies each rewrite's local side condition, `Solution(sequence, tensor, method)` choices, and SSA scope.
 - It issues a `Certified` witness, consumed directly by `unquote(certified)`.
 
 **Forward proof-carrying `Certify` pipeline.**
 
-- `Schedule` emits `Certificate = (regimes, dual_lower, primal_upper, cover_complete)` where each `RegimeProof(envelope, assignment, corner_targets, derivation)` carries:
-    - `derivation`: the single witness sequence of typed 3-axis `Rewrite` steps (`ir/schedule/rewrite/{sequence,tensor,method}`).
-    - `assignment`: the CP-SAT choice, shift, and per-shape timing witnesses.
-- `search/certify.py` and `search/proof.py` replay `derivation` forward from the quoted source `ScheduleIr` via `replay`.
+- `Schedule` emits `Certificate = (proof, dual_lower, primal_upper, cover_complete)` where `proof: Proof = Leaf(envelope, derivation, solution) | Split(axis, threshold, then_proof, else_proof)` carries:
+    - `derivation`: the single witness sequence of typed 3-axis `Rewrite` steps (`ir/schedule/rewrites/{sequence,tensor,method}`, 13 rules).
+    - `solution`: `Solution(sequence, tensor, method)` carrying the solved CP-SAT sequence/shift, tensor layout/transfer, method, and per-shape timing witnesses.
+    - `Split`: multi-regime runtime `Branch(axis, threshold, ...)` composition over disjoint `Envelope` halves.
+- `search/certify.py` and `search/proof.py` traverse `proof`, replay each `Leaf.derivation` forward from the quoted source `ScheduleIr` via `replay`, and compose `Split` arms into `Branch`.
 - Every rewrite's local side condition, the resulting `Law`s, and SSA scope are checked independently before issuing `Certified` for `Unquote`.
 
 Checks in `certify` and `analyze`:
