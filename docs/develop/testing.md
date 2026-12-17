@@ -77,6 +77,23 @@ The same test file covers callback failure, cache recovery, and queued reset.
 The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
 Keep reference files and test logs in private storage.
 
+## Test FLUX.1-dev
+
+The FLUX.1-dev tests compare each component on one RNGD chip with diffusers' and Transformers' FP32 activations on the same inputs.
+They read the gated checkpoint and recorded activations, both local: set `FURIOSA_FLUX_CHECKPOINT` to the pipeline directory and `FURIOSA_FLUX_REFERENCES` to the directory of the recorded files.
+Without them the tests are ignored.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=3 \
+FURIOSA_FLUX_CHECKPOINT=/path/to/FLUX.1-dev \
+FURIOSA_FLUX_REFERENCES=/path/to/references \
+cargo furiosa-opt test -p furiosa-opt-engine --release \
+  --test flux_text --test flux_transformer --test flux_vae -- --ignored --test-threads 1
+```
+
+`flux_text` covers T5-XXL and CLIP-L, `flux_transformer` the transformer's blocks and one whole step, and `flux_vae` the VAE decoder from latents to the image.
+The vLLM-Omni adapters have CPU tests in `integrations/furiosa-opt-vllm/tests/cpu/test_omni_flux.py`.
+
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.

@@ -421,7 +421,7 @@ async fn decoder_matches_diffusers() {
         &decoder.conv_in,
         &mut b128_latent,
         &zero_latent,
-        vec![latents]
+        [latents]
     );
     let x = resnet!(device, &decoder.mid[0], &mut b128, &zero_wide, x, 1);
     let (scale, shift) = {

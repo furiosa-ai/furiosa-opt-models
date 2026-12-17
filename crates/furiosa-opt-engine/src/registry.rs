@@ -12,7 +12,7 @@
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
 use crate::decoder::{Decoder, Instance, Served};
-use crate::diffusion::minimax_h3;
+use crate::diffusion::{flux, minimax_h3};
 use crate::load::Quantization;
 use crate::vision_language::Encoder;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
@@ -670,7 +670,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Flux2Transformer2DModel", &[]),
     ("FluxDMD2Pipeline", &[]),
     ("FluxKontextPipeline", &[]),
-    ("FluxPipeline", &[]),
+    (
+        "FluxPipeline",
+        &[Implementation::pipeline::<flux::Pipeline>()],
+    ),
     ("FluxTransformer2DModel", &[]),
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/glm_tts/glm_tts.py>.
     ("GLMTTSForConditionalGeneration", &[]),

@@ -118,7 +118,7 @@ def test_refuses_remote_options_before_weights(
     assert transferred  # Resolution may fetch metadata, but must never fetch weights.
 
 
-@pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline"])
+@pytest.mark.parametrize("model_class", ["Flux2Pipeline", "MiniMaxH3Pipeline"])
 @pytest.mark.parametrize("cached_index", [False, True], ids=["empty-cache", "partial-cache"])
 def test_preserves_remote_architecture_refusal(
     remote_checkpoint: tuple[Path, Path, list[str]], model_class: str, cached_index: bool
@@ -131,7 +131,7 @@ def test_preserves_remote_architecture_refusal(
         _ = copyfile(repository / index, target)
     # Both a root pipeline and a framework-resolved partition must keep the engine's reason.
     for name in ("model_index.json", "FL2VA/model_index.json"):
-        _ = (repository / name).write_text(json.dumps({"_class_name": "FluxPipeline"}))
+        _ = (repository / name).write_text(json.dumps({"_class_name": "Flux2Pipeline"}))
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
         model_class_name=model_class,
@@ -140,18 +140,18 @@ def test_preserves_remote_architecture_refusal(
     )
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "Flux2Pipeline: unsupported, no model type is implemented"
     assert transferred
 
 
 def test_refuses_pipelines(tmp_path: Path) -> None:
     """vLLM-Omni's load of a diffusion pipeline is refused before a weight is read, with the
     engine's reason, which names the pipeline's architecture."""
-    _ = (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "FluxPipeline"}))
-    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="FluxPipeline")
+    _ = (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "Flux2Pipeline"}))
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="Flux2Pipeline")
     with pytest.raises(NotImplementedError) as refused:
         build(od_config=config)
-    assert str(refused.value) == "FluxPipeline: unsupported, no model type is implemented"
+    assert str(refused.value) == "Flux2Pipeline: unsupported, no model type is implemented"
 
 
 @pytest.fixture

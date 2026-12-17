@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
+from . import decoder, flux, llama, minimax_h3, mistral, qwen3, vision_language
 
 __all__ = [
     "Checkpoint",
@@ -26,6 +26,7 @@ __all__ = [
     "Placement",
     "Transfer",
     "decoder",
+    "flux",
     "llama",
     "minimax_h3",
     "mistral",
@@ -480,7 +481,7 @@ class LoadOptions:
         """
     def load(
         self, checkpoint: Checkpoint, device: Device
-    ) -> Decoder | Encoder | minimax_h3.Pipeline:
+    ) -> Decoder | Encoder | flux.Pipeline | minimax_h3.Pipeline:
         r"""
         Load the model `checkpoint` selects strictly into HBM of `device`: a decoder, as an object of
         its model type's class such as `qwen3.ForCausalLM`, or an `Encoder` for a load of the media

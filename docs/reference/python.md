@@ -86,6 +86,13 @@ See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
+A FLUX.1-dev load returns one single-chip `flux.Pipeline` holding CLIP-L, T5-XXL, the transformer and the VAE decoder.
+Each method is one component's call on host tensors for one 1024 × 1024 image and returns float32 NumPy arrays: `pooled` and `prompt` encode token ids, `velocity` computes one denoising step, and `decode` turns latents into an image.
+Calls on one pipeline run one at a time.
+See the [FLUX.1-dev profile](../serving/flux.md) for serving.
+
+::: furiosa_opt_engine.flux.Pipeline
+
 ## Requests and cache
 
 A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, blocks)` allocates the `CacheSpec` that a loaded model describes.

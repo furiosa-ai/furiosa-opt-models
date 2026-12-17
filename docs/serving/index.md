@@ -6,6 +6,7 @@ The vLLM and SGLang plugins serve model functions through each framework's own P
 This page shows each serving task for both frameworks; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 For video with stereo audio through vLLM-Omni, see [MiniMax H3](minimax-h3.md).
+For images through vLLM-Omni, see [FLUX.1-dev](flux.md).
 
 ## Feature support
 

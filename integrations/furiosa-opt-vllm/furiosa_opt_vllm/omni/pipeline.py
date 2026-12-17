@@ -1,4 +1,5 @@
-"""Compose the framework's pipeline over one engine owner on four RNGD chips."""
+"""Compose the framework's pipeline over one engine owner: H3 on four RNGD chips, FLUX.1-dev on
+one."""
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from shutil import copyfile
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Final, final
 
 from torch import nn
 from typing_extensions import override
@@ -33,21 +34,24 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     path = directory(od_config)
     assert od_config.model is not None
     remote = not Path(od_config.model).is_dir()
-    if remote and od_config.model_class_name == "MiniMaxH3Pipeline":
+    served = od_config.model_class_name in SERVED
+    if remote and served:
         validate(od_config)
     options = engine.LoadOptions()
-    # Metadata suffices for registry selection and H3's component-document checks.
+    # Metadata suffices for registry selection and the pipelines' component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
         options.parse(checkpoint)
-    if od_config.model_class_name != "MiniMaxH3Pipeline":
+    if not served:
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
         fetch(od_config, path)
         checkpoint = engine.Checkpoint(path)
     else:
         validate(od_config)
+    if od_config.model_class_name == "FluxPipeline":
+        return build_flux(od_config, path, options, checkpoint)
     profile = engine.minimax_h3.Pipeline
     served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
@@ -60,24 +64,54 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 
 
+def build_flux(
+    od_config: OmniDiffusionConfig,
+    path: Path,
+    options: engine.LoadOptions,
+    checkpoint: engine.Checkpoint,
+) -> nn.Module:
+    """FLUX.1-dev's framework pipeline with its four components on one RNGD chip."""
+    import furiosa_opt_engine as engine
+
+    from . import flux
+
+    registered = flux.construct(od_config, path)
+    [chips] = place([1], {chip: numa_node(chip) for chip in visible()})
+    device = engine.Device(engine.Placement(chips, range(8)))
+    pipeline = options.load(checkpoint, device)
+    if not isinstance(pipeline, engine.flux.Pipeline):
+        raise TypeError(f"{type(pipeline).__name__} is not the selected FLUX.1 pipeline")
+    return flux.compose(registered, pipeline)
+
+
+#: The pipelines the engine loads, and the name their refusals use.
+SERVED: Final = {"MiniMaxH3Pipeline": "H3", "FluxPipeline": "FLUX.1"}
+
+
 def validate(od_config: OmniDiffusionConfig) -> None:
-    """Refuse unsupported H3 framework choices before fetching checkpoint weights."""
+    """Refuse unsupported framework choices before fetching checkpoint weights."""
+    name = SERVED[od_config.model_class_name or ""]
+    h3 = name == "H3"
     if od_config.parallel_config.world_size != 1:
-        raise NotImplementedError("one Omni worker drives the H3 pipeline's four RNGD chips")
+        chips = "four RNGD chips" if h3 else "RNGD chip"
+        raise NotImplementedError(f"one Omni worker drives the {name} pipeline's {chips}")
     if od_config.enable_sleep_mode:
-        raise NotImplementedError("H3 pipeline sleep/wake is not implemented")
+        raise NotImplementedError(f"{name} pipeline sleep/wake is not implemented")
     if resolve_offload(od_config).strategy is not OffloadStrategy.NONE:
         raise NotImplementedError(
             "the H3 engine owns encoder streaming and resident decoder weights"
+            if h3
+            else f"the {name} engine keeps every component's weights resident"
         )
     if od_config.quantization_config is not None or od_config.lora_path:
-        raise NotImplementedError("H3 loads its checkpoint precision without LoRA adapters")
-    if od_config.cache_backend not in (None, "none", "tea_cache"):
+        raise NotImplementedError(f"{name} loads its checkpoint precision without LoRA adapters")
+    caches = (None, "none", "tea_cache") if h3 else (None, "none")
+    if od_config.cache_backend not in caches:
         raise NotImplementedError(
-            f"H3 cache backend {od_config.cache_backend!r} is not implemented"
+            f"{name} cache backend {od_config.cache_backend!r} is not implemented"
         )
     if not od_config.enforce_eager:
-        raise NotImplementedError("the H3 engine requires enforce_eager=True")
+        raise NotImplementedError(f"the {name} engine requires enforce_eager=True")
 
 
 def directory(od_config: OmniDiffusionConfig) -> Path:

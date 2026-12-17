@@ -389,8 +389,8 @@ mod tests {
                 ("unsupported", "ApertusForCausalLM"),
             ),
             (
-                json!({"architectures": [unknown], "_class_name": "FluxPipeline"}),
-                ("unsupported", "FluxPipeline"),
+                json!({"architectures": [unknown], "_class_name": "Flux2Pipeline"}),
+                ("unsupported", "Flux2Pipeline"),
             ),
             (
                 json!({"architectures": [unknown, "UnknownModel"]}),

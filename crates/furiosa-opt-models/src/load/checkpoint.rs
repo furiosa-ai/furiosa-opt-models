@@ -166,6 +166,20 @@ impl Checkpoint {
         }
     }
 
+    /// The tensors `rename` names, under the names it gives them, sharing this checkpoint's bytes;
+    /// the config is this one's.
+    pub fn select(&self, rename: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            config: self.config.clone(),
+            tensors: (self.tensors.iter())
+                .filter_map(|(name, stored)| Some((rename(name)?, stored.clone())))
+                .collect(),
+            directory: self.directory.clone(),
+            quantization: self.quantization,
+            part: self.part,
+        }
+    }
+
     /// The part of the model a load from the checkpoint reads.
     pub fn part(&self) -> Part {
         self.part

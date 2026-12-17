@@ -25,6 +25,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::path::PathBuf;
 use std::sync::PoisonError;
 
+pub(super) mod flux;
 mod llama;
 pub(super) mod minimax_h3;
 mod mistral;
@@ -48,10 +49,13 @@ type Family = (
 type Constructor = fn(Decoder, Python<'_>) -> PyResult<Py<Decoder>>;
 
 /// A pipeline's class and its family's typed preparation and placement constructor.
-const PIPELINES: &[(Class, PipelineConstructor)] = &[(
-    engine::diffusion::minimax_h3::Pipeline::CLASS,
-    minimax_h3::load,
-)];
+const PIPELINES: &[(Class, PipelineConstructor)] = &[
+    (engine::diffusion::flux::Pipeline::CLASS, flux::load),
+    (
+        engine::diffusion::minimax_h3::Pipeline::CLASS,
+        minimax_h3::load,
+    ),
+];
 
 type PipelineConstructor =
     fn(Python<'_>, &engine::LoadOptions, &engine::Checkpoint, &Device) -> Result<Py<PyAny>, Error>;
@@ -210,7 +214,9 @@ impl LoadOptions {
     ///     ValueError: As `parse` does, or a tensor is missing, unexpected or malformed.
     ///     NotImplementedError: As `parse` does, or no class holds the model yet.
     ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Decoder | Encoder | minimax_h3.Pipeline"))]
+    #[gen_stub(override_return_type(
+        type_repr = "Decoder | Encoder | flux.Pipeline | minimax_h3.Pipeline"
+    ))]
     fn load(
         &self,
         py: Python<'_>,
