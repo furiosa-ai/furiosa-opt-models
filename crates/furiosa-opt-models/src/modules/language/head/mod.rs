@@ -547,9 +547,9 @@ where
         crate::Op::forward(self.projection, device, (&rows, &mut scores));
         scores.view().to_hbm_view(
             &mut device.tdma,
-            self.scores.view_mut().tile::<m![Capacity], { R::SIZE }, m![
-                Capacity = { R::SIZE } #{!} Capacity, Vocabulary
-            ]>(self.tile.start() + index * R::SIZE),
+            self.scores.view_mut().tile::<m![Capacity / R], 1, m![
+                Capacity / R = 1 #{!} (Capacity / R), Capacity % R, Vocabulary
+            ]>(self.tile.start() / R::SIZE + index),
         );
     }
 }
