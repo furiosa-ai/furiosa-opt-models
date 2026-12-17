@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ class Processor:
             Modality.AUDIO: audio,
         }
         self.video_processor = self._process_video
+        self.audio_processor = SimpleNamespace(feature_extractor=self._extract_audio)
         self.preproc_executor = None
 
     async def _process_image_items(
@@ -42,10 +44,15 @@ class Processor:
         assert not do_sample_frames
         return self.outputs[Modality.VIDEO]
 
-    async def _process_audio_items(
-        self, _items: object, _model_preprocessor: object
-    ) -> dict[str, object]:
+    def _extract_audio(self, audios: object, **_config: object) -> dict[str, object]:
+        assert audios == []
         return self.outputs[Modality.AUDIO]
+
+    async def _process_audio_items(
+        self, _items: object, model_preprocessor: object
+    ) -> dict[str, object]:
+        assert callable(model_preprocessor)
+        return model_preprocessor([], Modality.AUDIO, {})
 
 
 @pytest.fixture
@@ -216,6 +223,52 @@ def test_audio_masks_trim_token_counts(processor: Processor, mask_name: str) -> 
         [12, 13, 14],
         [15, 16, 17],
     ]
+
+
+def test_audio_epd_uses_native_mask_through_sglang_loader() -> None:
+    """The real generic loader must bypass its attention_mask read for Gemma waveform frames."""
+    from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+
+    from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
+
+    audios = [np.arange(640, dtype=np.float32), np.arange(1280, dtype=np.float32)]
+    features = torch.arange(2 * 4 * 640).reshape(2, 4, 640)
+    mask = torch.tensor([[True, False, True, False], [True, True, False, False]])
+
+    def extract(loaded: object, **config: object) -> dict[str, object]:
+        assert loaded is audios
+        assert config == {"padding": True, "return_attention_mask": True}
+        return {"input_features": features, "input_features_mask": mask}
+
+    class Preprocessor:
+        model_type = "gemma4_unified"
+        audio_processor = SimpleNamespace(feature_extractor=extract)
+        vision_config = {"audio": {"padding": True, "return_attention_mask": True}}
+        preproc_executor = None
+        _process_audio_items = EncoderPreprocessor._process_audio_items
+
+        async def _flatten_and_load_audios(self, _items: object) -> list[np.ndarray]:
+            return audios
+
+    result = asyncio.run(
+        PositionedEncoderAdapter().preprocess_encoder_items(Preprocessor(), [], Modality.AUDIO)
+    )
+
+    assert result is not None
+    items = get_encoder_preprocessed_items(result.mm_inputs)
+    assert items is not None
+    assert len(items) == 2
+    assert torch.equal(result.mm_inputs["input_features_mask"], mask)
+    assert result.token_counts == [2, 2]
+    assert result.grid_thw.tolist() == [2, 2]
+    assert result.mm_inputs["audio_feature_lens_raw"].tolist() == [2, 2]
+    for index, item in enumerate(items):
+        assert torch.equal(item.feature, features[index])
+        assert torch.equal(item.feature_attention_mask, mask[index])
+        assert torch.equal(
+            _audio_rows(item.feature, item.feature_attention_mask, 640),
+            features[index][mask[index]],
+        )
 
 
 def test_video_rejects_positions_that_do_not_match_patches(processor: Processor) -> None:

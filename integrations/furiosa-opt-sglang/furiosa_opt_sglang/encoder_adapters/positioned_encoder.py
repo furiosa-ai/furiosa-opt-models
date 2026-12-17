@@ -16,6 +16,8 @@ POSITION_COMPONENTS = 2
 DEFAULT_VIDEO_FRAME_COUNT = 32
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -59,7 +61,7 @@ class PositionedEncoderAdapter:
                 inputs = await _process_videos(preprocessor, items)
                 return _video_result(inputs, modality)
             case SGLangModality.AUDIO:
-                inputs = await preprocessor._process_audio_items(items, None)
+                inputs = await _process_audio(preprocessor, items)
                 return _audio_result(inputs, modality)
             case _:
                 return None
@@ -284,6 +286,25 @@ def _preprocess_result(
 
 def _processor_tensor(inputs: Mapping[str, object], key: str) -> torch.Tensor:
     return torch.as_tensor(cast(torch.Tensor, inputs[key])).detach().cpu()
+
+
+async def _process_audio(
+    preprocessor: EncoderPreprocessor, items: Sequence[object]
+) -> Mapping[str, object]:
+    """Keep Gemma's native waveform frames and mask after SGLang loads/resamples the audio."""
+    extractor = getattr(getattr(preprocessor, "audio_processor", None), "feature_extractor", None)
+    if not callable(extractor):
+        raise ValueError("No audio processor available")
+    extract = cast("Callable[..., Mapping[str, object]]", extractor)
+
+    def native(
+        audios: Sequence[object], _modality: Modality, config: Mapping[str, Mapping[str, object]]
+    ) -> Mapping[str, object]:
+        # Generic EPD preprocessing expects attention_mask and conventional output-length rules;
+        # Gemma returns input_features_mask and one output row per valid raw waveform frame.
+        return extract(audios, **config.get("audio", {}))
+
+    return await preprocessor._process_audio_items(items, native)
 
 
 async def _process_videos(
