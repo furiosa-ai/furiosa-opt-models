@@ -457,7 +457,7 @@ fn captures_channel_scaled_qwen3_layer0_attention_inputs_and_output() {
         let row_bytes = 16 * 128 * std::mem::size_of::<bf16>();
         let metadata = serde_json::json!({
             "checkpoint": "Qwen/Qwen3-0.6B",
-            "input_ids": INPUT,
+            "input_ids": INPUT.as_slice(),
             "layout": "row,query_head,head_dimension",
             "dtype": "bfloat16",
             "live_rows": INPUT.len(),

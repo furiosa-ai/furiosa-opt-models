@@ -593,25 +593,6 @@ pub mod diagnostics {
         }
     }
 
-    static CAPTURE: OnceLock<Mutex<Option<(HbmBuffer, HbmBuffer)>>> = OnceLock::new();
-
-    fn slot() -> &'static Mutex<Option<(HbmBuffer, HbmBuffer)>> {
-        CAPTURE.get_or_init(|| Mutex::new(None))
-    }
-
-    /// Clears the previous layer-0 capture before a diagnostic model call.
-    pub fn clear() {
-        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) = None;
-    }
-
-    /// Takes the captured rotated-query and pre-output-projection attention buffers.
-    pub fn take() -> Option<(HbmBuffer, HbmBuffer)> {
-        slot()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .take()
-    }
-
     /// A wrapper for one attention operation. Each model call retains only its first invocation,
     /// which is layer 0, while forwarding the original query and attention result unchanged.
     #[derive(DeviceSend, Load, Residency)]
@@ -640,6 +621,43 @@ pub mod diagnostics {
             }
             output
         }
+    }
+
+    impl<Inner, const N: usize> View<N> for CaptureAttention<Inner>
+    where
+        Inner: View<N>,
+    {
+        type Storage = Inner::Storage;
+        type Layer = CaptureAttention<Inner::Layer>;
+
+        fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
+            CaptureAttention {
+                inner: Inner::view(storage, layer),
+            }
+        }
+
+        fn stack(layers: [Self; N], context: &mut crate::load::Context<'_>) -> Self::Storage {
+            Inner::stack(layers.map(|layer| layer.inner), context)
+        }
+    }
+
+    static CAPTURE: OnceLock<Mutex<Option<(HbmBuffer, HbmBuffer)>>> = OnceLock::new();
+
+    fn slot() -> &'static Mutex<Option<(HbmBuffer, HbmBuffer)>> {
+        CAPTURE.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Clears the previous layer-0 capture before a diagnostic model call.
+    pub fn clear() {
+        *slot().lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    /// Takes the captured rotated-query and pre-output-projection attention buffers.
+    pub fn take() -> Option<(HbmBuffer, HbmBuffer)> {
+        slot()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take()
     }
 
     /// The ordinary Qwen3 checkpoint tree with only its attention child wrapped for diagnostics.
