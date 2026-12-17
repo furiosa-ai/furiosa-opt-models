@@ -7,7 +7,9 @@ import typing
 import numpy
 import numpy.typing
 
-__all__ = ["finalize_embedding_rows"]
+__all__ = [
+    "finalize_embedding_rows",
+]
 
 def finalize_embedding_rows(
     values: numpy.typing.NDArray[numpy.float32],
@@ -15,5 +17,5 @@ def finalize_embedding_rows(
     normalize_rows: typing.Sequence[builtins.bool],
 ) -> builtins.list[numpy.typing.NDArray[numpy.float32]]:
     r"""
-    Validate pooled rows, apply per-row dimensions, and normalize the rows selected by the flags.
+    Validate pooled hidden rows and apply each row's requested width in Rust.
     """

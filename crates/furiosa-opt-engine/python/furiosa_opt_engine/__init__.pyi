@@ -28,11 +28,11 @@ __all__ = [
     "Placement",
     "Transfer",
     "decoder",
+    "embedding",
     "llama",
     "minimax_h3",
     "mistral",
     "qwen3",
-    "embedding",
     "vision_language",
 ]
 
@@ -133,7 +133,6 @@ class Decoder:
             NotImplementedError: A request asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
-
     def forward_scheduled_batch(
         self,
         *,
@@ -142,24 +141,19 @@ class Decoder:
         sequence_inputs: collections.abc.Sequence[furiosa_opt_engine.framework.ScheduledSequence],
         keep_all_rows: builtins.bool,
         cache: decoder.Cache,
-        host_token_ids: collections.abc.Sequence[builtins.int] | None = None,
+        host_token_ids: collections.abc.Sequence[int] | None = None,
         vocabulary_size: builtins.int | None = None,
         token_framing: furiosa_opt_engine.framework.TokenFraming | None = None,
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
-    ) -> builtins.list[decoder.ScheduledBatchResult]:
+    ) -> list[decoder.ScheduledBatchResult]:
         r"""
         Plan one framework batch, split it by decoder row and prompt-slot limits, and submit all
-        slices in one Python/Rust call. Each scheduled row names a local sequence index, position,
-        chunk-final marker, token-source index and source row. Each sequence input names its cache
+        slices in one Python/Rust call. Each `scheduled_row` names a local sequence index, position,
+        chunk-final marker, token-source index and source row. Each `sequence_input` names its cache
         blocks and adapter slot. Optional host token IDs are validated and uploaded in this call;
         their source index follows `token_sources`. Optional framing is checked before submission.
-        Each result exposes `submission`, the half-open `input_rows` range and `kept_rows`, whose
-        indexes refer to the original framework batch.
-
-        Raises:
-            ValueError: Framing, scheduled rows, token source or adapter is invalid.
-            NotImplementedError: A row asks for what the model does not serve.
-            RuntimeError: The device refuses a call.
+        Each result exposes its `submission`, half-open `input_rows` range and indexes of retained
+        output rows in the original framework batch.
         """
 
 @typing.final
@@ -291,21 +285,21 @@ class HbmTensor:
         r"""
         The storage backing the tensor.
         """
+    @staticmethod
+    def from_dlpack(value: object, device: Device) -> HbmTensor:
+        r"""
+        Copy any host tensor that exports DLPack directly to device memory.
+
+        Raises:
+            ValueError: The tensor is not on the host or its dtype is unsupported.
+            RuntimeError: The transfer fails.
+        """
     def __new__(cls, buffer: HbmBuffer, shape: list[int], dtype: builtins.str) -> HbmTensor:
         r"""
         View `buffer` as a tensor of `shape` and `dtype` on each chip.
 
         Raises:
             ValueError: The buffer is too small for `shape` and `dtype`.
-        """
-    @staticmethod
-    def from_dlpack(value: builtins.object, device: Device) -> HbmTensor:
-        r"""
-        Copy a host tensor that exports DLPack directly to device memory.
-
-        Raises:
-            ValueError: The tensor is not on the host or its dtype is unsupported.
-            RuntimeError: The transfer fails.
         """
     def wait(self) -> None:
         r"""

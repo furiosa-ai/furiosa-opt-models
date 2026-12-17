@@ -35,6 +35,9 @@ use std::sync::{Arc, PoisonError};
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(py_admit_token_ids, module)?)?;
     module.add_function(wrap_pyfunction!(py_validate_framing, module)?)?;
+    module
+        .getattr("__all__")?
+        .call_method1("remove", ("_validate_framing",))?;
     module.add_function(wrap_pyfunction!(py_prune_submissions, module)?)?;
     module.add_function(wrap_pyfunction!(py_read_outputs, module)?)?;
     module.add_function(wrap_pyfunction!(py_read_tokens, module)?)?;

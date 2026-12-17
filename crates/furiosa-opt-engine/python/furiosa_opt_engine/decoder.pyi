@@ -25,7 +25,6 @@ __all__ = [
     "Request",
     "ScheduledBatchResult",
     "Submission",
-    "_validate_framing",
     "admit_token_ids",
     "prune_submissions",
     "read_outputs",
@@ -260,14 +259,6 @@ class Output(enum.Enum):
     r"""
     Its scores.
     """
-    r"""
-    Its complete vocabulary logits.
-    """
-
-def admit_token_ids(ids: typing.Sequence[builtins.int], vocabulary: builtins.int | None) -> None:
-    r"""
-    Validate request token IDs against their selected checkpoint vocabulary.
-    """
 
 def _validate_framing(
     token_count: builtins.int,
@@ -275,7 +266,26 @@ def _validate_framing(
     totals: typing.Sequence[builtins.int],
 ) -> None:
     r"""
-    Validate a framework token batch's flat token count and sequence framing.
+    Validate framing before Python page-table mapping or an empty-batch return.
+    """
+
+def admit_token_ids(ids: typing.Sequence[builtins.int], vocabulary: builtins.int | None) -> None:
+    r"""
+    Validate request token IDs against their selected checkpoint vocabulary.
+    """
+
+def prune_submissions(
+    submissions: collections.abc.Sequence[Submission],
+) -> builtins.list[Submission]:
+    r"""
+    Poll accepted decoder work as one Python/Rust call and return unfinished submissions.
+    """
+
+def read_outputs(
+    submissions: collections.abc.Sequence[Submission],
+) -> list[numpy.typing.NDArray[numpy.generic]]:
+    r"""
+    Read several decoder outputs as host NumPy arrays in one Python/Rust call.
     """
 
 def read_tokens(
@@ -283,9 +293,12 @@ def read_tokens(
     rows: typing.Sequence[tuple[builtins.int, builtins.int]],
 ) -> builtins.list[builtins.int]:
     r"""
-    Wait for selected decoder submissions and read their I32 output rows in one Python/Rust call.
+    Read selected I32 decoder tokens from submissions in one Python/Rust call.
+    """
 
-    Each `(submission, row)` pair selects one output row in result order.
+def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
+    r"""
+    Wait for accepted decoder work as one Python/Rust call.
     """
 
 @typing.final
@@ -358,51 +371,6 @@ class Request:
                 other than 1 or a negative bound.
         """
 
-def read_outputs(
-    submissions: collections.abc.Sequence[Submission],
-) -> builtins.list[numpy.typing.NDArray[numpy.generic]]:
-    r"""
-    Wait for the submissions and copy their outputs to host NumPy arrays in one Python/Rust call.
-    Submission order is preserved; BF16 outputs appear as lossless F32 arrays.
-
-    Raises:
-        RuntimeError: A submission or transfer failed.
-    """
-
-def prune_submissions(
-    submissions: collections.abc.Sequence[Submission],
-) -> builtins.list[Submission]:
-    r"""
-    Poll decoder submissions in one Python/Rust call and return those still in flight.
-
-    Raises:
-        RuntimeError: A completed submission failed.
-    """
-
-def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
-    r"""
-    Wait for decoder submissions in one Python/Rust call.
-
-    Raises:
-        RuntimeError: A submission failed.
-    """
-
-@typing.final
-class Submission:
-    r"""
-    Accepted device work and the tensor it writes; observe completion with batched decoder helpers.
-    """
-    @property
-    def shape(self) -> builtins.list[builtins.int]:
-        r"""
-        The output dimensions without waiting for the device call.
-        """
-    @property
-    def output(self) -> engine.HbmTensor:
-        r"""
-        The output tensor written by this call.
-        """
-
 @typing.final
 class ScheduledBatchResult:
     r"""
@@ -414,7 +382,7 @@ class ScheduledBatchResult:
         The accepted device work for this chunk.
         """
     @property
-    def input_rows(self) -> builtins.range:
+    def input_rows(self) -> range:
         r"""
         The half-open range of scheduled input rows submitted in this chunk.
         """
@@ -422,4 +390,20 @@ class ScheduledBatchResult:
     def kept_rows(self) -> builtins.list[builtins.int]:
         r"""
         Indexes of retained output rows in the original scheduled batch.
+        """
+
+@typing.final
+class Submission:
+    r"""
+    Accepted device work and the tensor it writes; callers observe completion in batches.
+    """
+    @property
+    def shape(self) -> builtins.list[builtins.int]:
+        r"""
+        Output dimensions without waiting for the device call.
+        """
+    @property
+    def output(self) -> engine.HbmTensor:
+        r"""
+        The output tensor written by this call.
         """

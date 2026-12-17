@@ -77,11 +77,11 @@ class Submission:
         Raises:
             RuntimeError: The device work failed.
         """
-    def to_host_numpy(self) -> builtins.list[numpy.typing.NDArray[numpy.generic]]:
+    def to_host_numpy(self) -> list[numpy.typing.NDArray[numpy.generic]]:
         r"""
         Wait for this call and copy every output to a host NumPy array in one Python/Rust call.
         """
-    def to_host_bfloat16_bits(self) -> builtins.list[numpy.typing.NDArray[numpy.uint16]]:
+    def to_host_bfloat16_bits(self) -> list[numpy.typing.NDArray[numpy.uint16]]:
         r"""
         Wait for this call and return each BF16 output as its lossless uint16 bit pattern.
 
