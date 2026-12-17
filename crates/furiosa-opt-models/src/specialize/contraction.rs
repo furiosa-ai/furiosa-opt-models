@@ -570,16 +570,25 @@ struct RowTile {
 /// The listed row tiles of served shapes; a shape they lack takes [`derived`]'s.
 ///
 /// TODO: replace them by a cost-model rule calibrated on measurements; none records these values.
-const ROW_TILES: [RowTile; 25] = [
+const ROW_TILES: [RowTile; 26] = [
     // FLUX.1-dev over its 4,608 joint rows, measured on RNGD against the derived tiles: the fused
-    // query, key and value projection in one pass (1.91 ms, derived 2.42 ms), and the feed-forward
-    // and joint output projections with more K groups (2.21 ms from 2.84 ms, 2.48 ms from 2.97 ms).
+    // query, key and value projection and the feed-forward up projection in one pass (1.91 ms,
+    // derived 2.42 ms; 1.70 ms, derived 1.90 ms), and the feed-forward and joint output projections
+    // with more K groups (2.21 ms from 2.84 ms, 2.48 ms from 2.97 ms).
     RowTile {
         input: 3072,
         output: 9216,
         half: 128,
         parts: 32,
         kept: 576,
+        passes: 1,
+    },
+    RowTile {
+        input: 3072,
+        output: 12288,
+        half: 128,
+        parts: 32,
+        kept: 768,
         passes: 1,
     },
     RowTile {

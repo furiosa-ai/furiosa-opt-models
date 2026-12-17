@@ -25,7 +25,7 @@ use crate::ops::index::sequence::Sum;
 use crate::ops::linear::{Affine, rows};
 use crate::ops::normalization::LayerNorm;
 use crate::ops::normalization::adaptive::blocks::Block;
-use crate::ops::pointwise::activation::{NewGelu, Silu};
+use crate::ops::pointwise::activation::Silu;
 use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::gated;
 use crate::ops::rotary::{Rotary, Rotation};
@@ -330,7 +330,7 @@ impl<const N: usize> Modulation<N> {
 impl FeedForward {
     pub fn forward<R: AxisName>(&self, device: &mut Device, rows: &Rows<R>) -> Rows<R> {
         let expanded: Rows<R, Expanded> = self.up.forward(&mut *device, rows);
-        let activated = NewGelu.forward(&mut *device, &expanded);
+        let activated = gelu(&mut *device, &expanded);
         self.down.forward(device, &activated)
     }
 }
@@ -392,7 +392,7 @@ impl Joint {
         let (query, key, value) = project(&mut *device, a, &normed);
         let attended = attend(&mut *device, step, (&query, &key, &value));
         let expanded: Rows<Sequence, Expanded> = self.proj_mlp.forward(&mut *device, &normed);
-        let activated = NewGelu.forward(&mut *device, &expanded);
+        let activated = gelu(&mut *device, &expanded);
         let mut fused: Rows<Sequence, Fused> = HbmTensor::new();
         {
             let target = fused
@@ -941,4 +941,99 @@ pub(super) fn read(
         .chunks_exact(4)
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect())
+}
+
+/// The tanh-approximated GELU of every row in FP32, written as `x · sigmoid(k·x·(1 + c·x²))` with
+/// `k = 2·sqrt(2/π)` and `c = 0.044715`, which equals `x/2 · (1 + tanh(k/2·x·(1 + c·x²)))`.
+///
+/// - A window is 32 rows over both clusters; each slice holds 768 features of a row and keeps them
+///   in its registers, so one pass computes the argument and a second the product; windows
+///   alternate between two buffers so a window's transfers overlap the next one's passes.
+pub fn gelu<R: AxisName>(device: &mut Device, input: &Rows<R, Expanded>) -> Rows<R, Expanded> {
+    type Tile<D, R> =
+        DmTensor<D, m![1], m![R % 32 / 16], m![R % 16, Expanded / 768], m![Expanded % 768]>;
+    type Register<R> =
+        VrfTensor<f32, m![1], m![R % 32 / 16], m![R % 16, Expanded / 768], m![Expanded % 768]>;
+    const K: f32 = 1.595_769;
+    const C: f32 = 0.044715;
+    let windows = const {
+        assert!(R::SIZE.is_multiple_of(32), "rows come in whole windows");
+        R::SIZE / 32
+    };
+    let load = |device: &mut Device, at: usize, tile: &mut Tile<bf16, R>| {
+        input
+            .view()
+            .tile::<m![R / 32], 1, m![R / 32 = 1 # (R / 32), R % 32, Expanded]>(at)
+            .to_dm_view(&mut device.tdma, tile.view_mut());
+    };
+    let mut output = HbmTensor::new();
+    let mut store = |device: &mut Device, tile: &Tile<bf16, R>, at: usize| {
+        tile.view().to_hbm_view(
+            &mut device.tdma,
+            output
+                .view_mut()
+                .tile::<m![R / 32], 1, m![R / 32 = 1 #{!} (R / 32), R % 32, Expanded]>(at),
+        );
+    };
+    let apply = |device: &mut Device, rows: &Tile<bf16, R>, activated: &mut Tile<bf16, R>| {
+        let x: Register<R> = device
+            .sub
+            .begin(rows.view())
+            .fetch::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .to_vrf();
+        let argument: Tile<f32, R> = device
+            .main
+            .begin(rows.view())
+            .fetch::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Expanded % 768 / 4], m![Expanded % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &x)
+            .vector_fp_ternary(FpTernaryOp::FmaF, (K * C, K))
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &x)
+            .vector_widen_concat::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .vector_final()
+            .commit_trim::<m![Expanded % 8]>()
+            .commit();
+        device
+            .main
+            .begin(argument.view())
+            .fetch::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .collect::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Expanded % 768 / 4], m![Expanded % 4]>()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &x)
+            .vector_widen_concat::<m![Expanded % 768 / 8], m![Expanded % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Expanded % 8 # 16]>()
+            .commit_trim::<m![Expanded % 8]>()
+            .commit_view(activated.view_mut());
+    };
+    let (mut first, mut second): (Tile<bf16, R>, Tile<bf16, R>) =
+        (DmTensor::new(), DmTensor::new());
+    let (mut kept, mut held): (Tile<bf16, R>, Tile<bf16, R>) = (DmTensor::new(), DmTensor::new());
+    load(&mut *device, 0, &mut first);
+    if const { R::SIZE / 32 > 1 } {
+        load(&mut *device, 1, &mut second);
+    }
+    for pair in 0..windows / 2 {
+        let at = 2 * pair;
+        apply(&mut *device, &first, &mut kept);
+        load(&mut *device, (at + 2).min(windows - 1), &mut first);
+        store(&mut *device, &kept, at);
+        apply(&mut *device, &second, &mut held);
+        load(&mut *device, (at + 3).min(windows - 1), &mut second);
+        store(&mut *device, &held, at + 1);
+    }
+    if const { R::SIZE / 32 % 2 == 1 } {
+        apply(&mut *device, &first, &mut kept);
+        store(&mut *device, &kept, windows - 1);
+    }
+    output
 }

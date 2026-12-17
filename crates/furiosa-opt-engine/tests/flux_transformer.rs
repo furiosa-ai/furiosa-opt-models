@@ -527,7 +527,7 @@ mod timing {
 
     #[device(chip = 1)]
     fn gelu(device: &mut Device, rows: &Rows<Sequence, Expanded>) -> Rows<Sequence, Expanded> {
-        furiosa_opt_models::ops::pointwise::activation::NewGelu.forward(device, rows)
+        furiosa_opt_models::models::diffusion::flux::transformer::gelu(device, rows)
     }
 
     /// The feed-forward GELU over the joint rows, timed alone.
