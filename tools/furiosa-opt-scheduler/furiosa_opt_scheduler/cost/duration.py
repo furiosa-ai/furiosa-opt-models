@@ -78,14 +78,14 @@ class Pricing:
             ve.ways_for(item.dtype.bits) * clk, ve.sfu_ops_per_cycle * clk,
             ve.reduce_ops_per_cycle * clk,
         )  # fmt: skip
-        total = (sl_ops * item.linear_stages) / Rate(sr, tol, sr) + ve.reduction_latency * passes
+        comp, oh = sl_ops / Rate(sr, tol, sr), ve.reduction_latency * passes + inter
         if item.sfu_ops > 0:
-            sfu_iv = (sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf)
-            total = total + sfu_iv + ve.sfu_overhead * item.sfu_ops
+            comp = comp.max((sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf))
+            oh = oh + ve.sfu_overhead * item.sfu_ops
         if item.reduce_stages > 0:
-            red_iv = (sl_ops * item.reduce_stages) / Rate(rr, 0.05, rr)
-            total = total + red_iv + ve.local_reduce_overhead * item.reduce_stages
-        return total + inter
+            comp = comp.max((sl_ops * item.reduce_stages) / Rate(rr, 0.05, rr))
+            oh = oh + ve.local_reduce_overhead * item.reduce_stages
+        return comp + oh
 
     def te(self, item: work.Te) -> Interval:
         chip, tu = self.machine.chip, self.machine.chip.cluster.pe.tu

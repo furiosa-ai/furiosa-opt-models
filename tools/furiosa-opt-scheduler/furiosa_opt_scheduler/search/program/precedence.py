@@ -6,7 +6,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
-from ...ir.schedule import Each, Index, Run, Step
+from ...ir.schedule import Each, Index, OpKind, Run, Step
 from ...ir.visa import VisaIr
 from . import law
 from .branch import each_aliases, resolve_alias_ops, split_tuple
@@ -31,7 +31,7 @@ class InnerShiftGraph:
 
 
 def inner_shift_ops(
-    sites: Sequence[RunSite], graph: InnerShiftGraph, max_depth: int = 3
+    sites: Sequence[RunSite], graph: InnerShiftGraph, max_depth: int = 8
 ) -> frozenset[int]:
     """Returns op indices eligible for inner-loop pipelining (roots and tiled prefix chains)."""
 
@@ -73,9 +73,11 @@ def inner_shift_ops(
         ext_in = all(graph.producers.get(graph.resolve(o.name)) is None for o in run.operands)
         if len(enc) < 2 and inner.tile is None and ext_in:
             return False
-        if run not in inner.body or run.bind == inner.result or run.output == inner.result:
-            return False
-        if not any(isinstance(c, Index) and c.var == inner.var for c in run.position):
+        res_toks = frozenset(split_tuple(inner.result))
+        if (
+            run not in inner.body or run.bind in res_toks or run.output in res_toks
+            or run.op_kind in (OpKind.TILE_STORE, OpKind.CONTRACT)
+        ):  # fmt: skip
             return False
         _, carry_toks = get_scope(site.enclosing_ids[-1], inner)
         if any(o.name in carry_toks for o in run.operands):
@@ -87,10 +89,8 @@ def inner_shift_ops(
         if not out_cons or not all(inner_id in sites[c].enclosing_ids for c in out_cons):
             return False
         if inner.tile is not None and inner.tile > 0:
-            return (
-                max_extent(inner, graph.envelope, graph.tiled_count, graph.count_bounds)
-                > inner.tile
-            )
+            ext = max_extent(inner, graph.envelope, graph.tiled_count, graph.count_bounds)
+            return ext > inner.tile
         return graph.count_bounds.get(inner.count, graph.count_bounds.get(inner.axis, 2)) >= 2
 
     prefix: dict[int, int] = {}
@@ -102,21 +102,20 @@ def inner_shift_ops(
             lid, inner = site.enclosing_ids[-1], site.enclosing[-1]
             loc, _ = get_scope(lid, inner)
             if depth == 0:
-                if not any(o.name in loc for o in site.run.operands):
+                if any(
+                    isinstance(c, Index) and c.var == inner.var for c in site.run.position
+                ) and not any(o.name in loc for o in site.run.operands):
                     prefix[i] = 0
             elif (
-                inner.tile is not None
-                and inner.tile > 0
+                inner.tile is not None and inner.tile > 0
+                and any(o.name in loc for o in site.run.operands)
                 and all(
-                    o.name not in loc
-                    or (
+                    o.name not in loc or (
                         (p := graph.producers.get(graph.resolve(o.name))) is not None
-                        and p in prefix
-                        and sites[p].enclosing_ids[-1] == lid
-                    )
-                    for o in site.run.operands
+                        and p in prefix and sites[p].enclosing_ids[-1] == lid
+                    ) for o in site.run.operands
                 )
-            ):
+            ):  # fmt: skip
                 prefix[i] = depth
     return frozenset(prefix)
 

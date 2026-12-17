@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from .names import pack_tuple, replace_loop_pos, sub_packed, unpack_names
-from .terms import At, Index, Operand, Position
+from .terms import At, Index, Operand, OpRole, Position
 from .tree import Each, Run, Step
 
 __all__ = [
@@ -31,12 +31,19 @@ class PeeledItem:
             return tuple(dict.fromkeys(unpack_names(self.orig.bind)))
         return tuple(dict.fromkeys((self.orig.bind, self.orig.output, *self.orig.outputs)))
 
-    def is_pure_prefetch(self, local_scope: frozenset[str]) -> bool:
-        return (
-            isinstance(self.proj, Run)
-            and self.shift == 1
-            and not any(o.name in local_scope for o in self.proj.operands)
+    def is_pure_prefetch(
+        self, local_scope: frozenset[str], shifted_outs: frozenset[str] = frozenset()
+    ) -> bool:
+        if not isinstance(self.proj, Run) or self.shift != 1:
+            return False
+        if self.proj.role is OpRole.STORE or self.proj.call in ("write_at", "write2_at"):
+            return False
+        scope = (
+            (local_scope - shifted_outs)
+            if (isinstance(self.orig, Run) and not self.orig.position)
+            else local_scope
         )
+        return not any(o.name in scope for o in self.proj.operands)
 
 
 def epilogue_unbound(

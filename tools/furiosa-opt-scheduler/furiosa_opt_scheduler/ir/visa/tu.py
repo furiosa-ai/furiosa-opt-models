@@ -54,7 +54,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 axes=shape_axes(fsrc.sram_input_shape),
             ),
         )  # fmt: skip
-    ca = args.contraction_args
+    ca, va, ta = args.contraction_args, args.ve_args, args.transpose_args
     if ca is not None:
         c_sh = ca.computation_shape or ca.input_shape
         c_dt = parse_dtype(ca.input_element_type)
@@ -68,14 +68,16 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 unit,
                 active_slices=act_sl if 0 < act_sl < 512 else None,
                 axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
+                inter_slice=bool(va and va.is_inter_slice()),
             ),
         )
-    else:
-        dpe = ()
+        return (*sw, *dpe)
     vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
     vrf_slots = len(vrf_raw) if isinstance(vrf_raw, tuple) else 0
-    va = args.ve_args
-    if va is not None:
+    ve_active = va is not None and (
+        va.vau is not None or va.is_inter_slice() or (not sw and ta is None)
+    )
+    if va is not None and ve_active:
         sig_sh = va.signature.input_shape if va.signature else None
         fb_ops = elems_of(sig_sh or args.output_shape)
         o_et = args.output_element_type
@@ -99,18 +101,21 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             ),
         )
     else:
-        ve = ()
-    ta = args.transpose_args
+        v_tot, ve = 0, ()
     if ta is not None:
         sc = parse_dtype(ta.element_type or args.output_element_type)
         te_sh = ta.te_input_shape or ta.input_shape or args.output_shape
         te_tot, te_sl = bytes_of(te_sh, sc)
         sl_b = te_sl if ta.te_input_shape is not None and te_sl > 0 else None
-        te: tuple[wk.Item, ...] = (
-            wk.Te(
-                origin, te_tot, 1, sc, slice_bytes=sl_b, axes=shape_axes(te_sh, args.output_shape)
-            ),
-        )
+        if ve and va is not None and va.vau is not None and v_tot >= te_tot:
+            te: tuple[wk.Item, ...] = ()
+        else:
+            te = (
+                wk.Te(
+                    origin, te_tot, 1, sc, slice_bytes=sl_b,
+                    axes=shape_axes(te_sh, args.output_shape),
+                ),
+            )  # fmt: skip
     else:
         te = ()
-    return (*sw, *dpe, *ve, *te)
+    return (*sw, *ve, *te)

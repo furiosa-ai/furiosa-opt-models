@@ -125,6 +125,13 @@ def loop_shifts(each: Each, plans: PlanMap, is_outer: bool) -> tuple[tuple[str, 
                     cand[s.bind] = p.shift
                     for nm in defs:
                         name_owner[nm] = s.bind
+            elif (
+                s.synthesized_dst and len(s.operands) == 1 and not already_peeled
+                and (ow := name_owner.get(s.operands[0].name)) in cand
+            ):  # fmt: skip
+                cand[s.bind] = cand[ow]
+                for nm in defs:
+                    name_owner[nm] = s.bind
         elif isinstance(s, Each):
             b_toks = unpack_names(s.bind)
             if s.bind:

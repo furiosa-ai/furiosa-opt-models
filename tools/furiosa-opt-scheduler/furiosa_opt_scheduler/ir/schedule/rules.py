@@ -108,6 +108,7 @@ class InsertTransfer:
     tensor: str
     dst: ly.Tensor
     method: ExecMethod
+    consumers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

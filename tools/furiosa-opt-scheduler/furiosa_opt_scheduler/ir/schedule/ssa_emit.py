@@ -120,7 +120,7 @@ class SsaEmitter:
             for a in src_op.args:
                 if (nxt := next(t_it if isinstance(a, ssa.TensorRef) else i_it, None)) is not None:
                     args.append(nxt)
-        args.extend((*t_it, *i_it))
+        args.extend(t_it if src_op is not None else (*t_it, *i_it))
         names: tuple[str, ...] = () if (src_op is not None and not src_op.outs) else (
             run.outputs if run.outputs else ((run.output,) if run.output else ())
         )  # fmt: skip

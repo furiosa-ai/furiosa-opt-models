@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Sequence
 
+from ...ir.work import ComputeUnit
 from ...structures import DemandSpan, peak_load
 from .. import program as pg
 
@@ -164,7 +165,10 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
             if not c.costs or c.costs[-1].duration.upper.nanoseconds <= min_d * 1.01 + 1.0
         ]
         sc = [c for c in near if c.shift_max > 0] or near
-        chosen = min(sc, key=lambda c: c.costs[-1].duration.upper.nanoseconds if c.costs else 0.0)
+        chosen = min(sc, key=lambda c: (
+            c.costs[-1].duration.upper.nanoseconds if c.costs else 0.0,
+            int(c.unit is ComputeUnit.MAIN),
+        ))  # fmt: skip
         return int(chosen.id)
 
     grp_tiles: dict[int, list[int]] = {}

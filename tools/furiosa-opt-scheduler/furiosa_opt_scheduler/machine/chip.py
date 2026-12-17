@@ -104,19 +104,19 @@ class Ve:
 
     ways: int = 8
     fp_ways: int = 4
-    sfu_ops_per_cycle: float = 2.0
+    sfu_ops_per_cycle: float = 4.0
     reduce_ops_per_cycle: float = 16.0
     vrf_slots: int = 2
     reduce_width: int = 4
     reduction_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.8), Duration(0.1))
     )
-    sfu_overhead: Overhead = field(default_factory=lambda: Overhead(Duration(2.5), Duration(0.25)))
+    sfu_overhead: Overhead = field(default_factory=lambda: Overhead(Duration(0.4), Duration(0.05)))
     local_reduce_overhead: Overhead = field(
-        default_factory=lambda: Overhead(Duration(2.0), Duration(0.2))
+        default_factory=lambda: Overhead(Duration(0.4), Duration(0.05))
     )
     inter_slice_overhead: Overhead = field(
-        default_factory=lambda: Overhead(Duration(6.0), Duration(0.6))
+        default_factory=lambda: Overhead(Duration(1.2), Duration(0.15))
     )
 
     def ways_for(self, elem_bits: int) -> int:
@@ -136,7 +136,7 @@ class Te:
         default_factory=lambda: Overhead(Duration(0.131), Duration(0.01))
     )
     commit_overhead: Overhead = field(
-        default_factory=lambda: Overhead(Duration(2.5), Duration(0.25))
+        default_factory=lambda: Overhead(Duration(0.5), Duration(0.05))
     )
 
     def max_rows(self, elem_bits: int) -> int:

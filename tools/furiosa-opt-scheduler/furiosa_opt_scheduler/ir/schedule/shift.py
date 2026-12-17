@@ -43,7 +43,7 @@ def peel_shift(
                 hit = True
             else:
                 pos.append(c)
-        if not hit:
+        if not hit and run.position:
             pos.append(Index(var=each.var, shift=offset))
         subs = dict(shifted_names)
         if (
@@ -168,9 +168,16 @@ def peel_shift(
             res_s.extend([*pipe_names[1:], proj.bind])
             exit_by_base[base] = tuple(f"{orig.bind}_last_{k}" for k in range(sh))
 
+    shifted_outs = frozenset(
+        nm for it in items for nm in (
+            (it.proj.bind, it.proj.output, *it.proj.outputs)
+            if isinstance(it.proj, Run) else unpack_names(it.proj.bind)
+        )
+    )  # fmt: skip
     drain_shifted = tuple(
-        it for it in items if require_exit or not it.is_pure_prefetch(local_scope)
-    )
+        it for it in items
+        if require_exit or not it.is_pure_prefetch(local_scope, shifted_outs)
+    )  # fmt: skip
     is_cut = bool(drain_shifted) and max(it.shift for it in items) == 1
     drain_carried = carried_items if is_cut else drain_shifted
     drain_set = frozenset(it.orig.bind or "" for it in drain_carried)

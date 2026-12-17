@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from functools import partial
 
 from ....cost import Shape
 from ....ir import schedule as sc
@@ -13,9 +14,10 @@ from ....machine import Duration, Machine
 from ... import program as pg
 from ...space import bound as space_bound
 from ..adapt import ModelInvalid, solve_region
-from . import cegis, topology, validate
+from . import cegis, dedup, topology, validate
 from . import sweep as sw
 from .cegis import refine_interior
+from .dedup import dedup_regimes
 from .topology import TopologyCandidate, topology_candidates
 from .validate import (
     CornerTargets,
@@ -32,9 +34,9 @@ from .validate import (
 
 __all__ = [
     "CornerTargets", "PartitionOutcome", "Regime", "RegionQuery", "Side", "SolveBestOutcome",
-    "SolvedRegion", "SplitMark", "TopologyCandidate", "cegis", "corner_targets_of",
-    "full_covers_all", "partition", "partition_region", "single_regime", "solve_best",
-    "sub_targets", "topology", "topology_candidates", "validate",
+    "SolvedRegion", "SplitMark", "TopologyCandidate", "cegis", "corner_targets_of", "dedup",
+    "dedup_regimes", "full_covers_all", "partition", "partition_region", "single_regime",
+    "solve_best", "sub_targets", "topology", "topology_candidates", "validate",
 ]  # fmt: skip
 
 
@@ -42,20 +44,21 @@ def partition(
     schedule: sc.ScheduleIr, visa: VisaIr, envelope: pg.Envelope,
     target: Machine | pg.Target, budget: Duration,
 ) -> PartitionOutcome:  # fmt: skip
-    """Covers `envelope` with minimal regimes via endpoint splitting + interior CEGIS refinement."""
+    """Covers `envelope` with minimal regimes via endpoint splitting, CEGIS, and deduplication."""
     resolved = pg.resolve_target(target)
     joined, max_depth = topology.max_partition_depth(schedule, visa, envelope, resolved)
     deadline = time.monotonic() + max(0.2, budget.microseconds * 1e-6)
     query = RegionQuery(envelope, resolved, budget, deadline=deadline, floor_schedule=schedule)
     initial = partition_region(schedule, joined, query, max_depth, {})
-    if (
-        not isinstance(initial, tuple) or query.expired(0.5)
-        or not any(len(e.span) >= 3 for r in initial for e in r.envelope.axes)
-    ):  # fmt: skip
+    if not isinstance(initial, tuple):
         return initial
-    return refine_interior(
-        schedule, joined, initial, query, lambda q: solve_best(schedule, joined, q)
+    solve_q = partial(solve_best, schedule, joined)
+    refined = (
+        initial
+        if query.expired(0.5) or not any(len(e.span) >= 3 for r in initial for e in r.envelope.axes)
+        else refine_interior(schedule, joined, initial, query, solve_q)
     )
+    return dedup_regimes(refined, query, solve_q) if isinstance(refined, tuple) else refined
 
 
 def partition_region(

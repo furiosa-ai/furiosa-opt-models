@@ -17,11 +17,12 @@ __all__ = ["StepDag", "StepMeta", "build_step_dag", "check_order", "order_steps"
 
 @dataclass(frozen=True, slots=True)
 class StepMeta:
-    """Solved timing metadata (`start`, `end`, `shift`) for ordering a single `Run`."""
+    """Solved timing metadata (`start`, `end`, `shift`, `period`) for ordering a single `Run`."""
 
     start: int
     end: int = 0
     shift: int = 0
+    period: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,11 +126,8 @@ def build_step_dag(
                 swap_runs.append(i)
             elif is_comp:
                 comp_runs.append((i, st, en))
-            rank = (
-                (0 if is_comp else (2 if is_pcie else 1))
-                if pdma_forward_barrier
-                else (0 if is_pcie else (2 if is_comp else 1))
-            )
+            r_b = 0 if is_comp else (2 if is_pcie else 1)
+            rank = r_b if pdma_forward_barrier else (0 if is_pcie else (2 if is_comp else 1))
             priorities.append((st, rank, i))
         else:
             r_meta = [pm for r in bundle_runs(bundle) if (pm := lookup(r)) is not None]
@@ -165,9 +163,14 @@ def build_step_dag(
             base_b = strip_pipeline_suffix(bundle[0].bind)
             hits = {base_b, strip_pipeline_suffix(bundle[0].output)}
             if base_b != bundle[0].bind and base_b not in prod:
+                max_src = -1
                 for src, uses in enumerate(uses_l):
                     if src != dst and shifts[src] < shifts[dst] and (hits & uses):
                         add_edge(src, dst)
+                        max_src = max(max_src, priorities[src][0])
+                if (pm := lookup(bundle[0])) and pm.period > 0 and max_src >= priorities[dst][0]:
+                    st, rk, idx = priorities[dst]
+                    priorities[dst] = (st + pm.shift * pm.period, rk, idx)
     last_effect, last_peeled = None, None
     for i, bundle in enumerate(bundles):
         if any(isinstance(st, Each) and st.bind is None for st in bundle):

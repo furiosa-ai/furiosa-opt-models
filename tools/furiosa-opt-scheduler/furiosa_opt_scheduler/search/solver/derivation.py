@@ -192,7 +192,11 @@ def lower_derivation(
 
     emit_multicast(cur.body)
 
-    meta = {k: lw.StepMeta(p.start, p.end, p.shift) for k, p in plans.items()}
+    per_t = assignment.shapes[-1].period.to_ticks() if assignment.shapes else 0
+    meta = {
+        k: lw.StepMeta(p.start, p.end, p.shift, 0 if p.inner_shift else per_t)
+        for k, p in plans.items()
+    }
 
     def emit_reorder(steps: tuple[Step, ...], scope: str) -> None:
         seg: list[Step] = []

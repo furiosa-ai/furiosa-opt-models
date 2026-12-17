@@ -54,8 +54,10 @@ def build_choices(
         layout, dma_only = layouts.get(run.output), site.is_dma
         has_hbm = any(isinstance(it, work.Hbm) for it in items)
         has_dpe = any(isinstance(it, work.Dpe) for it in items)
+        has_comp = has_dpe or any(isinstance(it, work.Ve | work.Te) for it in items)
         has_sw = any(
-            isinstance(x, work.Switch) or (isinstance(x, work.Ve) and x.inter_slice) for x in items
+            isinstance(x, work.Switch) or (isinstance(x, work.Ve | work.Dpe) and x.inter_slice)
+            for x in items
         )
         fb_eng = (
             ResourceId.PCIE if isinstance(run.method, sm.PdmaMethod)
@@ -93,10 +95,13 @@ def build_choices(
         )
         tile_ax = tiling.resolve_tile_axis(each, layouts) if each is not None else None
         ax_keys = tiling.tile_axis_keys(each, layouts) if each else frozenset[str]()
-        uses_dma_eng = (
-            fb_eng is not None or (run.tu is None and run.exec_method is None)
-            or any(isinstance(it, work.Hbm | work.Link) for it in items)
-        )  # fmt: skip
+        uses_dma_eng = fb_eng is not None or (
+            not has_comp
+            and (
+                (run.tu is None and run.exec_method is None)
+                or any(isinstance(it, work.Hbm | work.Link) for it in items)
+            )
+        )
         eng = (
             next((DMA_RESOURCES[it.engine] for it in items if it.engine in DMA_RESOURCES), fb_eng)
             if len(op.legal_units) == 1 and uses_dma_eng else None
@@ -193,7 +198,8 @@ def build_choices(
             can_g = axis_dep and narrow not in tiles and tile > narrow >= max_ext
             groups = (narrow, 0) if can_g else (0,)
             tile_grps = max(1, (max(narrow, tile) + narrow - 1) // narrow)
-            db_base, cand_t = op.inner_shift and trf_ok and reg_db_ok, (tile if each else 0)
+            db_base = op.inner_shift and (each is None or not one_trip) and trf_ok and reg_db_ok
+            cand_t = tile if each else 0
             for grp in groups:
                 g_scale = 1.0 / tile_grps if grp > 0 else 1.0
                 tms = tuple(

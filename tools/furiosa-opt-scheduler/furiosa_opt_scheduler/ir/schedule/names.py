@@ -146,7 +146,9 @@ def collect_locals(steps: tuple[Step, ...]) -> frozenset[str]:
 def replace_loop_pos(
     positions: tuple[Position, ...], loop_var: str, replacement: At
 ) -> tuple[Position, ...]:
-    """Replaces `Index(var=loop_var)` in `positions` with `replacement`, or prepends it."""
+    """Replaces `Index(var=loop_var)` in `positions` with `replacement`, preserving empty `()`."""
+    if not positions:
+        return ()
     replaced, out = False, list[Position]()
     for coord in positions:
         if isinstance(coord, Index) and coord.var == loop_var:

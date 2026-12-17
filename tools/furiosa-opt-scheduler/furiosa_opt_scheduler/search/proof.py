@@ -126,8 +126,9 @@ def check_realization(
         out: list[Step] = []
         for s in steps:
             if isinstance(s, Run) and s.dst_tensor:
-                if s.dst_tensor != s.output and s.dst_tensor in got_t and s.output in exp_t:
-                    alias_map[s.output] = s.dst_tensor
+                base = s.output if s.output in exp_t else fmt.strip_pipeline_suffix(s.output)
+                if s.dst_tensor != base and s.dst_tensor in got_t and base in exp_t:
+                    alias_map[base] = s.dst_tensor
                 out.append(s.model_copy(update={"dst_tensor": None}))
             elif isinstance(s, Each):
                 out.append(s.model_copy(update={"body": normalize(s.body)}))
@@ -152,7 +153,9 @@ def check_realization(
 
     exp_runs = flat_runs(expected.body)
     for r in exp_runs:
-        if r.synthesized_dst and (et := exp_t.get(name := r.dst_tensor or r.output)) is not None:
+        base_r = r.output if r.output in exp_t else fmt.strip_pipeline_suffix(r.output)
+        name = r.dst_tensor or base_r
+        if r.synthesized_dst and (et := exp_t.get(name)) is not None:
             gt = got_t.get(alias_map.get(name, name))
             if gt is not None and gt.name != name:
                 gt = gt.model_copy(update={"name": name})

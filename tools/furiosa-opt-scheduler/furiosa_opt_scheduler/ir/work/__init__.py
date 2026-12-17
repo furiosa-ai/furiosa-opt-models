@@ -57,6 +57,7 @@ class Dpe:
     rows: int | None = None
     active_slices: int | None = None
     axes: tuple[str, ...] = field(default=(), compare=False)
+    inter_slice: bool = False
 
     @property
     def engine(self) -> Engine:

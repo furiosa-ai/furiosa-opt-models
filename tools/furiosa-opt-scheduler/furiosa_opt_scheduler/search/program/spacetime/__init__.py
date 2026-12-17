@@ -187,9 +187,11 @@ def op_realizations(
     if has_dpe:
         return (None, *reals) if (reals and has_xfer) else (reals or (None,))
     if not reals and not has_comp:
-        from ..coalesce import tile_store_realizations
+        from ..coalesce import tile_load_realizations, tile_store_realizations
 
-        if coal := tile_store_realizations(run, layouts, ext_list, machine):
+        if coal := tile_store_realizations(
+            run, layouts, ext_list, machine
+        ) or tile_load_realizations(run, layouts, ext_list, machine):
             return (None, *coal)
         sp = layout_space.scatter_plans(run, layouts, ext_list, machine)
         c_o, t_a = ClusterSharding.OUT_CLUSTER, TrfOperand.ACTIVATION

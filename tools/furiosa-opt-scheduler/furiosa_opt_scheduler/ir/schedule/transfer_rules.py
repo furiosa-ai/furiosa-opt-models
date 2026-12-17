@@ -35,17 +35,19 @@ def insert_transfer(
     """Inserts a `Transfer` on SSA edge `producer -> consumer` and rewires `consumer`."""
     if not rule.tensor:
         return Err(Violation("InsertTransfer", "empty transfer tensor name"))
-    if rule.producer == rule.consumer:
+    targets = rule.consumers or (rule.consumer,)
+    if rule.producer in targets:
         return Err(Violation("InsertTransfer", "producer and consumer must differ"))
 
     tensors = {t.name: t for t in ir.tensors}
+    need = {rule.producer, *targets}
     defined, found = set(tensors), dict[str, tuple[BlockPath, int, Run]]()
 
     def scan(steps: tuple[Step, ...], path: BlockPath) -> None:
         for i, step in enumerate(steps):
             if isinstance(step, Run):
                 defined.update((step.bind, *step.all_outputs()))
-                if step.bind in (rule.producer, rule.consumer) and step.bind not in found:
+                if step.bind in need and step.bind not in found:
                     found[step.bind] = (path, i, step)
             elif isinstance(step, Each):
                 if step.bind:
@@ -60,39 +62,45 @@ def insert_transfer(
         return Err(Violation("InsertTransfer", f"tensor {rule.tensor!r} already defined"))
     if (p_loc := found.get(rule.producer)) is None:
         return Err(Violation("InsertTransfer", f"unknown producer {rule.producer!r}"))
-    if (c_loc := found.get(rule.consumer)) is None:
-        return Err(Violation("InsertTransfer", f"unknown consumer {rule.consumer!r}"))
-
-    (p_path, p_idx, prod), (c_path, c_idx, cons) = p_loc, c_loc
+    p_path, p_idx, prod = p_loc
     prod_names = {prod.bind, *prod.all_outputs()}
-    src_name = next((o.name for o in cons.operands if o.name in prod_names), None)
-    if src_name is None:
-        return Err(
-            Violation("InsertTransfer", f"{rule.consumer!r} does not read {rule.producer!r}")
+    target_locs: dict[tuple[BlockPath, int], str] = {}
+    same_block = True
+    for c_name in targets:
+        if (c_loc := found.get(c_name)) is None:
+            return Err(Violation("InsertTransfer", f"unknown consumer {c_name!r}"))
+        c_path, c_idx, cons = c_loc
+        src_n = next((o.name for o in cons.operands if o.name in prod_names), None)
+        if src_n is None:
+            return Err(Violation("InsertTransfer", f"{c_name!r} does not read {rule.producer!r}"))
+        in_same = p_path == c_path and p_idx < c_idx
+        in_outer = (
+            len(p_path) < len(c_path)
+            and c_path[: len(p_path)] == p_path
+            and p_idx < c_path[len(p_path)][0]
         )
+        if not (in_same or in_outer):
+            return Err(
+                Violation("InsertTransfer", f"{rule.producer!r} does not dominate {c_name!r}")
+            )
+        same_block = same_block and in_same
+        target_locs[(c_path, c_idx)] = src_n
 
-    same_block = p_path == c_path and p_idx < c_idx
-    outer_block = (
-        len(p_path) < len(c_path)
-        and c_path[: len(p_path)] == p_path
-        and p_idx < c_path[len(p_path)][0]
-    )
-    if not (same_block or outer_block):
-        return Err(
-            Violation("InsertTransfer", f"{rule.producer!r} does not dominate {rule.consumer!r}")
-        )
-
+    src_name = next(iter(target_locs.values()))
     dst_t = rule.dst.model_copy(update={"name": rule.tensor})
     if (bad := check_capacity(dst_t, "InsertTransfer", target)) is not None:
         return Err(bad)
 
     src_t = tensors.get(src_name) or tensors.get(prod.output) or tensors.get(prod.bind)
+    dm_to_dm = not isinstance(src_t, ly.HbmTensor) and not isinstance(dst_t, ly.HbmTensor)
     xfer = Run(
-        bind=rule.tensor, op="Transfer", named=rule.tensor, position=prod.position,
+        bind=rule.tensor, op="Transfer", named=rule.tensor,
+        position=() if dm_to_dm else prod.position,
         operands=(Operand(name=src_name),), output=rule.tensor,
         role=role_from_method(rule.method, src_t, dst_t), call=prod.call, axes=prod.axes,
         exec_method=rule.method, synthesized_dst=True, dst_tensor=rule.tensor,
     )  # fmt: skip
+    first_c = min(target_locs)
 
     def rewrite_steps(steps: tuple[Step, ...], path: BlockPath) -> tuple[Step, ...]:
         out: list[Step] = []
@@ -100,14 +108,16 @@ def insert_transfer(
             if isinstance(step, Run):
                 if same_block and path == p_path and i == p_idx:
                     out.extend((step, xfer))
-                elif path == c_path and i == c_idx:
+                elif (c_src := target_locs.get((path, i))) is not None:
                     ops = tuple(
-                        o.model_copy(update={"name": rule.tensor}) if o.name == src_name else o
+                        o.model_copy(update={"name": rule.tensor}) if o.name == c_src else o
                         for o in step.operands
                     )
-                    mvs = tuple(rule.tensor if m == src_name else m for m in step.move_operands)
+                    mvs = tuple(rule.tensor if m == c_src else m for m in step.move_operands)
                     rewired = step.model_copy(update={"operands": ops, "move_operands": mvs})
-                    out.extend((xfer, rewired) if outer_block else (rewired,))
+                    out.extend(
+                        (xfer, rewired) if (not same_block and (path, i) == first_c) else (rewired,)
+                    )
                 else:
                     out.append(step)
             elif isinstance(step, Each):

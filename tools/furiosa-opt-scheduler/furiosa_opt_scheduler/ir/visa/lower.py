@@ -53,36 +53,35 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
             case VisaOpKind.DMA:
                 total_b, slice_b = bytes_of(args.input_shape, args.input_element_type)
                 ax = shape_axes(args.input_shape, args.output_shape)
+                o_et = args.output_element_type or args.input_element_type
+                out_b, out_sl = bytes_of(args.output_shape, o_et)
                 match (args.input_buffer_type, args.output_buffer_type):
                     case (VisaRegion.DRAM, VisaRegion.DRAM):
                         ic, oc = chip_of(args.input_shape), chip_of(args.output_shape)
                         if chips > 1 and ic is not None and oc is not None and ic != oc:
-                            o_et = args.output_element_type or args.input_element_type
-                            out_b, _ = bytes_of(args.output_shape, o_et)
                             egress = out_b - total_b if out_b > total_b else total_b
                             return (wk.Link(origin, egress, chips, wk.LinkKind.PCIE, axes=ax),)
-                        rw = wk.Hbm(
+                        return (wk.Hbm(
                             origin, total_b, max(slice_b, 1), wk.HbmDirection.RW,
                             wk.Engine.TDMA, axes=ax,
-                        )  # fmt: skip
-                        return (rw,)
+                        ),)  # fmt: skip
                     case (VisaRegion.DRAM, _):
                         pl = Placement.of(args.output_shape)
-                        out_b, _ = bytes_of(
-                            args.output_shape, args.output_element_type or args.input_element_type
-                        )
                         reps = max(1, out_b // total_b) if total_b > 0 and out_b > total_b else 1
-                        return (
-                            wk.Hbm(
-                                origin, total_b, max(slice_b, 1), wk.HbmDirection.READ,
-                                wk.Engine.TDMA, pl.clusters, pl.pes, pl.slices, reps, axes=ax,
-                            ),
-                        )  # fmt: skip
+                        in_s, out_s = args.input_shape, args.output_shape
+                        in_m = in_s.mappings.get(vs.VisaAxisLevel.IN_SLICE) if in_s else None
+                        out_m = out_s.mappings.get(vs.VisaAxisLevel.IN_SLICE) if out_s else None
+                        burst = (
+                            write_burst(out_s, in_s, o_et, out_sl or slice_b)
+                            if (in_m and out_m and (in_m.axes() & out_m.axes()))
+                            else max(slice_b, 1)
+                        )
+                        return (wk.Hbm(
+                            origin, total_b, burst, wk.HbmDirection.READ, wk.Engine.TDMA,
+                            pl.clusters, pl.pes, pl.slices, reps, axes=ax,
+                        ),)  # fmt: skip
                     case (_, VisaRegion.DRAM):
                         pl = Placement.of(args.input_shape)
-                        out_b, _ = bytes_of(
-                            args.output_shape, args.output_element_type or args.input_element_type
-                        )
                         reps = max(1, total_b // out_b) if out_b > 0 and total_b > out_b else 1
                         burst = write_burst(
                             args.input_shape, args.output_shape, args.input_element_type, slice_b
@@ -92,16 +91,11 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                             pl.clusters, pl.pes, pl.slices, reps, axes=ax,
                         ),)  # fmt: skip
                     case _:
-                        out_b, _ = bytes_of(
-                            args.output_shape, args.output_element_type or args.input_element_type
-                        )
                         rm = RemapLayout.between(args.input_shape, args.output_shape)
-                        return (
-                            wk.Sram(
-                                origin, max(total_b, out_b), rm.pes, rm.cross_cluster,
-                                active_slices=rm.slices, cross_pe=rm.cross_pe, axes=ax,
-                            ),
-                        )  # fmt: skip
+                        return (wk.Sram(
+                            origin, max(total_b, out_b), rm.pes, rm.cross_cluster,
+                            active_slices=rm.slices, cross_pe=rm.cross_pe, axes=ax,
+                        ),)  # fmt: skip
             case VisaOpKind.DMA_GATHER:
                 total_b, slice_b = bytes_of(args.values_shape, args.element_type)
                 if args.values_shape is None or total_b <= 0:
