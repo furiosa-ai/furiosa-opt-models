@@ -8,9 +8,8 @@ use furiosa_opt_std::prelude::*;
 /// Ten tiles per chip at 9 frames, and 64 at 81 frames.
 pub(super) const TILE_ROWS: usize = 128;
 const CLUSTER_ROWS: usize = TILE_ROWS / 2;
-const GUIDANCE: f32 = 5.0;
 
-axes![Coefficients = 8];
+axes![Coefficients = 9];
 
 type ScalarImage = m![Coefficients, 1 # 8];
 /// One step's scalar packets, replicated across all four chips.
@@ -54,7 +53,7 @@ type Computed<'a, R> = VectorFpTensor<
 
 type EstimateInputs<'a, R> = (&'a Latent<R>, &'a HeadRows<R>, &'a HeadRows<R>, &'a Scalars);
 
-/// Combine both predictions at guidance scale five, rounding each arithmetic
+/// Combine both predictions at the step's guidance scale, rounding each arithmetic
 /// operation to BF16. Subtract the BF16 velocity times sigma from the FP32 latent.
 #[derive(DeviceSend)]
 pub struct Estimate;
@@ -100,7 +99,7 @@ impl<'a, R: AxisName> Op<(StepInputs<'a, R>, &'a Scalars)> for Advance {
 
 /// Each coefficient is in lane zero of an eight-lane broadcast packet.
 /// The host uploads one image, replicated on all four chips. Packet order
-/// is sigma, the four UniC coefficients, and the three UniP coefficients.
+/// is sigma, the four UniC coefficients, the three UniP coefficients and guidance.
 pub fn coefficients(step: &Step) -> HostTensor<f32, ScalarImage> {
     let values = [
         // In Diffusers the scalar is the left operand of sigma * velocity.
@@ -113,6 +112,7 @@ pub fn coefficients(step: &Step) -> HostTensor<f32, ScalarImage> {
         step.predict.sample,
         step.predict.model,
         step.predict.earlier,
+        step.guidance(),
     ];
     let packets = values
         .into_iter()
@@ -203,6 +203,7 @@ fn estimate<R: AxisName>(
     coefficients: &Scalars,
 ) -> Latent<R> {
     let sigma = factor::<R>(device, coefficients, 0);
+    let guidance = factor::<R>(device, coefficients, 8);
     let mut result = HbmTensor::new();
     for at in 0..R::SIZE / TILE_ROWS {
         let positive = tile(device, positive, at);
@@ -213,7 +214,7 @@ fn estimate<R: AxisName>(
         );
         let scaled = round(
             stream(&mut device.main, &diff)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), GUIDANCE),
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &guidance),
         );
         let guided =
             round(stream(&mut device.main, &scaled).vector_fp_binary(FpBinaryOp::AddF, &negative));
@@ -321,7 +322,7 @@ fn advance<R: AxisName>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Steps, wan21};
+    use super::super::{Profile, Steps, wan21};
     use super::*;
     use crate::tests::{DEVICE, four};
 
@@ -332,8 +333,16 @@ mod tests {
     async fn guided_estimate_and_second_order_update_follow_the_flow_grid() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
-        let steps = wan21(Steps::try_from(6).unwrap());
-        let scalars: Scalars = coefficients(&steps[3])
+        let single = wan21(Steps::try_from(6).unwrap());
+        check(&mut device, &single, 3, 5.0).await;
+        let dual = Profile::Wan22.schedule(Steps::try_from(40).unwrap());
+        // Last high-noise and first low-noise predictions share one history.
+        check(&mut device, &dual, 25, 4.0).await;
+        check(&mut device, &dual, 26, 3.0).await;
+    }
+
+    async fn check(device: &mut Device, steps: &[Step], at: usize, guidance: f32) {
+        let scalars: Scalars = coefficients(&steps[at])
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
@@ -363,10 +372,10 @@ mod tests {
         let round = |x| bf16::from_f32(x).to_f32();
         for (i, &got) in clean.iter().enumerate() {
             let n = neg(i).to_f32();
-            let velocity = round(n + round(5.0 * round(pos(i).to_f32() - n)));
+            let velocity = round(n + round(guidance * round(pos(i).to_f32() - n)));
             assert_eq!(
                 got,
-                phase(i) - round(round(steps[3].sigma) * velocity),
+                phase(i) - round(round(steps[at].sigma) * velocity),
                 "estimate {i}"
             );
         }
@@ -376,11 +385,11 @@ mod tests {
         let sigma = |i: usize| f64::from(steps[i].sigma);
         let lambda = |i| (1.0 / sigma(i) - 1.0).ln();
         let history = |i| {
-            let delta = (lambda(3) - lambda(i)).powi(2);
+            let delta = (lambda(at) - lambda(i)).powi(2);
             HostTensor::<f32, Image>::from_vec(clean.iter().map(|&x| (f64::from(x) + delta) as f32))
         };
-        let previous: Latent<Patches> = history(2).to_hbm(&mut device.pdma).await.unwrap();
-        let older: Latent<Patches> = history(1).to_hbm(&mut device.pdma).await.unwrap();
+        let previous: Latent<Patches> = history(at - 1).to_hbm(&mut device.pdma).await.unwrap();
+        let older: Latent<Patches> = history(at - 2).to_hbm(&mut device.pdma).await.unwrap();
         let input = ((&base, &previous, &older, &model), &scalars);
         let (next, corrected) = device
             .launch(four, (&Advance, (), &mut (), input))
@@ -396,16 +405,16 @@ mod tests {
             .await
             .unwrap()
             .into_vec();
-        let h = lambda(3) - lambda(2);
+        let h = lambda(at) - lambda(at - 1);
         // Integral of exp(-x) * x² from 0 to h.
         let integral = 2.0 - (h * h + 2.0 * h + 2.0) * (-h).exp();
-        let a = sigma(3) / sigma(2);
-        let b = sigma(4) / sigma(3);
+        let a = sigma(at) / sigma(at - 1);
+        let b = sigma(at + 1) / sigma(at);
         for (i, &x) in clean.iter().enumerate() {
             let x = f64::from(x);
-            let expected = a * f64::from(phase(i)) + (1.0 - a) * x + (1.0 - sigma(3)) * integral;
+            let expected = a * f64::from(phase(i)) + (1.0 - a) * x + (1.0 - sigma(at)) * integral;
             // UniP predicts from the secant extrapolated to the next midpoint.
-            let midpoint = x - 0.5 * h * (lambda(4) - lambda(3));
+            let midpoint = x - 0.5 * h * (lambda(at + 1) - lambda(at));
             let predicted = b * expected + (1.0 - b) * midpoint;
             for (stage, actual, value) in [
                 ("corrector", corrected[i], expected),

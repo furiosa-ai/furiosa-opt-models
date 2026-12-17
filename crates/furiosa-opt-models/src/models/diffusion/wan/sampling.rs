@@ -1,4 +1,4 @@
-//! Wan 2.1's flow UniPC schedule and device operations.
+//! Wan's flow UniPC schedules and device operations.
 //!
 //! Latents, predictions and solver history use the compact chip-local patch
 //! layout of the denoiser readout.
@@ -10,13 +10,13 @@ use furiosa_opt_std::prelude::*;
 use std::io;
 
 pub use kernel::{Advance, Estimate, Scalars, coefficients};
-pub use schedule::{Step, validate_scheduler, wan21};
+pub use schedule::{Profile, Step, validate_scheduler, wan21};
 
 mod kernel;
 mod schedule;
 
-/// Number of denoising steps when the request omits the count.
-pub const DEFAULT_STEPS: usize = 50;
+/// Number of denoising steps when a Wan 2.1 request omits the count.
+pub const DEFAULT_STEPS: usize = Profile::Wan21.default_steps();
 
 /// A nonempty schedule that fits the timestep projection in one batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

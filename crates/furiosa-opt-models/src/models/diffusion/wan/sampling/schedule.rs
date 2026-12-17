@@ -7,7 +7,59 @@ use std::io;
 
 const TRAINING_COUNT: usize = 1000;
 const TRAINING_STEPS: f64 = TRAINING_COUNT as f64;
-const FLOW_SHIFT: f64 = 3.0;
+const SNAPSHOT_SHIFT: f64 = 3.0;
+
+/// Sampling policy for the checked Wan text-to-video checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Wan21,
+    Wan22,
+}
+
+impl Profile {
+    /// Denoising steps when the request omits the count.
+    pub const fn default_steps(self) -> usize {
+        match self {
+            Self::Wan21 => 50,
+            Self::Wan22 => 40,
+        }
+    }
+
+    /// Expected expert boundary in model_index.json, as a fraction of training steps.
+    pub const fn boundary_ratio(self) -> Option<f64> {
+        match self {
+            Self::Wan21 => None,
+            Self::Wan22 => Some(0.875),
+        }
+    }
+
+    /// Build one UniPC schedule spanning all experts.
+    pub fn schedule(self, count: Steps) -> Vec<Step> {
+        let count = count.count();
+        let (start, end, shift) = match self {
+            Self::Wan21 => (1.0, 1.0 / TRAINING_STEPS, SNAPSHOT_SHIFT),
+            // A14B at 832 × 480 overrides the stored shift. Its unshifted
+            // maximum is rounded to FP32 before the FP64 linspace to zero.
+            Self::Wan22 => {
+                let maximum = (1.0 - 1.0 / TRAINING_STEPS) as f32;
+                (f64::from(maximum), 0.0, 12.0)
+            }
+        };
+        let interval = (end - start) / count as f64;
+        let grid = (0..count).map(|i| {
+            let sigma = start + i as f64 * interval;
+            let shifted = shift * sigma / (1.0 + (shift - 1.0) * sigma);
+            // Diffusers adjusts the first sigma only when log(1 - sigma)
+            // would be singular or too close to it.
+            if i == 0 && (shifted - 1.0).abs() < 1e-6 {
+                shifted - 1e-6
+            } else {
+                shifted
+            }
+        });
+        unipc(self, grid)
+    }
+}
 
 #[derive(Deserialize)]
 struct Scheduler {
@@ -39,7 +91,8 @@ struct Scheduler {
 
 /// Coefficients and the raw training timestep of one UniPC update.
 pub struct Step {
-    pub(super) timestep: i64,
+    profile: Profile,
+    timestep: i64,
     pub(super) sigma: f32,
     pub(super) correct: Update,
     pub(super) predict: Update,
@@ -49,6 +102,21 @@ impl Step {
     /// Raw training timestep for both guidance branches.
     pub fn timestep(&self) -> i64 {
         self.timestep
+    }
+
+    /// Whether both guidance branches use the second transformer.
+    pub fn is_low_noise(&self) -> bool {
+        self.profile
+            .boundary_ratio()
+            .is_some_and(|ratio| (self.timestep as f64) < ratio * TRAINING_STEPS)
+    }
+
+    pub(super) fn guidance(&self) -> f32 {
+        match self.profile {
+            Profile::Wan21 => 5.0,
+            Profile::Wan22 if self.is_low_noise() => 3.0,
+            Profile::Wan22 => 4.0,
+        }
     }
 }
 
@@ -94,22 +162,25 @@ pub fn validate_scheduler(document: &serde_json::Value) -> io::Result<()> {
         disable_corrector,
         solver_p: Absent,
     } = config::parse(document)?;
-    config::compiled("flow_shift", flow_shift, FLOW_SHIFT)?;
+    config::compiled("flow_shift", flow_shift, SNAPSHOT_SHIFT)?;
     config::compiled("shift_terminal", shift_terminal.unwrap_or_default(), 0.)?;
     config::compiled("disable_corrector", disable_corrector, Vec::new())?;
     Ok(())
 }
 
-pub fn wan21(Steps(count): Steps) -> Vec<Step> {
-    // Diffusers shifts a float64 linspace before forming integer timesteps
-    // and narrowing the sigmas to FP32. Keep the original integer timesteps.
+/// Wan 2.1 T2V 14B schedule.
+pub fn wan21(count: Steps) -> Vec<Step> {
+    Profile::Wan21.schedule(count)
+}
+
+fn unipc(profile: Profile, grid: impl ExactSizeIterator<Item = f64>) -> Vec<Step> {
+    let count = grid.len();
     let mut timesteps = Vec::with_capacity(count);
     let mut sigmas = Vec::with_capacity(count);
     let mut lambda = Vec::with_capacity(count);
-    for i in 0..count {
-        let sigma = 1.0 + i as f64 * ((1.0 / TRAINING_STEPS - 1.0) / count as f64);
-        let shifted = FLOW_SHIFT * sigma / (1.0 + (FLOW_SHIFT - 1.0) * sigma);
-        let shifted = if i == 0 { shifted - 1e-6 } else { shifted };
+    for shifted in grid {
+        // Derive integer timesteps before narrowing sigmas to FP32. Distinct
+        // solver steps can share a training timestep on long A14B schedules.
         timesteps.push((shifted * TRAINING_STEPS) as i64);
         let sigma = shifted as f32;
         sigmas.push(sigma);
@@ -157,6 +228,7 @@ pub fn wan21(Steps(count): Steps) -> Vec<Step> {
             transition(&sigmas, &lambda, i, i + 1, earlier, 0.0)
         };
         steps.push(Step {
+            profile,
             timestep,
             sigma: sigmas[i],
             correct,
@@ -186,6 +258,40 @@ fn transition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wan22_follows_the_shifted_flow_grid() {
+        let profile = Profile::Wan22;
+        let steps = profile.schedule(Steps::try_from(profile.default_steps()).unwrap());
+        assert_eq!(steps.len(), 40);
+        // Diffusers flow UniPC with the native A14B endpoints and shift 12.
+        assert_eq!(steps[0].sigma, 0.999_916_6);
+        assert_eq!(
+            [0usize, 25, 26, 39].map(|i| steps[i].timestep()),
+            [999, 877, 865, 235]
+        );
+        assert_eq!(steps.iter().position(Step::is_low_noise), Some(26));
+
+        let long = profile.schedule(Steps::try_from(128).unwrap());
+        assert_eq!(long.len(), 128);
+        assert_eq!([long[0].timestep(), long[1].timestep()], [999, 999]);
+        assert!(long[0].sigma > long[1].sigma);
+    }
+
+    #[test]
+    fn guidance_switches_with_the_expert_below_the_boundary() {
+        for (profile, count, index, timestep, low, guidance) in [
+            (Profile::Wan21, 2, 1usize, 750, false, 5.0),
+            (Profile::Wan22, 27, 17, 875, false, 4.0),
+            (Profile::Wan22, 19, 12, 874, true, 3.0),
+        ] {
+            let steps = profile.schedule(Steps::try_from(count).unwrap());
+            let step = &steps[index];
+            assert_eq!(step.timestep(), timestep);
+            assert_eq!(step.is_low_noise(), low);
+            assert_eq!(step.guidance(), guidance);
+        }
+    }
 
     #[test]
     fn accepts_flow_unipc_and_rejects_incompatible_schedules() {
