@@ -8,36 +8,21 @@ from dataclasses import dataclass
 
 from ....ir import work
 from ....ir.mapping import At, Mapping, Shift, Stride, Symbol
-from ....ir.schedule import Branch, Each, Index, IndexEq, Run, ScheduleIr, Step
-from ....ir.schedule.layout import Tensor
+from ....ir.schedule import Branch, Each, Index, IndexEq, OpKind, Run, ScheduleIr, Step
+from ....ir.schedule.layout import DmTensor, Tensor, TrfTensor
 from ....machine import Machine
-from ...space import layout_space
 from ..model import AxisSwap
 from .delta import Storage, Transfer, TransferKind, TransferPlan, alternatives, derive_transfer
 from .plans import apply_splits, split_plans
-from .sequence import (
-    decode_loop,
-    flatten_sequence,
-    pack_sequence,
-    project_steps,
-    sequence_axes,
-)
+from .sequence import decode_loop, flatten_sequence, pack_sequence, project_steps, sequence_axes
 from .split import SplitSpec, split_axis
-from .swap import (
-    can_swap,
-    canonical_slot_pairs,
-    map_runs,
-    swap_once,
-    swap_pair,
-    swappable_pairs,
-)
+from .swap import can_swap, canonical_slot_pairs, map_runs, swap_once, swap_pair, swappable_pairs
 from .tensor_space import (
     ClusterSharding,
     TensorRealization,
     TrfOperand,
     contraction_realizations,
     realization_delta,
-    transfer_realizations,
 )
 
 __all__ = [
@@ -48,6 +33,7 @@ __all__ = [
     "from_schedule", "interchange", "interchange_plans", "map_runs", "op_realizations",
     "pack_sequence", "project_steps", "realization_delta", "sequence_axes", "split_axis",
     "split_plans", "swap_once", "swap_pair", "swappable_pairs", "to_schedule",
+    "transfer_realizations",
 ]  # fmt: skip
 
 SequenceMapping = Mapping
@@ -166,36 +152,96 @@ def apply_interchange(
     return schedule
 
 
-def op_realizations(
-    run: Run,
-    layouts: PyMapping[str, Tensor],
-    ext_list: tuple[dict[str, int], ...],
+def transfer_realizations(
+    run: Run, layouts: PyMapping[str, Tensor], ext_list: Sequence[PyMapping[str, int]],
     machine: Machine,
-    items: tuple[work.Item, ...],
-) -> tuple[tuple[TensorRealization, ...] | None, ...]:
-    """Enumerates contraction, transfer, or scatter realizations for one `Run` across shapes."""
+) -> tuple[tuple[TensorRealization, ...], ...]:  # fmt: skip
+    """Enumerates `Switch` vs `HbmMulticast` alternatives for plain or Scaled transfers."""
+    if len(run.operands) != 1 or not ext_list:
+        return ()
+    src_t, dst_t = layouts.get(run.operands[0].name), layouts.get(run.output)
+    if (
+        not isinstance(src_t, DmTensor) or not isinstance(dst_t, DmTensor | TrfTensor)
+        or src_t.scalar != dst_t.scalar
+    ):  # fmt: skip
+        return ()
+    src_sc = layouts.get(f"{src_t.name}_scales") or layouts.get(f"{src_t.name}_scale")
+    dst_sc = layouts.get(f"{dst_t.name}_scales") or layouts.get(f"{dst_t.name}_scale")
+    flit = machine.chip.cluster.pe.instruction_size
+
+    def alts_for(ext: PyMapping[str, int]) -> tuple[TransferPlan, ...]:
+        c_a = Transfer(src_t, dst_t, run.named).alternatives(ext, machine).items
+        if not (isinstance(src_sc, DmTensor) and isinstance(dst_sc, DmTensor | TrfTensor)):
+            return c_a
+        s_a = Transfer(src_sc, dst_sc, f"{run.named}_scale").alternatives(ext, machine).items
+        ok = all(
+            t.slice_size(ext) > 0 and t.slice_size(ext) % flit == 0
+            for t in (src_t, dst_t, src_sc, dst_sc)
+        )
+        out: list[TransferPlan] = []
+        c_sw = next((p for p in c_a if p.kind is TransferKind.SWITCH), None)
+        s_sw = next((p for p in s_a if p.kind is TransferKind.SWITCH), None)
+        if ok and c_sw is not None and s_sw is not None:
+            out.append(TransferPlan(TransferKind.SWITCH, c_sw.switch, (*c_sw.items, *s_sw.items)))
+        c_fb = next((p for p in c_a if p.kind is not TransferKind.SWITCH), None)
+        s_fb = next((p for p in s_a if p.kind is not TransferKind.SWITCH), None)
+        if c_fb is not None and s_fb is not None:
+            out.append(TransferPlan(c_fb.kind, c_fb.switch, (*c_fb.items, *s_fb.items)))
+        return tuple(out)
+
+    per = tuple(alts_for(ext) for ext in ext_list)
+    if (n_alt := min((len(r) for r in per), default=0)) < 2:
+        return ()
+    c_o, t_a = ClusterSharding.OUT_CLUSTER, TrfOperand.ACTIVATION
+    return tuple(
+        tuple(
+            TensorRealization(
+                c_o,
+                t_a,
+                dst_t,
+                dst_t.slice_size(ext) if isinstance(dst_t, TrfTensor) else 0,
+                (alts[k],),
+                True,
+            )
+            for alts, ext in zip(per, ext_list, strict=True)
+        )
+        for k in range(n_alt)
+    )
+
+
+def op_realizations(
+    run: Run, layouts: PyMapping[str, Tensor], ext_list: tuple[dict[str, int], ...],
+    machine: Machine, items: tuple[work.Item, ...],
+) -> tuple[tuple[TensorRealization, ...] | None, ...]:  # fmt: skip
+    """Enumerates contraction, transfer, compute-slice, HBM-layout, or scatter realizations."""
     has_dpe = any(isinstance(it, work.Dpe) for it in items)
     has_comp = has_dpe or any(isinstance(it, work.Ve | work.Te) for it in items)
     has_xfer = any(isinstance(it, work.Hbm | work.Switch | work.Sram) for it in items)
-    reals = (
-        contraction_realizations(run, layouts, ext_list, machine, has_dpe)
-        if has_dpe
-        else transfer_realizations(run, layouts, ext_list, machine)
-        if not has_comp
-        else ()
-    )
+    src_t = layouts.get(run.operands[0].name) if len(run.operands) == 1 else None
+    dst_t = layouts.get(run.output)
+    is_q = src_t is not None and dst_t is not None and src_t.scalar != dst_t.scalar
     if has_dpe:
-        return (None, *reals) if (reals and has_xfer) else (reals or (None,))
-    if not reals and not has_comp:
-        from ..coalesce import tile_load_realizations, tile_store_realizations
+        has_trf = any(isinstance(layouts.get(o.name), TrfTensor) for o in run.operands)
+        reals = contraction_realizations(run, layouts, ext_list, machine, has_dpe)
+        return (None, *reals) if (reals and (has_xfer or has_trf)) else (reals or (None,))
+    if (not has_comp or (run.op_kind is OpKind.TRANSFER and not is_q)) and (
+        x_reals := transfer_realizations(run, layouts, ext_list, machine)
+    ):
+        return x_reals
+    from ...space import layout_space
 
-        if coal := tile_store_realizations(
-            run, layouts, ext_list, machine
-        ) or tile_load_realizations(run, layouts, ext_list, machine):
-            return (None, *coal)
-        sp = layout_space.scatter_plans(run, layouts, ext_list, machine)
-        c_o, t_a = ClusterSharding.OUT_CLUSTER, TrfOperand.ACTIVATION
-        reals = tuple(
-            tuple(TensorRealization(c_o, t_a, t, 0, (p,), True) for t, p in r) for r in sp
-        )
+    if has_comp:
+        sf = layout_space.compute_slice_plans(run, layouts, ext_list, machine, items)
+        return (None, *sf) if sf else (None,)
+    from ..coalesce import tile_load_realizations, tile_store_realizations
+
+    coal = tile_store_realizations(run, layouts, ext_list, machine) or tile_load_realizations(
+        run, layouts, ext_list, machine
+    )
+    hbm_o = layout_space.hbm_layout_plans(run, layouts, ext_list, machine)
+    if coal or hbm_o:
+        return (None, *coal, *hbm_o)
+    sp = layout_space.scatter_plans(run, layouts, ext_list, machine)
+    c_o, t_a = ClusterSharding.OUT_CLUSTER, TrfOperand.ACTIVATION
+    reals = tuple(tuple(TensorRealization(c_o, t_a, t, 0, (p,), True) for t, p in r) for r in sp)
     return reals or (None,)

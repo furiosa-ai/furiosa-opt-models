@@ -12,7 +12,7 @@ from ...ir.schedule import layout as ly
 from ...ir.work import Engine, MemorySpace
 from ...machine import Machine
 from ...space import Space
-from . import dominance, ops, switch
+from . import dominance, ops, route_match, switch
 from .proof import Proof
 
 __all__ = ["Storage", "Transfer", "TransferKind", "TransferPlan", "alternatives", "derive_transfer"]
@@ -190,7 +190,11 @@ class Transfer:
             )
             return ops.pareto(ops.of((cs, hbm_mc())), dominance.plan)
 
-        if s_sl == d_sl:
+        if s_sl == d_sl or (
+            d_sp in (MemorySpace.TRF, MemorySpace.VRF)
+            and s_el == d_el
+            and route_match.local_slice_cover(s_sl, d_sl, sizes)
+        ):
             if self.storage is Storage.COPY and s_sp == d_sp:
                 cp = work.Sram(origin, total_b, act_pe, False, act_sl)
                 return ops.of((TransferPlan(TransferKind.DMA_COPY, None, (cp,)),))

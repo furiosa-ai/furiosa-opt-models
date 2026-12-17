@@ -165,7 +165,10 @@ def price_shape(
         or (mem is MemorySpace.HBM and ctx.has_dm and tm.tb > 0)
     )
     uses_sw = (False if rep else ctx.has_sw) or rc.uses_switch
-    uses_ve = False if rep else any(isinstance(it, work.Ve) for it in ctx.items)
+    uses_ve = (
+        any(isinstance(it, work.Ve) for tp in real.transfers for it in tp.items)
+        if rep and real is not None else any(isinstance(it, work.Ve) for it in ctx.items)
+    )  # fmt: skip
     uses_dpe = False if rep else ctx.has_dpe
     uncont = bus == MemoryContention.UNCONTENDED
     dm_p = (

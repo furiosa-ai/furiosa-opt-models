@@ -15,10 +15,13 @@ from ...machine import Interval, Machine, MemoryContention
 from ...space import Space
 from .proof import Funnel, Proof
 from .transfer import Transfer, TransferPlan
+from .translayout import compute_slice_plans, hbm_layout_plans
 
 __all__ = [
     "LayoutSpec",
     "TensorLayoutChoice",
+    "compute_slice_plans",
+    "hbm_layout_plans",
     "scatter_plans",
     "scored_slice_layouts",
     "slice_factor_space",

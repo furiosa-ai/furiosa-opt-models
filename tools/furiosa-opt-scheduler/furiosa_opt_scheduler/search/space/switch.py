@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from ...ir.mapping import Broadcast, Mapping, Padding, Pair
 from ...ir.schedule import layout as ly
 from ...machine import Machine
-from .route_match import factorized_inter_transpose
+from .route_match import factorized_route
 
 __all__ = ["SliceDelta", "configs"]
 
@@ -142,18 +142,23 @@ def configs(
         t0 = max(1, target_elem.allocated(sizes) // s0)
         cfg_it = ly.InterTranspose(slice1=dst_out_sz, slice0=s0, time0=t0)
         found.append((cfg_it, min(pes, max(2, dst_out_sz))))
-    elif (
-        fit := factorized_inter_transpose(
-            (source_slice, target_slice), (source_elem, target_elem), sizes, pes, cluster_slices
+    if (
+        not found
+        and (
+            fit := factorized_route(
+                (source_slice, target_slice), (source_elem, target_elem), sizes, pes, cluster_slices
+            )
         )
-    ) is not None:
+        is not None
+    ):
         found.append(fit)
 
     if (
         isinstance(target_slice, Broadcast)
         and pe_slices < target_slice.size <= cluster_slices
         and source_slice == Broadcast(size=1)
+        and not any(isinstance(cfg, ly.CustomBroadcast) for cfg, _ in found)
     ):
-        found.append((ly.CustomBroadcast(ring_size=target_slice.size), min(pes, target_slice.size)))
+        found.append((ly.CustomBroadcast(ring_size=target_slice.size), target_slice.size))
 
     return tuple(found)
