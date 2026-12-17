@@ -11,14 +11,16 @@ import pytest
 from pydantic import ValidationError
 
 from furiosa_opt_scheduler.ir import mapping, work
+from furiosa_opt_scheduler.ir.schedule import algebra as alg
 from furiosa_opt_scheduler.ir.schedule import ir as sc
 from furiosa_opt_scheduler.ir.schedule import method as mt
 from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.schedule import unquote as em
-from furiosa_opt_scheduler.ir.trace import TraceError, parse_trace
+from furiosa_opt_scheduler.ir.trace import TraceError, TraceKind, parse_trace
 from furiosa_opt_scheduler.ir.visa.ir import load_visa_ir
 from furiosa_opt_scheduler.machine import Machine
 from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.structures.interval import union_length
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_FILE = ROOT / "schema" / "schedule-ir.schema.json"
@@ -886,6 +888,7 @@ def test_zero_raise_in_ir_modules() -> None:
     """Canonical IR modules use `Result` exclusively and never execute `raise`."""
     pkg = ROOT / "furiosa_opt_scheduler"
     ir_files = (
+        pkg / "ir/schedule/algebra.py",
         pkg / "ir/schedule/tensors.py",
         pkg / "ir/schedule/values.py",
         pkg / "ir/schedule/ir.py",
@@ -901,3 +904,38 @@ def test_zero_raise_in_ir_modules() -> None:
             if isinstance(node, ast.Raise):
                 offenders.append(f"{path.relative_to(ROOT)}:{node.lineno}")
     assert not offenders, f"IR modules must use Result, not raise: {offenders}"
+
+
+def test_stmt_algebra_op_tags_and_trace_union() -> None:
+    """Generic `Stmt` algebra, `op_tag`/`parse_op_id`, `OpName`, and `TraceKind` invariants."""
+    ir = make_tiled_loop_ir()
+    ops = tuple(alg.iter_ops(ir.body))
+    assert [op.id for op in ops] == [sc.OpId(0), sc.OpId(1)]
+    assert ops[0].is_transfer and not ops[0].is_contract and ops[0].tag == "op:0"
+    assert ops[1].is_contract and not ops[1].is_transfer and ops[1].tag == "op:1"
+    assert sc.parse_op_id(sc.op_tag(sc.OpId(42))) == sc.OpId(42)
+    assert sc.parse_op_id("op:abc") is None
+    assert sc.extract_op_tag(("outer", "op:9", "op:3")) == "op:9"
+
+    count = alg.fold_stmts(ir.body, 0, lambda acc, _st: acc + 1)
+    assert count == 4
+
+    short = alg.rewrite_stmts_result(
+        ir.body,
+        lambda st: Err("stop") if isinstance(st, sc.Op) and st.id == sc.OpId(1) else Ok(None),
+    )
+    assert short == Err("stop")
+
+    assert union_length([(10, 30), (20, 40), (50, 60)]) == 40
+    tsv = "\n".join(
+        (
+            f"begin_cycle=0\tend_cycle=200\tdur=200\tkind={TraceKind.TASK}\tcluster=0",
+            "begin_cycle=0\tend_cycle=50\tdur=50\tkind=dma\tcluster=0\tscope=op:0",
+            "begin_cycle=100\tend_cycle=150\tdur=50\tkind=dma\tcluster=0\tscope=op:0",
+            f"begin_cycle=50\tend_cycle=200\tdur=150\tkind={TraceKind.SYNC}\tcluster=0\tscope=op:0",
+        )
+    )
+    tr_res = parse_trace(tsv, clock_hz=1.0e6)
+    assert isinstance(tr_res, Ok)
+    assert len(tr_res.value.windows) == 1
+    assert tr_res.value.windows[0].elapsed.microseconds == pytest.approx(100.0)

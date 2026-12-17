@@ -8,7 +8,16 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 
-from furiosa_opt_scheduler.cli import ExitCode, run_cli
+import pytest
+
+from furiosa_opt_scheduler.cli import (
+    AnalyzeReport,
+    CertifyReport,
+    CompareReport,
+    DiffReport,
+    ExitCode,
+    run_cli,
+)
 from furiosa_opt_scheduler.cost.events import Shape
 from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
@@ -534,9 +543,8 @@ def test_analyze_hierarchy_monotone_and_relax() -> None:
     assert bad_scale.error.kind is analyze.ViolationKind.MODEL_INVALID
 
 
-def test_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
+def test_cli_all_subcommands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """CLI `optimize`, `certify`, `analyze`, `compare`, and `diff` run end to end."""
-    del capsys
     sched, _ = make_tiled_block()
     sched_p = tmp_path / "sched.json"
     visa_p = tmp_path / "visa.json"
@@ -570,6 +578,7 @@ def test_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
         ]
     )
     assert rc_opt is ExitCode.OK
+    capsys.readouterr()
     rust_txt = rust_p.read_text(encoding="utf-8")
     assert "pub fn forward<S: Sequencer, I0>(" in rust_txt
     assert "use crate::demo::*;" in rust_txt
@@ -589,6 +598,8 @@ def test_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
         ]
     )
     assert rc_cert is ExitCode.OK
+    cert_rep = CertifyReport.model_validate_json(capsys.readouterr().out)
+    assert cert_rep.floor_ratio >= 0.0
 
     rc_an = run_cli(
         [
@@ -606,6 +617,8 @@ def test_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
         ]
     )
     assert rc_an is ExitCode.OK
+    an_rep = AnalyzeReport.model_validate_json(capsys.readouterr().out)
+    assert len(an_rep.stages) == 5 and an_rep.counterfactual is not None
 
     trace_tsv = (
         "kernel=forward\tkind=task\tdur=1000\tlost_hits=0\n"
@@ -628,9 +641,13 @@ def test_cli_all_subcommands(tmp_path: Path, capsys: object) -> None:
         ]
     )
     assert rc_cmp is ExitCode.OK
+    cmp_rep = CompareReport.model_validate_json(capsys.readouterr().out)
+    assert len(cmp_rep.ops) == 3
 
     rc_diff = run_cli(["diff", "--upper", str(sched_p), "--lower", str(visa_p)])
     assert rc_diff in (ExitCode.OK, ExitCode.DRIFT_DETECTED)
+    diff_rep = DiffReport.model_validate_json(capsys.readouterr().out)
+    assert isinstance(diff_rep.has_drift, bool)
 
     bad_cand = tmp_path / "bad_cand.json"
     bad_ir = sched.model_copy(update={"family": "test::tampered"})

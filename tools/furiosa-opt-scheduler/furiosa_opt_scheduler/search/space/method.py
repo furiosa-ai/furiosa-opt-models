@@ -32,7 +32,7 @@ def legal_methods(
         return pure_space(op.method)
     ow = visa.ops.get(op.id)
     items = layout.work if layout.work is not None else (ow.items if ow is not None else ())
-    has_dpe = op.op == "Contract" or any(isinstance(it, work.Dpe) for it in items)
+    has_dpe = op.is_contract or any(isinstance(it, work.Dpe) for it in items)
     if has_dpe:
         pinned: ExecMethod = (
             SwitchMethod(tu=ComputeUnit.MAIN, switch=op.method.switch)
@@ -44,7 +44,7 @@ def legal_methods(
     in_scaled = any(isinstance(vt, Scaled) for vt in layout.in_layouts.values())
     out_scaled = isinstance(layout.out_layout, Scaled)
     dual_ok = (
-        op.op == "Transfer"
+        op.is_transfer
         and not in_scaled
         and not out_scaled
         and isinstance(layout.out_layout, Dm | Trf)
@@ -74,6 +74,6 @@ def legal_methods(
         )
 
     return dedup_space(
-        filter_space(of_space(cands), valid, lambda m: f"op:{op.id}:illegal_method:{m.kind}"),
+        filter_space(of_space(cands), valid, lambda m: f"{op.tag}:illegal_method:{m.kind}"),
         lambda m: m.model_dump_json(),
     )

@@ -10,6 +10,7 @@ from pydantic import BeforeValidator, Field
 from ...result import Err, Ok, Result
 from ..schema import StrictModel
 from .values import (
+    OP_TAG_PREFIX,
     Arg,
     AxisParam,
     DeviceTensor,
@@ -27,6 +28,7 @@ from .values import (
     NonNegValId,
     Opaque,
     OpId,
+    OpName,
     Param,
     Scaled,
     Spm,
@@ -39,14 +41,18 @@ from .values import (
     ValueType,
     Violation,
     Vrf,
+    extract_op_tag,
+    op_tag,
+    parse_op_id,
     unwrap_tagged,
 )
 
 __all__ = [
-    "Arg", "AxisParam", "Branch", "Carry", "DeviceTensor", "Dm", "Dpe", "Empty", "End", "Fold",
-    "Hbm", "Idx", "IntParam", "Loop", "LoopIndex", "MappingParam", "Merge", "Op", "OpId", "Opaque",
-    "Param", "Scaled", "ScheduleIr", "Spm", "Start", "Stmt", "TensorParam", "Trf",
-    "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "Vrf", "export_schema",
+    "OP_TAG_PREFIX", "Arg", "AxisParam", "Branch", "Carry", "DeviceTensor", "Dm", "Dpe", "Empty",
+    "End", "Fold", "Hbm", "Idx", "IntParam", "Loop", "LoopIndex", "MappingParam", "Merge", "Op",
+    "OpId", "OpName", "Opaque", "Param", "Scaled", "ScheduleIr", "Spm", "Start", "Stmt",
+    "TensorParam", "Trf", "UnscaledTensor", "Val", "ValId", "ValueType", "Violation", "Vrf",
+    "export_schema", "extract_op_tag", "op_tag", "parse_op_id",
 ]  # fmt: skip
 
 
@@ -86,6 +92,18 @@ class Op(StrictModel):
     outs: tuple[NonNegValId, ...] = ()
     aliases: tuple[tuple[int, int], ...] = ()
     origin: NonNegOpId | None = None
+
+    @property
+    def is_transfer(self) -> bool:
+        return self.op == OpName.TRANSFER
+
+    @property
+    def is_contract(self) -> bool:
+        return self.op == OpName.CONTRACT
+
+    @property
+    def tag(self) -> str:
+        return op_tag(self.id)
 
 
 class Fold(StrictModel):
@@ -138,12 +156,13 @@ class ScheduleIr(StrictModel):
         defined: set[ValId] = set()
         seen_ops: set[OpId] = set()
 
-        def define(vid: ValId) -> Violation | None:
+        def define(vid: ValId, scope: set[ValId]) -> Violation | None:
             if vid not in self.values:
                 return Violation("ScheduleIr", f"undefined ValId {vid} not in values")
             if vid in defined:
                 return Violation("ScheduleIr", f"duplicate SSA definition of ValId {vid}")
             defined.add(vid)
+            scope.add(vid)
             return None
 
         def check_use(vid: ValId, scope: set[ValId]) -> Violation | None:
@@ -157,9 +176,8 @@ class ScheduleIr(StrictModel):
             for st in stmts:
                 match st:
                     case Empty(out=out):
-                        if (err := define(out)) is not None:
+                        if err := define(out, scope):
                             return err
-                        scope.add(out)
                     case Op(id=oid, args=args, outs=outs, aliases=aliases):
                         if oid in seen_ops:
                             return Violation("ScheduleIr", f"duplicate OpId {oid}")
@@ -168,64 +186,57 @@ class ScheduleIr(StrictModel):
                             if isinstance(arg, Val) and (err := check_use(arg.val, scope)):
                                 return err
                         seen_a, seen_o = set[int](), set[int]()
+                        tag = op_tag(oid)
                         for ai, oi in aliases:
                             if ai < 0 or ai >= len(args) or not isinstance(args[ai], Val):
-                                return Violation("ScheduleIr", f"op:{oid} invalid alias arg {ai}")
+                                return Violation("ScheduleIr", f"{tag} invalid alias arg {ai}")
                             if oi < 0 or oi >= len(outs):
-                                return Violation("ScheduleIr", f"op:{oid} invalid alias out {oi}")
+                                return Violation("ScheduleIr", f"{tag} invalid alias out {oi}")
                             if ai in seen_a or oi in seen_o:
-                                return Violation("ScheduleIr", f"op:{oid} duplicate alias")
+                                return Violation("ScheduleIr", f"{tag} duplicate alias")
                             seen_a.add(ai)
                             seen_o.add(oi)
                         for out in outs:
-                            if (err := define(out)) is not None:
+                            if err := define(out, scope):
                                 return err
-                            scope.add(out)
                     case Fold(carries=carries, body=body):
                         for c in carries:
-                            if (err := check_use(c.init, scope)) is not None:
+                            if err := check_use(c.init, scope):
                                 return err
                         inner = set(scope)
                         for c in carries:
-                            if (err := define(c.param)) is not None:
+                            if err := define(c.param, inner):
                                 return err
-                            inner.add(c.param)
-                        if (err := walk(body, inner)) is not None:
+                        if err := walk(body, inner):
                             return err
                         for c in carries:
-                            if (err := check_use(c.result, inner)) is not None:
+                            if err := (check_use(c.result, inner) or define(c.out, scope)):
                                 return err
-                            if (err := define(c.out)) is not None:
-                                return err
-                            scope.add(c.out)
                     case Branch(inputs=inps, merges=merges, then_body=tb, else_body=eb):
                         for v in inps:
-                            if (err := check_use(v, scope)) is not None:
+                            if err := check_use(v, scope):
                                 return err
                         t_sc, e_sc = set(scope), set(scope)
-                        if (err := walk(tb, t_sc)) is not None:
-                            return err
-                        if (err := walk(eb, e_sc)) is not None:
+                        if err := (walk(tb, t_sc) or walk(eb, e_sc)):
                             return err
                         for m in merges:
-                            if (err := check_use(m.then_val, t_sc)) is not None:
+                            err = (
+                                check_use(m.then_val, t_sc)
+                                or check_use(m.else_val, e_sc)
+                                or define(m.out, scope)
+                            )
+                            if err:
                                 return err
-                            if (err := check_use(m.else_val, e_sc)) is not None:
-                                return err
-                            if (err := define(m.out)) is not None:
-                                return err
-                            scope.add(m.out)
             return None
 
         root_scope: set[ValId] = set()
         for inp in self.inputs:
-            if (err := define(inp)) is not None:
+            if err := define(inp, root_scope):
                 return Err(err)
-            root_scope.add(inp)
-        if (err := walk(self.body, root_scope)) is not None:
+        if err := walk(self.body, root_scope):
             return Err(err)
         for out in self.outputs:
-            if (err := check_use(out, root_scope)) is not None:
+            if err := check_use(out, root_scope):
                 return Err(err)
         return Ok(self)
 

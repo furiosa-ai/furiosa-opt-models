@@ -7,6 +7,7 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
 
 from . import ir as sc
+from .algebra import iter_stmts
 from .unquote_types import InputTyping, op_type_args, pack_tuple
 from .values import render_value_type
 
@@ -47,29 +48,23 @@ class RustEmitter:
             if ax not in axes:
                 axes.append(ax)
 
-        def scan(stmts: tuple[sc.Stmt, ...]) -> None:
-            for st in stmts:
-                match st:
-                    case sc.Op(args=args):
-                        for a in args:
-                            if isinstance(a, sc.Idx) and isinstance(a.index, sc.Start | sc.End):
-                                note(a.index.axis)
-                    case sc.Fold(axis=ax, tile=tile, start=start, end=end, body=body):
-                        note(ax)
-                        if tile is not None and (ax, tile) not in tiled_pairs:
-                            tiled_pairs.append((ax, tile))
-                        for b in (start, end):
-                            if isinstance(b, sc.Start | sc.End):
-                                note(b.axis)
-                        scan(body)
-                    case sc.Branch(axis=ax, then_body=tb, else_body=eb):
-                        scan(tb)
-                        scan(eb)
-                        note(ax)
-                    case sc.Empty():
-                        pass
-
-        scan(schedule.body)
+        for st in iter_stmts(schedule.body):
+            match st:
+                case sc.Op(args=args):
+                    for a in args:
+                        if isinstance(a, sc.Idx) and isinstance(a.index, sc.Start | sc.End):
+                            note(a.index.axis)
+                case sc.Fold(axis=ax, tile=tile, start=start, end=end):
+                    note(ax)
+                    if tile is not None and (ax, tile) not in tiled_pairs:
+                        tiled_pairs.append((ax, tile))
+                    for b in (start, end):
+                        if isinstance(b, sc.Start | sc.End):
+                            note(b.axis)
+                case sc.Branch(axis=ax):
+                    note(ax)
+                case sc.Empty():
+                    pass
         axis_range = {a: a.lower() if a.lower().endswith("s") else f"{a.lower()}s" for a in axes}
         tiled_vars: dict[tuple[str, int], str] = {}
         axis_tile_var: dict[str, str] = {}

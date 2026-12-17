@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import MappingProxyType
 
 from ...cost.events import Shape
-from ...ir.schedule.ir import Op, Opaque, ScheduleIr, Val, ValId, ValueType
+from ...ir.schedule.ir import Dm, Op, Opaque, ScheduleIr, Val, ValId, ValueType
 from ...ir.schedule.method import DirectMethod, SwitchMethod, TdmaMethod
 from ...ir.visa.ir import VisaIr
 from ...machine import Machine
@@ -44,7 +44,7 @@ def tensor_choices(
 
     def identity_choices() -> tuple[LayoutChoice, ...]:
         if (
-            op.op == "Transfer"
+            op.is_transfer
             and isinstance(op.method, TdmaMethod | DirectMethod | SwitchMethod)
             and len(op.args) == 1
             and isinstance(op.args[0], Val)
@@ -73,8 +73,8 @@ def tensor_choices(
         if choice.elided or isinstance(choice.out_layout, Opaque):
             return True
         return not (
-            choice.out_layout.kind == "Dm" and choice.out_layout.per_chip_size(eff) > chip.dm
+            isinstance(choice.out_layout, Dm) and choice.out_layout.per_chip_size(eff) > chip.dm
         )
 
-    valid = filter_space(raw, fits_mem, lambda _c: f"op:{op.id}:dm_overflow")
+    valid = filter_space(raw, fits_mem, lambda _c: f"{op.tag}:dm_overflow")
     return dedup_space(valid, layout_key)

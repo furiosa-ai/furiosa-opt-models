@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ....machine import Machine
 from ....result import Err, Ok, Result
 from .. import ir as sc
+from ..algebra import iter_ops, rewrite_stmts
 from ..method import DirectMethod, ExecMethod, SwitchMethod, TdmaMethod
 from .clone import check_capacity
 from .common import collect_uses, next_op_id, subst_vals
@@ -118,9 +119,8 @@ def apply_tensor(
                     return Err(sc.Violation("InsertTransfer", f"unknown consumer OpId {cid}"))
                 c_path, c_idx, c_op = hit
                 if not any(isinstance(a, sc.Val) and a.val == prod for a in c_op.args):
-                    return Err(
-                        sc.Violation("InsertTransfer", f"op:{cid} does not read ValId {prod}")
-                    )
+                    msg = f"{sc.op_tag(cid)} does not read ValId {prod}"
+                    return Err(sc.Violation("InsertTransfer", msg))
                 in_same = p_path == c_path and p_idx < c_idx
                 in_outer = (
                     len(p_path) < len(c_path)
@@ -137,7 +137,7 @@ def apply_tensor(
             place_before_c = len(c_paths) == 1 and first_c_path != p_path
             xfer = sc.Op(
                 id=next_op_id(ir),
-                op="Transfer",
+                op=sc.OpName.TRANSFER,
                 params=(sc.TensorParam(tensor=dst),),
                 method=meth,
                 args=(sc.Val(val=prod),),
@@ -179,36 +179,20 @@ def apply_tensor(
             return Ok(ir.model_copy(update={"values": values, "body": rewrite_block(ir.body, ())}))
 
         case RemoveTransfer(op_id=oid):
-            found: list[sc.Op] = []
-
-            def find_op(stmts: tuple[sc.Stmt, ...]) -> None:
-                for st in stmts:
-                    match st:
-                        case sc.Op(id=cur_id) if cur_id == oid:
-                            found.append(st)
-                        case sc.Fold(body=body):
-                            find_op(body)
-                        case sc.Branch(then_body=tb, else_body=eb):
-                            find_op(tb)
-                            find_op(eb)
-                        case sc.Empty() | sc.Op():
-                            pass
-
-            find_op(ir.body)
-            if not found:
+            op = next((o for o in iter_ops(ir.body) if o.id == oid), None)
+            if op is None:
                 return Err(sc.Violation("RemoveTransfer", f"unknown OpId {oid}"))
-            op = found[0]
-            if op.op != "Transfer" or len(op.args) != 1 or not isinstance(op.args[0], sc.Val):
-                return Err(sc.Violation("RemoveTransfer", f"op:{oid} is not a 1-arg Transfer"))
+            if not op.is_transfer or len(op.args) != 1 or not isinstance(op.args[0], sc.Val):
+                return Err(sc.Violation("RemoveTransfer", f"{op.tag} is not a 1-arg Transfer"))
             if not isinstance(op.method, TdmaMethod | DirectMethod | SwitchMethod):
                 return Err(
                     sc.Violation(
                         "RemoveTransfer",
-                        f"op:{oid} collective method {op.method.kind!r} cannot be removed",
+                        f"{op.tag} collective method {op.method.kind!r} cannot be removed",
                     )
                 )
             if len(op.outs) != 1:
-                return Err(sc.Violation("RemoveTransfer", f"op:{oid} must have exactly 1 output"))
+                return Err(sc.Violation("RemoveTransfer", f"{op.tag} must have exactly 1 output"))
             src_val, out_val = op.args[0].val, op.outs[0]
             if ir.values[src_val] != ir.values[out_val]:
                 return Err(
@@ -217,25 +201,10 @@ def apply_tensor(
                     )
                 )
 
-            def drop_op(stmts: tuple[sc.Stmt, ...]) -> tuple[sc.Stmt, ...]:
-                out: list[sc.Stmt] = []
-                for st in stmts:
-                    match st:
-                        case sc.Op(id=cur_id) if cur_id == oid:
-                            continue
-                        case sc.Fold(body=body):
-                            out.append(st.model_copy(update={"body": drop_op(body)}))
-                        case sc.Branch(then_body=tb, else_body=eb):
-                            out.append(
-                                st.model_copy(
-                                    update={"then_body": drop_op(tb), "else_body": drop_op(eb)}
-                                )
-                            )
-                        case sc.Empty() | sc.Op():
-                            out.append(st)
-                return tuple(out)
-
-            rewired = subst_vals(drop_op(ir.body), {out_val: src_val})
+            dropped = rewrite_stmts(
+                ir.body, lambda st: () if isinstance(st, sc.Op) and st.id == oid else None
+            )
+            rewired = subst_vals(dropped, {out_val: src_val})
             new_outs = tuple(src_val if v == out_val else v for v in ir.outputs)
             live = collect_uses(rewired) | set(ir.inputs) | set(new_outs)
             values = {k: v for k, v in ir.values.items() if k != out_val or k in live}

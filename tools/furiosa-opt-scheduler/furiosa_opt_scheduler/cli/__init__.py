@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from . import app as app_mod
-from . import io
+from . import commands, io, schemas
 from .app import (
     CliResult,
     OptOutputs,
+    RefineCommands,
     RunOpts,
+    ScheduleCommands,
     analyze,
     app,
     certify,
@@ -19,12 +21,34 @@ from .app import (
     run_cli,
 )
 from .io import CliError, ExitCode, RunContext
+from .schemas import AnalyzeReport, CertifyReport, CompareReport, DiffReport
 
 __all__ = [
-    "CliError", "CliResult", "ExitCode", "OptOutputs", "RunContext", "RunOpts",
-    "analyze", "app", "app_mod", "certify", "compare", "diff", "io", "main",
-    "optimize", "run_cli",
-]  # fmt: skip
+    "AnalyzeReport",
+    "CertifyReport",
+    "CliError",
+    "CliResult",
+    "CompareReport",
+    "DiffReport",
+    "ExitCode",
+    "OptOutputs",
+    "RefineCommands",
+    "RunContext",
+    "RunOpts",
+    "ScheduleCommands",
+    "analyze",
+    "app",
+    "app_mod",
+    "certify",
+    "commands",
+    "compare",
+    "diff",
+    "io",
+    "main",
+    "optimize",
+    "run_cli",
+    "schemas",
+]
 
 
 def main(argv: Sequence[str] | None = None) -> ExitCode:

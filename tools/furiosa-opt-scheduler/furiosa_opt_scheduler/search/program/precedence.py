@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from ...ir.schedule.ir import Branch, Empty, Fold, Op, OpId, ScheduleIr, Stmt, Val, ValId
+from ...ir.schedule.algebra import iter_folds
+from ...ir.schedule.ir import Op, OpId, ScheduleIr, Val, ValId
 from .law import Coupling, CouplingKind, Precedence, ShiftScope
 from .model import Variables
 
@@ -16,25 +17,9 @@ def build_precedences(
     seq_v = vars_p.sequence
     edge_by_pair = {(int(e.producer), int(e.consumer)): int(e.id) for e in vars_p.tensor.edges}
     prod_of: dict[ValId, int] = {v: int(op.id) for op in ops for v in op.outs}
-    carry_in_map: dict[ValId, ValId] = {}
-    carry_out_map: dict[ValId, ValId] = {}
-    carry_back: list[tuple[int, int]] = []
-
-    def scan_carries(stmts: tuple[Stmt, ...]) -> None:
-        for st in stmts:
-            match st:
-                case Fold(carries=carries, body=body):
-                    for c in carries:
-                        carry_in_map[c.param] = c.init
-                        carry_out_map[c.out] = c.result
-                    scan_carries(body)
-                case Branch(then_body=tb, else_body=eb):
-                    scan_carries(tb)
-                    scan_carries(eb)
-                case Empty() | Op():
-                    pass
-
-    scan_carries(schedule.body)
+    folds = tuple(iter_folds(schedule.body))
+    carry_in_map: dict[ValId, ValId] = {c.param: c.init for f in folds for c in f.carries}
+    carry_out_map: dict[ValId, ValId] = {c.out: c.result for f in folds for c in f.carries}
 
     def resolve_prod(vid: ValId) -> int | None:
         cur, seen = vid, set[ValId]()
@@ -86,25 +71,12 @@ def build_precedences(
                     if prev_r != oid:
                         add_p(prev_r, oid, 0)
 
-    def collect_carry_back(stmts: tuple[Stmt, ...]) -> None:
-        for st in stmts:
-            match st:
-                case Fold(carries=carries, body=body):
-                    for c in carries:
-                        if (rp := resolve_prod(c.result)) is not None:
-                            for cons in readers.get(c.param, ()):
-                                carry_back.append((rp, cons))
-                    collect_carry_back(body)
-                case Branch(then_body=tb, else_body=eb):
-                    collect_carry_back(tb)
-                    collect_carry_back(eb)
-                case Empty() | Op():
-                    pass
-
-    collect_carry_back(schedule.body)
-    for src, dst in carry_back:
-        if (src, dst) not in seen_p:
-            add_p(src, dst, 1)
+    for f in folds:
+        for c in f.carries:
+            if (rp := resolve_prod(c.result)) is not None:
+                for cons in readers.get(c.param, ()):
+                    if (rp, cons) not in seen_p:
+                        add_p(rp, cons, 1)
     return tuple(seen_p.values())
 
 
@@ -113,28 +85,13 @@ def build_couplings(
 ) -> tuple[Coupling, ...]:
     """Emits `Coupling(HOIST_EQ)` for paired carry-init and carry-result hoistable ops."""
     prod_of: dict[ValId, OpId] = {v: op.id for op in ops for v in op.outs}
-    out: list[Coupling] = []
-
-    def walk(stmts: tuple[Stmt, ...]) -> None:
-        for st in stmts:
-            match st:
-                case Fold(carries=carries, body=body):
-                    for c in carries:
-                        p_in, p_res = prod_of.get(c.init), prod_of.get(c.result)
-                        if (
-                            p_in is not None
-                            and p_res is not None
-                            and p_in != p_res
-                            and p_in in hoistable
-                            and p_res in hoistable
-                        ):
-                            out.append(Coupling(int(p_in), int(p_res), CouplingKind.HOIST_EQ))
-                    walk(body)
-                case Branch(then_body=tb, else_body=eb):
-                    walk(tb)
-                    walk(eb)
-                case Empty() | Op():
-                    pass
-
-    walk(schedule.body)
-    return tuple(out)
+    return tuple(
+        Coupling(int(p_in), int(p_res), CouplingKind.HOIST_EQ)
+        for f in iter_folds(schedule.body)
+        for c in f.carries
+        if (p_in := prod_of.get(c.init)) is not None
+        and (p_res := prod_of.get(c.result)) is not None
+        and p_in != p_res
+        and p_in in hoistable
+        and p_res in hoistable
+    )

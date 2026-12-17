@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from ....result import Err, Ok, Result
 from .. import ir as sc
+from ..algebra import map_children, rewrite_stmts, rewrite_stmts_result
 from .common import collect_defs, collect_ops, collect_uses, rename_loop_var, subst_vals
 
 __all__ = ["Fuse", "Hoist", "Reorder", "apply_fuse", "apply_hoist", "apply_reorder"]
@@ -127,13 +128,7 @@ def apply_fuse(ir: sc.ScheduleIr, rule: Fuse) -> Result[sc.ScheduleIr, sc.Violat
                     out.append(fused)
                     i += 2
                     continue
-            match st:
-                case sc.Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case sc.Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case sc.Empty() | sc.Op():
-                    out.append(st)
+            out.append(map_children(st, walk))
             i += 1
         return tuple(out)
 
@@ -149,100 +144,76 @@ def apply_reorder(ir: sc.ScheduleIr, rule: Reorder) -> Result[sc.ScheduleIr, sc.
     """Permutes `Op` statements in `rule.scope`, refusing any SSA dependency inversion."""
     if len(set(rule.order)) != len(rule.order):
         return Err(sc.Violation("Reorder", "duplicate OpIds in order"))
-    done = [False]
+    done = False
 
     def permute_ops(stmts: tuple[sc.Stmt, ...]) -> tuple[sc.Stmt, ...] | None:
+        nonlocal done
         by_id = {st.id: st for st in stmts if isinstance(st, sc.Op)}
         if set(by_id) != set(rule.order) or len(by_id) != len(rule.order):
             return None
         it = iter(tuple(by_id[oid] for oid in rule.order))
-        done[0] = True
+        done = True
         return tuple(next(it) if isinstance(st, sc.Op) else st for st in stmts)
 
-    def walk(stmts: tuple[sc.Stmt, ...]) -> tuple[sc.Stmt, ...]:
-        if not rule.scope and not done[0] and (hit := permute_ops(stmts)) is not None:
-            return hit
-        out: list[sc.Stmt] = []
-        for st in stmts:
-            match st:
-                case sc.Fold(axis=ax, body=body):
-                    if (
-                        not done[0]
-                        and rule.scope
-                        and ax == rule.scope
-                        and (hit := permute_ops(body)) is not None
-                    ):
-                        out.append(st.model_copy(update={"body": hit}))
-                        continue
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case sc.Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case sc.Empty() | sc.Op():
-                    out.append(st)
-        return tuple(out)
+    def step(st: sc.Stmt) -> tuple[sc.Stmt, ...] | None:
+        if (
+            not done
+            and rule.scope
+            and isinstance(st, sc.Fold)
+            and st.axis == rule.scope
+            and (hit := permute_ops(st.body)) is not None
+        ):
+            return (st.model_copy(update={"body": hit}),)
+        return None
 
-    body = walk(ir.body)
-    if not done[0]:
+    body = (
+        hit
+        if not rule.scope and (hit := permute_ops(ir.body)) is not None
+        else rewrite_stmts(ir.body, step)
+    )
+    if not done:
         return Err(sc.Violation("Reorder", f"scope {rule.scope!r} did not match order"))
-    match ir.model_copy(update={"body": body}).check():
-        case Ok(valid):
-            return Ok(valid)
-        case Err(v):
-            return Err(sc.Violation("Reorder", v.reason))
+    return ir.model_copy(update={"body": body}).check().map_err(
+        lambda v: sc.Violation("Reorder", v.reason)
+    )
 
 
 def apply_hoist(ir: sc.ScheduleIr, rule: Hoist) -> Result[sc.ScheduleIr, sc.Violation]:
     """Hoists a loop-invariant `Op(id=op_id)` directly before its enclosing `Fold(axis)`."""
-    err, done = list[sc.Violation](), [False]
+    done = False
 
-    def walk(stmts: tuple[sc.Stmt, ...]) -> tuple[sc.Stmt, ...]:
-        out: list[sc.Stmt] = []
-        for st in stmts:
-            match st:
-                case sc.Fold(axis=ax, carries=carries, body=body) if (
-                    not done[0] and ax == rule.axis
-                ):
-                    hit_i = next(
-                        (
-                            i
-                            for i, x in enumerate(body)
-                            if isinstance(x, sc.Op) and x.id == rule.op_id
-                        ),
-                        None,
-                    )
-                    if hit_i is None:
-                        out.append(st.model_copy(update={"body": walk(body)}))
-                        continue
-                    target_op = body[hit_i]
-                    assert isinstance(target_op, sc.Op)
-                    rest = (*body[:hit_i], *body[hit_i + 1 :])
-                    loop_local = collect_defs(rest) | {c.param for c in carries}
-                    uses_idx = any(
-                        isinstance(a, sc.Idx)
-                        and isinstance(a.index, sc.Loop)
-                        and a.index.var == st.var
-                        for a in target_op.args
-                    )
-                    uses_local = any(
-                        isinstance(a, sc.Val) and a.val in loop_local for a in target_op.args
-                    )
-                    if uses_idx or uses_local:
-                        err.append(sc.Violation("Hoist", f"op:{rule.op_id} depends on loop {ax!r}"))
-                        out.append(st)
-                        continue
-                    done[0] = True
-                    out.extend((target_op, st.model_copy(update={"body": rest})))
-                case sc.Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case sc.Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case sc.Empty() | sc.Op():
-                    out.append(st)
-        return tuple(out)
+    def step(st: sc.Stmt) -> Result[tuple[sc.Stmt, ...] | None, sc.Violation]:
+        nonlocal done
+        if not done and isinstance(st, sc.Fold) and st.axis == rule.axis:
+            hit_i = next(
+                (i for i, x in enumerate(st.body) if isinstance(x, sc.Op) and x.id == rule.op_id),
+                None,
+            )
+            if hit_i is None:
+                return Ok(None)
+            target_op = st.body[hit_i]
+            assert isinstance(target_op, sc.Op)
+            rest = (*st.body[:hit_i], *st.body[hit_i + 1 :])
+            loop_local = collect_defs(rest) | {c.param for c in st.carries}
+            uses_idx = any(
+                isinstance(a, sc.Idx) and isinstance(a.index, sc.Loop) and a.index.var == st.var
+                for a in target_op.args
+            )
+            uses_local = any(
+                isinstance(a, sc.Val) and a.val in loop_local for a in target_op.args
+            )
+            if uses_idx or uses_local:
+                msg = f"{sc.op_tag(rule.op_id)} depends on loop {st.axis!r}"
+                return Err(sc.Violation("Hoist", msg))
+            done = True
+            return Ok((target_op, st.model_copy(update={"body": rest})))
+        return Ok(None)
 
-    body = walk(ir.body)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(sc.Violation("Hoist", f"op:{rule.op_id} not found in Fold {rule.axis!r}"))
-    return Ok(ir.model_copy(update={"body": body}))
+    match rewrite_stmts_result(ir.body, step):
+        case Err() as err:
+            return err
+        case Ok(body):
+            if not done:
+                msg = f"{sc.op_tag(rule.op_id)} not found in Fold {rule.axis!r}"
+                return Err(sc.Violation("Hoist", msg))
+            return Ok(ir.model_copy(update={"body": body}))

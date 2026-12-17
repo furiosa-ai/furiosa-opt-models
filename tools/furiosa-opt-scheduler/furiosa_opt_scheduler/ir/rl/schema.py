@@ -8,7 +8,7 @@ from typing import Annotated
 from pydantic import Field
 
 from ...result import Ok
-from ..schedule.values import OpId
+from ..schedule.values import OpId, extract_op_tag, parse_op_id
 from ..schema import InputModel
 from ..work import Allocation, Item, MemorySpace
 from .loops import NonNegInt, RawLoopInfo, StrictIntField, UnsupportedCommand
@@ -111,12 +111,12 @@ class RawRlCommand(InputModel):
         """Returns innermost `"op:{id}"` scope tag from `scopes` or `scope`, if present."""
         raw = (*reversed(self.scopes), *((self.scope,) if self.scope else ()))
         parts = (p for entry in raw for p in reversed(entry.split("/")))
-        return next((p for p in parts if p.startswith("op:") and p[3:].isdigit()), None)
+        return extract_op_tag(parts)
 
     def op_id(self) -> OpId | None:
         """Returns canonical `OpId` from innermost `"op:{id}"` scope tag, if present."""
         orig = self.scope_origin()
-        return OpId(int(orig[3:])) if orig is not None else None
+        return parse_op_id(orig) if orig is not None else None
 
     def project(self, chips: int) -> Item | UnsupportedCommand | None:
         """Projects typed `work` onto `work.Item`, failing closed when hardware work lacks it."""

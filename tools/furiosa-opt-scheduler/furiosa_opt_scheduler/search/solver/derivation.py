@@ -127,7 +127,7 @@ def lower_derivation(
         op = live_ops.get(oid)
         if (
             op is not None
-            and op.op == "Transfer"
+            and op.is_transfer
             and len(op.args) == 1
             and isinstance(op.args[0], sc.Val)
             and len(op.outs) == 1

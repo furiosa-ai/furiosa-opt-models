@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..ir.schedule.ir import OpId
+from ..ir.schedule.ir import OpId, op_tag
 from ..result import Err, Ok, Result, collect
 from ..structures.interval import DemandSpan, peak_load
 from .certificate import Violations
@@ -23,46 +23,46 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
     op_keys: dict[OpId, OpKey] = {}
     shifts: dict[int, int] = {}
     for oid in vars_p.op_ids:
-        oi = int(oid)
+        oi, tag = int(oid), op_tag(oid)
         fid = seq_v.fold_of.get(oid)
         if fid is not None:
             t_val = solution.sequence.tiles.get(fid)
             if t_val is None or t_val not in seq_v.folds.get(fid, ()):
-                return Err(Violations.one("Domain", f"op:{oi} tile {t_val!r} out of domain"))
+                return Err(Violations.one("Domain", f"{tag} tile {t_val!r} out of domain"))
         else:
             t_val = 0
         lu = solution.tensor.layouts.get(oi, -1)
         if lu < 0 or lu >= len(ten_v.layouts.get(oid, ())):
-            return Err(Violations.one("Domain", f"op:{oi} layout {lu} out of domain"))
+            return Err(Violations.one("Domain", f"{tag} layout {lu} out of domain"))
         mu = solution.method.methods.get(oi, -1)
         if mu < 0 or mu >= len(meth_v.methods.get(oid, ())):
-            return Err(Violations.one("Domain", f"op:{oi} method {mu} out of domain"))
+            return Err(Violations.one("Domain", f"{tag} method {mu} out of domain"))
         ho = solution.sequence.hoists.get(oi, False)
         if ho and oid not in seq_v.hoistable:
-            return Err(Violations.one("Domain", f"op:{oi} is not hoistable"))
+            return Err(Violations.one("Domain", f"{tag} is not hoistable"))
         sh = solution.sequence.shifts.get(oi, -1)
         smax = seq_v.shift_max.get(oid, 0)
         if sh < 0 or sh > smax:
-            return Err(Violations.one("Domain", f"op:{oi} shift {sh} outside [0, {smax}]"))
+            return Err(Violations.one("Domain", f"{tag} shift {sh} outside [0, {smax}]"))
         shifts[oi] = sh
         key: OpKey = (t_val, lu, mu, ho)
         if key not in params.op_costs.get(oid, {}):
-            return Err(Violations.one("Domain", f"op:{oi} key {key} absent from op_costs"))
+            return Err(Violations.one("Domain", f"{tag} key {key} absent from op_costs"))
         op_keys[oid] = key
 
     for s, tm in enumerate(solution.sequence.timings):
         if tm.shape != s or tm.period < 0:
             return Err(Violations.one("Timing", f"malformed timing at shape {s}"))
         for oid in vars_p.op_ids:
-            oi = int(oid)
+            oi, tag = int(oid), op_tag(oid)
             if oi not in tm.starts or oi not in tm.ends:
-                return Err(Violations.one("Timing", f"missing start/end for op:{oi} at shape {s}"))
+                return Err(Violations.one("Timing", f"missing start/end for {tag} at shape {s}"))
             st, en = tm.starts[oi], tm.ends[oi]
             if st < 0 or en < st or en > tm.period:
-                return Err(Violations.one("Timing", f"op:{oi} [{st},{en}] outside [0,{tm.period}]"))
+                return Err(Violations.one("Timing", f"{tag} [{st},{en}] outside [0,{tm.period}]"))
             exp_dur = params.op_costs[oid][op_keys[oid]][s].duration_ticks
             if en - st != exp_dur:
-                return Err(Violations.one("Duration", f"op:{oi} s{s} dur {en - st} != {exp_dur}"))
+                return Err(Violations.one("Duration", f"{tag} s{s} dur {en - st} != {exp_dur}"))
 
     edge_by_id = {int(e.id): e for e in ten_v.edges}
     inner_shift = seq_v.inner_shift
@@ -85,7 +85,8 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
                 if solution.sequence.hoists.get(lf, False) != solution.sequence.hoists.get(
                     rt, False
                 ):
-                    return Err(Violations.one("Coupling", f"hoist mismatch op:{lf} vs op:{rt}"))
+                    msg = f"hoist mismatch {op_tag(lf)} vs {op_tag(rt)}"
+                    return Err(Violations.one("Coupling", msg))
                 return Ok(None)
 
             case Precedence(producer=p, consumer=q, edge=eid, distance=dist, scope=scope):
@@ -99,9 +100,8 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
                     case ShiftScope.BOTH:
                         ds = shifts[p] - shifts[q]
                         if seq_v.shift_max.get(OpId(q), 0) > 0 and shifts[p] < shifts[q] - dist:
-                            return Err(
-                                Violations.one("Precedence", f"shift order op:{p} -> op:{q}")
-                            )
+                            msg = f"shift order {op_tag(p)} -> {op_tag(q)}"
+                            return Err(Violations.one("Precedence", msg))
                 ed = edge_by_id.get(eid) if eid is not None else None
                 for s in range(n_shapes):
                     tm = solution.sequence.timings[s]
@@ -109,7 +109,8 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
                     if tm.ends[p] - tm.starts[q] > rhs:
                         return Err(
                             Violations.one(
-                                "Precedence", f"op:{p}->{q} s{s} {tm.ends[p]}-{tm.starts[q]}>{rhs}"
+                                "Precedence",
+                                f"{op_tag(p)}->{q} s{s} {tm.ends[p]}-{tm.starts[q]}>{rhs}",
                             )
                         )
                     if ed is not None:

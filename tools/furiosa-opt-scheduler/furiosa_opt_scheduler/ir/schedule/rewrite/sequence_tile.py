@@ -7,11 +7,10 @@ from dataclasses import dataclass
 
 from ....machine import Machine
 from ....result import Err, Ok, Result
+from ..algebra import rewrite_stmts_ctx, rewrite_stmts_result
 from ..ir import (
     AxisParam,
-    Branch,
     Carry,
-    Empty,
     End,
     Fold,
     Hbm,
@@ -91,42 +90,32 @@ def apply_tile(
         low = fold.axis.lower()
         return next((c for c in cands if low in c.lower()), cands[0])
 
-    def walk(stmts: tuple[Stmt, ...], active: tuple[str, int] | None) -> tuple[Stmt, ...]:
-        out: list[Stmt] = []
-        for st in stmts:
-            match st:
-                case Fold(axis=ax, tile=old_t, carries=carries, body=body) if (
-                    ax == rule.axis and old_t is not None
-                ):
-                    idx, seen[0] = seen[0], seen[0] + 1
-                    if rule.index is None or idx == rule.index:
-                        vids = frozenset(
-                            collect_defs(body)
-                            | collect_uses(body)
-                            | {v for c in carries for v in (c.init, c.param, c.result, c.out)}
-                        )
-                        sym = resolve_sym(st, old_t, vids)
-                        hit.append((old_t, sym, vids))
-                        nb = walk(body, (sym, old_t))
-                        out.append(st.model_copy(update={"tile": rule.factor, "body": nb}))
-                    else:
-                        out.append(st.model_copy(update={"body": walk(body, active)}))
-                case Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body, active)}))
-                case Op(params=params) if active is not None:
-                    np = tuple(rescale_param(p, active[0], active[1], rule.factor) for p in params)
-                    out.append(st.model_copy(update={"params": np}))
-                case Branch(then_body=tb, else_body=eb):
-                    out.append(
-                        st.model_copy(
-                            update={"then_body": walk(tb, active), "else_body": walk(eb, active)}
-                        )
+    def tile_step(
+        st: Stmt, active: tuple[str, int] | None
+    ) -> tuple[tuple[Stmt, ...] | None, tuple[str, int] | None]:
+        match st:
+            case Fold(axis=ax, tile=old_t, carries=carries, body=body) if (
+                ax == rule.axis and old_t is not None
+            ):
+                idx, seen[0] = seen[0], seen[0] + 1
+                if rule.index is None or idx == rule.index:
+                    vids = frozenset(
+                        collect_defs(body)
+                        | collect_uses(body)
+                        | {v for c in carries for v in (c.init, c.param, c.result, c.out)}
                     )
-                case Empty() | Op():
-                    out.append(st)
-        return tuple(out)
+                    sym = resolve_sym(st, old_t, vids)
+                    hit.append((old_t, sym, vids))
+                    nb = rewrite_stmts_ctx(body, (sym, old_t), tile_step)
+                    return (st.model_copy(update={"tile": rule.factor, "body": nb}),), active
+            case Op(params=params) if active is not None:
+                np = tuple(rescale_param(p, active[0], active[1], rule.factor) for p in params)
+                return (st.model_copy(update={"params": np}),), active
+            case _:
+                pass
+        return None, active
 
-    body = walk(ir.body, None)
+    body = rewrite_stmts_ctx(ir.body, None, tile_step)
     if not hit:
         return Err(Violation("Tile", f"no tiled Fold for axis {rule.axis!r}"))
     old_t, sym, vids = hit[0]
@@ -148,66 +137,53 @@ def apply_split(ir: ScheduleIr, rule: Split) -> Result[ScheduleIr, Violation]:
     if rule.factor < 1:
         return Err(Violation("Split", f"non-positive split factor {rule.factor}"))
     pool = IdPool.of(ir)
-    err, done, seen = list[Violation](), [False], [0]
+    done, seen = False, 0
 
-    def walk(stmts: tuple[Stmt, ...]) -> tuple[Stmt, ...]:
-        out: list[Stmt] = []
-        for st in stmts:
-            match st:
-                case Fold(axis=ax, tile=cur_t, carries=carries, body=body) if (
-                    not done[0] and ax == rule.axis
-                ):
-                    idx, seen[0] = seen[0], seen[0] + 1
-                    if rule.index is not None and idx != rule.index:
-                        out.append(st.model_copy(update={"body": walk(body)}))
-                        continue
-                    if cur_t is None:
-                        done[0] = True
-                        out.append(st.model_copy(update={"tile": rule.factor}))
-                    elif rule.factor >= cur_t or cur_t % rule.factor != 0:
-                        err.append(Violation("Split", f"{rule.factor} does not divide {cur_t}"))
-                        out.append(st)
-                    else:
-                        in_ax = rule.inner_axis or f"{ax}Sub"
-                        subs: dict[ValId, ValId] = {}
-                        in_c, out_c = list[Carry](), list[Carry]()
-                        for c in carries:
-                            ip = pool.fresh_val(pool.values[c.param])
-                            io = pool.fresh_val(pool.values[c.out])
-                            subs[c.param] = ip
-                            in_c.append(
-                                Carry(
-                                    init=c.param,
-                                    param=ip,
-                                    result=subs.get(c.result, c.result),
-                                    out=io,
-                                )
-                            )
-                            out_c.append(Carry(init=c.init, param=c.param, result=io, out=c.out))
-                        inner = Fold(
-                            axis=in_ax,
-                            tile=rule.factor,
-                            start=Start(axis=in_ax),
-                            end=End(axis=in_ax),
-                            var=f"{st.var}_sub",
-                            carries=tuple(in_c),
-                            body=subst_vals(body, subs),
-                        )
-                        done[0] = True
-                        out.append(
-                            st.model_copy(update={"carries": tuple(out_c), "body": (inner,)})
-                        )
-                case Fold(body=body):
-                    out.append(st.model_copy(update={"body": walk(body)}))
-                case Branch(then_body=tb, else_body=eb):
-                    out.append(st.model_copy(update={"then_body": walk(tb), "else_body": walk(eb)}))
-                case Empty() | Op():
-                    out.append(st)
-        return tuple(out)
+    def split_step(st: Stmt) -> Result[tuple[Stmt, ...] | None, Violation]:
+        nonlocal done, seen
+        if not done and isinstance(st, Fold) and st.axis == rule.axis:
+            idx, seen = seen, seen + 1
+            if rule.index is not None and idx != rule.index:
+                return Ok(None)
+            cur_t = st.tile
+            if cur_t is None:
+                done = True
+                return Ok((st.model_copy(update={"tile": rule.factor}),))
+            if rule.factor >= cur_t or cur_t % rule.factor != 0:
+                return Err(Violation("Split", f"{rule.factor} does not divide {cur_t}"))
+            in_ax = rule.inner_axis or f"{st.axis}Sub"
+            subs: dict[ValId, ValId] = {}
+            in_c, out_c = list[Carry](), list[Carry]()
+            for c in st.carries:
+                ip = pool.fresh_val(pool.values[c.param])
+                io = pool.fresh_val(pool.values[c.out])
+                subs[c.param] = ip
+                in_c.append(
+                    Carry(
+                        init=c.param,
+                        param=ip,
+                        result=subs.get(c.result, c.result),
+                        out=io,
+                    )
+                )
+                out_c.append(Carry(init=c.init, param=c.param, result=io, out=c.out))
+            inner = Fold(
+                axis=in_ax,
+                tile=rule.factor,
+                start=Start(axis=in_ax),
+                end=End(axis=in_ax),
+                var=f"{st.var}_sub",
+                carries=tuple(in_c),
+                body=subst_vals(st.body, subs),
+            )
+            done = True
+            return Ok((st.model_copy(update={"carries": tuple(out_c), "body": (inner,)}),))
+        return Ok(None)
 
-    body = walk(ir.body)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(Violation("Split", f"no Fold for axis {rule.axis!r}"))
-    return Ok(ir.model_copy(update={"values": pool.values, "body": body}))
+    match rewrite_stmts_result(ir.body, split_step):
+        case Err() as err:
+            return err
+        case Ok(body):
+            if not done:
+                return Err(Violation("Split", f"no Fold for axis {rule.axis!r}"))
+            return Ok(ir.model_copy(update={"values": pool.values, "body": body}))
