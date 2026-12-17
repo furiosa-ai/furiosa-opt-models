@@ -96,7 +96,7 @@ def test_sglang_string_logit_bias_keys_reach_native_sampler_as_token_ids(
 
 
 def test_overlap_grammar_masks_follow_previous_result_acceptance(monkeypatch):
-    """The upstream delayed-sampling point refreshes masks after the preceding token advances FSM."""
+    """Delayed sampling refreshes masks after the preceding token advances the grammar FSM."""
     submission, device, token_buffer = object(), object(), object()
     grammar = SimpleNamespace(allowed=0)
     updates = []
@@ -163,7 +163,7 @@ def test_overlap_grammar_masks_follow_previous_result_acceptance(monkeypatch):
 
 @pytest.mark.parametrize("kept", [[], [(0, 0)]], ids=["empty-prefill", "sampled"])
 def test_sglang_empty_prefill_chunks_finish_without_waiting_for_sampled_output(monkeypatch, kept):
-    """The common submission drain bounds unobserved output memory while keeping useful rows async."""
+    """Drain unobserved outputs while keeping useful rows asynchronous."""
     from furiosa_opt_sglang.generation import sequence
 
     submission = object()
