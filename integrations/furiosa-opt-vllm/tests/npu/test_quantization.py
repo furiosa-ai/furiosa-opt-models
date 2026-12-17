@@ -14,13 +14,55 @@ from vllm import LLM, SamplingParams
 if TYPE_CHECKING:
     from collections.abc import Generator
 
+    import torch
     from transformers import PreTrainedModel
+
+    import furiosa_opt_engine as engine
 
 QUESTIONS: Final = (
     "What is the capital of France? Answer with only the city name.",
     "Name three primary colors.",
 )
 TOKENS: Final = 16
+
+
+def _capture_channel_key_values(
+    cache: engine.decoder.Cache, tokens: torch.Tensor, heads: int, width: int
+) -> None:
+    """Read the initialized K/V prefix; drop DMA aliases before the test drops its device."""
+    import os
+    import sys
+
+    import numpy as np
+    import torch
+
+    import furiosa_opt_engine as engine
+
+    if not os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS"):
+        return
+    try:
+        rows = tokens.shape[1]
+        stride = 2 * heads * width * 2
+        if any(pool.bytes != pool.block * stride for pool in cache.spec.pools):
+            raise ValueError("unexpected Qwen3 BF16 cache page layout")
+        layers = []
+        for layer in cache.layers:
+            visible = layer.slice(0, rows * stride)
+            host = engine.HostBuffer(len(visible))
+            visible.to_host(host).wait()
+            words = np.frombuffer(host, dtype="<u2").copy()
+            values = (words.astype(np.uint32) << 16).view(np.float32)
+            values = torch.from_numpy(values.reshape(rows, 2, heads, width))
+            layers.append((values[:, 0], values[:, 1]))
+        Reference.capture_key_values(
+            "channel-scaled:Qwen/Qwen3-0.6B",
+            "actual",
+            layers,
+            tokens[0].tolist(),
+            prefill=rows,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        print(f"NPU K/V diagnostics could not be saved: {error}", file=sys.stderr)
 
 
 @pytest.fixture(scope="module", params=["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"])
@@ -99,7 +141,10 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
         assert len(generated) > 0
         assert actual.outputs[0].logprobs is not None
         logits = Reference.cached_logits(
-            reference, [*tokens[0].tolist(), *generated], prefill=tokens.shape[1]
+            reference,
+            [*tokens[0].tolist(), *generated],
+            prefill=tokens.shape[1],
+            diagnostic_label=f"online-fp8:{reference.config.name_or_path}",
         )
         expected = logits[:-1].log_softmax(-1)
         measured = torch.tensor(
@@ -174,6 +219,9 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
         logits = decoder.logits([request], cache)
         shape, dtype = logits.shape, logits.dtype
         host_logits = logits.to_host().numpy()
+        _capture_channel_key_values(
+            cache, tokens, reference.config.num_key_value_heads, reference.config.head_dim
+        )
     finally:
         # A failed launch must release the chip before pytest retains its traceback frame.
         del logits, request, cache, decoder, device
@@ -181,7 +229,11 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     assert dtype == "bfloat16"
     assert str(host_logits.dtype) == "float32"
     actual = torch.from_numpy(host_logits)
-    expected = Reference.cached_logits(reference, tokens[0].tolist())
+    expected = Reference.cached_logits(
+        reference,
+        tokens[0].tolist(),
+        diagnostic_label="channel-scaled:Qwen/Qwen3-0.6B",
+    )
     # The engine transports the compiled vocabulary, whose unused token rows are masked.
     # vLLM reads only the checkpoint's vocabulary from those rows.
     assert actual.shape == (33, 152064)

@@ -183,7 +183,10 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
         assert actual.token_ids
         assert actual.logprobs is not None and len(actual.logprobs) == len(actual.token_ids)
         rows = Reference.cached_logits(
-            reference, [*prompt[0].tolist(), *actual.token_ids], prefill=prompt.shape[1]
+            reference,
+            [*prompt[0].tolist(), *actual.token_ids],
+            prefill=prompt.shape[1],
+            diagnostic_label=QWEN3_8B_FP8,
         )
         expected_rows = rows[:-1].softmax(-1)
         measured_values: list[torch.Tensor] = []

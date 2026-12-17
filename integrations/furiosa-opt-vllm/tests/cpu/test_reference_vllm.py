@@ -481,3 +481,79 @@ def test_logit_diagnostics_capture_full_rows_in_a_new_directory(
     assert metadata["actual_shape"] == [2, 3]
     assert metadata["generated_ids"] == [17, 19]
     assert metadata["actual_kind"] == "logits"
+
+
+def test_key_value_diagnostics_preserve_layer_and_position_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache evidence retains BF16 values and distinct layer, row, and K/V coordinates."""
+    import json
+
+    import numpy as np
+
+    directory = tmp_path / "new" / "diagnostics"
+    monkeypatch.setenv("FURIOSA_OPT_LOGIT_DIAGNOSTICS", str(directory))
+    keys = torch.arange(12).reshape(3, 2, 2).bfloat16()
+    values = -keys - 0.125
+    layers = [(keys, values), (keys + 16, values - 16)]
+
+    Reference.capture_key_values("channel-scaled", "actual", layers, [11, 12, 13], prefill=3)
+
+    files = list(directory.glob("kv-*.npz"))
+    assert len(files) == 1
+    with np.load(files[0]) as data:
+        assert data["input_ids"].tolist() == [11, 12, 13]
+        for index, (key, value) in enumerate(layers):
+            saved = data[f"layer_{index:02d}"]
+            assert saved.shape == (3, 2, 2, 2)
+            assert np.array_equal(saved[:, 0], key.float().numpy())
+            assert np.array_equal(saved[:, 1], value.float().numpy())
+    metadata = json.loads(files[0].with_suffix(".json").read_text())
+    assert metadata["role"] == "actual"
+    assert metadata["prefill"] == 3
+
+
+def test_cached_logits_diagnostics_reuse_the_existing_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capturing a prefill plus decode retains the final cache without another model call."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    class Step(NamedTuple):
+        logits: torch.Tensor
+        past_key_values: object
+
+    class Incremental:
+        def __init__(self) -> None:
+            self.calls: list[list[int]] = []
+
+        def __call__(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            past_key_values: object = None,
+            use_cache: bool = False,
+            logits_to_keep: int = 0,
+        ) -> Step:
+            del use_cache, logits_to_keep
+            self.calls.append(input_ids[0].tolist())
+            keys = input_ids[:, None, :, None].bfloat16()
+            if past_key_values is not None:
+                keys = torch.cat((getattr(past_key_values, "layers")[0].keys, keys), dim=2)
+            state = SimpleNamespace(layers=[SimpleNamespace(keys=keys, values=-keys)])
+            return Step(torch.tensor([[[keys.sum().item()]]]), state)
+
+    monkeypatch.setenv("FURIOSA_OPT_LOGIT_DIAGNOSTICS", str(tmp_path))
+    reference = Incremental()
+    actual = Reference.cached_logits(
+        reference, [1, 2, 3, 7], prefill=3, diagnostic_label="online-fp8"
+    )
+
+    assert reference.calls == [[1, 2, 3], [7]]
+    assert torch.equal(actual, torch.tensor([[6], [13]], dtype=torch.float32))
+    with np.load(next(tmp_path.glob("kv-*.npz"))) as data:
+        assert data["layer_00"].shape == (4, 2, 1, 1)
+        assert data["layer_00"][:, 0, 0, 0].tolist() == [1, 2, 3, 7]
+        assert data["layer_00"][:, 1, 0, 0].tolist() == [-1, -2, -3, -7]

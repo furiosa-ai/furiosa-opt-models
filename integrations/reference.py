@@ -492,8 +492,64 @@ class Reference:
             print(f"logit diagnostics could not be saved: {error}", file=sys.stderr)
 
     @staticmethod
+    def capture_key_values(
+        label: str,
+        role: str,
+        layers: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        input_ids: Sequence[int],
+        *,
+        prefill: int,
+    ) -> None:
+        """Save existing CPU K/V rows as [position, key/value, head, dimension]."""
+        directory = os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
+        if not directory or not layers:
+            return
+
+        import sys
+
+        import numpy as np
+
+        try:
+            arrays = {}
+            for index, (key, value) in enumerate(layers):
+                if key.device.type != "cpu" or value.device.type != "cpu":
+                    raise ValueError("only existing CPU K/V tensors are captured")
+                if key.shape != value.shape or key.ndim != 3 or key.shape[0] != len(input_ids):
+                    raise ValueError("K/V rows must match every recorded input position")
+                arrays[f"layer_{index:02d}"] = np.stack(
+                    (key.detach().float().numpy(), value.detach().float().numpy()), axis=1
+                )
+            identity = {
+                "label": label,
+                "role": role,
+                "input_ids": list(input_ids),
+                "prefill": prefill,
+            }
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+            destination = Path(directory)
+            destination.mkdir(parents=True, exist_ok=True)
+            stem = f"kv-{digest}-{os.getpid()}"
+            np.savez_compressed(
+                destination / f"{stem}.npz",
+                input_ids=np.asarray(input_ids, dtype=np.int64),
+                **arrays,
+            )
+            metadata = identity | {
+                "layout": "position,keyvalue,head,dimension",
+                "dtype": "float32",
+                "layer_shapes": {name: list(array.shape) for name, array in arrays.items()},
+            }
+            (destination / f"{stem}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            print(f"K/V diagnostics could not be saved: {error}", file=sys.stderr)
+
+    @staticmethod
     def cached_logits(
-        reference: CausalReference, input_ids: Sequence[int], *, prefill: int = 1
+        reference: CausalReference,
+        input_ids: Sequence[int],
+        *,
+        prefill: int = 1,
+        diagnostic_label: str | None = None,
     ) -> torch.Tensor:
         """Score the complete prefill once, then each continuation token with its KV cache.
 
@@ -518,6 +574,21 @@ class Reference:
                 )
                 rows.append(step.logits[0, -1].float())
                 state = step.past_key_values
+        if diagnostic_label is not None and os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS"):
+            import sys
+
+            try:
+                layers = [
+                    (layer.keys[0].transpose(0, 1), layer.values[0].transpose(0, 1))
+                    for layer in getattr(state, "layers", ())
+                    if isinstance(getattr(layer, "keys", None), torch.Tensor)
+                    and isinstance(getattr(layer, "values", None), torch.Tensor)
+                ]
+                Reference.capture_key_values(
+                    diagnostic_label, "expected", layers, input_ids, prefill=prefill
+                )
+            except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as error:
+                print(f"reference K/V diagnostics could not be saved: {error}", file=sys.stderr)
         return torch.stack(rows)
 
     @classmethod
