@@ -103,7 +103,7 @@ def compact_and_extract(
     dual = max(0.0, raw_lb / scale) if math.isfinite(raw_lb) else 0.0
     primal = z_val / scale
     cur = first
-    step_b = min(0.5, max(0.05, budget * 0.1))
+    step_b = min(2.0, max(0.1, budget * 0.15))
 
     def seed_cur(sol: cp_model.CpSolver) -> None:
         model.clear_hints()
