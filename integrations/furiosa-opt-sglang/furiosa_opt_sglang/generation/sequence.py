@@ -46,6 +46,8 @@ def forward(
     pool = runner.req_to_token_pool
     if pool is None:
         raise RuntimeError("cache initialization must precede scheduled generation")
+    # Retire completed outputs before allocating another full model output backing.
+    runner.retain_many([])
     calls = list(
         paged(model, model.core, pool, batch, snapshot, keep_all_rows=keep_all_rows, feed=feed)
     )

@@ -157,10 +157,13 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
         assert output is not None, "a reference prefix holds a token"
         tokens: list[int] = []
         for offset in range(3):
-            tokens.append(int(output.to_host().numpy()[0]))
+            row = output.to_host().numpy()[0]
+            token = int(row.argmax()) if model.output == engine.decoder.Output.LOGITS else int(row)
+            tokens.append(token)
             if offset < 2:
+                operand = engine.HostTensor((token,), dtype="int32").to_hbm(standalone.device)
                 output = model.forward(
-                    [engine.decoder.Request([blocks], len(prefix) + offset, output)], cache
+                    [engine.decoder.Request([blocks], len(prefix) + offset, operand)], cache
                 )
         return tokens
 

@@ -82,6 +82,8 @@ def forward(
             )
         )
     adapters = runner.adapters.slots if runner.adapters is not None else None
+    # Free completed output owners before this call allocates its next output backing.
+    runner.retain_many([])
     outputs = entry(
         token_sources=token_sources,
         scheduled_rows=scheduled_rows,

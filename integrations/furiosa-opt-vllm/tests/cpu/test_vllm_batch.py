@@ -102,6 +102,11 @@ def test_paged_drains_empty_outputs_before_next_prefill(monkeypatch, final):
     )
     rows = [Row("a", position, final and position == 2) for position in range(3)]
     feed = paged.Feed([1, 2, 3], {}, False, {}, 8)
-    assert paged.forward(runner, lambda **kwargs: outputs, rows, feed) is outputs
-    assert retained == [[unused, last], []]
+
+    def entry(**kwargs):
+        assert retained == [[]], "completed owners must retire before allocating new outputs"
+        return outputs
+
+    assert paged.forward(runner, entry, rows, feed) is outputs
+    assert retained == [[], [unused, last], []]
     assert waited == ([[unused]] if final else [[unused, last]])

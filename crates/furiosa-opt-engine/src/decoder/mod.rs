@@ -475,10 +475,41 @@ async fn submit_chunk<D: Decoder>(
         }
     };
     match result {
-        Ok(submission) => Ok(submission),
+        Ok(submission) => release_empty_output(device, submission).await,
         Err((error, Some(completion))) => Err(drain_completion_after(error, completion).await),
         Err((error, None)) => Err(error),
     }
+}
+
+/// Finish an unobserved chunk before another chunk can retain its full-size output allocation.
+/// A zero-length view still owns the launch's backing allocation; replace it with empty storage
+/// only after completion. Useful output rows retain their asynchronous completion contract.
+async fn release_empty_output(
+    device: &mut Device,
+    submission: Submission<HbmTensor>,
+) -> io::Result<Submission<HbmTensor>> {
+    if submission.output.shape.first() != Some(&0) {
+        return Ok(submission);
+    }
+    let Submission {
+        output: HbmTensor {
+            buffer,
+            shape,
+            dtype,
+        },
+        completion,
+    } = submission;
+    completion.ended().await.map_err(io::Error::other)?;
+    drop(buffer);
+    let buffer = HbmBuffer::alloc(device, 0).map_err(io::Error::other)?;
+    Ok(Submission::new(
+        HbmTensor {
+            buffer,
+            shape,
+            dtype,
+        },
+        completion,
+    ))
 }
 
 /// Drain work accepted before a later output conversion failed, preserving both failures.
@@ -574,7 +605,7 @@ impl<D: Decoder> Served for Instance<D> {
                 .call_tracked(device, &mut layers, batch, self.tiling)
                 .await?;
             match into_hbm_submission(submission) {
-                Ok(submission) => Ok(submission),
+                Ok(submission) => release_empty_output(device, submission).await,
                 Err((error, completion)) => Err(drain_completion_after(error, completion).await),
             }
         })

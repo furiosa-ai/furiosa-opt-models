@@ -173,7 +173,12 @@ def test_sglang_empty_prefill_chunks_finish_without_waiting_for_sampled_output(m
         req_to_token_pool=object(),
         retain_many=lambda submissions: retained.append(list(submissions)),
     )
-    monkeypatch.setattr(sequence, "paged", lambda *_args, **_kwargs: [(kept, submission)])
+
+    def paged(*_args, **_kwargs):
+        assert retained == [[]], "completed owners must retire before allocating new outputs"
+        return [(kept, submission)]
+
+    monkeypatch.setattr(sequence, "paged", paged)
     monkeypatch.setattr(
         engine.decoder, "wait_submissions", lambda submissions: waited.append(list(submissions))
     )
@@ -181,4 +186,4 @@ def test_sglang_empty_prefill_chunks_finish_without_waiting_for_sampled_output(m
         (kept, submission)
     ]
     assert waited == ([] if kept else [[submission]])
-    assert retained == ([[submission]] if kept else [[submission], []])
+    assert retained == ([[], [submission]] if kept else [[], [submission], []])
