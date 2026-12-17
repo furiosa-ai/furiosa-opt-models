@@ -502,23 +502,20 @@ $$
 
 `search/certify.py` is the sole trusted computing base (**TCB**) [[Pnueli et al. 1998](#references), [McConnell et al. 2011](#references)].
 
-- It works with `search/cover.py` and `search/realize/`.
-- It never imports `ortools` or `optimization.csp`.
+- It works with `search/cover.py` and `search/proof.py`, replaying typed `Derivation` sequences forward through `ir/schedule/rewrite.py` (`rw.replay`).
+- It never imports `search/solver`, `ortools`, or `optimization.csp`.
 - It checks two things:
     - **Modeled assignment legality:** all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint `Envelope` covers.
-    - **Realization equivalence** (`check_realization`): exact per-regime ops, compute units, bidirectional tiled `Each` axes, and pipeline `Shift` offsets.
-- It issues a `Certified` witness, consumed by `unquote(certified)`.
+    - **Forward proof replay and realization equivalence** (`search/proof.py::check_realization`): replays `RegimeProof.derivation` forward from the source Schedule IR (`rw.replay(source, derivation) == emitted`) and verifies each rewrite's local side condition, assignment choices, and SSA scope.
+- It issues a `Certified` witness, consumed by `unquote_ssa(to_ssa(certified.schedule, source))` (and `unquote(certified.schedule)` for legacy inputs).
 
-**Forward proof-carrying `Certify` target.**
+**Forward proof-carrying `Certify` pipeline.**
 
-- Today, the TCB rebuilds realization obligations by inspecting the synthesized Schedule IR AST in `search/realize/*.py`.
-- The target replaces that reverse-engineering pass with forward proof replay.
-- `Schedule` emits `Certificate = (rewrites, timing)`:
-    - `rewrites` is an explicit sequence of typed 5-axis rewrites.
-    - `timing` holds the CP-SAT timing witnesses.
-- `Certify` replays `rewrites` forward from the quoted source Schedule IR.
-- It checks each rewrite's local side condition and the resulting `Law`s.
-- It then derives the `Certified` schedule directly, before `Unquote`.
+- `Schedule` emits `Certificate = (regimes, dual_lower, primal_upper, cover_complete)` where each `RegimeProof` carries:
+    - `derivation`: an explicit sequence of typed 5-axis `Rewrite` steps (`ir/schedule/rewrite.py`).
+    - `assignment`: the CP-SAT choice, shift, and per-shape timing witnesses.
+- `search/certify.py` and `search/proof.py` replay `derivation` forward from the quoted source Schedule IR via `rw.replay`.
+- Every rewrite's local side condition, the resulting `Law`s, and SSA scope are checked independently before issuing `Certified` for `Unquote`.
 
 Checks in `certify` and `analyze`:
 
@@ -532,7 +529,7 @@ $$
 
 | Guarantee | Owner | Certified by | Boundary |
 | --- | --- | --- | --- |
-| Modeled assignment legality and realization equivalence | `certify`, `cover`, `realize` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, 5-axis transforms, disjoint `Envelope` cover, and realization equivalence (`check_realization`). Compiler lowering correctness beyond the modeled IR stays with the Stage 2 to 4 diffs. |
+| Modeled assignment legality and realization equivalence | `certify`, `cover`, `proof` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, 5-axis transforms, disjoint `Envelope` cover, and forward derivation replay (`search/proof.py::check_realization` via `rw.replay`). Compiler lowering correctness beyond the modeled IR stays with the Stage 2 to 4 diffs. |
 | Floor consistency | `certify`, `analyze` | Independent TCB | Floor and gap checks (display above) |
 | Floor soundness | `floor` | Physics derivation | Realized vISA floor (`FloorScope.REALIZED`) with item-level dual-context bound and $\alpha = 0$. Sound if and only if the modeled peaks bound silicon. |
 | Solver optimality | `csp`, `partition` | Solver dual check | Dual bounds come from CP-SAT. Any `Unknown` topology demotes `Optimal` to `Bounded`. |
@@ -594,7 +591,7 @@ Soundness and completeness are enforced as **six proof axioms**. They run across
 5. **Bijection and realization equivalence.** Host tests check:
     - lossless `ScheduleMapping` round-trips,
     - `verify_cover` guard and regime dispatch,
-    - `check_realization` (ops, units, tiles, shifts, loop domains, and guard and arm context),
+    - `search/proof.py::check_realization` (forward `rw.replay` derivation equality, assignment choices, units, tiles, shifts, and loop/branch context),
     - `ScopeChecker`,
     - fail-closed `order_bundles` start-order lowering,
     - `SwitchConfig` parity against Rust `route.rs`, and

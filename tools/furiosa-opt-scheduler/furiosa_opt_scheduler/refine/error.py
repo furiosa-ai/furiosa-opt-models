@@ -9,6 +9,8 @@ from enum import StrEnum
 
 from ..cost import Shape, Span, Timeline
 from ..ir.rl import RlIr
+from ..ir.schedule import ScheduleIr
+from ..ir.visa import VisaIr
 from ..machine import Duration, Interval
 from ..result import Err, Ok, Result, collect
 from .measure import Measurement, Refutation, WindowSample
@@ -92,7 +94,7 @@ def suboptimality(
 
 def refute(
     measured: Measurement,
-    predicted: Timeline[RlIr],
+    predicted: Timeline[ScheduleIr] | Timeline[VisaIr] | Timeline[RlIr],
     *,
     trips: int = 1,
 ) -> Result[Measurement, tuple[Refutation, ...]]:

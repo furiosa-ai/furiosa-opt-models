@@ -14,28 +14,37 @@ from ..result import Err, Ok
 from . import inputs, refiner, scheduler
 from .inputs import (
     AnalysisOutcome,
+    CertifiedOutcome,
     CliError,
     CliOutput,
     ExitCode,
+    LoadedSchedule,
+    RefineOutcome,
     RenderedSchedule,
     serialize_json,
 )
-from .refiner import classify, diff, fit
-from .scheduler import analyze, solve
+from .refiner import classify, diff, fit, refine
+from .scheduler import analyze, certify, optimize, solve
 
 __all__ = [
     "AnalysisOutcome",
+    "CertifiedOutcome",
     "CliError",
     "CliOutput",
     "ExitCode",
+    "LoadedSchedule",
+    "RefineOutcome",
     "RenderedSchedule",
     "analyze",
+    "certify",
     "classify",
     "cli",
     "diff",
     "fit",
     "inputs",
     "main",
+    "optimize",
+    "refine",
     "refiner",
     "scheduler",
     "solve",
@@ -70,7 +79,13 @@ def main(argv: Sequence[str] | None = None) -> ExitCode:
             if fit_res.rejected_reasons:
                 return ExitCode.INPUT_ERROR
             return ExitCode.OK if fit_res.explained else ExitCode.DRIFT_DETECTED
-        case Ok((AnalysisOutcome() | Verdict()) as payload):
+        case Ok(RefineOutcome() as ref_res):
+            sys.stdout.write(serialize_json(ref_res))
+            if ref_res.fit.rejected_reasons:
+                return ExitCode.INPUT_ERROR
+            has_gap = ref_res.diff.has_drift or not ref_res.fit.explained
+            return ExitCode.DRIFT_DETECTED if has_gap else ExitCode.OK
+        case Ok((AnalysisOutcome() | CertifiedOutcome() | Verdict()) as payload):
             sys.stdout.write(serialize_json(payload))
             return ExitCode.OK
         case Err(CliError() as err):

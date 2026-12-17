@@ -97,6 +97,8 @@ class RawRlCommand(InputModel):
     kind: RlKindField = ""
     name: str = ""
     path: str = ""
+    scope: str | None = None
+    scopes: tuple[str, ...] = ()
     begin: int = 0
     end: int = 0
     inputs: tuple[int, ...] = ()
@@ -104,9 +106,15 @@ class RawRlCommand(InputModel):
     work: RawWork | None = None
     loop_info: RawLoopInfo | None = None
 
+    def scope_origin(self) -> str | None:
+        """Returns innermost `"op:{id}"` scope tag from `scopes` or `scope`, if present."""
+        raw = (*reversed(self.scopes), *((self.scope,) if self.scope else ()))
+        parts = (p for entry in raw for p in reversed(entry.split("/")))
+        return next((p for p in parts if p.startswith("op:") and p[3:].isdigit()), None)
+
     def project(self, chips: int) -> Item | UnsupportedCommand | None:
         """Projects typed `work` onto `work.Item`, failing closed when hardware work lacks it."""
-        origin = self.name or self.path
+        origin = self.scope_origin() or self.name or self.path
         cycles = max(0, self.end - self.begin)
         if self.work is not None:
             res = self.work.project(origin, chips)

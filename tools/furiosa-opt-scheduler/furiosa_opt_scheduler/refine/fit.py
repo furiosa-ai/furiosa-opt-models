@@ -9,7 +9,7 @@ from enum import StrEnum
 from .. import cost
 from ..cost import Timeline
 from ..ir.rl import RlIr
-from ..ir.schedule import ScheduleIr
+from ..ir.schedule import ScheduleIr, SsaSchedule, to_schedule_ir
 from ..ir.visa import VisaIr
 from ..machine import Duration, Interval, Machine
 from ..optimization import minimize_box
@@ -47,7 +47,7 @@ class Classification(StrEnum):
 class EditComparison:
     """Pairs an edited schedule and its lowered VISA with edited and baseline measurements."""
 
-    edited: ScheduleIr
+    edited: ScheduleIr | SsaSchedule
     edited_visa: VisaIr
     edited_measurement: Measurement
     base_measurement: Measurement
@@ -152,9 +152,12 @@ def classify(
     """Classifies a faster manually edited schedule into an exhaustive verdict."""
     edited_m = comparison.edited_measurement
     base_m = comparison.base_measurement
-    timeline = cost.estimate(
-        comparison.edited, edited_m.shape, machine, visa=comparison.edited_visa
+    edited_ir = (
+        to_schedule_ir(comparison.edited)
+        if isinstance(comparison.edited, SsaSchedule)
+        else comparison.edited
     )
+    timeline = cost.estimate(edited_ir, edited_m.shape, machine, visa=comparison.edited_visa)
     speedup = base_m.device.microseconds - edited_m.device.microseconds
     noise_band = (base_m.noise + edited_m.noise).microseconds
     if speedup <= noise_band:

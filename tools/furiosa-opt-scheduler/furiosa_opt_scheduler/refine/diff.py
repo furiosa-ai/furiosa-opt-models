@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from ..ir import work
 from ..ir.rl import RlIr
-from ..ir.schedule import Dma, Each, Run, ScheduleIr, Step
+from ..ir.schedule import Each, Run, ScheduleIr, SsaSchedule, Step, to_schedule_ir
 from ..ir.schedule import method as sm
 from ..ir.visa import VisaIr
 from ..machine import Compiler, Machine
@@ -83,13 +83,15 @@ class StructuralDiff:
 
 
 def diff(
-    upper: ScheduleIr | VisaIr,
+    upper: ScheduleIr | SsaSchedule | VisaIr,
     lower: VisaIr | RlIr,
     machine: Machine,
     *,
     compiler: Compiler | None = None,
 ) -> StructuralDiff:
     """Finds extra HBM spills, non-dependent barriers, transfer downgrades, and PE code overflow."""
+    if isinstance(upper, SsaSchedule):
+        upper = to_schedule_ir(upper)
     if isinstance(lower, RlIr) and isinstance(checked := lower.require_complete(), Err):
         sample = "; ".join(checked.error[:3])
         raise ValueError(
@@ -138,9 +140,9 @@ def diff(
         for run in collect_runs(upper.body):
             match run.method:
                 case sm.TdmaMethod() | sm.HbmMulticastMethod() | sm.ClusterSwapMethod():
-                    sched_engines[run.named].add(str(Dma.TENSOR))
+                    sched_engines[run.named].add(work.Engine.TDMA)
                 case sm.PdmaMethod():
-                    sched_engines[run.named].add(str(Dma.PCIE))
+                    sched_engines[run.named].add(work.Engine.PDMA)
                 case sm.DirectMethod() | sm.SwitchMethod():
                     pass
             edges_list.extend(

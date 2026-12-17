@@ -12,21 +12,20 @@ from typing import Annotated, TypeVar
 from cyclopts import Parameter, Token
 from pydantic import Field, TypeAdapter, ValidationError
 
+from .. import refine
 from ..cost import FloorScope
 from ..ir import rl, visa
 from ..ir.rl.schema import RL_SCHEMA_PREFIX, RlSchema
-from ..ir.schedule import ScheduleIr
+from ..ir.schedule import ScheduleIr, SsaSchedule, to_schedule_ir
 from ..ir.schema import InputModel
 from ..machine import Duration
-from ..refine import diff as refine_diff
-from ..refine import fit as refine_fit
-from ..refine import measure
 from ..result import Err, Ok, Result
 from ..search import AxisRange, Counterfactual, FloorHierarchy
 
 __all__ = [
-    "AnalysisOutcome", "AxisSpec", "Budget", "CliError", "CliJson", "CliOutput", "DEFAULT_SCOPE",
-    "ExitCode", "IrDocument", "IrInput", "ProfileInput", "RenderedSchedule", "RlInput", "RunScope",
+    "AnalysisOutcome", "AxisSpec", "Budget", "CertifiedOutcome", "CliError", "CliJson",
+    "CliOutput", "DEFAULT_SCOPE", "ExitCode", "IrDocument", "IrInput", "LoadedSchedule",
+    "ProfileInput", "RefineOutcome", "RenderedSchedule", "RlInput", "RunScope", "ScheduleArg",
     "ScheduleInput", "VisaInput", "resolve_schedule", "serialize_json",
 ]  # fmt: skip
 
@@ -47,12 +46,32 @@ class CliError:
 
 
 @dataclass(frozen=True, slots=True)
+class LoadedSchedule:
+    """Normalized `ScheduleIr` paired with optional canonical v1 `SsaSchedule`."""
+
+    schedule: ScheduleIr
+    ssa: SsaSchedule | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RenderedSchedule:
-    """Rendered Rust `forward<S: Sequencer>` schedule text with certified floor provenance."""
+    """Rendered Rust `Sequencer` text with floor provenance and optional v1 SSA JSON."""
 
     text: str
     floor_scope: FloorScope = FloorScope.REALIZED
     floor_ratio: float | None = None
+    ssa_json: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CertifiedOutcome:
+    """Independent TCB certification summary returned by `scheduler certify`."""
+
+    optimal: bool
+    floor_scope: FloorScope
+    floor_ratio: float
+    dual_lower: float
+    primal_upper: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +82,27 @@ class AnalysisOutcome:
     counterfactual: Counterfactual | None
 
 
-CliJson = AnalysisOutcome | refine_diff.StructuralDiff | refine_fit.FitResult | refine_fit.Verdict
+@dataclass(frozen=True, slots=True)
+class RefineOutcome:
+    """Stages 2-4 conservation diff, residuals, bounded fit, and optional re-solve."""
+
+    diff: refine.diff.StructuralDiff
+    fit: refine.fit.FitResult
+    stage2_residual: refine.error.SignedInterval
+    stage3_residual: refine.error.SignedInterval
+    stage4_residual: refine.error.SignedInterval
+    suboptimality: Duration
+    re_solved: bool = False
+    floor_ratio: float | None = None
+
+
+CliJson = (
+    AnalysisOutcome | CertifiedOutcome | RefineOutcome
+    | refine.diff.StructuralDiff | refine.fit.FitResult | refine.fit.Verdict
+)  # fmt: skip
 CliOutput = RenderedSchedule | CliJson
 IrDocument = ScheduleIr | visa.VisaIr | rl.RlIr
+ScheduleArg = LoadedSchedule | ScheduleIr | SsaSchedule
 
 
 def serialize_json(value: CliJson) -> str:
@@ -73,19 +110,26 @@ def serialize_json(value: CliJson) -> str:
     return TypeAdapter(type(value)).dump_json(value, indent=2).decode("utf-8") + "\n"
 
 
-def resolve_schedule(source: ScheduleIr | None) -> Result[ScheduleIr, CliError]:
-    """Returns `source` when provided or parses `ScheduleIr` JSON from stdin."""
-    if source is not None:
-        return Ok(source)
-    try:
-        return Ok(ScheduleIr.model_validate_json(sys.stdin.read()))
-    except ValidationError as exc:
-        return Err(CliError(ExitCode.INPUT_ERROR, f"schedule error (stdin): {exc}"))
+def resolve_schedule(source: ScheduleArg | None) -> Result[LoadedSchedule, CliError]:
+    """Normalizes `LoadedSchedule`/`ScheduleIr`/`SsaSchedule` or parses JSON from stdin."""
+    match source:
+        case LoadedSchedule():
+            return Ok(source)
+        case SsaSchedule():
+            return Ok(LoadedSchedule(to_schedule_ir(source), source))
+        case ScheduleIr():
+            return Ok(LoadedSchedule(source, None))
+        case None:
+            try:
+                return Ok(InputParsers.parse_schedule_text(sys.stdin.read(), "stdin"))
+            except ValueError as exc:
+                return Err(CliError(ExitCode.INPUT_ERROR, str(exc)))
 
 
 class IrHeader(InputModel):
-    """Top-level discriminator keys identifying `ScheduleIr`, `VisaIr`, or `RlIr` JSON."""
+    """Top-level discriminator keys identifying v1 `SsaSchedule`, `ScheduleIr`, `VisaIr`, `RlIr`."""
 
+    schema_version: int | None = None
     schema_id: Annotated[RlSchema | str | None, Field(union_mode="left_to_right")] = Field(
         default=None, alias="schema"
     )
@@ -102,6 +146,7 @@ class InputParsers:
     @staticmethod
     def token_param(fn: Callable[[str], T]) -> Parameter:
         def convert(target: object, tokens: Sequence[Token]) -> T:
+            del target
             return fn(tokens[0].value)
 
         return Parameter(converter=convert, n_tokens=1, accepts_keys=False)
@@ -113,13 +158,19 @@ class InputParsers:
         except OSError as exc:
             raise ValueError(f"{label} error ({path}): {exc}") from exc
 
-    @classmethod
-    def schedule(cls, raw: str) -> ScheduleIr:
-        path = Path(raw)
+    @staticmethod
+    def parse_schedule_text(text: str, label: str) -> LoadedSchedule:
         try:
-            return ScheduleIr.model_validate_json(cls.read_text(path, "schedule"))
+            if IrHeader.model_validate_json(text).schema_version == 1:
+                ssa_doc = SsaSchedule.model_validate_json(text)
+                return LoadedSchedule(to_schedule_ir(ssa_doc), ssa_doc)
+            return LoadedSchedule(ScheduleIr.model_validate_json(text), None)
         except ValidationError as exc:
-            raise ValueError(f"schedule error ({path}): {exc}") from exc
+            raise ValueError(f"schedule error ({label}): {exc}") from exc
+
+    @classmethod
+    def schedule(cls, raw: str) -> LoadedSchedule:
+        return cls.parse_schedule_text(cls.read_text(Path(raw), "schedule"), raw)
 
     @staticmethod
     def visa(raw: str) -> visa.VisaIr:
@@ -134,49 +185,45 @@ class InputParsers:
         return res.value
 
     @classmethod
-    def profile(cls, raw: str) -> measure.Measurement:
-        if isinstance(res := measure.parse(cls.read_text(Path(raw), "profile")), Err):
+    def profile(cls, raw: str) -> refine.measure.Measurement:
+        if isinstance(res := refine.measure.parse(cls.read_text(Path(raw), "profile")), Err):
             raise ValueError(f"profile error ({res.error.site}): {res.error.reason}")
         return res.value
 
     @classmethod
     def ir(cls, raw: str) -> IrDocument:
-        path = Path(raw)
         try:
-            hdr = IrHeader.model_validate_json(cls.read_text(path, "ir"))
+            hdr = IrHeader.model_validate_json(cls.read_text(Path(raw), "ir"))
         except ValidationError as exc:
-            raise ValueError(f"ir header error ({path}): {exc}") from exc
-        if isinstance(hdr.schema_id, RlSchema) or (
-            hdr.schema_id is not None and hdr.schema_id.startswith(RL_SCHEMA_PREFIX)
-        ):
+            raise ValueError(f"ir header error ({raw}): {exc}") from exc
+        sid = hdr.schema_id
+        if isinstance(sid, RlSchema) or (sid is not None and sid.startswith(RL_SCHEMA_PREFIX)):
             return cls.rl(raw)
         if hdr.functions is not None:
             return cls.visa(raw)
-        if hdr.family is not None:
-            return cls.schedule(raw)
-        raise ValueError(f"unrecognized IR schema in {path}")
+        if hdr.schema_version == 1 or hdr.family is not None:
+            return cls.schedule(raw).schedule
+        raise ValueError(f"unrecognized IR schema in {raw}")
 
     @staticmethod
     def axis(target: object, tokens: Sequence[Token]) -> tuple[AxisRange, ...]:
+        del target
         out: list[AxisRange] = []
         for tok in tokens:
-            if "=" not in tok.value:
+            name, sep, bounds = tok.value.partition("=")
+            if not sep or not name:
                 raise ValueError(f"invalid axis spec {tok.value!r}; expected NAME=LO..HI or NAME=N")
-            name, bounds = tok.value.split("=", 1)
-            if not name:
-                raise ValueError(f"empty axis name in {tok.value!r}")
             lo_s, hi_s = bounds.split("..", 1) if ".." in bounds else (bounds, bounds)
-            lo, hi = int(lo_s), int(hi_s)
-            if lo > hi:
+            if (lo := int(lo_s)) > (hi := int(hi_s)):
                 raise ValueError(f"axis {name!r} lower bound {lo} > upper bound {hi}")
             out.append(AxisRange(name, range(lo, hi + 1)))
         return tuple(out)
 
 
-ScheduleInput = Annotated[ScheduleIr, InputParsers.token_param(InputParsers.schedule)]
+ScheduleInput = Annotated[ScheduleArg, InputParsers.token_param(InputParsers.schedule)]
 VisaInput = Annotated[visa.VisaIr, InputParsers.token_param(InputParsers.visa)]
 RlInput = Annotated[rl.RlIr, InputParsers.token_param(InputParsers.rl)]
-ProfileInput = Annotated[measure.Measurement, InputParsers.token_param(InputParsers.profile)]
+ProfileInput = Annotated[refine.measure.Measurement, InputParsers.token_param(InputParsers.profile)]
 IrInput = Annotated[IrDocument, InputParsers.token_param(InputParsers.ir)]
 Budget = Annotated[Duration, InputParsers.token_param(Duration.parse)]
 AxisSpec = Annotated[
