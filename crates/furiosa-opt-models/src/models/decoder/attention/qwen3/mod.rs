@@ -598,7 +598,7 @@ pub mod diagnostics {
         D: MaterializableScalar,
         Cluster: M + AxisName,
         Slice: M + AxisName,
-        Element: M,
+        Element: M + AxisName,
     {
         fn buffer(&self, device: &mut Device) -> HbmBuffer {
             let tensor: HbmTensor<D, Chip, m![Cluster, Slice, Element]> =
