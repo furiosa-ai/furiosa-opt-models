@@ -22,6 +22,11 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
+from vllm.v1.sample.logits_processor.builtin import (
+    LogitBiasLogitsProcessor,
+    MinPLogitsProcessor,
+    MinTokensLogitsProcessor,
+)
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
 
@@ -257,10 +262,31 @@ def _native_eligible(
     )
 
 
+def _projectable_metadata(metadata: SamplingMetadata) -> bool:
+    """Only inactive built-ins retain their meaning when framework rows are compacted."""
+    holder = metadata.thinking_budget_state_holder
+    if holder is not None and holder.has_tracked_requests():
+        return False
+    for processor in metadata.logitsprocs.all:
+        if type(processor) is MinPLogitsProcessor:
+            if processor.min_p_count:
+                return False
+        elif type(processor) is LogitBiasLogitsProcessor:
+            if processor.biases:
+                return False
+        elif type(processor) is MinTokensLogitsProcessor:
+            if processor.min_toks:
+                return False
+        else:
+            return False
+    return True
+
+
 def _fallback_metadata(
     metadata: SamplingMetadata, rows: list[int], requests: list[CachedRequestState]
 ) -> SamplingMetadata:
-    """Project row-local metadata after routing excludes stateful processors and active budgets."""
+    """Project row-local metadata; active indexed processors/budgets require the full batch."""
+    assert _projectable_metadata(metadata), "active processor state cannot be projected"
     positions = {old: new for new, old in enumerate(rows)}
 
     def tensor(value):
@@ -357,8 +383,9 @@ def draw(
         and runner.selection.watermark is None
         and not runner.vllm_config.model_config.return_sampling_mask
         and not getattr(runner.vllm_config.model_config, "logits_processors", None)
-        and not metadata.logitsprocs.argmax_invariant
-        and not metadata.logitsprocs.non_argmax_invariant
+        and all(
+            type(processor) in BUILTIN_LOGITS_PROCESSORS for processor in metadata.logitsprocs.all
+        )
         and (holder is None or not holder.has_tracked_requests())
     )
     native_ids = [
@@ -366,6 +393,11 @@ def draw(
         for req_id in ids
         if shared_sampling and _native_eligible(runner, req_id, values.get(req_id), constrained)
     ]
+    # Rust implements the built-in policies for all-native batches. In mixed batches,
+    # active framework processors retain original row indexes and must run on the full batch.
+    if native_ids and len(native_ids) != len(values) and not _projectable_metadata(metadata):
+        native_ids = []
+    native_set = set(native_ids)
     device_rows = len(native_ids) == len(values) and all(
         isinstance(values[req_id][0], DeviceLogit) for req_id in native_ids
     )
@@ -425,7 +457,11 @@ def draw(
                 materialized.append(row)
         host_values[req_id] = materialized
     values = host_values
-    fallback_rows = [row for row, req_id in enumerate(ids) if req_id not in native_ids]
+    fallback_rows = [
+        row
+        for row, req_id in enumerate(ids)
+        if req_id not in native_set and (not native_ids or req_id in values)
+    ]
     fallback_ids = [ids[row] for row in fallback_rows]
     sampled: dict[str, list[int]] = {}
     logprobs = masks = None

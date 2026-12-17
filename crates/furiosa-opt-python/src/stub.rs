@@ -5,8 +5,11 @@
 //! Each binding registers its stub information as an `inventory` item. Only the crate that submits
 //! the items can gather them, so this crate provides `stub_info`.
 
+use pyo3::Py;
 use pyo3_stub_gen::generate::{FunctionDef, ParameterDefault};
-use pyo3_stub_gen::{Result, StubGenConfig, StubInfo, TypeInfo};
+use pyo3_stub_gen::{PyStubType, Result, StubGenConfig, StubInfo, TypeInfo};
+
+use crate::sampling::PyLogitsSamplerSnapshot;
 
 /// The stub information every binding of the `engine` module registers.
 pub fn stub_info() -> Result<StubInfo> {
@@ -29,10 +32,12 @@ pub fn stub_info() -> Result<StubInfo> {
             .first()
             .expect("sampling function has one definition")
             .clone();
+        let mut dynamic = original.clone();
+        dynamic.is_overload = true;
         *functions = vec![
             snapshot_overload(&original, true),
             snapshot_overload(&original, false),
-            original,
+            dynamic,
         ];
     }
     Ok(info)
@@ -57,17 +62,16 @@ fn snapshot_overload(original: &FunctionDef, enabled: bool) -> FunctionDef {
     parameter.type_info.import.insert("typing".into());
     if enabled {
         parameter.default = ParameterDefault::None;
-        function.r#return.name = function.r#return.name.replace(" | None", "");
-    } else if function.name == "observe_batch" {
-        function.r#return = TypeInfo::none();
-    } else {
-        let end = function
-            .r#return
-            .name
-            .rfind(',')
-            .expect("sampling returns tokens and snapshots");
-        function.r#return.name = format!("{}, None]", &function.r#return.name[..end]);
     }
+    function.r#return = match (function.name, enabled) {
+        ("observe_batch", true) => <Vec<Py<PyLogitsSamplerSnapshot>>>::type_output(),
+        ("observe_batch", false) => TypeInfo::none(),
+        ("sample_batch" | "sample_hbm_batch", true) => {
+            <(Vec<u32>, Vec<Py<PyLogitsSamplerSnapshot>>)>::type_output()
+        }
+        ("sample_batch" | "sample_hbm_batch", false) => <(Vec<u32>, ())>::type_output(),
+        _ => unreachable!("only sampling functions expose snapshot overloads"),
+    };
     function
 }
 

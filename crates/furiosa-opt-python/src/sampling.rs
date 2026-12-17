@@ -19,7 +19,7 @@ struct PyLogitsSampler {
 /// Compact sampler checkpoint that rebuilds penalty counts only when rollback restores it.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.sampling", name = "LogitsSamplerSnapshot")]
-struct PyLogitsSamplerSnapshot {
+pub(crate) struct PyLogitsSamplerSnapshot {
     inner: HostLogitsSamplerSnapshot,
 }
 

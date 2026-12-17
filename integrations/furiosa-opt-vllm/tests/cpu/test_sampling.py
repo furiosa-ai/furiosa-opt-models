@@ -10,8 +10,9 @@ import torch
 from vllm import SamplingParams
 from vllm.config.model import LogprobsMode
 from vllm.engine.arg_utils import EngineArgs
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS, LogitsProcessors
 from vllm.v1.sample.ops.topk_topp_sampler import random_sample
 from vllm.v1.sample.rejection_sampler import RejectionSampler
 from vllm.v1.sample.sampler import Sampler
@@ -70,6 +71,7 @@ def batch(
     drafts: Mapping[str, list[int]] | None = None,
     *,
     vocabulary: int = 8,
+    processors: LogitsProcessors | None = None,
 ) -> InputBatch:
     """vLLM's batch of `requests` in order, each with the `drafts` vLLM schedules for it."""
     batch = InputBatch(
@@ -83,6 +85,7 @@ def batch(
         max_num_blocks_per_req=[4],
         num_spec_tokens=2,
         logitsprocs_need_output_token_ids=True,
+        logitsprocs=processors,
     )
     for request in requests:
         _ = batch.add_request(request)
@@ -343,36 +346,40 @@ def _device_readback(monkeypatch, sources):
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["host", "mixed"])
 def test_grammar_forbids_unique_max_on_host_and_mixed_routes(monkeypatch, mixed):
-    constrained = admitted("grammar", [7], SamplingParams(temperature=0))
+    first = admitted("first", [7], SamplingParams(temperature=0))
+    second = admitted("second", [7], SamplingParams(temperature=0))
     ordinary = admitted("ordinary", [7], SamplingParams(temperature=0))
-    runner = _routing_runner([ordinary, constrained] if mixed else [constrained])
-    runner.rust_samplers["grammar"] = engine.sampling.LogitsSampler("grammar", 0, [7])
-    forbidden, allowed = 1, 3
+    runner = _routing_runner([second, ordinary, first] if mixed else [second, first])
+    for request in [first, second]:
+        runner.rust_samplers[request.req_id] = engine.sampling.LogitsSampler(request.req_id, 0, [7])
+    # The real upstream adapter must align masks in a different order from framework rows.
     logits = np.full(8, -np.inf, dtype=np.float32)
-    logits[forbidden], logits[allowed] = 100.0, 1.0
+    logits[1], logits[3], logits[5] = 100.0, 2.0, 1.0
     source = object()
     other = np.full(8, -np.inf, dtype=np.float32)
     other[6] = 10.0
     _device_readback(monkeypatch, {source: other[None]})
-
-    def grammar_mask(_scheduler, grammar, view, values):
-        for req_id in grammar.structured_output_request_ids:
-            if req_id in view.req_ids:
-                row = view.req_ids.index(req_id)
-                values[row, torch.arange(8) != allowed] = -math.inf
-
-    monkeypatch.setattr(generation, "apply_grammar_bitmask", grammar_mask)
-    values = {"grammar": [torch.from_numpy(logits)]}
+    values = {
+        "first": [torch.from_numpy(logits.copy())],
+        "second": [torch.from_numpy(logits.copy())],
+    }
     if mixed:
         values["ordinary"] = [DeviceLogit(source, 0)]
-    grammar = SimpleNamespace(
-        structured_output_request_ids=["grammar"],
-        grammar_bitmask=np.array([[1 << allowed]], dtype=np.int32),
+    grammar = GrammarOutput(
+        structured_output_request_ids=["first", "second"],
+        grammar_bitmask=np.array([[1 << 3], [1 << 5]], dtype=np.int32),
     )
     emitted, _, _ = draw(runner, values, SchedulerOutput.make_empty(), grammar)
-    assert emitted["grammar"] == [allowed]
+    assert emitted["first"] == [3] and emitted["second"] == [5]
     if mixed:
         assert emitted["ordinary"] == [6]
+
+
+def _inactive_processors(count):
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=count))
+    return LogitsProcessors(
+        processor(config, torch.device("cpu"), False) for processor in BUILTIN_LOGITS_PROCESSORS
+    )
 
 
 def test_mixed_routing_maps_distinct_host_device_rows_and_histories(monkeypatch):
@@ -383,6 +390,7 @@ def test_mixed_routing_maps_distinct_host_device_rows_and_histories(monkeypatch)
     a, c = requests
     scored = admitted("scored", [7], SamplingParams(temperature=0, logprobs=1))
     runner = _routing_runner([c, scored, a])
+    runner.input_batch = batch([c, scored, a], processors=_inactive_processors(3))
     runner.rust_samplers["c"] = engine.sampling.LogitsSampler("c", 0, [7], frequency_penalty=1)
     source = object()
     a_values = np.full(8, -np.inf, dtype=np.float32)
@@ -415,11 +423,74 @@ def test_mixed_routing_maps_distinct_host_device_rows_and_histories(monkeypatch)
     a_values[6], a_values[5] = 2, 1.5
     c_values[4], c_values[3] = 2, 1.5
     sources[source] = np.stack([scored_values, a_values])
-    runner.input_batch = batch([a, c, scored])
+    runner.input_batch = batch([a, c, scored], processors=_inactive_processors(3))
     emitted, logprobs, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
     assert emitted == {"a": [5], "c": [3], "scored": [2]}
     assert logprobs is not None and int(logprobs.logprob_token_ids[2, 0]) == 2
     assert framework_rows == [(1, 2), (1, 2)]
+
+
+def test_mixed_fallback_projects_random_greedy_metadata_and_logprobs(monkeypatch):
+    native = admitted("native", [7], SamplingParams(temperature=0))
+    random = admitted(
+        "random",
+        [6, 7],
+        SamplingParams(temperature=0.7, seed=37, frequency_penalty=0.2, logprobs=1),
+    )
+    greedy = admitted(
+        "greedy", [5], SamplingParams(temperature=0, repetition_penalty=1.1, logprobs=1)
+    )
+    runner = _routing_runner([greedy, native, random])
+    source = object()
+    sources = {source: certain([6]).numpy()}
+    _device_readback(monkeypatch, sources)
+    random_logits = torch.full((8,), -math.inf)
+    random_logits[1], random_logits[3] = 0.3, 0.0
+    values = {
+        "native": [DeviceLogit(source, 0)],
+        "random": [random_logits],
+        "greedy": [certain([4])[0]],
+    }
+    expected_rows = []
+    forward = runner.selection.sampler.forward
+
+    def fallback(logits, metadata):
+        rows = expected_rows[-1]
+        random_row, greedy_row = rows.index("random"), rows.index("greedy")
+        assert not metadata.all_greedy and not metadata.all_random
+        assert metadata.temperature.tolist() == [
+            pytest.approx(0.7) if req_id == "random" else 0.0 for req_id in rows
+        ]
+        assert set(metadata.generators) == {random_row}
+        assert metadata.generators[random_row].initial_seed() == 37
+        assert metadata.frequency_penalties[random_row] == pytest.approx(0.2)
+        assert metadata.repetition_penalties[greedy_row] == pytest.approx(1.1)
+        assert metadata.output_token_ids == [
+            runner.requests[req_id].output_token_ids for req_id in rows
+        ]
+        assert int(logits[greedy_row].argmax()) == 4
+        return forward(logits, metadata)
+
+    monkeypatch.setattr(runner.selection.sampler, "forward", fallback)
+    for requests in [[greedy, native, random], [random, greedy, native]]:
+        runner.input_batch = batch(requests, processors=_inactive_processors(3))
+        expected_rows.append([request.req_id for request in requests if request is not native])
+        # Clone the exact seeded generator so the independent one-row framework draw is comparable.
+        random_index = runner.input_batch.req_id_to_index["random"]
+        reference = batch([random]).sampling_metadata
+        reference.generators[0] = torch.Generator().set_state(
+            runner.input_batch.generators[random_index].get_state()
+        )
+        expected = Sampler()(random_logits[None].clone(), reference).sampled_token_ids[0, 0].item()
+        emitted, logprobs, _ = draw(runner, values, SchedulerOutput.make_empty(), None)
+        assert list(emitted) == [request.req_id for request in requests]
+        assert emitted == {"native": [6], "greedy": [4], "random": [expected]}
+        assert logprobs is not None
+        for req_id in ["random", "greedy"]:
+            row = runner.input_batch.req_id_to_index[req_id]
+            assert int(logprobs.logprob_token_ids[row, 0]) == emitted[req_id][0]
+        for request in requests:
+            request.output_token_ids.extend(emitted[request.req_id])
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["penalty", "rng-with-penalty"])
