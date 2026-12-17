@@ -24,17 +24,34 @@ if TYPE_CHECKING:
 
 
 def options(
-    model_config: ModelConfig, tensor: int, dtype: CacheDtype, *, deterministic: bool
+    model_config: ModelConfig,
+    tensor: int,
+    dtype: CacheDtype,
+    *,
+    deterministic: bool,
+    quantization: str | None,
 ) -> engine.LoadOptions:
     """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
     cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
     model when SGLang pools the hidden rows of a causal checkpoint."""
     from sglang.srt.configs.model_config import is_generation_model
+    from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
     import furiosa_opt_engine as engine
 
     hf_config = cast("PretrainedConfig", model_config.hf_config)
+    if quantization is not None:
+        # The engine reads config.json's declaration alone, which SGLang names by its method, or
+        # a ModelOpt one by its algorithm or `modelopt`.
+        declared = cast("dict[str, object]", getattr(hf_config, "quantization_config", None) or {})
+        method = declared.get("quant_method")
+        modelopt = canonicalize_modelopt_quant_algo(declared.get("quant_algo"))
+        if quantization not in {method, *((modelopt, "modelopt") if modelopt else ())}:
+            raise Refused(
+                "quantization",
+                f"names the checkpoint's own method in config.json, which declares {method!r}",
+            )
     loads = engine.LoadOptions().chips(tensor)
     if (cache_dtype := CACHE_DTYPES[dtype]) is not None:
         loads = loads.kv_cache(cache_dtype)
@@ -44,8 +61,13 @@ def options(
         # SGLang pools the hidden rows of a causal checkpoint's base model.
         base = MODEL_MAPPING_NAMES.get(hf_config.model_type)
         if base is None:
-            raise ValueError(f"{hf_config.architectures} has no base model to embed with")
-        loads = loads.architecture(base)
+            raise Refused(
+                "model_path", f"{hf_config.architectures} has no base model to embed with"
+            )
+        try:
+            loads = loads.architecture(base)
+        except (NotImplementedError, ValueError) as error:
+            raise Refused("model_path", str(error)) from None
     return loads
 
 
@@ -79,8 +101,14 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     checkpoint = Location(str(Path(directory).resolve()), config)
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
+    loads = options(
+        model_config,
+        tensor,
+        dtype,
+        deterministic=deterministic,
+        quantization=cast("str | None", settings.quantization),
+    )
     try:
-        loads = options(model_config, tensor, dtype, deterministic=deterministic)
         loads.parse(checkpoint.mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None

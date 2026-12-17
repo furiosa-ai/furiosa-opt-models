@@ -273,10 +273,10 @@ impl LoadOptions {
             ) {
                 (Part::Encoder, ..) | (Part::Whole, None, None) => Dtype::BF16,
                 (_, Some(declared), _)
-                    if declared
-                        .get("quant_algo")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("NVFP4") =>
+                    if matches!(
+                        declared.get("quant_algo").and_then(Value::as_str),
+                        Some("NVFP4" | "W4A16_NVFP4")
+                    ) =>
                 {
                     Dtype::U8
                 }
