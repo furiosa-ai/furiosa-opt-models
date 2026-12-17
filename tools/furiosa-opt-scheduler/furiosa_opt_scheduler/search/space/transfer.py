@@ -197,7 +197,10 @@ def transfer_alternatives(
 
     def hbm_mc() -> TransferPlan:
         src_b = max(1, chip_bytes(src))
-        reps = max(2, act_cl if s_sl == d_sl else max(2, d_sl_sz // max(1, s_sl_sz)))
+        d_log, s_log = max(1, d_sl.logical(sizes)), max(1, s_sl.logical(sizes))
+        reps = max(
+            2, act_cl if s_sl == d_sl else max(2, d_log // s_log, d_sl_sz // max(1, s_sl_sz))
+        )
         w_b, r_b = min(256, max(1, src.slice_size(sizes))), min(256, max(1, dst.slice_size(sizes)))
         w_it = work.Hbm(
             "edge", src_b, w_b, work.HbmDirection.WRITE, Engine.TDMA, act_cl, act_pe, act_sl

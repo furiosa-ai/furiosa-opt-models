@@ -5,11 +5,26 @@ from __future__ import annotations
 from types import MappingProxyType
 
 from ...cost.events import Shape
-from ...ir.schedule.ir import Dm, Op, Opaque, ScheduleIr, Val, ValId, ValueType
+from ...ir.schedule.ir import (
+    Dm,
+    Hbm,
+    Op,
+    Opaque,
+    Scaled,
+    ScheduleIr,
+    Spm,
+    Trf,
+    Val,
+    ValId,
+    ValueType,
+    Vrf,
+)
 from ...ir.schedule.method import DirectMethod, SwitchMethod, TdmaMethod
+from ...ir.schedule.rewrite.common import collect_ops
 from ...ir.visa.ir import VisaIr
 from ...machine import Machine
 from ...space import Space
+from .layout_bcast import broadcast_fusion_choices
 from .layout_coal import (
     LayoutChoice,
     coalesce_choices,
@@ -42,18 +57,40 @@ def tensor_choices(
     out_t: ValueType = schedule.values[op.outs[0]] if op.outs else Opaque(rust_type="()")
     base = LayoutChoice(MappingProxyType(base_in), out_t, None, False)
 
+    def same_kind(a: ValueType, b: ValueType) -> bool:
+        if isinstance(a, Dm) and isinstance(b, Dm):
+            return a.scalar == b.scalar
+        if isinstance(a, Trf) and isinstance(b, Trf):
+            return a.scalar == b.scalar
+        if isinstance(a, Vrf) and isinstance(b, Vrf):
+            return a.scalar == b.scalar
+        if isinstance(a, Spm) and isinstance(b, Spm):
+            return a.scalar == b.scalar
+        if isinstance(a, Scaled) and isinstance(b, Scaled):
+            return same_kind(a.data, b.data) and same_kind(a.scale, b.scale)
+        return False
+
     def identity_choices() -> tuple[LayoutChoice, ...]:
         if (
-            op.is_transfer
-            and isinstance(op.method, TdmaMethod | DirectMethod | SwitchMethod)
-            and len(op.args) == 1
-            and isinstance(op.args[0], Val)
-            and len(op.outs) == 1
-            and not op.aliases
-            and schedule.values[op.args[0].val] == out_t
+            not op.is_transfer
+            or not isinstance(op.method, TdmaMethod | DirectMethod | SwitchMethod)
+            or len(op.args) != 1
+            or not isinstance(op.args[0], Val)
+            or len(op.outs) != 1
+            or op.aliases
+            or isinstance(out_t, Hbm | Opaque)
         ):
-            return (LayoutChoice(MappingProxyType(base_in), out_t, (), True),)
-        return ()
+            return ()
+        arg_v = op.args[0].val
+        arg_t = schedule.values[arg_v]
+        if arg_t == out_t:
+            return (LayoutChoice(MappingProxyType({arg_v: out_t}), out_t, (), True),)
+        if not same_kind(arg_t, out_t):
+            return ()
+        has_prod = any(arg_v in cur.outs for cur in collect_ops(schedule.body))
+        if not has_prod:
+            return ()
+        return (LayoutChoice(MappingProxyType({arg_v: out_t}), out_t, (), True),)
 
     families: tuple[tuple[LayoutChoice, ...], ...] = (
         (base,),
@@ -62,6 +99,7 @@ def tensor_choices(
         hbm_layout_choices(op, schedule, shape, machine),
         contraction_choices(op, schedule, visa, shape, machine),
         relayout_choices(op, schedule, visa, shape, machine),
+        broadcast_fusion_choices(op, schedule, visa, shape, machine),
         identity_choices(),
     )
     raw = of_space(families).bind(of_space)

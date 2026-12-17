@@ -6,23 +6,9 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import replace
 
 from ..ir import work
-from ..ir.mapping import Broadcast, Mapping, contiguous_run
+from ..ir.mapping import Broadcast, Mapping, Pair, contiguous_run
 from ..ir.schedule import ir as sc
-from ..ir.schedule.method import (
-    Broadcast01,
-    Broadcast1,
-    ClusterSwapMethod,
-    CustomBroadcast,
-    DirectMethod,
-    Forwarding,
-    HbmMulticastMethod,
-    InterTranspose,
-    PdmaMethod,
-    SwitchMethod,
-    TdmaMethod,
-    Transpose,
-    TransposedBroadcast1,
-)
+from ..ir.schedule import method as mt
 from ..ir.visa.ir import VisaIr
 from ..ir.work import Engine, HbmDirection, MemorySpace
 from ..machine import Machine
@@ -66,13 +52,9 @@ def resolve_op_items(
                 else 1
             )
             return replace(
-                leaf,
-                burst=burst,
-                replicas=reps,
-                active_clusters=act_cl,
-                active_pes=act_pe,
-                active_slices=act_sl,
-            )
+                leaf, burst=burst, replicas=reps,
+                active_clusters=act_cl, active_pes=act_pe, active_slices=act_sl,
+            )  # fmt: skip
         sharded = (
             leaf.replicas > 1
             and not isinstance(dm.cluster, Broadcast)
@@ -81,12 +63,63 @@ def resolve_op_items(
         )
         if sharded:
             return replace(
-                leaf,
-                replicas=1,
-                active_clusters=act_cl,
-                active_pes=act_pe,
-                active_slices=act_sl,
+                leaf, replicas=1, active_clusters=act_cl, active_pes=act_pe, active_slices=act_sl
             )
+        return leaf
+
+    def switch_params(cfg: mt.SwitchConfig) -> tuple[int, int | None]:
+        match cfg:
+            case mt.Forwarding():
+                return 1, None
+            case mt.CustomBroadcast(ring_size=r):
+                return r, None
+            case mt.InterTranspose(slice1=s1, slice0=s0_v):
+                return min(pes, max(2, s1)), s0_v
+            case mt.TransposedBroadcast1(slice0=s0_v) | mt.Broadcast1(slice0=s0_v):
+                return max(1, s0_v), s0_v
+            case mt.Broadcast01(slice1=s1, slice0=s0_v):
+                return min(pes, max(2, s1)), s0_v
+            case mt.Transpose(slice1=s1):
+                return min(pes, max(2, s1)), None
+
+    def adjust_item(
+        leaf: work.Item, args: tuple[sc.ValueType, ...], outs: tuple[sc.ValueType, ...]
+    ) -> work.Item:
+        if isinstance(leaf, work.Hbm):
+            return adjust_hbm(leaf, args, outs)
+        if (
+            isinstance(leaf, work.Switch)
+            and isinstance(st.method, mt.SwitchMethod)
+            and st.method.switch.kind != leaf.config
+        ):
+            ring, s0 = switch_params(st.method.switch)
+            return replace(
+                leaf, config=st.method.switch.kind, ring_size=ring, slice0=s0, unit=st.method.tu
+            )
+        if (
+            isinstance(leaf, work.Sram)
+            and leaf.slice_bytes is None
+            and isinstance(st.method, mt.TdmaMethod)
+            and args
+            and outs
+        ):
+            s_dm = args[0].data if isinstance(args[0], sc.Scaled) else args[0]
+            d_dm = outs[0].data if isinstance(outs[0], sc.Scaled) else outs[0]
+            if isinstance(s_dm, sc.Dm) and isinstance(d_dm, sc.Dm) and s_dm.cluster == d_dm.cluster:
+                sl = s_dm.slice
+                b = (
+                    sl.size if isinstance(sl, Broadcast)
+                    else sl.left.size if isinstance(sl, Pair) and isinstance(sl.left, Broadcast)
+                    else 1
+                )  # fmt: skip
+                if b >= pes and b % pes == 0:
+                    eff = {**s_dm.axis_sizes(), **d_dm.axis_sizes(), **extents}
+                    act_sl = max(1, d_dm.cluster.allocated(eff)) * max(1, d_dm.slice.allocated(eff))
+                    act_pe = max(1, (act_sl + pe_sl - 1) // pe_sl)
+                    return replace(
+                        leaf, cross_pe=False, cross_cluster=False,
+                        active_pes=act_pe, active_slices=act_sl,
+                    )  # fmt: skip
         return leaf
 
     if ow is not None:
@@ -94,10 +127,7 @@ def resolve_op_items(
             return ow.items
         arg_vals = tuple(schedule.values[a.val] for a in st.args if isinstance(a, sc.Val))
         out_vals = tuple(schedule.values[v] for v in st.outs)
-        return tuple(
-            adjust_hbm(it, arg_vals, out_vals) if isinstance(it, work.Hbm) else it
-            for it in ow.items
-        )
+        return tuple(adjust_item(it, arg_vals, out_vals) for it in ow.items)
 
     if not visa.ops or not st.is_transfer or not st.outs:
         return ()
@@ -107,13 +137,11 @@ def resolve_op_items(
         return ()
     origin = st.tag
 
-    def coords(
-        t: sc.Hbm | sc.Dm | sc.Spm | sc.Trf | sc.Vrf | sc.Dpe,
-    ) -> tuple[MemorySpace, Mapping | None, Mapping | None]:
+    def coords(t: sc.UnscaledTensor) -> tuple[MemorySpace, Mapping | None, Mapping | None]:
         match t:
             case sc.Hbm():
                 return MemorySpace.HBM, None, None
-            case sc.Dm():
+            case sc.Dm() | sc.Dpe():
                 return MemorySpace.DM, t.cluster, t.slice
             case sc.Trf():
                 return MemorySpace.TRF, t.cluster, t.slice
@@ -121,21 +149,13 @@ def resolve_op_items(
                 return MemorySpace.VRF, t.cluster, t.slice
             case sc.Spm():
                 return MemorySpace.SPM, t.cluster, t.pe
-            case sc.Dpe():
-                return MemorySpace.DM, t.cluster, t.slice
 
-    def chip_bytes(
-        t: sc.Hbm | sc.Dm | sc.Spm | sc.Trf | sc.Vrf | sc.Dpe, sizes: PyMapping[str, int]
-    ) -> int:
+    def chip_bytes(t: sc.UnscaledTensor, sizes: PyMapping[str, int]) -> int:
         if isinstance(t, sc.Trf | sc.Vrf):
             return t.cluster.logical(sizes) * t.slice.logical(sizes) * t.slice_size(sizes)
         return t.per_chip_size(sizes)
 
-    def hbm_burst(
-        on_chip: sc.Hbm | sc.Dm | sc.Spm | sc.Trf | sc.Vrf | sc.Dpe,
-        hbm_t: sc.Hbm,
-        sizes: PyMapping[str, int],
-    ) -> int:
+    def hbm_burst(on_chip: sc.UnscaledTensor, hbm_t: sc.Hbm, sizes: PyMapping[str, int]) -> int:
         if isinstance(on_chip, sc.Dm) and (on_chip.element.axes() & hbm_t.element.axes()):
             return max(1, on_chip.scalar.byte_size(contiguous_run(on_chip.element, hbm_t.element)))
         return min(256, max(1, on_chip.slice_size(sizes)))
@@ -154,67 +174,54 @@ def resolve_op_items(
         d_cl_sz = max(1, d_cl.allocated(sizes)) if d_cl is not None else 1
         s_sl_sz = max(1, s_sl.allocated(sizes)) if s_sl is not None else 1
         d_sl_sz = max(1, d_sl.allocated(sizes)) if d_sl is not None else 1
-        act_cl = max(s_cl_sz, d_cl_sz)
-        act_sl = max(s_cl_sz * s_sl_sz, d_cl_sz * d_sl_sz)
+        act_cl, act_sl = max(s_cl_sz, d_cl_sz), max(s_cl_sz * s_sl_sz, d_cl_sz * d_sl_sz)
         act_pe = max(1, (act_sl + pe_sl - 1) // pe_sl)
         total_b = max(1, chip_bytes(src, sizes), chip_bytes(dst, sizes))
         slice_b = max(1, dst.slice_size(sizes))
         reg_fill: tuple[work.Item, ...] = (
             (work.Sram(origin, total_b, act_pe, False, act_sl, slice_bytes=slice_b),)
-            if d_sp in (MemorySpace.TRF, MemorySpace.VRF)
-            else ()
-        )
+            if d_sp in (MemorySpace.TRF, MemorySpace.VRF) else ()
+        )  # fmt: skip
         match st.method:
-            case PdmaMethod():
+            case mt.PdmaMethod():
                 chips = max(2, src.chip.allocated(sizes), dst.chip.allocated(sizes))
                 dst_b = max(1, chip_bytes(dst, sizes))
                 return (work.Link(origin, dst_b, chips, work.LinkKind.PCIE),)
-            case HbmMulticastMethod():
+            case mt.HbmMulticastMethod():
                 src_b = max(1, chip_bytes(src, sizes))
-                reps = max(2, act_cl if s_sl == d_sl else max(2, d_sl_sz // max(1, s_sl_sz)))
+                dl = max(1, d_sl.logical(sizes)) if d_sl is not None else 1
+                sl = max(1, s_sl.logical(sizes)) if s_sl is not None else 1
+                reps = max(2, act_cl if s_sl == d_sl else max(2, dl // sl, d_sl_sz // s_sl_sz))
                 w_b = min(256, max(1, src.slice_size(sizes)))
                 r_b = min(256, max(1, dst.slice_size(sizes)))
                 w_it = work.Hbm(
                     origin, src_b, w_b, HbmDirection.WRITE, Engine.TDMA, act_cl, act_pe, act_sl
                 )
                 r_it = work.Hbm(
-                    origin, src_b, r_b, HbmDirection.READ, Engine.TDMA, act_cl, act_pe, act_sl, reps
-                )
+                    origin, src_b, r_b, HbmDirection.READ, Engine.TDMA,
+                    act_cl, act_pe, act_sl, reps,
+                )  # fmt: skip
                 return (w_it, r_it, *reg_fill)
-            case ClusterSwapMethod():
-                ring = max(2, act_cl)
+            case mt.ClusterSwapMethod():
                 return (
-                    work.Switch(origin, total_b, ring, "ClusterSwap"),
+                    work.Switch(origin, total_b, max(2, act_cl), "ClusterSwap"),
                     work.Sram(origin, total_b, act_pe, True, act_sl),
                     *reg_fill,
                 )
-            case SwitchMethod(tu=u, switch=cfg):
-                match cfg:
-                    case Forwarding():
-                        ring, s0 = 1, None
-                    case CustomBroadcast(ring_size=r):
-                        ring, s0 = r, None
-                    case InterTranspose(slice1=s1, slice0=s0_v):
-                        ring, s0 = min(pes, max(2, s1)), s0_v
-                    case (
-                        Broadcast01(slice1=s1)
-                        | Broadcast1(slice1=s1)
-                        | Transpose(slice1=s1)
-                        | TransposedBroadcast1(slice1=s1)
-                    ):
-                        ring, s0 = min(pes, max(2, s1)), None
+            case mt.SwitchMethod(tu=u, switch=cfg):
+                ring, s0 = switch_params(cfg)
                 return (
                     work.Switch(origin, total_b, ring, cfg.kind, s0, slice_b, u),
                     work.Sram(origin, total_b, act_pe, False, act_sl, slice_bytes=slice_b, unit=u),
                     *reg_fill,
                 )
-            case DirectMethod(tu=u):
+            case mt.DirectMethod(tu=u):
                 if d_sp not in (MemorySpace.TRF, MemorySpace.VRF):
                     return ()
                 return (
                     work.Sram(origin, total_b, act_pe, False, act_sl, slice_bytes=slice_b, unit=u),
                 )
-            case TdmaMethod():
+            case mt.TdmaMethod():
                 if isinstance(src, sc.Hbm) and isinstance(dst, sc.Hbm):
                     b = min(256, max(1, dst.slice_size(sizes)))
                     dst_b = max(1, chip_bytes(dst, sizes))

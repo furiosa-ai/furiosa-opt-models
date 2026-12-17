@@ -180,8 +180,6 @@ def add_edge_transfers(
         n_u = len(layouts[edge.producer])
         n_w = len(layouts[edge.consumer])
         for (lu, lw), plans in edge.plans.items():
-            if not plans:
-                continue
             u_lit = mv.layout_lits.get((u, lu))
             w_lit = mv.layout_lits.get((w, lw))
             if u_lit is None or w_lit is None:
@@ -194,6 +192,9 @@ def add_edge_transfers(
                 pair_act = u_lit
             else:
                 pair_act = bool_and(model, u_lit, w_lit, f"ea_{edge.id}_{lu}_{lw}")
+            if not plans:
+                model.add(pair_act == 0)
+                continue
             if len(plans) == 1:
                 mv.edge_plan_lits.setdefault(int(edge.id), []).append(((lu, lw), 0, pair_act))
                 wire_plan(edge, (lu, lw), 0, pair_act, f"e{edge.id}_{lu}_{lw}_0")

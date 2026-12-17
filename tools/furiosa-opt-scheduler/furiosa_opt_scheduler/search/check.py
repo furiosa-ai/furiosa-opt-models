@@ -116,6 +116,12 @@ def check_solution(program: Program, solution: Solution) -> Result[None, Violati
                     if ed is not None:
                         lu, lw = solution.tensor.layouts[p], solution.tensor.layouts[q]
                         if (plans := ed.plans.get((lu, lw))) is not None:
+                            if not plans:
+                                return Err(
+                                    Violations.one(
+                                        "Edge", f"edge:{ed.id} infeasible pair {(lu, lw)}"
+                                    )
+                                )
                             pidx = solution.tensor.edges.get(int(ed.id), 0)
                             if pidx < 0 or pidx >= len(plans):
                                 return Err(

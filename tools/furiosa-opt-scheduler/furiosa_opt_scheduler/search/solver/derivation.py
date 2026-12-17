@@ -6,10 +6,12 @@ from collections.abc import Mapping as PyMapping
 
 from ...ir.schedule import ir as sc
 from ...ir.schedule import rewrite as rw
+from ...ir.schedule.method import SwitchMethod
 from ...ir.schedule.rewrite.common import collect_ops, next_val_id
 from ...machine import Machine
 from ...result import Derivation, Err, Ok, Result
 from ..program.model import Program, Solution
+from ..space import switch
 from ..space.sequence import collect_folds
 from .order import collect_transfer_groups, order_block_ops, rescale_for_fold
 
@@ -100,6 +102,26 @@ def lower_derivation(
         meth = meth_v.methods[oid][mu]
         if (
             not lc.elided
+            and lu != 0
+            and op.is_transfer
+            and isinstance(meth, SwitchMethod)
+            and op.args
+            and isinstance(op.args[0], sc.Val)
+            and op.outs
+        ):
+            src_dm = deriv.value.values.get(op.args[0].val)
+            dst_dm = deriv.value.values.get(op.outs[0])
+            if isinstance(src_dm, sc.Dm) and isinstance(dst_dm, sc.Dm):
+                eff = {**src_dm.axis_sizes(), **dst_dm.axis_sizes(), **bounds}
+                cfgs = switch.configs(
+                    switch.SliceDelta(src_dm.slice, src_dm.element, dst_dm.slice, dst_dm.element),
+                    eff,
+                    machine,
+                )
+                if cfgs:
+                    meth = SwitchMethod(tu=meth.tu, switch=cfgs[0][0])
+        if (
+            not lc.elided
             and meth != op.method
             and (err := apply_rule(rw.Route(oid, meth))) is not None
         ):
@@ -169,13 +191,9 @@ def lower_derivation(
 
     last_t = solution.sequence.timings[-1] if solution.sequence.timings else None
     if last_t is not None:
-        period = last_t.period
-        prios: dict[sc.OpId, int] = {}
-        for oid_int, st_tick in last_t.starts.items():
-            oid = sc.OpId(oid_int)
-            sh = solution.sequence.shifts.get(oid_int, 0)
-            off = sh * period if sh > 0 and oid not in seq_v.inner_shift else 0
-            prios[oid] = st_tick + off
+        prios: dict[sc.OpId, int] = {
+            sc.OpId(oid_int): st_tick for oid_int, st_tick in last_t.starts.items()
+        }
         prod_end = {
             v: last_t.ends[int(op.id)]
             for op in collect_ops(deriv.value.body)
@@ -184,10 +202,15 @@ def lower_derivation(
         }
         for op in collect_ops(deriv.value.body):
             if op.id not in prios:
-                in_ends = [
-                    prod_end[a.val] for a in op.args if isinstance(a, sc.Val) and a.val in prod_end
-                ]
-                prios[op.id] = max(in_ends, default=0)
+                if op.origin is not None and op.origin in prios:
+                    prios[op.id] = prios[op.origin]
+                else:
+                    in_ends = [
+                        prod_end[a.val]
+                        for a in op.args
+                        if isinstance(a, sc.Val) and a.val in prod_end
+                    ]
+                    prios[op.id] = max(in_ends, default=0)
 
         def reorder_scopes(stmts: tuple[sc.Stmt, ...], scope: str) -> sc.Violation | None:
             for st in stmts:

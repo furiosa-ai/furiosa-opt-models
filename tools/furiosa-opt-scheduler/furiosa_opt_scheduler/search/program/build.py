@@ -119,9 +119,12 @@ def build_program(
                     dst_vt = w_lc.in_layouts.get(arg.val)
                     if dst_vt is None or u_lc.out_layout == dst_vt:
                         continue
-                    alts = transfer_alternatives(u_lc.out_layout, dst_vt, shape0, machine).items
-                    if alts:
-                        plans_by_pair[(lu, lw)] = alts
+                    if w_lc.elided:
+                        plans_by_pair[(lu, lw)] = ()
+                        continue
+                    plans_by_pair[(lu, lw)] = transfer_alternatives(
+                        u_lc.out_layout, dst_vt, shape0, machine
+                    ).items
             if plans_by_pair:
                 eid = EdgeId(len(edge_list))
                 sc = edge_scope(u_id, w_op.id)

@@ -154,7 +154,7 @@ def floor(
                     items = resolve_op_items(st, visa, schedule, extents, machine)
                     if not items:
                         continue
-                    ts = TileScale.for_op(st, schedule, active)
+                    ts = TileScale.for_op(st, schedule, active, extents)
                     for item in items:
                         nf = math.prod(f for ax, f in narrow_facs if op_matches_axis(st, item, ax))
                         tf = ts.factor(item, dpe_sat) if ts is not None else 1.0

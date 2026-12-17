@@ -7,19 +7,11 @@ from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass, replace
 
 from ...cost.duration import duration
-from ...cost.events import Shape
+from ...cost.events import Shape, non_tiled_row_scale
 from ...ir import work
 from ...ir.mapping import DpePrecision
-from ...ir.schedule.ir import Dm, Hbm, Op, Opaque, Scaled, ScheduleIr, Trf, ValueType, Vrf
-from ...ir.schedule.method import (
-    ClusterSwapMethod,
-    DirectMethod,
-    ExecMethod,
-    HbmMulticastMethod,
-    PdmaMethod,
-    SwitchMethod,
-    TdmaMethod,
-)
+from ...ir.schedule import method as mt
+from ...ir.schedule.ir import Dm, Hbm, Op, Opaque, Scaled, ScheduleIr, Trf, Val, ValueType, Vrf
 from ...ir.schedule.rewrite.common import collect_ops
 from ...ir.visa.ir import VisaIr
 from ...ir.work import ComputeUnit, Engine, Memory
@@ -68,18 +60,20 @@ def output_memory(val: ValueType, sizes: PyMapping[str, int]) -> Memory:
             return Memory(dm=val.per_chip_size(sizes), slice_dm=val.slice_size(sizes))
 
 
-def item_engines(items: tuple[work.Item, ...], method: ExecMethod | None) -> frozenset[ResourceId]:
+def item_engines(
+    items: tuple[work.Item, ...], method: mt.ExecMethod | None
+) -> frozenset[ResourceId]:
     """Derives the exact set of hardware engine `ResourceId`s consumed by `items` + `method`."""
     engs: set[ResourceId] = set()
     tu: ComputeUnit | None = None
     match method:
-        case DirectMethod(tu=u) | SwitchMethod(tu=u):
+        case mt.DirectMethod(tu=u) | mt.SwitchMethod(tu=u):
             tu = u
-        case TdmaMethod() | HbmMulticastMethod():
+        case mt.TdmaMethod() | mt.HbmMulticastMethod():
             engs.add(ResourceId.TDMA)
-        case PdmaMethod():
+        case mt.PdmaMethod():
             engs.add(ResourceId.PDMA)
-        case ClusterSwapMethod():
+        case mt.ClusterSwapMethod():
             engs.update((ResourceId.TDMA, ResourceId.SWITCH))
         case None:
             pass
@@ -121,12 +115,12 @@ def price_items(
     items: tuple[work.Item, ...],
     ratio: float,
     trips: int,
-    method: ExecMethod | None,
+    method: mt.ExecMethod | None,
     target: tuple[Machine, Compiler],
 ) -> Interval:
     """Prices `items` by per-engine parallel `max` scaled by `ratio` and multiplied by `trips`."""
     machine, compiler = target
-    tu = method.tu if isinstance(method, DirectMethod | SwitchMethod) else None
+    tu = method.tu if isinstance(method, mt.DirectMethod | mt.SwitchMethod) else None
     by_eng: dict[Engine, Interval] = {}
     for it in items:
         cur = it.scale(ratio) if ratio != 1.0 else it
@@ -144,16 +138,22 @@ def price_items(
 
 
 def price_op(
-    op: Op, layout: LayoutChoice, method: ExecMethod, visa: VisaIr, ctx: TilePriceCtx
+    op: Op, layout: LayoutChoice, method: mt.ExecMethod, visa: VisaIr, ctx: TilePriceCtx
 ) -> ShapeCost:
     """Prices one `(op, layout, method)` at `ctx` using `cost/duration.py`."""
     if layout.elided:
         return ShapeCost(Interval.ZERO, Memory(), Memory(), frozenset())
     ow = visa.work_for(op.id, op.origin)
     items = layout.work if layout.work is not None else (ow.items if ow is not None else ())
-    ratio = ctx.tile / ctx.base_tile if ctx.base_tile > 0 and ctx.tile > 0 else 1.0
-    dur = price_items(items, ratio, ctx.trips, method, (ctx.machine, ctx.compiler))
     ext = dict(ctx.shape.axes)
+    is_tiled = ctx.base_tile > 0 and ctx.tile > 0
+    ratio = ctx.tile / ctx.base_tile if is_tiled else 1.0
+    dur_ratio = (
+        ratio
+        if is_tiled
+        else non_tiled_row_scale((*layout.in_layouts.values(), layout.out_layout), items, ext)
+    )
+    dur = price_items(items, dur_ratio, ctx.trips, method, (ctx.machine, ctx.compiler))
     if ctx.tile > 0 and ctx.tile_sym:
         ext[ctx.tile_sym] = ctx.tile
     out_vt = (
@@ -207,9 +207,12 @@ def physical_floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Ma
         else:
             fold_trips[f.fold_id] = 1
     op_trips: dict[int, int] = {}
+    tiled_ops: set[int] = set()
     for f in folds:
         for oid in f.direct_op_ids:
             op_trips[int(oid)] = fold_trips[f.fold_id]
+            if f.tile is not None and f.tile > 0:
+                tiled_ops.add(int(oid))
 
     chip = machine.chip
     dpe_hw = chip.cluster.pe.tu.dpe
@@ -219,7 +222,13 @@ def physical_floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Ma
         ow = visa.work_for(op.id, op.origin)
         if ow is None:
             continue
-        tr = op_trips.get(int(op.id), 1)
+        tr = float(op_trips.get(int(op.id), 1))
+        if int(op.id) not in tiled_ops:
+            op_vals = (
+                *(schedule.values[a.val] for a in op.args if isinstance(a, Val)),
+                *(schedule.values[o] for o in op.outs),
+            )
+            tr *= non_tiled_row_scale(op_vals, ow.items, ext)
         for it in ow.items:
             match it:
                 case work.Hbm():

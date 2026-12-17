@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
-from furiosa_opt_scheduler.cost.events import Shape
+from furiosa_opt_scheduler.cost.events import Shape, expand, non_tiled_row_scale
 from furiosa_opt_scheduler.ir import work
 from furiosa_opt_scheduler.ir.mapping import (
     Broadcast,
@@ -591,3 +591,75 @@ def test_legal_methods_and_transfer_alternatives() -> None:
     assert ResourceId.DM.is_memory and not ResourceId.MAIN.is_memory
     assert BuildConfig().compiler == Compiler()
     assert Carry(init=ValId(0), param=ValId(1), result=ValId(2), out=ValId(3)).init == ValId(0)
+
+
+def test_non_tiled_row_scaling_monotone() -> None:
+    """Non-tiled ops with static HBM `Reach`/`RowCap` scale down monotonically at small `Row`."""
+    m = Machine()
+    hbm_cap = Hbm(
+        scalar=Scalar.BF16,
+        chip=Broadcast(size=1),
+        element=Pair(
+            left=Symbol(symbol="Reach", size=1280),
+            right=Symbol(symbol="Head", size=128),
+        ),
+    )
+    sched = ScheduleIr(
+        family="test::non_tiled_row",
+        chips=1,
+        inputs=(ValId(0),),
+        outputs=(ValId(1),),
+        values={ValId(0): hbm_cap, ValId(1): hbm_cap},
+        body=(
+            Fold(
+                axis="Layer",
+                tile=None,
+                start=Start(axis="Layer"),
+                end=End(axis="Layer"),
+                var="l",
+                body=(
+                    Op(
+                        id=OpId(0),
+                        op="Attend",
+                        method=DirectMethod(tu=ComputeUnit.MAIN),
+                        args=(Val(val=ValId(0)),),
+                        outs=(ValId(1),),
+                    ),
+                ),
+            ),
+        ),
+    )
+    visa = VisaIr(
+        function="forward",
+        chips=1,
+        ops={
+            OpId(0): OpWork(
+                items=(
+                    work.Hbm(
+                        "op:0", 4_194_304, 256, HbmDirection.READ, Engine.TDMA,
+                        axes=("Cache", "Head", "Rows"),
+                    ),
+                    work.Dpe(
+                        "op:0", 64_000_000, Scalar.BF16, ComputeUnit.MAIN,
+                        axes=("Head", "Span512"),
+                    ),
+                )
+            )
+        },
+    )
+    assert non_tiled_row_scale((hbm_cap,), visa.ops[OpId(0)].items, {"Row": 1}) == 0.05
+    assert non_tiled_row_scale((hbm_cap,), visa.ops[OpId(0)].items, {"Row": 128}) == 0.1
+    assert non_tiled_row_scale((hbm_cap,), visa.ops[OpId(0)].items, {"Row": 1280}) == 1.0
+
+    ticks: list[int] = []
+    for r in (1, 128, 512, 1024, 1280):
+        env = Envelope((AxisRange("Layer", range(1, 2)), AxisRange("Row", range(r, r + 1))))
+        prog = build_program(sched, visa, env, m)
+        ticks.append(prog.parameters.op_costs[OpId(0)][(1, 0, 0, False)][0].duration_ticks)
+    assert ticks[0] < ticks[1] < ticks[2] < ticks[3] < ticks[4]
+
+    eg_small = expand(sched, visa, Shape((("Layer", 1), ("Row", 1))), machine=m)
+    eg_full = expand(sched, visa, Shape((("Layer", 1), ("Row", 1280))), machine=m)
+    hbm_s = [it.bytes_count for ev in eg_small.events if isinstance(it := ev.item, work.Hbm)]
+    hbm_f = [it.bytes_count for ev in eg_full.events if isinstance(it := ev.item, work.Hbm)]
+    assert hbm_s[0] < hbm_f[0]

@@ -20,7 +20,15 @@ from furiosa_opt_scheduler.cli import (
 )
 from furiosa_opt_scheduler.cost.events import Shape
 from furiosa_opt_scheduler.ir import work
-from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
+from furiosa_opt_scheduler.ir.mapping import (
+    Broadcast,
+    Modulo,
+    Padding,
+    Pair,
+    Scalar,
+    Stride,
+    Symbol,
+)
 from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.schedule.ir import (
     Branch,
@@ -34,6 +42,7 @@ from furiosa_opt_scheduler.ir.schedule.ir import (
     Loop,
     Op,
     OpId,
+    Scaled,
     ScheduleIr,
     Start,
     Trf,
@@ -41,7 +50,13 @@ from furiosa_opt_scheduler.ir.schedule.ir import (
     ValId,
     ValueType,
 )
-from furiosa_opt_scheduler.ir.schedule.method import DirectMethod, TdmaMethod
+from furiosa_opt_scheduler.ir.schedule.method import (
+    Broadcast1,
+    DirectMethod,
+    SwitchMethod,
+    TdmaMethod,
+    TransposedBroadcast1,
+)
 from furiosa_opt_scheduler.ir.schedule.rewrite.common import collect_ops
 from furiosa_opt_scheduler.ir.schedule.unquote import emit_rust
 from furiosa_opt_scheduler.ir.visa.ir import OpWork, VisaIr
@@ -687,3 +702,192 @@ def test_certify_rejects_tampered_solution_constraints() -> None:
         certificate=replace(outcome.certificate, proof=replace(leaf, solution=bad_sol)),
     )
     assert isinstance(certify(bad_out, sched, visa, env, machine), Err)
+
+
+def test_broadcast_fusion_elides_tdma_and_certifies() -> None:
+    """`Switch(1#8) -> Direct -> Tdma(8)` fuses into `TransposedBroadcast1` and elides TDMA."""
+    m = Machine()
+    hid = Symbol(symbol="Hidden", size=4096)
+    row = Symbol(symbol="RowTile", size=64)
+    cl2 = Broadcast(size=2)
+    ch1 = Broadcast(size=1)
+    pad_sl = Pair(
+        left=Stride(inner=hid, stride=128), right=Padding(inner=Broadcast(size=1), padding=8)
+    )
+    bcast_sl = Pair(left=Broadcast(size=8), right=Stride(inner=hid, stride=128))
+    dm_in = Dm(
+        scalar=Scalar.BF16,
+        chip=ch1,
+        cluster=cl2,
+        slice=Stride(inner=hid, stride=16),
+        element=Pair(left=row, right=Modulo(inner=hid, modulo=16)),
+    )
+    dm_sw = Dm(
+        scalar=Scalar.BF16,
+        chip=ch1,
+        cluster=cl2,
+        slice=pad_sl,
+        element=Pair(left=row, right=Modulo(inner=hid, modulo=128)),
+    )
+    q_code_el = Pair(
+        left=Modulo(inner=row, modulo=8),
+        right=Pair(left=Stride(inner=row, stride=8), right=Modulo(inner=hid, modulo=128)),
+    )
+    q_sc_el = Pair(left=Stride(inner=Modulo(inner=hid, modulo=128), stride=128), right=row)
+    sc_pad = Scaled(
+        data=Dm(scalar=Scalar.F8E4M3, chip=ch1, cluster=cl2, slice=pad_sl, element=q_code_el),
+        scale=Dm(scalar=Scalar.F32, chip=ch1, cluster=cl2, slice=pad_sl, element=q_sc_el),
+    )
+    sc_bcast = Scaled(
+        data=Dm(scalar=Scalar.F8E4M3, chip=ch1, cluster=cl2, slice=bcast_sl, element=q_code_el),
+        scale=Dm(scalar=Scalar.F32, chip=ch1, cluster=cl2, slice=bcast_sl, element=q_sc_el),
+    )
+    sched = ScheduleIr(
+        family="test::bcast_fuse",
+        chips=1,
+        inputs=(ValId(0),),
+        outputs=(ValId(3),),
+        values={ValId(0): dm_in, ValId(1): dm_sw, ValId(2): sc_pad, ValId(3): sc_bcast},
+        body=(
+            Op(
+                id=OpId(0),
+                op="Transfer",
+                method=SwitchMethod(tu=ComputeUnit.MAIN, switch=Broadcast1(slice1=8, slice0=1)),
+                args=(Val(val=ValId(0)),),
+                outs=(ValId(1),),
+            ),
+            Op(
+                id=OpId(1),
+                op="Transfer",
+                method=DirectMethod(tu=ComputeUnit.MAIN),
+                args=(Val(val=ValId(1)),),
+                outs=(ValId(2),),
+            ),
+            Op(
+                id=OpId(2),
+                op="Transfer",
+                method=TdmaMethod(),
+                args=(Val(val=ValId(2)),),
+                outs=(ValId(3),),
+            ),
+        ),
+    )
+    visa = VisaIr(
+        function="forward",
+        chips=1,
+        ops={
+            OpId(0): OpWork(
+                (work.Switch("op:0", 1_048_576, 1, "Broadcast1", 1, 2048, ComputeUnit.MAIN),)
+            ),
+            OpId(1): OpWork(
+                (
+                    work.Ve(
+                        "op:1", 524_288, 1, ComputeUnit.MAIN, dtype=Scalar.F8E4M3, slice_ops=8192
+                    ),
+                )
+            ),
+            OpId(2): OpWork(
+                (
+                    work.Sram("op:2", 4_194_304, 2, False, 64, cross_pe=True),
+                    work.Sram("op:2", 131_072, 2, False, 64, cross_pe=True),
+                )
+            ),
+        },
+    )
+    env = Envelope((AxisRange("Row", range(64, 65)),))
+    out = solve(sched, visa, env, m, Duration(3_000_000.0))
+    assert isinstance(out, Optimal | Bounded)
+    cert = certify(out, sched, visa, env, m)
+    assert isinstance(cert, Ok)
+    live = {op.id: op for op in collect_ops(out.schedule.body)}
+    assert OpId(2) not in live
+    m0 = live[OpId(0)].method
+    assert isinstance(m0, SwitchMethod)
+    assert isinstance(m0.switch, TransposedBroadcast1)
+    assert out.schedule.values[ValId(1)] == dm_sw.model_copy(update={"slice": bcast_sl})
+
+
+def test_outer_shift_preserves_modulo_phase_via_origin() -> None:
+    """`lower_derivation` orders outer-shifted ops at CP-SAT `st_tick` and copies via `origin`."""
+    m = Machine()
+    hbm_w = make_hbm(64, 128)
+    dm_w = make_dm(64, 128)
+    sched = ScheduleIr(
+        family="test::mod_phase",
+        chips=1,
+        inputs=(ValId(0),),
+        outputs=(ValId(6),),
+        values={
+            ValId(0): hbm_w,
+            ValId(1): dm_w,
+            ValId(2): dm_w,
+            ValId(3): dm_w,
+            ValId(4): dm_w,
+            ValId(5): dm_w,
+            ValId(6): dm_w,
+        },
+        body=(
+            Empty(out=ValId(4)),
+            Fold(
+                axis="Layer",
+                tile=None,
+                start=Start(axis="Layer"),
+                end=End(axis="Layer"),
+                var="l",
+                carries=(Carry(init=ValId(4), param=ValId(5), result=ValId(3), out=ValId(6)),),
+                body=(
+                    Op(
+                        id=OpId(0),
+                        op="Transfer",
+                        method=TdmaMethod(),
+                        args=(Val(val=ValId(0)), Idx(index=Loop(var="l"))),
+                        outs=(ValId(1),),
+                    ),
+                    Op(
+                        id=OpId(1),
+                        op="Normalize",
+                        method=DirectMethod(tu=ComputeUnit.MAIN),
+                        args=(Val(val=ValId(1)),),
+                        outs=(ValId(2),),
+                    ),
+                    Op(
+                        id=OpId(2),
+                        op="Normalize",
+                        method=DirectMethod(tu=ComputeUnit.MAIN),
+                        args=(Val(val=ValId(2)),),
+                        outs=(ValId(3),),
+                    ),
+                ),
+            ),
+        ),
+    )
+    visa = VisaIr(
+        function="forward",
+        chips=1,
+        ops={
+            OpId(0): OpWork((work.Hbm("op:0", 16_384, 256, HbmDirection.READ, Engine.TDMA),)),
+            OpId(1): OpWork((work.Ve("op:1", 32_768, 2, ComputeUnit.MAIN),)),
+            OpId(2): OpWork((work.Ve("op:2", 32_768, 2, ComputeUnit.MAIN),)),
+        },
+    )
+    env = Envelope((AxisRange("Layer", range(4, 5)),))
+    prog = build_program(sched, visa, env, m)
+    c0 = prog.parameters.op_costs[OpId(0)][(1, 0, 0, False)][0].duration_ticks
+    c1 = prog.parameters.op_costs[OpId(1)][(1, 0, 0, False)][0].duration_ticks
+    c2 = prog.parameters.op_costs[OpId(2)][(1, 0, 0, False)][0].duration_ticks
+    tm = ShapeTiming(
+        shape=0,
+        period=max(10 + c0, c1 + 50 + c2),
+        starts={0: 10, 1: 0, 2: c1 + 50},
+        ends={0: 10 + c0, 1: c1, 2: c1 + 50 + c2},
+    )
+    sol = Solution(
+        sequence=SequenceSol(tiles={0: 1}, hoists={}, shifts={0: 1, 1: 0, 2: 0}, timings=(tm,)),
+        tensor=TensorSol(layouts={0: 0, 1: 0, 2: 0}, edges={}),
+        method=MethodSol(methods={0: 0, 1: 0, 2: 0}),
+    )
+    res = lower_derivation(sched, prog, sol, m, {"Layer": 4})
+    assert isinstance(res, Ok)
+    steady = next(st for st in res.value.value.body if isinstance(st, Fold))
+    order = [st.id for st in steady.body if isinstance(st, Op)]
+    assert order.index(OpId(0)) < order.index(OpId(2))

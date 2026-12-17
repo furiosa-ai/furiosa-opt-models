@@ -67,6 +67,8 @@ def collect_transfer_groups(
         u, w = edge.producer, edge.consumer
         lu = solution.tensor.layouts.get(int(u), 0)
         lw = solution.tensor.layouts.get(int(w), 0)
+        if ten_v.layouts[w][lw].elided:
+            continue
         plans = edge.plans.get((lu, lw))
         if not plans:
             continue
@@ -92,6 +94,8 @@ def collect_transfer_groups(
     for oid in vars_p.op_ids:
         lu = solution.tensor.layouts.get(int(oid), 0)
         lc = ten_v.layouts[oid][lu]
+        if lc.elided:
+            continue
         fid = seq_v.fold_of.get(oid)
         f_info = fold_by_id.get(fid) if fid is not None else None
         chosen_t = solution.sequence.tiles.get(fid) if fid is not None else None

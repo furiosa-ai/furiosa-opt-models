@@ -14,11 +14,12 @@ from ..ir.schedule.method import method_tu
 from ..ir.visa.ir import VisaIr
 from ..machine import Machine
 from .fold import LoopFold
+from .scaling import TileScale, non_tiled_row_scale
 from .transfer import resolve_op_items
 
 __all__ = [
     "Coord", "Event", "EventGraph", "FOLD_THRESHOLD", "Shape", "TileScale",
-    "dm_bytes", "expand", "fold_trips", "parse_op_id",
+    "dm_bytes", "expand", "fold_trips", "non_tiled_row_scale", "parse_op_id",
 ]  # fmt: skip
 
 Coord = tuple[tuple[str, int], ...]
@@ -30,61 +31,6 @@ class Shape:
     """One concrete runtime axis-extent point."""
 
     axes: tuple[tuple[str, int], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class TileScale:
-    """Per-op tile scaling context (`ref_tile -> target_tile`) and matched axis keys."""
-
-    ratio: float
-    ref_tile: int
-    target_tile: int
-    ax_keys: frozenset[str] = frozenset()
-
-    @classmethod
-    def for_op(
-        cls, op: sc.Op, schedule: sc.ScheduleIr, active: tuple[str, int] | None
-    ) -> TileScale | None:
-        """Derives per-op `TileScale` from `schedule.values` against enclosing `Fold.tile`."""
-        if active is None:
-            return None
-        ax, target = active
-        low, matched = ax.lower(), dict[str, int]()
-        for vid in (*(a.val for a in op.args if isinstance(a, sc.Val)), *op.outs):
-            if not isinstance(vt := schedule.values[vid], sc.Hbm | sc.Opaque):
-                for sym, sz in vt.axis_sizes().items():
-                    if sym == ax or low in sym.lower():
-                        matched[sym] = max(matched.get(sym, 0), sz)
-        if not matched:
-            return None
-        ref = matched.get(ax, max(matched.values()))
-        keys = frozenset({low, *(s.lower() for s in matched)})
-        return cls(target / ref, ref, target, keys) if ref > 0 and ref != target else None
-
-    def factor(self, item: work.Item, dpe_sat_rows: int = 0) -> float:
-        """Computes effective hardware tile scaling factor for `item`."""
-        if self.ratio == 1.0:
-            return 1.0
-        match item:
-            case work.Dpe():
-                if item.rows is None and min(self.ref_tile, self.target_tile, dpe_sat_rows) > 0:
-                    dp = (self.ref_tile + dpe_sat_rows - 1) // dpe_sat_rows
-                    tp = (self.target_tile + dpe_sat_rows - 1) // dpe_sat_rows
-                    return (tp / dp) * (self.ratio * self.ref_tile / self.target_tile)
-                return self.ratio
-            case work.Ve() | work.Te():
-                return self.ratio
-            case work.Hbm() | work.Sram() | work.Switch() | work.Link():
-                hit = (
-                    not item.axes
-                    or not self.ax_keys
-                    or any(
-                        a.lower() in self.ax_keys
-                        or any(k in a.lower() for k in self.ax_keys if len(k) >= 3)
-                        for a in item.axes
-                    )
-                )
-                return self.ratio if hit else 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +127,7 @@ def expand(
         st: sc.Op, coord: Coord, active: tuple[str, int] | None, carried: frozenset[sc.ValId]
     ) -> None:
         nonlocal peak_mem
-        ow, ts = visa.work_for(st.id, st.origin), TileScale.for_op(st, schedule, active)
+        ow, ts = visa.work_for(st.id, st.origin), TileScale.for_op(st, schedule, active, extents)
         unit, e0 = method_tu(st.method), len(events)
         for leaf in resolve_op_items(st, visa, schedule, extents, target):
             fac = ts.factor(leaf, dpe_sat_rows) if ts is not None else 1.0
