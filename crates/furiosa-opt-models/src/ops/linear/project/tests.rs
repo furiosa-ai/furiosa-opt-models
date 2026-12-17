@@ -38,7 +38,15 @@ async fn check_cancellation(coded: bool) {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    let mut output = Output::new();
+    // Host allocations reach HBM through PDMA; `Output::new()` is device scratch.
+    // A sentinel also proves the projection writes every row and the zero weight tail.
+    let mut output: Output = HostTensor::<bf16, m![SampleRows, OutputFeatures]>::from_vec(vec![
+        bf16::from_f32(-123.0);
+        SampleRows::SIZE * OutputFeatures::SIZE
+    ])
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
     if coded {
         let codes: Vec<_> = (0..OutputFeatures::SIZE * InputFeatures::SIZE)
             .map(|at| {

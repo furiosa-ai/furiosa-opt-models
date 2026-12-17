@@ -79,4 +79,84 @@ mod tests {
             -8.344650268554688e-6
         );
     }
+
+    /// Both the stored NPU cancellation row and independent FP64 dot products bound the
+    /// final BF16 answer. Keep the discarded part of each partial sum through reduction.
+    #[test]
+    fn kv_cancellation_parts_retain_their_bf16_rounding_residuals() {
+        fn sum(values: &[f32], order: usize) -> f32 {
+            match order {
+                0 => values.iter().copied().sum(),
+                1 => values.iter().rev().copied().sum(),
+                2 => values
+                    .iter()
+                    .step_by(2)
+                    .chain(values.iter().skip(1).step_by(2))
+                    .copied()
+                    .sum(),
+                3 => {
+                    let mut values = values.to_vec();
+                    while values.len() > 1 {
+                        values = values.chunks_exact(2).map(|p| p[0] + p[1]).collect();
+                    }
+                    values[0]
+                }
+                4 => {
+                    let mut lanes = [0.0f32; 8];
+                    for chunk in values.chunks_exact(8) {
+                        for (lane, &value) in lanes.iter_mut().zip(chunk) {
+                            *lane += value;
+                        }
+                    }
+                    ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+                        + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+                }
+                _ => unreachable!(),
+            }
+        }
+        let fixture = Fixture::new();
+        let partials = |input: usize, output: usize, order: usize| {
+            (0..WIDTH / 32)
+                .map(|part| {
+                    let products = core::array::from_fn::<_, 32, _>(|at| {
+                        let at = 32 * part + at;
+                        fixture.input[input * WIDTH + at].to_f32()
+                            * fixture.restored(output, at).to_f32()
+                    });
+                    sum(&products, order)
+                })
+                .collect::<Vec<_>>()
+        };
+        // This independent eight-lane sum reproduces the captured row10/column72 failure.
+        let ordinary = sum(&partials(1, 1, 4), 4);
+        assert_eq!(bf16::from_f32(ordinary).to_f32(), -1.5079975128173828e-5);
+        assert_ne!(
+            bf16::from_f32(ordinary),
+            bf16::from_f32(fixture.expected(1, 1) as f32)
+        );
+        for inner in 0..5 {
+            for outer in 0..5 {
+                for input in 0..INPUTS {
+                    for output in 0..WEIGHTS {
+                        let partial = partials(input, output, inner);
+                        let high = partial
+                            .iter()
+                            .map(|&p| bf16::from_f32(p).to_f32())
+                            .collect::<Vec<_>>();
+                        let low = partial
+                            .iter()
+                            .zip(&high)
+                            .map(|(&p, &h)| p - h)
+                            .collect::<Vec<_>>();
+                        let actual = bf16::from_f32(sum(&high, outer) + sum(&low, outer));
+                        let expected = bf16::from_f32(fixture.expected(input, output) as f32);
+                        assert_eq!(
+                            actual, expected,
+                            "input{input} output{output} inner{inner} outer{outer}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

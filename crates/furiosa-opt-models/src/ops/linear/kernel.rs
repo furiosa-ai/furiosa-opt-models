@@ -933,7 +933,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         #[unroll]
         for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
             let lanes = rows.forward(&mut *device, (at, PhantomData::<B>));
-            epilogue.store(Self::sums(device, weight, &lanes), result, slab, at);
+            epilogue.project(device, weight, &lanes, result, slab, at);
         }
     }
 
@@ -979,6 +979,23 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 /// result.
 trait Epilogue<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> {
     type Result;
+
+    fn project(
+        &self,
+        device: &mut Device,
+        weight: &Resident<In, Out, X>,
+        lanes: &Lanes<In, Out, Rows, B, X>,
+        result: &mut Self::Result,
+        slab: usize,
+        at: usize,
+    ) {
+        self.store(
+            Contraction::<In, Out>::sums(device, weight, lanes),
+            result,
+            slab,
+            at,
+        );
+    }
 
     /// Writes the sums of slab `slab` and batch `at`.
     fn store(
@@ -1056,6 +1073,115 @@ impl Rounded {
             .commit_trim::<Packet>()
     }
 
+    /// Reduce cancellation-sensitive K/V partials as a BF16 high part and FP32 residual.
+    /// The high sums carry fewer significand bits, so their cancellation does not discard
+    /// the residual that determines which side of a final BF16 midpoint the result occupies.
+    fn compensated<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M>(
+        device: &mut Device,
+        partial: &DmTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![Out % ({ Block<In, Out> }), { Count<Rows, B> }, { Layout<Rows>::Lanes } # 8],
+        >,
+        result: &mut Result<In, Out, Rows, X>,
+        slab: usize,
+        at: usize,
+    ) {
+        type Time<I, O, R, B> = m![O % ({ Block<I, O> }), { Count<R, B> }];
+        type Packet<R> = m![{ Layout<R>::Lanes } # 8];
+        let high: DmTensor<
+            bf16,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .main
+            .begin(partial.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .cast::<bf16, m![{ Layout<Rows>::Lanes } # 16]>()
+            .commit_trim::<Packet<Rows>>()
+            .commit();
+        let rounded: VrfTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .sub
+            .begin(high.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .to_vrf();
+        let low: DmTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .main
+            .begin(partial.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Time<In, Out, Rows, B> }, { Packet<Rows> } / 4], m![{ Packet<Rows> } % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &rounded)
+            .vector_widen_concat::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_final()
+            .commit_trim::<Packet<Rows>>()
+            .commit();
+        drop(rounded);
+        let total: VrfTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            Reduced<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .main
+            .begin(high.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Reduced<In, Out>, Time<In, Out, Rows, B>>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let sums = device.main.begin(low.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Reduced<In, Out>, Time<In, Out, Rows, B>>(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Time<In, Out, Rows, B> }, { Packet<Rows> } / 4], m![{ Packet<Rows> } % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &total)
+            .vector_widen_concat::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_final();
+        Self::tail::<
+            _,
+            _,
+            _,
+            _,
+            m![{ Layout<Rows>::Lanes }],
+            m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+            m![Out % 4],
+            _,
+            _,
+        >(
+            sums,
+            Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
+        );
+    }
+
     /// The table's reduced sums rounded into the cells of slab `slab` and batch `at`, four outputs
     /// a packet.
     fn round<
@@ -1103,6 +1229,33 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
     for Rounded
 {
     type Result = Result<In, Out, Rows, X>;
+
+    fn project(
+        &self,
+        device: &mut Device,
+        weight: &Resident<In, Out, X>,
+        lanes: &Lanes<In, Out, Rows, B, X>,
+        result: &mut Self::Result,
+        slab: usize,
+        at: usize,
+    ) {
+        if const { In::SIZE == 1024 && Out::SIZE == 1024 } {
+            let partial = Contraction::<In, Out>::sums(device, weight, lanes)
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
+                .commit();
+            Self::compensated::<In, Out, Rows, B, X>(device, &partial, result, slab, at);
+        } else {
+            self.store(
+                Contraction::<In, Out>::sums(device, weight, lanes),
+                result,
+                slab,
+                at,
+            );
+        }
+    }
 
     fn store(
         &self,
