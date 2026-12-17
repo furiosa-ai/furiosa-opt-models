@@ -87,6 +87,8 @@ type Partition<R, H, G, D, const SCALE: usize, X> = Geometry<
 >;
 type KeysValues<R, H, D, X, Histories> =
     DmTensor<bf16, X, Cluster<R, H>, Slices<R, H>, m![{ Histories }, KeyValue, Cache % 32, D]>;
+type Query<R, H, G, D, X> =
+    DmTensor<bf16, X, Cluster<R, H>, Slices<R, H>, m![{Layout<R,H>::Count}, G, D]>;
 type Mask<R, H, X> =
     DmTensor<f32, X, Cluster<R, H>, Slices<R, H>, m![{Layout<R,H>::Count}, Cache % 32]>;
 type Rows<R, H, G, D, X> = HbmTensor<bf16, X, m![R, H, G, D]>;
@@ -263,6 +265,19 @@ impl<R: AxisName, W: AxisName, X: M> PageSource<R, X> for Stream<R, W, X> {
             .by_byte_offsets(&offsets)
             .prefix::<m![BlockIndex], _>(&lengths, 0)
             .to_dm(&mut device.tdma);
+        let bias = self.load_bias::<H>(device, group, window);
+        // SAFETY: each shard holds two consecutive blocks of 16 tokens.
+        (unsafe { kv.reshape() }, bias)
+    }
+}
+
+impl<R: AxisName, W: AxisName, X: M> Stream<R, W, X> {
+    fn load_bias<H: AxisName>(
+        &self,
+        device: &mut Device,
+        group: usize,
+        window: usize,
+    ) -> Mask<R, H, X> {
         let masks = select::<R, W, X, H, Layout<R, H>::Count>(device, &self.masks, group, window);
         let bias = self
             .bias
@@ -270,7 +285,7 @@ impl<R: AxisName, W: AxisName, X: M> PageSource<R, X> for Stream<R, W, X> {
             .by_byte_offsets(&masks);
         // The same causal mask applies to both KV heads. Duplicate across
         // clusters for wide tiles or within one cluster for small decode.
-        let bias: Mask<R, H, X> = if const { Heads::<R, H>::SIZE == 1 } {
+        if const { Heads::<R, H>::SIZE == 1 } {
             let mask: DmTensor<
                 f32,
                 X,
@@ -290,9 +305,73 @@ impl<R: AxisName, W: AxisName, X: M> PageSource<R, X> for Stream<R, W, X> {
             > = bias.to_dm(&mut device.tdma);
             // SAFETY: the two copies coincide with the two local head slices.
             unsafe { mask.reshape() }
+        }
+    }
+}
+
+impl<R: AxisName, W: AxisName, X: M> Stream<R, W, X> {
+    /// A single request spanning both 128-row groups. Load one copy of
+    /// the keys and values with separate masks for the two sets of queries.
+    fn load_pair<H: AxisName, D: AxisName>(
+        &self,
+        device: &mut Device,
+        pool: &Blocks<H, D, bf16, X>,
+        prefix: usize,
+        window: usize,
+    ) -> (KeysValues<R, H, D, X, m![1]>, Mask<R, H, X>, Mask<R, H, X>) {
+        // SAFETY: a single request's list starts at table offset zero.
+        // Its active windows are consecutive full BlockIndex records.
+        let offsets: HbmTensor<i32, X, m![BlockIndex]> = unsafe {
+            self.table
+                .view()
+                .reshape::<X, m![R, W, BlockIndex]>()
+                .tile::<m![R], 1, m![R=1 # R,W,BlockIndex]>(0)
+                .tile::<m![W], 1, m![R=1 # R,W=1 # W,BlockIndex]>(window)
+                .reshape::<X, m![BlockIndex]>()
+                .alias()
         };
-        // SAFETY: each shard holds two consecutive blocks of 16 tokens.
-        (unsafe { kv.reshape() }, bias)
+        // One KV head per cluster and 16 query lanes per head.
+        // Broadcast the same 32 blocks to every lane.
+        type Window<R, H, D, X> = DmTensor<
+            bf16,
+            X,
+            Cluster<R, H>,
+            m![16, BlockIndex / 2],
+            m![KeyValue, BlockIndex % 2, Block, D],
+        >;
+        if window + 2 < prefix {
+            let kv: Window<R, H, D, X> = pool
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, H, D]>()
+                .by_byte_offsets(&offsets)
+                .to_dm(&mut device.tdma);
+            let mut bias = Mask::<R, H, X>::new();
+            bias.view_mut().memset(0., &mut device.sub);
+            let mut second = Mask::<R, H, X>::new();
+            second.view_mut().memset(0., &mut device.sub);
+            // SAFETY: two adjacent blocks form one 32-token shard per lane.
+            // SAFETY: two adjacent blocks form one 32-token shard per lane.
+            return (unsafe { kv.reshape() }, bias, second);
+        }
+        // The last query sees a superset of all other visible blocks.
+        // Per-row masks still hide later keys, even in a window
+        // containing no visible keys for some earlier rows.
+        let mut lengths = HbmTensor::<i32, X, m![1]>::new();
+        self.lengths
+            .view()
+            .tile::<m![W], 1, m![W=1 # W,R]>(window)
+            .tile::<m![R], 1, m![W=1 # W,R=1 # R]>(R::SIZE - 1)
+            .to_hbm_view(&mut device.tdma, lengths.view_mut());
+        let kv: Window<R, H, D, X> = pool
+            .tokens
+            .gather::<m![1], m![Block, KeyValue, H, D]>()
+            .by_byte_offsets(&offsets)
+            .prefix::<m![BlockIndex], _>(&lengths, 0)
+            .to_dm(&mut device.tdma);
+        let bias = self.load_bias::<H>(device, 0, window);
+        let second = self.load_bias::<H>(device, 1, window);
+        // SAFETY: two adjacent blocks form one 32-token shard per lane.
+        (unsafe { kv.reshape() }, bias, second)
     }
 }
 
@@ -418,6 +497,46 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         output
     }
 
+    /// Fold both 128-row groups over each window of the same request,
+    /// preserving separate per-query partials, masks and reduction order.
+    pub(crate) fn paired_prefill<R: AxisName, W: AxisName, X: M>(
+        &self,
+        device: &mut Device,
+        query: &Rows<R, H, G, D, X>,
+        pool: &Blocks<H, D, bf16, X>,
+        pages: &Stream<R, W, X>,
+        rest: usize,
+        prefix: usize,
+        mut prefetch: impl FnMut(&mut Device),
+    ) -> Rows<R, H, G, D, X> {
+        const {
+            assert!(R::SIZE == 256 && H::SIZE == 2 && W::SIZE > 1);
+        }
+        let first = Self::read_query(device, query, 0);
+        let second = Self::read_query(device, query, 1);
+        let (kv, bias0, bias1) = pages.load_pair(device, pool, prefix, 0);
+        prefetch(device);
+        let (mut c0, mut l0) = Self::compute(device, &first, &kv, bias0);
+        let (mut c1, mut l1) = Self::compute(device, &second, &kv, bias1);
+        for at in 0..rest {
+            let (kv, bias0, bias1) = pages.load_pair(device, pool, prefix, at + 1);
+            let (p, l) = Self::compute(device, &first, &kv, bias0);
+            (c0, l0) = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::fold(
+                device, &c0, &l0, &p, &l,
+            );
+            let (p, l) = Self::compute(device, &second, &kv, bias1);
+            (c1, l1) = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::fold(
+                device, &c1, &l1, &p, &l,
+            );
+        }
+        let mut output = Rows::<R, H, G, D, X>::new();
+        let merged = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::finish(device, c0, l0);
+        Self::write_group(device, &merged, &mut output, 0);
+        let merged = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::finish(device, c1, l1);
+        Self::write_group(device, &merged, &mut output, 1);
+        output
+    }
+
     fn group<R: AxisName, P: PageSource<R, X>, X: M, const LAST: bool, Histories: M>(
         &self,
         device: &mut Device,
@@ -439,43 +558,10 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
                     || (Histories::SIZE == 1 && Layout::<R, H>::Count::SIZE == 8 && P::WINDOWS > 1)
             );
         }
-        let q: DmTensor<bf16, X, Cluster<R, H>, Agreed<R, H>, m![{Layout<R,H>::Count}, G, D]> =
-            query
-                .view()
-                .tile::<Layout<R, H>::Groups, 1, Layout<R, H>::Elements<m![H, G, D]>>(group)
-                .to_dm(&mut device.tdma);
-        // SAFETY: each copy of the query feeds one shard in the same physical slice.
-        let q: DmTensor<bf16, X, Cluster<R, H>, Slices<R, H>, m![{Layout<R,H>::Count}, G, D]> =
-            unsafe { q.reshape() };
+        let q = Self::read_query(device, query, group);
         let load = |device: &mut Device, window: usize| {
             pages.load::<H, D, Histories>(device, pool, group, window)
         };
-        let compute =
-            |device: &mut Device, kv: KeysValues<R, H, D, X, Histories>, bias: Mask<R, H, X>| {
-                let mut partial = shard::Partial::<Partition<R, H, G, D, SCALE, X>>::new();
-                let mut lse = shard::Local::<Partition<R, H, G, D, SCALE, X>>::new();
-                <Partition<R, H, G, D, SCALE, X> as shard::Partition>::attend_precise::<
-                    Layout<R, H>::Count,
-                    Histories,
-                    Layout<R, H>::Count,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    device,
-                    q.view(),
-                    kv.view()
-                        .tile::<m![KeyValue], 1, m![{Histories},KeyValue = 1 # 2,Cache % 32,D]>(0),
-                    kv.view()
-                        .tile::<m![KeyValue], 1, m![{Histories},KeyValue = 1 # 2,Cache % 32,D]>(1),
-                    bias.view(),
-                    partial.view_mut(),
-                    lse.view_mut(),
-                );
-                (partial, lse)
-            };
         // Prefill amortizes the projection transfer across many rows.
         // For decode, issuing it after the last gather prevents earlier
         // windows from blocking subsequent KV reads on the DMA engine.
@@ -483,7 +569,7 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         if (const { !LAST || P::WINDOWS == 1 }) || rest == 0 {
             prefetch(device);
         }
-        let (partial, lse) = compute(device, kv, bias);
+        let (partial, lse) = Self::compute(device, &q, &kv, bias);
         let merged = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::remaining(
             device,
             rest,
@@ -494,9 +580,66 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
                 if (const { LAST && P::WINDOWS > 1 }) && window == rest {
                     prefetch(device);
                 }
-                compute(device, kv, bias)
+                Self::compute(device, &q, &kv, bias)
             },
         );
+        Self::write_group(device, &merged, output, group);
+    }
+
+    fn read_query<R: AxisName, X: M>(
+        device: &mut Device,
+        query: &Rows<R, H, G, D, X>,
+        group: usize,
+    ) -> Query<R, H, G, D, X> {
+        let q: DmTensor<bf16, X, Cluster<R, H>, Agreed<R, H>, m![{Layout<R,H>::Count}, G, D]> =
+            query
+                .view()
+                .tile::<Layout<R, H>::Groups, 1, Layout<R, H>::Elements<m![H, G, D]>>(group)
+                .to_dm(&mut device.tdma);
+        // SAFETY: each copy of the query feeds one shard in the same physical slice.
+        let q: DmTensor<bf16, X, Cluster<R, H>, Slices<R, H>, m![{Layout<R,H>::Count}, G, D]> =
+            unsafe { q.reshape() };
+        q
+    }
+    fn compute<R: AxisName, X: M, Histories: M>(
+        device: &mut Device,
+        q: &Query<R, H, G, D, X>,
+        kv: &KeysValues<R, H, D, X, Histories>,
+        bias: Mask<R, H, X>,
+    ) -> (
+        shard::Partial<Partition<R, H, G, D, SCALE, X>>,
+        shard::Local<Partition<R, H, G, D, SCALE, X>>,
+    ) {
+        let mut partial = shard::Partial::<Partition<R, H, G, D, SCALE, X>>::new();
+        let mut lse = shard::Local::<Partition<R, H, G, D, SCALE, X>>::new();
+        <Partition<R, H, G, D, SCALE, X> as shard::Partition>::attend_precise::<
+            Layout<R, H>::Count,
+            Histories,
+            Layout<R, H>::Count,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(
+            device,
+            q.view(),
+            kv.view()
+                .tile::<m![KeyValue], 1, m![{Histories},KeyValue = 1 # 2,Cache % 32,D]>(0),
+            kv.view()
+                .tile::<m![KeyValue], 1, m![{Histories},KeyValue = 1 # 2,Cache % 32,D]>(1),
+            bias.view(),
+            partial.view_mut(),
+            lse.view_mut(),
+        );
+        (partial, lse)
+    }
+    fn write_group<R: AxisName, X: M>(
+        device: &mut Device,
+        merged: &shard::Attended<Partition<R, H, G, D, SCALE, X>>,
+        output: &mut Rows<R, H, G, D, X>,
+        group: usize,
+    ) {
         merged.view().to_hbm_view(
             &mut device.tdma,
             output
@@ -509,6 +652,24 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
 // Each of the 32 lanes sees four or eight consecutive prompt queries.
 type SlidingRows<R> = m![R % (R / 32)];
 type SlidingLanes<R> = m![R / (R / 32)];
+
+type PackedShards<R> = m![{SlidingLanes<R>}, Cache % 256 / 32];
+type Replicas<R> = m![{SlidingLanes<R>}, 8];
+type ResultSlices<R> = m![{SlidingLanes<R>},1 # 8];
+type Short<R, H, G, D, X, const SCALE: usize> = Geometry<
+    X,
+    m![H],
+    PackedShards<R>,
+    Replicas<R>,
+    ResultSlices<R>,
+    SlidingRows<R>,
+    m![G],
+    m![D],
+    m![Cache % 32],
+    Cache,
+    8,
+    SCALE,
+>;
 
 impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D, SCALE> {
     /// Prefill a local window of 128 tokens with up to 15 masked positions
@@ -540,25 +701,66 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         shared: bool,
         prefetch: impl FnOnce(&mut Device) -> T,
     ) -> (Rows<R, H, G, D, X>, T) {
-        type PackedShards<R> = m![{SlidingLanes<R>}, Cache % 256 / 32];
-        type Replicas<R> = m![{SlidingLanes<R>}, 8];
-        type ResultSlices<R> = m![{SlidingLanes<R>},1 # 8];
-        type Short<R, H, G, D, X, const SCALE: usize> = Geometry<
-            X,
-            m![H],
-            PackedShards<R>,
-            Replicas<R>,
-            ResultSlices<R>,
-            SlidingRows<R>,
-            m![G],
-            m![D],
-            m![Cache % 32],
-            Cache,
-            8,
-            SCALE,
-        >;
+        if const { R::SIZE == 256 } {
+            self.sliding_rows::<8, 7, _, _, _, _>(device, query, pool, pages, shared, prefetch)
+        } else {
+            self.sliding_rows::<4, 3, _, _, _, _>(device, query, pool, pages, shared, prefetch)
+        }
+    }
+
+    /// All rows in the selected interval use one history. Name the
+    /// contraction rows without padding so each history enters the TRF
+    /// once, including when the last query occupies the second slot.
+    fn sliding_part<const N: usize, const COUNT: usize, R: AxisName, X: M>(
+        device: &mut Device,
+        q: &DmTensor<bf16, X, m![H], PackedShards<R>, m![{SlidingRows<R>},G,D]>,
+        kv: &DmTensor<bf16, X, m![H], PackedShards<R>, m![R % 2, KeyValue, Cache % 32, D]>,
+        bias: &DmTensor<f32, X, m![H], PackedShards<R>, m![{SlidingRows<R>},Cache%32]>,
+        partial: &mut shard::Partial<Short<R, H, G, D, X, SCALE>>,
+        lse: &mut shard::Local<Short<R, H, G, D, X, SCALE>>,
+        start: usize,
+        slot: usize,
+    ) {
+        <Short<R, H, G, D, X, SCALE> as shard::Partition>::attend_precise::<
+            m![{SlidingRows<R>}={COUNT} # {COUNT}],
+            m![1],
+            m![{SlidingRows<R>}={COUNT} # {COUNT}],
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(
+            device,
+            q.view()
+                .tile::<SlidingRows<R>, COUNT, m![{SlidingRows<R>}={COUNT}#{N},G,D]>(start),
+            kv.view()
+                .tile::<m![R % 2], 1, m![R%2=1#2,KeyValue,Cache%32,D]>(slot)
+                .tile::<m![KeyValue], 1, m![R%2=1#2,KeyValue=1#2,Cache%32,D]>(0),
+            kv.view()
+                .tile::<m![R % 2], 1, m![R%2=1#2,KeyValue,Cache%32,D]>(slot)
+                .tile::<m![KeyValue], 1, m![R%2=1#2,KeyValue=1#2,Cache%32,D]>(1),
+            bias.view()
+                .tile::<SlidingRows<R>, COUNT, m![{SlidingRows<R>}={COUNT}#{N},Cache%32]>(start),
+            partial
+                .view_mut()
+                .tile::<SlidingRows<R>, COUNT, m![{SlidingRows<R>}={COUNT}#{!}{N},G,D]>(start),
+            lse.view_mut()
+                .tile::<SlidingRows<R>, COUNT, m![{SlidingRows<R>}={COUNT}#{!}{N},G,1#8]>(start),
+        );
+    }
+
+    fn sliding_rows<const N: usize, const PRIOR: usize, R: AxisName, W: AxisName, X: M, T>(
+        &self,
+        device: &mut Device,
+        query: &Rows<R, H, G, D, X>,
+        pool: &Blocks<H, D, bf16, X>,
+        pages: &Pages<R, W, X>,
+        shared: bool,
+        prefetch: impl FnOnce(&mut Device) -> T,
+    ) -> (Rows<R, H, G, D, X>, T) {
         const {
-            assert!(H::SIZE == 2 && W::SIZE == 1 && (R::SIZE == 128 || R::SIZE == 256));
+            assert!(H::SIZE == 2 && W::SIZE == 1 && R::SIZE == 32 * N && PRIOR + 1 == N);
         }
         let q: DmTensor<bf16, X, m![H], Replicas<R>, m![{ SlidingRows<R> }, G, D]> =
             query.to_dm(&mut device.tdma);
@@ -567,103 +769,134 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
             unsafe { q.reshape() };
         type Lanes<R> = m![{SlidingLanes<R>}, BlockIndex % 16 / 2];
         type Items<D> = m![KeyValue, BlockIndex % 2, Block, D];
-        let kv: DmTensor<bf16, X, m![H], Lanes<R>, m![{SlidingRows<R>},{Items<D>}]> = if shared {
-            // The last row of an aligned lane pair can start on a new page.
-            // Read its list and the penultimate list independently.
-            axes![LaneHalf = 2];
-            type PairLanes<R> = m![R / (R / 16), LaneHalf, BlockIndex % 16 / 2];
-            type Runs<R> = m![R / (R / 16), R % 2];
-            type Pairs<R> = m![R % (R / 16) / 2];
-            type Last<R> = m![R / (R/16), {Pairs<R>}=1#({Pairs<R>}),R%2];
-            let last_pair = Pairs::<R>::SIZE - 1;
-            let mut offsets: HbmTensor<i32, X, m![{Runs<R>}, BlockIndex % 16]> = HbmTensor::new();
-            pages.table.view()
-                .tile::<Pairs<R>,1,m![{Last<R>},W,BlockIndex]>(last_pair)
-                .tile::<m![BlockIndex/16],1,m![{Last<R>},W,BlockIndex / 16 = 1 # 2, BlockIndex % 16]>(0)
-                .to_hbm_view(&mut device.tdma,offsets.view_mut());
-            let mut lengths: HbmTensor<i32, X, Runs<R>> = HbmTensor::new();
-            pages
-                .lengths
-                .view()
-                .tile::<Pairs<R>, 1, m![W,{Last<R>}]>(last_pair)
-                .to_hbm_view(&mut device.tdma, lengths.view_mut());
-            // Each lane receives both lists. The anonymous two-way
-            // broadcast avoids copying the first list between slices.
-            let pair: DmTensor<
-                bf16,
-                X,
-                m![H],
-                m![R / (R / 16), 2, BlockIndex % 16 / 2],
-                m![R % 2, {Items<D>}],
-            > = pool
-                .tokens
-                .gather::<m![1], m![Block, KeyValue, H, D]>()
-                .by_byte_offsets(&offsets)
-                .prefix::<m![BlockIndex % 16], _>(&lengths, 0)
-                .to_dm(&mut device.tdma);
-            type List<R> = m![R % 2 / 1];
-            type OneList<R, D> = m![{List<R>} = 1 # 2, {Items<D>}];
-            // SAFETY: label the replica axis without moving any data.
-            // LaneHalf selects which replica consumes the last list.
-            let pair: DmTensor<bf16, X, m![H], PairLanes<R>, m![R % 2, {Items<D>}]> =
-                unsafe { pair.reshape() };
-            let first = pair.view().tile::<List<R>, 1, OneList<R, D>>(0);
-            // Broadcast the first list, then replace only the last query.
-            // Individual masks still determine the visible keys in each row.
-            type Streams<R, D> = m![{SlidingRows<R>}, KeyValue, BlockIndex % 2, Block, D / 16];
-            let mut kv: DmTensor<bf16, X, m![H], PairLanes<R>, m![{SlidingRows<R>},{Items<D>}]> =
-                device
+        let mut partial = shard::Partial::<Short<R, H, G, D, X, SCALE>>::new();
+        let mut lse = shard::Local::<Short<R, H, G, D, X, SCALE>>::new();
+        let mask = |device:&mut Device| -> DmTensor<f32,X,m![H],PackedShards<R>,m![{SlidingRows<R>},Cache%32]> {
+            pages.bias.view()
+                .tile::<m![Cache / 256],1,m![R,W,Cache / 256 = 1 # 2,Cache % 256]>(0)
+                .to_dm(&mut device.tdma)
+        };
+        let weight = if shared {
+            let kv: DmTensor<bf16, X, m![H], Lanes<R>, m![R % 2,{Items<D>}]> = {
+                // The last row of an aligned lane pair can start on a new page.
+                // Read its list and the penultimate list independently.
+                axes![LaneHalf = 2];
+                type PairLanes<R> = m![R / (R / 16), LaneHalf, BlockIndex % 16 / 2];
+                type Runs<R> = m![R / (R / 16), R % 2];
+                type Pairs<R> = m![R % (R / 16) / 2];
+                type Last<R> = m![R / (R/16), {Pairs<R>}=1#({Pairs<R>}),R%2];
+                let last_pair = Pairs::<R>::SIZE - 1;
+                let mut offsets: HbmTensor<i32, X, m![{Runs<R>}, BlockIndex % 16]> =
+                    HbmTensor::new();
+                pages.table.view()
+                    .tile::<Pairs<R>,1,m![{Last<R>},W,BlockIndex]>(last_pair)
+                    .tile::<m![BlockIndex/16],1,m![{Last<R>},W,BlockIndex / 16 = 1 # 2, BlockIndex % 16]>(0)
+                    .to_hbm_view(&mut device.tdma,offsets.view_mut());
+                let mut lengths: HbmTensor<i32, X, Runs<R>> = HbmTensor::new();
+                pages
+                    .lengths
+                    .view()
+                    .tile::<Pairs<R>, 1, m![W,{Last<R>}]>(last_pair)
+                    .to_hbm_view(&mut device.tdma, lengths.view_mut());
+                // Each lane receives both lists. The anonymous two-way
+                // broadcast avoids copying the first list between slices.
+                let pair: DmTensor<
+                    bf16,
+                    X,
+                    m![H],
+                    m![R / (R / 16), 2, BlockIndex % 16 / 2],
+                    m![R % 2, {Items<D>}],
+                > = pool
+                    .tokens
+                    .gather::<m![1], m![Block, KeyValue, H, D]>()
+                    .by_byte_offsets(&offsets)
+                    .prefix::<m![BlockIndex % 16], _>(&lengths, 0)
+                    .to_dm(&mut device.tdma);
+                type List<R> = m![R % 2 / 1];
+                type OneList<R, D> = m![{List<R>} = 1 # 2, {Items<D>}];
+                // SAFETY: label the replica axis without moving any data.
+                // LaneHalf selects which replica consumes the last list.
+                let pair: DmTensor<bf16, X, m![H], PairLanes<R>, m![R % 2, {Items<D>}]> =
+                    unsafe { pair.reshape() };
+                let first = pair.view().tile::<List<R>, 1, OneList<R, D>>(0);
+                // Broadcast the first list, then replace only the last query.
+                // Individual masks still determine the visible keys in each row.
+                type Streams<R, D> = m![R % 2, KeyValue, BlockIndex % 2, Block, D / 16];
+                let mut kv: DmTensor<bf16, X, m![H], PairLanes<R>, m![R % 2,{Items<D>}]> = device
                     .main
                     .begin(first)
                     .fetch::<Streams<R, D>, m![D % 16]>()
                     .collect::<Streams<R, D>, m![D % 16]>()
                     .commit_trim::<m![D % 16]>()
                     .commit();
-            pair.view()
-                .slice_tile::<m![LaneHalf], 1, m![R/(R/16), LaneHalf=1#2,BlockIndex%16/2]>(1)
-                .tile::<List<R>,1,OneList<R,D>>(1)
-                .to_dm_view(
-                    &mut device.tdma,
-                    kv.view_mut()
-                        .slice_tile::<m![LaneHalf], 1, m![R/(R/16), LaneHalf=1#{!}2,BlockIndex%16/2]>(1)
-                        .tile::<SlidingRows<R>, 1, m![{SlidingRows<R>}=1#{!}(R/32),{Items<D>}]>(
-                            SlidingRows::<R>::SIZE - 1,
-                        ),
-                );
-            // SAFETY: two adjacent lanes per pair reconstruct the original
-            // 32-lane slice order. Every shard stays in its physical slice.
-            unsafe { kv.reshape() }
+                pair.view()
+                    .slice_tile::<m![LaneHalf], 1, m![R/(R/16), LaneHalf=1#2,BlockIndex%16/2]>(1)
+                    .tile::<List<R>,1,OneList<R,D>>(1)
+                    .to_dm_view(
+                        &mut device.tdma,
+                        kv.view_mut()
+                            .slice_tile::<m![LaneHalf], 1, m![R/(R/16), LaneHalf=1#{!}2,BlockIndex%16/2]>(1)
+                            .tile::<m![R%2], 1, m![R % 2=1#{!}2,{Items<D>}]>(
+                                1,
+                            ),
+                    );
+                // SAFETY: two adjacent lanes per pair reconstruct the original
+                // 32-lane slice order. Every shard stays in its physical slice.
+                unsafe { kv.reshape() }
+            };
+            // SAFETY: two consecutive 16-token blocks form one 32-token shard.
+            let kv: DmTensor<bf16, X, m![H], PackedShards<R>, m![R % 2, KeyValue, Cache % 32, D]> =
+                unsafe { kv.reshape() };
+            let bias = mask(device);
+            let weight = prefetch(device);
+            // The first queries share the penultimate page list. The last
+            // query may start on a new page and needs its own history.
+            Self::sliding_part::<N, PRIOR, R, X>(
+                device,
+                &q,
+                &kv,
+                &bias,
+                &mut partial,
+                &mut lse,
+                0,
+                0,
+            );
+            Self::sliding_part::<N, 1, R, X>(
+                device,
+                &q,
+                &kv,
+                &bias,
+                &mut partial,
+                &mut lse,
+                PRIOR,
+                1,
+            );
+            weight
         } else {
-            let mut offsets: HbmTensor<i32, X, m![R, BlockIndex % 16]> = HbmTensor::new();
-            pages
-                .table
-                .view()
-                .tile::<m![BlockIndex / 16], 1, m![R,W,BlockIndex/16=1#2,BlockIndex%16]>(0)
-                .to_hbm_view(&mut device.tdma, offsets.view_mut());
-            pool.tokens
-                .gather::<m![1], m![Block, KeyValue, H, D]>()
-                .by_byte_offsets(&offsets)
-                .prefix::<m![BlockIndex % 16], _>(&pages.lengths, 0)
-                .to_dm(&mut device.tdma)
-        };
-        // SAFETY: two consecutive 16-token blocks form one 32-token shard.
-        let kv: DmTensor<
-            bf16,
-            X,
-            m![H],
-            PackedShards<R>,
-            m![{ SlidingRows<R> }, KeyValue, Cache % 32, D],
-        > = unsafe { kv.reshape() };
-        let bias: DmTensor<f32, X, m![H], PackedShards<R>, m![{ SlidingRows<R> }, Cache % 32]> =
-            pages
-                .bias
-                .view()
-                .tile::<m![Cache / 256], 1, m![R,W, Cache / 256 = 1 # 2, Cache % 256]>(0)
-                .to_dm(&mut device.tdma);
-        let weight = prefetch(device);
-        let mut partial = shard::Partial::<Short<R, H, G, D, X, SCALE>>::new();
-        let mut lse = shard::Local::<Short<R, H, G, D, X, SCALE>>::new();
-        <Short<R, H, G, D, X, SCALE> as shard::Partition>::attend_precise::<
+            let kv: DmTensor<bf16, X, m![H], Lanes<R>, m![{SlidingRows<R>},{Items<D>}]> = {
+                let mut offsets: HbmTensor<i32, X, m![R, BlockIndex % 16]> = HbmTensor::new();
+                pages
+                    .table
+                    .view()
+                    .tile::<m![BlockIndex / 16], 1, m![R,W,BlockIndex/16=1#2,BlockIndex%16]>(0)
+                    .to_hbm_view(&mut device.tdma, offsets.view_mut());
+                pool.tokens
+                    .gather::<m![1], m![Block, KeyValue, H, D]>()
+                    .by_byte_offsets(&offsets)
+                    .prefix::<m![BlockIndex % 16], _>(&pages.lengths, 0)
+                    .to_dm(&mut device.tdma)
+            };
+            // SAFETY: two consecutive 16-token blocks form one 32-token shard.
+            let kv: DmTensor<
+                bf16,
+                X,
+                m![H],
+                PackedShards<R>,
+                m![{ SlidingRows<R> }, KeyValue, Cache % 32, D],
+            > = unsafe { kv.reshape() };
+            let bias = mask(device);
+            let weight = prefetch(device);
+            <Short<R, H, G, D, X, SCALE> as shard::Partition>::attend_precise::<
             SlidingRows<R>,
             SlidingRows<R>,
             SlidingRows<R>,
@@ -687,6 +920,8 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
             partial.view_mut(),
             lse.view_mut(),
         );
+            weight
+        };
         let total = sliding_divisor::<R, H, G, X>(device, &lse);
         let top = merge::maximum::<Cache, m![1], m![{ SlidingRows<R> }, G], Replicas<R>, _, _, _, _>(
             device,

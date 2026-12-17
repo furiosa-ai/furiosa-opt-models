@@ -242,11 +242,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         let ranks = &self.router.order.ranks;
         let mut selected = Offsets::<R>::new();
         let mut copies = DmTensor::<f32, Chips, m![2], m![R % 256], m![R/256,Eight,1#2]>::new();
-        // Both windows use the same gate matrix, bias and tie-breaking order.
-        let gate = self.router.gate.tensor().to_dm(&mut device.tdma);
-        let bias = super::row_table(device, &self.router.e_score_correction_bias);
-        let order = super::row_table(device, ranks);
-        for i in 0..2 {
+        let read = |device: &mut Device, i: usize| {
             // SAFETY: each alias is a read-only, contiguous 512-row
             // window. The input outlives both calls.
             let window: Tokens<Window, H> = unsafe {
@@ -256,8 +252,15 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                     .reshape::<Chips, m![Window, H]>()
                     .alias()
             };
-            let x = window.to_dm(&mut device.tdma);
-            let logits = super::router_input::wide::<Window, H>(device, &x, &gate);
+            window.to_dm(&mut device.tdma)
+        };
+        let first = read(device, 0);
+        // Both windows use the same gate matrix, bias and tie-breaking order.
+        let gate = self.router.gate.tensor().to_dm(&mut device.tdma);
+        let bias = super::row_table(device, &self.router.e_score_correction_bias);
+        let order = super::row_table(device, ranks);
+        type Logits = DmTensor<f32, Chips, m![Window / 256], m![Window % 256], m![E]>;
+        let mut route = |device: &mut Device, logits: Logits, i: usize| {
             // SAFETY: each cluster has 256 rows in selector order.
             let logits: super::Each<f32, Half, m![2]> = unsafe { logits.reshape() };
             let (ids, probs, ()) = super::select_resident(device, &logits, &bias, &order, |_| ());
@@ -273,7 +276,14 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                     .view_mut()
                     .tile::<m![R / 512], 1, m![R/512=1#{!}2,R%512/256,Eight,1#2]>(i),
             );
-        }
+        };
+        let logits = super::router_input::wide::<Window, H>(device, &first, &gate);
+        // Transfer the second window while the first selects its
+        // experts. Both windows still contribute to a single scan.
+        let second = read(device, 1);
+        route(device, logits, 0);
+        let logits = super::router_input::wide::<Window, H>(device, &second, &gate);
+        route(device, logits, 1);
         let (hits, running) = long_counts(device, &selected, ranks);
         self.project_windows::<R, crate::tensor::axis::Rows<64>, crate::tensor::axis::Rows<32>, EARLY>(
             device, rows, hits, running, copies,
@@ -295,18 +305,6 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
             );
         }
         let ranks = &self.router.order.ranks;
-        // SAFETY: complete consecutive 256-row blocks, preserving all columns.
-        // Views of the input are read-only and live for this call.
-        let half = |i: usize| -> Tokens<Half, H> {
-            unsafe {
-                rows.view()
-                    .reshape::<Chips, m![R / 256, Half, H]>()
-                    .tile::<m![R / 256], 1, m![R/256=1#(R/256),Half,H]>(i)
-                    .reshape::<Chips, m![Half, H]>()
-                    .alias()
-            }
-        };
-
         let (offsets, (np, mut tp), (ns, ts)) = split::<R, H>(device, hits, running, ranks);
         super::octet::chain(device, &np, &mut tp, &ts);
         let mut carry = None;
@@ -322,45 +320,16 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                     .alias()
             }
         };
-        let mut sorted = Output::<H, Unit, LongStorage>::new();
         let mut projected = Output::<H, Unit, LongStorage>::new();
         type Slots<H> = DmTensor<bf16, Chips, m![H / 3072], m![Half #256], m![Eight, H % 3072]>;
-        let expand = |device: &mut Device, i: usize| -> Slots<H> {
-            let x: DmTensor<bf16, Chips, m![H / 3072], m![Half #256], m![H % 3072]> =
-                half(i).to_dm(&mut device.tdma);
-            let copies: DmTensor<bf16, Chips, m![H / 3072], m![Half #256], m![8, H % 3072]> =
-                device
-                    .sub
-                    .begin(x.view())
-                    .fetch::<m![8, H % 3072 / 16], m![H % 16]>()
-                    .collect::<m![8, H % 3072 / 16], m![H % 16]>()
-                    .commit_trim::<m![H % 16]>()
-                    .commit();
-            // SAFETY: name the eight identical hidden rows by their slots.
-            unsafe { copies.reshape() }
-        };
-        let mut scatter = |device: &mut Device, i: usize, copies: Slots<H>| {
-            sorted
-                .view_mut()
-                .scatter::<m![LongStorage / 2, LongStorage % 2, Unit], m![H]>()
-                .by_byte_offsets::<m![Half, Eight]>(indices(i).view())
-                .from_dm(&mut device.tdma, copies);
-        };
-        // Start copying the next block while the previous copy is scattered.
-        #[unroll]
-        for i in 0..R::SIZE / 512 {
-            let a = expand(device, 2 * i);
-            let b = expand(device, 2 * i + 1);
-            scatter(device, 2 * i, a);
-            scatter(device, 2 * i + 1, b);
-        }
+        let lookup = source_offsets::<R, H, Unit>(device, ranks, &offsets);
         self.experts
             .fill::<R, Width, LongPairs, Unit, super::octet::Prefill, _, LongStorage, _, EARLY>(
                 device,
                 &np,
                 &tp,
                 &mut carry,
-                Source::Sorted(&sorted),
+                Source::Indexed(rows, &lookup),
                 &mut projected,
                 |_| (),
                 |_| (),
@@ -371,7 +340,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                 &ns,
                 &ts,
                 &mut carry,
-                Source::Sorted(&sorted),
+                Source::Indexed(rows, &lookup),
                 &mut projected,
                 |_| (),
                 |_| (),
@@ -1172,4 +1141,159 @@ fn long_counts<R: AxisName>(
     let local = selected.to_dm(&mut device.tdma);
     let hits = broadcast::<R, E>(device, &local);
     scan(device, hits, ranks)
+}
+
+// Scatter a whole aligned 256-byte record to avoid partial HBM writes.
+// Only the first word is needed for the subsequent indexed read.
+axes![Record = 64];
+
+/// Invert the route assignment. Instead of copying each activation to eight
+/// locations in sorted order, write its source address to those locations.
+/// Offsets for the final output gather still use the original row stride.
+fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName>(
+    device: &mut Device,
+    ranks: &HbmTensor<i32, Chips, m![E]>,
+    offsets: &Offsets<R>,
+) -> HbmTensor<i32, Chips, m![LongStorage, Unit]> {
+    const {
+        assert!(H::SIZE == 6144 && E::SIZE == 128);
+        assert!(matches!(R::SIZE, 512 | 1024) && LongStorage::SIZE * Unit::SIZE < 32768);
+    }
+    type Index = m![E #256];
+    type Packet = m![Record % 8];
+    type Tile = m![Eight, Record / 8];
+    type Updates = DmTensor<i32, Chips, Cluster, Index, m![Eight, Record]>;
+    // Rank i is 127-i. Use it to number each block of 128 inputs.
+    let raw: Word = ranks.to_dm(&mut device.tdma);
+    let row: Word = device
+        .main
+        .begin(raw.view())
+        .fetch::<m![1], m![1#2]>()
+        .collect::<m![1], m![1#8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpI32::BitXor, 127)
+        .vector_final()
+        .commit_trim::<m![1#2]>()
+        .commit();
+    let ord = balance::lane(device, &row);
+    axes![Pad = 128];
+    // SAFETY: Pad names the same 128 contiguous words. These copies
+    // supply aligned packets that the vector logic clears before use.
+    let source: DmTensor<i32, Chips, Cluster, Index, m![Pad]> =
+        unsafe { ranks.view().reshape::<Chips, m![Pad]>() }.to_dm(&mut device.tdma);
+    let targets: DmTensor<i32, Chips, Cluster, m![R/8 #256], m![R % 8, Eight]> =
+        offsets.to_dm(&mut device.tdma);
+    // For sorted slot j, the input to this conversion is 12,288*j.
+    // Shifting by 12 gives 3*j and multiplying by 10,923 gives
+    // (32,768+1)*j. The next shift recovers j exactly for j < 32,768.
+    // Eight consecutive packets per slice yield aligned HBM writes.
+    let positions: DmTensor<i32, Chips, Cluster, m![R/8 #256], m![R % 8, Eight]> = device
+        .main
+        .begin(targets.view())
+        .fetch::<m![R % 8], m![Eight]>()
+        .collect::<m![R % 8], m![Eight]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::ArithRightShift, 12)
+        .vector_fxp(FxpBinaryOp::MulInt, 10923)
+        .vector_final()
+        .commit_trim::<m![Eight]>()
+        .commit();
+    let precise: DmTensor<i32, Chips, Cluster, m![R/8 #256], m![R % 8, Eight]> = device
+        .main
+        .begin(positions.view())
+        .fetch::<m![R % 8], m![Eight]>()
+        .collect::<m![R % 8], m![Eight]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::ArithRightShift, 15)
+        .vector_fxp(FxpBinaryOp::MulInt, (Record::SIZE * 4) as i32)
+        .vector_final()
+        .commit_trim::<m![Eight]>()
+        .commit();
+    // SAFETY: split the consecutive input rows into 128-row blocks.
+    let positions: HbmTensor<i32, Chips, m![R / 128, E, Eight]> =
+        unsafe { precise.to_hbm::<m![R, Eight]>(&mut device.tdma).reshape() };
+    type SeedSlice = m![LongStorage/2 #256];
+    // Initialize unused records to address zero for safe lookahead.
+    // SAFETY: as above, keep all 128 words in each local copy.
+    let data: DmTensor<i32, Chips, Cluster, SeedSlice, m![Pad]> =
+        unsafe { ranks.view().reshape::<Chips, m![Pad]>() }.to_dm(&mut device.tdma);
+    let part = data.view().tile::<m![Pad], 64, m![Pad=64#Pad]>(0);
+    // SAFETY: the active 64 words retain the original 128-word stride.
+    let zeros = unsafe { part.reshape::<Chips, Cluster, SeedSlice, m![Record #128]>() };
+    let seed: DmTensor<i32, Chips, Cluster, SeedSlice, m![LongStorage % 2, Unit, Record]> = device
+        .main
+        .begin(zeros)
+        .fetch::<m![LongStorage % 2, Unit, Record / 8], Packet>()
+        .collect::<m![LongStorage % 2, Unit, Record / 8], Packet>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_final()
+        .commit_trim::<Packet>()
+        .commit();
+    let mut index: HbmTensor<i32, Chips, m![LongStorage, Unit, Record]> =
+        seed.to_hbm(&mut device.tdma);
+    let mut scatter = |device: &mut Device, i: usize| {
+        let small = source.view().tile::<m![Pad], 64, m![Pad=64#Pad]>(0);
+        // SAFETY: preserve the same packet width and stride as above.
+        let replicated = unsafe { small.reshape::<Chips, Cluster, Index, m![Record #128]>() };
+        let src: Updates = device
+            .main
+            .begin(replicated)
+            .fetch::<Tile, Packet>()
+            .collect::<Tile, Packet>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+            .vector_logic(LogicBinaryOpI32::BitOr, &ord)
+            .vector_fxp(FxpBinaryOp::AddFxp, (i * 128) as i32)
+            .vector_fxp(FxpBinaryOp::MulInt, (H::SIZE * 2) as i32)
+            .vector_final()
+            .commit_trim::<Packet>()
+            .commit();
+        let idx = positions
+            .view()
+            .tile::<m![R / 128], 1, m![R/128=1#(R/128),E,Eight]>(i);
+        // SAFETY: this view covers a single block of 128 input rows.
+        index
+            .view_mut()
+            .scatter::<m![LongStorage, Unit], m![Record]>()
+            .by_byte_offsets::<m![E, Eight]>(unsafe { idx.reshape::<Chips, m![E, Eight]>() })
+            .from_dm(&mut device.tdma, src);
+    };
+    // Each call supplies a compile-time immediate for its block base.
+    scatter(device, 0);
+    scatter(device, 1);
+    scatter(device, 2);
+    scatter(device, 3);
+    if const { R::SIZE == 1024 } {
+        scatter(device, 4);
+        scatter(device, 5);
+        scatter(device, 6);
+        scatter(device, 7);
+    }
+    let all: DmTensor<
+        i32,
+        Chips,
+        Cluster,
+        m![LongStorage/2 #256],
+        m![LongStorage % 2, Unit, Record],
+    > = index.to_dm(&mut device.tdma);
+    // Pack the first words in pairs to keep the final DMA contiguous.
+    let ids: DmTensor<i32, Chips, Cluster, m![LongStorage/2 #256], m![LongStorage % 2, Unit]> =
+        device
+            .main
+            .begin(
+                all.view()
+                    .tile::<m![Record], 1, m![LongStorage%2,Unit,Record=1#Record]>(0),
+            )
+            .fetch::<m![LongStorage % 2, Unit], m![1#2]>()
+            .collect::<m![LongStorage % 2, Unit], m![1#8]>()
+            .transpose::<m![LongStorage % 2, Unit / 2], m![Unit%2#8]>()
+            .commit_trim::<m![Unit % 2]>()
+            .commit();
+    ids.to_hbm(&mut device.tdma)
 }

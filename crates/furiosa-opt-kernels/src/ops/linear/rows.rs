@@ -882,7 +882,8 @@ fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
 
 /// Keep one staged tile of 128 rows for all three projections. Query and
 /// KV have the same K groups but different output widths. The value and key
-/// projections also share the same register fill.
+/// projections also share the same register fill. Stage the next input
+/// separately so its transfer can overlap both register fills.
 pub(crate) fn qkv<I: AxisName, O: AxisName, Q: AxisName, R: AxisName, Chips: M, Total: AxisName>(
     device: &mut Device,
     query_weight: &Weight<I, Q, R, Chips>,
@@ -907,6 +908,11 @@ pub(crate) fn qkv<I: AxisName, O: AxisName, Q: AxisName, R: AxisName, Chips: M, 
     let wv = value_weight.tile::<Chunked<I, O, R>>(device, 0);
     #[unroll]
     for block in 0..Total::SIZE / RowBlock::<R>::SIZE {
+        let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
+        if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
+            <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut next);
+        }
+
         // SAFETY: one register copy per output group, same groups and K order.
         let query =
             fill::<I, Q, R, Chips, Lines<I, Q, R>>(device, unsafe { staged.view().reshape() });
@@ -918,17 +924,50 @@ pub(crate) fn qkv<I: AxisName, O: AxisName, Q: AxisName, R: AxisName, Chips: M, 
             &mut query_rows,
         );
         let register = fill::<I, O, R, Chips, _>(device, staged.view());
-        if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
-            <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut staged);
-        }
-
+        staged = next;
         let mut key_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
         let mut value_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
         <() as Offset<I, O, R, Chips>>::contract(device, (&wk, &()), &register, &mut key_rows);
         <() as Offset<I, O, R, Chips>>::contract(device, (&wv, &()), &register, &mut value_rows);
         <_ as Sink<bf16, I, Q, R, Chips>>::store(&mut queries, device, &query_rows, (block, 0));
-        <_ as Sink<bf16, I, O, R, Chips>>::store(&mut keys, device, &key_rows, (block, 0));
-        <_ as Sink<bf16, I, O, R, Chips>>::store(&mut values, device, &value_rows, (block, 0));
+        // Consolidate both eight-wide outputs into 128-feature packets
+        // in one transfer. The two HBM tensors stay independent.
+        const {
+            assert!(KeptOutputs::<I, O, R>::SIZE == 8 && O::SIZE == 256);
+        }
+        axes![Stream = 2];
+        let pair: Result<bf16, I, O, R, Chips, m![{B<R>}%8,Stream,O%8]> = device
+            .main
+            .begin_interleaved::<Stream, _, _, _, _, _>(key_rows.view(), value_rows.view())
+            .fetch::<m![{B<R>}%8,Stream], m![O%8 # 16]>()
+            .collect::<m![{B<R>}%8,Stream], m![O%8 # 16]>()
+            .commit_trim::<m![O % 8]>()
+            .commit();
+        let packed: DmTensor<
+            bf16,
+            Chips,
+            Cluster<R>,
+            m![{B<R>}%({Hr<R>})/8,O%({Np<I,O,R>})/128 #32],
+            m![{B<R>}%8,Stream,O%128],
+        > = pair.to_dm(&mut device.tdma);
+        #[unroll]
+        for stream in 0..2 {
+            let output = if stream == 0 { &mut keys } else { &mut values };
+            // SAFETY: each iteration writes the next disjoint block of rows.
+            let blocked = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<Chips, m![Total/({B<R>}),{B<R>},O]>()
+            };
+            let target = blocked
+                .tile::<m![Total/({B<R>})], 1, m![Total/({B<R>})=1#{!}(Total/({B<R>})),{B<R>},O]>(
+                    block,
+                );
+            packed
+                .view()
+                .tile::<m![Stream], 1, m![{B<R>}%8,Stream=1 # 2,O%128]>(stream)
+                .to_hbm_view(&mut device.tdma, target);
+        }
     }
     (queries, keys, values)
 }
@@ -951,10 +990,12 @@ pub(crate) fn gated<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: Axis
     let up = up_weight.tile::<Chunked<I, O, R>>(device, 0);
     #[unroll]
     for block in 0..Total::SIZE / RowBlock::<R>::SIZE {
-        let register = fill::<I, O, R, Chips, _>(device, staged.view());
+        let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
         if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
-            <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut staged);
+            <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut next);
         }
+        let register = fill::<I, O, R, Chips, _>(device, staged.view());
+        staged = next;
 
         let mut gate_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
         let mut up_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
@@ -988,7 +1029,7 @@ pub(crate) fn gated<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: Axis
 }
 
 /// Reuse a single slab of prefetched coefficients for every row block.
-/// The next block can enter DM once the current block fills the TRF.
+/// Stage the next activation block while the current block enters the TRF.
 pub(crate) fn prefetched<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: AxisName>(
     device: &mut Device,
     weight: &Weight<I, O, R, Chips>,
@@ -1003,10 +1044,12 @@ pub(crate) fn prefetched<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
     <_ as Source<I, O, R, Chips>>::to_dm(rows, device, 0, &mut staged);
     #[unroll]
     for block in 0..Total::SIZE / RowBlock::<R>::SIZE {
-        let register = fill::<I, O, R, Chips, _>(device, staged.view());
+        let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
         if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
-            <_ as Source<I, O, R, Chips>>::to_dm(rows, device, block + 1, &mut staged);
+            <_ as Source<I, O, R, Chips>>::to_dm(rows, device, block + 1, &mut next);
         }
+        let register = fill::<I, O, R, Chips, _>(device, staged.view());
+        staged = next;
         let mut kept = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
         <() as Offset<I, O, R, Chips>>::contract(device, (weight, &()), &register, &mut kept);
         <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &kept, (block, 0));

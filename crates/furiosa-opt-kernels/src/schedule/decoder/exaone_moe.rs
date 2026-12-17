@@ -1,5 +1,6 @@
-//! K-EXAONE tensor-parallel decoder. The residual stream is replicated. Each
-//! attention and feed-forward block adds its four output shards just once.
+//! K-EXAONE tensor-parallel decoder. Each attention and feed-forward block
+//! adds its four output shards just once. Wide prefill keeps one residual
+//! band per chip and replicates normalized rows for the next projection.
 
 use crate::Op;
 use crate::models::decoder::attention::exaone_moe::{Chips, *};
@@ -704,15 +705,28 @@ impl Attention {
                 )
                 .0
         } else {
-            Attend::default().global_prefetched(
-                device,
-                &query,
-                cache,
-                &input.full,
-                rest,
-                input.shared_prefix.extent::<m![2]>() != 0,
-                prefetch,
-            )
+            let prefix = input.shared_prefix.extent::<m![Windows, 2]>();
+            if (const { R::SIZE == 256 }) && prefix >= 2 {
+                Attend::default().paired_prefill(
+                    device,
+                    &query,
+                    cache,
+                    &input.full,
+                    rest,
+                    prefix,
+                    prefetch,
+                )
+            } else {
+                Attend::default().global_prefetched(
+                    device,
+                    &query,
+                    cache,
+                    &input.full,
+                    rest,
+                    prefix != 0,
+                    prefetch,
+                )
+            }
         };
         // SAFETY: concatenate the local query heads in projection order.
         unsafe { result.reshape() }

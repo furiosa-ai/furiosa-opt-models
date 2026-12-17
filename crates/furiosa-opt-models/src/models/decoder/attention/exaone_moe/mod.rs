@@ -1,5 +1,5 @@
 //! K-EXAONE NVFP4A16. Four chips split query and KV heads and all feed-forward
-//! intermediate dimensions. Each chip keeps the same residual stream.
+//! intermediate dimensions. Wide prefill also partitions residual rows.
 
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::models::{Class, Family, Implements};
@@ -122,9 +122,10 @@ pub struct Input<R: AxisName, Keep: AxisName = R> {
     pub slots: Tokens<R>,
     pub sliding: Pages<R, Sliding, Chips>,
     pub full: Stream<R, Windows, Chips>,
-    /// Set to one only when, in each 128-row tile, the final 16 global
-    /// histories cover the block lists and visible keys of the earlier
-    /// rows in their respective columns. Zero permits arbitrary histories.
+    /// Zero permits arbitrary histories. One means the final 16 histories
+    /// in each 128-row tile cover all earlier queries in their columns.
+    /// For 256 consecutive queries sharing one packed list at offset zero,
+    /// two plus the number of preceding full windows permits a broadcast.
     pub shared_prefix: HbmTensor<i32, Chips, m![1]>,
     /// Sliding prefill has 16 pairs of adjacent lanes. A one means
     /// the next-to-last page list of each pair covers every earlier

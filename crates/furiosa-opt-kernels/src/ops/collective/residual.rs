@@ -23,7 +23,7 @@ impl<T: AxisName, W: AxisName> AxisName for Lanes<T, W> {
 struct RowsPerCluster<T>(PhantomData<T>);
 impl<T: AxisName> AxisName for RowsPerCluster<T> {
     const NAME: Ident = Ident::new("RowsPerCluster");
-    const SIZE: usize = if T::SIZE >= 16 && T::SIZE.is_multiple_of(2) {
+    const SIZE: usize = if T::SIZE == 8 || (T::SIZE >= 16 && T::SIZE.is_multiple_of(2)) {
         T::SIZE / 2
     } else {
         T::SIZE
@@ -55,11 +55,25 @@ impl<R: AxisName, W: AxisName, const SPLIT: bool> AxisName for Tile<R, W, SPLIT>
     const SIZE: usize = collective::residual_rows(R::SIZE, SPLIT, W::SIZE / stripes(512, W::SIZE));
 }
 
-axes![Four = 4];
+axes![Four = 4, ChipPair = 2];
+// Each source's chip ID is two bits. The low bit selects a term,
+// the high bit selects the FP32 pair (0,1) or (2,3).
+type Sources = m![ChipPair, Term];
+type Count<T, W> = Symbol<Quarter<Packets<T, W>>>;
 /// Row i maps destination d to source i XOR d.
 const PEERS: [[usize; 4]; 4] = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 0, 1], [3, 2, 1, 0]];
 type Gathered<R, S, C> = DmTensor<bf16, Chips, C, Slices<S>, m![Four, R, Packet]>;
 type Parts<R, S, C> = Gathered<Quarter<R>, S, C>;
+type Received<T, W> = DmTensor<
+    bf16,
+    m![Four],
+    Cluster<T>,
+    Slices<Lanes<T, W>>,
+    m![ChipPair,Term,{Count<T,W>},Packet],
+>;
+type Owned<T, W> =
+    DmTensor<bf16, m![Four], Cluster<T>, Slices<Lanes<T, W>>, m![{Count<T,W>},Packet]>;
+
 #[derive(Clone, Debug)]
 struct Quarter<R>(PhantomData<R>);
 impl<R: AxisName> AxisName for Quarter<R> {
@@ -70,10 +84,17 @@ impl<R: AxisName> AxisName for Quarter<R> {
     };
 }
 
+// With a sharded residual, each chip owns complete consecutive rows.
+// Keeping Four outermost makes that partition visible to tensor DMA.
+type Band<T, W> = m![T / ({Symbol<RowsPerCluster<T>>}), {Symbol<Lanes<T,W>>}, {Count<T,W>}, Packet];
+type ByOwner<T, W> = m![Four,{Band<T,W>}];
+
 /// A chip-local update already in HBM or the sum of two BF16 branches.
 /// Combine branches in the tile used by the reduction to avoid a round trip.
 trait Partial<R: AxisName, W: AxisName> {
     fn stripe<T: AxisName>(&self, device: &mut Device, pass: usize) -> Stripe<T, W>;
+
+    fn scatter(&self, device: &mut Device) -> Received<R, W>;
 }
 
 impl<R: AxisName, W: AxisName> Partial<R, W> for Rows<R, W> {
@@ -83,6 +104,15 @@ impl<R: AxisName, W: AxisName> Partial<R, W> for Rows<R, W> {
         unsafe { self.view().reshape::<Chips, Stacked<R, T, W>>() }
             .tile::<Pass<R, T>, 1, m![{Pass<R,T>} = 1 # ({Pass<R,T>}), {Shape<T,W>}]>(pass)
             .to_dm(&mut device.tdma)
+    }
+
+    fn scatter(&self, device: &mut Device) -> Received<R, W> {
+        let mut received = Received::<R, W>::new();
+        // SAFETY: four consecutive quarters, each split between clusters
+        // and then into the same number of stripes per cluster.
+        unsafe { self.view().reshape::<Sources, ByOwner<R, W>>() }
+            .to_dm_view(&mut device.tdma, received.view_mut());
+        received
     }
 }
 
@@ -97,6 +127,24 @@ impl<R: AxisName, W: AxisName> Partial<R, W> for (&Rows<R, W>, &Rows<R, W>) {
         )
         .commit()
     }
+
+    fn scatter(&self, device: &mut Device) -> Received<R, W> {
+        type Input<R, W> =
+            DmTensor<bf16, Sources, Cluster<R>, Slices<Lanes<R, W>>, m![Four,{Count<R,W>},Packet]>;
+        let read = |device: &mut Device, tile: &Rows<R, W>| -> Input<R, W> {
+            // SAFETY: same per-owner row layout as the direct scatter.
+            unsafe { tile.view().reshape::<Sources, ByOwner<R, W>>() }.to_dm(&mut device.tdma)
+        };
+        let routed = read(device, self.0);
+        let shared = read(device, self.1);
+        let both: Input<R, W> =
+            Add::of::<m![Four,{Count<R,W>}], m![Packet / 8], m![Packet % 8], Term, _, _, _, _>(
+                device,
+                (&routed, &shared),
+            )
+            .commit();
+        both.to_dm(&mut device.tdma)
+    }
 }
 
 /// Add the BF16-rounded chip sum to a replicated BF16 residual.
@@ -108,7 +156,7 @@ impl<R: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<R, W>, P)> for AllRed
         const {
             assert!(W::SIZE.is_multiple_of(64) && W::SIZE <= 64 * 256);
         }
-        if const { R::SIZE >= 16 } {
+        if const { R::SIZE >= 16 || (R::SIZE == 8 && W::SIZE.is_multiple_of(128)) } {
             tiled::<R, Tile<R, W, true>, W>(device, input, residual, |device, tile, prior| {
                 self.quarters::<Packets<Tile<R, W, true>, W>, Lanes<Tile<R, W, true>, W>, _>(
                     device, tile, prior,
@@ -135,16 +183,15 @@ impl AllReduce<Parallel<4>> {
         // their FP32 sums. All replicas keep the same pairwise tree
         // and round only after combining the two pairs.
         let other = tile
-            .chip_shuffle(PEERS[1])
+            .chip_shuffle([1, 0, 3, 2])
             .to_dm::<m![R, Packet]>(&mut device.tdma);
         let pair = add::<R, S, bf16, _>(device, tile, other);
         let peer = pair
-            .chip_shuffle(PEERS[2])
+            .chip_shuffle([2, 3, 0, 1])
             .to_dm::<m![R, Packet]>(&mut device.tdma);
         let update = rounded::<R, S, f32, _>(device, pair, peer);
         rounded::<R, S, bf16, _>(device, prior, update)
     }
-
     fn quarters<R: AxisName, S: AxisName, C: M>(
         &self,
         device: &mut Device,
@@ -198,6 +245,72 @@ impl AllReduce<Parallel<4>> {
         }
         // SAFETY: concatenate the four adjacent quarters in canonical order.
         unsafe { ordered.reshape() }
+    }
+}
+
+// Issue the residual read while the first two pair sums are in flight.
+fn reduce<T: AxisName, W: AxisName>(
+    device: &mut Device,
+    received: Received<T, W>,
+    prior: impl FnOnce(&mut Device) -> Owned<T, W>,
+) -> Owned<T, W> {
+    let pairs: DmTensor<
+        f32,
+        m![Four],
+        Cluster<T>,
+        Slices<Lanes<T, W>>,
+        m![ChipPair,{Count<T,W>},Packet],
+    > = device
+        .main
+        .begin(received.view())
+        .fetch::<m![ChipPair,{Count<T,W>},Term,Packet/8], m![Packet % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![ChipPair,{Count<T,W>},Term,Packet/8], m![Packet % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Term, m![ChipPair,{Count<T,W>},Packet/8]>()
+        .vector_clip_zip(ClipBinaryOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![Packet % 8]>()
+        .commit();
+    let owned = prior(device);
+    let update: Owned<T, W> = device
+        .main
+        .begin(pairs.view())
+        .fetch::<m![{Count<T,W>},ChipPair,Packet/8], m![Packet % 8]>()
+        .collect::<m![{Count<T,W>},ChipPair,Packet/8], m![Packet % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<ChipPair, m![{Count<T,W>},Packet/8]>()
+        .vector_clip_zip(ClipBinaryOpF32::Add)
+        .vector_final()
+        .cast::<bf16, m![Packet%8 # 16]>()
+        .commit_trim::<m![Packet % 8]>()
+        .commit();
+
+    Add::of::<Count<T, W>, m![Packet / 8], m![Packet % 8], Term, _, _, _, _>(
+        device,
+        (&owned, &update),
+    )
+    .commit()
+}
+
+/// Retain one contiguous quarter of the residual on each chip.
+/// The following normalization then sees complete rows.
+pub(crate) struct ReduceScatter<R>(pub PhantomData<R>);
+
+impl<R: AxisName, Q: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<Q, W>, P)>
+    for ReduceScatter<R>
+{
+    type Output = Rows<Q, W>;
+    fn forward(&self, device: &mut Device, (residual, input): (&Rows<Q, W>, P)) -> Self::Output {
+        const { assert!(R::SIZE == 4 * Q::SIZE && R::SIZE == 1024 && W::SIZE == 6144) }
+        let received = input.scatter(device);
+        let part = reduce::<R, W>(device, received, |device| {
+            // SAFETY: each local band contains exactly Q complete rows.
+            unsafe { residual.view().reshape::<m![Four], Band<R, W>>() }.to_dm(&mut device.tdma)
+        });
+        let out = part.to_hbm::<Band<R, W>>(&mut device.tdma);
+        // SAFETY: restore this chip's contiguous Q rows.
+        unsafe { out.reshape() }
     }
 }
 
@@ -261,7 +374,11 @@ impl AllReduce<Parallel<4>> {
 // as many slices on long inputs shortens local transfers. Keep a multiple
 // of four 16-element packets per stripe for the four-way exchange.
 const fn stripes(rows: usize, width: usize) -> usize {
-    if rows >= 128 && rows.is_multiple_of(4) && width <= 32 * crate::specialize::SLICES {
+    // Four rows per cluster need 128 features to keep each quarter
+    // contiguous for at least one 256-byte DMA transfer.
+    if rows == 8 && width.is_multiple_of(128) {
+        width / 128
+    } else if rows >= 128 && rows.is_multiple_of(4) && width <= 32 * crate::specialize::SLICES {
         width / 32
     } else {
         width / 64
@@ -275,10 +392,10 @@ fn tiled<R: AxisName, T: AxisName, W: AxisName>(
     compute: impl Fn(&mut Device, Stripe<T, W>, Stripe<T, W>) -> Stripe<T, W>,
 ) -> Rows<R, W> {
     // Short decode uses a single whole-stripe exchange. Queue the
-    // replicated input first, without a pass loop or tiled writeback.
+    // local update first, without a pass loop or tiled writeback.
     if const { R::SIZE <= 4 && R::SIZE == T::SIZE } {
-        let prior = residual.stripe::<T>(device, 0);
         let tile = input.stripe::<T>(device, 0);
+        let prior = residual.stripe::<T>(device, 0);
         let full = compute(device, tile, prior);
         let mut output = Rows::<R, W>::new();
         // SAFETY: there is exactly one tile in the flat row buffer.
@@ -300,7 +417,6 @@ fn tiled<R: AxisName, T: AxisName, W: AxisName>(
     output
 }
 
-/// Each destination d receives the input of chip d XOR i in slot i.
 fn peers<R: AxisName, S: AxisName, C: M>(
     device: &mut Device,
     input: &Local<bf16, R, S, C>,
@@ -346,25 +462,15 @@ fn combine<R: AxisName, S: AxisName, D: OutputScalar, O: MaterializableScalar, C
     high: Local<D, R, S, C>,
     write: impl FnOnce(Sum<'_, R, S, C>) -> Local<O, R, S, C>,
 ) -> Local<O, R, S, C> {
-    let high: VrfTensor<f32, Chips, C, Slices<S>, m![R, Packet]> = device
-        .sub
-        .begin(high.view())
-        .fetch::<m![R, Packet / 8], m![Packet % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![R, Packet / 8], m![Packet % 8]>()
-        .to_vrf();
-    write(
-        device
-            .main
-            .begin(low.view())
-            .fetch::<m![R, Packet / 8], m![Packet % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![R, Packet / 8], m![Packet % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, Packet / 4], m![Packet % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &high)
-            .vector_widen_concat::<m![R, Packet / 8], m![Packet % 8]>()
-            .vector_final(),
-    )
+    write(Add::stream::<
+        D,
+        m![R, Term, Packet / 8],
+        m![R, Packet / 8],
+        m![Packet % 8],
+        Term,
+        _,
+        _,
+        _,
+        _,
+    >(device, (low.view(), high.view())))
 }

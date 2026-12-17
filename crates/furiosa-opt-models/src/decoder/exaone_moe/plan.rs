@@ -50,7 +50,7 @@ pub(crate) fn reads<K: AxisName>(
         .map(sized)
         .chain(global((segments, blocks)))
         .chain([
-            sized(vec![i32::from(shared_prefix((segments, blocks)))]),
+            sized(vec![global_prefix((segments, blocks))]),
             sized(vec![i32::from(shared_local_prefix((segments, blocks)))]),
         ])
         .collect()
@@ -173,6 +173,23 @@ fn covers((end, pages): (usize, &[i32]), (position, prefix): (usize, &[i32])) ->
     position <= end
         && (pages.as_ptr() == prefix.as_ptr() && pages.len() >= prefix.len()
             || pages.starts_with(prefix))
+}
+
+/// Consecutive rows with one physical table share the packed list at
+/// offset zero. Encode the number of windows visible to every query
+/// above the two existing modes (independent and per-lane sharing).
+fn global_prefix((segments, blocks): Plan<'_>) -> i32 {
+    if segments.len() == 256 {
+        let [_, _, first, table, _] = segments[0];
+        if segments
+            .iter()
+            .enumerate()
+            .all(|(i, row)| row[3] == table && row[2] == first + i as i32)
+        {
+            return 2 + first / Span::SIZE as i32;
+        }
+    }
+    i32::from(shared_prefix((segments, blocks)))
 }
 
 /// The global kernel groups eight queries on each of 16 lanes.
@@ -368,6 +385,35 @@ mod tests {
     }
 
     #[test]
+    fn one_table_broadcast_requires_consecutive_queries() {
+        // The physical table need not start at zero or be contiguous.
+        let blocks: Vec<_> = (0..200).map(|i| (i * 37 + 17) % 211).collect();
+        for first in [0, 384, 511, 512, 1024, 1792] {
+            let mut rows: Vec<_> = (first..first + 256)
+                .enumerate()
+                .map(|(i, p)| [i as i32, 1, p, 7, p / 16 + 1])
+                .collect();
+            let arrays = reads::<Rows<1>>((&rows, &blocks), &[]);
+            assert_eq!(arrays[14].0, [2 + first / 512]);
+            let last = first + 255;
+            let active = last as usize / 16 + 1;
+            for (offset, &block) in arrays[8].0[..active].iter().zip(&blocks[7..]) {
+                assert_eq!(*offset, block * Layer::BLOCK_STRIDE);
+            }
+            assert!(global_prefix((&rows[..128], &blocks)) < 2);
+            // A distinct physical list, even with consecutive positions.
+            rows[127][3] += 1;
+            assert!(global_prefix((&rows, &blocks)) < 2);
+            rows[127][3] -= 1;
+            // Both replicated and cyclic padding break the position sequence.
+            rows[255] = rows[254];
+            assert!(global_prefix((&rows, &blocks)) < 2);
+            rows[255] = rows[0];
+            assert!(global_prefix((&rows, &blocks)) < 2);
+        }
+    }
+
+    #[test]
     fn local_sharing_checks_page_transitions_inside_a_lane() {
         let blocks: Vec<_> = (0..160).rev().collect();
         for n in [128, 256] {
@@ -446,6 +492,7 @@ mod tests {
             .map(|p| [p, 1, p, 0, p / 16 + 1])
             .collect();
         let [table, lists, lengths, bias, masks, rest] = global((&rows, &blocks));
+        assert_eq!(global_prefix((&rows, &blocks)), 513);
         assert_eq!(table.0.len(), 16384);
         assert_eq!(rest.0, [511]);
         assert_eq!(bias.0.len(), 256 * 512);

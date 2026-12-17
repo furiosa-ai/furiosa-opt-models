@@ -126,7 +126,10 @@ async fn reduction_matches_pairwise_f32() {
     for paired in [false, true] {
         check::<Rows<1>>(&mut device, paired).await;
         check::<Rows<4>>(&mut device, paired).await;
+        check::<Rows<8>>(&mut device, paired).await;
         check::<Rows<16>>(&mut device, paired).await;
+        check::<Rows<32>>(&mut device, paired).await;
+        check::<Rows<64>>(&mut device, paired).await;
         check::<Rows<128>>(&mut device, paired).await;
         check::<Rows<256>>(&mut device, paired).await;
         check::<Rows<512>>(&mut device, paired).await;
