@@ -1,8 +1,8 @@
-# vLLM plugin
+# vLLM options
 
-The vLLM plugin maps scheduled requests to opt-engine calls. This page lists the options it overrides or checks; other options keep vLLM's behavior.
+This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
-[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md) describes the shared engine contract.
+[Serving](index.md) shows each serving task, and [the frontend adapter guide](../engine/frontends.md#select-returned-rows) explains which steps take their tokens from the device.
 
 ## Gemma 4 encoder-only producer
 
@@ -24,7 +24,7 @@ The platform accepts these values:
 | `--dtype` | `auto` (for BF16 checkpoints), `bfloat16` |
 | `--block-size` | The model's compiled cache block; a refused size names it |
 | `--max-model-len` | At most the decoder's compiled window, which startup names otherwise |
-| `--kv-cache-dtype` | `auto`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
+| `--kv-cache-dtype` | `auto`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-by-vllm-and-sglang) is not supported yet) |
 | `--tensor-parallel-size` | 1, or a chip count the model is compiled to split over; a refused count names the accepted ones |
 | `--convert classify` | A checkpoint with a score head, or `classifier_from_token` over its vocabulary head |
 | `head_dtype` in `--hf-overrides` | `float32`, the pooling default, for a score head |
@@ -46,14 +46,4 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - Quantizing at load: `--quantization` must name a quantized checkpoint's own method; a BF16 checkpoint takes only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor`, without `ignore`, `targets` or an activation override.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
-## Engine integration
-
-vLLM assigns block IDs directly, so the plugin passes them to `engine.decoder.Request` unchanged:
-
-```python
-blocks = [2, 5]  # the request's block IDs from vLLM's block table
-# 20 positions cached, in the cache's one group of layers
-request = engine.decoder.Request([blocks], 20, tokens, engine.decoder.Keep.LAST)
-```
-
-The plugin keeps a plain greedy step's selected tokens on the device for the next step. Its [`greedy` rule](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) checks each request's sampling settings; [`generation/sequence.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/sequence.py) maps the full step to engine calls.
+Watermarking and requested prompt-token scoring are supported.

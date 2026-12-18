@@ -2,7 +2,7 @@
 //! memory read by cross layers, and modality-routed generation.
 
 pub use cross::EncoderDecoder;
-pub use embedding::{InputEmbedding, Replace, TokenEmbedding};
+pub use embedding::{InputEmbedding, Replace, ReplaceRows, TokenEmbedding};
 pub use fusion::DeepFusion;
 pub use generative::Generative;
 

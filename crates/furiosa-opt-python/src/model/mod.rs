@@ -108,6 +108,7 @@ impl Decoder {
         batch_invariant=false,
         quantization=None,
         adapters=false,
+        output=None,
     ))]
     fn new(
         checkpoint: &Checkpoint,
@@ -118,6 +119,7 @@ impl Decoder {
         batch_invariant: bool,
         quantization: Option<String>,
         adapters: bool,
+        output: Option<Output>,
     ) -> Result<Self, Error> {
         let mut opts = engine::decoder::Options::new();
         if let Some(chips) = chips {
@@ -141,6 +143,7 @@ impl Decoder {
         if adapters {
             opts = opts.adapters();
         }
+        if let Some(output) = output { opts = opts.output(output.into()); }
         let inner = engine::Decoder::new(&checkpoint.0, opts)?;
         Ok(Self { inner })
     }

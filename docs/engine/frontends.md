@@ -23,3 +23,10 @@ A decoder call returns greedy tokens on the device, which the next call can use 
 ## Keep the cache allocation alive
 
 The frontend owns request lifetimes and block assignments; the engine owns the cache's device storage. Evicting a request releases its block assignments, while the cache allocation stays alive for other requests.
+
+## Sample logits
+
+The frontends use opt-engine's native sampler for eligible logits-output requests. The Python
+`sampling.sample_hbm_batch` call waits for the selected submissions and samples their FP32 logits
+in one boundary call; frontend policy selects the applicable sampling path. See
+[Sampling](../serving/index.md#sampling) for each frontend's request limits.

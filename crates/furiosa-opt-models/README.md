@@ -1,6 +1,6 @@
 # furiosa-opt-models
 
-[![Rust reference](https://img.shields.io/badge/reference-Rust-orange)](https://developer.furiosa.ai/furiosa-opt-models/reference/rust/)
+[![furiosa-opt-models' Rust API](https://img.shields.io/badge/furiosa--opt--models-Rust_API-orange)](https://developer.furiosa.ai/furiosa-opt-models/api/rust/furiosa_opt_models/)
 
 Build NPU functions from numerical operations and reusable module compositions.
 Parameters belong to a module, and each call supplies operands and writable state.

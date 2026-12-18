@@ -128,7 +128,7 @@ def test_keeps_greedy(llm: LLM, prompt: str, _baseline: list[int]) -> None:
 
 
 @drafters
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling")
 def test_sampling_finishes(llm: LLM, prompt: str) -> None:
     """Random rejection sampling completes a seeded request with a cached prompt."""
     _ = llm.generate(prompt, SamplingParams(temperature=0, max_tokens=1))

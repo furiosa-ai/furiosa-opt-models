@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, Final, cast
 
 import numpy as np
@@ -11,7 +12,9 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.pooler.seqwise.poolers import pooler_for_classify
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.pool.metadata import PoolingMetadata
 
+import furiosa_opt_engine as engine
 from furiosa_opt_vllm.runner import Labels, Runner, Vocabulary
 
 if TYPE_CHECKING:
@@ -107,7 +110,9 @@ def pool(
     )
     hidden = torch.stack([row for req_id in ids for row in features[req_id]])
     # nn.Module.__call__ erases the pooler's declared forward result type.
-    pooled = cast("PoolerOutput", pooler(hidden, metadata))
+    pooled = cast("PoolerOutput", pooler(hidden, _defer_embedding_finalization(metadata)))
+    if isinstance(pooled, list):
+        pooled = _finalize_embeddings(pooled, metadata)
     return ModelRunnerOutput(
         req_ids=ids,
         req_id_to_index={req_id: index for index, req_id in enumerate(ids)},
@@ -116,3 +121,56 @@ def pool(
             for index in range(len(ids))
         ],
     )
+
+
+def _defer_embedding_finalization(metadata: PoolingMetadata) -> PoolingMetadata:
+    """Leave embedding width selection and normalization to opt-engine's Rust API."""
+    params = [param.clone() for param in metadata.pooling_params]
+    for param in params:
+        if param.task in ("embed", "token_embed"):
+            param.dimensions = None
+            param.use_activation = False
+    return replace(metadata, pooling_params=params)
+
+
+def _finalize_embeddings(
+    outputs: list[torch.Tensor | None], metadata: PoolingMetadata
+) -> list[torch.Tensor | None]:
+    """Finalize every sequence and token embedding in one Rust call per batch."""
+    rows: list[torch.Tensor] = []
+    dimensions: list[int | None] = []
+    normalize_rows: list[bool] = []
+    slices: list[tuple[int, int, int, bool, torch.dtype, torch.device]] = []
+
+    for index, (output, params) in enumerate(zip(outputs, metadata.pooling_params, strict=True)):
+        if params.task not in ("embed", "token_embed") or output is None:
+            continue
+        if output.ndim == 1:
+            output_rows = output.unsqueeze(0)
+            squeeze = True
+        elif output.ndim == 2:
+            output_rows = output
+            squeeze = False
+        else:
+            raise ValueError(
+                f"embedding output must have one or two dimensions, got {output.shape}"
+            )
+
+        start = len(dimensions)
+        row_count = output_rows.shape[0]
+        rows.append(output_rows.detach().to(dtype=torch.float32))
+        dimensions.extend([params.dimensions] * row_count)
+        normalize_rows.extend([bool(params.use_activation)] * row_count)
+        slices.append((index, start, start + row_count, squeeze, output.dtype, output.device))
+
+    if not rows:
+        return outputs
+
+    values = torch.cat(rows, dim=0).contiguous().numpy()
+    finalized = engine.embedding.finalize_embedding_rows(values, dimensions, normalize_rows)
+    for index, start, end, squeeze, dtype, device in slices:
+        output_rows = torch.stack([torch.from_numpy(row) for row in finalized[start:end]])
+        if squeeze:
+            output_rows = output_rows[0]
+        outputs[index] = output_rows.to(dtype=dtype, device=device)
+    return outputs

@@ -1,0 +1,55 @@
+{
+  "request": {
+    "model": "fixture-model",
+    "messages": [
+      {"role": "system", "content": "Be concise."},
+      {"role": "user", "content": [{"type": "text", "text": "Hello."}]}
+    ],
+    "max_tokens": 8,
+    "max_completion_tokens": 8,
+    "n": 2,
+    "stream": true,
+    "stream_options": {"include_usage": true},
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "top_k": 40,
+    "min_p": 0.05,
+    "seed": -7,
+    "stop": "<stop>",
+    "include_stop_str_in_output": true,
+    "stop_token_ids": [2],
+    "min_tokens": 2,
+    "repetition_penalty": 1.1,
+    "presence_penalty": 0.2,
+    "frequency_penalty": 0.3,
+    "logit_bias": {"42": -1.5},
+    "allowed_token_ids": [2, 42],
+    "logprobs": true,
+    "top_logprobs": 3,
+    "prompt_logprobs": 2,
+    "user": "tenant-a",
+    "tools": [],
+    "tool_choice": "none"
+  },
+  "expected": {
+    "model": "fixture-model",
+    "sampling": {
+      "seed": 18446744073709551609,
+      "min_tokens": 2,
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "top_k": 40,
+      "min_p": 0.05,
+      "stop": ["<stop>"],
+      "include_stop_str_in_output": true,
+      "stop_token_ids": [2],
+      "repetition_penalty": 1.1,
+      "presence_penalty": 0.2,
+      "frequency_penalty": 0.3,
+      "logit_bias": {"42": -1.5},
+      "allowed_token_ids": [2, 42],
+      "logprobs": 3,
+      "prompt_logprobs": 2
+    }
+  }
+}

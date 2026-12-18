@@ -38,6 +38,8 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     scheduled = scheduler.num_scheduled_tokens
     for req_id in scheduler.finished_req_ids:
         _ = runner.draws.pop(req_id, None)
+        _ = runner.rust_samplers.pop(req_id, None)
+        _ = runner.rust_draws.pop(req_id, None)
         _ = runner.requests.pop(req_id, None)
         _ = runner.selecting.pop(req_id, None)
         _ = runner.input_batch.remove_request(req_id)
@@ -71,7 +73,7 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         tokens = cached.all_token_ids.get(req_id)
         generated = tokens[request.num_prompt_tokens :] if tokens is not None else None
         count = len(generated) if generated is not None else cached.num_output_tokens[index]
-        runner.acknowledge(request, count)
+        runner.acknowledge(request, count, generated)
         request.num_computed_tokens = cached.num_computed_tokens[index]
         if generated is not None:
             request.output_token_ids[:] = generated

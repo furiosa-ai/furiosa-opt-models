@@ -1,0 +1,1738 @@
+{
+  "schema_version": 1,
+  "sources": {
+    "registry": "crates/furiosa-opt-engine/src/registry.rs",
+    "inventory": "docs/models/inventory.json",
+    "serving_profiles": "docs/models/serving-profiles.json"
+  },
+  "registry": {
+    "implemented_architecture_count": 8,
+    "implementation_count": 37,
+    "implementations": [
+      {
+        "id": "Gemma4ForConditionalGeneration#0",
+        "architecture": "Gemma4ForConditionalGeneration",
+        "size": "12B",
+        "family": "gemma4",
+        "implementation": "ForConditionalGeneration",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 48,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Gemma4ForConditionalGeneration#1",
+        "architecture": "Gemma4ForConditionalGeneration",
+        "size": "12B",
+        "family": "gemma4_unified",
+        "implementation": "Encoder",
+        "output": null,
+        "task": "encode",
+        "decoder_layers": null,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "LlamaForCausalLM#0",
+        "architecture": "LlamaForCausalLM",
+        "size": "8B",
+        "family": "llama",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "LlamaForCausalLM#1",
+        "architecture": "LlamaForCausalLM",
+        "size": "8B",
+        "family": "llama",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "LlamaForCausalLM#2",
+        "architecture": "LlamaForCausalLM",
+        "size": "8B",
+        "family": "llama",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "LlamaForCausalLM#3",
+        "architecture": "LlamaForCausalLM",
+        "size": "8B",
+        "family": "llama",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "MistralForCausalLM#0",
+        "architecture": "MistralForCausalLM",
+        "size": "Mistral-7B",
+        "family": "mistral",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "MistralForCausalLM#1",
+        "architecture": "MistralForCausalLM",
+        "size": "Mistral-7B",
+        "family": "mistral",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "MistralForCausalLM#2",
+        "architecture": "MistralForCausalLM",
+        "size": "Mistral-7B",
+        "family": "mistral",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 32,
+        "stage_range": null,
+        "chips": 2,
+        "adapters": 0,
+        "default_topology": false,
+        "topologies": [
+          {
+            "tensor_parallel": 2,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#0",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#1",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "hidden",
+        "task": null,
+        "decoder_layers": 14,
+        "stage_range": {
+          "start": 0,
+          "end": 14
+        },
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#2",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": null,
+        "decoder_layers": 14,
+        "stage_range": {
+          "start": 14,
+          "end": 28
+        },
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#3",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": null,
+        "decoder_layers": 14,
+        "stage_range": {
+          "start": 14,
+          "end": 28
+        },
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#4",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#5",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "1.7B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#6",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "1.7B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#7",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "4B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#8",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "4B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#9",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "8B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#10",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "8B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#11",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "8B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#12",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#13",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#14",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "1.7B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#15",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "1.7B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#16",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "4B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "tokens",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForCausalLM#17",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "4B",
+        "family": "qwen3",
+        "implementation": "ForCausalLM",
+        "output": "logits",
+        "task": "generate",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForSequenceClassification#0",
+        "architecture": "Qwen3ForSequenceClassification",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "ForSequenceClassification",
+        "output": "scores",
+        "task": null,
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForSequenceClassification#1",
+        "architecture": "Qwen3ForSequenceClassification",
+        "size": "1.7B",
+        "family": "qwen3",
+        "implementation": "ForSequenceClassification",
+        "output": "scores",
+        "task": null,
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForSequenceClassification#2",
+        "architecture": "Qwen3ForSequenceClassification",
+        "size": "4B",
+        "family": "qwen3",
+        "implementation": "ForSequenceClassification",
+        "output": "scores",
+        "task": null,
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3ForSequenceClassification#3",
+        "architecture": "Qwen3ForSequenceClassification",
+        "size": "8B",
+        "family": "qwen3",
+        "implementation": "ForSequenceClassification",
+        "output": "scores",
+        "task": null,
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3Model#0",
+        "architecture": "Qwen3Model",
+        "size": "0.6B",
+        "family": "qwen3",
+        "implementation": "Model",
+        "output": "hidden",
+        "task": "embed",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3Model#1",
+        "architecture": "Qwen3Model",
+        "size": "1.7B",
+        "family": "qwen3",
+        "implementation": "Model",
+        "output": "hidden",
+        "task": "embed",
+        "decoder_layers": 28,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3Model#2",
+        "architecture": "Qwen3Model",
+        "size": "4B",
+        "family": "qwen3",
+        "implementation": "Model",
+        "output": "hidden",
+        "task": "embed",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Qwen3Model#3",
+        "architecture": "Qwen3Model",
+        "size": "8B",
+        "family": "qwen3",
+        "implementation": "Model",
+        "output": "hidden",
+        "task": "embed",
+        "decoder_layers": 36,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 2,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "Gemma4UnifiedForConditionalGeneration#0",
+        "architecture": "Gemma4UnifiedForConditionalGeneration",
+        "size": "12B",
+        "family": "gemma4_unified",
+        "implementation": "Encoder",
+        "output": null,
+        "task": "encode",
+        "decoder_layers": null,
+        "stage_range": null,
+        "chips": 1,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      },
+      {
+        "id": "MiniMaxH3Pipeline#0",
+        "architecture": "MiniMaxH3Pipeline",
+        "size": "FL2VA",
+        "family": "minimax_h3",
+        "implementation": "Pipeline",
+        "output": null,
+        "task": "pipeline",
+        "decoder_layers": null,
+        "stage_range": null,
+        "chips": 4,
+        "adapters": 0,
+        "default_topology": true,
+        "topologies": [
+          {
+            "tensor_parallel": 1,
+            "pipeline_parallel": 1
+          }
+        ]
+      }
+    ],
+    "pipeline_groups": [
+      {
+        "id": "Qwen3ForCausalLM:0.6B:tp1-pp2:logits:Qwen3ForCausalLM#1+Qwen3ForCausalLM#3",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "task": "generate",
+        "output": "logits",
+        "decoder_layers": 28,
+        "topology": {
+          "tensor_parallel": 1,
+          "pipeline_parallel": 2
+        },
+        "stages": [
+          {
+            "index": 0,
+            "registry_entry": "Qwen3ForCausalLM#1",
+            "layer_range": {
+              "start": 0,
+              "end": 14
+            },
+            "output": "hidden"
+          },
+          {
+            "index": 1,
+            "registry_entry": "Qwen3ForCausalLM#3",
+            "layer_range": {
+              "start": 14,
+              "end": 28
+            },
+            "output": "logits"
+          }
+        ],
+        "selection": "checkpoint_preflight_required",
+        "registry_entries": "Qwen3ForCausalLM#1+Qwen3ForCausalLM#3"
+      },
+      {
+        "id": "Qwen3ForCausalLM:0.6B:tp1-pp2:tokens:Qwen3ForCausalLM#1+Qwen3ForCausalLM#2",
+        "architecture": "Qwen3ForCausalLM",
+        "size": "0.6B",
+        "task": "generate",
+        "output": "tokens",
+        "decoder_layers": 28,
+        "topology": {
+          "tensor_parallel": 1,
+          "pipeline_parallel": 2
+        },
+        "stages": [
+          {
+            "index": 0,
+            "registry_entry": "Qwen3ForCausalLM#1",
+            "layer_range": {
+              "start": 0,
+              "end": 14
+            },
+            "output": "hidden"
+          },
+          {
+            "index": 1,
+            "registry_entry": "Qwen3ForCausalLM#2",
+            "layer_range": {
+              "start": 14,
+              "end": 28
+            },
+            "output": "tokens"
+          }
+        ],
+        "selection": "checkpoint_preflight_required",
+        "registry_entries": "Qwen3ForCausalLM#1+Qwen3ForCausalLM#2"
+      }
+    ]
+  },
+  "inventory_profiles": [
+    {
+      "id": "classification",
+      "engine_task": "classify",
+      "runner": {
+        "serve": [
+          "--runner",
+          "pooling",
+          "--convert",
+          "classify",
+          "--dtype",
+          "bfloat16"
+        ],
+        "bench": [
+          "--backend",
+          "vllm-rerank",
+          "--endpoint",
+          "/v1/rerank",
+          "--dataset-name",
+          "random-rerank",
+          "--random-batch-size",
+          "1"
+        ],
+        "serving": {
+          "nightly": [
+            {
+              "input": 512,
+              "widths": [
+                1,
+                4,
+                16,
+                64
+              ]
+            }
+          ]
+        }
+      },
+      "models": []
+    },
+    {
+      "id": "embedding",
+      "engine_task": "embed",
+      "runner": {
+        "serve": [
+          "--runner",
+          "pooling",
+          "--dtype",
+          "bfloat16",
+          "--hf-overrides",
+          "{\"is_matryoshka\":true}"
+        ],
+        "bench": [
+          "--backend",
+          "openai-embeddings",
+          "--endpoint",
+          "/v1/embeddings",
+          "--dataset-name",
+          "random"
+        ],
+        "serving": {
+          "nightly": [
+            {
+              "input": 512,
+              "widths": [
+                1,
+                4,
+                16,
+                64
+              ]
+            }
+          ]
+        }
+      },
+      "models": [
+        {
+          "checkpoint": "Qwen/Qwen3-Embedding-0.6B",
+          "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+          "architecture": "Qwen3Model",
+          "engine_task": "embed",
+          "registry_candidates": [
+            "Qwen3Model#0",
+            "Qwen3Model#1",
+            "Qwen3Model#2",
+            "Qwen3Model#3"
+          ],
+          "inventory_metadata": {
+            "doc": "qwen3-embedding",
+            "measured_as": "Qwen/Qwen3-0.6B"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_embedding_0_6b_embeds_the_last_row",
+              "input": "EMBEDDED",
+              "expected_output": "QWEN3_EMBEDDING_0_6B.components"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-Embedding-0.6B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-Embedding-4B",
+          "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
+          "architecture": "Qwen3Model",
+          "engine_task": "embed",
+          "registry_candidates": [
+            "Qwen3Model#0",
+            "Qwen3Model#1",
+            "Qwen3Model#2",
+            "Qwen3Model#3"
+          ],
+          "inventory_metadata": {
+            "doc": "qwen3-embedding",
+            "measured_as": "Qwen/Qwen3-4B"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_embedding_4b_embeds_the_last_row",
+              "input": "EMBEDDED",
+              "expected_output": "QWEN3_EMBEDDING_4B.components"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-Embedding-4B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-Embedding-8B",
+          "revision": "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af",
+          "architecture": "Qwen3Model",
+          "engine_task": "embed",
+          "registry_candidates": [
+            "Qwen3Model#0",
+            "Qwen3Model#1",
+            "Qwen3Model#2",
+            "Qwen3Model#3"
+          ],
+          "inventory_metadata": {
+            "doc": "qwen3-embedding",
+            "measured_as": "Qwen/Qwen3-8B"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_embedding_8b_embeds_the_last_row",
+              "input": "EMBEDDED",
+              "expected_output": "QWEN3_EMBEDDING_8B.components"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-Embedding-8B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        }
+      ]
+    },
+    {
+      "id": "reranking",
+      "engine_task": "rerank",
+      "runner": {
+        "serve": [
+          "--runner",
+          "pooling",
+          "--dtype",
+          "bfloat16",
+          "--hf-overrides",
+          "{\"architectures\":[\"Qwen3ForSequenceClassification\"],\"classifier_from_token\":[\"no\",\"yes\"],\"is_original_qwen3_reranker\":true}",
+          "--chat-template",
+          "{checkpoint}/chat_template.jinja"
+        ],
+        "bench": [
+          "--backend",
+          "vllm-rerank",
+          "--endpoint",
+          "/v1/rerank",
+          "--dataset-name",
+          "random-rerank",
+          "--random-batch-size",
+          "1"
+        ],
+        "serving": {
+          "nightly": [
+            {
+              "input": 512,
+              "widths": [
+                1,
+                4,
+                16,
+                64
+              ]
+            }
+          ]
+        }
+      },
+      "models": []
+    },
+    {
+      "id": "text",
+      "engine_task": "generate",
+      "runner": {
+        "serve": [
+          "--dtype",
+          "bfloat16",
+          "--generation-config",
+          "vllm"
+        ],
+        "bench": [
+          "--dataset-name",
+          "random",
+          "--temperature",
+          "0",
+          "--ignore-eos",
+          "--percentile-metrics",
+          "ttft,tpot,e2el"
+        ],
+        "serving": {
+          "pr": [
+            {
+              "input": 128,
+              "output": 128,
+              "widths": [
+                16
+              ]
+            }
+          ],
+          "nightly": [
+            {
+              "input": 128,
+              "output": 128,
+              "widths": [
+                16
+              ]
+            },
+            {
+              "input": 1024,
+              "output": 1024,
+              "widths": [
+                1,
+                4,
+                16,
+                64
+              ]
+            },
+            {
+              "input": 1024,
+              "output": 8192,
+              "widths": [
+                16
+              ]
+            },
+            {
+              "input": 8192,
+              "output": 1024,
+              "widths": [
+                1,
+                4,
+                16
+              ]
+            }
+          ]
+        }
+      },
+      "models": [
+        {
+          "checkpoint": "NousResearch/Meta-Llama-3-8B",
+          "revision": "315b20096dc791d381d514deb5f8bd9c8d6d3061",
+          "architecture": "LlamaForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "LlamaForCausalLM#0",
+            "LlamaForCausalLM#1",
+            "LlamaForCausalLM#2",
+            "LlamaForCausalLM#3"
+          ],
+          "inventory_metadata": {
+            "doc": "llama3-8b",
+            "download": [
+              "*.json",
+              "*.safetensors",
+              "*.model"
+            ],
+            "forward": "llama3_8b_forward"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/llama3_8b.rs::llama3_8b_continues_the_prompt",
+              "input": "PROMPT",
+              "expected_output": "CONTINUATION"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::NousResearch/Meta-Llama-3-8B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-0.6B",
+          "revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+          "architecture": "Qwen3ForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "Qwen3ForCausalLM#0",
+            "Qwen3ForCausalLM#4",
+            "Qwen3ForCausalLM#5",
+            "Qwen3ForCausalLM#6",
+            "Qwen3ForCausalLM#7",
+            "Qwen3ForCausalLM#8",
+            "Qwen3ForCausalLM#9",
+            "Qwen3ForCausalLM#10",
+            "Qwen3ForCausalLM#11",
+            "Qwen3ForCausalLM#12",
+            "Qwen3ForCausalLM#13",
+            "Qwen3ForCausalLM#14",
+            "Qwen3ForCausalLM#15",
+            "Qwen3ForCausalLM#16",
+            "Qwen3ForCausalLM#17"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "qwen3-0.6b",
+            "forward": "qwen3_0_6b_forward",
+            "thinking": true,
+            "tools": "hermes"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_0_6b_continues_the_prompt",
+              "input": "QWEN",
+              "expected_output": "QWEN3_0_6B.continuation"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-0.6B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-1.7B",
+          "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+          "architecture": "Qwen3ForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "Qwen3ForCausalLM#0",
+            "Qwen3ForCausalLM#4",
+            "Qwen3ForCausalLM#5",
+            "Qwen3ForCausalLM#6",
+            "Qwen3ForCausalLM#7",
+            "Qwen3ForCausalLM#8",
+            "Qwen3ForCausalLM#9",
+            "Qwen3ForCausalLM#10",
+            "Qwen3ForCausalLM#11",
+            "Qwen3ForCausalLM#12",
+            "Qwen3ForCausalLM#13",
+            "Qwen3ForCausalLM#14",
+            "Qwen3ForCausalLM#15",
+            "Qwen3ForCausalLM#16",
+            "Qwen3ForCausalLM#17"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "qwen3-1.7b",
+            "forward": "qwen3_1_7b_forward",
+            "thinking": true,
+            "tools": "hermes"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_1_7b_continues_the_prompt",
+              "input": "QWEN",
+              "expected_output": "QWEN3_1_7B.continuation"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-1.7B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-4B",
+          "revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+          "architecture": "Qwen3ForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "Qwen3ForCausalLM#0",
+            "Qwen3ForCausalLM#4",
+            "Qwen3ForCausalLM#5",
+            "Qwen3ForCausalLM#6",
+            "Qwen3ForCausalLM#7",
+            "Qwen3ForCausalLM#8",
+            "Qwen3ForCausalLM#9",
+            "Qwen3ForCausalLM#10",
+            "Qwen3ForCausalLM#11",
+            "Qwen3ForCausalLM#12",
+            "Qwen3ForCausalLM#13",
+            "Qwen3ForCausalLM#14",
+            "Qwen3ForCausalLM#15",
+            "Qwen3ForCausalLM#16",
+            "Qwen3ForCausalLM#17"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "qwen3-4b",
+            "forward": "qwen3_4b_forward",
+            "thinking": true,
+            "tools": "hermes"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_4b_continues_the_prompt",
+              "input": "QWEN",
+              "expected_output": "QWEN3_4B.continuation"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-4B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-4B-Instruct-2507",
+          "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+          "architecture": "Qwen3ForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "Qwen3ForCausalLM#0",
+            "Qwen3ForCausalLM#4",
+            "Qwen3ForCausalLM#5",
+            "Qwen3ForCausalLM#6",
+            "Qwen3ForCausalLM#7",
+            "Qwen3ForCausalLM#8",
+            "Qwen3ForCausalLM#9",
+            "Qwen3ForCausalLM#10",
+            "Qwen3ForCausalLM#11",
+            "Qwen3ForCausalLM#12",
+            "Qwen3ForCausalLM#13",
+            "Qwen3ForCausalLM#14",
+            "Qwen3ForCausalLM#15",
+            "Qwen3ForCausalLM#16",
+            "Qwen3ForCausalLM#17"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "qwen3-4b",
+            "measured_as": "Qwen/Qwen3-4B",
+            "serve": [
+              "--max-model-len",
+              "40960"
+            ],
+            "thinking": true,
+            "tools": "hermes"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_4b_instruct_continues_the_prompt",
+              "input": "QWEN",
+              "expected_output": "QWEN3_4B_INSTRUCT.continuation"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-4B-Instruct-2507.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-4B-Thinking-2507",
+          "revision": "768f209d9ea81521153ed38c47d515654e938aea",
+          "architecture": "Qwen3ForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "Qwen3ForCausalLM#0",
+            "Qwen3ForCausalLM#4",
+            "Qwen3ForCausalLM#5",
+            "Qwen3ForCausalLM#6",
+            "Qwen3ForCausalLM#7",
+            "Qwen3ForCausalLM#8",
+            "Qwen3ForCausalLM#9",
+            "Qwen3ForCausalLM#10",
+            "Qwen3ForCausalLM#11",
+            "Qwen3ForCausalLM#12",
+            "Qwen3ForCausalLM#13",
+            "Qwen3ForCausalLM#14",
+            "Qwen3ForCausalLM#15",
+            "Qwen3ForCausalLM#16",
+            "Qwen3ForCausalLM#17"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "qwen3-4b",
+            "measured_as": "Qwen/Qwen3-4B",
+            "serve": [
+              "--max-model-len",
+              "40960"
+            ],
+            "thinking": true,
+            "tools": "hermes"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_4b_thinking_continues_the_prompt",
+              "input": "QWEN",
+              "expected_output": "QWEN3_4B_THINKING.continuation"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-4B-Thinking-2507.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "Qwen/Qwen3-8B",
+          "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+          "architecture": "Qwen3ForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "Qwen3ForCausalLM#0",
+            "Qwen3ForCausalLM#4",
+            "Qwen3ForCausalLM#5",
+            "Qwen3ForCausalLM#6",
+            "Qwen3ForCausalLM#7",
+            "Qwen3ForCausalLM#8",
+            "Qwen3ForCausalLM#9",
+            "Qwen3ForCausalLM#10",
+            "Qwen3ForCausalLM#11",
+            "Qwen3ForCausalLM#12",
+            "Qwen3ForCausalLM#13",
+            "Qwen3ForCausalLM#14",
+            "Qwen3ForCausalLM#15",
+            "Qwen3ForCausalLM#16",
+            "Qwen3ForCausalLM#17"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "qwen3-8b",
+            "forward": "qwen3_8b_forward",
+            "thinking": true,
+            "tools": "hermes"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_8b_continues_the_prompt",
+              "input": "QWEN",
+              "expected_output": "QWEN3_8B.continuation"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::Qwen/Qwen3-8B.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
+          "revision": "442e7f522277df12f53d63e8384087af31fbfc4b",
+          "architecture": "LlamaForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "LlamaForCausalLM#0",
+            "LlamaForCausalLM#1",
+            "LlamaForCausalLM#2",
+            "LlamaForCausalLM#3"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "disable_radix_cache": true,
+            "doc": "llama3.1-8b-fp8",
+            "download": [
+              "*.json",
+              "*.safetensors"
+            ],
+            "forward": "llama31_8b_fp8_forward",
+            "quantization": {
+              "weights": [
+                "FP8"
+              ],
+              "activations": [
+                "FP8"
+              ]
+            },
+            "serve": [
+              "--kv-cache-dtype",
+              "bfloat16",
+              "--max-model-len",
+              "40960",
+              "--no-enable-prefix-caching"
+            ]
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/llama31_fp8.rs::continues_the_prompt_with_token_dynamic_fp8",
+              "input": "PROMPT",
+              "expected_output": "CONTINUATION"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "mistralai/Mistral-7B-v0.3",
+          "revision": "caa1feb0e54d415e2df31207e5f4e273e33509b1",
+          "architecture": "MistralForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "MistralForCausalLM#0",
+            "MistralForCausalLM#1",
+            "MistralForCausalLM#2"
+          ],
+          "inventory_metadata": {
+            "doc": "mistral-7b",
+            "download": [
+              "*.json",
+              "*.safetensors",
+              "*.model"
+            ],
+            "forward": "mistral_7b_v0_3_forward"
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/llama3_8b.rs::mistral_7b_continues_the_prompt",
+              "input": "MISTRAL_PROMPT",
+              "expected_output": "MISTRAL_CONTINUATION"
+            },
+            {
+              "test": "crates/furiosa-opt-engine/tests/mistral_tp2.rs::mistral_tp2_logits_preserve_batch_rows_and_greedy_tokens",
+              "input": "MISTRAL_PROMPT",
+              "expected_output": "MISTRAL_CONTINUATION"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::mistralai/Mistral-7B-v0.3.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        },
+        {
+          "checkpoint": "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+          "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+          "architecture": "LlamaForCausalLM",
+          "engine_task": "generate",
+          "registry_candidates": [
+            "LlamaForCausalLM#0",
+            "LlamaForCausalLM#1",
+            "LlamaForCausalLM#2",
+            "LlamaForCausalLM#3"
+          ],
+          "inventory_metadata": {
+            "chat": true,
+            "doc": "llama3.1-8b-nvfp4",
+            "download": [
+              "*.json",
+              "*.safetensors"
+            ],
+            "forward": "llama31_8b_nvfp4_forward",
+            "quantization": {
+              "weights": [
+                "NVFP4"
+              ],
+              "activations": [
+                "BF16"
+              ]
+            },
+            "serve": [
+              "--kv-cache-dtype",
+              "bfloat16",
+              "--max-model-len",
+              "40960",
+              "--no-enable-prefix-caching"
+            ]
+          },
+          "io_fixtures": [
+            {
+              "test": "crates/furiosa-opt-engine/tests/llama31_nvfp4.rs::continues_the_prompt_with_w4a16_tokens",
+              "input": "PROMPT",
+              "expected_output": "CONTINUATION"
+            },
+            {
+              "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::pinned_checkpoint_processors_match_transformers",
+              "input": "serving_processor_fixtures.json::text_input",
+              "expected_output": "serving_processor_fixtures.json::nvidia/Llama-3.1-8B-Instruct-NVFP4.expected_text_token_ids/chat"
+            }
+          ],
+          "selection": "checkpoint_preflight_required"
+        }
+      ]
+    }
+  ],
+  "inventory_fixtures": [
+    {
+      "checkpoint": "furiosa-ai/Qwen3-8B-FP8",
+      "revision": "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
+      "serving_profiles": [],
+      "inventory_metadata": {
+        "download": [
+          "config.json"
+        ]
+      }
+    },
+    {
+      "checkpoint": "hf-internal-testing/tiny-random-MambaForCausalLM",
+      "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
+      "serving_profiles": [],
+      "inventory_metadata": {
+        "download": [
+          "config.json"
+        ]
+      }
+    },
+    {
+      "checkpoint": "mistralai/Mistral-7B-v0.1",
+      "revision": "27d67f1b5f57dc0953326b2601d68371d40ea8da",
+      "serving_profiles": [],
+      "inventory_metadata": {
+        "download": [
+          "config.json",
+          "tokenizer*"
+        ]
+      }
+    },
+    {
+      "checkpoint": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
+      "serving_profiles": [
+        "qwen3-reranker-0.6b",
+        "qwen3-reranker-seq-cls-classification"
+      ],
+      "inventory_metadata": {}
+    },
+    {
+      "checkpoint": "unsloth/gemma-4-12b-it-NVFP4",
+      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+      "serving_profiles": [
+        "gemma4-native-media-generation"
+      ],
+      "inventory_metadata": {}
+    }
+  ],
+  "serving_profiles": [
+    {
+      "id": "gemma4-native-media-generation",
+      "source": "inventory_fixture",
+      "checkpoint": "unsloth/gemma-4-12b-it-NVFP4",
+      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4",
+      "architecture": "Gemma4ForConditionalGeneration",
+      "task": "multimodal_generate",
+      "required": true,
+      "output": "logits",
+      "task_profile": null,
+      "io_fixtures": [
+        {
+          "test": "crates/furiosa-opt-serve/tests/gemma4_media_generation.rs::gemma4_generates_from_pinned_image_audio_and_video",
+          "input": "One image, one 640-sample audio clip, and one timestamped video frame with audio",
+          "expected_output": "A completed one-token generation stream"
+        }
+      ],
+      "constraints": {
+        "execution": "direct media-conditioned generation",
+        "modalities": [
+          "text",
+          "image",
+          "audio",
+          "video_frame"
+        ]
+      },
+      "registry_candidates": [
+        "Gemma4ForConditionalGeneration#0"
+      ],
+      "selection": "checkpoint_preflight_required"
+    },
+    {
+      "id": "minimax-h3-text-video-audio",
+      "source": "serving_profile",
+      "checkpoint": "MiniMaxAI/MiniMax-H3",
+      "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
+      "architecture": "MiniMaxH3Pipeline",
+      "task": "pipeline",
+      "required": true,
+      "output": null,
+      "task_profile": null,
+      "io_fixtures": [
+        {
+          "test": "crates/furiosa-opt-serve/tests/minimax_h3_video_generation.rs::minimax_h3_serves_fixed_mp4_video_audio",
+          "input": "A fixed prompt and seed using the pinned local H3 FL2VA checkpoint on four selected chips",
+          "expected_output": "A valid MP4 container with audio and video tracks"
+        }
+      ],
+      "constraints": {
+        "active_requests": 1,
+        "audio": {
+          "sample_rate_hz": 32000,
+          "channels": 2
+        },
+        "batch_size": 1,
+        "chips": 4,
+        "prompt_tokens": 2048,
+        "video": {
+          "width": 1344,
+          "height": 768,
+          "frames": 124,
+          "fps": 24
+        }
+      },
+      "registry_candidates": [
+        "MiniMaxH3Pipeline#0"
+      ],
+      "selection": "checkpoint_preflight_required"
+    },
+    {
+      "id": "qwen3-reranker-0.6b",
+      "source": "inventory_fixture",
+      "checkpoint": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
+      "architecture": "Qwen3ForSequenceClassification",
+      "task": "rerank",
+      "required": true,
+      "output": "scores",
+      "task_profile": {
+        "task": "rerank",
+        "pair_template": "qwen3"
+      },
+      "io_fixtures": [
+        {
+          "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_reranker_seq_cls_scores_the_document",
+          "input": "RERANKED",
+          "expected_output": "QWEN3_RERANKER_0_6B_SEQ_CLS.score"
+        },
+        {
+          "test": "crates/furiosa-opt-serve/src/media/processor/tests.rs::qwen3_rerank_pair_matches_transformers",
+          "input": "QWEN3_RERANK_QUERY_DOCUMENT",
+          "expected_output": "QWEN3_RERANK_PAIR_TOKENS"
+        }
+      ],
+      "constraints": {
+        "input": "query plus one document per score row",
+        "normalization": "sigmoid",
+        "ordering": "descending score; stable input-order ties"
+      },
+      "registry_candidates": [
+        "Qwen3ForSequenceClassification#0",
+        "Qwen3ForSequenceClassification#1",
+        "Qwen3ForSequenceClassification#2",
+        "Qwen3ForSequenceClassification#3"
+      ],
+      "selection": "checkpoint_preflight_required"
+    },
+    {
+      "id": "qwen3-reranker-seq-cls-classification",
+      "source": "inventory_fixture",
+      "checkpoint": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
+      "architecture": "Qwen3ForSequenceClassification",
+      "task": "classify",
+      "required": true,
+      "output": "scores",
+      "task_profile": {
+        "task": "classification",
+        "labels": [
+          "relevant"
+        ],
+        "activation": "sigmoid"
+      },
+      "io_fixtures": [
+        {
+          "test": "crates/furiosa-opt-engine/tests/qwen3_bf16.rs::qwen3_reranker_seq_cls_scores_the_document",
+          "input": "RERANKED",
+          "expected_output": "QWEN3_RERANKER_0_6B_SEQ_CLS_CLASSIFICATION_LABEL_SCORE"
+        }
+      ],
+      "constraints": {
+        "activation": "sigmoid",
+        "checkpoint_score_width": 1,
+        "label": "relevant"
+      },
+      "registry_candidates": [
+        "Qwen3ForSequenceClassification#0",
+        "Qwen3ForSequenceClassification#1",
+        "Qwen3ForSequenceClassification#2",
+        "Qwen3ForSequenceClassification#3"
+      ],
+      "selection": "checkpoint_preflight_required"
+    }
+  ]
+}

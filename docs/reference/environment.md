@@ -1,7 +1,7 @@
 # Environment variables
 
 Variables that furiosa-opt-models, its build and its runtime read.
-Framework variables, such as vLLM's, keep their framework's meaning.
+Frontend variables, such as vLLM's, keep their frontend's meaning.
 
 ## Build
 

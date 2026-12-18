@@ -542,8 +542,6 @@ fn token_source_on(
             PyValueError::new_err("token sources are HBM tensors or decoder submissions").into(),
         );
     };
-    // Device sources preserve the Request contract: their IDs stay in HBM, so the caller must
-    // ensure every value is nonnegative and below the selected model's vocabulary.
     let source = source.borrow(py);
     if !Arc::ptr_eq(&source.context, context) {
         return Err(PyValueError::new_err("a request tensor lies on another device").into());
@@ -764,6 +762,12 @@ impl Submission {
     }
 
     /// Copy output after a batched caller has already observed every completion.
+    /// Wait and copy an FP32 logit matrix for the shared sampling bridge.
+    pub(crate) fn to_host_f32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<f32>), Error> {
+        self.wait_for_completion(py)?;
+        self.output.borrow(py).to_host_f32(py)
+    }
+
     pub(crate) fn to_host_numpy_ready(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         self.output.borrow(py).to_host_numpy(py)
     }
@@ -924,11 +928,13 @@ pub(super) enum Keep {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Output {
     /// Its greedy token ID.
-    Tokens,
+    Tokens = 0,
     /// Its hidden values.
-    Hidden,
+    Hidden = 1,
     /// Its scores.
-    Scores,
+    Scores = 2,
+    /// Its vocabulary logits, before frontend sampling.
+    Logits = 3,
 }
 
 impl From<decoder::Output> for Output {
@@ -937,6 +943,18 @@ impl From<decoder::Output> for Output {
             decoder::Output::Tokens => Self::Tokens,
             decoder::Output::Hidden => Self::Hidden,
             decoder::Output::Scores => Self::Scores,
+            decoder::Output::Logits => Self::Logits,
+        }
+    }
+}
+
+impl From<Output> for decoder::Output {
+    fn from(output: Output) -> Self {
+        match output {
+            Output::Tokens => Self::Tokens,
+            Output::Logits => Self::Logits,
+            Output::Hidden => Self::Hidden,
+            Output::Scores => Self::Scores,
         }
     }
 }

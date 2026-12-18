@@ -64,6 +64,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
 
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
+    from furiosa_opt_engine.frontend import prefer_logits
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     settings, features = get_model(), get_exec().features
@@ -87,7 +88,11 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     tensor = cast("int", get_parallel().tp_size)
     try:
         loads = options(model_config, tensor, dtype, deterministic=deterministic)
-        model = engine.Decoder(checkpoint.mapped(), **loads)
+        model = (
+            prefer_logits(checkpoint.mapped(), **loads)
+            if model_config.is_generation
+            else engine.Decoder(checkpoint.mapped(), **loads)
+        )
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None
     match model:

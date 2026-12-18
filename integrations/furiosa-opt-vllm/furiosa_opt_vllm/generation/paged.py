@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
+from furiosa_opt_engine.decoder import wait_submissions
 from furiosa_opt_vllm.batch import ScheduledInputRow, ScheduledSequence
 
 if TYPE_CHECKING:
@@ -81,6 +82,8 @@ def forward(
             )
         )
     adapters = runner.adapters.slots if runner.adapters is not None else None
+    # Free completed output owners before this call allocates its next output backing.
+    runner.retain_many([])
     outputs = entry(
         token_sources=token_sources,
         scheduled_rows=scheduled_rows,
@@ -92,5 +95,12 @@ def forward(
         adapters=adapters,
     )
     runner.retain_many([output.submission for output in outputs])
+    unused = [output.submission for output in outputs if not output.kept_rows]
+    if unused:
+        # Non-final prefill has no sampling/readback dependency to wait for its work.
+        # Finish these chunks now so their full-size output allocations cannot accumulate
+        # across scheduler steps; sampled/scored outputs retain their asynchronous contract.
+        wait_submissions(unused)
+        runner.retain_many([])
     return outputs
     # --8<-- [end:execute]

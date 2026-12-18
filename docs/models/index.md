@@ -81,14 +81,14 @@ The performance comparison fails when a measurement rises above the same measure
 
 A kernel slowdown of more than {{ inventory.budgets.kernel }}% fails the comparison even when the forward time stays within its {{ inventory.budgets.forward }}% budget.
 A measurement that neither the base commit nor a nightly run recorded has nothing to compare against; the comment names what each run was compared with.
-Serving measurements are recorded without a budget: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave the engine unchanged.
+Serving measurements are recorded without a failure budget and compared with matching base measurements when available. A saturated vLLM serving cell's time to first token moves by about 15% between runs that leave the engine unchanged.
 The pull request's comment lists each measurement over its budget.
 
 ## What is measured
 
-Three levels cover three layers of the stack, and a regression is attributed to the lowest level that shows it:
+Three measurement surfaces cover model execution and client/server behavior, and a regression is attributed to the lowest model-execution surface that shows it:
 
-| Level | Measures | Unit |
+| Surface | Measures | Unit |
 | --- | --- | --- |
 | Kernel | NPU kernel execution, by the profile counter at {{ inventory.cycles_per_ms // 1000000 }} GHz | Device cycles, shown in milliseconds |
 | Forward | Wall-clock time of one model call, the runtime between kernels included | Milliseconds |
@@ -106,7 +106,7 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 
 | Family | Serving | Phase |
 | --- | --- | --- |
-| Text generation | Throughput against interactivity; TTFT and TPOT | Prefill and decode calls, by total time and device time |
+| Text generation | vLLM HTTP throughput against interactivity, TTFT and TPOT | Prefill and decode calls, by total time and device time |
 | Embedding & reranking | Throughput against request latency; request latency | — |
 
 - **Trend charts** plot each measurement as its change from the commit measured before it, so one commit's effect reads the same at every scale. A level's budget is a dashed line. Hover a point for both values in milliseconds and the CI run; select it to open the commit. A commit on main shows its pull request's measurement of the same tree, so a pull request merged while behind main leaves no point; the nightly run adds points of main itself.

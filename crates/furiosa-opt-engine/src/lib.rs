@@ -29,6 +29,8 @@ mod weights;
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
+pub mod embedding;
+pub mod sampling;
 pub mod load;
 pub mod registry;
 pub mod residency;

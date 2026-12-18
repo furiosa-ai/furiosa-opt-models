@@ -13,7 +13,7 @@ import typing_extensions
 
 import furiosa_opt_engine.frontend
 
-from . import decoder, encoder, minimax_h3
+from . import decoder, embedding, encoder, minimax_h3, sampling
 
 __all__ = [
     "Checkpoint",
@@ -129,6 +129,7 @@ class Decoder:
         batch_invariant: builtins.bool = False,
         quantization: builtins.str | None = None,
         adapters: builtins.bool = False,
+        output: decoder.Output | None = None,
     ) -> Decoder:
         r"""
         Select and validate a decoder implementation from `checkpoint`'s config and options,

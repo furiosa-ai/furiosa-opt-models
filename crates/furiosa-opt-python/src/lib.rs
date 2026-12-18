@@ -32,6 +32,8 @@ use tokio::runtime::Runtime;
 
 mod decoder;
 mod encoder;
+mod embedding;
+mod sampling;
 mod model;
 mod stub;
 mod tensor;
@@ -58,6 +60,8 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Calls
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
+    submodule(module, "embedding", embedding::register)?;
+    submodule(module, "sampling", sampling::register)?;
     submodule(module, "minimax_h3", model::minimax_h3::register)?;
     Ok(())
 }
@@ -221,6 +225,26 @@ impl From<Error> for PyErr {
                 | LoadError::InvalidData { .. } => PyValueError::new_err(message),
                 LoadError::Unsupported { .. } => PyNotImplementedError::new_err(message),
                 LoadError::Device { .. } => PyRuntimeError::new_err(message),
+            };
+        }
+        if let Some(error) = error.downcast_ref::<furiosa_opt_engine::sampling::SamplingError>() {
+            return match error {
+                furiosa_opt_engine::sampling::SamplingError::InvalidRequest(_) => {
+                    PyValueError::new_err(error.to_string())
+                }
+                furiosa_opt_engine::sampling::SamplingError::Device(_) => {
+                    PyRuntimeError::new_err(error.to_string())
+                }
+            };
+        }
+        if let Some(error) = error.downcast_ref::<furiosa_opt_engine::embedding::EmbeddingError>() {
+            return match error {
+                furiosa_opt_engine::embedding::EmbeddingError::InvalidRequest(_) => {
+                    PyValueError::new_err(message)
+                }
+                furiosa_opt_engine::embedding::EmbeddingError::Device(_) => {
+                    PyRuntimeError::new_err(message)
+                }
             };
         }
         let error = match error.downcast::<io::Error>() {

@@ -36,7 +36,7 @@ A compiler of another snapshot refuses the kernels with `this kernel was expande
 
 ## Install a plugin
 
-Clone the repository and create a Python environment for one framework, separate from other serving frameworks:
+Clone the repository and create a Python environment for one frontend, separate from other serving frontends:
 
 ```bash
 git clone https://github.com/furiosa-ai/furiosa-opt-models && cd furiosa-opt-models
@@ -66,7 +66,7 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
-The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
+The plugin requires CPU torch for frontend operations; the engine owns RNGD execution and memory.
 
 `--prerelease=allow` is needed because SGLang pins a pre-release dependency (`cuda-tile`), which uv does not resolve by default.
 

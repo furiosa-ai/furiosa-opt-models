@@ -1,7 +1,7 @@
-# SGLang plugin
+# SGLang options
 
-The SGLang plugin maps scheduled requests to opt-engine calls. This page lists the options it overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md) describes the shared engine contract.
+This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
+[Serving](index.md) shows each serving task, and [the frontend adapter guide](../engine/frontends.md#select-returned-rows) explains which steps take their tokens from the device.
 
 ## Options
 
@@ -9,10 +9,10 @@ The platform accepts these values:
 
 | Option | Accepted values |
 | --- | --- |
-| `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
+| `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-by-vllm-and-sglang) is not supported yet) |
 | `--dtype` | `auto`, `bfloat16` |
 | `--load-format` | `auto`, `safetensors` |
-| `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |
+| `--device` | Unset or `cpu` (frontend tensors stay on the host; the model runs on RNGD) |
 | `--attention-backend`, `--prefill-attention-backend`, `--decode-attention-backend` | Unset or `torch_native` (the engine runs attention) |
 | `startup_weight_load_mode` | `serial` |
 | `disaggregation_mode` | `null` |
@@ -50,6 +50,7 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
+[The frontend adapter guide](../engine/frontends.md) describes the shared Rust boundary; this page documents SGLang's overlap schedule and mixed chunks.
 
 ## Gemma 4 encoder-only server
 
@@ -76,26 +77,22 @@ A STANDALONE draft model loads on the target's chips and shares their memory; it
 
 ## Requests
 
-A decoder call takes token IDs and returns each row's greedy token, without the scores of the vocabulary.
-The plugin answers a request that asks for any of these with HTTP 400 and the reason, before the scheduler runs it:
+A logits-output decoder returns each kept row's vocabulary scores, which opt-engine's Rust sampler
+uses for common SGLang sampling and its grammar mask. The loader prefers this root for ordinary
+generation when the checkpoint registers it; token-only checkpoints and speculative mode keep a
+token-output root, which supports greedy decoding only. A sampling request on that root fails
+before its decoder call. SGLang still handles request parsing, grammar state, stop handling, scheduling
+and HTTP responses.
 
-- Sampling other than greedy decoding (`temperature` 0 or `top_k` 1), penalties, `min_new_tokens`, `logit_bias` (even an empty one), grammars (`regex`, `json_schema`, `ebnf`, `structural_tag`, and so a `tool_choice` of `required` or a named function), beam search, watermarks, logprobs, sampling masks and a request's own logit processor.
+The Rust sampler applies `temperature`, `top_p`, `top_k`, `min_p`, repetition, frequency and
+presence penalties, `min_new_tokens`, `logit_bias`, stop-token masking and `sampling_seed` for one
+sequence. SGLang prepares JSON Schema, regex, EBNF and structural-tag masks; the engine samples only
+IDs admitted by that mask, so SGLang's required or named `tool_choice` keeps the frontend's grammar
+and response parser. Sampling does not return logprobs or sampling masks.
+
+The plugin answers a request that asks for any unsupported features with HTTP 400 and the reason,
+before the scheduler runs it:
+
+- More than one sequence (`n` > 1), beam search, watermarks, logprobs, sampling masks and a request's own logit processor.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.
-
-## Engine integration
-
-SGLang assigns token locations rather than block IDs. Its page size equals the compiled block size, so the plugin divides a page's start location by the block size:
-
-```python
-block = decoder.cache.pools[0].block  # tokens one cache block holds
-pages = [32, 80]  # page-start locations from SGLang's request table
-blocks = [location // block for location in pages]  # [2, 5] for blocks of 16 tokens
-request = engine.decoder.Request([blocks], 20, tokens, engine.decoder.Keep.LAST)
-```
-
-The plugin loads the engine from the original checkpoint config with the user's overrides because SGLang rewrites some checkpoint geometry for its own kernels.
-
-SGLang's overlap schedule prepares the next step and processes the last one while the device runs. Recurrent state and embeddings are read back within their step, so the plugin turns overlap off for them. Mixed chunks interleave prompt chunks with the running requests' decode rows in one step.
-
-The [`device_argmax` rule](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/__init__.py) checks when a greedy token may stay on the device. SGLang's offload and relocation copy token rows without moving the cache allocation. The full step logic is in [`generation/sequence.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/sequence.py).

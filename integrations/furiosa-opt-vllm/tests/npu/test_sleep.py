@@ -79,6 +79,8 @@ def available(llm: LLM) -> int:
     def read(worker: FuriosaWorker) -> int:
         runner = worker.runner
         assert runner is not None and runner.model is not None
+        # Weight/cache budgets exclude completed transient decoder output owners.
+        runner.retain_many([])
         return runner.model.device.available
 
     [free] = llm.collective_rpc(read)
@@ -133,9 +135,22 @@ def hold(llm: LLM, name: str, size: int) -> None:
     def allocate(worker: FuriosaWorker) -> None:
         runner = worker.runner
         assert runner is not None and runner.model is not None
-        sizes = [GIB] * (size // GIB) + [size % GIB]
         device = runner.model.device
-        vars(worker)[name] = [engine.HbmBuffer(device, part) for part in sizes if part]
+        held = []
+        remaining, part = size, min(GIB, size)
+        while remaining:
+            try:
+                held.append(engine.HbmBuffer(device, part))
+            except RuntimeError as error:
+                if "no contiguous space" not in str(error) or part <= 4096:
+                    held.clear()
+                    raise
+                # The test constrains total free bytes, not the allocator's largest gap.
+                part = max(4096, part // 2 // 4096 * 4096)
+                continue
+            remaining -= part
+            part = min(part, remaining)
+        vars(worker)[name] = held
 
     _ = llm.collective_rpc(allocate)
 

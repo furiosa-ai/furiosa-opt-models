@@ -1,0 +1,41 @@
+{
+  "events": [
+    {
+      "id": "cmpl-<request-id>",
+      "object": "text_completion",
+      "created": 1,
+      "model": "fixture-model",
+      "choices": [{"index": 0, "text": "Hello", "logprobs": null, "finish_reason": null}]
+    },
+    {
+      "id": "cmpl-<request-id>",
+      "object": "text_completion",
+      "created": 1,
+      "model": "fixture-model",
+      "choices": [{"index": 1, "text": "Hi", "logprobs": null, "finish_reason": null}]
+    },
+    {
+      "id": "cmpl-<request-id>",
+      "object": "text_completion",
+      "created": 1,
+      "model": "fixture-model",
+      "choices": [{"index": 0, "text": "", "logprobs": null, "finish_reason": "stop"}]
+    },
+    {
+      "id": "cmpl-<request-id>",
+      "object": "text_completion",
+      "created": 1,
+      "model": "fixture-model",
+      "choices": [{"index": 1, "text": "", "logprobs": null, "finish_reason": "stop"}]
+    },
+    {
+      "id": "cmpl-<request-id>",
+      "object": "text_completion",
+      "created": 1,
+      "model": "fixture-model",
+      "choices": [],
+      "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    },
+    "[DONE]"
+  ]
+}

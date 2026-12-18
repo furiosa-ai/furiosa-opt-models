@@ -807,6 +807,19 @@ pub(super) struct HbmTensor {
 #[gen_stub_pymethods]
 #[pymethods]
 impl HbmTensor {
+    /// Copy any host tensor that exports DLPack directly to device memory.
+    ///
+    /// Raises:
+    ///     ValueError: The tensor is not on the host or its dtype is unsupported.
+    ///     RuntimeError: The transfer fails.
+    #[staticmethod]
+    fn from_dlpack(
+        #[gen_stub(override_type(type_repr = "object"))] value: &Bound<'_, PyAny>,
+        device: &Device,
+    ) -> PyResult<Self> {
+        HostTensor::from_dlpack(value)?.to_hbm(value.py(), device)
+    }
+
     /// View `buffer` as a tensor of `shape` and `dtype` on each chip.
     ///
     /// Raises:
@@ -964,6 +977,52 @@ impl HbmTensor {
     /// Copy a tensor to a NumPy array without exposing intermediate tensor handles to Python.
     pub(crate) fn to_host_numpy(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         self.to_host_tensor(py)?.numpy(py).map_err(Error::from)
+    }
+
+    pub(crate) fn to_host_f32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<f32>), Error> {
+        if self.dtype != Dtype::F32 || self.shape.len() != 2 {
+            return Err(PyValueError::new_err("expected a two-dimensional float32 tensor").into());
+        }
+        let elements = self
+            .shape
+            .iter()
+            .try_fold(1_usize, |count, &axis| count.checked_mul(axis))
+            .ok_or_else(|| PyValueError::new_err("tensor shape overflows address space"))?;
+        let bytes = elements
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| PyValueError::new_err("tensor size overflows address space"))?;
+        let source = self.buffer.alias(..)?;
+        if source.size() != bytes {
+            return Err(PyValueError::new_err("tensor shape does not match its storage").into());
+        }
+        let mut values = vec![0.0_f32; elements];
+        if bytes != 0 {
+            // SAFETY: `values` is aligned storage for exactly `elements` F32 values; its byte
+            // representation is writable as u8, and the device copy writes exactly `bytes` bytes.
+            let output =
+                unsafe { slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), bytes) };
+            Context::transfer(&self.context, py, async move |device| {
+                source
+                    .slice(0, ..)?
+                    .to_host(&mut device.pdma)
+                    .output(output)
+                    .await
+            })?;
+        }
+        #[cfg(target_endian = "big")]
+        for value in &mut values {
+            *value = f32::from_bits(value.to_bits().swap_bytes());
+        }
+        Ok((self.shape.clone(), values))
+    }
+
+    pub(crate) fn to_host_bf16_bits(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
+        if self.dtype != Dtype::BF16 {
+            return Err(PyValueError::new_err("expected a BF16 tensor").into());
+        }
+        self.to_host_tensor(py)?
+            .numpy_bf16_bits(py)
+            .map_err(Error::from)
     }
 
     /// Copy one-dimensional I32 token outputs into Rust memory after tracked work ends.

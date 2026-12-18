@@ -1,7 +1,7 @@
 # Quickstart
 
 This page generates text with Qwen3-1.7B, first in a Python program and then over HTTP.
-Install a plugin first; see [Installation](installation.md). The framework tabs switch together, so pick yours once.
+Install a plugin first; see [Installation](installation.md). The frontend tabs switch together, so pick yours once.
 
 ## Generate in a Python program
 
@@ -91,4 +91,4 @@ The response's `choices[0].text` holds the generated continuation.
 
 - [Serving](../serving/index.md): embeddings, reranking, an FP8 KV cache and long contexts.
 - [Models](../models/index.md): which checkpoints run and how fast.
-- [Using the engine](../engine/python.md): run a checkpoint without a framework.
+- [furiosa-opt-engine's Python API](../reference/python.md): run a checkpoint without a frontend.

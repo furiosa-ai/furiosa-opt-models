@@ -73,7 +73,7 @@ class Decoder:
         Refuses a decoder whose calls return scores or whose cache is not one paged full-history
         group."""
         match model:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
+            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.LOGITS | engine.decoder.Output.HIDDEN):
                 pass
             case _:
                 raise NotImplementedError(f"{model.architecture} is no served decoder")

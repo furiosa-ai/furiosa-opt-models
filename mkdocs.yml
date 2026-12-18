@@ -134,7 +134,6 @@ nav:
   - User guide:
       - serving/index.md
       - serving/minimax-h3.md
-      - engine/python.md
       - concepts.md
       - reference/troubleshooting.md
   - Models:
@@ -163,9 +162,9 @@ nav:
       - develop/testing.md
       - design/testing.md
       - design/ci.md
-  - Reference:
-      - reference/python.md
-      - reference/rust.md
+  - APIs and options:
+      - "furiosa-opt-engine's Python API": reference/python.md
+      - "furiosa-opt-engine's Rust API": reference/rust.md
       - serving/vllm.md
       - serving/sglang.md
       - reference/environment.md

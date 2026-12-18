@@ -1,4 +1,4 @@
-# Python reference
+# furiosa-opt-engine's Python API
 
 The engine is the `furiosa_opt_engine` package, which both plugins install as a dependency.
 This page is generated from its type stubs and grouped by task.

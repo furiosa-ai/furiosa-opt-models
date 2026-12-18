@@ -1,0 +1,158 @@
+//! Service routing metadata wraps alias-free opt-engine task inputs.
+
+use serde::Serialize;
+use std::time::Instant;
+
+use crate::{RequestId, ServeError};
+
+mod requests;
+
+pub use crate::execution::{ClassificationActivation, ScoringTaskProfile};
+pub use crate::sampling::LogitsSamplerConfig;
+pub use requests::*;
+
+/// A nonempty model alias that ServeEngine resolves against its validated configuration.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ModelAlias(String);
+
+impl ModelAlias {
+    pub(crate) fn new(value: impl Into<String>) -> Result<Self, ServeError> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(ServeError::InvalidRequest(
+                "model alias must not be empty".into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Per-request policy metadata owned by `furiosa-opt-serve` and removed before engine execution.
+#[derive(Clone, Debug, Default)]
+pub struct RequestMetadata {
+    id: Option<RequestId>,
+    tenant: Option<String>,
+    deadline: Option<Instant>,
+    choice_index: usize,
+}
+
+impl RequestMetadata {
+    pub fn with_id(mut self, id: RequestId) -> Self {
+        self.id = Some(id);
+        self
+    }
+
+    pub fn with_tenant(mut self, tenant: Option<String>) -> Self {
+        self.tenant = tenant;
+        self
+    }
+
+    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    pub(crate) fn with_choice_index(mut self, choice_index: usize) -> Self {
+        self.choice_index = choice_index;
+        self
+    }
+
+    pub(crate) fn ensure_id(&mut self) -> &RequestId {
+        self.id.get_or_insert_with(RequestId::new)
+    }
+
+    pub(crate) fn into_context(self) -> RequestContext {
+        RequestContext {
+            id: self.id.unwrap_or_default(),
+            tenant: self.tenant,
+            deadline: self.deadline,
+            choice_index: self.choice_index,
+        }
+    }
+}
+
+/// Execution metadata retained by a `furiosa-opt-serve` executor after alias dispatch.
+#[derive(Clone, Debug)]
+pub struct RequestContext {
+    id: RequestId,
+    tenant: Option<String>,
+    deadline: Option<Instant>,
+    choice_index: usize,
+}
+
+impl RequestContext {
+    pub fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    pub fn tenant(&self) -> Option<&str> {
+        self.tenant.as_deref()
+    }
+
+    pub const fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Return the zero-based choice index assigned by `furiosa-opt-serve` for this executor call.
+    pub const fn choice_index(&self) -> usize {
+        self.choice_index
+    }
+}
+
+/// A configured model alias and one task input, before service policy is applied.
+#[derive(Debug)]
+pub struct ServiceRequest<T> {
+    model: ModelAlias,
+    metadata: RequestMetadata,
+    input: T,
+}
+
+/// A model alias attached by `furiosa-opt-serve` to an alias-free engine result.
+#[derive(Debug, Serialize)]
+pub struct ServiceResponse<T> {
+    model: ModelAlias,
+    #[serde(flatten)]
+    output: T,
+}
+
+impl<T> ServiceResponse<T> {
+    pub(crate) fn new(model: ModelAlias, output: T) -> Self {
+        Self { model, output }
+    }
+
+    pub fn model(&self) -> &ModelAlias {
+        &self.model
+    }
+
+    pub fn output(&self) -> &T {
+        &self.output
+    }
+
+    pub fn into_parts(self) -> (ModelAlias, T) {
+        (self.model, self.output)
+    }
+}
+
+impl<T> ServiceRequest<T> {
+    pub fn new(model: impl Into<String>, input: T) -> Result<Self, ServeError> {
+        Ok(Self {
+            model: ModelAlias::new(model)?,
+            metadata: RequestMetadata::default(),
+            input,
+        })
+    }
+
+    pub fn with_metadata(mut self, metadata: RequestMetadata) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    pub(crate) fn into_parts(self) -> (ModelAlias, RequestMetadata, T) {
+        (self.model, self.metadata, self.input)
+    }
+}

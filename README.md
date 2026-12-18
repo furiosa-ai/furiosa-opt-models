@@ -5,8 +5,8 @@
 <h1 align="center">furiosa-opt-models</h1>
 
 <p align="center">
-  <b>One model stack on FuriosaAI RNGD, for any serving framework.</b><br>
-  vLLM and SGLang today, Furiosa LLM soon: each serves Hugging Face checkpoints through its own API, on the same model functions written in Rust.
+  <b>One model stack on FuriosaAI RNGD, for any serving frontend.</b><br>
+  furiosa-opt-serve, vLLM, and SGLang serve Hugging Face checkpoints through their own APIs, using the same model functions written in Rust.
 </p>
 
 <p align="center">
@@ -42,17 +42,19 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 ## What you get
 
-- **Framework agnostic.** The models and the engine know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling. vLLM and SGLang work today, and FuriosaAI's own engine, Furiosa LLM, is next.
+- **Frontend agnostic.** The models and Rust engine know no serving frontend. `furiosa-opt-serve` calls Rust directly; thin vLLM and SGLang plugins keep frontend APIs and scheduling, while opt-engine provides shared sampling transforms.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
-- **One engine underneath.** The same compiled functions are callable from Python without a framework.
+- **One engine underneath.** The same compiled functions are callable from Python without a frontend.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.
 
 ## How it fits together
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator." width="592"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="furiosa-opt-serve, vLLM, and SGLang frontends share Rust opt-engine and opt-models APIs on RNGD. furiosa-opt-serve calls opt-engine directly; the vLLM and SGLang plugins use the Python binding." width="592"></picture></p>
 
-- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
-- **Engine.** [`furiosa-opt-engine`](crates/furiosa-opt-engine/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
+- **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each frontend.
+- **Engine.** [`furiosa-opt-engine`](crates/furiosa-opt-engine/README.md) exposes Rust APIs for checkpoint loading, model execution and KV-cache ownership, with Python bindings for frontend adapters.
+- **Batch boundary.** For each scheduled input group, an adapter sends all rows to Rust in one call, and Rust partitions execution at compiled model limits. Sampling, output reads and completion polling also use batch APIs; model-based speculative decoding batches independent requests per token step, and media encoding batches items by modality.
+- **furiosa-opt-serve.** [`furiosa-opt-serve`](crates/furiosa-opt-serve/README.md) calls opt-engine directly without Python and implements request scheduling, routing, HTTP/CLI protocols, and wire compatibility. Its crate README describes its scope and design and links the public Rust API. “Bring Your Own Frontend” means applications can use `furiosa-opt-serve` or supply another frontend over the same opt-engine Rust APIs.
 - **Binding.** `furiosa-opt-python` is the engine's Python binding, the extension module the `furiosa_opt_engine` wheel installs.
 - **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) holds the model functions, written in Rust.
 - **Docs.** [`docs`](docs/index.md) is the source of the documentation site.

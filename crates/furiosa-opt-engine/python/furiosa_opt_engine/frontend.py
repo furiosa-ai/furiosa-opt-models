@@ -1,7 +1,11 @@
+import typing
 """Shared framing, option refusal and completion retention for frontend adapters."""
 
 from collections.abc import Sequence
-from typing import ClassVar, Generic, NamedTuple, Protocol, TypeVar
+from typing import TYPE_CHECKING, ClassVar, Generic, NamedTuple, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    import furiosa_opt_engine as engine
 
 __all__ = [
     "OptionRefused",
@@ -9,6 +13,7 @@ __all__ = [
     "ScheduledSequence",
     "SubmissionTracker",
     "TokenFraming",
+    "prefer_logits",
 ]
 
 
@@ -88,3 +93,15 @@ class SubmissionTracker(Generic[SubmissionT]):
                 self._decoder.wait_submissions(self.inflight)
         finally:
             self.inflight.clear()
+
+
+
+def prefer_logits(checkpoint: "engine.Checkpoint", **options: typing.Any) -> "engine.Decoder":
+    """Select registered logits, retaining the default executable for token-only models."""
+    import furiosa_opt_engine as engine
+
+    default = engine.Decoder(checkpoint, **options)
+    try:
+        return engine.Decoder(checkpoint, **options, output=engine.decoder.Output.LOGITS)
+    except NotImplementedError:
+        return default

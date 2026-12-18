@@ -107,8 +107,7 @@ def test_greedy_matches(
     )
 
 
-@pytest.mark.feature("FP8 KV cache")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Prompt and token logprobs")
 def test_next_token_matches_transformers(
     llm: "LLM",
     reference: "PreTrainedModel",
@@ -196,7 +195,7 @@ def test_prefix_cache(llm: "LLM", tokenizer: "PreTrainedTokenizerBase", window: 
     assert cached.num_cached_tokens is not None and cached.num_cached_tokens > 0
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Prompt and token logprobs")
 def test_logprobs_keep_greedy_tokens(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase", window: int
 ) -> None:
@@ -211,7 +210,9 @@ def test_logprobs_keep_greedy_tokens(
     assert scored.outputs[0].logprobs
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling")
+@pytest.mark.feature("Prompt and token logprobs")
+@pytest.mark.feature("Logit bias, token constraints and penalties")
 def test_sampling_and_logprobs(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
 
@@ -243,7 +244,6 @@ def test_sampling_and_logprobs(llm: "LLM", tokenizer: "PreTrainedTokenizerBase")
 
 
 @pytest.mark.feature("Structured outputs")
-@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_structured_choice(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
     from vllm.sampling_params import StructuredOutputsParams
@@ -259,7 +259,7 @@ def test_structured_choice(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> 
     assert constrained.outputs[0].text in {"Paris", "Tokyo"}
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling")
 def test_min_p_of_one_samples_the_greedy_tokens(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -271,7 +271,7 @@ def test_min_p_of_one_samples_the_greedy_tokens(
     assert sampled.outputs[0].token_ids == greedy.outputs[0].token_ids
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Logit bias, token constraints and penalties")
 def test_logit_bias_and_allowed_tokens_bound_the_choice(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -292,7 +292,7 @@ def test_logit_bias_and_allowed_tokens_bound_the_choice(
     assert set(allowed.outputs[0].token_ids) <= {first, second}
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Logit bias, token constraints and penalties")
 def test_bad_words_never_appear(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
 
@@ -306,7 +306,7 @@ def test_bad_words_never_appear(llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
     assert "Paris" not in banned.outputs[0].text
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Logit bias, token constraints and penalties")
 def test_min_tokens_hold_back_the_stop(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     from vllm import SamplingParams
 
@@ -320,7 +320,7 @@ def test_min_tokens_hold_back_the_stop(llm: "LLM", tokenizer: "PreTrainedTokeniz
 
 
 @pytest.mark.parametrize("bound", [{"top_k": 1}, {"top_p": 1e-6}], ids=["top_k", "top_p"])
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling")
 def test_one_kept_token_samples_the_greedy_tokens(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase", bound: dict[str, float]
 ) -> None:
@@ -332,7 +332,7 @@ def test_one_kept_token_samples_the_greedy_tokens(
     assert sampled.outputs[0].token_ids == greedy.outputs[0].token_ids
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Prompt and token logprobs")
 def test_logprob_token_ids_match_the_full_distribution(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -361,7 +361,7 @@ def test_logprob_token_ids_match_the_full_distribution(
         assert all(step[index].logprob == pytest.approx(every[index].logprob) for index in step)
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Structured outputs")
 def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBase") -> None:
     import json
     import re
@@ -396,7 +396,7 @@ def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBa
     assert re.fullmatch(pattern, matched.outputs[0].text)
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Sampling")
 def test_parallel_samples_are_seeded_children(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -413,7 +413,8 @@ def test_parallel_samples_are_seeded_children(
     ]
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Logit bias, token constraints and penalties")
+@pytest.mark.feature("Prompt and token logprobs")
 def test_presence_and_frequency_penalties_lower_repeated_tokens(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:
@@ -447,7 +448,7 @@ def test_presence_and_frequency_penalties_lower_repeated_tokens(
         assert (scores[token] - scores.max()).exp() >= 0.95
 
 
-@pytest.mark.feature("Sampling, logprobs and logit controls")
+@pytest.mark.feature("Logit bias, token constraints and penalties")
 def test_repetition_penalty_applies_to_its_request_alone(
     llm: "LLM", tokenizer: "PreTrainedTokenizerBase"
 ) -> None:

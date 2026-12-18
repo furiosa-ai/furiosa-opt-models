@@ -14,7 +14,7 @@ See [Test MiniMax H3](../develop/testing.md#test-minimax-h3) for the Rust tests 
 | Setting | Profile |
 | --- | --- |
 | Checkpoint | `MiniMaxAI/MiniMax-H3`, revision `42ed227ee7df40d41602854ae760620d6eb651fe`, FL2VA |
-| Placement | Four explicitly selected RNGD chips; one framework worker |
+| Placement | Four explicitly selected RNGD chips; one frontend worker |
 | Requests | One active request; batch size one |
 | Video | 1344 × 768, 124 frames at 24 FPS |
 | Requested duration | Five seconds |
@@ -48,7 +48,7 @@ The command runs without TeaCache.
 
 One Omni worker drives all four chips.
 Eager execution is required.
-The framework loads checkpoint code to construct component skeletons, so `--trust-remote-code` is required for this checkpoint.
+The frontend loads checkpoint code to construct component skeletons, so `--trust-remote-code` is required for this checkpoint.
 The explicit startup timeouts accommodate the observed loading time; they are startup limits, not request latency targets.
 Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
 
@@ -69,7 +69,7 @@ Each new generation resets the retained rows.
 Additional resolutions or media shapes, batching or concurrent requests, image/video conditioning, LoRA, and FastH3 adapter fusion are outside this profile.
 Extra encoder chips and separate resident text stages are also outside scope.
 
-The H3 integration refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
+The H3 integration refuses sleep/wake, frontend weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 

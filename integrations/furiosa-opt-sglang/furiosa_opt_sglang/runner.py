@@ -107,6 +107,7 @@ class Runner(ModelRunner):
         from furiosa_opt_sglang.paging import initialize
 
         self.selected, self.issued = {}, deque()
+        self.samplers: dict[int, tuple[str, engine.sampling.LogitsSampler]] = {}
         loaded = load.bind(self.model_config, self.gpu_id)
         options = Speculations.parse(get_server_args())
         if options is not None:
