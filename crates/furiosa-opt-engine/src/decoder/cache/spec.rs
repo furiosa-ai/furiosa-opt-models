@@ -66,6 +66,28 @@ impl CacheSpec {
         model.limits().cache
     }
 
+    /// Total cache allocation across all layers and chips for `blocks` blocks.
+    pub fn allocation_bytes(&self, blocks: usize, chips: usize) -> io::Result<usize> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cache allocation size overflows or has no chips",
+            )
+        };
+        if chips == 0 {
+            return Err(invalid());
+        }
+        let bytes = self.sizes(blocks)?.into_iter().zip(&self.groups).try_fold(
+            0usize,
+            |total, (size, group)| {
+                size.checked_mul(group.layers.len())
+                    .and_then(|bytes| total.checked_add(bytes))
+                    .ok_or_else(invalid)
+            },
+        )?;
+        bytes.checked_mul(chips).ok_or_else(invalid)
+    }
+
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks or groups,
     /// an empty group, a group without a pool, an empty pool, and a page whose byte offset passes
     /// I32.

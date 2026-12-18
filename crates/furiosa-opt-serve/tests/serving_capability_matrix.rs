@@ -1,4 +1,4 @@
-//! Assemble the release capability report from canonical sources for consistency testing.
+//! Validate canonical checkpoint and serving-profile bindings against the compiled registry.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -11,9 +11,6 @@ use furiosa_opt_serve::ModelTopology;
 use furiosa_opt_serve::{ScoringTaskProfile, ServeConfig, ServeEngine, TaskKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-const INVENTORY_PATH: &str = "docs/models/inventory.json";
-const PROFILES_PATH: &str = "docs/models/serving-profiles.json";
 
 #[derive(Clone, Debug, Serialize)]
 struct RegistryEntry {
@@ -164,14 +161,12 @@ struct IoFixtureReference {
     expected_output: String,
 }
 
-/// Join registry implementations, inventory checkpoints, and explicit serving profiles.
-///
-/// Invalid inventory bindings fail generation. Explicit profiles remain in the artifact when
-/// their required registry implementation is missing, so release gaps stay visible.
-pub(crate) fn generate_serving_capability_matrix(
+/// Validate registry implementations, inventory checkpoints, and explicit serving profiles.
+/// Explicit profiles may describe pending implementations; invalid bindings still fail.
+fn validate_registry_and_manifests(
     inventory_json: &str,
     profiles_json: &str,
-) -> Result<Value, String> {
+) -> Result<(), String> {
     let inventory: Inventory = serde_json::from_str(inventory_json)
         .map_err(|error| format!("invalid model inventory: {error}"))?;
     let profiles: ServingProfileManifest = serde_json::from_str(profiles_json)
@@ -350,72 +345,7 @@ pub(crate) fn generate_serving_capability_matrix(
     }
     serving_profiles.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
 
-    let inventory_profiles = inventory
-        .tasks
-        .iter()
-        .map(|(id, runner)| {
-            let task = inventory_task(id)?;
-            let engine_task = task.registry_task();
-            let mut models = inventory_models.remove(id).unwrap_or_default();
-            models.sort_by(|left, right| {
-                left["checkpoint"]
-                    .as_str()
-                    .cmp(&right["checkpoint"].as_str())
-            });
-            Ok(json!({
-                "id": id,
-                "engine_task": task_kind_name(engine_task),
-                "runner": runner,
-                "models": models,
-            }))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-    let mut inventory_fixtures = inventory
-        .fixtures
-        .iter()
-        .map(|fixture| {
-            let mut profiles = profile_fixture_bindings
-                .remove(&(fixture.id.clone(), fixture.revision.clone()))
-                .unwrap_or_default();
-            profiles.sort();
-            json!({
-                "checkpoint": fixture.id,
-                "revision": fixture.revision,
-                "serving_profiles": profiles,
-                "inventory_metadata": &fixture.metadata,
-            })
-        })
-        .collect::<Vec<_>>();
-    inventory_fixtures.sort_by(|left, right| {
-        left["checkpoint"]
-            .as_str()
-            .cmp(&right["checkpoint"].as_str())
-            .then_with(|| left["revision"].as_str().cmp(&right["revision"].as_str()))
-    });
-    let implemented_architecture_count = registry
-        .iter()
-        .map(|entry| entry.architecture)
-        .collect::<HashSet<_>>()
-        .len();
-    let pipeline_groups = pipeline_groups(&registry);
-
-    Ok(json!({
-        "schema_version": 1,
-        "sources": {
-            "registry": "crates/furiosa-opt-engine/src/registry.rs",
-            "inventory": INVENTORY_PATH,
-            "serving_profiles": PROFILES_PATH,
-        },
-        "registry": {
-            "implemented_architecture_count": implemented_architecture_count,
-            "implementation_count": registry.len(),
-            "implementations": registry,
-            "pipeline_groups": pipeline_groups,
-        },
-        "inventory_profiles": inventory_profiles,
-        "inventory_fixtures": inventory_fixtures,
-        "serving_profiles": serving_profiles,
-    }))
+    Ok(())
 }
 
 fn validate_profile_binding<'inventory>(
@@ -739,139 +669,6 @@ fn registry_entries() -> Vec<RegistryEntry> {
         .collect()
 }
 
-fn pipeline_groups(registry: &[RegistryEntry]) -> Vec<Value> {
-    let mut groups = Vec::new();
-    for full_model in registry.iter().filter(|entry| {
-        entry.stage_range.is_none()
-            && entry.decoder_layers.is_some_and(|layers| layers > 0)
-            && entry.task == Some("generate")
-            && matches!(entry.output, Some("tokens" | "logits"))
-    }) {
-        let layer_count = full_model
-            .decoder_layers
-            .expect("the full-model filter requires decoder layers");
-        for topology in full_model
-            .topologies
-            .iter()
-            .filter(|topology| topology.pipeline_parallel() == 1)
-        {
-            let tensor_parallel = topology.tensor_parallel();
-            let final_output = full_model
-                .output
-                .expect("the generation filter requires an output");
-            let mut chains = Vec::new();
-            collect_stage_chains(
-                registry,
-                full_model,
-                tensor_parallel,
-                layer_count,
-                0,
-                final_output,
-                &mut Vec::new(),
-                &mut chains,
-            );
-            for chain in chains.into_iter().filter(|chain| chain.len() > 1) {
-                let pipeline_parallel = chain.len();
-                let stages = chain
-                    .iter()
-                    .enumerate()
-                    .map(|(index, stage)| {
-                        let range = stage
-                            .stage_range
-                            .as_ref()
-                            .expect("a pipeline chain contains only stage roots");
-                        json!({
-                            "index": index,
-                            "registry_entry": stage.id,
-                            "layer_range": range,
-                            "output": stage.output,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let stage_ids = chain
-                    .iter()
-                    .map(|stage| stage.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join("+");
-                groups.push(json!({
-                    "id": format!("{}:{}:tp{}-pp{}:{}:{}", full_model.architecture, full_model.size,
-                        tensor_parallel, pipeline_parallel, final_output, stage_ids),
-                    "architecture": full_model.architecture,
-                    "size": full_model.size,
-                    "task": "generate",
-                    "output": final_output,
-                    "decoder_layers": layer_count,
-                    "topology": {
-                        "tensor_parallel": tensor_parallel,
-                        "pipeline_parallel": pipeline_parallel,
-                    },
-                    "stages": stages,
-                    "selection": "checkpoint_preflight_required",
-                    "registry_entries": stage_ids,
-                }));
-            }
-        }
-    }
-    groups.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
-    groups
-}
-
-fn collect_stage_chains<'a>(
-    registry: &'a [RegistryEntry],
-    full_model: &RegistryEntry,
-    tensor_parallel: usize,
-    layer_count: usize,
-    next_layer: usize,
-    final_output: &str,
-    chain: &mut Vec<&'a RegistryEntry>,
-    found: &mut Vec<Vec<&'a RegistryEntry>>,
-) {
-    for stage in registry {
-        let Some(range) = stage.stage_range.as_ref() else {
-            continue;
-        };
-        if range.start != next_layer
-            || range.end <= range.start
-            || range.end > layer_count
-            || stage.architecture != full_model.architecture
-            || stage.size != full_model.size
-            || stage.family != full_model.family
-            || stage.implementation != full_model.implementation
-            || stage.adapters != full_model.adapters
-            || stage.decoder_layers != Some(range.end - range.start)
-            || !stage.topologies.iter().any(|topology| {
-                topology.tensor_parallel() == tensor_parallel && topology.pipeline_parallel() == 1
-            })
-        {
-            continue;
-        }
-        let stage_output = if range.end == layer_count {
-            final_output
-        } else {
-            "hidden"
-        };
-        if stage.output != Some(stage_output) {
-            continue;
-        }
-        chain.push(stage);
-        if range.end == layer_count {
-            found.push(chain.clone());
-        } else {
-            collect_stage_chains(
-                registry,
-                full_model,
-                tensor_parallel,
-                layer_count,
-                range.end,
-                final_output,
-                chain,
-                found,
-            );
-        }
-        chain.pop();
-    }
-}
-
 fn profile_matches(task: ServingTask, output: Option<&str>, entry: &RegistryEntry) -> bool {
     let output_matches = output.map_or(true, |required| entry.output == Some(required));
     let task_matches = match task.registry_task() {
@@ -915,19 +712,10 @@ fn validate_revision(checkpoint: &str, revision: &str) -> Result<(), String> {
 }
 
 #[test]
-fn checked_in_capability_matrix_matches_registry_and_manifests() {
-    let matrix = generate_serving_capability_matrix(
+fn inventory_and_profiles_match_registry() {
+    validate_registry_and_manifests(
         include_str!("../../../docs/models/inventory.json"),
         include_str!("../../../docs/models/serving-profiles.json"),
     )
     .expect("the model inventory and serving profile manifest match the Rust registry");
-    let mut generated = serde_json::to_vec_pretty(&matrix)
-        .expect("the serving capability matrix serializes as JSON");
-    generated.push(b'\n');
-
-    assert_eq!(
-        generated.as_slice(),
-        include_bytes!("../../../docs/models/serving-capability-matrix.json"),
-        "the serving capability matrix is stale; update its source manifest or registry"
-    );
 }

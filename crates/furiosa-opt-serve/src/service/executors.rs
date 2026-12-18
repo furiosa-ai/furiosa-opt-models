@@ -22,7 +22,7 @@ pub type GenerationStream =
 
 /// A model that runs generation requests through the shared Rust service path.
 #[async_trait]
-pub trait GenerationExecutor: Send + Sync + 'static {
+pub(crate) trait GenerationExecutor: Send + Sync + 'static {
     fn capability(&self) -> TaskCapabilities;
 
     /// Return true only if each call honors `context.choice_index()` on choice-scoped events.
@@ -50,7 +50,7 @@ pub trait GenerationExecutor: Send + Sync + 'static {
 
 /// A model that runs embedding requests through the shared Rust service path.
 #[async_trait]
-pub trait EmbeddingExecutor: Send + Sync + 'static {
+pub(crate) trait EmbeddingExecutor: Send + Sync + 'static {
     fn capability(&self) -> TaskCapabilities;
 
     fn is_ready(&self) -> bool {
@@ -72,7 +72,7 @@ pub trait EmbeddingExecutor: Send + Sync + 'static {
 
 /// A model that runs native image, audio, or video encoding requests.
 #[async_trait]
-pub trait EncodeExecutor: Send + Sync + 'static {
+pub(crate) trait EncodeExecutor: Send + Sync + 'static {
     fn capability(&self) -> TaskCapabilities;
 
     fn is_ready(&self) -> bool {
@@ -94,7 +94,7 @@ pub trait EncodeExecutor: Send + Sync + 'static {
 
 /// A model that scores one query against its candidate documents.
 #[async_trait]
-pub trait RerankExecutor: Send + Sync + 'static {
+pub(crate) trait RerankExecutor: Send + Sync + 'static {
     fn capability(&self) -> TaskCapabilities;
 
     fn is_ready(&self) -> bool {
@@ -116,7 +116,7 @@ pub trait RerankExecutor: Send + Sync + 'static {
 
 /// A model that scores texts against one immutable, profile-declared label set.
 #[async_trait]
-pub trait ClassificationExecutor: Send + Sync + 'static {
+pub(crate) trait ClassificationExecutor: Send + Sync + 'static {
     fn capability(&self) -> TaskCapabilities;
 
     /// Return labels in the profile's stable output order.
@@ -141,7 +141,7 @@ pub trait ClassificationExecutor: Send + Sync + 'static {
 
 /// A typed iterative pipeline that emits the fixed H3 MP4 artifact.
 #[async_trait]
-pub trait VideoGenerationExecutor: Send + Sync + 'static {
+pub(crate) trait VideoGenerationExecutor: Send + Sync + 'static {
     fn capability(&self) -> TaskCapabilities;
 
     fn is_ready(&self) -> bool {

@@ -38,9 +38,8 @@ pub use service::{
     BenchmarkCacheTier, BenchmarkEngineTimings, BenchmarkMetricSummary, BenchmarkMetricsScope,
     BenchmarkModel, BenchmarkPlan, BenchmarkPromptReport, BenchmarkReport, BenchmarkSampling,
     BenchmarkTimingReport, BenchmarkTokenTotals, BenchmarkWorkload, BenchmarkWorkloadReport,
-    ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, GenerationExecutor,
-    GenerationStream, InspectionModel, InspectionReport, LatencySummary, RerankExecutor,
-    ServeEngine, ServeEngineBuilder, TopologyInfo, VideoGenerationExecutor,
+    GenerationStream, InspectionModel, InspectionReport, LatencySummary, ServeEngine,
+    ServeEngineBuilder, TopologyInfo,
 };
 pub use topology::ModelTopology;
 pub use types::{

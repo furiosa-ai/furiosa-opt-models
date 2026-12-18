@@ -64,6 +64,7 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
     match cli.command {
         Command::Serve { config } => {
             let config = ServeConfig::load(&config)?;
+            config.validate_http()?;
             ServeEngine::builder(config).build().await?.serve().await
         }
         Command::Bench {

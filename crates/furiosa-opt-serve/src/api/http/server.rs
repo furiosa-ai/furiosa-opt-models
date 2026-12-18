@@ -362,3 +362,17 @@ mod tests {
         assert_eq!(bearer_token(&headers), None);
     }
 }
+
+impl ServeEngine {
+    pub async fn serve(self) -> Result<(), ServeError> {
+        let config = HttpServerConfig {
+            bind: self.configuration().bind,
+            max_request_bytes: self.configuration().limits.max_request_bytes,
+            api_key_env: self.configuration().api_key_env.clone(),
+        };
+        let server_result = serve(self.clone(), config).await;
+        let shutdown_result = self.shutdown().await;
+        server_result?;
+        shutdown_result
+    }
+}

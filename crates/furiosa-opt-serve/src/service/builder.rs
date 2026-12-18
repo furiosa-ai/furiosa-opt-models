@@ -25,90 +25,17 @@ use super::{
 
 pub struct ServeEngineBuilder {
     config: ServeConfig,
-    registrations: Vec<(String, ExecutorRegistration)>,
 }
 
 impl super::ServeEngine {
     pub fn builder(config: ServeConfig) -> ServeEngineBuilder {
-        ServeEngineBuilder {
-            config,
-            registrations: Vec::new(),
-        }
+        ServeEngineBuilder { config }
     }
 }
 
 impl ServeEngineBuilder {
-    /// Register one typed generation implementation for a configured model alias.
-    pub fn generation_executor(
-        mut self,
-        alias: impl Into<String>,
-        executor: Arc<dyn GenerationExecutor>,
-    ) -> Self {
-        self.registrations
-            .push((alias.into(), ExecutorRegistration::Generate(executor)));
-        self
-    }
-
-    /// Register one typed embedding implementation for a configured model alias.
-    pub fn embedding_executor(
-        mut self,
-        alias: impl Into<String>,
-        executor: Arc<dyn EmbeddingExecutor>,
-    ) -> Self {
-        self.registrations
-            .push((alias.into(), ExecutorRegistration::Embed(executor)));
-        self
-    }
-
-    /// Register one native media encoding implementation for a configured model alias.
-    pub fn encode_executor(
-        mut self,
-        alias: impl Into<String>,
-        executor: Arc<dyn EncodeExecutor>,
-    ) -> Self {
-        self.registrations
-            .push((alias.into(), ExecutorRegistration::Encode(executor)));
-        self
-    }
-
-    /// Register one query/document scoring implementation for a configured model alias.
-    pub fn rerank_executor(
-        mut self,
-        alias: impl Into<String>,
-        executor: Arc<dyn RerankExecutor>,
-    ) -> Self {
-        self.registrations
-            .push((alias.into(), ExecutorRegistration::Rerank(executor)));
-        self
-    }
-
-    /// Register one fixed-label scoring implementation for a configured model alias.
-    pub fn classification_executor(
-        mut self,
-        alias: impl Into<String>,
-        executor: Arc<dyn ClassificationExecutor>,
-    ) -> Self {
-        self.registrations
-            .push((alias.into(), ExecutorRegistration::Classify(executor)));
-        self
-    }
-
-    /// Register one typed pipeline implementation for a configured model alias.
-    pub fn video_generation_executor(
-        mut self,
-        alias: impl Into<String>,
-        executor: Arc<dyn VideoGenerationExecutor>,
-    ) -> Self {
-        self.registrations
-            .push((alias.into(), ExecutorRegistration::Video(executor)));
-        self
-    }
-
     pub async fn build(self) -> Result<ServeEngine, ServeError> {
-        let ServeEngineBuilder {
-            config,
-            registrations,
-        } = self;
+        let ServeEngineBuilder { config } = self;
         config.validate()?;
         let media_fetch_slots = Arc::new(Semaphore::new(config.limits.media_workers));
         let media_url_fetchers = config
@@ -120,23 +47,7 @@ impl ServeEngineBuilder {
                     .map(|fetcher| (model.alias.clone(), fetcher))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let configured = config
-            .models
-            .iter()
-            .map(|model| model.alias.as_str())
-            .collect::<std::collections::HashSet<_>>();
         let mut executors = BTreeMap::<String, TaskExecutors>::new();
-        for (alias, registration) in registrations {
-            if !configured.contains(alias.as_str()) {
-                return Err(ServeError::Config(format!(
-                    "executor registered for unknown alias {alias:?}"
-                )));
-            }
-            executors
-                .entry(alias.clone())
-                .or_default()
-                .register(&alias, registration)?;
-        }
         let mut inspected_models = BTreeMap::new();
         for model in &config.models {
             let (info, snapshot, processor) = inspect_checkpoint_async(model).await?;
@@ -149,7 +60,6 @@ impl ServeEngineBuilder {
         let production_tasks = config
             .models
             .iter()
-            .filter(|model| !executors.contains_key(&model.alias))
             .map(|model| {
                 let (info, snapshot, processor) = inspected_models
                     .remove(&model.alias)

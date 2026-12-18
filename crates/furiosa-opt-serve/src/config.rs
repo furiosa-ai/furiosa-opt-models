@@ -63,10 +63,14 @@ impl ServeConfig {
         Ok(config)
     }
 
+    /// Validate listener authentication before starting the HTTP frontend.
+    pub fn validate_http(&self) -> Result<(), ServeError> {
+        validate_http_auth(self.bind, self.api_key_env.as_deref())
+    }
+
     pub fn validate(&self) -> Result<(), ServeError> {
         self.scheduler.validate()?;
         self.limits.validate()?;
-        validate_http_auth(self.bind, self.api_key_env.as_deref())?;
         let mut aliases = HashSet::with_capacity(self.models.len());
         for model in &self.models {
             model.validate()?;

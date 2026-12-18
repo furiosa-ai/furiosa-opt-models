@@ -120,7 +120,7 @@ impl DecoderGroupHandle {
             .ok()
     }
 
-    /// Admit one generation and return its event stream after the actor accepts the request.
+    /// Admit one generation and return its event stream after the worker accepts the request.
     pub(super) async fn submit_generation(
         &self,
         generation: PreparedGeneration,
@@ -160,7 +160,7 @@ impl DecoderGroupHandle {
         }
     }
 
-    /// Run one embedding batch through the group actor and await its typed result.
+    /// Run one embedding batch through the execution group and await its typed result.
     pub(super) async fn embed(
         &self,
         inputs: Vec<Vec<u32>>,
@@ -197,7 +197,7 @@ impl DecoderGroupHandle {
         })?
     }
 
-    /// Run host-prepared score rows through the group actor and await its typed result.
+    /// Run host-prepared score rows through the execution group and await its typed result.
     pub(super) async fn score(
         &self,
         inputs: Vec<Vec<u32>>,

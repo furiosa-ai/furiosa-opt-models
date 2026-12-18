@@ -1,4 +1,4 @@
-//! Run pooled embedding and scoring tasks on the owning model-group actor.
+//! Run pooled embedding and scoring tasks on the owning execution group.
 
 use std::time::Instant;
 

@@ -79,7 +79,7 @@ fn task_for_output(
     }
 }
 
-/// A type-erased Rust decoder actor. Each actor thread creates and owns its Device, model and HBM
+/// A type-erased Rust decoder worker. Each worker thread creates and owns its Device, model and HBM
 /// cache for its full lifetime; async callers exchange only host-owned messages and events.
 pub(crate) struct EngineExecutor {
     workers: Vec<DecoderGroupHandle>,
@@ -118,7 +118,7 @@ struct Command {
     events: mpsc::Sender<Result<GenerationEvent, ServeError>>,
 }
 
-/// Tokenized one-choice work accepted by the model-group actor.
+/// Tokenized one-choice work accepted by the execution group.
 struct PreparedGeneration {
     prompt_tokens: Vec<u32>,
     media_digest: Option<MediaDigest>,

@@ -10,7 +10,7 @@ The service runs on one host, with all required chips and model processes there 
 
 Decoder generation supports data-parallel replicas of registered single-chip decoders, without tensor or pipeline parallelism. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
 
-The [generated capability report](../../docs/models/serving-capability-matrix.json) lists registered checkpoint and task profiles.
+The [model inventory](../../docs/models/inventory.json) and [serving profiles](../../docs/models/serving-profiles.json) define pinned checkpoints and required task profiles; `inspect-model` checks a configured checkpoint against the compiled registry.
 
 ## Run the service
 
@@ -80,11 +80,10 @@ The frontend follows established scheduling, prefix-cache, and media conventions
 
 ## Implementation references
 
-The model inventory and serving-profile manifest define pinned checkpoint metadata and required profiles. The capability report is generated from those inputs and the compiled Rust registry; the integration suite compares it with the same sources.
+The model inventory and serving-profile manifest define pinned checkpoint metadata and required profiles. The integration suite independently validates these manifests against the compiled Rust registry. Use `ServeEngine::inspect_config` or `inspect-model` to inspect configured checkpoints.
 
 - [Model inventory](../../docs/models/inventory.json)
 - [Serving profiles](../../docs/models/serving-profiles.json)
-- [Derived capability report](../../docs/models/serving-capability-matrix.json)
 - [Cross-frontend Rust and Python boundary](../../docs/engine/frontends.md)
 - [Request scheduler](src/scheduling/scheduler.rs)
 - [Data-parallel router](src/scheduling/router.rs)

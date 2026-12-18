@@ -23,9 +23,10 @@ pub use benchmark::{
 };
 pub use builder::ServeEngineBuilder;
 pub(crate) use dispatch::record_task_input_tokens;
-pub use executors::{
-    ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, GenerationExecutor,
-    GenerationStream, RerankExecutor, VideoGenerationExecutor,
+pub use executors::GenerationStream;
+pub(crate) use executors::{
+    ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, GenerationExecutor, RerankExecutor,
+    VideoGenerationExecutor,
 };
 use executors::{ExecutorRegistration, TaskExecutors};
 pub use inspection::{InspectionModel, InspectionReport, TopologyInfo};
@@ -44,4 +45,10 @@ struct ServeInner {
     media_url_fetchers: BTreeMap<String, MediaUrlFetcher>,
     accepting: AtomicBool,
     shutdown_complete: tokio::sync::Mutex<bool>,
+}
+
+impl ServeEngine {
+    pub(crate) fn configuration(&self) -> &ServeConfig {
+        &self.inner.config
+    }
 }

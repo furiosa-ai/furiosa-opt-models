@@ -63,7 +63,7 @@ fn config() -> ServeConfig {
     .expect("the pinned H3 service profile is valid")
 }
 
-/// The opt-serve H3 actor returns one fixed-profile MP4 with video and audio tracks.
+/// The opt-serve H3 worker returns one fixed-profile MP4 with video and audio tracks.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires FURIOSA_H3_CHECKPOINT and four selected NPU chips"]
 async fn minimax_h3_serves_fixed_mp4_video_audio() {

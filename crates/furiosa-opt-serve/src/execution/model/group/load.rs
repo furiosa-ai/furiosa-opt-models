@@ -2,7 +2,6 @@ use crate::engine_adapter::LoadOptions;
 use crate::topology::ModelTopology;
 use crate::{ServeError, execution::CheckpointSnapshot};
 use furiosa_opt_engine::Checkpoint;
-use furiosa_opt_engine::decoder;
 use furiosa_opt_std::prelude::Device;
 use std::num::NonZeroUsize;
 

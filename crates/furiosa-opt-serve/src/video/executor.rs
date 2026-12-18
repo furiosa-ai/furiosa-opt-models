@@ -1,4 +1,4 @@
-//! One-request H3 pipeline behind a bounded group actor.
+//! One-request H3 pipeline behind a bounded execution group.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},

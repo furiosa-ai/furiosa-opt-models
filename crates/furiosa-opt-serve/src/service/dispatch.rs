@@ -18,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     RequestId,
-    api::http,
     catalog::TaskKind,
     config::ChatToolParser,
     error::ServeError,
@@ -523,18 +522,6 @@ impl ServeEngine {
             .ok_or_else(|| ServeError::NotFound(alias.to_owned()))
     }
 
-    pub async fn serve(self) -> Result<(), ServeError> {
-        let config = http::HttpServerConfig {
-            bind: self.inner.config.bind,
-            max_request_bytes: self.inner.config.limits.max_request_bytes,
-            api_key_env: self.inner.config.api_key_env.clone(),
-        };
-        let server_result = http::serve(self.clone(), config).await;
-        let shutdown_result = self.shutdown().await;
-        server_result?;
-        shutdown_result
-    }
-
     /// Stop new requests, then drain every registered executor before returning.
     pub async fn shutdown(&self) -> Result<(), ServeError> {
         let mut complete = self.inner.shutdown_complete.lock().await;
@@ -560,7 +547,8 @@ impl ServeEngine {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        !self.inner.config.models.is_empty()
+        self.inner.accepting.load(Ordering::Acquire)
+            && !self.inner.config.models.is_empty()
             && self.inner.config.models.iter().all(|model| {
                 self.inner
                     .executors
