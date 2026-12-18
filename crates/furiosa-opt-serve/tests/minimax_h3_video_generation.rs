@@ -7,8 +7,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use furiosa_opt_serve::{ServeConfig, ServeEngine, ServiceRequest, VideoGenerationInput};
+use furiosa_opt_serve::{ServeConfig, ServiceRequest, VideoGenerationInput};
 use tokio_util::sync::CancellationToken;
+
+#[path = "common/device.rs"]
+mod device;
 
 const REVISION: &str = "42ed227ee7df40d41602854ae760620d6eb651fe";
 
@@ -67,8 +70,7 @@ fn config() -> ServeConfig {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires FURIOSA_H3_CHECKPOINT and four selected NPU chips"]
 async fn minimax_h3_serves_fixed_mp4_video_audio() {
-    let engine = ServeEngine::builder(config())
-        .build()
+    let engine = device::build(config())
         .await
         .expect("the pinned H3 video pipeline loads");
 

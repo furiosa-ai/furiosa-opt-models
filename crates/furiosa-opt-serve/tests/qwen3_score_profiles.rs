@@ -1,13 +1,14 @@
 //! The two required Qwen3 score profiles through the actual Reference task API.
 
-use furiosa_opt_serve::{
-    ClassificationInput, RerankInput, ServeConfig, ServeEngine, ServiceRequest,
-};
+use furiosa_opt_serve::{ClassificationInput, RerankInput, ServeConfig, ServiceRequest};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 #[path = "common/placement.rs"]
 mod placement;
+
+#[path = "common/device.rs"]
+mod device;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn qwen3_serves_reranking_and_single_label_classification() {
@@ -36,7 +37,7 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
             })),
         ],
     })).unwrap();
-    let engine = ServeEngine::builder(config).build().await.unwrap();
+    let engine = device::build(config).await.unwrap();
     let document = fixture["document"].as_str().unwrap().to_owned();
     let reranked = engine
         .rerank(

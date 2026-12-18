@@ -6,8 +6,7 @@ mod common;
 
 use common::gemma4::{GEMMA4_REPOSITORY, GEMMA4_REVISION, short_wav};
 use furiosa_opt_serve::{
-    EncodeInput, EncodeItem, MediaInput, Modality, ServeConfig, ServeEngine, ServiceRequest,
-    VideoFrame,
+    EncodeInput, EncodeItem, MediaInput, Modality, ServeConfig, ServiceRequest, VideoFrame,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -42,8 +41,7 @@ fn assert_encoded_item(item: &furiosa_opt_serve::EncodedMedia) {
 /// The standalone service processor and encoder preserve modality and video-frame order.
 #[tokio::test(flavor = "multi_thread")]
 async fn gemma4_standalone_encode_preserves_image_audio_and_video_order() {
-    let engine = ServeEngine::builder(config())
-        .build()
+    let engine = common::device::build(config())
         .await
         .expect("the pinned Gemma4 standalone media encoder loads");
 
