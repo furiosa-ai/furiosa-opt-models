@@ -82,6 +82,8 @@ Keep reference files and test logs in private storage.
 The FLUX.1-dev tests compare each component on one RNGD chip with diffusers' and Transformers' FP32 activations on the same inputs.
 They read the gated checkpoint and recorded activations, both local: set `FURIOSA_FLUX_CHECKPOINT` to the pipeline directory and `FURIOSA_FLUX_REFERENCES` to the directory of the recorded files.
 Without them the tests are ignored.
+The repository holds neither: the weights and every activation recorded from them fall under the [FLUX.1 \[dev\] Non-Commercial License](../serving/flux.md#license), so FLUX.1-dev has no `references/` release.
+Record the activations yourself from the checkpoint you downloaded, and keep them in private storage.
 
 ```bash
 FURIOSA_VISIBLE_CHIPS=3 \
