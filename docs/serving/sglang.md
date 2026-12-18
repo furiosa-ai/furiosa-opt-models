@@ -1,7 +1,7 @@
-# SGLang options
+# SGLang plugin
 
-This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md#return-the-rows-the-frontend-needs) explains which steps take their tokens from the device.
+The SGLang plugin maps scheduled requests to opt-engine calls and chooses how to sample their outputs. This page lists the options it overrides or checks; other options keep SGLang's behavior.
+[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md) describes the shared engine contract.
 
 ## Options
 
@@ -49,7 +49,6 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
-[Integrating serving frontends](../engine/frontends.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Speculative decoding
 
@@ -72,3 +71,22 @@ The plugin answers a request that asks for any of these with HTTP 400 and the re
 - Beam search, watermarks, logprobs, sampling-mask outputs and a request's own logit processor.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.
+
+## Engine integration
+
+SGLang assigns token locations rather than block IDs. Its page size equals the compiled block size, so the plugin divides a page's start location by the block size:
+
+```python
+block = decoder.cache.pools[0].block  # tokens one cache block holds
+pages = [32, 80]  # page-start locations from SGLang's request table
+blocks = [location // block for location in pages]  # [2, 5] for blocks of 16 tokens
+request = engine.decoder.Request([blocks], 20, tokens, engine.decoder.Keep.LAST)
+```
+
+The plugin loads the engine from the original checkpoint config with the user's overrides because SGLang rewrites some checkpoint geometry for its own kernels.
+
+SGLang's overlap schedule prepares the next step and processes the last one while the device runs. Recurrent state and embeddings are read back within their step, so the plugin turns overlap off for them. Mixed chunks interleave prompt chunks with the running requests' decode rows in one step.
+
+For ordinary generation, the plugin maps request settings and grammar masks to the engine's Rust sampler; logprob reporting, custom processors, and watermarking remain unsupported. For logits output, the plugin resolves host sampling before the next dependent submission and uploads one I32 token vector for its device-feed contract. This synchronizes that path and adds four bytes per selected token. The [`device_argmax` rule](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/__init__.py) defines when tokens stay on the device.
+
+SGLang's offload and relocation copy token rows without moving the cache allocation. The full step logic is in [`generation/sequence.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/sequence.py).

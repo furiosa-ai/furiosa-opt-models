@@ -67,9 +67,6 @@ exclude_docs: |
   /theme/macros.py
   /theme/__pycache__/
 
-not_in_nav: |
-  /engine/frameworks.md
-
 validation:
   nav:
     omitted_files: warn

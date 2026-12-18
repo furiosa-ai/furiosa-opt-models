@@ -1,8 +1,8 @@
-# vLLM options
+# vLLM plugin
 
-This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
+The vLLM plugin maps scheduled requests to opt-engine calls and chooses how to sample their outputs. This page lists the options it overrides or checks; other options keep vLLM's behavior.
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
-[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md#return-the-rows-the-frontend-needs) explains which steps take their tokens from the device.
+[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md) describes the shared engine contract.
 
 ## Options
 
@@ -36,3 +36,23 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
 Watermarking and requested prompt-token scoring are supported.
+
+## Engine integration
+
+vLLM assigns block IDs directly, so the plugin passes them to `engine.decoder.Request` unchanged:
+
+```python
+blocks = [2, 5]  # the request's block IDs from vLLM's block table
+# 20 positions cached, in the cache's one group of layers
+request = engine.decoder.Request([blocks], 20, tokens, engine.decoder.Keep.LAST)
+```
+
+The adapter selects the shared sampler per request, so a scored or constrained sibling does not switch another request's RNG or penalty implementation. Grammar-constrained requests stay in the masked framework path.
+
+Mixed batches copy each used submission once, pass native rows through `sample_batch`, and select only fallback rows with projected vLLM metadata. Inactive built-in processors permit mixed routing; active indexed processors require the full framework batch when rows would be projected. All-native batches implement supported built-in policies in Rust.
+
+An active thinking budget keeps the entire step in the framework path; all-native device rows use `sample_hbm_batch`.
+
+When a previously native request needs framework-only handling, the adapter keeps its Rust sampling history in sync. It calls `observe_batch` with the actual emitted tokens, advances the native stream and history, and retains pre-step rollback snapshots. The request can then return to native sampling without stale state; vLLM restores snapshots when its scheduler rolls output back.
+
+The plugin's [output selection rules](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) and [`generation/sequence.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/sequence.py) define its output choices and full step logic.

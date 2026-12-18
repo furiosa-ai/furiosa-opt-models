@@ -26,8 +26,8 @@ A step split into several calls runs them one after another, so its time grows w
 ## The frontend and the engine
 
 The frontend decides which requests run in each step; the plugin turns that step into engine calls, and the engine runs them on the device.
-A step of greedy requests takes its tokens from the device; the plugins refuse a request that needs token scores or changes the token distribution, since a decoder's calls return no scores yet.
-[Integrating serving frontends](engine/frontends.md) gives each frontend's eligibility rules, and [Architecture](design/architecture.md#boundaries) states what each part owns.
+A token-output model returns greedy tokens from the device; a model with a registered logits output can also serve requests that need sampling or scores. [Sampling](serving/index.md#sampling) lists the supported cases.
+[Integrating serving frontends](engine/frontends.md) describes their shared engine contract; the [vLLM](serving/vllm.md#engine-integration) and [SGLang](serving/sglang.md#engine-integration) pages give their own rules. [Architecture](design/architecture.md#boundaries) states what each part owns.
 
 ## Calls are asynchronous
 
