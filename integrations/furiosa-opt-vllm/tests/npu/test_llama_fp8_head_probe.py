@@ -134,7 +134,7 @@ def test_reconstructs_first_divergent_llama_fp8_head_scores() -> None:
                         if rows <= 0:
                             break
                         offset = physical_block * block * stride
-                        visible = layer.slice(offset, offset + rows * stride)
+                        visible = layer.slice(offset, rows * stride)
                         host = engine.HostBuffer(len(visible))
                         visible.to_host(host).wait()
                         pieces.append(np.frombuffer(host, dtype="<u2").copy())
