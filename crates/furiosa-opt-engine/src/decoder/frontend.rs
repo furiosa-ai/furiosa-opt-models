@@ -677,7 +677,9 @@ mod tests {
         ] {
             assert!(matches!(
                 ScheduledCall::partition_cached(&[], RowSelection::All, 8, None, &[], &cache),
-                Err(PlanningError::ScheduledRows("cache group geometry is invalid"))
+                Err(PlanningError::ScheduledRows(
+                    "cache group geometry is invalid"
+                ))
             ));
         }
     }
