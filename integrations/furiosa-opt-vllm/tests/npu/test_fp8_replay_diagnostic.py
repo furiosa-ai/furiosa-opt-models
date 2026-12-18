@@ -15,6 +15,8 @@ The channel attention probe is a separate ignored diagnostic. Create
 exit; matched engine/HF hidden rows go to ``output/channel-attention-residual-probe``.
 The separate ``enable-channel-query-proxy`` sentinel enables an eight-head-at-a-time
 query-weight-through-key-path check against a copied ``hf-layer0-*.npz`` sidecar.
+``enable-channel-context-selector`` enables a scratch O selector for a bounded
+inversion of the final-norm readout; small context differences remain unresolved.
 """
 
 from __future__ import annotations
@@ -822,6 +824,265 @@ def test_channel_layer_zero_query_weight_key_proxy() -> None:
         engine_proxy=actual_query_proxy,
         reference=saved_query,
         delta=delta,
+    )
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary))
+
+
+def test_channel_layer_zero_context_selector() -> None:
+    """Bound the actual pre-O context through a scratch selector and final-norm readout."""
+    import tempfile
+
+    import numpy as np
+    import torch
+    from huggingface_hub import snapshot_download
+    from integrations.reference import Reference
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModelForCausalLM
+
+    import furiosa_opt_engine as engine
+
+    references = Path(
+        os.environ.get("FURIOSA_OPT_REFERENCES", "/workspace/.cache/furiosa-opt-models")
+    )
+    root = references / "pr-66-fp8-replay"
+    if not (root / "enable-channel-context-selector").is_file():
+        pytest.skip("channel context selector is explicitly disabled")
+    manifest = root / "manifest.json"
+    assert manifest.is_file()
+    matches = [
+        root / name
+        for name in json.loads(manifest.read_text())["artifacts"]
+        if json.loads((root / name).with_suffix(".json").read_text()).get("label")
+        == "channel-scaled:Qwen/Qwen3-0.6B"
+    ]
+    assert len(matches) == 1
+    ids = [
+        int(token) for token in json.loads(matches[0].with_suffix(".json").read_text())["input_ids"]
+    ]
+    assert ids == list(CHANNEL_PREFIX_IDS)
+    sidecars = [
+        path.with_suffix(".npz")
+        for path in root.glob("hf-layer0-*.json")
+        if json.loads(path.read_text()).get("label") == "channel-scaled:Qwen/Qwen3-0.6B:HF-layer0"
+        and json.loads(path.read_text()).get("input_ids") == ids
+    ]
+    assert len(sidecars) == 1 and sidecars[0].is_file(), (
+        "copy the saved hf-layer0-*.json/.npz pair beside the replay manifest"
+    )
+    with np.load(sidecars[0], allow_pickle=False) as saved:
+        np.testing.assert_array_equal(saved["input_ids"], ids)
+        assert saved["attention_output"].shape == (1, 33, 2048)
+        saved_context = saved["attention_output"][0].copy()
+
+    revision = INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    checkpoint = Path(
+        snapshot_download(
+            "Qwen/Qwen3-0.6B",
+            revision=revision,
+            allow_patterns=["config.json", "model.safetensors"],
+        )
+    )
+    config = json.loads((checkpoint / "config.json").read_text())
+    assert config["num_hidden_layers"] == 28 and config["hidden_size"] == 1024
+    assert config["tie_word_embeddings"] and len(ids) == 33
+    # The first sixteen dimensions of each query head cover every head with one
+    # 256-coordinate selector. The remaining 768 residual coordinates determine
+    # the final RMS normalization scale without receiving an attention branch.
+    features = np.asarray([head * 128 + dim for head in range(16) for dim in range(16)])
+    offset, width = 100000, 1024
+    assert all(not offset <= token < offset + width for token in ids)
+    output = root / "output" / "channel-context-selector"
+    output.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="channel-context-selector-", dir=output) as temporary:
+        fixture = Path(temporary)
+        state = load_file(checkpoint / "model.safetensors")
+        embedding = state["model.embed_tokens.weight"].clone()
+        original_rows = embedding[ids].float().numpy().copy()
+        final_gain = state["model.norm.weight"].float().numpy().copy()
+        embedding[offset : offset + width] = torch.eye(width, dtype=embedding.dtype)
+        state["model.embed_tokens.weight"] = embedding
+        if "lm_head.weight" in state:
+            state["lm_head.weight"] = embedding.clone()
+        selector = torch.zeros_like(state["model.layers.0.self_attn.o_proj.weight"])
+        selector[torch.arange(len(features)), torch.from_numpy(features)] = 1
+        state["model.layers.0.self_attn.o_proj.weight"] = selector
+        for layer in range(config["num_hidden_layers"]):
+            if layer:
+                key = f"model.layers.{layer}.self_attn.o_proj.weight"
+                state[key] = torch.zeros_like(state[key])
+            key = f"model.layers.{layer}.mlp.down_proj.weight"
+            state[key] = torch.zeros_like(state[key])
+        save_file(state, fixture / "model.safetensors", metadata={"format": "pt"})
+        (fixture / "config.json").write_text(json.dumps(config) + "\n")
+        del state, embedding, selector
+
+        reference = AutoModelForCausalLM.from_pretrained(fixture, dtype=torch.bfloat16).eval()
+        Reference.qwen3_fp8_per_channel_w8a16(reference)
+        Reference.qwen3_norms(reference)
+        restored_selector = reference.model.layers[0].self_attn.o_proj.weight.detach()
+        assert torch.equal(
+            restored_selector[torch.arange(len(features)), torch.from_numpy(features)],
+            torch.ones(len(features), dtype=torch.bfloat16),
+        )
+        assert torch.count_nonzero(restored_selector) == len(features)
+        captured: dict[str, Any] = {}
+
+        def pre_o(_module: Any, inputs: Any) -> None:
+            captured["context"] = inputs[0][0].detach().float().cpu().numpy().copy()
+
+        def final_norm(_module: Any, _inputs: Any, values: Any) -> None:
+            captured["hidden"] = values[0].detach().float().cpu().numpy().copy()
+
+        hooks = [
+            reference.model.layers[0].self_attn.o_proj.register_forward_pre_hook(pre_o),
+            reference.model.norm.register_forward_hook(final_norm),
+        ]
+        try:
+            with torch.inference_mode():
+                expected_logits = (
+                    reference(input_ids=torch.tensor([ids]), use_cache=True, logits_to_keep=0)
+                    .logits[0]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+        finally:
+            for hook in hooks:
+                hook.remove()
+        np.testing.assert_array_equal(captured["context"], saved_context)
+        expected_hidden = captured["hidden"]
+        assert expected_hidden.shape == (len(ids), width)
+        np.testing.assert_array_equal(expected_logits[:, offset : offset + width], expected_hidden)
+        del reference
+
+        with Device.open(1) as lease:
+            device = engine.Device(engine.Placement(lease.chips, range(8)))
+            source = decoder = weights = cache = tokens = request = logits = None
+            try:
+                source = engine.Checkpoint(str(fixture))
+                decoder = engine.Decoder(source, quantization="fp8_per_channel")
+                weights = decoder.load(source, device)
+                block = decoder.cache.pools[0].block
+                blocks = list(range((len(ids) + block - 1) // block))
+                cache = engine.decoder.Cache(decoder.cache, device, len(blocks))
+                tokens = engine.HostTensor(ids, dtype="int32").to_hbm(device)
+                request = engine.decoder.Request([blocks], 0, tokens, engine.decoder.Keep.ALL)
+                logits = decoder.logits(weights, cache, [request])
+                actual_logits = logits.to_host().numpy().copy()
+            finally:
+                del logits, request, tokens, cache, weights, decoder, source, device
+        actual_hidden = actual_logits[:, offset : offset + width]
+        assert actual_hidden.shape == expected_hidden.shape
+
+    # A BF16 result y bounds its pre-round value between the midpoints to its
+    # neighboring BF16 values. Untouched coordinates have x=embedding, so their
+    # y bounds intersect to give a per-row inverse-RMS interval. Widen by 4e-6
+    # for the two FP32 products and inverse-root arithmetic; this bound is
+    # conditional on that arithmetic error and exact selector restoration.
+    def rounded_bounds(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        low = torch.nextafter(values, torch.full_like(values, float("-inf"))).float()
+        high = torch.nextafter(values, torch.full_like(values, float("inf"))).float()
+        return (values.float() + low) / 2, (values.float() + high) / 2
+
+    actual = torch.from_numpy(actual_hidden).to(torch.bfloat16)
+    embedded = torch.from_numpy(original_rows)
+    gain = torch.from_numpy(final_gain)
+    lower = torch.empty((len(ids), len(features)), dtype=torch.float32)
+    upper = torch.empty_like(lower)
+    inverse_intervals: list[list[float]] = []
+    inverse_valid = []
+    for row in range(len(ids)):
+        unaffected = actual[row, len(features) :].abs()
+        denominator = (embedded[row, len(features) :] * gain[len(features) :]).abs()
+        usable = (unaffected.float() > 0) & (denominator > 1e-9)
+        rounded_low, rounded_high = rounded_bounds(unaffected)
+        inverse_low = ((rounded_low[usable] / denominator[usable]) * (1 - 4e-6)).max()
+        inverse_high = ((rounded_high[usable] / denominator[usable]) * (1 + 4e-6)).min()
+        valid = bool(inverse_low <= inverse_high)
+        inverse_valid.append(valid)
+        inverse_intervals.append([float(inverse_low), float(inverse_high)])
+        if not valid:
+            lower[row].fill_(float("nan"))
+            upper[row].fill_(float("nan"))
+            continue
+        ylow, yhigh = rounded_bounds(actual[row, : len(features)])
+        divisor = gain[: len(features)]
+        possible = torch.stack(
+            (
+                ylow / (divisor * inverse_low),
+                ylow / (divisor * inverse_high),
+                yhigh / (divisor * inverse_low),
+                yhigh / (divisor * inverse_high),
+            )
+        )
+        xlow, xhigh = possible.min(0).values, possible.max(0).values
+        half_ulp = torch.zeros_like(xlow)
+        for endpoint in (xlow, xhigh):
+            rounded = endpoint.to(torch.bfloat16)
+            previous = torch.nextafter(rounded, torch.full_like(rounded, float("-inf"))).float()
+            following = torch.nextafter(rounded, torch.full_like(rounded, float("inf"))).float()
+            half_ulp = torch.maximum(
+                half_ulp,
+                torch.maximum(
+                    (rounded.float() - previous).abs(), (following - rounded.float()).abs()
+                )
+                / 2,
+            )
+        arithmetic_margin = 4e-6 * torch.maximum(xlow.abs(), xhigh.abs())
+        lower[row] = xlow - half_ulp - arithmetic_margin - embedded[row, : len(features)]
+        upper[row] = xhigh + half_ulp + arithmetic_margin - embedded[row, : len(features)]
+
+    expected_context = torch.from_numpy(saved_context[:, features])
+    separation = torch.maximum(lower - expected_context, expected_context - upper).clamp_min(0)
+    hidden_delta = actual_hidden - expected_hidden
+    selected = [0, 1, 2, 6, 32]
+    summary = {
+        "checkpoint": "Qwen/Qwen3-0.6B",
+        "revision": revision,
+        "snapshot_commit": checkpoint.name,
+        "input_ids": ids,
+        "execution": "one matched 33-token full prefill; only layer-zero sparse O retained",
+        "feature_mapping": "output row 16*head+dim selects context feature 128*head+dim",
+        "selected_features": features.tolist(),
+        "inverse_rms_intervals": inverse_intervals,
+        "inverse_intervals_valid": all(inverse_valid),
+        "bound_assumption": "BF16 rounding; FP32 arithmetic relative error <=4e-6; exact selector",
+        "interpretation": (
+            "positive separation excludes HF context under the stated bound; zero is inconclusive"
+        ),
+        "rows": [
+            {
+                "position": row,
+                "input_token_id": ids[row],
+                "inverse_interval_valid": inverse_valid[row],
+                "hidden_max_abs": float(np.abs(hidden_delta[row]).max()),
+                "hidden_rms": float(np.sqrt(np.mean(hidden_delta[row].astype(np.float64) ** 2))),
+                "untouched_hidden_max_abs": float(np.abs(hidden_delta[row, len(features) :]).max()),
+                "context_bound_max_width": (
+                    float((upper[row] - lower[row]).max()) if inverse_valid[row] else None
+                ),
+                "context_max_separation": (
+                    float(separation[row].max()) if inverse_valid[row] else None
+                ),
+                "context_features_excluding_hf": (
+                    int((separation[row] > 0).sum()) if inverse_valid[row] else None
+                ),
+            }
+            for row in selected
+        ],
+    }
+    np.savez_compressed(
+        output / "matched-context-selector.npz",
+        input_ids=np.asarray(ids, dtype=np.int64),
+        selected_features=features,
+        actual_hidden=actual_hidden,
+        expected_hidden=expected_hidden,
+        expected_context=expected_context.numpy(),
+        context_lower=lower.numpy(),
+        context_upper=upper.numpy(),
+        context_separation=separation.numpy(),
     )
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary))
