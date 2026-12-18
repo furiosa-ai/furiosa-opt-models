@@ -8,6 +8,7 @@ unchanged. The diagnostic is ignored by the ordinary suite when the marker is ab
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
@@ -118,6 +119,33 @@ def test_reconstructs_first_divergent_llama_fp8_head_scores() -> None:
                 assert consumed == len(PROMPT) + len(FIRST_THREE)
                 assert logits is not None
                 hidden = logits.to_host().numpy()[0, :HIDDEN].astype(np.float32).copy()
+                # `blocks` is deliberately reversed, like the Rust failure. Read physical
+                # blocks in logical token order before comparing against the HF cache.
+                stride = 2 * 8 * 128 * 2
+                assert all(pool.bytes == pool.block * stride for pool in cache.spec.pools)
+                assert len(cache.layers) == 32
+                kv_layers = {}
+                kv_hashes = {}
+                for number, layer in enumerate(cache.layers):
+                    pieces = []
+                    for logical_block, physical_block in enumerate(blocks):
+                        start = logical_block * block
+                        rows = min(block, consumed - start)
+                        if rows <= 0:
+                            break
+                        offset = physical_block * block * stride
+                        visible = layer.slice(offset, offset + rows * stride)
+                        host = engine.HostBuffer(len(visible))
+                        visible.to_host(host).wait()
+                        pieces.append(np.frombuffer(host, dtype="<u2").copy())
+                    words = np.concatenate(pieces)
+                    assert words.size == consumed * 2 * 8 * 128
+                    kv_hashes[f"layer_{number:02d}"] = hashlib.sha256(words.tobytes()).hexdigest()
+                    kv_layers[f"layer_{number:02d}"] = (
+                        (words.astype(np.uint32) << 16)
+                        .view(np.float32)
+                        .reshape(consumed, 2, 8, 128)
+                    )
             finally:
                 del logits, request, tokens, cache, weights, decoder, source, device
 
@@ -146,11 +174,19 @@ def test_reconstructs_first_divergent_llama_fp8_head_scores() -> None:
             ],
             "cpu_fp64_gap_220_minus_25": float(scores64[1] - scores64[0]),
             "cpu_candidate_top": TARGETS[int(np.argmax(scores64))],
+            "kv_layout": "logical_position,keyvalue,head,dimension; BF16 checkpoint cache",
+            "kv_shapes": {name: list(value.shape) for name, value in kv_layers.items()},
+            "kv_sha256_bf16": kv_hashes,
             "cpu_rounded_bins_match_saved": bool(
                 np.array_equal(rounded, np.asarray(SAVED_BF16_SCORES))
             ),
             "limitation": "CPU head accumulation, not the NPU pre-transport FP32 accumulator",
         }
         np.savez_compressed(output / "hidden.npz", input_ids=summary["input_ids"], hidden=hidden)
+        np.savez_compressed(
+            output / "npu-kv.npz",
+            input_ids=np.asarray(summary["input_ids"], dtype=np.int32),
+            **kv_layers,
+        )
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary))
