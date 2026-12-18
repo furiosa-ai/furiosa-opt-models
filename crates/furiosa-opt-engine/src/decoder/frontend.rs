@@ -1,7 +1,9 @@
 //! Frontend-neutral framing and row planning shared by decoder adapters.
 
-use super::Keep;
+use super::{HbmTensor, Keep, Request, Rows};
+use furiosa_opt_models::tensor::memory::Dtype;
 use std::collections::HashSet;
+use std::io;
 use std::ops::Range;
 
 /// Invalid frontend batch framing or token IDs supplied to a decoder adapter.
@@ -67,6 +69,12 @@ pub struct ScheduledCall {
 pub struct ScheduledChunk {
     pub input_rows: Range<usize>,
     pub call: ScheduledCall,
+}
+
+/// One scheduled sequence's physical cache blocks and adapter slot.
+pub struct ScheduledSequence {
+    pub cache_blocks: Vec<Vec<u32>>,
+    pub adapter_index: Option<usize>,
 }
 
 #[derive(Default)]
@@ -173,6 +181,45 @@ pub fn validate_framing(
 }
 
 impl ScheduledCall {
+    /// Check device token sources and turn a planned call into decoder requests.
+    pub fn materialize(
+        &self,
+        sequences: &[ScheduledSequence],
+        sources: &[Option<HbmTensor>],
+    ) -> io::Result<Vec<Request>> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        self.requests
+            .iter()
+            .map(|planned| {
+                let sequence = sequences
+                    .get(planned.sequence_index)
+                    .ok_or_else(|| invalid("scheduled sequence index is out of range"))?;
+                let source = sources
+                    .get(planned.source_index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| invalid("request token source index is out of range"))?;
+                if source.dtype != Dtype::I32 || source.shape.len() != 1 {
+                    return Err(invalid("token sources are one-dimensional I32 IDs"));
+                }
+                if planned.source_rows.start > planned.source_rows.end
+                    || planned.source_rows.end > source.shape[0]
+                {
+                    return Err(invalid("request token range is out of bounds"));
+                }
+                Ok(Request {
+                    rows: sequence.cache_blocks.clone(),
+                    cached: planned.cached,
+                    tokens: Rows::new(&source.buffer, planned.source_rows.clone())?,
+                    keep: planned.keep,
+                    adapter: sequence.adapter_index,
+                    positions: None,
+                    mask: None,
+                    overrides: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
     /// Group adjacent source rows by sequence and apply the selected output-row policy.
     fn plan(rows: &[ScheduledRow], selection: RowSelection) -> Self {
         let mut requests = Vec::new();

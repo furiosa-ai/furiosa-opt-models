@@ -287,34 +287,6 @@ pub(super) type ScheduledSequenceTuple = (Vec<Vec<u32>>, Option<usize>);
 /// Frontend token count, scheduled row lengths and total sequence lengths.
 pub(super) type TokenFramingTuple = (usize, Vec<i64>, Vec<i64>);
 
-/// One request's owned execution fields after tuple-shaped Python input is unpacked.
-pub(super) struct ScheduledRequestInput {
-    cache_blocks: Vec<Vec<u32>>,
-    cached: usize,
-    source_index: usize,
-    source_start: usize,
-    source_end: usize,
-    keep: Kept,
-    adapter_index: Option<usize>,
-    positions: Option<Py<HbmTensor>>,
-    mask: Option<Py<HbmTensor>>,
-    overrides: Vec<(usize, Py<HbmTensor>)>,
-}
-
-struct ScheduledSequenceInput {
-    cache_blocks: Vec<Vec<u32>>,
-    adapter_index: Option<usize>,
-}
-
-impl From<ScheduledSequenceTuple> for ScheduledSequenceInput {
-    fn from((cache_blocks, adapter_index): ScheduledSequenceTuple) -> Self {
-        Self {
-            cache_blocks,
-            adapter_index,
-        }
-    }
-}
-
 /// Submit prepared engine requests with one shared cache and adapter list.
 fn submit(
     py: Python<'_>,
@@ -548,28 +520,12 @@ fn construction_error(
     }
 }
 
-/// Convert one flat frontend descriptor into the engine's owning request views.
-fn batch_request_on(
+/// Extract a Python token source on the selected device for the engine's request planner.
+fn token_source_on(
     py: Python<'_>,
     context: &Shared,
-    sources: &[Py<PyAny>],
-    input: ScheduledRequestInput,
-) -> Result<decoder::Request, Error> {
-    let ScheduledRequestInput {
-        cache_blocks,
-        cached,
-        source_index,
-        source_start,
-        source_end,
-        keep,
-        adapter_index,
-        positions,
-        mask,
-        overrides,
-    } = input;
-    let source = sources
-        .get(source_index)
-        .ok_or_else(|| PyValueError::new_err("request token source index is out of range"))?;
+    source: &Py<PyAny>,
+) -> Result<decoder::HbmTensor, Error> {
     let source = source.bind(py);
     let source = if source.is_instance_of::<HbmTensor>() {
         source
@@ -592,76 +548,11 @@ fn batch_request_on(
     if !Arc::ptr_eq(&source.context, context) {
         return Err(PyValueError::new_err("a request tensor lies on another device").into());
     }
-    if source.dtype != Dtype::I32 || source.shape.len() != 1 {
-        return Err(PyValueError::new_err("token sources are one-dimensional I32 IDs").into());
-    }
-    if source_start > source_end || source_end > source.shape[0] {
-        return Err(PyValueError::new_err("request token range is out of bounds").into());
-    }
-    let buffer = |tensor: &Py<HbmTensor>| -> Result<_, Error> {
-        let tensor = tensor.get();
-        if !Arc::ptr_eq(&tensor.context, context) {
-            return Err(PyValueError::new_err("a request tensor lies on another device").into());
-        }
-        Ok(tensor.buffer.alias(..)?)
-    };
-    let tokens = decoder::Rows::new(&source.buffer.alias(..)?, source_start..source_end)?;
-    Ok(decoder::Request {
-        rows: cache_blocks,
-        cached,
-        tokens,
-        keep: keep.0,
-        adapter: adapter_index,
-        positions: positions
-            .as_ref()
-            .map(|tensor| buffer(tensor))
-            .transpose()?,
-        mask: mask.as_ref().map(|tensor| buffer(tensor)).transpose()?,
-        overrides: overrides
-            .iter()
-            .map(|(offset, rows)| Ok((*offset, buffer(rows)?)))
-            .collect::<Result<_, Error>>()?,
+    Ok(decoder::HbmTensor {
+        buffer: source.buffer.alias(..)?,
+        shape: source.shape.clone(),
+        dtype: source.dtype,
     })
-}
-
-/// Build requests for one decoder-sized slice of a scheduled batch.
-fn scheduled_requests(
-    py: Python<'_>,
-    context: &Shared,
-    token_sources: &[Py<PyAny>],
-    sequences: &[ScheduledSequenceInput],
-    plan: ScheduledCall,
-) -> Result<(Vec<decoder::Request>, Vec<usize>), Error> {
-    let ScheduledCall {
-        requests: planned,
-        kept_rows,
-    } = plan;
-    let requests = planned
-        .into_iter()
-        .map(|request| {
-            let sequence = sequences
-                .get(request.sequence_index)
-                .ok_or_else(|| PyValueError::new_err("scheduled sequence index is out of range"))?;
-            batch_request_on(
-                py,
-                context,
-                token_sources,
-                ScheduledRequestInput {
-                    cache_blocks: sequence.cache_blocks.clone(),
-                    cached: request.cached,
-                    source_index: request.source_index,
-                    source_start: request.source_rows.start,
-                    source_end: request.source_rows.end,
-                    keep: Kept(request.keep),
-                    adapter_index: sequence.adapter_index,
-                    positions: None,
-                    mask: None,
-                    overrides: Vec::new(),
-                },
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((requests, kept_rows))
 }
 
 /// Plan one frontend batch, upload host IDs once, and submit decoder-sized slices without
@@ -709,7 +600,12 @@ pub(super) fn forward_scheduled_batch(
         .collect::<Vec<_>>();
     let sequences = sequence_inputs
         .into_iter()
-        .map(ScheduledSequenceInput::from)
+        .map(
+            |(cache_blocks, adapter_index)| frontend::ScheduledSequence {
+                cache_blocks,
+                adapter_index,
+            },
+        )
         .collect::<Vec<_>>();
     let limits = model.limits();
     let selection = if keep_all_rows {
@@ -747,6 +643,9 @@ pub(super) fn forward_scheduled_batch(
     let mut source_chunks = Vec::with_capacity(chunks.len());
     let mut input_ranges = Vec::with_capacity(chunks.len());
     let mut output_rows = Vec::with_capacity(chunks.len());
+    let mut prepared_sources = (0..token_sources.len())
+        .map(|_| None)
+        .collect::<Vec<Option<decoder::HbmTensor>>>();
     for chunk in chunks {
         let input_range = chunk.input_rows.clone();
         let offset = input_range.start;
@@ -761,20 +660,27 @@ pub(super) fn forward_scheduled_batch(
         let sources = source_indexes
             .into_iter()
             .map(|index| {
-                token_sources
-                    .get(index)
-                    .map(|source| source.clone_ref(py))
-                    .ok_or_else(|| {
-                        PyValueError::new_err("request token source index is out of range")
-                    })
+                let source = token_sources.get(index).ok_or_else(|| {
+                    PyValueError::new_err("request token source index is out of range")
+                })?;
+                if prepared_sources[index].is_none() {
+                    prepared_sources[index] = Some(token_source_on(py, context, source)?);
+                }
+                Ok(source.clone_ref(py))
             })
-            .collect::<PyResult<Vec<_>>>()?;
-        let (requests, kept) =
-            scheduled_requests(py, context, &token_sources, &sequences, chunk.call)?;
+            .collect::<Result<Vec<_>, Error>>()?;
+        let requests = chunk.call.materialize(&sequences, &prepared_sources)?;
         request_chunks.push(requests);
         source_chunks.push(sources);
         input_ranges.push(input_range);
-        output_rows.push(kept.into_iter().map(|row| offset + row).collect());
+        output_rows.push(
+            chunk
+                .call
+                .kept_rows
+                .into_iter()
+                .map(|row| offset + row)
+                .collect(),
+        );
     }
     let submissions = submit_chunks(
         py,
