@@ -8,6 +8,11 @@ go to ``pr-66-fp8-replay/output``. The opt-in capture contains full-vocabulary
 engine logits, reference scoring logits, and per-layer actual/reference K/V.
 Compare ``replay_vs_saved_tv`` before interpreting K/V differences: a replay
 with different logits did not reproduce the saved call.
+
+The channel attention probe is a separate ignored diagnostic. Create
+``pr-66-fp8-replay/enable-channel-attention-probe`` to enable its exact
+33-token scratch-checkpoint replay. Its temporary checkpoint is deleted on
+exit; matched engine/HF hidden rows go to ``output/channel-attention-residual-probe``.
 """
 
 from __future__ import annotations
@@ -438,3 +443,190 @@ def test_replay_saved_fp8_prefixes() -> None:
     with Device.open(1) as lease:
         for index, artifact in enumerate(artifacts):
             _replay(artifact, root / "output" / f"case-{index}", lease.chips[0])
+
+
+def test_channel_layer_zero_attention_residual_probe() -> None:
+    """Isolate the saved channel prefix's layer-zero attention branch in a scratch checkpoint."""
+    import tempfile
+
+    import numpy as np
+    import torch
+    from huggingface_hub import snapshot_download
+    from integrations.reference import Reference
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModelForCausalLM
+
+    import furiosa_opt_engine as engine
+
+    references = Path(
+        os.environ.get("FURIOSA_OPT_REFERENCES", "/workspace/.cache/furiosa-opt-models")
+    )
+    root = references / "pr-66-fp8-replay"
+    if not (root / "enable-channel-attention-probe").is_file():
+        pytest.skip("channel attention probe is explicitly disabled")
+    manifest = root / "manifest.json"
+    assert manifest.is_file()
+    matches = [
+        root / name
+        for name in json.loads(manifest.read_text())["artifacts"]
+        if json.loads((root / name).with_suffix(".json").read_text()).get("label")
+        == "channel-scaled:Qwen/Qwen3-0.6B"
+    ]
+    assert len(matches) == 1
+    saved = json.loads(matches[0].with_suffix(".json").read_text())
+    ids = [int(token) for token in saved["input_ids"]]
+    assert ids == [
+        785,
+        3974,
+        13876,
+        38835,
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        576,
+        3974,
+        13876,
+        38835,
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        576,
+        3974,
+        13876,
+        38835,
+        34208,
+        916,
+        279,
+        15678,
+        5562,
+        13,
+        576,
+        3974,
+        13876,
+    ]
+    revision = INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    checkpoint = Path(
+        snapshot_download(
+            "Qwen/Qwen3-0.6B",
+            revision=revision,
+            allow_patterns=["config.json", "model.safetensors"],
+        )
+    )
+    config = json.loads((checkpoint / "config.json").read_text())
+    assert config["num_hidden_layers"] == 28 and config["hidden_size"] == 1024
+    assert config["tie_word_embeddings"]
+    output = root / "output" / "channel-attention-residual-probe"
+    output.mkdir(parents=True, exist_ok=True)
+    offset, width = 100000, 1024
+    assert all(not offset <= token < offset + width for token in ids)
+
+    with tempfile.TemporaryDirectory(prefix="channel-layer-zero-", dir=output) as temporary:
+        fixture = Path(temporary)
+        state = load_file(checkpoint / "model.safetensors")
+        original_embeddings = state["model.embed_tokens.weight"][ids].clone()
+        embedding = state["model.embed_tokens.weight"].clone()
+        embedding[offset : offset + width] = torch.eye(width, dtype=embedding.dtype)
+        state["model.embed_tokens.weight"] = embedding
+        if "lm_head.weight" in state:
+            state["lm_head.weight"] = embedding.clone()
+        assert torch.equal(state["model.embed_tokens.weight"][ids], original_embeddings)
+        # Every other attention/MLP branch returns zero. The layer-zero O projection alone
+        # changes the residual, which the ordinary final norm and identity readout expose.
+        for layer in range(config["num_hidden_layers"]):
+            for name in ("self_attn.o_proj", "mlp.down_proj"):
+                if layer == 0 and name == "self_attn.o_proj":
+                    continue
+                key = f"model.layers.{layer}.{name}.weight"
+                state[key] = torch.zeros_like(state[key])
+        save_file(state, fixture / "model.safetensors", metadata={"format": "pt"})
+        (fixture / "config.json").write_text(json.dumps(config) + "\n")
+        del state, embedding, original_embeddings
+
+        reference = AutoModelForCausalLM.from_pretrained(fixture, dtype=torch.bfloat16).eval()
+        Reference.qwen3_fp8_per_channel_w8a16(reference)
+        Reference.qwen3_norms(reference)
+        captured: dict[str, Any] = {}
+
+        def final_norm(_module: Any, _inputs: Any, values: Any) -> None:
+            captured["hidden"] = values[0].detach().float().cpu().numpy().copy()
+
+        hook = reference.model.norm.register_forward_hook(final_norm)
+        try:
+            with torch.inference_mode():
+                expected = (
+                    reference(input_ids=torch.tensor([ids]), use_cache=True, logits_to_keep=0)
+                    .logits[0]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+        finally:
+            hook.remove()
+        expected_hidden = captured["hidden"]
+        assert expected_hidden.shape == (33, width)
+        np.testing.assert_array_equal(expected[:, offset : offset + width], expected_hidden)
+        del reference
+
+        with Device.open(1) as lease:
+            device = engine.Device(engine.Placement(lease.chips, range(8)))
+            source = decoder = weights = cache = tokens = request = logits = None
+            try:
+                source = engine.Checkpoint(str(fixture))
+                decoder = engine.Decoder(source, quantization="fp8_per_channel")
+                weights = decoder.load(source, device)
+                block = decoder.cache.pools[0].block
+                blocks = list(range((len(ids) + block - 1) // block))
+                cache = engine.decoder.Cache(decoder.cache, device, len(blocks))
+                tokens = engine.HostTensor(ids, dtype="int32").to_hbm(device)
+                request = engine.decoder.Request([blocks], 0, tokens, engine.decoder.Keep.ALL)
+                logits = decoder.logits(weights, cache, [request])
+                actual = logits.to_host().numpy().copy()
+            finally:
+                del logits, request, tokens, cache, weights, decoder, source, device
+        assert actual.shape[0] == len(ids)
+        actual_hidden = actual[:, offset : offset + width]
+        assert actual_hidden.shape == expected_hidden.shape
+        delta = actual_hidden - expected_hidden
+        selected = [0, 1, 2, 6, 32]
+        summary = {
+            "checkpoint": "Qwen/Qwen3-0.6B",
+            "revision": revision,
+            "snapshot_commit": checkpoint.name,
+            "input_ids": ids,
+            "execution": "one 33-token full prefill on both sides",
+            "fixture": "layer-zero attention O only; final norm and identity readout",
+            "sampled_rows": selected,
+            "rows": [
+                {
+                    "position": row,
+                    "input_token_id": ids[row],
+                    "max_abs": float(np.abs(delta[row]).max()),
+                    "max_abs_dimension": int(np.abs(delta[row]).argmax()),
+                    "engine_at_max_abs": float(actual_hidden[row, np.abs(delta[row]).argmax()]),
+                    "reference_at_max_abs": float(
+                        expected_hidden[row, np.abs(delta[row]).argmax()]
+                    ),
+                    "delta_at_max_abs": float(delta[row, np.abs(delta[row]).argmax()]),
+                    "rms": float(np.sqrt(np.mean(delta[row].astype(np.float64) ** 2))),
+                    "exact_fraction": float(np.mean(delta[row] == 0)),
+                }
+                for row in selected
+            ],
+            "all_rows_max_abs": float(np.abs(delta).max()),
+            "all_rows_rms": float(np.sqrt(np.mean(delta.astype(np.float64) ** 2))),
+        }
+        np.savez_compressed(
+            output / "matched-hidden.npz",
+            input_ids=np.asarray(ids, dtype=np.int64),
+            actual=actual_hidden,
+            expected=expected_hidden,
+            delta=delta,
+        )
+        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps(summary))
