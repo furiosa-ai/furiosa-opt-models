@@ -14,11 +14,11 @@ from typing import TYPE_CHECKING, final
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_vllm.batch import Row, ScheduledInputRow, ScheduledSequence
-from furiosa_opt_vllm.decoder import PES, RELEASED, Decoder
+from furiosa_opt_vllm.decoder import PES, Decoder
 from furiosa_opt_vllm.device import read
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-    from furiosa_opt_vllm.admission import Draft
+    from furiosa_opt_vllm.admission import DecoderOptions, Draft
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +34,7 @@ class Drafter:
     """A loaded draft model whose cache takes the target's token IDs and block tables."""
 
     model: engine.Decoder
+    weights: engine.Weights
     device: engine.Device
     vocabulary: int
     pool: engine.decoder.Pool
@@ -53,8 +54,6 @@ class Drafter:
                 "speculative_config.model",
                 "requires the target vocabulary and cache block size",
             )
-        if target.model is None:
-            raise RuntimeError(RELEASED)
         match target.model.cache.groups:
             case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
                 target_pool = target.model.cache.pools[group.pool]
@@ -66,35 +65,17 @@ class Drafter:
             raise Refused(
                 "speculative_config.pipeline_parallel_size", "requires pipeline_parallel_size=1"
             )
-        options = engine.LoadOptions().chips(draft.parallel.tensor_parallel_size)
+        loads: DecoderOptions = {"chips": draft.parallel.tensor_parallel_size}
         if draft.cache_dtype is not None:
-            options = options.kv_cache(draft.cache_dtype)
+            loads["kv_cache"] = draft.cache_dtype
         located = checkpoint.located(draft.model, draft.download_dir)
-        options.parse(located.mapped())
-        placement = (
-            engine.Placement(draft.placement.chips, range(*draft.placement.pes))
-            if draft.placement is not None
-            else engine.Placement(
-                [
-                    current_platform.device_id_to_physical_device_id(rank)
-                    for rank in range(
-                        target.model.chips,
-                        target.model.chips + draft.parallel.tensor_parallel_size,
-                    )
-                ],
-                PES,
+        mapped = located.mapped()
+        model = engine.Decoder(mapped, **loads)
+        if model.output != engine.decoder.Output.TOKENS:
+            raise Refused(
+                "speculative_config.model",
+                "speculative_config.model requires a token-input CausalLM attention cache",
             )
-        )
-        device = engine.Device(placement)
-        loaded = options.load(located.mapped(), device)
-        match loaded:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS):
-                model = loaded
-            case _:
-                raise Refused(
-                    "speculative_config.model",
-                    "speculative_config.model requires a token-input CausalLM attention cache",
-                )
         match model.cache.groups:
             case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
                 pool = model.cache.pools[group.pool]
@@ -112,7 +93,23 @@ class Drafter:
                 "speculative_config.model",
                 "speculative_config.model requires a context window at least max_model_len",
             )
-        return cls(model, device, target.vocabulary, pool, group.layers)
+        placement = (
+            engine.Placement(draft.placement.chips, range(*draft.placement.pes))
+            if draft.placement is not None
+            else engine.Placement(
+                [
+                    current_platform.device_id_to_physical_device_id(rank)
+                    for rank in range(
+                        target.model.chips,
+                        target.model.chips + draft.parallel.tensor_parallel_size,
+                    )
+                ],
+                PES,
+            )
+        )
+        device = engine.Device(placement)
+        weights = model.load(mapped, device)
+        return cls(model, weights, device, target.vocabulary, pool, group.layers)
 
     def capacity(self) -> int:
         """Cache blocks that fit in the free memory of the draft model's device."""
@@ -144,7 +141,7 @@ class Drafting(SubmissionTracker[engine.decoder.Submission]):
         self, drafter: Drafter, blocks: int, requests: Mapping[str, CachedRequestState]
     ) -> None:
         self.drafter = drafter
-        self.cache = engine.decoder.Cache(drafter.model.cache, blocks)
+        self.cache = engine.decoder.Cache(drafter.model.cache, drafter.device, blocks)
         self.requests = requests
         self.init_submissions(engine.decoder)
         # req_id -> how many of the request's leading positions the cache holds.
@@ -192,6 +189,7 @@ class Drafting(SubmissionTracker[engine.decoder.Submission]):
                     )
                 )
             outputs = model.forward_scheduled_batch(
+                self.drafter.weights,
                 token_sources=token_sources,
                 scheduled_rows=scheduled_rows,
                 sequence_inputs=sequences,
@@ -246,6 +244,7 @@ class Drafting(SubmissionTracker[engine.decoder.Submission]):
                 )
             )
         outputs = model.forward_scheduled_batch(
+            self.drafter.weights,
             token_sources=[],
             scheduled_rows=scheduled_rows,
             sequence_inputs=sequences,

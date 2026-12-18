@@ -109,6 +109,26 @@ class Pipeline(Component):
     def video_vae(self) -> VideoDecoder: ...
     @property
     def audio_vae(self) -> AudioDecoder: ...
+    @staticmethod
+    def check(checkpoint: engine.Checkpoint) -> None:
+        r"""
+        Check registry selection and component documents without reading weights or opening a
+        device.
+
+        Raises:
+            ValueError: The checkpoint names no H3 pipeline or a component document is malformed.
+            NotImplementedError: The selected implementation is not this pipeline.
+        """
+    @staticmethod
+    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> Pipeline:
+        r"""
+        Prepare checked host weights and place the pipeline on `device`.
+
+        Raises:
+            ValueError: As `check` does, or a tensor is missing, unexpected or malformed.
+            NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
+            RuntimeError: The device fails.
+        """
 
 @typing.final
 class PreparedAudio:

@@ -1,7 +1,6 @@
 //! Cache geometry, layer ownership, and allocation validation.
 
 use crate::decoder::Decoder;
-use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::tensor::cache::KeyValue;
 use furiosa_opt_std::prelude::AxisName;
 use std::io;
@@ -102,8 +101,8 @@ pub enum Kind {
 
 impl CacheSpec {
     /// The cache the calls of `model` read, however their rows' attention is tiled.
-    pub fn of<D: Decoder>(model: &D) -> Self {
-        model.limits(Tiling::default()).cache
+    pub fn of(model: &Decoder) -> Self {
+        model.limits().cache
     }
 
     /// Resolve the single full-history paged group used by frontend block-table adapters.

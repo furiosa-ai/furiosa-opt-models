@@ -13,7 +13,7 @@ import furiosa_opt_engine as engine
 from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_sglang.batch import ScheduledInputRow, ScheduledSequence
 from furiosa_opt_sglang.checkpoint import checkout
-from furiosa_opt_sglang.decoder import RELEASED, Decoder, Location
+from furiosa_opt_sglang.decoder import Decoder, Location
 from furiosa_opt_sglang.platform import Refused
 
 if TYPE_CHECKING:
@@ -58,29 +58,41 @@ class Draft(SubmissionTracker[engine.decoder.Submission]):
         directory = checkout(path, revision)
         config = Config.model_validate_json((Path(directory) / "config.json").read_bytes())
         checkpoint = Location(directory, None)
-        if target.model is None:
-            raise RuntimeError(RELEASED)
+        mapped = checkpoint.mapped()
         try:
-            loads = engine.LoadOptions().chips(target.model.chips)
-            loads.parse(checkpoint.mapped())
+            draft_model = engine.Decoder(mapped, chips=target.model.chips)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
-        # The draft shares the target's chips, whose memory the target's token pool then sizes.
-        draft = Decoder.load(checkpoint, loads, target.device, config.vocab_size)
+        match draft_model.cache.groups:
+            case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
+                pool = draft_model.cache.pools[group.pool]
+            case _:
+                raise NotImplementedError("the plugin pages only one full-history attention group")
         if not (
-            draft.model is not None
-            and draft.model.output == engine.decoder.Output.TOKENS
-            and draft.vocabulary == target.vocabulary
-            and draft.pool.block == target.pool.block
-            and draft.model.window >= context
+            draft_model.output == engine.decoder.Output.TOKENS
+            and config.vocab_size == target.vocabulary
+            and pool.block == target.pool.block
+            and draft_model.window >= context
         ):
             raise Refused(
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires a causal model of the target vocabulary"
                 + " and blocks, whose window holds the context",
             )
-        self.decoder: Decoder = draft
-        self.model: engine.Decoder = draft.model
+        # The draft shares the target's chips, whose memory the target's token pool then sizes.
+        draft_weights = draft_model.load(mapped, target.device)
+        self.decoder: Decoder = Decoder(
+            draft_model,
+            draft_weights,
+            None,
+            checkpoint,
+            target.device,
+            config.vocab_size,
+            pool,
+            group.layers,
+        )
+        self.model: engine.Decoder = draft_model
+        self.weights: engine.Weights = draft_weights
         self.cache: engine.decoder.Cache | None = None
         self.init_submissions(engine.decoder)
         # How many leading tokens of each request the draft cache holds.
@@ -88,12 +100,12 @@ class Draft(SubmissionTracker[engine.decoder.Submission]):
 
     def allocate(self, blocks: int) -> None:
         """The draft cache, of the target cache's `blocks` blocks."""
-        self.cache = engine.decoder.Cache(self.model.cache, blocks)
+        self.cache = engine.decoder.Cache(self.model.cache, self.decoder.device, blocks)
 
     def propose(self, requests: tuple[Decoding, ...]) -> tuple[tuple[int, ...], ...]:
         """Each request's greedy drafts after its last token, caching the tokens the draft model has
         not seen first."""
-        decoder, model, cache = self.decoder, self.model, self.cache
+        decoder, model, weights, cache = self.decoder, self.model, self.weights, self.cache
         if cache is None:
             raise RuntimeError("the target's token pool must be sized before drafting")
         self.held = {request.rid: self.held.get(request.rid, 0) for request in requests}
@@ -128,6 +140,7 @@ class Draft(SubmissionTracker[engine.decoder.Submission]):
                 if start + offset + 1 == len(request.tokens):
                     final_row_requests[row] = request_index
         calls = model.forward_scheduled_batch(
+            weights,
             token_sources=token_sources,
             scheduled_rows=scheduled_rows,
             sequence_inputs=sequences,
@@ -172,6 +185,7 @@ class Draft(SubmissionTracker[engine.decoder.Submission]):
                     )
                 )
             calls = model.forward_scheduled_batch(
+                weights,
                 token_sources=token_sources,
                 scheduled_rows=scheduled_rows,
                 sequence_inputs=sequences,

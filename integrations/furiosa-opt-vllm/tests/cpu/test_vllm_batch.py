@@ -65,7 +65,7 @@ def test_forward_consumes_structured_chunk_results(
         output=engine.decoder.Output.TOKENS,
         forward_scheduled_batch=lambda: None,
     )
-    model = Decoder(loaded, None, None, None, None, 32)
+    model = Decoder(loaded, object(), None, None, None, 32)
     monkeypatch.setattr(generation, "device_argmax", lambda *args: object())
     monkeypatch.setattr(generation, "scores_prompt", lambda *args: False)
 

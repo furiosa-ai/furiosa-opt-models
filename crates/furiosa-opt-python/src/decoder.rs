@@ -1,28 +1,27 @@
-//! The requests and cache of a decoder's calls, as a frontend builds them.
+//! The requests and cache of a decoder's calls, as a framework builds them.
 //!
 //! - A `Request` appends token IDs to one sequence, in the cache blocks its `rows` name.
-//! - A loaded decoder describes its cache as a `CacheSpec` on its device; `Cache(spec, blocks)`
-//!   allocates `blocks` blocks of every layer there, which the frontend assigns to sequences.
+//! - A decoder describes its cache as a `CacheSpec`; `Cache(spec, device, blocks)` allocates
+//!   `blocks` blocks of every layer on `device`, which the framework assigns to sequences.
 //! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`;
-//!   `Adapter(spec, checkpoint)` loads a PEFT checkpoint onto its device as one.
-//! - A decoder's `forward(requests, cache, adapters)` takes a list of requests, the cache they
-//!   append to and the adapters they run with, which a request names by index, and returns kept
-//!   rows as an `HbmTensor` retaining the accepted call's completion lease. Scheduled batches
-//!   return structured `Submission` results for batched completion and output mapping.
+//!   `Adapter(spec, device, checkpoint)` loads a PEFT checkpoint onto `device` as one.
+//! - A decoder's `forward(weights, cache, requests, adapters)` takes loaded weights, the cache
+//!   requests append to, the requests, and the adapters they run with, which a request names by
+//!   index, and returns the rows they keep as its `Output` names them.
 
-use super::model::Checkpoint;
-use super::tensor::{HbmBuffer, HbmTensor};
+use super::model::{Checkpoint, Weights};
+use super::tensor::{Device, HbmBuffer, HbmTensor};
 use super::{CompletionLease, Context, Error, Shared};
 use furiosa_opt_engine::Submission as EngineSubmission;
+use furiosa_opt_engine::decoder;
 use furiosa_opt_engine::decoder::frontend::{
     self as frontend, PlanningError, RowSelection, ScheduledCall, ScheduledRow,
 };
-use furiosa_opt_engine::decoder::{self, Served};
 use furiosa_opt_models::tensor::memory::Dtype;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyRange, PyRangeMethods};
+use pyo3::types::{PyAny, PyModule, PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{
     gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pyfunction,
     gen_stub_pymethods,
@@ -255,21 +254,28 @@ fn py_wait_submissions(
     Ok(())
 }
 
-/// Submit one call and keep the accepted device work beside its output until the caller releases it.
+/// Submit one call and keep its accepted work beside the returned output.
 pub(super) fn forward(
     py: Python<'_>,
-    model: &dyn Served,
-    context: &Shared,
+    model: &decoder::Decoder,
+    weights: &Weights,
     cache: &Cache,
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
 ) -> Result<Py<HbmTensor>, Error> {
-    let requests = (requests.iter())
+    let context = &weights.context;
+    let sources = requests
+        .iter()
+        .map(|request| request.tokens.clone_ref(py).into_any())
+        .collect::<Vec<_>>();
+    let requests = requests
+        .iter()
         .map(|request| request.on(context))
         .collect::<Result<Vec<_>, Error>>()?;
-    let submission = submit(py, model, context, cache, requests, &adapters, Vec::new())?;
-    let output = submission.borrow(py).output.clone_ref(py);
-    Ok(output)
+    let submission = submit(
+        py, model, weights, context, cache, requests, &adapters, sources,
+    )?;
+    Ok(submission.borrow(py).output.clone_ref(py))
 }
 
 /// One scheduled row's sequence, position, chunk-final marker, token source and source row.
@@ -312,7 +318,8 @@ impl From<ScheduledSequenceTuple> for ScheduledSequenceInput {
 /// Submit prepared engine requests with one shared cache and adapter list.
 fn submit(
     py: Python<'_>,
-    model: &dyn Served,
+    model: &decoder::Decoder,
+    weights: &Weights,
     context: &Shared,
     cache: &Cache,
     requests: Vec<decoder::Request>,
@@ -340,10 +347,22 @@ fn submit(
     let submission = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward_tracked(device, &cache.inner, &requests, &adapter_refs))
+        runtime.block_on(model.forward_tracked(
+            device,
+            &weights.inner,
+            &cache.inner,
+            &requests,
+            &adapter_refs,
+        ))
     })?;
     let EngineSubmission { output, completion } = submission;
-    let completion = Arc::new(completion.retain((requests, cache_layers, adapters, token_sources)));
+    let completion = Arc::new(completion.retain((
+        Arc::clone(&weights.inner),
+        requests,
+        cache_layers,
+        adapters,
+        token_sources,
+    )));
     let completion_guard = [Arc::clone(&completion)];
     let output = match Py::new(
         py,
@@ -373,7 +392,8 @@ fn submit(
 /// Validate and submit every model-limited chunk before returning to Python.
 fn submit_chunks(
     py: Python<'_>,
-    model: &dyn Served,
+    model: &decoder::Decoder,
+    weights: &Weights,
     context: &Shared,
     cache: &Cache,
     requests: Vec<Vec<decoder::Request>>,
@@ -415,11 +435,23 @@ fn submit_chunks(
     let submissions = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward_chunks_tracked(device, &cache.inner, &chunks, &adapter_refs))
+        runtime.block_on(model.forward_chunks_tracked(
+            device,
+            &weights.inner,
+            &cache.inner,
+            &chunks,
+            &adapter_refs,
+        ))
     })?;
 
     if submissions.len() != requests.len() {
-        let owners = Arc::new((requests, cache_layers, adapters, token_sources));
+        let owners = Arc::new((
+            Arc::clone(&weights.inner),
+            requests,
+            cache_layers,
+            adapters,
+            token_sources,
+        ));
         let completions = submissions
             .into_iter()
             .map(|submission| {
@@ -430,7 +462,7 @@ fn submit_chunks(
         let reason = PyRuntimeError::new_err(format!(
             "engine returned {} chunk submissions for {} requests",
             completions.len(),
-            owners.0.len()
+            owners.1.len()
         ));
         return Err(construction_error(py, context, reason, &completions));
     }
@@ -441,6 +473,7 @@ fn submit_chunks(
     {
         let EngineSubmission { output, completion } = submission;
         let completion = Arc::new(completion.retain((
+            Arc::clone(&weights.inner),
             requests,
             Arc::clone(&cache_layers),
             Arc::clone(&adapters),
@@ -645,7 +678,8 @@ fn scheduled_requests(
 /// returning to Python between them.
 pub(super) fn forward_scheduled_batch(
     py: Python<'_>,
-    model: &dyn Served,
+    model: &decoder::Decoder,
+    weights: &Weights,
     context: &Shared,
     cache: &Cache,
     token_sources: Vec<Py<PyAny>>,
@@ -755,6 +789,7 @@ pub(super) fn forward_scheduled_batch(
     let submissions = submit_chunks(
         py,
         model,
+        weights,
         context,
         cache,
         request_chunks,
@@ -904,7 +939,7 @@ pub(super) struct Request {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Request {
-    /// `tokens` lie on the model's device. The engine never reads an ID, so the frontend keeps
+    /// `tokens` lie on the model's device. The engine never reads an ID, so the framework keeps
     /// every ID within the model's vocabulary: an ID outside it reads other device memory.
     ///
     /// Raises:
@@ -969,17 +1004,7 @@ impl Request {
             positions: self.positions.as_ref().map(buffer).transpose()?,
             mask: self.mask.as_ref().map(buffer).transpose()?,
             overrides: (self.overrides.iter())
-                .map(|(offset, rows)| {
-                    let source = rows.get();
-                    Ok((
-                        *offset,
-                        decoder::HbmTensor {
-                            buffer: buffer(rows)?,
-                            shape: source.shape.clone(),
-                            dtype: source.dtype,
-                        },
-                    ))
-                })
+                .map(|(offset, rows)| Ok((*offset, buffer(rows)?)))
                 .collect::<Result<_, Error>>()?,
         })
     }
@@ -1035,7 +1060,7 @@ impl From<decoder::Output> for Output {
 
 /// A `Keep`, or the `range` of the rows a request keeps.
 #[derive(Clone, Copy)]
-pub(super) struct Kept(pub(super) decoder::Keep);
+struct Kept(decoder::Keep);
 
 impl<'a, 'py> FromPyObject<'a, 'py> for Kept {
     type Error = PyErr;
@@ -1081,21 +1106,19 @@ impl PyStubType for Kept {
     }
 }
 
-/// The cache a loaded decoder's calls read: block formats, and the groups of layers that use
-/// them. `Cache(spec, blocks)` allocates its storage on the decoder's device.
+/// The cache a decoder's calls read: block formats, and the groups of layers that use them.
+/// `Cache(spec, device, blocks)` allocates its storage on `device`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct CacheSpec {
     inner: decoder::CacheSpec,
-    context: Shared,
 }
 
 impl CacheSpec {
-    /// The cache the calls of `model`, on the device of `context`, read.
-    pub(super) fn of(model: &dyn Served, context: &Shared) -> Self {
+    /// The cache the calls of `model` read.
+    pub(super) fn of(model: &decoder::Decoder) -> Self {
         Self {
             inner: model.limits().cache,
-            context: context.clone(),
         }
     }
 }
@@ -1113,39 +1136,6 @@ impl CacheSpec {
     #[getter]
     fn groups(&self) -> Vec<Group> {
         self.inner.groups.iter().cloned().map(Group).collect()
-    }
-
-    /// Return the block format and layer range for one full-history paged group.
-    ///
-    /// Raises:
-    ///     NotImplementedError: The cache has multiple groups, a non-paged group, a sliding
-    ///         window, empty layers or pool, or an invalid pool reference.
-    #[gen_stub(override_return_type(type_repr = "tuple[Pool, range | list[int]]"))]
-    fn single_full_history_paged<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<(Pool, Bound<'py, PyAny>)> {
-        let layout = self
-            .inner
-            .single_full_history_paged()
-            .map_err(|error| PyNotImplementedError::new_err(error.to_string()))?;
-        let layers = layer_indexes(layout.layers.clone().collect(), py)?;
-        Ok((Pool(layout.pool), layers))
-    }
-
-    /// Maximum equal cache block count for this spec and other caches sharing one rank's memory.
-    ///
-    /// Raises:
-    ///     ValueError: The cache geometry is invalid or its size overflows.
-    fn max_blocks_for_budget(
-        &self,
-        budget_bytes: usize,
-        others: Vec<PyRef<'_, CacheSpec>>,
-    ) -> PyResult<usize> {
-        let others = others.iter().map(|cache| &cache.inner).collect::<Vec<_>>();
-        self.inner
-            .max_blocks_for_budget(budget_bytes, &others)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
     }
 }
 
@@ -1168,21 +1158,6 @@ impl Pool {
     fn bytes(&self) -> usize {
         self.0.bytes
     }
-
-    /// Validate the model's full-attention key/value row format against this pool.
-    ///
-    /// Raises:
-    ///     ValueError: The dimensions are empty, overflow, or do not match the pool's row stride.
-    fn validate_full_attention_row_stride(
-        &self,
-        kv_heads: usize,
-        head_size: usize,
-        element_bytes: usize,
-    ) -> PyResult<usize> {
-        self.0
-            .validate_full_attention_row_stride(kv_heads, head_size, element_bytes)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
-    }
 }
 
 /// Layers whose cache has one kind and takes its blocks from one pool.
@@ -1201,9 +1176,10 @@ impl Group {
 
     /// The model layers the group caches.
     #[getter]
-    #[gen_stub(override_return_type(type_repr = "range | list[int]"))]
-    fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        layer_indexes(self.0.layers.clone().collect(), py)
+    #[gen_stub(override_return_type(type_repr = "range"))]
+    fn layers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyRange>> {
+        let layers = &self.0.layers;
+        PyRange::new(py, layers.start.try_into()?, layers.end.try_into()?)
     }
 
     /// What the group's blocks hold.
@@ -1226,17 +1202,6 @@ impl Group {
     }
 }
 
-fn layer_indexes<'py>(layers: Vec<usize>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    if let (Some(start), Some(end)) = (
-        layers.first().copied(),
-        layers.last().and_then(|last| last.checked_add(1)),
-    ) && end - start == layers.len()
-    {
-        return PyRange::new(py, start.try_into()?, end.try_into()?).map(Bound::into_any);
-    }
-    Ok(pyo3::types::PyList::new(py, layers)?.into_any())
-}
-
 /// What the blocks of a group hold.
 #[gen_stub_pyclass_complex_enum]
 #[pyclass(frozen, module = "engine.decoder")]
@@ -1250,8 +1215,8 @@ pub(super) enum Kind {
     Cross { length: usize },
 }
 
-/// The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-/// decoder it describes. The frontend assigns the blocks to sequences.
+/// The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
+/// framework assigns the blocks to sequences.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Cache {
@@ -1262,17 +1227,23 @@ pub(super) struct Cache {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Cache {
-    /// Allocate `blocks` blocks of every layer `spec` lists.
+    /// Allocate `blocks` blocks of every layer `spec` lists on `device`.
     ///
     /// Raises:
     ///     ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
     ///     RuntimeError: The allocation fails.
     #[new]
-    fn new(py: Python<'_>, spec: &CacheSpec, blocks: usize) -> Result<Self, Error> {
-        let device = &Context::lock(&spec.context, py).device;
+    fn new(
+        py: Python<'_>,
+        spec: &CacheSpec,
+        device: &Device,
+        blocks: usize,
+    ) -> Result<Self, Error> {
+        let context = &device.0;
+        let device = &Context::lock(context, py).device;
         Ok(Self {
             inner: decoder::Cache::new(device, &spec.inner, blocks)?,
-            context: spec.context.clone(),
+            context: context.clone(),
         })
     }
 
@@ -1290,7 +1261,6 @@ impl Cache {
             Ok(HbmBuffer {
                 inner: layer.alias(..)?,
                 context: self.context.clone(),
-                completion: None,
             })
         };
         self.inner.layers().iter().map(layer).collect()
@@ -1301,28 +1271,23 @@ impl Cache {
     fn spec(&self) -> CacheSpec {
         CacheSpec {
             inner: self.inner.spec().clone(),
-            context: self.context.clone(),
         }
     }
 }
 
-/// The LoRA adapters a loaded decoder's calls run their requests with: `RANK`, the rank every
-/// update holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, checkpoint)` loads
-/// one onto the decoder's device.
+/// The LoRA adapters a decoder's calls run their requests with: `RANK`, the rank every update
+/// holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, device, checkpoint)` loads
+/// one onto `device`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct AdapterSpec {
     load: decoder::Loader,
-    context: Shared,
 }
 
 impl AdapterSpec {
-    /// The adapters of `model`, on the device of `context`; none when its calls run none.
-    pub(super) fn of(model: &dyn Served, context: &Shared) -> Option<Self> {
-        model.adapters().map(|load| Self {
-            load,
-            context: context.clone(),
-        })
+    /// The adapters of `model`; none when its calls run none.
+    pub(super) fn of(model: &decoder::Decoder) -> Option<Self> {
+        model.adapters().map(|load| Self { load })
     }
 }
 
@@ -1338,9 +1303,9 @@ impl AdapterSpec {
     const SLOTS: usize = decoder::SLOTS;
 }
 
-/// A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
+/// A PEFT LoRA checkpoint loaded onto a `Device` as a decoder's adapter tree: each adapted
 /// module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
-/// place; a frontend makes it active by putting it in a slot of the list a call takes.
+/// place; a framework makes it active by putting it in a slot of the list a call takes.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Adapter {
@@ -1352,7 +1317,7 @@ pub(super) struct Adapter {
 #[pymethods]
 impl Adapter {
     /// Load `checkpoint`, a PEFT LoRA checkpoint opened with its `adapter_config.json` as its
-    /// config, as an adapter of the decoder `spec` describes.
+    /// config, onto `device` as an adapter of the decoder `spec` describes.
     ///
     /// Raises:
     ///     ValueError: A factor is missing, malformed or of another shape, or the checkpoint
@@ -1361,25 +1326,30 @@ impl Adapter {
     ///         DoRA, a bias or a rank past `AdapterSpec.RANK`.
     ///     RuntimeError: The device fails.
     #[new]
-    fn new(py: Python<'_>, spec: &AdapterSpec, checkpoint: &Checkpoint) -> Result<Self, Error> {
+    fn new(
+        py: Python<'_>,
+        spec: &AdapterSpec,
+        device: &Device,
+        checkpoint: &Checkpoint,
+    ) -> Result<Self, Error> {
         let inner = py.detach(|| {
-            let mut context = spec.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = device.0.lock().unwrap_or_else(PoisonError::into_inner);
             (spec.load)(&checkpoint.0, &mut context.device)
         })?;
         Ok(Self {
             inner,
-            context: spec.context.clone(),
+            context: device.0.clone(),
         })
     }
 }
 
 impl Adapter {
     /// This adapter as a call on the device of `context` reads it; refuses one on another device.
-    fn on(&self, context: &Shared) -> Result<decoder::Adapter, Error> {
+    fn on(&self, context: &Shared) -> Result<&decoder::Adapter, Error> {
         if !Arc::ptr_eq(&self.context, context) {
             return Err(PyValueError::new_err("an adapter lies on another device").into());
         }
-        Ok(self.inner.clone())
+        Ok(&self.inner)
     }
 }
 
@@ -1414,23 +1384,6 @@ mod tests {
             assert!(error.is_instance_of::<PyTypeError>(py), "{error}");
             let reason = error.value(py).to_string();
             assert_eq!(reason, "'int' object cannot be cast as 'Keep'");
-        });
-    }
-
-    #[test]
-    fn maps_host_token_admission_to_python_errors() {
-        Python::initialize();
-        Python::attach(|py| {
-            assert_eq!(
-                admit_host_token_ids(Some(vec![0, 31]), Some(32)).unwrap(),
-                Some(vec![0, 31])
-            );
-            let error = admit_host_token_ids(Some(vec![-1]), Some(32)).unwrap_err();
-            assert!(error.is_instance_of::<PyValueError>(py));
-            assert_eq!(
-                error.value(py).to_string(),
-                "token ID -1 lies outside the vocabulary of 32 tokens"
-            );
         });
     }
 

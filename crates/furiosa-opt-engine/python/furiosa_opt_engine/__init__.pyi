@@ -13,7 +13,7 @@ import typing_extensions
 
 import furiosa_opt_engine.frontend
 
-from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
+from . import decoder, encoder, minimax_h3
 
 __all__ = [
     "Checkpoint",
@@ -24,15 +24,12 @@ __all__ = [
     "HbmTensor",
     "HostBuffer",
     "HostTensor",
-    "LoadOptions",
     "Placement",
     "Transfer",
+    "Weights",
     "decoder",
-    "llama",
+    "encoder",
     "minimax_h3",
-    "mistral",
-    "qwen3",
-    "vision_language",
 ]
 
 @typing.final
@@ -60,13 +57,17 @@ class Checkpoint:
         eviction nor a later change to its files reaches them.
         """
 
-@typing_extensions.disjoint_base
+@typing.final
 class Decoder:
     r"""
-    A decoder loaded on a device, whatever its model: what its calls hold and return, the adapters
-    they run with, and a call on a cache. A load returns an object of its model type's class, which
-    derives from this one.
+    A stateless decoder executable selected from a checkpoint's config: what its calls hold and
+    return, the adapters they run with, `load` for HBM `Weights`, and `forward` on a cache.
     """
+    @property
+    def architecture(self) -> builtins.str:
+        r"""
+        The upstream architecture name the decoder implements.
+        """
     @property
     def size(self) -> builtins.str:
         r"""
@@ -103,6 +104,11 @@ class Decoder:
         Rows of one call at most, across its requests.
         """
     @property
+    def prompt_slots(self) -> builtins.int | None:
+        r"""
+        Multi-row requests per call, or None when only the row budget applies.
+        """
+    @property
     def output(self) -> decoder.Output:
         r"""
         What a call returns of each kept row.
@@ -112,28 +118,59 @@ class Decoder:
         r"""
         The LoRA adapters the model's calls run with, or `None` for a model that runs none.
         """
+    def __new__(
+        cls,
+        checkpoint: Checkpoint,
+        *,
+        chips: builtins.int | None = None,
+        kv_cache: builtins.str | None = None,
+        architecture: builtins.str | None = None,
+        layers: range | None = None,
+        batch_invariant: builtins.bool = False,
+        quantization: builtins.str | None = None,
+        adapters: builtins.bool = False,
+    ) -> Decoder:
+        r"""
+        Select and validate a decoder implementation from `checkpoint`'s config and options,
+        reading no weights and opening no device.
+
+        Raises:
+            ValueError: The config names no listed architecture, no listed model serves the
+                checkpoint, or an option value is invalid.
+            NotImplementedError: The registry refuses the architecture or a requested option.
+        """
+    def load(self, checkpoint: Checkpoint, device: Device) -> Weights:
+        r"""
+        Load this decoder's weights strictly from `checkpoint` into HBM of `device`.
+
+        Raises:
+            ValueError: A tensor is missing, unexpected or malformed.
+            RuntimeError: The device fails.
+        """
     def forward(
         self,
-        requests: typing.Sequence[decoder.Request],
+        weights: Weights,
         cache: decoder.Cache,
+        requests: typing.Sequence[decoder.Request],
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
     ) -> HbmTensor:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
         them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-        `[rows, columns]` FP32 scores with the label columns first. The returned tensor retains
-        the accepted call's completion lease; `to_host` and `wait` observe its completion.
-        A request with an `adapter` runs with that slot of `adapters`, a list of at most
-        `AdapterSpec.SLOTS`.
+        `[rows, columns]` FP32 scores with the label columns first. They are returned once the
+        device accepted the call; reading them waits for it. A request with an `adapter` runs with
+        that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
 
         Raises:
-            ValueError: A request breaks a rule of the call, names an empty slot, or a tensor or an
-                adapter lies on another device or belongs to another model.
+            ValueError: A request breaks a rule of the call, names an empty slot, `weights` were
+                loaded for another model, or a cache, tensor or adapter lies on another device.
             NotImplementedError: A request asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
+
     def forward_scheduled_batch(
         self,
+        weights: Weights,
         *,
         token_sources: collections.abc.Sequence[HbmTensor | decoder.Submission],
         scheduled_rows: collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledInputRow],
@@ -191,46 +228,73 @@ class Device:
 @typing.final
 class Encoder:
     r"""
-    A media encoder loaded on a device, whatever its model: its calls turn images, video frames and
-    audio into rows of its language model's width.
+    A stateless media encoder executable selected from a checkpoint's config: `load` for HBM
+    `Weights`, and each supported modality mapped to rows of the model's output width.
     """
+    @property
+    def vision_input_width(self) -> builtins.int | None:
+        r"""
+        The number of BF16 values in each image or video patch row, if this model embeds vision.
+        """
+    @property
+    def audio_input_width(self) -> builtins.int | None:
+        r"""
+        The number of BF16 values in each audio frame, if this model embeds audio.
+        """
+    @property
+    def output_width(self) -> builtins.int:
+        r"""
+        The number of BF16 values in each output row.
+        """
+    def __new__(
+        cls,
+        checkpoint: Checkpoint,
+        *,
+        chips: builtins.int | None = None,
+        architecture: builtins.str | None = None,
+    ) -> Encoder:
+        r"""
+        Select and validate a media encoder implementation from `checkpoint`'s config and options,
+        reading no weights and opening no device.
+
+        Raises:
+            ValueError: The config names no listed architecture, no listed encoder serves the
+                checkpoint, or an option value is invalid.
+            NotImplementedError: The registry refuses the architecture or a requested option.
+        """
+    def load(self, checkpoint: Checkpoint, device: Device) -> Weights:
+        r"""
+        Load this encoder's weights strictly from `checkpoint` into HBM of `device`.
+
+        Raises:
+            ValueError: A tensor is missing, unexpected or malformed.
+            RuntimeError: The device fails.
+        """
     def vision(
-        self, images: collections.abc.Sequence[vision_language.Image]
+        self, weights: Weights, images: collections.abc.Sequence[encoder.Image]
     ) -> builtins.list[HbmTensor]:
         r"""
-        Return each image's BF16 output rows in input order. Each tensor retains its completion
-        lease; `to_host` and `wait` observe completion.
-        """
-    def audio(
-        self, clips: collections.abc.Sequence[vision_language.Audio]
-    ) -> builtins.list[HbmTensor]:
-        r"""
-        Return each clip's BF16 output rows in input order. Each tensor retains its completion
-        lease; `to_host` and `wait` observe completion.
-        """
-    def vision_tracked(
-        self, images: collections.abc.Sequence[vision_language.Image]
-    ) -> vision_language.Submission:
-        r"""
-        Submit each image's `[patches, width]` BF16 rows. Keep the returned Submission until
-        `done()` or `wait()` resolves, and keep this Encoder alive through completion.
+        The rows of each of `images`, `[patches, width]` BF16 in order, returned once the device
+        accepted the call; reading them waits for it.
 
         Raises:
             ValueError: A patch is not of the model's features, a position is outside those the
-                model places, or a tensor lies on another device.
-            NotImplementedError: An image holds more patches than a call takes.
+                model places, `weights` were loaded for another model, or a tensor lies on another
+                device.
+            NotImplementedError: This model does not embed vision.
             RuntimeError: The device refuses the call.
         """
-    def audio_tracked(
-        self, clips: collections.abc.Sequence[vision_language.Audio]
-    ) -> vision_language.Submission:
+    def audio(
+        self, weights: Weights, clips: collections.abc.Sequence[encoder.Audio]
+    ) -> builtins.list[HbmTensor]:
         r"""
-        Submit each clip's `[frames, width]` BF16 rows. Keep the returned Submission until
-        `done()` or `wait()` resolves, and keep this Encoder alive through completion.
+        The rows of each of `clips`, `[frames, width]` BF16 in order, returned once the device
+        accepted the call; reading them waits for it.
 
         Raises:
-            ValueError: A frame is not of the model's samples, or a tensor lies on another device.
-            NotImplementedError: A clip holds more frames than a call takes.
+            ValueError: A frame is not of the model's samples, `weights` were loaded for another
+                model, or a tensor lies on another device.
+            NotImplementedError: This model does not embed audio.
             RuntimeError: The device refuses the call.
         """
 
@@ -445,91 +509,6 @@ class HostTensor:
         """
 
 @typing.final
-class LoadOptions:
-    r"""
-    A load's architecture, chips, KV cache form, decoder output, layers, batch invariance,
-    quantization and LoRA adapters: a method returns new options or raises for a choice no model
-    holds, and `parse` and `load` for one its model refuses.
-    """
-    def __new__(cls) -> LoadOptions: ...
-    def chips(self, chips: builtins.int) -> LoadOptions:
-        r"""
-        Load onto `chips` chips instead of the one count the model allows.
-
-        Raises:
-            ValueError: `chips` is zero.
-        """
-    def kv_cache(self, dtype: builtins.str) -> LoadOptions:
-        r"""
-        Cache keys and values as `dtype`, a tensor dtype name, instead of `bfloat16`.
-
-        Raises:
-            ValueError: `dtype` names no tensor dtype.
-        """
-    def architecture(self, name: builtins.str) -> LoadOptions:
-        r"""
-        Select the architecture `name` instead of the one the checkpoint's config names.
-
-        Raises:
-            ValueError: The model list holds no architecture `name`.
-            NotImplementedError: The list refuses `name`.
-        """
-    def layers(self, layers: range) -> LoadOptions:
-        r"""
-        Load only the layers `layers`, at their positions in the whole model.
-
-        Raises:
-            ValueError: `layers` has a step other than 1 or a negative bound.
-        """
-    def batch_invariant(self) -> LoadOptions:
-        r"""
-        Serve calls whose rows keep their values' bits whatever other rows share the calls: each
-        row's attention is tiled by its own history alone.
-        """
-    def quantization(self, name: builtins.str) -> LoadOptions:
-        r"""
-        Quantize a BF16 checkpoint's projections at load as `name` says: `fp8_per_tensor` or
-        `fp8_per_channel`, E4M3 weights under one scale per tensor or per output row.
-
-        Raises:
-            ValueError: `name` names no quantization.
-        """
-    def encoder(self) -> LoadOptions:
-        r"""
-        Load the model's media encoder alone, whose rows its language model reads: the producer
-        of an encoder cache, for one.
-        """
-    def adapters(self) -> LoadOptions:
-        r"""
-        Load for calls that run LoRA adapters: `parse` and `load` refuse a model whose projections
-        take none.
-        """
-    def parse(self, checkpoint: Checkpoint) -> None:
-        r"""
-        Check the choices against `checkpoint`'s config and names, reading no weight and opening no
-        device.
-
-        Raises:
-            ValueError: The config names no listed architecture, no listed model of it serves the
-                checkpoint, or a quantized checkpoint is given a quantization.
-            NotImplementedError: The list refuses the architecture, or a choice.
-        """
-    def load(
-        self, checkpoint: Checkpoint, device: Device
-    ) -> Decoder | Encoder | minimax_h3.Pipeline:
-        r"""
-        Load the model `checkpoint` selects strictly into HBM of `device`: a decoder, as an object of
-        its model type's class such as `qwen3.ForCausalLM`, or an `Encoder` for a load of the media
-        encoder alone. Dropping the object frees its device memory, and a new load of the same
-        model serves the caches the dropped one did.
-
-        Raises:
-            ValueError: As `parse` does, or a tensor is missing, unexpected or malformed.
-            NotImplementedError: As `parse` does, or no class holds the model yet.
-            RuntimeError: The device fails.
-        """
-
-@typing.final
 class Placement:
     r"""
     Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
@@ -549,7 +528,7 @@ class Placement:
         r"""
         The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
         the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
-        frontend numbers the devices a process sees.
+        framework numbers the devices a process sees.
 
         Raises:
             ValueError: An entry of the variable is no chip index, or `pes` has a step other
@@ -580,3 +559,11 @@ class Transfer:
         Raises:
             RuntimeError: The copy failed.
         """
+
+@typing.final
+class Weights:
+    r"""
+    Model weights loaded into HBM on a `Device`; dropping frees their device storage.
+    """
+
+    ...

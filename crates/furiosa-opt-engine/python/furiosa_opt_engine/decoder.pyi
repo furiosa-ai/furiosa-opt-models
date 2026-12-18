@@ -8,6 +8,7 @@ import typing
 
 import numpy
 import numpy.typing
+
 import typing_extensions
 
 import furiosa_opt_engine as engine
@@ -35,14 +36,16 @@ __all__ = [
 @typing.final
 class Adapter:
     r"""
-    A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
+    A PEFT LoRA checkpoint loaded onto a `Device` as a decoder's adapter tree: each adapted
     module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
-    place; a frontend makes it active by putting it in a slot of the list a call takes.
+    place; a framework makes it active by putting it in a slot of the list a call takes.
     """
-    def __new__(cls, spec: AdapterSpec, checkpoint: engine.Checkpoint) -> Adapter:
+    def __new__(
+        cls, spec: AdapterSpec, device: engine.Device, checkpoint: engine.Checkpoint
+    ) -> Adapter:
         r"""
         Load `checkpoint`, a PEFT LoRA checkpoint opened with its `adapter_config.json` as its
-        config, as an adapter of the decoder `spec` describes.
+        config, onto `device` as an adapter of the decoder `spec` describes.
 
         Raises:
             ValueError: A factor is missing, malformed or of another shape, or the checkpoint
@@ -55,9 +58,9 @@ class Adapter:
 @typing.final
 class AdapterSpec:
     r"""
-    The LoRA adapters a loaded decoder's calls run their requests with: `RANK`, the rank every
-    update holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, checkpoint)` loads
-    one onto the decoder's device.
+    The LoRA adapters a decoder's calls run their requests with: `RANK`, the rank every update
+    holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, device, checkpoint)` loads
+    one onto `device`.
     """
 
     RANK: builtins.int = 32
@@ -72,8 +75,8 @@ class AdapterSpec:
 @typing.final
 class Cache:
     r"""
-    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-    decoder it describes. The frontend assigns the blocks to sequences.
+    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
+    framework assigns the blocks to sequences.
     """
     @property
     def blocks(self) -> builtins.int:
@@ -91,9 +94,9 @@ class Cache:
         r"""
         The spec the cache was allocated for.
         """
-    def __new__(cls, spec: CacheSpec, blocks: builtins.int) -> Cache:
+    def __new__(cls, spec: CacheSpec, device: engine.Device, blocks: builtins.int) -> Cache:
         r"""
-        Allocate `blocks` blocks of every layer `spec` lists.
+        Allocate `blocks` blocks of every layer `spec` lists on `device`.
 
         Raises:
             ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
@@ -103,8 +106,8 @@ class Cache:
 @typing.final
 class CacheSpec:
     r"""
-    The cache a loaded decoder's calls read: block formats, and the groups of layers that use
-    them. `Cache(spec, blocks)` allocates its storage on the decoder's device.
+    The cache a decoder's calls read: block formats, and the groups of layers that use them.
+    `Cache(spec, device, blocks)` allocates its storage on `device`.
     """
     @property
     def pools(self) -> builtins.list[Pool]:
@@ -115,23 +118,6 @@ class CacheSpec:
     def groups(self) -> builtins.list[Group]:
         r"""
         The cached layers, a kind and a pool each; a request names its blocks of every group.
-        """
-    def single_full_history_paged(self) -> tuple[Pool, range | list[int]]:
-        r"""
-        Return the block format and layer range for one full-history paged group.
-
-        Raises:
-            NotImplementedError: The cache has multiple groups, a non-paged group, a sliding
-                window, empty layers or pool, or an invalid pool reference.
-        """
-    def max_blocks_for_budget(
-        self, budget_bytes: builtins.int, others: typing.Sequence[CacheSpec]
-    ) -> builtins.int:
-        r"""
-        Maximum equal cache block count for this spec and other caches sharing one rank's memory.
-
-        Raises:
-            ValueError: The cache geometry is invalid or its size overflows.
         """
 
 @typing.final
@@ -145,7 +131,7 @@ class Group:
         Index of the pool in `CacheSpec.pools`.
         """
     @property
-    def layers(self) -> range | list[int]:
+    def layers(self) -> range:
         r"""
         The model layers the group caches.
         """
@@ -212,15 +198,6 @@ class Pool:
         r"""
         Bytes one block of one layer spans: a page.
         """
-    def validate_full_attention_row_stride(
-        self, kv_heads: builtins.int, head_size: builtins.int, element_bytes: builtins.int
-    ) -> builtins.int:
-        r"""
-        Validate the model's full-attention key/value row format against this pool.
-
-        Raises:
-            ValueError: The dimensions are empty, overflow, or do not match the pool's row stride.
-        """
 
 @typing.final
 class Keep(enum.Enum):
@@ -258,47 +235,6 @@ class Output(enum.Enum):
     SCORES = ...
     r"""
     Its scores.
-    """
-
-def _validate_framing(
-    token_count: builtins.int,
-    lengths: typing.Sequence[builtins.int],
-    totals: typing.Sequence[builtins.int],
-) -> None:
-    r"""
-    Validate framing before Python page-table mapping or an empty-batch return.
-    """
-
-def admit_token_ids(ids: typing.Sequence[builtins.int], vocabulary: builtins.int | None) -> None:
-    r"""
-    Validate request token IDs against their selected checkpoint vocabulary.
-    """
-
-def prune_submissions(
-    submissions: collections.abc.Sequence[Submission],
-) -> builtins.list[Submission]:
-    r"""
-    Poll accepted decoder work as one Python/Rust call and return unfinished submissions.
-    """
-
-def read_outputs(
-    submissions: collections.abc.Sequence[Submission],
-) -> list[numpy.typing.NDArray[numpy.generic]]:
-    r"""
-    Read several decoder outputs as host NumPy arrays in one Python/Rust call.
-    """
-
-def read_tokens(
-    submissions: typing.Sequence[Submission],
-    rows: typing.Sequence[tuple[builtins.int, builtins.int]],
-) -> builtins.list[builtins.int]:
-    r"""
-    Read selected I32 decoder tokens from submissions in one Python/Rust call.
-    """
-
-def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
-    r"""
-    Wait for accepted decoder work as one Python/Rust call.
     """
 
 @typing.final
@@ -363,13 +299,55 @@ class Request:
         overrides: typing.Sequence[tuple[builtins.int, engine.HbmTensor]] = [],
     ) -> Request:
         r"""
-        `tokens` lie on the model's device. The engine never reads an ID, so the frontend keeps
+        `tokens` lie on the model's device. The engine never reads an ID, so the framework keeps
         every ID within the model's vocabulary: an ID outside it reads other device memory.
 
         Raises:
             ValueError: `tokens` are not one-dimensional I32 IDs, or `keep` is a range with a step
                 other than 1 or a negative bound.
         """
+
+def _validate_framing(
+    token_count: builtins.int,
+    lengths: typing.Sequence[builtins.int],
+    totals: typing.Sequence[builtins.int],
+) -> None:
+    r"""
+    Validate framing before Python page-table mapping or an empty-batch return.
+    """
+
+def admit_token_ids(ids: typing.Sequence[builtins.int], vocabulary: builtins.int | None) -> None:
+    r"""
+    Validate request token IDs against their selected checkpoint vocabulary.
+    """
+
+def prune_submissions(
+    submissions: collections.abc.Sequence[Submission],
+) -> builtins.list[Submission]:
+    r"""
+    Poll accepted decoder work as one Python/Rust call and return unfinished submissions.
+    """
+
+def read_outputs(
+    submissions: collections.abc.Sequence[Submission],
+) -> list[numpy.typing.NDArray[numpy.generic]]:
+    r"""
+    Read several decoder outputs as host NumPy arrays in one Python/Rust call.
+    """
+
+def read_tokens(
+    submissions: typing.Sequence[Submission],
+    rows: typing.Sequence[tuple[builtins.int, builtins.int]],
+) -> builtins.list[builtins.int]:
+    r"""
+    Read selected I32 decoder tokens from submissions in one Python/Rust call.
+    """
+
+def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
+    r"""
+    Wait for accepted decoder work as one Python/Rust call.
+    """
+
 
 @typing.final
 class ScheduledBatchResult:

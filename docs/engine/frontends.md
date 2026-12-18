@@ -6,7 +6,7 @@ A serving frontend owns its request API, scheduling, and token-selection policy.
 
 A scheduled sequence is represented by one or more `engine.decoder.Request` values when its rows cross token-source or call boundaries. Each request carries a block-ID list for every cache group, the number of positions already cached, its new tokens, and the rows to return. The frontend assigns blocks, and its plugin translates those assignments into the engine's block IDs.
 
-A scheduler step can hold more rows than one engine call accepts, so the plugin splits it into bounded calls in order. Chunks with no kept rows finish inside the engine, releasing their output backing before the next chunk; useful output rows retain their asynchronous completion contract.
+A scheduler step can hold more rows than one engine call accepts. The plugin passes scheduled rows and caller-owned `Weights` to `Decoder.forward_scheduled_batch`; the engine splits them into bounded calls in order. Chunks with no kept rows finish inside the engine, releasing their output backing before the next chunk; useful output rows retain their asynchronous completion contract.
 
 ## Return the rows the frontend needs
 

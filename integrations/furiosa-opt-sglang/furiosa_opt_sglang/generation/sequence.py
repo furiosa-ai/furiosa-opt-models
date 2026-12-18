@@ -68,8 +68,8 @@ def paged(
     lengths = snapshot.lengths
     if model.cache is None:
         raise RuntimeError("cache initialization must precede paged generation")
-    storage, loaded = model.cache.storage, decoder.model
-    if storage is None or loaded is None:
+    storage, loaded, weights = model.cache.storage, decoder.model, decoder.weights
+    if storage is None or weights is None:
         raise RuntimeError(RELEASED)
     block = decoder.pool.block
 
@@ -132,6 +132,7 @@ def paged(
         )
     try:
         outputs = loaded.forward_scheduled_batch(
+            weights,
             token_sources=token_sources,
             scheduled_rows=scheduled_rows,
             sequence_inputs=sequences,

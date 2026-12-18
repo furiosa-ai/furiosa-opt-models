@@ -4,6 +4,7 @@
 //! this module implements their launches, while `registry` selects and loads them.
 
 use super::*;
+use furiosa_opt_models::load::Context as LoadContext;
 use furiosa_opt_models::modules::language::Input;
 
 /// A root of the decoder family's catalog, which a call launches once: of the size `Size`, writing
@@ -237,7 +238,7 @@ impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<f32, Chip, E> {
 /// each layer's an equal range in layer order, which writes the selected rows' outputs in kept
 /// order; a call that runs adapters passes each layer's projections their terms and selections of
 /// the rows. Under a fixed tiling every row is a work item, so a launch holds the size's call rows.
-impl<R> Decoder for CatalogDecoder<R>
+impl<R> Model for CatalogDecoder<R>
 where
     R: Root + DeviceSend + Send + Sync,
     for<'t> <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>:
@@ -273,7 +274,7 @@ where
     type Layers = Blocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
 
-    fn limits(&self, tiling: Tiling) -> Limits {
+    fn limits(tiling: Tiling) -> Limits {
         limits::<R::Size>(Self::ADAPTERS, tiling)
     }
 
@@ -401,7 +402,21 @@ where
             submit(device, root, &mut input, (layers, slots), place)?
         }
     };
-    let rows = Rows::new(&place.into_buffer(), 0..batch.kept().len())?;
+    let buffer = place.into_buffer();
+    let rows = match Rows::new(&buffer, 0..batch.kept().len()) {
+        Ok(rows) => rows,
+        Err(error) => {
+            return match completion.ended().await {
+                Ok(()) => Err(error),
+                Err(drain) => Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "output view failed: {error}; accepted work failed while draining: {drain}"
+                    ),
+                )),
+            };
+        }
+    };
     Ok(Submission::new(rows, completion))
 }
 

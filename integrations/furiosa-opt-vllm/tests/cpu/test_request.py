@@ -321,7 +321,7 @@ def test_prefill_token_survives_first_decode(
     output = int(engine.decoder.Output.TOKENS)
     assert output == engine.decoder.Output.TOKENS and output is not engine.decoder.Output.TOKENS
     model = Decoder(
-        SimpleNamespace(output=output, forward_scheduled_batch=None), None, None, None, None, 32
+        SimpleNamespace(output=output, forward_scheduled_batch=None), object(), None, None, None, 32
     )
     step = schedule(runner, {"a": [1, 2]}, {}, {})
     update(runner, step)

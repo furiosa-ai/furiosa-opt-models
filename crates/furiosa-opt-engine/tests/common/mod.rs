@@ -14,16 +14,12 @@
     reason = "each test file compiles this module and calls what it reads"
 )]
 
-use std::borrow::Cow;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{HbmTensor, Keep, Request};
-use furiosa_opt_engine::{Checkpoint, LoadError, LoadOptions};
+use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, decoder};
 use furiosa_opt_models::models::Family;
-use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, HostBufferSlice, m};
 use serde_json::Value;
 
 /// The weights of a model folder stored whole, and the index of weights stored in shards, as
@@ -31,135 +27,27 @@ use serde_json::Value;
 const WEIGHTS: &str = "model.safetensors";
 const INDEX: &str = "model.safetensors.index.json";
 
-/// Tokens for "Instruct: Given a web search query, retrieve relevant passages that answer the
-/// query. Query: What is the capital of China?" shared by the Qwen3 fixtures.
-pub const QWEN3_INSTRUCT_PROMPT: [i32; 25] = [
-    641, 1235, 25, 16246, 264, 3482, 2711, 3239, 11, 17179, 9760, 46769, 429, 4226, 279, 3239,
-    11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
-];
-
-/// The greedy continuation of Qwen3-0.6B's shared instruct prompt.
-pub const QWEN3_0_6B_CONTINUATION: [i32; 8] = [576, 3482, 2711, 3239, 374, 330, 22282, 594];
-
-/// Llama's tokens for "Instruct: Given a web search query, retrieve relevant passages that answer
-/// the query. Query: What is the capital of China?", shared by its FP8 and NVFP4 fixtures.
-pub const LLAMA3_1_INSTRUCT_PROMPT: [i32; 27] = [
-    128000, 644, 1257, 25, 16644, 264, 3566, 2778, 3319, 11, 17622, 9959, 47869, 430, 4320, 279,
-    3319, 198, 2929, 25, 3923, 374, 279, 6864, 315, 5734, 30,
-];
-
-/// The directory of a hub checkpoint's files matching `include`, fetched at a pinned commit.
-pub fn hub_snapshot(repository: &str, revision: &str, include: &[&str]) -> PathBuf {
-    let mut command = Command::new("uvx");
-    command.args(["--from", "huggingface-hub", "hf", "download"]);
-    command.args([repository, "--revision", revision, "--quiet"]);
-    for pattern in include {
-        command.args(["--include", pattern]);
-    }
-    let output = command
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("uvx downloads the test checkpoint");
-    assert!(output.status.success(), "the {repository} download failed");
-    String::from_utf8(output.stdout).unwrap().trim().into()
-}
-
-/// A hub checkpoint at a pinned commit, with only the requested files downloaded.
-pub fn hub_checkpoint(repository: &str, revision: &str, include: &[&str]) -> Checkpoint {
-    Checkpoint::new(hub_snapshot(repository, revision, include), None).unwrap()
-}
-
-/// A current-thread runtime for the engine's asynchronous integration tests.
-pub fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
-/// Upload nonnegative test token IDs and build their decoder request.
-pub async fn request_from_i32(
-    device: &mut Device,
-    token_ids: &[i32],
-    rows: Vec<Vec<u32>>,
-    cached: usize,
-    keep: Keep,
-) -> Request {
-    assert!(!token_ids.is_empty() && token_ids.iter().all(|token| *token >= 0));
-    let bytes: Vec<_> = token_ids
-        .iter()
-        .flat_map(|token| token.to_le_bytes())
-        .collect();
-    let mut buffer = HbmBuffer::alloc(device, bytes.len()).unwrap();
-    device
-        .pdma
-        .to_hbm([(
-            HostBufferSlice::from(&bytes[..]),
-            buffer.slice_mut(.., ..).unwrap(),
-        )])
-        .await
-        .unwrap();
-    Request {
-        rows,
-        cached,
-        tokens: furiosa_opt_engine::decoder::Rows::<i32, m![1]>::new(&buffer, 0..token_ids.len())
-            .unwrap(),
-        keep,
-        adapter: None,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
-    }
-}
-
-/// The one I32 token returned by a completed decoder call.
-pub async fn read_token(device: &mut Device, tokens: HbmTensor) -> i32 {
-    read_tokens(device, tokens)
-        .await
-        .into_iter()
-        .next()
-        .expect("the output holds one token")
-}
-
-/// The I32 tokens returned by a completed decoder call.
-pub async fn read_tokens(device: &mut Device, tokens: HbmTensor) -> Vec<i32> {
-    let mut bytes = vec![0; tokens.buffer.size()];
-    tokens
-        .buffer
-        .to_host(&mut device.pdma)
-        .output(&mut bytes[..])
-        .await
-        .unwrap();
-    bytes
-        .chunks_exact(4)
-        .map(|chunk| i32::from_le_bytes(chunk.try_into().unwrap()))
-        .collect()
-}
-
 /// A folder of a hub repository at a commit.
 #[derive(Debug)]
 pub struct Published {
-    repo: Cow<'static, str>,
-    revision: Cow<'static, str>,
-    folder: Cow<'static, str>,
+    repo: &'static str,
+    revision: &'static str,
+    folder: &'static str,
 }
 
 impl Published {
     /// The root folder of `repo` at the commit `revision`.
     pub const fn new(repo: &'static str, revision: &'static str) -> Self {
         Self {
-            repo: Cow::Borrowed(repo),
-            revision: Cow::Borrowed(revision),
-            folder: Cow::Borrowed(""),
+            repo,
+            revision,
+            folder: "",
         }
     }
 
     /// The folder `folder` of this repository, as a pipeline holds a component.
-    pub fn folder(self, folder: &'static str) -> Self {
-        Self {
-            folder: Cow::Borrowed(folder),
-            ..self
-        }
+    pub const fn folder(self, folder: &'static str) -> Self {
+        Self { folder, ..self }
     }
 
     /// The folder's config.
@@ -213,8 +101,8 @@ impl Published {
         Self::home()
             .join("assets/furiosa-opt-engine")
             .join(repo)
-            .join(self.revision.as_ref())
-            .join(self.folder.as_ref())
+            .join(self.revision)
+            .join(self.folder)
     }
 
     /// The cached `file` of the folder, stored from `fetch` when the cache lacks it.
@@ -248,12 +136,11 @@ impl Published {
     /// The bytes `range` of the folder's `file` on the hub, or all of them; `None` when the
     /// commit holds no such file.
     fn get(&self, file: &str, range: Option<Range<u64>>) -> Option<Vec<u8>> {
-        let path = Path::new(self.folder.as_ref()).join(file);
+        let path = Path::new(self.folder).join(file);
         let path = path.to_str().unwrap();
         let url = format!(
             "https://huggingface.co/{}/resolve/{}/{path}",
-            self.repo.as_ref(),
-            self.revision.as_ref()
+            self.repo, self.revision
         );
         let config = ureq::Agent::config_builder()
             .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
@@ -287,10 +174,8 @@ impl Published {
 
 /// The size of the implementation a load of `checkpoint` chooses under `architecture`.
 pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, LoadError> {
-    Ok(LoadOptions::new()
-        .architecture(architecture)?
-        .parse(checkpoint)?
-        .size())
+    let options = decoder::Options::new().architecture(architecture)?;
+    Ok(Decoder::new(checkpoint, options)?.size())
 }
 
 /// `S` parses `config`, the parsed size dropped.

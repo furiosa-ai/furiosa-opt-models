@@ -34,18 +34,6 @@ pub struct Checkpoint {
     pub(super) directory: PathBuf,
     /// How a load quantizes the projections the checkpoint stores in BF16, if it does.
     pub(super) quantization: Option<Granularity>,
-    /// The part of the model a load from the checkpoint reads.
-    pub(super) part: Part,
-}
-
-/// The part of a model a load reads from a checkpoint; a registry implementation reads one kind
-/// of part, and refuses a checkpoint read for another.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Part {
-    #[default]
-    Whole,
-    /// The media encoder alone: the towers or embedders whose rows the language model reads.
-    Encoder,
 }
 
 /// A tensor's dtype, shape, and where its little-endian bytes are: a range of a mapped file or of a
@@ -100,7 +88,6 @@ impl Checkpoint {
             tensors: self.tensors.iter().map(read).collect(),
             directory: self.directory.clone(),
             quantization: self.quantization,
-            part: self.part,
         }
     }
 
@@ -146,29 +133,12 @@ impl Checkpoint {
             tensors: self.tensors.clone(),
             directory: self.directory.clone(),
             quantization: Some(granularity),
-            part: self.part,
         })
     }
 
     /// How a load quantizes the projections the checkpoint stores in BF16, if it does.
     pub fn quantization(&self) -> Option<Granularity> {
         self.quantization
-    }
-
-    /// The same tensors and config, which a load reads for the model's media encoder alone.
-    pub fn encoder(&self) -> Self {
-        Self {
-            config: self.config.clone(),
-            tensors: self.tensors.clone(),
-            directory: self.directory.clone(),
-            quantization: self.quantization,
-            part: Part::Encoder,
-        }
-    }
-
-    /// The part of the model a load from the checkpoint reads.
-    pub fn part(&self) -> Part {
-        self.part
     }
 
     /// The quantization the config declares for the stored weights: none when its
@@ -471,7 +441,6 @@ impl Checkpoint {
             tensors,
             directory: directory.into(),
             quantization: None,
-            part: Part::Whole,
         })
     }
 }

@@ -37,6 +37,7 @@ class Model:
 
     def forward_scheduled_batch(
         self,
+        weights,
         *,
         token_sources,
         scheduled_rows,
@@ -91,6 +92,7 @@ def test_model_drafts_batch_requests_and_dependent_steps(monkeypatch) -> None:
     draft = object.__new__(standalone.Draft)
     draft.decoder = SimpleNamespace(vocabulary=100)
     draft.model = Model()
+    draft.weights = object()
     draft.cache = object()
     draft.held = {}
     draft.init_submissions(engine.decoder)

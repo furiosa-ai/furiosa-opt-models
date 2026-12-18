@@ -5,12 +5,11 @@
 #![feature(adt_const_params, unsized_const_params)]
 
 use std::future::IntoFuture;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
-mod common;
-use common::QWEN3_INSTRUCT_PROMPT as QWEN;
-
-use furiosa_opt_engine::decoder::{Cache, Keep};
-use furiosa_opt_engine::{Checkpoint, Load, LoadError, LoadOptions, Quantization};
+use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder, Load, LoadError, Quantization};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
@@ -23,8 +22,17 @@ use safetensors::Dtype;
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
 
-/// Transformers' greedy output, stable across BF16 and the tested load-time quantizations.
-const CONTINUATION: [i32; 8] = common::QWEN3_0_6B_CONTINUATION;
+/// "Instruct: Given a web search query, retrieve relevant passages that answer the query
+/// Query:What is the capital of China?" in Qwen3's tokens.
+const QWEN: [i32; 25] = [
+    641, 1235, 25, 16246, 264, 3482, 2711, 3239, 11, 17179, 9760, 46769, 429, 4226, 279, 3239,
+    11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
+];
+
+/// Qwen3-0.6B's greedy continuation of `QWEN` under either quantization: Transformers' greedy
+/// tokens with every projection restored from torch's codes and scales. At each step the second
+/// token is at most 0.69 times as likely as the first, so only the first is within 5% of it.
+const CONTINUATION: [i32; 8] = [576, 3482, 2711, 3239, 374, 330, 22282, 594];
 
 /// The FNV-1a 64 digests of layer 0's codes and of its row scales' FP32 bytes under each
 /// granularity, as torch's quantizer of each framework gives them: of the joined query, key and
@@ -63,8 +71,31 @@ type Line<F> = launch::Model<Size, F>;
 type Projection<In, Out> =
     furiosa_opt_models::models::decoder::Projection<form::ChannelScaled, In, Out>;
 
+/// The directory of Qwen3-0.6B's files that `include` matches, fetched into the hub cache once.
+fn snapshot(include: &[&str]) -> PathBuf {
+    let mut command = Command::new("uvx");
+    command.args(["--from", "huggingface-hub", "hf", "download"]);
+    command.args(["Qwen/Qwen3-0.6B", "--revision", REVISION, "--quiet"]);
+    for pattern in include {
+        command.args(["--include", pattern]);
+    }
+    let output = command
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("uvx fetches the test checkpoint");
+    assert!(output.status.success(), "the Qwen3-0.6B download failed");
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
 fn checkpoint() -> Checkpoint {
-    common::hub_checkpoint("Qwen/Qwen3-0.6B", REVISION, &["*.json", "*.safetensors"])
+    Checkpoint::new(snapshot(&["*.json", "*.safetensors"]), None).unwrap()
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn device() -> Device {
@@ -97,7 +128,7 @@ where
     W: core::borrow::Borrow<HbmTensor<f8e4m3, m![1], m![Out, In]>>,
     T: core::borrow::Borrow<HbmTensor<f32, m![1], m![Out, 1 # 8]>>,
 {
-    let runtime = common::runtime();
+    let runtime = runtime();
     let codes = runtime
         .block_on(
             projection
@@ -134,6 +165,36 @@ fn joined(parts: [&[u8]; 3]) -> Vec<u8> {
         .flatten()
         .copied()
         .collect()
+}
+
+/// One request a call: the token at `position` appended after the `position` cached ones.
+async fn request(device: &mut Device, token: i32, position: usize) -> Request {
+    let ids = HostBufferSlice::from(&token.to_le_bytes()[..])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    Request {
+        rows: vec![BLOCKS.to_vec()],
+        cached: position,
+        tokens: Rows::new(&ids, 0..1).unwrap(),
+        keep: Keep::Last,
+        adapter: None,
+        positions: None,
+        mask: None,
+        overrides: Vec::new(),
+    }
+}
+
+/// The I32 token of a one-row output, read back once its call completed.
+async fn token(device: &mut Device, tokens: decoder::HbmTensor) -> i32 {
+    let mut host = [0; 4];
+    tokens
+        .buffer
+        .to_host(&mut device.pdma)
+        .output(&mut host[..])
+        .await
+        .unwrap();
+    i32::from_le_bytes(host)
 }
 
 /// The projection `P` at `name` of layer 0, loaded alone from `quantized`; the names under it
@@ -209,30 +270,29 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = LoadOptions::new()
-            .quantization(quantization)
-            .load(&mut device, &checkpoint)
-            .unwrap()
-            .decoder()
-            .unwrap();
-        common::runtime().block_on(async {
+        let model = Decoder::new(
+            &checkpoint,
+            decoder::Options::new().quantization(quantization),
+        )
+        .unwrap();
+        let weights = model.load(&mut device, &checkpoint).unwrap();
+        runtime().block_on(async {
             let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
-                let request = common::request_from_i32(
-                    &mut device,
-                    &[input],
-                    vec![BLOCKS.to_vec()],
-                    position,
-                    Keep::Last,
-                )
-                .await;
+                let request = request(&mut device, input, position).await;
                 let tokens = model
-                    .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                    .forward(
+                        &mut device,
+                        &weights,
+                        &cache,
+                        std::slice::from_ref(&request),
+                        &[],
+                    )
                     .await
                     .unwrap();
-                selected = common::read_token(&mut device, tokens).await;
+                selected = token(&mut device, tokens).await;
                 if position + 1 >= QWEN.len() {
                     continued.push(selected);
                 }
@@ -248,22 +308,21 @@ fn continues_the_prompt_quantized_at_load() {
 #[test]
 fn selects_the_line_of_the_quantization_from_the_config() {
     let directory = tempfile::tempdir().unwrap();
-    let config = std::fs::read(
-        common::hub_snapshot("Qwen/Qwen3-0.6B", REVISION, &["config.json"]).join("config.json"),
-    )
-    .unwrap();
+    let config = std::fs::read(snapshot(&["config.json"]).join("config.json")).unwrap();
     let config: serde_json::Value = serde_json::from_slice(&config).unwrap();
     let declaring = |declared: serde_json::Value| {
         let mut config = config.clone();
         config["quantization_config"] = declared;
         Checkpoint::new(directory.path(), Some(config)).unwrap()
     };
-    let online = |quantization| LoadOptions::new().quantization(quantization);
-    let precision = |options: &LoadOptions, checkpoint: &Checkpoint| {
-        let selected = options.parse(checkpoint).unwrap();
+    let online = |quantization| decoder::Options::new().quantization(quantization);
+    let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
+        let selected = Decoder::new(checkpoint, options).unwrap();
         (selected.size(), selected.precision())
     };
-    let refusal = |options: &LoadOptions, checkpoint: &Checkpoint| match options.parse(checkpoint) {
+    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::new(
+        checkpoint, options,
+    ) {
         Err(LoadError::InvalidData { name, .. }) => name,
         other => panic!("{:?} is not `InvalidData`", other.map(drop)),
     };
@@ -272,7 +331,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         declaring(serde_json::Value::Null),
     ] {
         assert_eq!(
-            precision(&LoadOptions::new(), &stored),
+            precision(decoder::Options::new(), &stored),
             ("0.6B", Dtype::BF16)
         );
         assert_eq!(Line::<form::Affine>::scope(&stored).unwrap(), "");
@@ -283,18 +342,23 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             assert_eq!(Line::<form::ChannelScaled>::scope(&quantized).unwrap(), "");
         }
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-            let options = online(quantization);
-            assert_eq!(precision(&options, &stored), ("0.6B", Dtype::F8_E4M3));
+            assert_eq!(
+                precision(online(quantization), &stored),
+                ("0.6B", Dtype::F8_E4M3)
+            );
             for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
-                let other = options.clone().architecture(architecture).unwrap();
-                assert_eq!(refusal(&other, &stored), architecture);
+                let other = online(quantization).architecture(architecture).unwrap();
+                assert_eq!(refusal(other, &stored), architecture);
             }
         }
     }
     let blocks = declaring(serde_json::json!({
         "quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128],
     }));
-    assert_eq!(refusal(&LoadOptions::new(), &blocks), "Qwen3ForCausalLM");
-    let quantized = refusal(&online(Quantization::Fp8PerTensor), &blocks);
+    assert_eq!(
+        refusal(decoder::Options::new(), &blocks),
+        "Qwen3ForCausalLM"
+    );
+    let quantized = refusal(online(Quantization::Fp8PerTensor), &blocks);
     assert_eq!(quantized, "config.json:quantization_config");
 }

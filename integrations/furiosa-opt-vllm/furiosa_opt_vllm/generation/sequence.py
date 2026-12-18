@@ -63,7 +63,8 @@ def forward(
     scheduler: SchedulerOutput,
 ) -> ModelRunnerOutput | None:
     loaded = model.model
-    if loaded is None:
+    weights = model.weights
+    if weights is None:
         raise RuntimeError(RELEASED)
     output = loaded.output
     language = loaded if output == engine.decoder.Output.TOKENS else None
@@ -168,7 +169,12 @@ def forward(
                     raise NotImplementedError(
                         "sampling and scoring read scores the engine's calls do not return"
                     )
-                submissions = paged.forward(runner, loaded.forward_scheduled_batch, planned, feed)
+                submissions = paged.forward(
+                    runner,
+                    lambda **kwargs: loaded.forward_scheduled_batch(weights, **kwargs),
+                    planned,
+                    feed,
+                )
             case _:
                 assert_never(model)
         pooling = runner.vllm_config.model_config.pooler_config

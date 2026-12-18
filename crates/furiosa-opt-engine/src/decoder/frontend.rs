@@ -578,7 +578,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                chunks.iter().map(|chunk| chunk.input_rows.clone()).collect::<Vec<_>>(),
+                chunks
+                    .iter()
+                    .map(|chunk| chunk.input_rows.clone())
+                    .collect::<Vec<_>>(),
                 expected
             );
         }
