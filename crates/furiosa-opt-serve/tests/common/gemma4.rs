@@ -93,7 +93,13 @@ fn short_h264_mp4() -> Vec<u8> {
             let layer = encoded.layer(layer_index).expect("encoded layer exists");
             for nal_index in 0..layer.nal_count() {
                 let nal = layer.nal_unit(nal_index).expect("encoded NAL exists");
-                match nal[0] & 0x1f {
+                // OpenH264 emits Annex-B start codes; MP4 stores bare length-prefixed NALs.
+                let nal = nal
+                    .strip_prefix(&[0, 0, 0, 1])
+                    .or_else(|| nal.strip_prefix(&[0, 0, 1]))
+                    .unwrap_or(nal);
+                let header = *nal.first().expect("encoded NAL has a header");
+                match header & 0x1f {
                     7 => sps = Some(nal.to_vec()),
                     8 => pps = Some(nal.to_vec()),
                     _ => {

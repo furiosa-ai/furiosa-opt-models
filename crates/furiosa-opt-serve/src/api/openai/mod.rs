@@ -374,6 +374,7 @@ impl OpenAiSamplingOptions {
             include_stop_str_in_output: self.include_stop_str_in_output.unwrap_or(false),
             prompt_logprobs: self.prompt_logprobs,
         };
+        sampling.validate()?;
         Ok(sampling)
     }
 }

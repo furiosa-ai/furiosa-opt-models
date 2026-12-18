@@ -66,36 +66,7 @@ impl ScoringTaskProfile {
     /// Match declared result width to checkpoint metadata before loading model weights.
     pub fn validate_checkpoint(&self, checkpoint: &Checkpoint) -> Result<(), ServeError> {
         self.validate()?;
-        let config = checkpoint.config();
-        let token_count = config
-            .get("classifier_from_token")
-            .and_then(serde_json::Value::as_array)
-            .map(Vec::len);
-        let method = config.get("method").and_then(serde_json::Value::as_str);
-        let from_two_way = method == Some("from_2_way_softmax")
-            || (config
-                .get("is_original_qwen3_reranker")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true));
-        let width = token_count
-            .map(|count| if from_two_way && count == 2 { 1 } else { count })
-            .or_else(|| {
-                config
-                    .get("num_labels")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|count| usize::try_from(count).ok())
-            })
-            .or_else(|| {
-                config
-                    .get("id2label")
-                    .and_then(serde_json::Value::as_object)
-                    .map(|labels| labels.len())
-            })
-            .ok_or_else(|| {
-                ServeError::Unsupported(
-                    "score checkpoint does not declare its output label width".into(),
-                )
-            })?;
+        let width = checkpoint_score_width(checkpoint)?;
         let expected = match self {
             Self::Rerank { .. } => 1,
             Self::Classification { labels, .. } => labels.len(),
@@ -107,6 +78,46 @@ impl ScoringTaskProfile {
         }
         Ok(())
     }
+}
+
+/// Logical label width declared by a score checkpoint, excluding the compiled head's padding.
+pub(crate) fn checkpoint_score_width(checkpoint: &Checkpoint) -> Result<usize, ServeError> {
+    let config = checkpoint.config();
+    let token_count = config
+        .get("classifier_from_token")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len);
+    let method = config.get("method").and_then(serde_json::Value::as_str);
+    let from_two_way = method == Some("from_2_way_softmax")
+        || (config
+            .get("is_original_qwen3_reranker")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true));
+    let width = token_count
+        .map(|count| if from_two_way && count == 2 { 1 } else { count })
+        .or_else(|| {
+            config
+                .get("num_labels")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|count| usize::try_from(count).ok())
+        })
+        .or_else(|| {
+            config
+                .get("id2label")
+                .and_then(serde_json::Value::as_object)
+                .map(|labels| labels.len())
+        })
+        .ok_or_else(|| {
+            ServeError::Unsupported(
+                "score checkpoint does not declare its output label width".into(),
+            )
+        })?;
+    if width == 0 {
+        return Err(ServeError::Unsupported(
+            "score checkpoint declares no output labels".into(),
+        ));
+    }
+    Ok(width)
 }
 
 /// Build a stably ordered reranking response from one scalar score per candidate.

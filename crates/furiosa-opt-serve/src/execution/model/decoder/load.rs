@@ -68,10 +68,13 @@ impl DecoderLoadPlan {
         let config = config.get("text_config").unwrap_or(config);
         let output_width = match model.output() {
             decoder::Output::Tokens => Some(1),
-            decoder::Output::Hidden => config["hidden_size"].as_u64(),
-            decoder::Output::Scores => config["num_labels"].as_u64(),
-        }
-        .and_then(|width| usize::try_from(width).ok());
+            decoder::Output::Hidden => config["hidden_size"]
+                .as_u64()
+                .and_then(|width| usize::try_from(width).ok()),
+            decoder::Output::Scores => Some(crate::execution::scoring::checkpoint_score_width(
+                &self.checkpoint,
+            )?),
+        };
         let decoder = Box::new(LoadedDecoder {
             model,
             weights,

@@ -113,7 +113,7 @@ pub(super) async fn read_output(
             let transfer_result =
                 crate::execution::model::readback::read_f32_values(output, device, 0).await;
             record_output_transfer(profile, &transfer_result, transfer_started);
-            let values = transfer_result
+            let mut values = transfer_result
                 .map_err(|error| ServeError::Device(format!("read decoder output: {error}")))?;
             let expected_values = plan
                 .expected_output_rows
@@ -124,6 +124,29 @@ pub(super) async fn read_output(
                     "decoder returned {} values; expected {expected_values}",
                     values.len()
                 )));
+            }
+            if output_kind == DecoderOutput::Scores {
+                let logical_width = profile
+                    .output_width()
+                    .filter(|width| *width > 0)
+                    .ok_or_else(|| {
+                        ServeError::Device("score decoder has no logical label width".into())
+                    })?;
+                let physical_width = shape[1];
+                if logical_width > physical_width {
+                    return Err(ServeError::Device(format!(
+                        "score decoder returns {physical_width} columns for {logical_width} labels"
+                    )));
+                }
+                if logical_width != physical_width {
+                    // The engine's classifier root returns its compiled Columns capacity.
+                    // Each row begins with the checkpoint's logical labels, followed by padding.
+                    values = values
+                        .chunks_exact(physical_width)
+                        .flat_map(|row| row[..logical_width].iter().copied())
+                        .collect();
+                    shape[1] = logical_width;
+                }
             }
             Ok(DecoderRows {
                 output: output_kind,

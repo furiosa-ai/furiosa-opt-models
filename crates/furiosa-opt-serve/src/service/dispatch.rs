@@ -607,7 +607,9 @@ async fn merge_choice_streams(
     let request_count = requests.len();
     for (request_index, request) in requests.into_iter().enumerate() {
         let engine = engine.clone();
-        let cancel = cancel.clone();
+        // A completed stream drops its cancellation guard. Isolate that from siblings,
+        // while cancellation of the parent request still reaches every choice.
+        let cancel = cancel.child_token();
         let events = events.clone();
         let started = started.clone();
         let submit_slots = submit_slots.clone();
