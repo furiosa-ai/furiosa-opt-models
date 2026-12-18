@@ -9,7 +9,7 @@ use openh264::{
 
 use crate::ServeError;
 use crate::config::InputLimits;
-use crate::types::MediaInput;
+use crate::request::MediaInput;
 
 /// Decode one bounded H.264 MP4 and stream presentation-ordered RGB frames to the processor.
 pub(super) fn decode_h264_mp4(

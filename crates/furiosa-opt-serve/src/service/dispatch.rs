@@ -23,15 +23,15 @@ use crate::{
     error::ServeError,
     lifecycle::join_shutdowns,
     media::MediaUrlFetcher,
-    scheduling::admission::{
-        preflight_classification, preflight_embedding, preflight_encode, preflight_generation,
-        preflight_rerank, preflight_video_generation,
-    },
-    types::{
+    request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
         EncodeInput, EncodeResponse, GenerateInput, GenerationEvent, RequestMetadata, RerankInput,
         RerankResponse, ServiceRequest, ServiceResponse, VideoGenerationInput,
         VideoGenerationResponse,
+    },
+    scheduling::admission::{
+        preflight_classification, preflight_embedding, preflight_encode, preflight_generation,
+        preflight_rerank, preflight_video_generation,
     },
 };
 
@@ -678,7 +678,6 @@ async fn merge_choice_streams(
                         }
                         let event_choice = match &mut event {
                             GenerationEvent::Delta { choice, .. }
-                            | GenerationEvent::PromptLogprobs { choice, .. }
                             | GenerationEvent::MediaDelta { choice, .. } => {
                                 let event_choice = *choice;
                                 *choice = output_choice;
@@ -817,7 +816,7 @@ async fn merge_choice_streams(
 fn build_choice_requests(
     model: &str,
     input: GenerateInput,
-    metadata: crate::types::RequestMetadata,
+    metadata: crate::request::RequestMetadata,
     choices: usize,
 ) -> Result<Vec<ServiceRequest<GenerateInput>>, ServeError> {
     (0..choices)
@@ -831,13 +830,13 @@ fn build_choice_requests(
 #[cfg(test)]
 mod choice_fanout_tests {
     use super::*;
-    use crate::types::{Prompt, SamplingConfig};
+    use crate::request::{Prompt, SamplingConfig};
 
     #[test]
     fn choice_requests_keep_parent_id_and_assign_stable_distinct_indices() {
         let request_id = RequestId::new();
         let expected_id = request_id.as_str().to_owned();
-        let metadata = crate::types::RequestMetadata::default().with_id(request_id);
+        let metadata = crate::request::RequestMetadata::default().with_id(request_id);
         let input = GenerateInput::new(
             Prompt::Text("one shared prompt".into()),
             4,

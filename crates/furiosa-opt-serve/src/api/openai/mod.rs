@@ -17,11 +17,11 @@ use crate::{
     RequestId,
     config::ChatToolParser,
     error::ServeError,
-    service::ServeEngine,
-    types::{
+    request::{
         ChatToolDefinition, FinishReason, GenerateInput, GenerationConstraint, ImageDetail,
         RequestMetadata, SamplingConfig, SamplingOptions, ServiceRequest,
     },
+    service::ServeEngine,
 };
 
 const VLLM_COMPLETION_DEFAULT_MAX_TOKENS: usize = 16;
@@ -339,9 +339,7 @@ struct OpenAiSamplingOptions {
 }
 
 impl OpenAiSamplingOptions {
-    fn into_engine_config(self, logprobs: Option<usize>) -> Result<SamplingConfig, ServeError> {
-        // vLLM v0.31.0 defaults to temperature=1, top_p=1, no top-k/min-p filter, and zero penalties.
-        // Its signed int64 seed keeps the same two's-complement bits in the engine's u64 RNG.
+    fn into_engine_config(self) -> Result<SamplingConfig, ServeError> {
         let mut logit_bias = HashMap::new();
         for (token, bias) in self.logit_bias.unwrap_or_default() {
             let token = token.parse::<u32>().map_err(|_| {
@@ -358,7 +356,7 @@ impl OpenAiSamplingOptions {
             sampler: SamplingOptions {
                 seed: self.seed.map(|seed| seed as u64),
                 min_tokens: self.min_tokens.unwrap_or(0),
-                temperature: self.temperature.unwrap_or(1.0),
+                temperature: self.temperature.unwrap_or(0.0),
                 top_p: self.top_p.unwrap_or(1.0),
                 top_k: self.top_k.filter(|top_k| *top_k > 0),
                 min_p: self.min_p.filter(|min_p| *min_p > 0.0),
@@ -368,7 +366,7 @@ impl OpenAiSamplingOptions {
                 frequency_penalty: self.frequency_penalty.unwrap_or(0.0),
                 logit_bias,
                 allowed_token_ids: self.allowed_token_ids,
-                logprobs,
+                logprobs: None,
             },
             stop,
             include_stop_str_in_output: self.include_stop_str_in_output.unwrap_or(false),
@@ -407,9 +405,7 @@ struct ChatCompletion {
 struct ChatCompletionChoice {
     index: usize,
     message: AssistantMessage,
-    logprobs: Option<ChatCompletionLogprobs>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_logprobs: Option<Vec<Option<TokenLogprob>>>,
+    logprobs: Option<()>,
     finish_reason: &'static str,
 }
 
@@ -419,19 +415,6 @@ struct AssistantMessage {
     content: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<AssistantToolCall>,
-}
-
-#[derive(Serialize)]
-struct ChatCompletionLogprobs {
-    content: Vec<TokenLogprob>,
-}
-
-#[derive(Serialize)]
-struct TokenLogprob {
-    token: String,
-    logprob: f32,
-    bytes: Vec<u8>,
-    top_logprobs: Vec<Value>,
 }
 
 #[derive(Serialize)]
@@ -455,18 +438,8 @@ struct TextCompletion {
 struct TextCompletionChoice {
     index: usize,
     text: String,
-    logprobs: Option<TextCompletionLogprobs>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_logprobs: Option<Vec<Option<TokenLogprob>>>,
+    logprobs: Option<()>,
     finish_reason: &'static str,
-}
-
-#[derive(Clone, Serialize)]
-struct TextCompletionLogprobs {
-    text_offset: Vec<usize>,
-    token_logprobs: Vec<Option<f32>>,
-    tokens: Vec<String>,
-    top_logprobs: Vec<HashMap<String, f32>>,
 }
 
 fn chat_id(id: &RequestId) -> String {
@@ -506,8 +479,8 @@ mod wire_conformance_fixtures {
     use super::*;
     use crate::RequestId;
     use crate::{
+        request::{AudioInputTask, ContentPart, GenerationEvent, MediaInput, Prompt},
         service::GenerationStream,
-        types::{AudioInputTask, ContentPart, GenerationEvent, MediaInput, Prompt},
     };
     use axum::http::header;
     use serde_json::Value;
@@ -681,12 +654,7 @@ mod wire_conformance_fixtures {
             allowed_token_ids: request.allowed_token_ids,
             prompt_logprobs: request.prompt_logprobs,
         }
-        .into_engine_config(
-            request
-                .logprobs
-                .unwrap_or(false)
-                .then_some(request.top_logprobs.unwrap_or(0) as usize),
-        );
+        .into_engine_config();
         assert!(matches!(result, Err(ServeError::Unsupported(_))));
     }
 
@@ -733,11 +701,7 @@ mod wire_conformance_fixtures {
             allowed_token_ids: request.allowed_token_ids,
             prompt_logprobs: request.prompt_logprobs,
         }
-        .into_engine_config(
-            request
-                .logprobs
-                .map(|logprobs| usize::try_from(logprobs).unwrap()),
-        );
+        .into_engine_config();
         assert!(matches!(result, Err(ServeError::Unsupported(_))));
     }
 
@@ -759,7 +723,6 @@ mod wire_conformance_fixtures {
                 choice: 0,
                 token_ids: vec![17],
                 text: "Hello".into(),
-                sample: None,
             }),
             Ok(GenerationEvent::Finished {
                 choice: 0,
@@ -772,7 +735,7 @@ mod wire_conformance_fixtures {
             }),
         ];
         let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
-        let response = collect_response(stream, "fixture-model".into(), 1, false, false, 1, None)
+        let response = collect_response(stream, "fixture-model".into(), 1, 1, None)
             .await
             .unwrap();
         let mut actual = serde_json::to_value(response).unwrap();
@@ -792,7 +755,6 @@ mod wire_conformance_fixtures {
                 choice: 0,
                 token_ids: vec![17],
                 text: "Hello".into(),
-                sample: None,
             }),
             Ok(GenerationEvent::Finished {
                 choice: 0,
@@ -808,7 +770,7 @@ mod wire_conformance_fixtures {
         let response = stream_response(
             stream,
             CancellationToken::new(),
-            ChatCompletionStream::new("fixture-model".into(), 1, false, false, 1, None, None),
+            ChatCompletionStream::new("fixture-model".into(), 1, 1, None, None),
             true,
             1,
         );
@@ -856,13 +818,11 @@ mod wire_conformance_fixtures {
                 choice: 0,
                 token_ids: vec![17],
                 text: "Hello".into(),
-                sample: None,
             }),
             Ok(GenerationEvent::Delta {
                 choice: 1,
                 token_ids: vec![18],
                 text: "Hi".into(),
-                sample: None,
             }),
             Ok(GenerationEvent::Finished {
                 choice: 0,
@@ -879,7 +839,7 @@ mod wire_conformance_fixtures {
             }),
         ];
         let stream: GenerationStream = Box::pin(futures_util::stream::iter(events));
-        let response = collect_text_completion(stream, "fixture-model".into(), 1, false, false, 2)
+        let response = collect_text_completion(stream, "fixture-model".into(), 1, 2)
             .await
             .unwrap();
         let mut actual = serde_json::to_value(response).unwrap();
@@ -899,13 +859,11 @@ mod wire_conformance_fixtures {
                 choice: 0,
                 token_ids: vec![17],
                 text: "Hello".into(),
-                sample: None,
             }),
             Ok(GenerationEvent::Delta {
                 choice: 1,
                 token_ids: vec![18],
                 text: "Hi".into(),
-                sample: None,
             }),
             Ok(GenerationEvent::Finished {
                 choice: 0,
@@ -925,7 +883,7 @@ mod wire_conformance_fixtures {
         let response = stream_response(
             stream,
             CancellationToken::new(),
-            TextCompletionStream::new("fixture-model".into(), 1, false, false, 1, vec![None]),
+            TextCompletionStream::new("fixture-model".into(), 1, 1, vec![None]),
             true,
             2,
         );

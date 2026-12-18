@@ -9,18 +9,15 @@ extern crate self as furiosa_opt_serve;
 mod api;
 mod catalog;
 mod config;
-mod engine_adapter;
 mod error;
 mod execution;
 mod lifecycle;
 mod media;
 mod placement;
-mod sampling;
+mod request;
 mod scheduling;
 mod service;
 mod topology;
-mod types;
-mod video;
 
 pub use catalog::{
     CapabilityError, EngineImplementationInfo, EngineRegistryInfo, ModelManifest, SamplerFeature,
@@ -32,7 +29,17 @@ pub use config::{
 };
 pub use error::{Result, ServeError};
 pub use execution::EngineModelInfo;
-pub use sampling::RequestId;
+pub use request::RequestId;
+pub use request::{
+    AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatMessage,
+    ChatToolCall, ChatToolDefinition, ClassificationActivation, ClassificationInput,
+    ClassificationResponse, ClassificationResult, ContentPart, EmbeddingInput, EmbeddingResponse,
+    EncodeInput, EncodeItem, EncodeResponse, EncodedMedia, FinishReason, GenerateInput,
+    GenerationEvent, LabelScore, MediaInput, Modality, ModelAlias, Prompt, RequestContext,
+    RequestMetadata, RerankInput, RerankPairTemplate, RerankResponse, RerankResult, SamplingConfig,
+    SamplingOptions, ScoringTaskProfile, ServiceRequest, ServiceResponse, VideoFrame,
+    VideoGenerationInput, VideoGenerationResponse,
+};
 pub use scheduling::scheduler::{DecodeProfile, SchedulerConfig};
 pub use service::{
     BenchmarkCacheTier, BenchmarkEngineTimings, BenchmarkMetricSummary, BenchmarkMetricsScope,
@@ -42,13 +49,3 @@ pub use service::{
     ServeEngineBuilder, TopologyInfo,
 };
 pub use topology::ModelTopology;
-pub use types::{
-    AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition, ChatMessage,
-    ChatToolCall, ChatToolDefinition, ClassificationActivation, ClassificationInput,
-    ClassificationResponse, ClassificationResult, ContentPart, DecodedSample, EmbeddingInput,
-    EmbeddingResponse, EncodeInput, EncodeItem, EncodeResponse, EncodedMedia, FinishReason,
-    GenerateInput, GenerationEvent, LabelScore, MediaInput, Modality, ModelAlias, Prompt,
-    RequestContext, RequestMetadata, RerankInput, RerankPairTemplate, RerankResponse, RerankResult,
-    SamplingConfig, SamplingOptions, ScoringTaskProfile, ServiceRequest, ServiceResponse,
-    VideoFrame, VideoGenerationInput, VideoGenerationResponse,
-};

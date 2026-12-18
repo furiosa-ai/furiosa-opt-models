@@ -1,7 +1,7 @@
-use crate::engine_adapter::LoadOptions;
 use crate::topology::ModelTopology;
 use crate::{ServeError, execution::CheckpointSnapshot};
 use furiosa_opt_engine::Checkpoint;
+use furiosa_opt_engine::decoder;
 use furiosa_opt_std::prelude::Device;
 use std::num::NonZeroUsize;
 
@@ -192,10 +192,10 @@ impl DecoderGroupLoadPlan {
         let mut required_cache_bytes = 0usize;
         for stage in &loaded_stages {
             let model = &stage.model;
-            let limits = model.limits();
+            let limits = model.model.limits();
             let stage_bytes = DecoderInstance::required_cache_bytes(
                 &limits,
-                model.chips(),
+                model.model.chips(),
                 self.cache_budget.blocks.get(),
             )?;
             required_cache_bytes = required_cache_bytes
@@ -213,12 +213,12 @@ impl DecoderGroupLoadPlan {
             .iter()
             .map(|stage| {
                 let model = &stage.model;
-                let limits = model.limits();
+                let limits = model.model.limits();
                 super::super::batch::DecoderProfile::new(
                     limits.window,
                     limits.rows,
-                    model.output().into(),
-                    model.output_width(),
+                    model.model.output().into(),
+                    model.output_width,
                     None,
                     None,
                 )
@@ -276,10 +276,10 @@ fn decoder_options(
     tensor_parallel: usize,
     pipeline_parallel: usize,
     output: Option<DecoderOutput>,
-) -> Result<LoadOptions, ServeError> {
+) -> Result<decoder::Options, ServeError> {
     let topology = ModelTopology::new(tensor_parallel, pipeline_parallel)
         .map_err(|error| ServeError::Config(error.to_string()))?;
-    let options = LoadOptions::new().chips(topology.chips())?;
+    let options = decoder::Options::default().chips(topology.chips())?;
     Ok(match output {
         Some(output) => options.output(output.into()),
         None => options,

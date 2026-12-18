@@ -16,7 +16,8 @@ use furiosa_opt_std::prelude::Placement;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::{artifact, h3::H3DenoiseSchedule};
+use super::artifact;
+use super::schedule::H3DenoiseSchedule;
 use crate::{
     ServeError,
     catalog::{TaskCapabilities, TaskCapabilitySpec, TaskKind},
@@ -27,9 +28,9 @@ use crate::{
         check_lifecycle, join_shutdowns, shutdown_workers, wait_with_lifecycle, worker_runtime,
     },
     media::processor::Processor,
+    request::{Modality, RequestContext, VideoGenerationInput, VideoGenerationResponse},
     scheduling::router::{round_robin_healthy, workers_ready},
     service::VideoGenerationExecutor,
-    types::{Modality, RequestContext, VideoGenerationInput, VideoGenerationResponse},
 };
 
 const PIPELINE_QUEUE_CAP: usize = 1;

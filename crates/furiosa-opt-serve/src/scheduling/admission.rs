@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::types::{
+use crate::request::{
     ChatConversationMessage, ChatMessage, ClassificationInput, ContentPart, EmbeddingInput,
     EncodeInput, EncodeItem, GenerateInput, MediaInput, Prompt, RerankInput, VideoGenerationInput,
 };
@@ -139,7 +139,7 @@ fn preflight_chat_message(
     content: &[ContentPart],
     name: Option<&str>,
     tool_call_id: Option<&str>,
-    tool_calls: &[crate::types::ChatToolCall],
+    tool_calls: &[crate::request::ChatToolCall],
     limits: &InputLimits,
     usage: &mut InputUsage,
 ) -> Result<(), ServeError> {

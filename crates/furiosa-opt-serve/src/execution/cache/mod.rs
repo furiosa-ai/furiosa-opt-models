@@ -13,7 +13,7 @@ use pool::{BlockPool, PageRef, PoolId};
 use prefix::{PrefixHit, PrefixIndex};
 
 use crate::ServeError;
-use crate::types::MediaDigest;
+use crate::request::MediaDigest;
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEQUENCE_LEASE_ID: AtomicU64 = AtomicU64::new(1);
@@ -681,7 +681,7 @@ impl Drop for PagedCacheInner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ContentPart, MediaInput, Prompt};
+    use crate::request::{ContentPart, MediaInput, Prompt};
 
     fn media_namespace(bytes: &[u8]) -> CacheNamespace {
         let prompt = Prompt::Media(vec![ContentPart::Image(MediaInput {

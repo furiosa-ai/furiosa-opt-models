@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as Sha2Digest, Sha256};
 
-use crate::sampling::{RequestId, SampleResult, SamplingOptions};
+use crate::request::{RequestId, SamplingOptions};
 
 use crate::error::ServeError;
 
@@ -725,7 +725,7 @@ impl GenerateInput {
     }
 }
 
-/// Per-sequence sampling and stopping controls; frontends own choice fan-out.
+/// Parsed greedy-generation options and stopping controls; the service owns choice fan-out.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SamplingConfig {
@@ -773,50 +773,6 @@ pub enum FinishReason {
     ToolCalls,
 }
 
-/// Raw model score for one token in the input prompt.
-#[derive(Clone, Debug, Serialize)]
-pub struct PromptLogprobEntry {
-    /// Prompt token position, including any prefix whose score is unavailable from KV cache.
-    pub token_index: usize,
-    /// Decoded prompt token text.
-    pub token: String,
-    /// Raw chosen-token logprob and requested top alternatives.
-    pub sample: DecodedSample,
-}
-
-/// Engine scores plus tokenizer-decoded alternatives used by `furiosa-opt-serve` OpenAI responses.
-#[derive(Clone, Debug, Serialize)]
-pub struct DecodedSample {
-    #[serde(flatten)]
-    result: SampleResult,
-    #[serde(skip)]
-    decoded_top_tokens: Vec<String>,
-}
-
-impl DecodedSample {
-    pub(crate) fn new(result: SampleResult, decoded_top_tokens: Vec<String>) -> Self {
-        debug_assert_eq!(result.top_logprobs.len(), decoded_top_tokens.len());
-        Self {
-            result,
-            decoded_top_tokens,
-        }
-    }
-
-    /// Numeric engine scores associated with the tokenizer-decoded alternatives.
-    pub fn result(&self) -> &SampleResult {
-        &self.result
-    }
-
-    /// Tokenizer-decoded top alternatives associated with the engine scores.
-    pub fn decoded_top_logprobs(&self) -> impl Iterator<Item = (&str, f32)> + '_ {
-        self.result
-            .top_logprobs
-            .iter()
-            .zip(&self.decoded_top_tokens)
-            .map(|((_, logprob), token)| (token.as_str(), *logprob))
-    }
-}
-
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum GenerationEvent {
@@ -827,14 +783,8 @@ pub enum GenerationEvent {
         choice: usize,
         token_ids: Vec<u32>,
         text: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sample: Option<DecodedSample>,
     },
-    PromptLogprobs {
-        choice: usize,
-        prompt_tokens: usize,
-        entries: Vec<PromptLogprobEntry>,
-    },
+
     MediaDelta {
         choice: usize,
         modality: Modality,

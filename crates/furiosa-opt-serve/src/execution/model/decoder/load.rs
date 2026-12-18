@@ -1,6 +1,5 @@
 use super::super::batch::{DecoderOutput, DecoderProfile};
 use super::super::group::CacheBudget;
-use crate::engine_adapter::LoadOptions;
 use crate::{
     ServeError,
     execution::CheckpointSnapshot,
@@ -11,10 +10,17 @@ use furiosa_opt_engine::{Checkpoint, Submission};
 use furiosa_opt_std::prelude::Device;
 use std::io;
 
+/// Executable and weights loaded together for one serving group.
+pub(crate) struct LoadedDecoder {
+    pub(crate) model: furiosa_opt_engine::Decoder,
+    pub(crate) weights: furiosa_opt_engine::Weights,
+    pub(crate) output_width: Option<usize>,
+}
+
 /// One decoder registry selection resolved from a checkpoint before device construction.
 pub struct DecoderLoadPlan {
     checkpoint: Checkpoint,
-    options: LoadOptions,
+    options: decoder::Options,
     output: DecoderOutput,
 }
 
@@ -22,16 +28,11 @@ impl DecoderLoadPlan {
     /// Resolve one decoder implementation, output, topology, and checkpoint compatibility.
     pub fn resolve(
         snapshot: &CheckpointSnapshot,
-        options: LoadOptions,
+        options: decoder::Options,
     ) -> Result<Self, ServeError> {
         let checkpoint = snapshot.open()?;
-        let config = options.parse(&checkpoint)?;
-        if config.is_pipeline() || config.output().is_none() {
-            return Err(ServeError::Unsupported(
-                "selected implementation is not a decoder".into(),
-            ));
-        }
-        let output = config.output().expect("decoder checked above").into();
+        let config = furiosa_opt_engine::Decoder::new(&checkpoint, options.clone())?;
+        let output = config.output().into();
         Ok(Self {
             checkpoint,
             options,
@@ -60,15 +61,23 @@ impl DecoderLoadPlan {
     pub(crate) fn load_served(
         &self,
         device: &mut Device,
-    ) -> Result<Box<crate::engine_adapter::Decoder>, ServeError> {
-        let decoder = self
-            .options
-            .load(device, &self.checkpoint)?
-            .decoder()
-            .ok_or_else(|| {
-                ServeError::Internal("resolved decoder implementation loaded a non-decoder".into())
-            })?;
-        if DecoderOutput::from(decoder.output()) != self.output {
+    ) -> Result<Box<LoadedDecoder>, ServeError> {
+        let model = furiosa_opt_engine::Decoder::new(&self.checkpoint, self.options.clone())?;
+        let weights = model.load(device, &self.checkpoint)?;
+        let config = self.checkpoint.config();
+        let config = config.get("text_config").unwrap_or(config);
+        let output_width = match model.output() {
+            decoder::Output::Tokens => Some(1),
+            decoder::Output::Hidden => config["hidden_size"].as_u64(),
+            decoder::Output::Scores => config["num_labels"].as_u64(),
+        }
+        .and_then(|width| usize::try_from(width).ok());
+        let decoder = Box::new(LoadedDecoder {
+            model,
+            weights,
+            output_width,
+        });
+        if DecoderOutput::from(decoder.model.output()) != self.output {
             return Err(ServeError::Unsupported(
                 "registered class output differs from the loaded decoder".into(),
             ));
@@ -79,7 +88,7 @@ impl DecoderLoadPlan {
 
 /// A loaded decoder plus its physical HBM KV cache; it owns no queue or scheduling policy.
 pub struct DecoderInstance {
-    decoder: Box<crate::engine_adapter::Decoder>,
+    decoder: Box<LoadedDecoder>,
     cache: decoder::Cache,
     limits: decoder::Limits,
     pub(super) profile: DecoderProfile,
@@ -93,17 +102,17 @@ impl DecoderInstance {
     /// Attach engine-owned cache storage to a type-erased decoder implementation.
     pub(crate) fn from_decoder(
         device: &Device,
-        decoder: Box<crate::engine_adapter::Decoder>,
+        decoder: Box<LoadedDecoder>,
         budget: CacheBudget,
     ) -> Result<Self, ServeError> {
-        let required_chips = decoder.chips();
+        let required_chips = decoder.model.chips();
         let actual_chips = usize::from(device.topology().chips);
         if required_chips == 0 || required_chips != actual_chips {
             return Err(ServeError::Config(format!(
                 "decoder requires {required_chips} chips; device has {actual_chips}"
             )));
         }
-        let limits = decoder.limits();
+        let limits = decoder.model.limits();
         let required = Self::required_cache_bytes(&limits, required_chips, budget.blocks.get())?;
         if required > budget.max_bytes.get() {
             return Err(ServeError::Config(format!(
@@ -116,8 +125,8 @@ impl DecoderInstance {
         let profile = DecoderProfile::new(
             limits.window,
             limits.rows,
-            decoder.output().into(),
-            decoder.output_width(),
+            decoder.model.output().into(),
+            decoder.output_width,
             None,
             None,
         );
@@ -313,7 +322,14 @@ impl DecoderInstance {
         match input {
             crate::execution::model::decoder::StageInput::Tokens => {
                 self.decoder
-                    .forward_tracked(device, &self.cache, requests, adapters)
+                    .model
+                    .forward_tracked(
+                        device,
+                        &self.decoder.weights,
+                        &self.cache,
+                        requests,
+                        adapters,
+                    )
                     .await
             }
             crate::execution::model::decoder::StageInput::Activations(_) => Err(io::Error::new(

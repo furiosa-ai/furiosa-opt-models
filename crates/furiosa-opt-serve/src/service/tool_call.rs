@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::{
     error::ServeError,
-    types::{ChatToolDefinition, JsonSchemaConstraint},
+    request::{ChatToolDefinition, JsonSchemaConstraint},
 };
 
 /// Model-output parser declared by a chat-serving profile.

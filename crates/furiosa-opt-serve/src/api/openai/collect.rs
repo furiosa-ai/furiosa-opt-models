@@ -2,18 +2,12 @@
 
 use futures_util::StreamExt;
 
-use crate::{
-    RequestId,
-    error::ServeError,
-    service::GenerationStream,
-    types::{DecodedSample, GenerationEvent},
-};
+use crate::{RequestId, error::ServeError, request::GenerationEvent, service::GenerationStream};
 
 use super::{
-    AssistantMessage, ChatCompletion, ChatCompletionChoice, ChatCompletionLogprobs,
-    CompletionUsage, TextCompletion, TextCompletionChoice, TextCompletionLogprobs,
-    ToolResponseContext, chat_id, completion_id, finish_reason_name, input::parse_tool_output,
-    stream::token_logprob,
+    AssistantMessage, ChatCompletion, ChatCompletionChoice, CompletionUsage, TextCompletion,
+    TextCompletionChoice, ToolResponseContext, chat_id, completion_id, finish_reason_name,
+    input::parse_tool_output,
 };
 
 struct CollectedGeneration {
@@ -25,16 +19,12 @@ struct CollectedGeneration {
 struct CollectedChoice {
     index: usize,
     text: String,
-    samples: Vec<(String, DecodedSample)>,
-    prompt_logprobs: Option<Vec<Option<(String, DecodedSample)>>>,
     finish_reason: &'static str,
 }
 
 #[derive(Default)]
 struct ChoiceAccumulator {
     text: String,
-    samples: Vec<(String, DecodedSample)>,
-    prompt_logprobs: Option<Vec<Option<(String, DecodedSample)>>>,
     finish_reason: Option<&'static str>,
 }
 
@@ -42,36 +32,15 @@ pub(super) async fn collect_response(
     stream: GenerationStream,
     model: String,
     created: u64,
-    include_logprobs: bool,
-    include_prompt_logprobs: bool,
     choice_count: usize,
     tool_context: Option<&ToolResponseContext>,
 ) -> Result<ChatCompletion, ServeError> {
-    let generated = collect_generations(
-        stream,
-        include_logprobs,
-        include_prompt_logprobs,
-        choice_count,
-    )
-    .await?;
+    let generated = collect_generations(stream, choice_count).await?;
     let choices = generated
         .choices
         .into_iter()
         .map(|choice| {
             let tool_calls = parse_tool_output(&choice.text, tool_context)?;
-            let prompt_logprobs = choice.prompt_logprobs.map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|entry| entry.map(|(token, sample)| token_logprob(token, &sample)))
-                    .collect()
-            });
-            let logprobs = include_logprobs.then(|| ChatCompletionLogprobs {
-                content: choice
-                    .samples
-                    .into_iter()
-                    .map(|(text, sample)| token_logprob(text, &sample))
-                    .collect(),
-            });
             let (content, tool_calls, finish_reason) = match tool_calls {
                 Some(tool_calls) => (None, tool_calls, "tool_calls"),
                 None => (Some(choice.text), Vec::new(), choice.finish_reason),
@@ -83,8 +52,7 @@ pub(super) async fn collect_response(
                     content,
                     tool_calls,
                 },
-                logprobs,
-                prompt_logprobs,
+                logprobs: None,
                 finish_reason,
             })
         })
@@ -103,31 +71,16 @@ pub(super) async fn collect_text_completion(
     stream: GenerationStream,
     model: String,
     created: u64,
-    include_logprobs: bool,
-    include_prompt_logprobs: bool,
     choice_count: usize,
 ) -> Result<TextCompletion, ServeError> {
-    let generated = collect_generations(
-        stream,
-        include_logprobs,
-        include_prompt_logprobs,
-        choice_count,
-    )
-    .await?;
+    let generated = collect_generations(stream, choice_count).await?;
     let choices = generated
         .choices
         .into_iter()
         .map(|choice| TextCompletionChoice {
             index: choice.index,
             text: choice.text,
-            logprobs: include_logprobs
-                .then(|| TextCompletionLogprobs::from_samples(choice.samples)),
-            prompt_logprobs: choice.prompt_logprobs.map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|entry| entry.map(|(token, sample)| token_logprob(token, &sample)))
-                    .collect()
-            }),
+            logprobs: None,
             finish_reason: choice.finish_reason,
         })
         .collect();
@@ -143,8 +96,6 @@ pub(super) async fn collect_text_completion(
 
 async fn collect_generations(
     mut stream: GenerationStream,
-    include_logprobs: bool,
-    include_prompt_logprobs: bool,
     choice_count: usize,
 ) -> Result<CollectedGeneration, ServeError> {
     let mut id = RequestId::new();
@@ -166,7 +117,6 @@ async fn collect_generations(
             GenerationEvent::Delta {
                 choice: index,
                 text: delta,
-                sample,
                 ..
             } => {
                 if usage.is_some() {
@@ -182,14 +132,7 @@ async fn collect_generations(
                         "generation emitted choice {index} after it finished"
                     )));
                 }
-                if include_logprobs {
-                    let sample = sample.ok_or_else(|| {
-                        ServeError::Unsupported(
-                            "the selected executor does not return chosen-token logprobs".into(),
-                        )
-                    })?;
-                    choice.samples.push((delta.clone(), sample));
-                }
+
                 choice.text.push_str(&delta);
             }
             GenerationEvent::Usage {
@@ -210,50 +153,7 @@ async fn collect_generations(
                     ));
                 }
             }
-            GenerationEvent::PromptLogprobs {
-                choice: index,
-                prompt_tokens,
-                entries,
-            } => {
-                if usage.is_some() || !include_prompt_logprobs {
-                    return Err(ServeError::Internal(
-                        "generation emitted unrequested or out-of-order prompt logprobs".into(),
-                    ));
-                }
-                let choice = choices.get_mut(index).ok_or_else(|| {
-                    ServeError::Internal(format!(
-                        "generation returned prompt logprobs for unknown choice {index}"
-                    ))
-                })?;
-                if choice.finish_reason.is_some() {
-                    return Err(ServeError::Internal(format!(
-                        "generation emitted prompt logprobs for finished choice {index}"
-                    )));
-                }
-                let scores = choice
-                    .prompt_logprobs
-                    .get_or_insert_with(|| vec![None; prompt_tokens]);
-                if scores.len() != prompt_tokens {
-                    return Err(ServeError::Internal(format!(
-                        "choice {index} changed prompt length while returning prompt logprobs"
-                    )));
-                }
-                for entry in entries {
-                    let slot = scores.get_mut(entry.token_index).ok_or_else(|| {
-                        ServeError::Internal(format!(
-                            "choice {index} returned out-of-range prompt token index {}",
-                            entry.token_index
-                        ))
-                    })?;
-                    if slot.is_some() {
-                        return Err(ServeError::Internal(format!(
-                            "choice {index} returned duplicate prompt token index {}",
-                            entry.token_index
-                        )));
-                    }
-                    *slot = Some((entry.token, entry.sample));
-                }
-            }
+
             GenerationEvent::Finished {
                 choice: index,
                 reason,
@@ -266,11 +166,7 @@ async fn collect_generations(
                 let choice = choices.get_mut(index).ok_or_else(|| {
                     ServeError::Internal(format!("generation finished unknown choice {index}"))
                 })?;
-                if include_prompt_logprobs && choice.prompt_logprobs.is_none() {
-                    return Err(ServeError::Internal(format!(
-                        "choice {index} finished without prompt logprobs metadata"
-                    )));
-                }
+
                 if choice
                     .finish_reason
                     .replace(finish_reason_name(reason))
@@ -302,8 +198,6 @@ async fn collect_generations(
             Ok(CollectedChoice {
                 index,
                 text: choice.text,
-                samples: choice.samples,
-                prompt_logprobs: choice.prompt_logprobs,
                 finish_reason: choice.finish_reason.ok_or_else(|| {
                     ServeError::Internal(format!(
                         "generation stream ended before choice {index} finished"

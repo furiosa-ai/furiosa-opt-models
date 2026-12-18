@@ -9,7 +9,9 @@ use std::{
 use crate::{
     config::InputLimits,
     execution::CheckpointSnapshot,
-    types::{ChatMessage, ContentPart, GenerateInput, Prompt, RerankPairTemplate, SamplingConfig},
+    request::{
+        ChatMessage, ContentPart, GenerateInput, Prompt, RerankPairTemplate, SamplingConfig,
+    },
 };
 use serde::Deserialize;
 
@@ -285,7 +287,7 @@ fn qwen3_rerank_pair_matches_transformers() {
 
 #[test]
 fn gemma4_media_spans_preserve_modality_and_frame_order() {
-    use crate::types::Modality;
+    use crate::request::Modality;
 
     let processor = processor(
         gemma4::GEMMA4_REPOSITORY.to_owned(),

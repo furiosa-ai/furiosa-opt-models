@@ -1,6 +1,3 @@
-/// Maximum number of reported top logprobs per token.
-pub const MAX_LOGPROB_COUNT: usize = 20;
-
 use serde::{Deserialize, Serialize};
 
 /// Parsed sampling options; only greedy defaults are supported by this frontend.
@@ -65,13 +62,4 @@ impl SamplingOptions {
         }
         Ok(())
     }
-}
-
-/// Optional logprob metadata reserved by the response schema; greedy requests do not produce it.
-#[derive(Clone, Debug, Serialize)]
-pub struct SampleResult {
-    pub token_id: u32,
-    pub logprob: Option<f32>,
-    pub top_logprobs: Vec<(u32, f32)>,
-    pub raw_logprob: Option<f32>,
 }

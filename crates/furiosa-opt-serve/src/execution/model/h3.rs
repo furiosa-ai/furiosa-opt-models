@@ -1,14 +1,10 @@
-use crate::engine_adapter::LoadOptions;
 use crate::{ServeError, execution::CheckpointSnapshot};
-use furiosa_opt_engine::Submission;
-use furiosa_opt_engine::decoder;
 use furiosa_opt_engine::diffusion::minimax_h3;
-use furiosa_opt_std::prelude::{Device, HbmBuffer, Placement};
-use furiosa_opt_std::prelude::{HostBufferSlice, bf16};
+use furiosa_opt_std::prelude::bf16;
+use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
-use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -62,7 +58,7 @@ impl VideoPipelineBackend for H3PipelineBackend {
     ) -> PipelineFuture<'a, minimax_h3::HostOutput> {
         Box::pin(async move {
             let input = tokio::task::spawn_blocking(move || {
-                crate::video::layout::H3LatentLayout::text_to_video_audio(
+                crate::media::h3::layout::H3LatentLayout::text_to_video_audio(
                     prompt.to_vec(),
                     video.to_vec(),
                     audio.to_vec(),
@@ -87,7 +83,7 @@ impl VideoPipelineBackend for H3PipelineBackend {
         audio: &'a [f32],
     ) -> PipelineFuture<'a, (minimax_h3::Decoded<5>, minimax_h3::Decoded<3>)> {
         Box::pin(async move {
-            use crate::video::layout::H3LatentLayout;
+            use crate::media::h3::layout::H3LatentLayout;
 
             let video = H3LatentLayout::unpack_t2va_video_rows(video)?;
             let audio = H3LatentLayout::unpack_t2va_audio_rows(audio)?;
@@ -174,17 +170,7 @@ impl VideoPipelineLoadPlan {
             ));
         }
         let checkpoint = snapshot.open()?;
-        let config = LoadOptions::new().parse(&checkpoint)?;
-        if !config.is_pipeline()
-            || config.architecture() != minimax_h3::Pipeline::CLASS.name
-            || config.chips() != minimax_h3::Pipeline::CHIPS
-        {
-            return Err(ServeError::Unsupported(format!(
-                "checkpoint selects {} {}, not the registered MiniMax H3 video pipeline",
-                config.architecture(),
-                config.size()
-            )));
-        }
+        minimax_h3::Pipeline::check(&checkpoint)?;
         Ok(Self {
             snapshot: snapshot.clone(),
             chips: placement.chips,
@@ -202,7 +188,7 @@ impl VideoPipelineLoadPlan {
             let checkpoint = snapshot.open()?;
             use furiosa_opt_models::models::{Family, diffusion::minimax_h3::Config};
             let shifts = Config::parse(checkpoint.config())?.shifts().clone();
-            let prepared = LoadOptions::new().prepare_pipeline(&checkpoint, &placement)?;
+            let prepared = minimax_h3::Prepared::load(&checkpoint, &placement)?;
             Ok::<_, ServeError>((prepared, placement, shifts))
         })
         .await
@@ -218,78 +204,4 @@ impl VideoPipelineLoadPlan {
             backend: Arc::new(H3PipelineBackend { pipeline, shifts }),
         })
     }
-}
-
-/// Move one completed BF16 hidden-state tensor between one-chip PP stage devices.
-///
-/// The bounded host-staged path is fallback when runtime exposes no supported peer transfer.
-/// Passing the tracked submission makes this wait for producer completion before reading its
-/// output. A caller must poison its model group if this accepted stage or either DMA fails.
-pub async fn transfer_hidden_activation(
-    source_device: &mut Device,
-    destination_device: &mut Device,
-    submission: Submission<decoder::HbmTensor>,
-    max_bytes: NonZeroUsize,
-) -> io::Result<decoder::HbmTensor> {
-    let Submission { output, completion } = submission;
-    completion.ended().await.map_err(io::Error::other)?;
-
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-    if source_device.topology().chips != 1 || destination_device.topology().chips != 1 {
-        return Err(invalid(
-            "host-staged pipeline activation transfer requires one-chip stage devices",
-        ));
-    }
-    if output.dtype != furiosa_opt_models::tensor::memory::dtype::<bf16>()? {
-        return Err(invalid("pipeline activation output must use BF16"));
-    }
-    if output.shape.len() != 2 || output.shape.contains(&0) {
-        return Err(invalid(
-            "pipeline activation output must have non-empty [rows, hidden] shape",
-        ));
-    }
-    let bytes = output
-        .shape
-        .iter()
-        .try_fold(size_of::<bf16>(), |bytes, dimension| {
-            bytes.checked_mul(*dimension)
-        })
-        .ok_or_else(|| invalid("pipeline activation size overflows"))?;
-    if bytes > max_bytes.get() {
-        return Err(io::Error::new(
-            io::ErrorKind::OutOfMemory,
-            format!(
-                "pipeline activation needs {bytes} bytes; transfer limit is {}",
-                max_bytes.get()
-            ),
-        ));
-    }
-    if output.buffer.size() != bytes {
-        return Err(invalid(
-            "pipeline activation shape does not match its HBM buffer",
-        ));
-    }
-
-    let mut host = vec![0; bytes];
-    output
-        .buffer
-        .slice(0, ..)
-        .map_err(io::Error::other)?
-        .to_host(&mut source_device.pdma)
-        .output(&mut host[..])
-        .await
-        .map_err(io::Error::other)?;
-
-    let mut buffer = HbmBuffer::alloc(destination_device, bytes).map_err(io::Error::other)?;
-    let destination = buffer.slice_mut(.., ..).map_err(io::Error::other)?;
-    destination_device
-        .pdma
-        .to_hbm([(HostBufferSlice::from(&host[..]), destination)])
-        .await
-        .map_err(io::Error::other)?;
-    Ok(decoder::HbmTensor {
-        buffer,
-        shape: output.shape,
-        dtype: output.dtype,
-    })
 }

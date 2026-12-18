@@ -9,11 +9,11 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::ModelConfig,
     error::ServeError,
-    service::{ServeEngine, TopologyInfo},
-    types::{
+    request::{
         FinishReason, GenerateInput, GenerationEvent, ModelAlias, Prompt, SamplingConfig,
         SamplingOptions, ServiceRequest,
     },
+    service::{ServeEngine, TopologyInfo},
 };
 
 /// One validated text-generation workload for a configured model alias.
@@ -589,7 +589,6 @@ async fn run_request(
             GenerationEvent::Finished { reason, .. } => finish_reason = Some(reason),
             GenerationEvent::Delta { .. }
             | GenerationEvent::Started { .. }
-            | GenerationEvent::PromptLogprobs { .. }
             | GenerationEvent::MediaDelta { .. } => {}
         }
     }

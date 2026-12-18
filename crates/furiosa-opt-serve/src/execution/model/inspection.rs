@@ -2,7 +2,6 @@
 
 use serde::Serialize;
 
-use crate::engine_adapter::{Config, LoadOptions};
 use crate::topology::ModelTopology;
 use crate::{
     catalog::TaskKind,
@@ -57,130 +56,122 @@ fn inspect_checkpoint_snapshot(
     placement: crate::placement::ModelPlacement,
 ) -> Result<(EngineModelInfo, Option<Processor>), ServeError> {
     let checkpoint = checkpoint_snapshot.open()?;
-    let parse_decoder = || {
-        let options = decoder_load_options(model, placement.decoder_topology()?)?;
-        parse_config(model, &checkpoint, &options, "decoder")
-    };
-    let parse_encoder = || {
-        let options = media_encoder_load_options(placement.decoder_topology()?)?;
-        parse_config(model, &checkpoint, &options, "media encoder")
-    };
-    let parse_pipeline = || {
-        let chips = placement.group_chips(0)?.len();
-        let options = LoadOptions::new().chips(chips).map_err(|error| {
-            ServeError::Unsupported(format!(
-                "model {:?} pipeline placement: {error}",
-                model.alias
-            ))
-        })?;
-        let config = parse_config(model, &checkpoint, &options, "pipeline")?;
-        if !config.is_pipeline() {
-            return Err(ServeError::Unsupported(format!(
-                "model {:?} selects {} {} which is not a registered pipeline",
-                model.alias,
-                config.architecture(),
-                config.size()
-            )));
+    let inspect_decoder = || {
+        let mut options = furiosa_opt_engine::decoder::Options::default()
+            .chips(placement.decoder_topology()?.chips())?;
+        if let Some(output) = model.decoder_output.execution_output() {
+            options = options.output(output.into());
         }
-        Ok(config)
+        let decoder = furiosa_opt_engine::Decoder::new(&checkpoint, options)?;
+        let info = model_info(
+            model,
+            decoder.architecture(),
+            decoder.size(),
+            format!("{:?}", decoder.class()),
+            decoder.chips(),
+            TaskKind::from_decoder_output(decoder.output()),
+        );
+        Ok::<_, ServeError>((info, Some(decoder.output())))
     };
-    let config = match model.execution {
-        ModelExecution::Decoder => parse_decoder()?,
-        ModelExecution::MediaEncoder => parse_encoder()?,
-        ModelExecution::Pipeline => parse_pipeline()?,
-        ModelExecution::Auto => match parse_decoder() {
-            Ok(config) => config,
-            Err(decoder_error) if model.decoder_output != DecoderOutputMode::Auto => {
-                return Err(decoder_error);
-            }
-            Err(decoder_error) => parse_encoder().map_err(|encoder_error| {
-                ServeError::Unsupported(format!(
-                    "model {:?} is neither a loadable decoder ({decoder_error}) nor a loadable media encoder ({encoder_error})",
-                    model.alias
-                ))
-            })?,
+    let inspect_encoder = || {
+        let options = furiosa_opt_engine::encoder::Options::default()
+            .chips(placement.decoder_topology()?.chips())?;
+        let encoder = furiosa_opt_engine::Encoder::new(&checkpoint, options)?;
+        Ok::<_, ServeError>((
+            model_info(
+                model,
+                encoder.architecture(),
+                encoder.size(),
+                format!("{:?}", encoder.class()),
+                encoder.chips(),
+                Some(TaskKind::Encode),
+            ),
+            None,
+        ))
+    };
+    let inspect_pipeline = || {
+        use furiosa_opt_engine::diffusion::minimax_h3::Pipeline;
+        use furiosa_opt_models::models::Implements;
+        Pipeline::check(&checkpoint)?;
+        if placement.group_chips(0)?.len() != Pipeline::CHIPS {
+            return Err(ServeError::Unsupported(
+                "MiniMax H3 requires four chips".into(),
+            ));
+        }
+        Ok::<_, ServeError>((
+            model_info(
+                model,
+                Pipeline::CLASS.name,
+                Pipeline::SIZE,
+                format!("{:?}", Pipeline::CLASS),
+                Pipeline::CHIPS,
+                Some(TaskKind::Pipeline),
+            ),
+            None,
+        ))
+    };
+    let (info, output) = match model.execution {
+        ModelExecution::Decoder => inspect_decoder()?,
+        ModelExecution::MediaEncoder => inspect_encoder()?,
+        ModelExecution::Pipeline => inspect_pipeline()?,
+        ModelExecution::Auto => match inspect_decoder() {
+            Ok(info) => info,
+            Err(error) if model.decoder_output != DecoderOutputMode::Auto => return Err(error),
+            Err(decoder_error) => inspect_encoder().map_err(|encoder_error| ServeError::Unsupported(format!("model {:?} is neither a loadable decoder ({decoder_error}) nor a media encoder ({encoder_error})",model.alias)))?,
         },
     };
     if let Some(expected) = model.decoder_output.execution_output() {
-        let actual = config.output().map(Into::into);
-        if actual != Some(expected) {
+        if output.map(Into::into) != Some(expected) {
             return Err(ServeError::Unsupported(format!(
-                "model {:?} requests {expected:?} but its registered class produces {actual:?}",
+                "model {:?} requests {expected:?} but its registered class produces {output:?}",
                 model.alias
             )));
         }
     }
     if model.tool_parser.is_some() {
-        return Err(ServeError::Unsupported("tool parsing and constrained generation require vocabulary logits, which this frontend does not expose".into()));
-    }
-    if config.output() == Some(furiosa_opt_engine::decoder::Output::Hidden) {
         return Err(ServeError::Unsupported(
-            "pooled embedding serving is not available with this frontend's opt-engine API".into(),
+            "tool parsing and constrained generation are unsupported by this greedy frontend"
+                .into(),
         ));
     }
-    let processor = None;
-    if model.task_profile.is_some()
-        && config.output() != Some(furiosa_opt_engine::decoder::Output::Scores)
-    {
-        return Err(ServeError::Unsupported(format!(
-            "model {:?} declares a scoring task profile but its registered decoder output is {:?}",
-            model.alias,
-            config.output()
-        )));
+    if output == Some(furiosa_opt_engine::decoder::Output::Hidden) {
+        return Err(ServeError::Unsupported(
+            "pooled embedding serving is unavailable".into(),
+        ));
+    }
+    if model.task_profile.is_some() && output != Some(furiosa_opt_engine::decoder::Output::Scores) {
+        return Err(ServeError::Unsupported(
+            "scoring profiles require a score-output decoder".into(),
+        ));
     }
     if let Some(profile) = &model.task_profile {
         profile.validate_checkpoint(&checkpoint)?;
     }
-    Ok((model_info(model, &config), processor))
+    Ok((info, None))
 }
 
-fn model_info(model: &ModelConfig, config: &Config) -> EngineModelInfo {
+fn model_info(
+    model: &ModelConfig,
+    architecture: &str,
+    size: &str,
+    class: String,
+    chips: usize,
+    task: Option<TaskKind>,
+) -> EngineModelInfo {
     EngineModelInfo {
         alias: model.alias.clone(),
         checkpoint: model.checkpoint.clone(),
-        architecture: config.architecture().to_owned(),
-        implementation_size: config.size().to_owned(),
-        model_class: format!("{:?}", config.class()),
+        architecture: architecture.to_owned(),
+        implementation_size: size.to_owned(),
+        model_class: class,
         task: model
             .task_profile
             .as_ref()
             .map(crate::execution::ScoringTaskProfile::task)
-            .or_else(|| TaskKind::from_registered_output(config.is_pipeline(), config.output())),
-        required_chips_per_group: config.chips(),
-        topologies: crate::catalog::registered_topologies(config.chips()),
+            .or(task),
+        required_chips_per_group: chips,
+        topologies: crate::catalog::registered_topologies(chips),
     }
-}
-
-fn parse_config(
-    model: &ModelConfig,
-    checkpoint: &Checkpoint,
-    options: &LoadOptions,
-    task: &str,
-) -> Result<Config, ServeError> {
-    options.parse(checkpoint).map_err(|error| {
-        ServeError::Unsupported(format!("model {:?} {task}: {error}", model.alias))
-    })
-}
-
-fn decoder_load_options(
-    model: &ModelConfig,
-    topology: ModelTopology,
-) -> Result<LoadOptions, ServeError> {
-    let options = topology_load_options(topology)?;
-    Ok(match model.decoder_output.execution_output() {
-        Some(output) => options.output(output.into()),
-        None => options,
-    })
-}
-
-fn media_encoder_load_options(topology: ModelTopology) -> Result<LoadOptions, ServeError> {
-    Ok(topology_load_options(topology)?.encoder())
-}
-
-fn topology_load_options(topology: ModelTopology) -> Result<LoadOptions, ServeError> {
-    LoadOptions::new()
-        .chips(topology.chips())
-        .map_err(|error| ServeError::Unsupported(format!("topology {topology:?}: {error}")))
 }
 
 fn open_checkpoint(model: &ModelConfig) -> Result<CheckpointSnapshot, ServeError> {

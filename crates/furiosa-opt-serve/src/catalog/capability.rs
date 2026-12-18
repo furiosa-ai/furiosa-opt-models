@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 
 use super::TaskKind;
+use crate::request::Modality;
 use crate::topology::ModelTopology;
-use crate::types::Modality;
 
 /// Sampling behavior implemented by a task's execution adapter.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]

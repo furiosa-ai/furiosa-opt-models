@@ -10,7 +10,7 @@ use crate::{
     catalog::{TaskCapabilities, TaskKind},
     error::ServeError,
     lifecycle::join_shutdowns,
-    types::{
+    request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
         EncodeInput, EncodeResponse, GenerateInput, GenerationEvent, RequestContext, RerankInput,
         RerankResponse, VideoGenerationInput, VideoGenerationResponse,

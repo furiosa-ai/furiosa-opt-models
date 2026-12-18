@@ -7,6 +7,14 @@ pub(crate) async fn chat_completions(
     request: Result<Json<ChatCompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;
+    if wire.logprobs.unwrap_or(false)
+        || wire.top_logprobs.is_some_and(|value| value != 0)
+        || wire.prompt_logprobs.is_some()
+    {
+        return Err(ServeError::Unsupported(
+            "logprobs are unsupported by this greedy frontend".into(),
+        ));
+    }
     let request_id = parse_request_id(wire.request_id)?;
     let echo_prefix = chat_echo_prefix(&wire.messages, wire.echo.unwrap_or(false))?;
     let tools = chat_tools(wire.tools.clone())?;
@@ -52,11 +60,6 @@ pub(crate) async fn chat_completions(
                 "echo cannot be combined with active tools".into(),
             ));
         }
-        if wire.logprobs.unwrap_or(false) {
-            return Err(ServeError::Unsupported(
-                "logprobs are unavailable for buffered tool-call parsing".into(),
-            ));
-        }
         if matches!(
             tool_context.as_ref().map(|context| &context.choice),
             Some(RequestedToolChoice::Required | RequestedToolChoice::Named(_))
@@ -70,33 +73,30 @@ pub(crate) async fn chat_completions(
         }
     }
     let choice_count = requested_choices(wire.n)?;
-    let prompt_logprobs = wire.prompt_logprobs;
-    let include_prompt_logprobs = prompt_logprobs.is_some();
-    let logprobs = wire.logprobs.unwrap_or(false);
-    let top_logprobs = wire.top_logprobs.unwrap_or(0);
-    if top_logprobs < -1 {
-        return Err(ServeError::InvalidRequest(
-            "top_logprobs must be at least -1".into(),
-        ));
+    let sampling = OpenAiSamplingOptions {
+        temperature: wire.temperature,
+        top_p: wire.top_p,
+        top_k: wire.top_k,
+        min_p: wire.min_p,
+        seed: wire.seed,
+        stop: wire.stop,
+        include_stop_str_in_output: wire.include_stop_str_in_output,
+        stop_token_ids: wire.stop_token_ids,
+        min_tokens: wire.min_tokens,
+        repetition_penalty: wire.repetition_penalty,
+        presence_penalty: wire.presence_penalty,
+        frequency_penalty: wire.frequency_penalty,
+        logit_bias: wire.logit_bias,
+        allowed_token_ids: wire.allowed_token_ids,
+        prompt_logprobs: wire.prompt_logprobs,
     }
-    if top_logprobs != 0 && !logprobs {
-        return Err(ServeError::InvalidRequest(
-            "nonzero top_logprobs requires logprobs=true".into(),
-        ));
-    }
-    if top_logprobs == -1 {
-        return Err(ServeError::Unsupported(format!(
-            "unbounded top_logprobs exceeds the maximum of {}",
-            crate::sampling::MAX_LOGPROB_COUNT
-        )));
-    }
-    if top_logprobs > crate::sampling::MAX_LOGPROB_COUNT as i64 {
-        return Err(ServeError::InvalidRequest(format!(
-            "top_logprobs cannot exceed {}",
-            crate::sampling::MAX_LOGPROB_COUNT
-        )));
-    }
+    .into_engine_config()?;
 
+    if output_constraint.is_some() {
+        return Err(ServeError::Unsupported(
+            "structured generation is unsupported by this greedy frontend".into(),
+        ));
+    }
     let media_url_fetcher = engine.media_url_fetcher(&wire.model)?;
     let prompt = prompt(
         wire.messages,
@@ -115,25 +115,6 @@ pub(crate) async fn chat_completions(
         (Some(old), None) => old,
         (None, None) => crate::api::http::default_max_tokens(),
     };
-    let sampling = OpenAiSamplingOptions {
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        top_k: wire.top_k,
-        min_p: wire.min_p,
-        seed: wire.seed,
-        stop: wire.stop,
-        include_stop_str_in_output: wire.include_stop_str_in_output,
-        stop_token_ids: wire.stop_token_ids,
-        min_tokens: wire.min_tokens,
-        repetition_penalty: wire.repetition_penalty,
-        presence_penalty: wire.presence_penalty,
-        frequency_penalty: wire.frequency_penalty,
-        logit_bias: wire.logit_bias,
-        allowed_token_ids: wire.allowed_token_ids,
-        prompt_logprobs,
-    }
-    .into_engine_config(logprobs.then_some(top_logprobs as usize))?;
-
     let streaming = wire.stream.unwrap_or(false);
     validate_stream_options(wire.stream_options.as_ref(), streaming)?;
     let include_usage = wire
@@ -164,8 +145,6 @@ pub(crate) async fn chat_completions(
             ChatCompletionStream::new(
                 model,
                 created,
-                logprobs,
-                include_prompt_logprobs,
                 choice_count,
                 echo_prefix,
                 tool_context.clone(),
@@ -179,8 +158,6 @@ pub(crate) async fn chat_completions(
             generation,
             model,
             created,
-            logprobs,
-            include_prompt_logprobs,
             choice_count,
             tool_context.as_ref(),
         )
@@ -201,41 +178,19 @@ pub(crate) async fn completions(
     request: Result<Json<CompletionRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, ServeError> {
     let wire = crate::api::http::parse_json(request)?;
+    if wire.logprobs.is_some() || wire.prompt_logprobs.is_some() {
+        return Err(ServeError::Unsupported(
+            "logprobs are unsupported by this greedy frontend".into(),
+        ));
+    }
     let request_id = parse_request_id(wire.request_id)?;
     let choice_count = requested_choices(wire.n)?;
     let echo = wire.echo.unwrap_or(false);
-    if echo && wire.logprobs.is_some() {
-        return Err(ServeError::Unsupported(
-            "completion echo with chosen-token logprobs requires prompt-logit output".into(),
-        ));
-    }
-    let prompt_logprobs = wire.prompt_logprobs;
-    let include_prompt_logprobs = prompt_logprobs.is_some();
-    if let Some(logprobs) = wire.logprobs {
-        if logprobs < -1 {
-            return Err(ServeError::InvalidRequest(
-                "logprobs must be non-negative or -1".into(),
-            ));
-        }
-        if logprobs == -1 {
-            return Err(ServeError::Unsupported(format!(
-                "unbounded completion logprobs exceeds the maximum of {}",
-                crate::sampling::MAX_LOGPROB_COUNT
-            )));
-        }
-        if logprobs > crate::sampling::MAX_LOGPROB_COUNT as i64 {
-            return Err(ServeError::InvalidRequest(format!(
-                "completion logprobs cannot exceed {}",
-                crate::sampling::MAX_LOGPROB_COUNT
-            )));
-        }
-    }
     let streaming = wire.stream.unwrap_or(false);
     validate_stream_options(wire.stream_options.as_ref(), streaming)?;
     let prompt_count = wire.prompt.count();
     let output_count = engine.validate_prompt_batch_bounds(prompt_count, choice_count)?;
 
-    let prompts = completion_prompts(wire.prompt, echo)?;
     let sampling = OpenAiSamplingOptions {
         temperature: wire.temperature,
         top_p: wire.top_p,
@@ -251,12 +206,11 @@ pub(crate) async fn completions(
         frequency_penalty: wire.frequency_penalty,
         logit_bias: wire.logit_bias,
         allowed_token_ids: wire.allowed_token_ids,
-        prompt_logprobs,
+        prompt_logprobs: wire.prompt_logprobs,
     }
-    .into_engine_config(
-        wire.logprobs
-            .map(|logprobs| usize::try_from(logprobs).expect("validated non-negative logprobs")),
-    )?;
+    .into_engine_config()?;
+
+    let prompts = completion_prompts(wire.prompt, echo)?;
 
     let include_usage = wire
         .stream_options
@@ -293,28 +247,14 @@ pub(crate) async fn completions(
         Ok(stream_response(
             generation,
             cancel.clone(),
-            TextCompletionStream::new(
-                model,
-                created,
-                wire.logprobs.is_some(),
-                include_prompt_logprobs,
-                choice_count,
-                echo_prefixes,
-            ),
+            TextCompletionStream::new(model, created, choice_count, echo_prefixes),
             include_usage,
             output_count,
         ))
     } else {
         let _cancel_on_drop = cancel.clone().drop_guard();
-        let mut completion = collect_text_completion(
-            generation,
-            model,
-            created,
-            wire.logprobs.is_some(),
-            include_prompt_logprobs,
-            output_count,
-        )
-        .await?;
+        let mut completion =
+            collect_text_completion(generation, model, created, output_count).await?;
         for choice in &mut completion.choices {
             if let Some(Some(prefix)) = echo_prefixes.get(choice.index / choice_count) {
                 choice.text.insert_str(0, prefix);

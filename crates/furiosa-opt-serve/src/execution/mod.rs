@@ -32,6 +32,11 @@ use crate::{
     },
     lifecycle::{check_lifecycle, join_shutdowns, wait_with_lifecycle},
     media::processor::{PreparedMediaSegment, Processor},
+    request::{
+        ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
+        GenerateInput, GenerationEvent, MediaDigest, Modality, RequestContext, RerankInput,
+        RerankResponse, SamplingConfig,
+    },
     scheduling::{
         router::{DpRouter, GroupRouteState, RouteLease, workers_ready},
         scheduler::SchedulerConfig,
@@ -39,11 +44,6 @@ use crate::{
     service::{
         ClassificationExecutor, EmbeddingExecutor, GenerationExecutor, GenerationStream,
         RerankExecutor,
-    },
-    types::{
-        ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
-        GenerateInput, GenerationEvent, MediaDigest, Modality, RequestContext, RerankInput,
-        RerankResponse, SamplingConfig,
     },
 };
 use scoring::{finalize_classification_scores, finalize_rerank_scores};
@@ -855,17 +855,17 @@ fn validate_greedy_request(request: &GenerateInput) -> Result<(), ServeError> {
     }
     request.sampling().validate()?;
     let has_media = match request.prompt() {
-        crate::types::Prompt::Media(parts) => parts
+        crate::request::Prompt::Media(parts) => parts
             .iter()
-            .any(|part| !matches!(part, crate::types::ContentPart::Text(_))),
-        crate::types::Prompt::Chat(messages) => messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .any(|part| !matches!(part, crate::types::ContentPart::Text(_))),
-        crate::types::Prompt::ChatWithTools { messages, .. } => messages
+            .any(|part| !matches!(part, crate::request::ContentPart::Text(_))),
+        crate::request::Prompt::Chat(messages) => messages
             .iter()
             .flat_map(|message| &message.content)
-            .any(|part| !matches!(part, crate::types::ContentPart::Text(_))),
+            .any(|part| !matches!(part, crate::request::ContentPart::Text(_))),
+        crate::request::Prompt::ChatWithTools { messages, .. } => messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|part| !matches!(part, crate::request::ContentPart::Text(_))),
         _ => false,
     };
     if has_media {

@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use reqwest::{Client, StatusCode, Url, header};
 use tokio::sync::Semaphore;
 
-use crate::{error::ServeError, types::MediaInput};
+use crate::{error::ServeError, request::MediaInput};
 
 const MAX_REDIRECTS: usize = 3;
 const MEDIA_FETCH_TIMEOUT: Duration = Duration::from_secs(15);

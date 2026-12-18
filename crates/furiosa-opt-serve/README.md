@@ -35,7 +35,7 @@ chips = [0]
 
 ## Request path
 
-An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results.
+An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata.
 
 ## Scheduling and cache
 
@@ -47,7 +47,7 @@ Data-parallel routing selects a healthy group using the configured policy and re
 
 ## Tasks and media
 
-The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. Decoder prompts requiring image, audio, or video feature overrides are rejected.
+The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. The `media::h3` module owns H3's worker, schedule, and fixed latent profile; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected.
 
 ## Interfaces and deployment
 

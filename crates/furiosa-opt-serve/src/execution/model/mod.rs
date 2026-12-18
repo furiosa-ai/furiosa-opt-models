@@ -8,17 +8,18 @@ mod cache_layout;
 mod checkpoint;
 mod decoder;
 mod group;
+mod h3;
 mod inspection;
 pub(crate) mod readback;
-mod video;
+mod transfer;
 
 pub(crate) use batch::{
     CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput, DecoderStepError,
 };
 pub(crate) use checkpoint::{CheckpointRevision, CheckpointSnapshot};
 pub(crate) use group::{
-    CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, MediaEncoderLoadPlan,
+    CacheBudget, DecoderGroupInstance, DecoderGroupLoadPlan, LoadedEncoder, MediaEncoderLoadPlan,
 };
+pub(crate) use h3::{VideoPipelineInstance, VideoPipelineLoadPlan};
 pub use inspection::EngineModelInfo;
 pub(crate) use inspection::{inspect_checkpoint, inspect_checkpoint_async};
-pub(crate) use video::{VideoPipelineInstance, VideoPipelineLoadPlan};

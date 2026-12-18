@@ -2,7 +2,7 @@
 
 use super::layout::H3LatentLayout as H3Input;
 use crate::execution::model::VideoPipelineInstance;
-use crate::{ServeError, lifecycle::check_lifecycle, types::RequestContext};
+use crate::{ServeError, lifecycle::check_lifecycle, request::RequestContext};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use std::sync::Arc;

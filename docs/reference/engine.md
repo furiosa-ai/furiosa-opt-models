@@ -1,6 +1,6 @@
 # Engine API
 
-furiosa-opt-engine exposes Rust APIs for direct frontend composition and Python bindings for frontend adapters. This page collects both references; [Using the engine](../engine/python.md) provides a walkthrough.
+furiosa-opt-engine exposes Rust APIs for direct frontend composition and Python bindings for frontend adapters. This page is the Rust and Python reference for signatures and task contracts. [Using the engine](../engine/python.md) is a separate step-by-step Python walkthrough of loading a checkpoint and running cached calls.
 
 ## Rust API
 

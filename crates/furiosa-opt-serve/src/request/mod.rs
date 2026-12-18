@@ -1,15 +1,18 @@
-//! Service routing metadata wraps alias-free opt-engine task inputs.
+//! Serving requests, task payloads, and routing metadata form the public service contract.
 
 use serde::Serialize;
 use std::time::Instant;
 
 use crate::{RequestId, ServeError};
 
-mod requests;
+mod id;
+mod options;
+mod task;
 
 pub use crate::execution::{ClassificationActivation, ScoringTaskProfile};
-pub use crate::sampling::SamplingOptions;
-pub use requests::*;
+pub use id::RequestId;
+pub use options::SamplingOptions;
+pub use task::*;
 
 /// A nonempty model alias that ServeEngine resolves against its validated configuration.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -112,7 +115,7 @@ pub struct ServiceRequest<T> {
     input: T,
 }
 
-/// A model alias attached by `furiosa-opt-serve` to an alias-free engine result.
+/// A model alias attached to one completed serving task result.
 #[derive(Debug, Serialize)]
 pub struct ServiceResponse<T> {
     model: ModelAlias,

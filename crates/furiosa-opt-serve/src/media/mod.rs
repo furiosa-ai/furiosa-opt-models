@@ -8,3 +8,6 @@ mod upload;
 
 pub(crate) use executor::MediaEncoderExecutor;
 pub(crate) use fetch::MediaUrlFetcher;
+
+pub(crate) mod h3;
+pub(crate) mod video;

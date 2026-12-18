@@ -1,5 +1,5 @@
-use crate::engine_adapter::Encoder as MediaEncoder;
 use crate::execution::cache::PagedCache;
+use crate::execution::model::LoadedEncoder as MediaEncoder;
 use crate::topology::ModelTopology;
 use furiosa_opt_std::prelude::Device;
 

@@ -28,9 +28,9 @@ use crate::{
     lifecycle::worker_runtime,
     media::processor::{PreparedMediaSegment, Processor},
     placement::ModelGroupPlacement,
+    request::{EmbeddingResponse, GenerationEvent, RequestContext},
     scheduling::ids::SequenceId,
     scheduling::scheduler::{Scheduler, SchedulerConfig, SequenceReadiness},
-    types::{DecodedSample, EmbeddingResponse, GenerationEvent, RequestContext},
 };
 
 use super::{
@@ -68,7 +68,6 @@ struct PendingDelta {
     choice_index: usize,
     token_id: u32,
     text: String,
-    sample: Option<DecodedSample>,
 }
 
 struct WorkerState {

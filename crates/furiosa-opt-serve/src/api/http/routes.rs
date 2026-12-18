@@ -22,13 +22,13 @@ use tokio_util::sync::CancellationToken;
 use crate::RequestId;
 use crate::{
     error::ServeError,
-    service::{GenerationStream, ServeEngine},
-    types::{
+    request::{
         ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
         EncodeInput, EncodeItem, EncodeResponse, GenerateInput, GenerationEvent, MediaInput,
         Prompt, RequestMetadata, RerankInput, RerankResponse, SamplingConfig, ServiceRequest,
         ServiceResponse, VideoFrame, VideoGenerationInput,
     },
+    service::{GenerationStream, ServeEngine},
 };
 
 #[derive(Serialize)]
@@ -474,7 +474,8 @@ fn openai_classification_response(
         .map(|result| {
             let mut best = None;
             for label in &result.labels {
-                if best.is_none_or(|current: &crate::types::LabelScore| label.score > current.score)
+                if best
+                    .is_none_or(|current: &crate::request::LabelScore| label.score > current.score)
                 {
                     best = Some(label);
                 }
@@ -797,7 +798,7 @@ mod wire_conformance_fixtures {
             documents,
             RerankResponse {
                 prompt_tokens: 9,
-                results: vec![crate::types::RerankResult {
+                results: vec![crate::request::RerankResult {
                     index: 1,
                     score: 0.91,
                 }],
@@ -835,27 +836,27 @@ mod wire_conformance_fixtures {
             ClassificationResponse {
                 prompt_tokens: 6,
                 results: vec![
-                    crate::types::ClassificationResult {
+                    crate::request::ClassificationResult {
                         index: 0,
                         labels: vec![
-                            crate::types::LabelScore {
+                            crate::request::LabelScore {
                                 label: "positive".into(),
                                 score: 0.8,
                             },
-                            crate::types::LabelScore {
+                            crate::request::LabelScore {
                                 label: "negative".into(),
                                 score: 0.2,
                             },
                         ],
                     },
-                    crate::types::ClassificationResult {
+                    crate::request::ClassificationResult {
                         index: 1,
                         labels: vec![
-                            crate::types::LabelScore {
+                            crate::request::LabelScore {
                                 label: "positive".into(),
                                 score: 0.1,
                             },
-                            crate::types::LabelScore {
+                            crate::request::LabelScore {
                                 label: "negative".into(),
                                 score: 0.9,
                             },

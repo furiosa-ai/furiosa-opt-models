@@ -1,6 +1,6 @@
 # Using the engine
 
-This page loads a checkpoint onto one RNGD chip, runs a three-token prompt and then appends the next token in the same KV cache, without a serving frontend.
+This walkthrough shows how to use the Python engine API: load a checkpoint onto one RNGD chip, run a three-token prompt, and append the next token in the same KV cache without a serving frontend. [Engine API](../reference/engine.md) is the separate Rust and Python reference for signatures and task contracts.
 Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_engine` package, and the [furiosa-opt-engine's Python API](../reference/engine.md#python-api) lists every signature.
 
 ## Load a model

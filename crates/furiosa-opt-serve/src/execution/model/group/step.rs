@@ -1,7 +1,7 @@
 use super::super::batch::{
     DecoderBatch, DecoderBatchResult, DecoderOutput, DecoderProfile, DecoderStepError,
 };
-use super::super::video::transfer_hidden_activation;
+use super::super::transfer::transfer_hidden_activation;
 use crate::ServeError;
 use crate::execution::model::decoder::StageInput;
 use furiosa_opt_std::prelude::bf16;

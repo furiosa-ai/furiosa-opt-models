@@ -13,8 +13,8 @@ use crate::{
     error::ServeError,
     execution::EngineExecutor,
     execution::inspect_checkpoint_async,
+    media::h3::H3VideoExecutor,
     media::{MediaEncoderExecutor, MediaUrlFetcher},
-    video::H3VideoExecutor,
 };
 
 use super::{

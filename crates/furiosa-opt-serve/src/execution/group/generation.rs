@@ -15,9 +15,9 @@ use crate::{
         },
     },
     lifecycle::check_lifecycle,
+    request::{FinishReason, GenerationEvent},
     scheduling::ids::SequenceId,
     scheduling::scheduler::{StepPlan, WorkKind},
-    types::{FinishReason, GenerationEvent},
 };
 
 use super::{Command, PendingDelta, PreparedGeneration, RuntimeSequence, WorkerState};
@@ -516,7 +516,6 @@ async fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Resu
                 choice_index: sequence.choice_index,
                 token_id: token,
                 text: decoded_delta,
-                sample: None,
             });
             sequence.visible_text = full_text;
         }
@@ -627,7 +626,6 @@ fn generation_delta(delta: PendingDelta, text: String) -> GenerationEvent {
         choice: delta.choice_index,
         token_ids: vec![delta.token_id],
         text,
-        sample: delta.sample,
     }
 }
 

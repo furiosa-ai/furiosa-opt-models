@@ -17,12 +17,12 @@ use crate::config::InputLimits;
 use crate::{
     ServeError,
     execution::CheckpointSnapshot,
-    scheduling::admission::{preflight_encode_input, preflight_generate, preflight_texts},
-    types::{
+    request::{
         ChatConversationMessage, ChatMessage, ChatToolDefinition, ContentPart, EncodeInput,
         EncodeItem, GenerateInput, ImageDetail, MediaDigest, MediaInput, Modality, Prompt,
         RerankPairTemplate,
     },
+    scheduling::admission::{preflight_encode_input, preflight_generate, preflight_texts},
 };
 use video::decode_h264_mp4;
 

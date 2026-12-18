@@ -10,7 +10,7 @@ use crate::{
     config::ChatToolParser,
     error::ServeError,
     media::MediaUrlFetcher,
-    types::{
+    request::{
         AudioInputTask, ChatConversationMessage, ChatFunctionCall, ChatFunctionDefinition,
         ChatMessage, ChatToolCall, ChatToolDefinition, ContentPart, GenerationConstraint,
         ImageDetail, JsonSchemaConstraint, MediaInput, Prompt, VideoFrame,

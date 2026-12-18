@@ -12,7 +12,7 @@ use crate::{
         model::{DecoderBatch, DecoderCall, DecoderOutput, DecoderStepError},
     },
     lifecycle::check_lifecycle,
-    types::EmbeddingResponse,
+    request::EmbeddingResponse,
 };
 
 use super::{ScoreOutput, WorkerState, decoder_step_error};

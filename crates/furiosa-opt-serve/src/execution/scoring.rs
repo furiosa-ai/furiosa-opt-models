@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use crate::{
     catalog::TaskKind,
     error::ServeError,
-    types::{
+    request::{
         ClassificationResponse, ClassificationResult, LabelScore, RerankPairTemplate,
         RerankResponse, RerankResult,
     },

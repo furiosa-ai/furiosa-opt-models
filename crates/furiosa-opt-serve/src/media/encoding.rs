@@ -2,14 +2,14 @@ use std::ops::Range;
 use std::time::Duration;
 use std::{fmt, fmt::Formatter};
 
-use crate::engine_adapter::Encoder;
+use crate::execution::model::LoadedEncoder as Encoder;
 use furiosa_opt_engine::decoder::HbmTensor;
 use furiosa_opt_std::prelude::Device;
 
 use crate::{
     ServeError,
     media::processor::{PreparedMediaSegment, ProcessedMedia},
-    types::{EncodedMedia, Modality},
+    request::{EncodedMedia, Modality},
 };
 
 const AUDIO_FRAME_SAMPLES: usize = 640;
