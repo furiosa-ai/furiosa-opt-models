@@ -20,7 +20,9 @@ use furiosa_opt_std::{ToPlacements, prelude};
 use half::bf16;
 use numpy::IntoPyArray;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOSError, PyTypeError, PyValueError};
+use pyo3::exceptions::{
+    PyIndexError, PyMemoryError, PyOSError, PyRuntimeError, PyTypeError, PyValueError,
+};
 use pyo3::types::{
     IntoPyDict, PyByteArray, PyInt, PyList, PyMemoryView, PyRange, PyRangeMethods, PySlice,
     PySliceMethods, PyString, PyTuple,
@@ -271,7 +273,8 @@ impl HbmBuffer {
     /// Raises:
     ///     ValueError: `len(host)` is not this buffer's `len` times the chip count.
     ///     RuntimeError: The transfer, or a call that writes the bytes, failed before this
-    ///         returns; the `Transfer` raises a later failure.
+    ///         returns; both failures are reported if they coincide. The `Transfer` raises a
+    ///         later failure.
     fn to_host(&self, py: Python<'_>, host: &HostBuffer) -> PyResult<Transfer> {
         let source = self.inner.alias(..).map_err(Error::from)?;
         let completion = self.completion.clone();
@@ -285,22 +288,22 @@ impl HbmBuffer {
             ))
         }) {
             Ok(copy) => copy,
-            Err(error) => {
-                if let Some(completion) = &completion {
-                    let _ = completion.wait(py);
-                }
-                return Err(error.into());
-            }
+            Err(error) => return Err(host_copy_error(py, error.into(), completion.as_ref())),
         };
         match Transfer::new_with_completion(py, copy, completion.clone()) {
             Ok(transfer) => Ok(transfer),
-            Err(error) => {
-                if let Some(completion) = completion {
-                    let _ = completion.wait(py);
-                }
-                Err(error)
-            }
+            Err(error) => Err(host_copy_error(py, error, completion.as_ref())),
         }
+    }
+}
+
+/// Drain a failed host copy's producer before releasing its storage, retaining both errors.
+fn host_copy_error(py: Python<'_>, transfer: PyErr, completion: Option<&CompletionLease>) -> PyErr {
+    match completion.map(|completion| completion.wait(py)) {
+        Some(Err(producer)) => PyRuntimeError::new_err(format!(
+            "device-to-host transfer failed: {transfer}; producing call also failed: {producer}"
+        )),
+        _ => transfer,
     }
 }
 
