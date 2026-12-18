@@ -85,14 +85,11 @@ pub fn engine_registry() -> Vec<EngineRegistryInfo> {
                 .map(|implementation| EngineImplementationInfo {
                     size: implementation.size().to_owned(),
                     class: format!("{:?}", implementation.class()),
-                    task: TaskKind::from_registered_output(
-                        is_pipeline_class(implementation.class()),
-                        implementation.output(),
-                    ),
+                    // Registry entries expose identity and chip count. Decoder output is known
+                    // only after selecting an executable for a concrete checkpoint.
+                    task: is_pipeline_class(implementation.class()).then_some(TaskKind::Pipeline),
                     required_chips: implementation.chips(),
-                    output: implementation
-                        .output()
-                        .map(|output| format!("{output:?}").to_ascii_lowercase()),
+                    output: None,
                     topologies: registered_topologies(implementation.chips()),
                 })
                 .collect(),

@@ -47,6 +47,7 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         max_output_tokens,
         sampling,
     } = generation;
+    let request_id = context.id().clone();
     let max_context = token_ids
         .len()
         .checked_add(max_output_tokens)

@@ -3,7 +3,7 @@
 use serde::Serialize;
 use std::time::Instant;
 
-use crate::{RequestId, ServeError};
+use crate::ServeError;
 
 mod id;
 mod options;

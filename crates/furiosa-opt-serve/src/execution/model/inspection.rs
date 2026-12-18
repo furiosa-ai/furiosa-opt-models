@@ -57,11 +57,8 @@ fn inspect_checkpoint_snapshot(
 ) -> Result<(EngineModelInfo, Option<Processor>), ServeError> {
     let checkpoint = checkpoint_snapshot.open()?;
     let inspect_decoder = || {
-        let mut options = furiosa_opt_engine::decoder::Options::default()
+        let options = furiosa_opt_engine::decoder::Options::default()
             .chips(placement.decoder_topology()?.chips())?;
-        if let Some(output) = model.decoder_output.execution_output() {
-            options = options.output(output.into());
-        }
         let decoder = furiosa_opt_engine::Decoder::new(&checkpoint, options)?;
         let info = model_info(
             model,

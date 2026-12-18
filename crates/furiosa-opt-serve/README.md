@@ -10,7 +10,7 @@ The service runs on one host, with all required chips and model processes there 
 
 Decoder generation supports greedy text output and data-parallel replicas of registered single-chip token-output decoders, without tensor or pipeline parallelism. Non-default sampling controls, constrained generation, and logprob requests are rejected. Pooled embedding serving and decoder media-feature overrides are unavailable. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
 
-The [model inventory](../../docs/models/inventory.json) and [serving profiles](../../docs/models/serving-profiles.json) define pinned checkpoints and required task profiles; `inspect-model` checks a configured checkpoint against the compiled registry.
+The [model inventory](../../docs/models/inventory.json) defines pinned checkpoints. The serving configuration declares task profiles, and `inspect-model` checks each configured checkpoint against opt-engine.
 
 ## Run the service
 
@@ -80,10 +80,12 @@ The frontend follows established scheduling, prefix-cache, and media conventions
 
 ## Implementation references
 
-The model inventory and serving-profile manifest define pinned checkpoint metadata and required profiles. The integration suite independently validates these manifests against the compiled Rust registry. Use `ServeEngine::inspect_config` or `inspect-model` to inspect configured checkpoints.
+The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config` or `inspect-model` to inspect configured checkpoints.
 
 - [Model inventory](../../docs/models/inventory.json)
-- [Serving profiles](../../docs/models/serving-profiles.json)
+- [Processor fixtures](tests/serving_processor_fixtures.json)
+- [Score task integration](tests/qwen3_score_profiles.rs)
+- [H3 integration](tests/minimax_h3_video_generation.rs)
 - [Cross-frontend Rust and Python boundary](../../docs/engine/frontends.md)
 - [Request scheduler](src/scheduling/scheduler.rs)
 - [Data-parallel router](src/scheduling/router.rs)

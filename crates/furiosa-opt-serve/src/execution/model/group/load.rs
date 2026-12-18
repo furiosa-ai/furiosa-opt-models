@@ -67,10 +67,8 @@ impl DecoderGroupLoadPlan {
                     .into(),
             ));
         }
-        let full_model = DecoderLoadPlan::resolve(
-            snapshot,
-            decoder_options(topology.tensor_parallel(), 1, output)?,
-        )?;
+        let full_model =
+            DecoderLoadPlan::resolve(snapshot, decoder_options(topology.tensor_parallel(), 1)?)?;
         if output.is_some_and(|expected| expected != full_model.output()) {
             return Err(ServeError::Unsupported(
                 "requested output differs from the registered decoder profile".into(),
@@ -122,7 +120,7 @@ impl DecoderGroupLoadPlan {
                     };
                     let decoder = DecoderLoadPlan::resolve(
                         snapshot,
-                        decoder_options(topology.tensor_parallel(), 1, Some(output))?
+                        decoder_options(topology.tensor_parallel(), 1)?
                             .layers(placement.layers().as_range()),
                     )?;
                     Ok(DecoderStageLoadPlan { decoder, placement })
@@ -275,15 +273,10 @@ impl DecoderGroupLoadPlan {
 fn decoder_options(
     tensor_parallel: usize,
     pipeline_parallel: usize,
-    output: Option<DecoderOutput>,
 ) -> Result<decoder::Options, ServeError> {
     let topology = ModelTopology::new(tensor_parallel, pipeline_parallel)
         .map_err(|error| ServeError::Config(error.to_string()))?;
-    let options = decoder::Options::default().chips(topology.chips())?;
-    Ok(match output {
-        Some(output) => options.output(output.into()),
-        None => options,
-    })
+    Ok(decoder::Options::default().chips(topology.chips())?)
 }
 
 /// Sum each checkpoint decoder layer's tensor bytes for deterministic PP placement.
