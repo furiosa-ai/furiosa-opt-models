@@ -5,6 +5,8 @@ Frontend variables, such as vLLM's, keep their frontend's meaning.
 
 ## Build
 
+Build variables select Cargo, compiler flags, and the kernel artifact directory.
+
 | Variable | Effect |
 | --- | --- |
 | `CARGO` | The Cargo that builds the engine during `uv pip install`. Set it to `cargo-furiosa-opt` so model functions compile for RNGD. |
@@ -12,6 +14,8 @@ Frontend variables, such as vLLM's, keep their frontend's meaning.
 | `RUSTFLAGS` | Compiler flags for the build. |
 
 ## Runtime
+
+Runtime variables select visible chips and device profiling.
 
 | Variable | Effect |
 | --- | --- |

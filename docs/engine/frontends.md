@@ -1,6 +1,6 @@
 # Integrating serving frontends
 
-A serving frontend owns its request API, scheduling, and token-selection policy. A plugin turns each scheduled step into engine calls and returns the rows the frontend needs. This page describes that shared contract; [vLLM](../serving/vllm.md#engine-integration) and [SGLang](../serving/sglang.md#engine-integration) describe their own adapters. [Using the engine](python.md) introduces requests and the cache.
+A serving frontend owns its request API, scheduling, and token-selection policy. A plugin turns each scheduled step into engine calls and returns the rows the frontend needs. This page describes that shared contract; [vLLM](../serving/vllm.md#options) and [SGLang](../serving/sglang.md#requests) describe their own adapters. [Using the engine](python.md) introduces requests and the cache.
 
 ## Map a scheduled chunk to a request
 
@@ -30,3 +30,7 @@ The frontends use opt-engine's native sampler for eligible logits-output request
 `sampling.sample_hbm_batch` call waits for the selected submissions and samples their FP32 logits
 in one boundary call; frontend policy selects the applicable sampling path. See
 [Sampling](../serving/index.md#sampling) for each frontend's request limits.
+
+## Finalize embeddings
+
+`furiosa-opt-serve` and vLLM use opt-engine's embedding finalization to apply requested dimensions and normalization. vLLM retains pooling-row selection and classification in its frontend; its adapter disables those finalization steps in the native pooler so the shared computation runs once. The [furiosa-opt-engine's Python API](../reference/python.md#finalize-embeddings) lists the binding.

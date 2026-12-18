@@ -9,7 +9,11 @@ See [Test MiniMax H3](../develop/testing.md#test-minimax-h3) for the Rust tests 
 
 ## MiniMaxAI/MiniMax-H3
 
+The published checkpoint runs with the fixed four-chip profile below.
+
 ### Selected profile
+
+The selected profile fixes placement and media dimensions while allowing variable prompt length.
 
 | Setting | Profile |
 | --- | --- |

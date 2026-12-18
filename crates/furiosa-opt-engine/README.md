@@ -12,7 +12,7 @@ units, planning rules, result type, and call contract. The lower-level `Decoder.
 their requests planned.
 
 - [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/): each frontend plugin installs the `furiosa_opt_engine` Python package as a dependency.
-- [Using the engine](https://developer.furiosa.ai/furiosa-opt-models/reference/python/)
+- [Using the engine](https://developer.furiosa.ai/furiosa-opt-models/engine/python/)
 - [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#4-engine-host-composition): why the engine is shaped this way.
 
 To add a model, follow [Adding a model](https://developer.furiosa.ai/furiosa-opt-models/develop/add-model/).

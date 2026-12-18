@@ -89,6 +89,8 @@ The response's `choices[0].text` holds the generated continuation.
 
 ## Next steps
 
-- [Serving](../serving/index.md): embeddings, reranking, an FP8 KV cache and long contexts.
+Choose a serving feature, inspect checkpoint support, or call the engine directly.
+
+- [Serving](../serving/index.md): embeddings, reranking, sampling, and long contexts.
 - [Models](../models/index.md): which checkpoints run and how fast.
-- [furiosa-opt-engine's Python API](../reference/python.md): run a checkpoint without a frontend.
+- [Using the engine](../engine/python.md): run a checkpoint without a frontend.

@@ -12,6 +12,8 @@ Parameters belong to a module, and each call supplies operands and writable stat
 
 ## Repository layout
 
+The crate separates numerical operations, module compositions, model definitions, and execution schedules.
+
 ```text
 src/
   lib.rs          Crate root; the Module traits and generic combinators are imported from it

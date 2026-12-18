@@ -14,6 +14,8 @@ For a walkthrough, see [Using the engine](../engine/python.md).
 
 ## Device memory
 
+A `Device` owns chip access; buffers and tensors retain their allocations and expose host/device transfers.
+
 ::: furiosa_opt_engine.Placement
 
 ::: furiosa_opt_engine.Device

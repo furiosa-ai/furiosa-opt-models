@@ -16,12 +16,14 @@ No layer reaches back up.
 
 ## Boundaries
 
+Each layer owns a different part of model execution or request handling.
+
 | Owner | Owns | Leaves to others |
 | --- | --- | --- |
-| Models | Module trees, their weights and how they load, the registry | Launches, requests, serving |
-| Engine | Stateless executables, weight loading, launches, scheduled decoder call planning and cache storage, accepted work completion, the Python binding | Frontend scheduling policy, block assignment, sampling |
-| Integrations | Framework conversions | Mathematics |
-| Framework | Scheduling, cache blocks, sampling | Models, engine |
+| Models | Module trees, their weights and how they load | Launches, requests, serving |
+| Engine | Registry selection, stateless executables, weight loading, launches, scheduled decoder call planning and cache storage, accepted work completion, shared sampling transforms and embedding finalization, the Python binding | Frontend scheduling policy, block assignment, sampling policy |
+| Integrations | Frontend conversions and model-specific input adapters | Shared model and sampling computation |
+| Frontend | Request protocols, scheduling, cache blocks, sampling policy | Models, shared engine computation |
 
 A model executable is callable without a serving stack, and one engine serves frameworks that disagree on policy.
 
@@ -43,7 +45,7 @@ Turns a checkpoint's config into the stateless executable that serves it.
 
 ## 3. Models crate
 
-Numerical functions over device tensors, the weight trees they read and the registry, with no Python or serving knowledge.
+Numerical functions over device tensors and the weight trees they read, with no Python or serving knowledge.
 
 - **Modules:** `ops/`, `modules/` and `models/` hold plain `Module`s, leaf `Op`s among them, composed by `Sequential`, `Then`, `Fork`, `Each`, `Layers` and tuples under one calling convention ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Weights:** a tree loads from a checkpoint by its field names, tensor by tensor into HBM, and nothing stays on host ([Weights and loading](../develop/compose.md#weights-and-loading)).

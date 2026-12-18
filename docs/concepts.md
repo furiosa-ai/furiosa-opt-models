@@ -34,7 +34,7 @@ A plain greedy step can take token IDs directly from the device. Registered logi
 
 An engine call checks its inputs, submits its launches and returns device tensors before they finish, as PyTorch and JAX calls do.
 Only copies to the host and explicit waits block, so the next step is prepared while the device still runs the current one.
-[furiosa-opt-engine's Python API](reference/python.md#run-calls-asynchronously) lists the calls that wait.
+[Using the engine](engine/python.md#run-calls-asynchronously) lists the calls that wait.
 
 ## Refusals come first
 

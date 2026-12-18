@@ -1,8 +1,8 @@
 # furiosa-opt-serve
 
-`furiosa-opt-serve` is the Reference frontend over opt-engine's Rust APIs. Its public `ServeEngine` API owns model discovery, task dispatch, admission, scheduling, local data-parallel routing, and lifecycle; HTTP and CLI adapters call that same API directly.
+`furiosa-opt-serve` is a reference frontend for furiosa-opt-engine's Rust APIs. You can use it to serve a model or bring your own frontend over the same engine, as vLLM and SGLang do through Python adapters.
 
-“Bring Your Own Frontend” describes how applications use these engine APIs: they can choose `furiosa-opt-serve` or compose opt-engine into their own frontend. vLLM and SGLang provide peer frontends through thin Python adapters. The `furiosa-opt-serve` request path stays in Rust.
+Its public `ServeEngine` API owns model discovery, task dispatch, admission, scheduling, local data-parallel routing, and lifecycle. HTTP and CLI adapters call that API directly.
 
 ## Current support
 
@@ -10,7 +10,7 @@ The service runs on one host, with all required chips and model processes there 
 
 Decoder generation supports data-parallel replicas of registered single-chip decoders, without tensor or pipeline parallelism. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
 
-Registered profiles cover text, image, audio, and video task inputs. The task catalog exposes generation, embedding, reranking, classification, standalone media encoding, and registered video generation when the selected model profile supports them.
+The [generated capability report](../../docs/models/serving-capability-matrix.json) lists registered checkpoint and task profiles.
 
 ## Run the service
 
@@ -47,13 +47,11 @@ Data-parallel routing selects a healthy group using the configured policy and re
 
 ## Tasks and media
 
-Each model profile declares the supported task, output, modalities, checkpoint constraints, and executable topology. The media path accepts typed image, audio, and video values, applies bounded preprocessing, and rejects unsupported model combinations before device execution.
-
-The OpenAI-compatible API preserves its documented request and response fields, and unsupported fields fail validation. Native Rust task methods expose typed inputs for model-specific media and scoring.
+The execution adapter validates each request against the selected model profile before allocating device operands. The media path accepts typed image, audio, and video values, applies bounded preprocessing, and rejects unsupported model combinations before device execution.
 
 ## Interfaces and deployment
 
-The HTTP API exposes task routes and operational endpoints, with authentication and resource limits configured for deployment.
+The HTTP API exposes task routes and operational endpoints, while native Rust task methods accept typed inputs for media and scoring. Authentication and resource limits are configured for deployment.
 
 | Interface | Routes or operations |
 | --- | --- |
@@ -63,13 +61,15 @@ The HTTP API exposes task routes and operational endpoints, with authentication 
 | Embedding and scoring | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /classify` |
 | Media | `POST /v1/encode`, `POST /v1/videos/sync` |
 
+The OpenAI-compatible API preserves its documented request and response fields, and unsupported fields fail validation.
+
 Non-loopback HTTP binds require an environment-backed API key. The server uses plain HTTP, so deployments terminate TLS at a trusted proxy; configured health and readiness routes bypass authentication, and metrics remain protected.
 
 Request bodies, media downloads, queues, and processor work have configured bounds. Readiness becomes true only after required model groups, weights, processors, and cache pools are usable.
 
 ## Design choices
 
-`furiosa-opt-serve` owns scheduling, sampling policy, cache policy, task classification, processing, and wire adapters while calling opt-engine's shared model execution, sampling, and embedding APIs. Typed output readback and media uploads remain in the frontend and use the engine's buffer and media constructors.
+The frontend follows established scheduling, prefix-cache, and media conventions while executing models through opt-engine's shared APIs.
 
 | Concern | Prior art | Frontend choice |
 | --- | --- | --- |

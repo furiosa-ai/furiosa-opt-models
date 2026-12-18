@@ -164,8 +164,8 @@ nav:
       - design/testing.md
       - design/ci.md
   - APIs and options:
-      - "furiosa-opt-engine's Python API": reference/python.md
-      - "furiosa-opt-engine's Rust API": reference/rust.md
+      - reference/python.md
+      - reference/rust.md
       - serving/vllm.md
       - serving/sglang.md
       - reference/environment.md

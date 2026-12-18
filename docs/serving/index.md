@@ -401,6 +401,8 @@ vLLM reports prompt and token logprobs through its native path, including scores
 
 ## What both plugins accept
 
+Both plugins validate frontend options and model placement before serving a checkpoint.
+
 - Each plugin overrides or checks some frontend options and refuses unsupported values at startup: [vLLM options](vllm.md), [SGLang options](sglang.md). Other options keep the frontend's behavior.
 - The engine accepts a tensor degree of 1 or a chip count the model is compiled to split over, and a pipeline degree of 1; startup refuses any other with the engine's reason.
 - The commands name checkpoints as examples; [Models](../models/index.md) lists every checkpoint that runs.
