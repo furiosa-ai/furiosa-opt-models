@@ -19,11 +19,11 @@ from furiosa_opt_vllm.admission import (
     adapters,
     decoder_options,
     encoder_options,
-    offload,
     speculative,
     verify_checkpoint,
 )
 from furiosa_opt_vllm.encoder_adapter import adapter_for
+from furiosa_opt_vllm.offloading import offload
 
 if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig, VllmConfig
