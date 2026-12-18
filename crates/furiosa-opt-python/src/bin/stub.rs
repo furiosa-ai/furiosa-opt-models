@@ -78,8 +78,8 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 );
                 text = patch(
                     text,
-                    "    \"Transfer\",\n",
-                    "    \"Transfer\",\n    \"generation\",\n",
+                    "    \"Weights\",\n",
+                    "    \"Weights\",\n    \"generation\",\n",
                 );
                 "__init__.pyi".to_string()
             }

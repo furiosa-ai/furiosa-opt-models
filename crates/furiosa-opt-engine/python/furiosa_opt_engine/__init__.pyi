@@ -174,7 +174,8 @@ class Decoder:
         adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
     ) -> HbmTensor:
         r"""
-        The vocabulary scores of every kept row, `[rows, vocabulary]`. Supported causal decoders
+        The vocabulary scores of every kept row, `[rows, vocabulary]`, using caller-owned
+        `weights`. Supported causal decoders
         return BF16 scores, reported by `HbmTensor.dtype`; projection accumulates in FP32 and
         rounds once to BF16. `to_host().numpy()` widens those stored values to their exact FP32
         representation. Llama NVFP4 uses its normalized root output for the same score path.
