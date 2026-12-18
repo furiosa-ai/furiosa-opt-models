@@ -953,6 +953,7 @@ impl Implementation {
     }
 
     /// Select the decoder implementation with BF16 cache pages whose scope serves `source`.
+    #[cfg(test)]
     pub(crate) fn choose_decoder(
         name: &str,
         implementations: &'static [Self],
@@ -1043,7 +1044,9 @@ impl Implementation {
                 Err(refusal) => refused.push(refusal),
             }
         }
-        let matching = served.iter().copied()
+        let matching = served
+            .iter()
+            .copied()
             .filter(|(implementation, _)| implementation.kv_cache_dtype == cache_dtype)
             .collect::<Vec<_>>();
         let invalid = |reason: String| LoadError::InvalidData {

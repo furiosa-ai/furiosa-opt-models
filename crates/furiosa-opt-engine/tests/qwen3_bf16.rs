@@ -11,7 +11,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{self, Cache, Encoding, HbmTensor, Instance, Keep, Model, Request, Rows};
+use furiosa_opt_engine::decoder::{
+    self, Cache, Encoding, HbmTensor, Instance, Keep, Model, Request, Rows,
+};
 use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Tiling, Weights};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
@@ -543,15 +545,12 @@ fn compare_fp8_and_bf16_kv(
     ) -> (Vec<Vec<f32>>, Vec<Vec<u8>>) {
         let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
         let mut device = device();
-        let mut options = LoadOptions::new().architecture("Qwen3Model").unwrap();
+        let mut options = decoder::Options::new().architecture("Qwen3Model").unwrap();
         if let Some(cache_dtype) = cache_dtype {
             options = options.kv_cache(cache_dtype);
         }
-        let model = options
-            .load(&mut device, &checkpoint)
-            .unwrap()
-            .decoder()
-            .unwrap();
+        let model = Decoder::new(&checkpoint, options).unwrap();
+        let weights = model.load(&mut device, &checkpoint).unwrap();
         let cache_spec = &model.limits().cache;
         let page_format = &cache_spec.pools[0].format;
         match cache_dtype {
@@ -613,7 +612,13 @@ fn compare_fp8_and_bf16_kv(
                 let input =
                     request(&mut device, &blocks, (cached, &tokens[cached..next]), keep).await;
                 let output = model
-                    .forward(&mut device, &cache, std::slice::from_ref(&input), &[])
+                    .forward(
+                        &mut device,
+                        &weights,
+                        &cache,
+                        std::slice::from_ref(&input),
+                        &[],
+                    )
                     .await
                     .unwrap();
                 if keep == Keep::Last {
@@ -1196,7 +1201,7 @@ fn refusals_read_no_weight() {
         assert_eq!(refused(result), (kind, name.to_string(), reason));
     }
     assert_eq!(
-        refused(parse(LoadOptions::new().kv_cache(Dtype::F8_E4M3))),
+        refused(open(decoder::Options::new().kv_cache(Dtype::F8_E4M3))),
         (
             "unsupported",
             "kv_cache".into(),

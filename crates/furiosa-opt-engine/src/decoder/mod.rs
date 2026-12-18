@@ -30,13 +30,13 @@ use crate::weights::Weights;
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::Context;
-use furiosa_opt_models::models::Class;
 use furiosa_opt_models::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_models::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
 };
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
+use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::modules::attention::key_value;
 use furiosa_opt_models::modules::language::{Classifier, Input, Selected};
 use furiosa_opt_models::modules::lora::{self, Rank, States};
@@ -461,10 +461,13 @@ impl Decoder {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
-        if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16) && options.quantization.is_some() {
+        if options.kv_cache.is_some_and(|dtype| dtype != Dtype::BF16)
+            && options.quantization.is_some()
+        {
             return Err(LoadError::Unsupported {
                 name: "kv_cache".into(),
-                reason: "a non-BF16 KV cache cannot be combined with online weight quantization".into(),
+                reason: "a non-BF16 KV cache cannot be combined with online weight quantization"
+                    .into(),
             });
         }
         load::read_quantized(checkpoint, options.quantization, |checkpoint| {
@@ -472,7 +475,10 @@ impl Decoder {
                 load::resolve_architecture(checkpoint, options.architecture)?;
             let cache_dtype = options.kv_cache.unwrap_or(Dtype::BF16);
             let (implementation, scope) = Implementation::choose_decoder_for_cache(
-                architecture, implementations, checkpoint, cache_dtype,
+                architecture,
+                implementations,
+                checkpoint,
+                cache_dtype,
             )?;
             let chips = implementation.chips();
             if options.chips.is_some_and(|chosen| chosen.get() != chips) {

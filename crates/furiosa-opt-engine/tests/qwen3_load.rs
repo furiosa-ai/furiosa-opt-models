@@ -96,9 +96,7 @@ fn one_line_serves_each_precision() {
     assert!(qwen3::fp8::ForCausalLM::scope(&bf16).is_err());
     let config = Decoder::new(&bf16, decoder::Options::new()).unwrap();
     assert_eq!((config.size(), config.precision()), ("8B", Dtype::BF16));
-    let fp8_cache = Decoder::new(&bf16, decoder::Options::new()
-        .kv_cache(Dtype::F8_E4M3))
-        .unwrap();
+    let fp8_cache = Decoder::new(&bf16, decoder::Options::new().kv_cache(Dtype::F8_E4M3)).unwrap();
     assert_eq!(
         (
             fp8_cache.size(),
@@ -112,9 +110,12 @@ fn one_line_serves_each_precision() {
 /// FP8 KV admission comes from a matching registry implementation, not from the weight dtype.
 #[test]
 fn fp8_cache_refuses_other_qwen3_precision_combinations() {
-    let error = Decoder::new(&QWEN3_8B_FP8.checkpoint(), decoder::Options::new()
-        .kv_cache(Dtype::F8_E4M3))
-        .unwrap_err();
+    let error = Decoder::new(
+        &QWEN3_8B_FP8.checkpoint(),
+        decoder::Options::new().kv_cache(Dtype::F8_E4M3),
+    )
+    .err()
+    .expect("the cache choice is unsupported");
     assert!(matches!(
         error,
         LoadError::Unsupported { ref name, ref reason }
@@ -122,10 +123,14 @@ fn fp8_cache_refuses_other_qwen3_precision_combinations() {
                 && reason == "Qwen3ForCausalLM checkpoint supports KV cache dtype(s) [BF16], not F8_E4M3"
     ));
 
-    let error = Decoder::new(&QWEN3_8B.checkpoint(), decoder::Options::new()
-        .quantization(Quantization::Fp8PerTensor)
-        .kv_cache(Dtype::F8_E4M3))
-        .unwrap_err();
+    let error = Decoder::new(
+        &QWEN3_8B.checkpoint(),
+        decoder::Options::new()
+            .quantization(Quantization::Fp8PerTensor)
+            .kv_cache(Dtype::F8_E4M3),
+    )
+    .err()
+    .expect("the cache choice is unsupported");
     assert!(matches!(
         error,
         LoadError::Unsupported { ref name, .. } if name == "kv_cache"
