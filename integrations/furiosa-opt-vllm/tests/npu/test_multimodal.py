@@ -48,8 +48,8 @@ class Medium(NamedTuple):
 @pytest.fixture(scope="module")
 def media() -> dict[str, Medium]:
     """vLLM's test assets by name: two images, a video of 32 frames and three audio clips."""
-    from huggingface_hub import hf_hub_download
     import numpy as np
+    from huggingface_hub import hf_hub_download
     from vllm.assets.audio import AudioAsset
     from vllm.assets.image import ImageAsset, ImageAssetName
     from vllm.assets.video import video_get_metadata, video_to_ndarrays
