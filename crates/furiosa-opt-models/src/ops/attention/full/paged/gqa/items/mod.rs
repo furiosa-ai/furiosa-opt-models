@@ -620,10 +620,10 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The maximum key has an exact BF16 numerator, so rounding the other value weight moves
-    /// the normalized output across a BF16 midpoint. Check both packed and wide item reductions.
+    /// Independent FP64 softmax selects the side of a BF16 output midpoint. Check both packed
+    /// and wide item reductions without deriving the expected value from rounded weights.
     #[tokio::test(flavor = "current_thread")]
-    async fn normalizes_the_rounded_value_weights() {
+    async fn matches_independent_softmax_at_a_bf16_midpoint() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(attend_items.topology());
         let row_width = stride::<KvHeads, Single>();
@@ -651,10 +651,9 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         let layers = count(1).to_hbm(&mut device.pdma).await.unwrap();
-        let score = f64::from(8.0 * 1.4140625 * SCALE);
-        let weight = bf16::from_f32((-score).exp() as f32).to_f32();
-        let expected = bf16::from_f32(1.875 / (1.0 + weight));
-        assert_eq!(expected, bf16::from_f32(1.375));
+        let score = 8.0f64 * 1.4140625 * f64::from(SCALE);
+        let expected = bf16::from_f32((1.875 / (1.0 + (-score).exp())) as f32);
+        assert_eq!(expected, bf16::from_f32(1.3671875));
         for tiling in [Tiling::Adaptive, Tiling::Fixed] {
             let plan = Plan::new::<KvHeads, Single, Head, Waves<WAVES>, Reach>(
                 &[[0, 1, 1, 0, 1]],
