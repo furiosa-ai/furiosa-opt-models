@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_n
 
 import torch
 from typing_extensions import override
+from vllm import envs
 
 from furiosa_opt_vllm.contracts import Contract
 from furiosa_opt_vllm.offloading import (
