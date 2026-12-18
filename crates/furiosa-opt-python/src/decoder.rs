@@ -916,17 +916,29 @@ pub(super) enum Keep {
     All,
 }
 
-/// What a decoder's call returns of each kept row.
-#[gen_stub_pyclass_enum]
-#[pyclass(
-    frozen,
-    eq,
-    eq_int,
-    rename_all = "SCREAMING_SNAKE_CASE",
-    module = "engine.decoder"
-)]
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Output {
+macro_rules! output_enum {
+    ($( $(#[$doc:meta])* $variant:ident = $value:literal ),+ $(,)?) => {
+        /// What a decoder's call returns of each kept row.
+        #[gen_stub_pyclass_enum]
+        #[pyclass(frozen, eq, eq_int, rename_all = "SCREAMING_SNAKE_CASE", module = "engine.decoder")]
+        #[derive(Clone, Copy, PartialEq)]
+        pub(super) enum Output { $( $(#[$doc])* $variant = $value, )+ }
+
+        impl From<decoder::Output> for Output {
+            fn from(output: decoder::Output) -> Self {
+                match output { $( decoder::Output::$variant => Self::$variant, )+ }
+            }
+        }
+
+        impl From<Output> for decoder::Output {
+            fn from(output: Output) -> Self {
+                match output { $( Output::$variant => Self::$variant, )+ }
+            }
+        }
+    };
+}
+
+output_enum! {
     /// Its greedy token ID.
     Tokens = 0,
     /// Its hidden values.
@@ -935,28 +947,6 @@ pub(super) enum Output {
     Scores = 2,
     /// Its vocabulary logits, before frontend sampling.
     Logits = 3,
-}
-
-impl From<decoder::Output> for Output {
-    fn from(output: decoder::Output) -> Self {
-        match output {
-            decoder::Output::Tokens => Self::Tokens,
-            decoder::Output::Hidden => Self::Hidden,
-            decoder::Output::Scores => Self::Scores,
-            decoder::Output::Logits => Self::Logits,
-        }
-    }
-}
-
-impl From<Output> for decoder::Output {
-    fn from(output: Output) -> Self {
-        match output {
-            Output::Tokens => Self::Tokens,
-            Output::Logits => Self::Logits,
-            Output::Hidden => Self::Hidden,
-            Output::Scores => Self::Scores,
-        }
-    }
 }
 
 /// A `Keep`, or the `range` of the rows a request keeps.

@@ -33,4 +33,8 @@ in one boundary call; frontend policy selects the applicable sampling path. See
 
 ## Finalize embeddings
 
-`furiosa-opt-serve` and vLLM use opt-engine's embedding finalization to apply requested dimensions and normalization. vLLM retains pooling-row selection and classification in its frontend; its adapter disables those finalization steps in the native pooler so the shared computation runs once. The [furiosa-opt-engine's Python API](../reference/python.md#finalize-embeddings) lists the binding.
+`furiosa-opt-serve` and vLLM use opt-engine's embedding finalization to apply requested dimensions and normalization. vLLM retains pooling-row selection and classification in its frontend; its adapter disables those finalization steps in the native pooler so the shared computation runs once. The [furiosa-opt-engine's Python API](../reference/engine.md#finalize-embeddings) lists the binding.
+
+## Choose sampling policy
+
+Each adapter decides whether a request needs frontend-owned policies such as vLLM processors, score reporting, watermarking, or speculative rejection. The common binding does not import frontend types: it batches sampling, output reads, observation, and state snapshots through opt-engine's Rust APIs. vLLM's mixed-path adapter preserves original row indexes when projecting metadata; SGLang owns grammar-state timing and the token feed required by its overlap scheduler.

@@ -25,7 +25,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
-from furiosa_opt_vllm.generation import draw, greedy, report, rust_sampler, sample
+from furiosa_opt_vllm.generation import draw, greedy, report, request_sampler, sample
 from furiosa_opt_vllm.runner import DeviceLogit, Logits, Runner
 from furiosa_opt_vllm.selection import Sampling, Speculation, accepted, choose
 
@@ -452,7 +452,7 @@ def test_native_active_policies_match_framework(monkeypatch, settings, expected)
         runner = _routing_runner([request])
         runner.input_batch = batch([request], processors=_inactive_processors(1))
         if name == "native":
-            _ = rust_sampler(runner, name)
+            _ = request_sampler(runner, name)
         forward = runner.selection.sampler.forward
 
         def fallback(values, metadata, forward=forward):
@@ -627,7 +627,7 @@ def test_unseeded_native_requests_follow_server_seed_across_request_ids():
                 for index in range(3)
             ]
             runner = _routing_runner(requests)
-            samplers = [rust_sampler(runner, request.req_id) for request in requests]
+            samplers = [request_sampler(runner, request.req_id) for request in requests]
             logits = [np.zeros(8, dtype=np.float32) for _ in requests]
             return [engine.sampling.sample_batch(samplers, logits)[0] for _ in range(16)]
 

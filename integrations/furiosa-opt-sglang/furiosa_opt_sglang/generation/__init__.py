@@ -247,7 +247,7 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
             i,
             slot,
             str(request.rid),
-            rust_sampler(runner, request, slot) if logits else None,
+            request_sampler(runner, request, slot) if logits else None,
             grammar_masks[i],
         )
         for i, (request, slot) in enumerate(zip(batch.reqs, slots, strict=True))
@@ -295,7 +295,7 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     return result
 
 
-def rust_sampler(runner: Runner, request: Req, slot: int) -> engine.sampling.LogitsSampler:
+def request_sampler(runner: Runner, request: Req, slot: int) -> engine.sampling.LogitsSampler:
     """Reuse the engine's per-request sampler, mapping SGLang's sampling fields once per request."""
     import furiosa_opt_engine as engine
 

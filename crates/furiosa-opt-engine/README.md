@@ -1,6 +1,6 @@
 # furiosa-opt-engine
 
-[![furiosa-opt-engine's Rust API](https://img.shields.io/badge/furiosa--opt--engine-Rust_API-orange)](https://developer.furiosa.ai/furiosa-opt-models/reference/rust/) [![furiosa-opt-engine's Python API](https://img.shields.io/badge/furiosa--opt--engine-Python_API-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/python/)
+[![furiosa-opt-engine's Rust API](https://img.shields.io/badge/furiosa--opt--engine-Rust_API-orange)](https://developer.furiosa.ai/furiosa-opt-models/reference/engine/#rust-api) [![furiosa-opt-engine's Python API](https://img.shields.io/badge/furiosa--opt--engine-Python_API-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/engine/#python-api)
 
 Load furiosa-opt-models checkpoints onto RNGD and execute model calls while the frontend chooses requests and assigns cache blocks.
 The Rust engine provides model execution, shared token sampling, and embedding finalization.

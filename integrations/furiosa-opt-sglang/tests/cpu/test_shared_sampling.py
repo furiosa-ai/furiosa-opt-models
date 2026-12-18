@@ -35,7 +35,7 @@ def test_logits_step_retains_its_sampled_token_before_overlap_returns(
     monkeypatch.setattr(
         generation.Schedule, "parse", lambda _: SimpleNamespace(inputs=object(), logprob=False)
     )
-    monkeypatch.setattr(generation, "rust_sampler", lambda *_: object())
+    monkeypatch.setattr(generation, "request_sampler", lambda *_: object())
     monkeypatch.setattr(generation, "grammar_token_masks", lambda *_: [None])
     monkeypatch.setattr(
         generation.sequence, "forward", lambda *_args, **_kwargs: [([(0, 0)], submission)]
@@ -92,7 +92,7 @@ def test_sglang_string_logit_bias_keys_reach_native_sampler_as_token_ids(
         origin_input_ids=[1],
         output_ids=[],
     )
-    generation.rust_sampler(SimpleNamespace(samplers={}), request, 2)
+    generation.request_sampler(SimpleNamespace(samplers={}), request, 2)
     assert seen["logit_bias"] == {2: 0.5}
 
 
@@ -132,7 +132,7 @@ def test_overlap_grammar_masks_follow_previous_result_acceptance(monkeypatch):
     monkeypatch.setattr(
         generation.Schedule, "parse", lambda _: SimpleNamespace(inputs=object(), logprob=False)
     )
-    monkeypatch.setattr(generation, "rust_sampler", lambda *_: object())
+    monkeypatch.setattr(generation, "request_sampler", lambda *_: object())
     monkeypatch.setattr(
         generation.sequence, "forward", lambda *_args, **_kwargs: [([(0, 0)], submission)]
     )

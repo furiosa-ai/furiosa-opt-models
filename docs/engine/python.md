@@ -1,7 +1,7 @@
 # Using the engine
 
 This page loads a checkpoint onto one RNGD chip, runs a three-token prompt and then appends the next token in the same KV cache, without a serving frontend.
-Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_engine` package, and the [furiosa-opt-engine's Python API](../reference/python.md) lists every signature.
+Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_engine` package, and the [furiosa-opt-engine's Python API](../reference/engine.md#python-api) lists every signature.
 
 ## Load a model
 

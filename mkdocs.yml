@@ -164,8 +164,7 @@ nav:
       - design/testing.md
       - design/ci.md
   - APIs and options:
-      - reference/python.md
-      - reference/rust.md
+      - reference/engine.md
       - serving/vllm.md
       - serving/sglang.md
       - reference/environment.md

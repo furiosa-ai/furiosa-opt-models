@@ -1,7 +1,8 @@
 """Keep device token outputs deferred until vLLM collects them.
 
 vLLM owns sampling and output policy. A speculative step reads target outputs at once because
-draft acceptance runs on the host.
+draft acceptance runs on the host. This adapter selects framework-policy paths; the common
+binding performs native sampling and output reads in batched Rust calls.
 """
 
 from __future__ import annotations
@@ -160,8 +161,8 @@ def greedy(params: SamplingParams) -> bool:
     )
 
 
-def rust_sampleable(params: SamplingParams | None) -> bool:
-    """Whether the Rust logits sampler covers this request without framework-only processors."""
+def engine_sampler_compatible(params: SamplingParams | None) -> bool:
+    """Whether this vLLM request can use the common engine sampler without frontend-only policy."""
     return (
         params is not None
         and params.sampling_type
@@ -171,13 +172,13 @@ def rust_sampleable(params: SamplingParams | None) -> bool:
     )
 
 
-def rust_sampler(runner: Runner, req_id: str) -> engine.sampling.LogitsSampler:
-    """Return the shared Rust sampler for one request, creating it from retained history once."""
+def request_sampler(runner: Runner, req_id: str) -> engine.sampling.LogitsSampler:
+    """Map vLLM fields to one retained engine sampler for the request."""
     import furiosa_opt_engine as engine
 
     request = runner.requests[req_id]
     params = request.sampling_params
-    assert rust_sampleable(params)
+    assert engine_sampler_compatible(params)
     sampler = runner.rust_samplers.get(req_id)
     if sampler is None:
         top_k = params.top_k if params.top_k is not None and params.top_k > 0 else None
@@ -261,7 +262,7 @@ def _native_eligible(
     request = runner.requests[req_id]
     return (
         (isinstance(rows[0], DeviceLogit) or req_id in runner.rust_samplers)
-        and rust_sampleable(request.sampling_params)
+        and engine_sampler_compatible(request.sampling_params)
         and request.prompt_token_ids is not None
         and request.prompt_embeds is None
         and not request.mm_features
@@ -391,7 +392,7 @@ def draw(
     if device_rows:
         import furiosa_opt_engine as engine
 
-        samplers = [rust_sampler(runner, req_id) for req_id in native_ids]
+        samplers = [request_sampler(runner, req_id) for req_id in native_ids]
         submissions: list[engine.decoder.Submission] = []
         submission_indexes: dict[int, int] = {}
         selected_rows: list[tuple[int, int]] = []
@@ -494,7 +495,7 @@ def draw(
         }
     if native_ids:
         native, snapshots = engine.sampling.sample_batch(
-            [rust_sampler(runner, req_id) for req_id in native_ids],
+            [request_sampler(runner, req_id) for req_id in native_ids],
             [values[req_id][0].detach().float().contiguous().numpy() for req_id in native_ids],
             snapshots=True,
         )
