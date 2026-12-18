@@ -1,6 +1,6 @@
 //! Frontend-neutral framing and row planning shared by decoder adapters.
 
-use super::{HbmTensor, Keep, Request, Rows};
+use super::{CacheSpec, HbmTensor, Keep, Request, Rows};
 use furiosa_opt_models::tensor::memory::Dtype;
 use std::collections::HashSet;
 use std::io;
@@ -97,7 +97,7 @@ impl CacheLayout<'_> {
                 .ok_or(PlanningError::ScheduledRows(
                     "sequence cache table is missing",
                 ))?;
-        if blocks.len() != self.block_sizes.len() || self.block_sizes.contains(&0) {
+        if blocks.len() != self.block_sizes.len() {
             return Err(PlanningError::ScheduledRows(
                 "cache group geometry is invalid",
             ));
@@ -289,8 +289,8 @@ impl ScheduledCall {
     /// Partition scheduled cache-backed rows without treating another request's fresh blocks as
     /// committed history in the same launch. Preserve request order across dependent calls.
     ///
-    /// `sequences` holds each sequence's physical block lists, one per cache group; `block_sizes`
-    /// gives tokens per block in the same group order. Shared blocks are conservatively separated
+    /// `sequences` holds each sequence's physical block lists, one per cache group. The cache
+    /// specification supplies each group's block size. Shared blocks are conservatively separated
     /// whenever one request writes a block another reads or writes, including partial blocks.
     pub fn partition_cached(
         rows: &[ScheduledRow],
@@ -298,8 +298,22 @@ impl ScheduledCall {
         row_limit: usize,
         prompt_slots: Option<usize>,
         sequences: &[&[Vec<u32>]],
-        block_sizes: &[usize],
+        cache: &CacheSpec,
     ) -> Result<Vec<ScheduledChunk>, PlanningError> {
+        let block_sizes = cache
+            .groups
+            .iter()
+            .map(|group| {
+                cache
+                    .pools
+                    .get(group.pool)
+                    .map(|pool| pool.block)
+                    .filter(|&block| block > 0)
+                    .ok_or(PlanningError::ScheduledRows(
+                        "cache group geometry is invalid",
+                    ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Self::partition_on(
             rows,
             selection,
@@ -307,7 +321,7 @@ impl ScheduledCall {
             prompt_slots,
             Some(CacheLayout {
                 sequences,
-                block_sizes,
+                block_sizes: &block_sizes,
             }),
         )
     }
@@ -458,6 +472,20 @@ pub fn token_operand(ids: &[i64], vocabulary: Option<usize>) -> Result<Vec<i32>,
 mod tests {
     use super::*;
 
+    fn one_cache_group(block: usize) -> CacheSpec {
+        CacheSpec {
+            pools: vec![super::super::Pool {
+                block,
+                bytes: block * 2,
+            }],
+            groups: vec![super::super::Group {
+                pool: 0,
+                layers: 0..1,
+                kind: super::super::Kind::Paged { window: None },
+            }],
+        }
+    }
+
     fn row(
         sequence: usize,
         position: usize,
@@ -557,7 +585,7 @@ mod tests {
                 512,
                 Some(4),
                 &sequences,
-                &[16],
+                &one_cache_group(16),
             )
             .unwrap()
         };
@@ -621,7 +649,7 @@ mod tests {
                 8,
                 None,
                 &sequences,
-                &[16],
+                &one_cache_group(16),
             )
             .unwrap();
             assert_eq!(
@@ -631,6 +659,26 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn refuses_invalid_cache_group_geometry_before_planning() {
+        for cache in [
+            CacheSpec {
+                groups: vec![super::super::Group {
+                    pool: 1,
+                    layers: 0..1,
+                    kind: super::super::Kind::Paged { window: None },
+                }],
+                ..one_cache_group(16)
+            },
+            one_cache_group(0),
+        ] {
+            assert!(matches!(
+                ScheduledCall::partition_cached(&[], RowSelection::All, 8, None, &[], &cache),
+                Err(PlanningError::ScheduledRows("cache group geometry is invalid"))
+            ));
         }
     }
 
