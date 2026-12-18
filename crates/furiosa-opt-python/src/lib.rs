@@ -32,8 +32,8 @@ use tokio::runtime::Runtime;
 
 mod cache;
 mod decoder;
-mod host_buffer_pool;
 mod encoder;
+mod host_buffer_pool;
 mod model;
 mod stub;
 mod tensor;

@@ -215,7 +215,7 @@ pub struct Instance<D> {
     tiling: Tiling,
 }
 
-impl<D: Decoder> Instance<D> {
+impl<D> Instance<D> {
     pub fn new(decoder: D, tiling: Tiling) -> Self {
         Self { decoder, tiling }
     }
