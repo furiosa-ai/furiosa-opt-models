@@ -37,6 +37,14 @@ furiosa = "furiosa_opt_sglang:activate"
 furiosa = "furiosa_opt_sglang:register"
 # --8<-- [end:entry-points]
 
+# --8<-- [start:diffusion-entry-points]
+[project.entry-points."sglang.multimodal_gen.platforms"]
+furiosa = "furiosa_opt_sglang.diffusion:activate"
+
+[project.entry-points."sglang.multimodal_gen.plugins"]
+furiosa = "furiosa_opt_sglang.diffusion:register"
+# --8<-- [end:diffusion-entry-points]
+
 [tool.uv.build-backend]
 module-root = ""
 
