@@ -146,6 +146,8 @@ class Copy:
         When the copy was submitted, began moving and ended (CLOCK_MONOTONIC ns, 0 until then).
         """
 
+@typing.final
+@typing_extensions.disjoint_base
 class Decoder:
     r"""
     A stateless decoder executable selected from a checkpoint's config: what its calls hold and
