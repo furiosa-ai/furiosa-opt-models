@@ -167,7 +167,11 @@ fn model_info(
             .map(crate::execution::ScoringTaskProfile::task)
             .or(task),
         required_chips_per_group: chips,
-        topologies: crate::catalog::registered_topologies(chips),
+        topologies: if task == Some(TaskKind::Pipeline) {
+            Vec::new()
+        } else {
+            crate::catalog::registered_topologies(chips)
+        },
     }
 }
 

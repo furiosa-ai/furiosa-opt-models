@@ -1,6 +1,5 @@
 use crate::topology::ModelTopology;
 use crate::{ServeError, execution::CheckpointSnapshot};
-use furiosa_opt_engine::Checkpoint;
 use furiosa_opt_engine::decoder;
 use furiosa_opt_std::prelude::Device;
 use std::num::NonZeroUsize;
@@ -13,7 +12,6 @@ use super::super::batch::DecoderOutput;
 use super::super::cache_layout::CacheLayout;
 use super::super::decoder::{DecoderInstance, DecoderLoadPlan};
 use super::instance::{DecoderGroupInstance, DecoderGroupProfile, DecoderStageInstance};
-use super::media_load::MediaEncoderLoadPlan;
 
 /// Physical KV cache capacity accepted for one loaded decoder group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +35,6 @@ impl CacheBudget {
 pub struct DecoderGroupLoadPlan {
     topology: ModelTopology,
     stages: Vec<DecoderStageLoadPlan>,
-    media_encoder: Option<MediaEncoderLoadPlan>,
     cache_budget: CacheBudget,
 }
 
@@ -47,7 +44,6 @@ struct DecoderStageLoadPlan {
 }
 
 struct LoadedDecoderStage<M> {
-    placement: ModelStagePlacement,
     device: Device,
     model: M,
 }
@@ -77,75 +73,23 @@ impl DecoderGroupLoadPlan {
         let layer_count = full_model.decoder_layers().ok_or_else(|| {
             ServeError::Internal("registered decoder has no static layer count".into())
         })?;
-        let stage_placements = if topology.pipeline_parallel() == 1 {
-            plan_decoder_stages(
-                &placement,
-                topology,
-                DecoderStagePlanning::Balanced { layer_count },
-            )?
-        } else {
-            let layer_bytes = checkpoint_layer_bytes(full_model.checkpoint(), layer_count)?;
-            plan_decoder_stages(
-                &placement,
-                topology,
-                DecoderStagePlanning::ByLayerBytes {
-                    layer_bytes: &layer_bytes,
-                },
-            )?
-        };
-        let stage_count = stage_placements.len();
-        let stages = if topology.pipeline_parallel() == 1 {
-            let stage_placement = stage_placements.into_iter().next().ok_or_else(|| {
-                ServeError::Internal("single-stage decoder placement was empty".into())
-            })?;
-            vec![DecoderStageLoadPlan {
-                decoder: full_model,
-                placement: stage_placement,
-            }]
-        } else {
-            let final_output = full_model.output();
-            if !matches!(final_output, DecoderOutput::Tokens) {
-                return Err(ServeError::Unsupported(
-                    "pipeline decoders must return tokens from the final stage".into(),
-                ));
-            }
-            stage_placements
-                .into_iter()
-                .enumerate()
-                .map(|(index, placement)| {
-                    let output = if index + 1 == stage_count {
-                        final_output
-                    } else {
-                        DecoderOutput::Hidden
-                    };
-                    let decoder = DecoderLoadPlan::resolve(
-                        snapshot,
-                        decoder_options(topology.tensor_parallel(), 1)?
-                            .layers(placement.layers().as_range()),
-                    )?;
-                    Ok(DecoderStageLoadPlan { decoder, placement })
-                })
-                .collect::<Result<Vec<_>, ServeError>>()?
-        };
+        let stage_placement = plan_decoder_stages(
+            &placement,
+            topology,
+            DecoderStagePlanning::Balanced { layer_count },
+        )?
+        .into_iter()
+        .next()
+        .ok_or_else(|| ServeError::Internal("single-chip decoder placement was empty".into()))?;
+        let stages = vec![DecoderStageLoadPlan {
+            decoder: full_model,
+            placement: stage_placement,
+        }];
         Ok(Self {
             topology,
             stages,
-            media_encoder: None,
             cache_budget,
         })
-    }
-
-    /// Resolve a decoder and its checkpoint's media encoder for one group-owned device.
-    pub fn resolve_with_media_encoder(
-        snapshot: &CheckpointSnapshot,
-        topology: ModelTopology,
-        placement: ModelGroupPlacement,
-        output: Option<DecoderOutput>,
-        cache_budget: CacheBudget,
-    ) -> Result<Self, ServeError> {
-        let mut plan = Self::resolve(snapshot, topology, placement, output, cache_budget)?;
-        plan.media_encoder = Some(MediaEncoderLoadPlan::resolve(snapshot, topology)?);
-        Ok(plan)
     }
 
     /// Return the task output checked during preflight.
@@ -180,11 +124,7 @@ impl DecoderGroupLoadPlan {
                     ))
                 })?;
             let model = stage.decoder.load_served(&mut device)?;
-            loaded_stages.push(LoadedDecoderStage {
-                placement,
-                device,
-                model,
-            });
+            loaded_stages.push(LoadedDecoderStage { device, model });
         }
 
         let mut required_cache_bytes = 0usize;
@@ -207,51 +147,17 @@ impl DecoderGroupLoadPlan {
             )));
         }
 
-        let stage_profiles = loaded_stages
-            .iter()
-            .map(|stage| {
-                let model = &stage.model;
-                let limits = model.model.limits();
-                super::super::batch::DecoderProfile::new(
-                    limits.window,
-                    limits.rows,
-                    model.model.output().into(),
-                    model.output_width,
-                    None,
-                    None,
-                )
-            })
-            .collect::<Vec<_>>();
-        let profile = DecoderGroupProfile {
-            topology: self.topology,
-            decoder: super::super::batch::DecoderProfile::pipeline(&stage_profiles)?,
-        };
-
-        let mut media_encoder_plan = self.media_encoder;
         let mut stages = Vec::with_capacity(loaded_stages.len());
-        for (index, stage) in loaded_stages.into_iter().enumerate() {
-            let LoadedDecoderStage {
-                placement,
-                mut device,
-                model,
-            } = stage;
-            let media_encoder = if index == 0 {
-                media_encoder_plan
-                    .take()
-                    .map(|plan| plan.load(&mut device))
-                    .transpose()?
-            } else {
-                None
-            };
+        for stage in loaded_stages {
+            let LoadedDecoderStage { mut device, model } = stage;
             let decoder = DecoderInstance::from_decoder(&device, model, self.cache_budget)?;
-            stages.push(DecoderStageInstance {
-                placement,
-                decoder,
-                media_encoder,
-                device,
-            });
+            stages.push(DecoderStageInstance { decoder, device });
         }
 
+        let profile = DecoderGroupProfile {
+            topology: self.topology,
+            decoder: stages[0].decoder.profile(),
+        };
         let specs = stages
             .iter()
             .map(|stage| stage.decoder.cache_spec())
@@ -277,46 +183,4 @@ fn decoder_options(
     let topology = ModelTopology::new(tensor_parallel, pipeline_parallel)
         .map_err(|error| ServeError::Config(error.to_string()))?;
     Ok(decoder::Options::default().chips(topology.chips())?)
-}
-
-/// Sum each checkpoint decoder layer's tensor bytes for deterministic PP placement.
-fn checkpoint_layer_bytes(
-    checkpoint: &Checkpoint,
-    layer_count: usize,
-) -> Result<Vec<usize>, ServeError> {
-    let mut bytes_by_layer = vec![0usize; layer_count];
-    for name in checkpoint.names() {
-        let Some(layer) = checkpoint_layer_index(&name) else {
-            continue;
-        };
-        if layer >= layer_count {
-            return Err(ServeError::Config(format!(
-                "checkpoint tensor {name:?} names decoder layer {layer}; registered depth is {layer_count}"
-            )));
-        }
-        let tensor_bytes = checkpoint
-            .get(&name)
-            .ok_or_else(|| ServeError::Internal(format!("checkpoint lost tensor {name:?}")))?
-            .data()
-            .len();
-        bytes_by_layer[layer] = bytes_by_layer[layer]
-            .checked_add(tensor_bytes)
-            .ok_or_else(|| ServeError::Config("decoder layer weight bytes overflow".into()))?;
-    }
-    if bytes_by_layer.contains(&0) {
-        return Err(ServeError::Unsupported(
-            "checkpoint does not expose non-empty safetensors for every decoder layer".into(),
-        ));
-    }
-    Ok(bytes_by_layer)
-}
-
-fn checkpoint_layer_index(name: &str) -> Option<usize> {
-    let mut components = name.split('.');
-    while let Some(component) = components.next() {
-        if component == "layers" {
-            return components.next()?.parse().ok();
-        }
-    }
-    None
 }

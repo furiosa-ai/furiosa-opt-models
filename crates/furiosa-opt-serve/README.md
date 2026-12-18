@@ -8,7 +8,7 @@ Its public `ServeEngine` API owns model discovery, task dispatch, admission, sch
 
 The service runs on one host, with all required chips and model processes there and one process by default. Multi-host execution remains future work.
 
-Decoder generation supports greedy text output and data-parallel replicas of registered single-chip token-output decoders, without tensor or pipeline parallelism. Non-default sampling controls, constrained generation, and logprob requests are rejected. Pooled embedding serving and decoder media-feature overrides are unavailable. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
+Decoder generation supports greedy text output and data-parallel replicas of registered single-chip token-output decoders with paged KV caches, without tensor or pipeline parallelism. Non-default sampling controls, constrained generation, and logprob requests are rejected. Pooled embedding serving and decoder media-feature overrides are unavailable. The frontend selects default engine decoder options; quantization overrides, LoRA, and batch invariance are not exposed. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
 
 The [model inventory](../../docs/models/inventory.json) defines pinned checkpoints. The serving configuration declares task profiles, and `inspect-model` checks each configured checkpoint against opt-engine.
 
@@ -35,7 +35,7 @@ chips = [0]
 
 ## Request path
 
-An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata.
+An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The OpenAI module owns protocol DTOs and task handlers; native HTTP owns generation/encoding wire formats and operational routes. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata.
 
 ## Scheduling and cache
 
@@ -47,7 +47,7 @@ Data-parallel routing selects a healthy group using the configured policy and re
 
 ## Tasks and media
 
-The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. The `media::h3` module owns H3's worker, schedule, and fixed latent profile; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected.
+The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. Gemma4 preprocessing is owned by `media::processor::gemma4`. The `media::h3` module owns H3's worker, schedule, and fixed latent profile; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected.
 
 ## Interfaces and deployment
 

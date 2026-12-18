@@ -25,6 +25,9 @@ pub struct TaskCapabilitySpec {
     pub max_rows: usize,
     #[serde(default)]
     pub topologies: Vec<ModelTopology>,
+    /// Fixed physical chip width for a pipeline with no decoder TP/PP topology.
+    #[serde(default)]
+    pub fixed_chips: Option<std::num::NonZeroUsize>,
     #[serde(default)]
     pub sampler: Vec<SamplerFeature>,
 }
@@ -39,6 +42,8 @@ pub struct TaskCapabilities {
     context_window: usize,
     max_rows: usize,
     topologies: Vec<ModelTopology>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_chips: Option<std::num::NonZeroUsize>,
     sampler: Vec<SamplerFeature>,
 }
 
@@ -70,6 +75,11 @@ impl TaskCapabilities {
 
     pub fn topologies(&self) -> &[ModelTopology] {
         &self.topologies
+    }
+
+    /// Physical chip width of a fixed pipeline, independent of decoder TP/PP.
+    pub fn fixed_chips(&self) -> Option<usize> {
+        self.fixed_chips.map(std::num::NonZeroUsize::get)
     }
 
     pub fn sampler(&self) -> &[SamplerFeature] {
@@ -107,7 +117,12 @@ impl TaskCapabilities {
         {
             return Err(CapabilityError::DuplicateSamplerFeature(*feature));
         }
-        if self.topologies.is_empty() {
+        if self.fixed_chips.is_some()
+            && (self.task != TaskKind::Pipeline || !self.topologies.is_empty())
+        {
+            return Err(CapabilityError::InvalidFixedPlacement);
+        }
+        if self.topologies.is_empty() && self.fixed_chips.is_none() {
             return Err(CapabilityError::NoTopologies);
         }
         let mut seen = std::collections::HashSet::with_capacity(self.topologies.len());
@@ -133,6 +148,7 @@ impl TryFrom<TaskCapabilitySpec> for TaskCapabilities {
             context_window: spec.context_window,
             max_rows: spec.max_rows,
             topologies: spec.topologies,
+            fixed_chips: spec.fixed_chips,
             sampler: spec.sampler,
         };
         capabilities.validate()?;
@@ -151,6 +167,7 @@ pub enum CapabilityError {
     DuplicateModality(Modality),
     DuplicateSamplerFeature(SamplerFeature),
     NoTopologies,
+    InvalidFixedPlacement,
     DuplicateTopology(ModelTopology),
 }
 
@@ -177,6 +194,9 @@ impl fmt::Display for CapabilityError {
             Self::DuplicateSamplerFeature(feature) => {
                 write!(formatter, "sampler feature {feature:?} is repeated")
             }
+            Self::InvalidFixedPlacement => formatter.write_str(
+                "fixed chip placement requires a pipeline task and no decoder topologies",
+            ),
             Self::NoTopologies => formatter.write_str("at least one topology is required"),
             Self::DuplicateTopology(topology) => {
                 write!(formatter, "topology {topology:?} is repeated")

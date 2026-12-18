@@ -7,11 +7,11 @@ use symphonia::core::{
     formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
 };
 
-use super::{InputLimits, MediaInput, MediaProfile, ServeError};
+use super::{Gemma4MediaProfile, InputLimits, MediaInput, ServeError};
 
 pub(super) fn process_audio(
     input: &MediaInput,
-    profile: MediaProfile,
+    profile: Gemma4MediaProfile,
     limits: &InputLimits,
 ) -> Result<Vec<f32>, ServeError> {
     if !input.mime_type.starts_with("audio/") {
@@ -24,9 +24,9 @@ pub(super) fn process_audio(
         .ok_or_else(|| ServeError::InvalidRequest("audio has no decodable audio track".into()))
 }
 
-pub(super) fn process_audio_bytes(
+pub(crate) fn process_audio_bytes(
     bytes: &[u8],
-    profile: MediaProfile,
+    profile: Gemma4MediaProfile,
     limits: &InputLimits,
 ) -> Result<Option<Vec<f32>>, ServeError> {
     let source = MediaSourceStream::new(Box::new(Cursor::new(bytes.to_vec())), Default::default());

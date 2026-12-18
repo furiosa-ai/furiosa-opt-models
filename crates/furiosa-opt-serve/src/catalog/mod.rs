@@ -90,7 +90,11 @@ pub fn engine_registry() -> Vec<EngineRegistryInfo> {
                     task: is_pipeline_class(implementation.class()).then_some(TaskKind::Pipeline),
                     required_chips: implementation.chips(),
                     output: None,
-                    topologies: registered_topologies(implementation.chips()),
+                    topologies: if is_pipeline_class(implementation.class()) {
+                        Vec::new()
+                    } else {
+                        registered_topologies(implementation.chips())
+                    },
                 })
                 .collect(),
         })

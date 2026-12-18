@@ -1,9 +1,6 @@
 use crate::execution::cache::PagedCache;
-use crate::execution::model::LoadedEncoder as MediaEncoder;
 use crate::topology::ModelTopology;
 use furiosa_opt_std::prelude::Device;
-
-use crate::placement::ModelStagePlacement;
 
 use super::super::batch::DecoderProfile;
 use super::super::decoder::DecoderInstance;
@@ -16,7 +13,7 @@ pub struct DecoderGroupProfile {
 }
 
 impl DecoderGroupProfile {
-    /// TP/PP shape loaded by this group.
+    /// Single-chip decoder topology loaded by this group.
     pub const fn topology(self) -> ModelTopology {
         self.topology
     }
@@ -27,7 +24,7 @@ impl DecoderGroupProfile {
     }
 }
 
-/// One opaque loaded decoder group with ordered stage and logical cache ownership.
+/// One loaded single-chip decoder group with logical cache ownership.
 pub struct DecoderGroupInstance {
     pub(super) stages: Vec<DecoderStageInstance>,
     pub(super) cache: PagedCache,
@@ -35,11 +32,9 @@ pub struct DecoderGroupInstance {
     pub(super) poisoned: bool,
 }
 
-/// One pipeline stage owns its model buffers and cache before its device context is dropped.
+/// A decoder owns its model buffers and cache before its device context is dropped.
 pub(super) struct DecoderStageInstance {
-    pub(super) placement: ModelStagePlacement,
     pub(super) decoder: DecoderInstance,
-    pub(super) media_encoder: Option<Box<MediaEncoder>>,
     pub(super) device: Device,
 }
 

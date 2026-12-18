@@ -28,9 +28,3 @@ pub(super) fn record_decoder_phase(
     )
     .record(elapsed);
 }
-
-/// Frontend-owned stage operands; current required model profiles use token input.
-pub(crate) enum StageInput<'a> {
-    Tokens,
-    Activations(&'a furiosa_opt_engine::decoder::HbmTensor),
-}

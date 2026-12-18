@@ -259,6 +259,14 @@ impl ModelConfig {
                 self.alias
             )));
         }
+        if self.tensor_parallel != 1 || self.pipeline_parallel != 1 {
+            return Err(ServeError::Unsupported("this frontend supports single-chip decoder replicas; TP/PP are unsupported, and H3 uses explicit four-chip placement".into()));
+        }
+        if self.decoder_output == DecoderOutputMode::Hidden {
+            return Err(ServeError::Unsupported(
+                "pooled embedding serving is unsupported".into(),
+            ));
+        }
         let configured_topology = ModelTopology::new(self.tensor_parallel, self.pipeline_parallel)
             .map_err(|error| {
                 ServeError::Config(format!(

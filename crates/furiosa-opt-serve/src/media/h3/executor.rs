@@ -10,7 +10,6 @@ use std::{
     thread,
 };
 
-use crate::topology::ModelTopology;
 use async_trait::async_trait;
 use furiosa_opt_std::prelude::Placement;
 use tokio::sync::{Semaphore, mpsc};
@@ -269,7 +268,10 @@ impl VideoGenerationExecutor for H3VideoExecutor {
             generates: vec![Modality::Video, Modality::Audio],
             context_window: H3_MAX_PROMPT_TOKENS,
             max_rows: 1,
-            topologies: vec![ModelTopology::SINGLE],
+            topologies: Vec::new(),
+            fixed_chips: std::num::NonZeroUsize::new(
+                furiosa_opt_engine::diffusion::minimax_h3::Pipeline::CHIPS,
+            ),
             sampler: Vec::new(),
         })
         .expect("H3 has a valid fixed-profile pipeline capability")

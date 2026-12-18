@@ -32,13 +32,11 @@ pub(super) fn validate_batch(
     batch: &DecoderBatch,
     request_cache: &PagedCache,
     profile: DecoderProfile,
-    keep_all_rows: bool,
 ) -> Result<StepPlan, ServeError> {
-    if !profile.supports_input_overrides()
-        && batch
-            .calls
-            .iter()
-            .any(|call| !call.media_features.is_empty())
+    if batch
+        .calls
+        .iter()
+        .any(|call| !call.media_features.is_empty())
     {
         return Err(ServeError::Unsupported(
             "loaded decoder does not accept media feature rows".into(),
@@ -89,11 +87,7 @@ pub(super) fn validate_batch(
                 "decoder output selection is outside appended rows".into(),
             ));
         }
-        let kept = if keep_all_rows {
-            call.token_ids.len()
-        } else {
-            selected
-        };
+        let kept = selected;
         expected_output_rows = expected_output_rows.checked_add(kept).ok_or_else(|| {
             ServeError::InvalidRequest("decoder output row count overflows".into())
         })?;
@@ -131,7 +125,6 @@ pub(super) async fn upload_requests(
     request_cache: &PagedCache,
     batch: &DecoderBatch,
     plan: &StepPlan,
-    keep_all_rows: bool,
 ) -> Result<Vec<decoder::Request>, ServeError> {
     let mut requests = Vec::with_capacity(batch.calls.len());
     for (call, call_plan) in batch.calls.iter().zip(&plan.calls) {
@@ -140,19 +133,10 @@ pub(super) async fn upload_requests(
             call.lease.request_pages(),
             call_plan.extent,
         )?;
-        let request = upload_token_request(
-            device,
-            &call.token_ids,
-            rows,
-            call.input_start,
-            if keep_all_rows {
-                decoder::Keep::All
-            } else {
-                call.keep
-            },
-        )
-        .await
-        .map_err(|error| ServeError::Device(format!("upload decoder input: {error}")))?;
+        let request =
+            upload_token_request(device, &call.token_ids, rows, call.input_start, call.keep)
+                .await
+                .map_err(|error| ServeError::Device(format!("upload decoder input: {error}")))?;
         requests.push(request);
     }
     Ok(requests)

@@ -23,7 +23,7 @@ use crate::{
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
     media::{
         encoding::encode_processed_media_with_check,
-        processor::{MediaProcessor, ProcessedMedia},
+        processor::{Gemma4MediaProcessor, ProcessedMedia},
     },
     request::{EncodeInput, EncodeResponse, Modality, RequestContext},
     scheduling::router::{round_robin_healthy, workers_ready},
@@ -38,7 +38,7 @@ pub(crate) struct MediaEncoderExecutor {
     alias: String,
     workers: Vec<MediaGroupHandle>,
     next_group: AtomicUsize,
-    processor: Arc<MediaProcessor>,
+    processor: Arc<Gemma4MediaProcessor>,
     topology: ModelTopology,
     max_rows: usize,
     limits: RequestLimits,
@@ -128,7 +128,7 @@ impl MediaEncoderExecutor {
         let topology = placement.decoder_topology()?;
         let load_plan = MediaEncoderLoadPlan::resolve(&snapshot, topology)?;
         drop(load_plan);
-        let processor = Arc::new(MediaProcessor::load(&snapshot)?);
+        let processor = Arc::new(Gemma4MediaProcessor::load(&snapshot)?);
         let accepting = Arc::new(AtomicBool::new(true));
         let mut workers = Vec::with_capacity(model.data_parallel);
         let mut max_rows = None;
@@ -255,6 +255,7 @@ impl EncodeExecutor for MediaEncoderExecutor {
             context_window: 0,
             max_rows: self.max_rows,
             topologies: vec![self.topology],
+            fixed_chips: None,
             sampler: Vec::new(),
         })
         .expect("a media encoder has valid row and topology limits")

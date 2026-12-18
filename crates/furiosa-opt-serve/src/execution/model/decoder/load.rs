@@ -127,8 +127,6 @@ impl DecoderInstance {
             limits.rows,
             decoder.model.output().into(),
             decoder.output_width,
-            None,
-            None,
         );
         let request_pool_indexes = (0..limits.cache.pools.len()).collect();
         Ok(Self {
@@ -304,87 +302,21 @@ impl DecoderInstance {
     }
 
     /// Submit one pipeline stage with an optional activation from the preceding stage.
-    pub async fn forward_stage_tracked(
+    pub async fn forward_tracked(
         &self,
         device: &mut Device,
         requests: &[decoder::Request],
         adapters: &[Option<&decoder::Adapter>],
-        input: crate::execution::model::decoder::StageInput<'_>,
     ) -> io::Result<Submission<decoder::HbmTensor>> {
-        if let crate::execution::model::decoder::StageInput::Activations(activations) = &input {
-            validate_stage_activations(
-                activations,
+        self.decoder
+            .model
+            .forward_tracked(
+                device,
+                &self.decoder.weights,
+                &self.cache,
                 requests,
-                self.profile.stage_input_width(),
-                self.profile.row_limit(),
-            )?;
-        }
-        match input {
-            crate::execution::model::decoder::StageInput::Tokens => {
-                self.decoder
-                    .model
-                    .forward_tracked(
-                        device,
-                        &self.decoder.weights,
-                        &self.cache,
-                        requests,
-                        adapters,
-                    )
-                    .await
-            }
-            crate::execution::model::decoder::StageInput::Activations(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the selected furiosa-opt-serve profile has no activation-input stage adapter",
-            )),
-        }
+                adapters,
+            )
+            .await
     }
-}
-
-/// Validate a previous stage's complete BF16 row output before passing it to a decoder stage.
-fn validate_stage_activations(
-    activations: &decoder::HbmTensor,
-    requests: &[decoder::Request],
-    hidden_width: Option<usize>,
-    row_capacity: usize,
-) -> io::Result<()> {
-    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-    let Some(hidden_width) = hidden_width else {
-        return Err(invalid(
-            "decoder stage does not declare an activation width",
-        ));
-    };
-    if activations.dtype
-        != furiosa_opt_models::tensor::memory::dtype::<furiosa_opt_std::prelude::bf16>()?
-    {
-        return Err(invalid("pipeline activation input must use BF16"));
-    }
-    if activations.shape.len() != 2
-        || activations.shape[1] != hidden_width
-        || activations.shape[0] > row_capacity
-    {
-        return Err(invalid(
-            "pipeline activation input must match the decoder's [rows, hidden] width",
-        ));
-    }
-    let expected_rows = requests
-        .iter()
-        .try_fold(0usize, |rows, request| {
-            rows.checked_add(request.tokens.len())
-        })
-        .ok_or_else(|| invalid("pipeline activation row count overflows"))?;
-    if activations.shape[0] != expected_rows || expected_rows == 0 {
-        return Err(invalid(
-            "pipeline activation rows must match every input token row",
-        ));
-    }
-    let expected_bytes = expected_rows
-        .checked_mul(hidden_width)
-        .and_then(|elements| elements.checked_mul(size_of::<furiosa_opt_std::prelude::bf16>()))
-        .ok_or_else(|| invalid("pipeline activation size overflows"))?;
-    if activations.buffer.size() != expected_bytes {
-        return Err(invalid(
-            "pipeline activation shape does not match its HBM buffer",
-        ));
-    }
-    Ok(())
 }

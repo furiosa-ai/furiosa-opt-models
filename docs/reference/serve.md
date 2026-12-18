@@ -4,7 +4,7 @@
 
 ## Rust service interface
 
-The service accepts typed requests, executes configured models, and retains scheduling and lifecycle state behind `ServeEngine`.
+The service accepts typed requests, executes configured models, and retains scheduling and lifecycle state behind `ServeEngine`. It configures default decoder options and accepts single-chip, paged-cache decoder replicas; engine features such as quantization overrides, LoRA, batch invariance, pooled embeddings, and decoder TP/PP are not exposed. Unsupported requests fail explicitly. H3 reports a fixed four-chip placement rather than a decoder TP/PP topology.
 
 | Interface | Canonical source |
 | --- | --- |

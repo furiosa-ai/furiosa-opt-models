@@ -11,7 +11,6 @@ mod group;
 mod h3;
 mod inspection;
 pub(crate) mod readback;
-mod transfer;
 
 pub(crate) use batch::{
     CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput, DecoderStepError,

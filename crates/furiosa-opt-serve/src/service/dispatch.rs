@@ -290,6 +290,8 @@ impl ServeEngine {
         Ok(Box::pin(stream))
     }
 
+    /// Parse and validate an embedding request; no embedding task is configured by this frontend.
+    /// Unsupported requests retain the HTTP adapter's explicit rejection contract.
     pub async fn embed(
         &self,
         request: ServiceRequest<EmbeddingInput>,
@@ -314,19 +316,10 @@ impl ServeEngine {
         let model = alias.as_str();
         preflight_embedding(&input, &self.inner.config.limits)?;
         self.inner.catalog.require_task(&model, TaskKind::Embed)?;
-        let executors = self.inner.executors.get(model).ok_or_else(|| {
-            ServeError::ModelUnavailable(format!("model {:?} has no loaded execution group", model))
-        })?;
-        let executor = executors.embedding().ok_or_else(|| {
-            ServeError::ModelUnavailable(format!(
-                "model {:?} has no loaded embedding executor",
-                model
-            ))
-        })?;
-        let response = executor
-            .embed(input, metadata.into_context(), cancel)
-            .await?;
-        Ok(ServiceResponse::new(alias, response))
+        let _ = (metadata, cancel);
+        Err(ServeError::Unsupported(
+            "pooled embedding execution is unsupported by this frontend".into(),
+        ))
     }
 
     /// Score one query against its candidate documents without entering token scheduling.

@@ -4,7 +4,7 @@ use std::{io::Cursor, time::Duration};
 
 use image::ImageReader;
 
-use super::{MediaInput, MediaProfile, ProcessedMedia, ServeError};
+use super::{Gemma4MediaProfile, MediaInput, ProcessedMedia, ServeError};
 
 // Keep Pillow's 8-bit fixed-point coefficient precision for each separable pass.
 const RESAMPLE_COEFFICIENT_BITS: u32 = 22;
@@ -18,7 +18,7 @@ struct ResampleKernel {
 
 pub(super) fn process_image(
     input: &MediaInput,
-    profile: MediaProfile,
+    profile: Gemma4MediaProfile,
     max_tokens: usize,
     max_pixels: usize,
     timestamp: Option<Duration>,
@@ -53,7 +53,7 @@ pub(super) fn process_image(
 
 pub(super) fn process_image_rgb(
     image: image::RgbImage,
-    profile: MediaProfile,
+    profile: Gemma4MediaProfile,
     max_tokens: usize,
     max_pixels: usize,
     timestamp: Option<Duration>,
@@ -137,7 +137,7 @@ pub(super) fn process_image_rgb(
     })
 }
 
-pub(super) fn resize_gemma4_rgb_bicubic(
+pub(crate) fn resize_gemma4_rgb_bicubic(
     image: &image::RgbImage,
     width: u32,
     height: u32,

@@ -1,16 +1,16 @@
 use std::time::Duration;
 
 use super::{
-    ChatConversationMessage, ChatMessage, ContentPart, GenerateInput, ImageDetail, InputLimits,
-    MediaInput, MediaProcessor, MediaTokenIds, Modality, PendingMediaMarker, PreparedMediaSegment,
-    PreparedPrompt, ProcessedMedia, Processor, Prompt, ServeError,
+    ChatConversationMessage, ChatMessage, ContentPart, Gemma4MediaProcessor, GenerateInput,
+    ImageDetail, InputLimits, MediaInput, MediaTokenIds, Modality, PendingMediaMarker,
+    PreparedMediaSegment, PreparedPrompt, ProcessedMedia, Processor, Prompt, ServeError,
     audio_processing::{process_audio, process_audio_bytes},
     check_prompt_length, decode_h264_mp4,
     image_processing::{process_image, process_image_rgb},
     preflight_generate,
 };
 
-pub(super) fn prepare_generation(
+pub(crate) fn prepare_generation(
     processor: &Processor,
     request: &GenerateInput,
     limits: &InputLimits,
@@ -96,7 +96,7 @@ pub(super) fn prepare_generation(
 }
 
 struct MediaPromptBuilder<'a> {
-    processor: &'a MediaProcessor,
+    processor: &'a Gemma4MediaProcessor,
     token_ids: MediaTokenIds,
     limits: &'a InputLimits,
     step_row_budget: usize,
@@ -106,7 +106,7 @@ struct MediaPromptBuilder<'a> {
 
 impl<'a> MediaPromptBuilder<'a> {
     fn new(
-        processor: &'a MediaProcessor,
+        processor: &'a Gemma4MediaProcessor,
         token_ids: MediaTokenIds,
         limits: &'a InputLimits,
         step_row_budget: usize,

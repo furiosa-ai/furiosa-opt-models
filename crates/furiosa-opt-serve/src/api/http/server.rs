@@ -26,10 +26,8 @@ use tower_http::trace::TraceLayer;
 
 use crate::{config::read_api_key, error::ServeError, service::ServeEngine};
 
-use super::{
-    classify, embeddings, encode_media, generate_video, health, models, native_generate, ready,
-    rerank,
-};
+use super::{encode_media, health, native_generate, ready};
+use crate::api::openai::{classify, embeddings, generate_video, models, rerank};
 
 pub(crate) struct HttpServerConfig {
     pub(crate) bind: SocketAddr,

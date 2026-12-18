@@ -179,23 +179,13 @@ impl EngineExecutor {
             Some(processor) => processor,
             None => Processor::load(&snapshot)?,
         });
-        let selected = if processor.supports_media_generation() {
-            DecoderGroupLoadPlan::resolve_with_media_encoder(
-                &snapshot,
-                topology,
-                first_group,
-                model.decoder_output.execution_output(),
-                cache_budget,
-            )?
-        } else {
-            DecoderGroupLoadPlan::resolve(
-                &snapshot,
-                topology,
-                first_group,
-                model.decoder_output.execution_output(),
-                cache_budget,
-            )?
-        };
+        let selected = DecoderGroupLoadPlan::resolve(
+            &snapshot,
+            topology,
+            first_group,
+            model.decoder_output.execution_output(),
+            cache_budget,
+        )?;
         let output = selected.output();
         let scoring_profile = model.task_profile.clone();
         let task = task_for_output(output, scoring_profile.as_ref())?;
@@ -416,6 +406,7 @@ impl EngineExecutor {
             context_window: self.context_window,
             max_rows: self.row_limit,
             topologies: vec![self.topology],
+            fixed_chips: None,
             sampler,
         })
         .expect("a loaded decoder has valid task limits and features")

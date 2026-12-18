@@ -45,8 +45,6 @@ pub struct DecoderProfile {
     row_limit: usize,
     output: DecoderOutput,
     output_width: Option<usize>,
-    input_override_width: Option<usize>,
-    stage_input_width: Option<usize>,
 }
 
 /// One sequence's token append and the cache lease whose position it advances on completion.
@@ -389,16 +387,12 @@ impl DecoderProfile {
         row_limit: usize,
         output: DecoderOutput,
         output_width: Option<usize>,
-        input_override_width: Option<usize>,
-        stage_input_width: Option<usize>,
     ) -> Self {
         Self {
             context_window,
             row_limit,
             output,
             output_width,
-            input_override_width,
-            stage_input_width,
         }
     }
 
@@ -420,69 +414,5 @@ impl DecoderProfile {
     /// Static width of each output row, when known.
     pub const fn output_width(self) -> Option<usize> {
         self.output_width
-    }
-
-    /// Whether this decoder replaces token embeddings with typed BF16 input rows.
-    pub const fn supports_input_overrides(self) -> bool {
-        self.input_override_width.is_some()
-    }
-
-    /// Hidden width accepted from the preceding pipeline stage.
-    pub const fn stage_input_width(self) -> Option<usize> {
-        self.stage_input_width
-    }
-
-    /// Bound one sequential pipeline group by its narrowest stage and final output contract.
-    pub(super) fn pipeline(stages: &[Self]) -> Result<Self, ServeError> {
-        let Some(first) = stages.first() else {
-            return Err(ServeError::Internal(
-                "decoder group has no pipeline stages".into(),
-            ));
-        };
-        for (producer, consumer) in stages.iter().zip(stages.iter().skip(1)) {
-            if producer.output != DecoderOutput::Hidden {
-                return Err(ServeError::Unsupported(
-                    "every non-final pipeline stage must return hidden rows".into(),
-                ));
-            }
-            let produced = producer
-                .output_width
-                .filter(|width| *width > 0)
-                .ok_or_else(|| {
-                    ServeError::Unsupported(
-                        "pipeline stage does not declare its hidden output width".into(),
-                    )
-                })?;
-            let consumed = consumer
-                .stage_input_width
-                .filter(|width| *width > 0)
-                .ok_or_else(|| {
-                    ServeError::Unsupported(
-                        "pipeline stage does not declare its hidden input width".into(),
-                    )
-                })?;
-            if produced != consumed {
-                return Err(ServeError::Unsupported(format!(
-                    "pipeline stage hidden width {produced} does not match next stage width {consumed}"
-                )));
-            }
-        }
-        let last = stages.last().expect("non-empty pipeline stages");
-        Ok(Self::new(
-            stages
-                .iter()
-                .map(|stage| stage.context_window)
-                .min()
-                .expect("non-empty pipeline stages"),
-            stages
-                .iter()
-                .map(|stage| stage.row_limit)
-                .min()
-                .expect("non-empty pipeline stages"),
-            last.output,
-            last.output_width,
-            first.input_override_width,
-            None,
-        ))
     }
 }

@@ -1,15 +1,12 @@
 use crate::{
     ServeError,
-    media::{
-        encoding::{EncodedPromptMediaRows, encode_prepared_media_segment_rows_with_check},
-        processor::PreparedMediaSegment,
-    },
+    media::{encoding::EncodedPromptMediaRows, processor::PreparedMediaSegment},
 };
 
 use super::instance::DecoderGroupInstance;
 
 impl DecoderGroupInstance {
-    /// Encode one prepared segment while checking cancellation or deadline between encoder chunks.
+    /// Reject decoder feature overrides; standalone Gemma4 encoding has its own executor.
     pub async fn encode_prepared_media_segment_rows_with_check<F>(
         &mut self,
         segment: &PreparedMediaSegment,
@@ -18,13 +15,9 @@ impl DecoderGroupInstance {
     where
         F: FnMut() -> Result<(), ServeError>,
     {
-        let stage = self.stages.first_mut().ok_or_else(|| {
-            ServeError::Internal("decoder group has no first pipeline stage".into())
-        })?;
-        let encoder = stage.media_encoder.as_deref().ok_or_else(|| {
-            ServeError::Unsupported("decoder group has no co-loaded media encoder".into())
-        })?;
-        encode_prepared_media_segment_rows_with_check(&mut stage.device, encoder, segment, check)
-            .await
+        let _ = (segment, check);
+        Err(ServeError::Unsupported(
+            "decoder media-feature overrides are unsupported".into(),
+        ))
     }
 }

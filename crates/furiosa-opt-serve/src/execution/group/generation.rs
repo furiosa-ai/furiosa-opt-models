@@ -65,7 +65,7 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         )));
         return;
     }
-    if !media_segments.is_empty() && !state.group.profile().decoder().supports_input_overrides() {
+    if !media_segments.is_empty() {
         let _ = accepted.send(Err(ServeError::Unsupported(
             "loaded decoder does not accept media feature rows".into(),
         )));

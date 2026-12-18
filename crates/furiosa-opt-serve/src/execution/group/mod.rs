@@ -302,23 +302,13 @@ async fn initialize_worker(
     processor: Arc<Processor>,
 ) -> Result<(WorkerState, WorkerInfo), ServeError> {
     let cache_budget = CacheBudget::new(model.kv_cache_blocks, model.max_kv_cache_bytes_per_group)?;
-    let load_plan = if processor.supports_media_generation() {
-        DecoderGroupLoadPlan::resolve_with_media_encoder(
-            snapshot,
-            topology,
-            placement,
-            model.decoder_output.execution_output(),
-            cache_budget,
-        )?
-    } else {
-        DecoderGroupLoadPlan::resolve(
-            snapshot,
-            topology,
-            placement,
-            model.decoder_output.execution_output(),
-            cache_budget,
-        )?
-    };
+    let load_plan = DecoderGroupLoadPlan::resolve(
+        snapshot,
+        topology,
+        placement,
+        model.decoder_output.execution_output(),
+        cache_budget,
+    )?;
     task_for_output(load_plan.output(), model.task_profile.as_ref())?;
     let group = load_plan.load()?;
     let profile = group.profile().decoder();

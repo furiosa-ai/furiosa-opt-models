@@ -30,8 +30,10 @@ mod collect;
 mod input;
 mod routes;
 mod stream;
+mod tasks;
 
 pub(crate) use routes::{chat_completions, completions};
+pub(crate) use tasks::{classify, embeddings, generate_video, models, rerank};
 
 use collect::{collect_response, collect_text_completion};
 use input::{

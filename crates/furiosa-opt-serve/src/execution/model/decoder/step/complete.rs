@@ -19,13 +19,10 @@ pub(super) async fn submit_and_wait(
     instance: &DecoderInstance,
     device: &mut Device,
     requests: &[decoder::Request],
-    input: crate::execution::model::decoder::StageInput<'_>,
 ) -> Result<Submission<decoder::HbmTensor>, TrackedStepError> {
     let launch_started = Instant::now();
     let submission_started = Instant::now();
-    let submission_result = instance
-        .forward_stage_tracked(device, requests, &[], input)
-        .await;
+    let submission_result = instance.forward_tracked(device, requests, &[]).await;
     record_decoder_phase(
         "opt_engine_decoder_submission_duration_seconds",
         instance.profile().output(),
