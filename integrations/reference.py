@@ -317,6 +317,76 @@ class Reference:
         return (codes.float() * scale).to(torch.bfloat16)
 
     @staticmethod
+    def fp8_channel_linear(
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        *,
+        round_weight_scale_to_bf16: bool = False,
+    ) -> torch.nn.Module:
+        """Run token-dynamic W8A8 with one weight scale per output row."""
+        import torch
+        from typing_extensions import override
+
+        limit = torch.finfo(torch.float8_e4m3fn).max
+        wide_weight = weight.detach().float()
+        maximum = wide_weight.abs().amax(dim=1, keepdim=True)
+        weight_scale = maximum / limit
+        inverse = torch.where(weight_scale == 0, 0.0, 1.0 / weight_scale)
+        weight_codes = (
+            (wide_weight * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
+        )
+        if round_weight_scale_to_bf16:
+            weight_scale = weight_scale.to(torch.bfloat16).float()
+
+        class Linear(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("weight_codes", weight_codes)
+                self.register_buffer("weight_scale", weight_scale)
+                self.register_buffer("bias", None if bias is None else bias.detach())
+
+            @override
+            def forward(self, value: torch.Tensor) -> torch.Tensor:
+                wide = value.float()
+                input_scale = (
+                    wide.abs().amax(dim=-1, keepdim=True) / limit
+                ).clamp_min(1.0 / (448.0 * 512.0))
+                input_codes = (
+                    (wide / input_scale).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
+                )
+                result = torch.nn.functional.linear(input_codes, self.get_buffer("weight_codes"))
+                result = result * input_scale * self.get_buffer("weight_scale").squeeze(-1)
+                stored_bias = self.get_buffer("bias")
+                if isinstance(stored_bias, torch.Tensor):
+                    result = result + stored_bias.float()
+                return result.to(value.dtype)
+
+        return Linear()
+
+    @classmethod
+    def qwen3_fp8_per_channel(cls, model: PreTrainedModel) -> None:
+        """Apply Qwen3's row-scaled W8A8 contract to transformer projections."""
+        import torch
+
+        for layer in model.model.layers:
+            for name, module in list(layer.named_modules()):
+                if not name or not isinstance(module, torch.nn.Linear):
+                    continue
+                round_scale = name in {
+                    "self_attn.q_proj",
+                    "self_attn.k_proj",
+                    "self_attn.v_proj",
+                }
+                layer.set_submodule(
+                    name,
+                    cls.fp8_channel_linear(
+                        module.weight,
+                        module.bias,
+                        round_weight_scale_to_bf16=round_scale,
+                    ),
+                )
+
+    @staticmethod
     def fp8_online_vllm_weight(weight: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
         """Restore online E4M3 codes with vLLM batch-invariant BF16 scale multiplication."""
         import torch

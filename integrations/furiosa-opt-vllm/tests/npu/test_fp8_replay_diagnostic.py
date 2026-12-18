@@ -43,20 +43,14 @@ def _expected_kv(directory: Path, label: str, prefix: list[int]) -> Path | None:
 
 
 def _channel_full_prefill(directory: str, tokens: list[int]) -> tuple[Any, dict[str, Any]]:
-    """Run the channel test's restored-weight oracle in one 33-token HF call."""
+    """Run the channel test's token-dynamic W8A8 oracle in one 33-token HF call."""
     import numpy as np
     import torch
     from integrations.reference import Reference
     from transformers import AutoModelForCausalLM
 
     model = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.bfloat16).eval()
-    with torch.inference_mode():
-        for layer in model.model.layers:
-            for module in layer.modules():
-                if isinstance(module, torch.nn.Linear):
-                    weight = module.weight
-                    magnitude = weight.float().abs().amax(dim=1, keepdim=True)
-                    weight.copy_(Reference.fp8_weight(weight, magnitude))
+    Reference.qwen3_fp8_per_channel(model)
     Reference.qwen3_norms(model)
     with torch.inference_mode():
         result = model(

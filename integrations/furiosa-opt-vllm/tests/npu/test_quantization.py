@@ -253,14 +253,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     ).input_ids[:, :33]
     assert tokens.shape[1] == 33
     reference = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
-    with torch.inference_mode():
-        for layer in reference.model.layers:
-            for module in layer.modules():
-                if not isinstance(module, torch.nn.Linear):
-                    continue
-                weight = module.weight
-                magnitude = weight.float().abs().amax(dim=1, keepdim=True)
-                weight.copy_(Reference.fp8_weight(weight, magnitude))
+    Reference.qwen3_fp8_per_channel(reference)
     Reference.qwen3_norms(reference)
     _capture_channel_reference_layer0(reference, tokens)
 
