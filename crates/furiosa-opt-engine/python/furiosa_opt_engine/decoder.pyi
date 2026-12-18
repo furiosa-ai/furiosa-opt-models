@@ -26,13 +26,13 @@ __all__ = [
 @typing.final
 class Adapter:
     r"""
-    A decoder's adapter tree in HBM: `Adapter(spec)` allocates it with every term zero, and
+    A decoder's adapter tree in HBM: `Adapter(spec, device)` allocates it with every term zero, and
     `load` writes a host adapter into its storage. A call reads it where it lies, so a framework
     makes it active by putting it in a slot of the list a call takes.
     """
-    def __new__(cls, spec: AdapterSpec) -> Adapter:
+    def __new__(cls, spec: AdapterSpec, device: engine.Device) -> Adapter:
         r"""
-        Allocate an adapter of the decoder `spec` describes on its device, which updates no row.
+        Allocate an adapter of the decoder `spec` describes on `device`, which updates no row.
 
         Raises:
             RuntimeError: The device fails or has no room for it.
@@ -51,9 +51,9 @@ class Adapter:
 @typing.final
 class AdapterSpec:
     r"""
-    The LoRA adapters a loaded decoder's calls run their requests with: `RANK`, the rank every
-    update holds, and `SLOTS`, the adapters one call runs with. Host adapters are built separately
-    from reusable device storage.
+    The LoRA adapters a decoder's calls run their requests with: `RANK`, the rank every update
+    holds, and `SLOTS`, the adapters one call runs with. Host adapters are built separately from
+    reusable device storage.
     """
 
     RANK: builtins.int = 32
@@ -68,8 +68,8 @@ class AdapterSpec:
 @typing.final
 class Cache:
     r"""
-    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-    decoder it describes. The framework assigns the blocks to sequences.
+    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
+    framework assigns the blocks to sequences.
     """
     @property
     def blocks(self) -> builtins.int:
@@ -87,9 +87,9 @@ class Cache:
         r"""
         The spec the cache was allocated for.
         """
-    def __new__(cls, spec: CacheSpec, blocks: builtins.int) -> Cache:
+    def __new__(cls, spec: CacheSpec, device: engine.Device, blocks: builtins.int) -> Cache:
         r"""
-        Allocate `blocks` blocks of every layer `spec` lists.
+        Allocate `blocks` blocks of every layer `spec` lists on `device`.
 
         Raises:
             ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
@@ -99,8 +99,8 @@ class Cache:
 @typing.final
 class CacheSpec:
     r"""
-    The cache a loaded decoder's calls read: block formats, and the groups of layers that use
-    them. `Cache(spec, blocks)` allocates its storage on the decoder's device.
+    The cache a decoder's calls read: block formats, and the groups of layers that use them.
+    `Cache(spec, device, blocks)` allocates its storage on `device`.
     """
     @property
     def pools(self) -> builtins.list[Pool]:

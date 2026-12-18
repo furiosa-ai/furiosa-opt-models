@@ -87,8 +87,9 @@ def device(monkeypatch: pytest.MonkeyPatch) -> Device:
         device.hosts.append(name)
         return Host(name)
 
-    def adapter(spec: object) -> Adapter:
+    def adapter(spec: object, target: object) -> Adapter:
         assert spec is SPEC, "a device adapter is of its decoder's adapter type"
+        assert target is device, "the device adapter is allocated on the decoder's device"
         device.adapters.append(Adapter(device))
         return device.adapters[-1]
 
@@ -117,9 +118,8 @@ def request_of(tmp_path: Path) -> Callable[..., LoRARequest]:
 
 def manager(device: Device, slots: int = 2, loaded: int = 3) -> Adapters:
     """The adapters of a decoder under `slots` device adapters and `loaded` host revisions."""
-    _ = device
     config = LoRAConfig(max_lora_rank=32, max_loras=slots, max_cpu_loras=loaded)
-    return Adapters(config, SPEC, 2048)
+    return Adapters(config, SPEC, device, 2048)
 
 
 def held(adapters: Adapters) -> list[str | None]:

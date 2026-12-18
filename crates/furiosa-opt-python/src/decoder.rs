@@ -1,19 +1,19 @@
 //! The requests and cache of a decoder's calls, as a framework builds them.
 //!
 //! - A `Request` appends token IDs to one sequence, in the cache blocks its `rows` name.
-//! - A loaded decoder describes its cache as a `CacheSpec` on its device; `Cache(spec, blocks)`
-//!   allocates `blocks` blocks of every layer there, which the framework assigns to sequences.
+//! - A decoder describes its cache as a `CacheSpec`; `Cache(spec, device, blocks)` allocates
+//!   `blocks` blocks of every layer on `device`, which the framework assigns to sequences.
 //! - A decoder whose projections take LoRA adapters describes them as an `AdapterSpec`:
-//!   `HostAdapter(spec, checkpoint)` builds one on host, `Adapter(spec)` allocates reusable device
-//!   storage, and `Adapter.load(host)` replaces its contents.
-//! - A decoder's `forward(requests, cache, adapters)` takes a list of requests, the cache they
-//!   append to and the adapters they run with, which a request names by index, and returns the
-//!   rows they keep as its `Output` names them.
+//!   `HostAdapter(spec, checkpoint)` builds one on host, `Adapter(spec, device)` allocates reusable
+//!   device storage, and `Adapter.load(host)` replaces its contents.
+//! - A decoder's `forward(weights, cache, requests, adapters)` takes loaded weights, the cache
+//!   requests append to, the requests, and the adapters they run with, which a request names by
+//!   index, and returns the rows they keep as its `Output` names them.
 
-use super::model::Checkpoint;
-use super::tensor::{HbmBuffer, HbmTensor};
+use super::model::{Checkpoint, Weights};
+use super::tensor::{Device, HbmBuffer, HbmTensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_engine::decoder::{self, Served};
+use furiosa_opt_engine::decoder;
 use furiosa_opt_models::tensor::memory::Dtype;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
@@ -41,17 +41,18 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// The rows `model` on `context`'s device keeps of `requests` on `cache` with `adapters`, called
-/// without the GIL and returned once the device accepted it: `[rows]` for one-element rows, else
+/// The rows `model` keeps of `requests` on `cache` with `weights` and `adapters`, called without
+/// the GIL and returned once the device accepted it: `[rows]` for one-element rows, else
 /// `[rows, width]`.
 pub(super) fn forward(
     py: Python<'_>,
-    model: &dyn Served,
-    context: &Shared,
+    model: &decoder::Decoder,
+    weights: &Weights,
     cache: &Cache,
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
 ) -> Result<HbmTensor, Error> {
+    let context = &weights.context;
     if !Arc::ptr_eq(&cache.context, context) {
         return Err(PyValueError::new_err("the cache lies on another device").into());
     }
@@ -82,7 +83,13 @@ pub(super) fn forward(
             });
         let adapters = adapter_guards.each_ref().map(Option::as_deref);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &cache.inner, &requests, &adapters[..adapter_count]))
+        runtime.block_on(model.forward(
+            device,
+            &weights.inner,
+            &cache.inner,
+            &requests,
+            &adapters[..adapter_count],
+        ))
     })?;
     Ok(HbmTensor {
         buffer: rows.buffer,
@@ -296,21 +303,19 @@ impl PyStubType for Kept {
     }
 }
 
-/// The cache a loaded decoder's calls read: block formats, and the groups of layers that use
-/// them. `Cache(spec, blocks)` allocates its storage on the decoder's device.
+/// The cache a decoder's calls read: block formats, and the groups of layers that use them.
+/// `Cache(spec, device, blocks)` allocates its storage on `device`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct CacheSpec {
     inner: decoder::CacheSpec,
-    context: Shared,
 }
 
 impl CacheSpec {
-    /// The cache the calls of `model`, on the device of `context`, read.
-    pub(super) fn of(model: &dyn Served, context: &Shared) -> Self {
+    /// The cache the calls of `model` read.
+    pub(super) fn of(model: &decoder::Decoder) -> Self {
         Self {
             inner: model.limits().cache,
-            context: context.clone(),
         }
     }
 }
@@ -404,8 +409,8 @@ pub(super) enum Kind {
     Cross { length: usize },
 }
 
-/// The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-/// decoder it describes. The framework assigns the blocks to sequences.
+/// The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
+/// framework assigns the blocks to sequences.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct Cache {
@@ -416,17 +421,23 @@ pub(super) struct Cache {
 #[gen_stub_pymethods]
 #[pymethods]
 impl Cache {
-    /// Allocate `blocks` blocks of every layer `spec` lists.
+    /// Allocate `blocks` blocks of every layer `spec` lists on `device`.
     ///
     /// Raises:
     ///     ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
     ///     RuntimeError: The allocation fails.
     #[new]
-    fn new(py: Python<'_>, spec: &CacheSpec, blocks: usize) -> Result<Self, Error> {
-        let device = &Context::lock(&spec.context, py).device;
+    fn new(
+        py: Python<'_>,
+        spec: &CacheSpec,
+        device: &Device,
+        blocks: usize,
+    ) -> Result<Self, Error> {
+        let context = &device.0;
+        let device = &Context::lock(context, py).device;
         Ok(Self {
             inner: decoder::Cache::new(device, &spec.inner, blocks)?,
-            context: spec.context.clone(),
+            context: context.clone(),
         })
     }
 
@@ -454,28 +465,23 @@ impl Cache {
     fn spec(&self) -> CacheSpec {
         CacheSpec {
             inner: self.inner.spec().clone(),
-            context: self.context.clone(),
         }
     }
 }
 
-/// The LoRA adapters a loaded decoder's calls run their requests with: `RANK`, the rank every
-/// update holds, and `SLOTS`, the adapters one call runs with. Host adapters are built separately
-/// from reusable device storage.
+/// The LoRA adapters a decoder's calls run their requests with: `RANK`, the rank every update
+/// holds, and `SLOTS`, the adapters one call runs with. Host adapters are built separately from
+/// reusable device storage.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.decoder")]
 pub(super) struct AdapterSpec {
     load: decoder::Loader,
-    context: Shared,
 }
 
 impl AdapterSpec {
-    /// The adapters of `model`, on the device of `context`; none when its calls run none.
-    pub(super) fn of(model: &dyn Served, context: &Shared) -> Option<Self> {
-        model.adapters().map(|load| Self {
-            load,
-            context: context.clone(),
-        })
+    /// The adapters of `model`; none when its calls run none.
+    pub(super) fn of(model: &decoder::Decoder) -> Option<Self> {
+        model.adapters().map(|load| Self { load })
     }
 }
 
@@ -513,7 +519,7 @@ impl HostAdapter {
     }
 }
 
-/// A decoder's adapter tree in HBM: `Adapter(spec)` allocates it with every term zero, and
+/// A decoder's adapter tree in HBM: `Adapter(spec, device)` allocates it with every term zero, and
 /// `load` writes a host adapter into its storage. A call reads it where it lies, so a framework
 /// makes it active by putting it in a slot of the list a call takes.
 #[gen_stub_pyclass]
@@ -521,26 +527,29 @@ impl HostAdapter {
 pub(super) struct Adapter {
     inner: Mutex<decoder::Adapter>,
     spec: Py<AdapterSpec>,
+    context: Shared,
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Adapter {
-    /// Allocate an adapter of the decoder `spec` describes on its device, which updates no row.
+    /// Allocate an adapter of the decoder `spec` describes on `device`, which updates no row.
     ///
     /// Raises:
     ///     RuntimeError: The device fails or has no room for it.
     #[new]
-    fn new(py: Python<'_>, spec: Bound<'_, AdapterSpec>) -> Result<Self, Error> {
-        let AdapterSpec { load, context } = spec.get();
-        let (load, context) = (*load, context.clone());
+    fn new(py: Python<'_>, spec: Bound<'_, AdapterSpec>, device: &Device) -> Result<Self, Error> {
+        let load = spec.get().load;
+        let context = device.0.clone();
+        let shared = context.clone();
         let inner = py.detach(move || {
-            let mut context = context.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut context = shared.lock().unwrap_or_else(PoisonError::into_inner);
             load.alloc(&mut context.device)
         })?;
         Ok(Self {
             inner: Mutex::new(inner),
             spec: spec.unbind(),
+            context,
         })
     }
 
@@ -552,9 +561,13 @@ impl Adapter {
     ///     RuntimeError: The device fails; this storage may be partially written and must not be
     ///         served until it is replaced successfully.
     fn load(&self, py: Python<'_>, host: &HostAdapter) -> Result<(), Error> {
-        let Adapter { inner, spec } = self;
-        let AdapterSpec { load, context } = spec.get();
-        let (load, context) = (*load, context.clone());
+        let Adapter {
+            inner,
+            spec,
+            context,
+        } = self;
+        let load = spec.get().load;
+        let context = context.clone();
         py.detach(move || {
             let mut context = context.lock().unwrap_or_else(PoisonError::into_inner);
             let mut inner = inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -567,7 +580,7 @@ impl Adapter {
 impl Adapter {
     /// This adapter as a call on the device of `context` reads it; refuses one on another device.
     fn on(&self, context: &Shared) -> Result<&Mutex<decoder::Adapter>, Error> {
-        if !Arc::ptr_eq(&self.spec.get().context, context) {
+        if !Arc::ptr_eq(&self.context, context) {
             return Err(PyValueError::new_err("an adapter lies on another device").into());
         }
         Ok(&self.inner)

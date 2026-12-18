@@ -8,14 +8,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{
-    self, Cache, Decoder, Instance, Keep, Limits, Output, Request, Rows, Served,
-};
-use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
-use furiosa_opt_models::load::Context;
+use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, Weights};
 use furiosa_opt_models::models::decoder::attention::qwen3;
-use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, HostBufferSlice, Topology, bf16, m};
+use furiosa_opt_models::models::decoder::launch;
+use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 use serde_json::{Value, json};
@@ -27,87 +24,47 @@ const BLOCK_SCALED: &str = "6124ba90c39c8e2299ddd57f4b4f0df5845480c8";
 /// A Qwen3-0.6B adapter tree, type-erased for the framework API.
 type Adapter = decoder::Adapter;
 
-/// Qwen3-0.6B's base model, which returns the kept rows' hidden values.
-type Base = launch::Base<qwen3::Size<"0.6B">, form::Affine>;
-
-/// Qwen3-0.6B's causal model, whose base model a test serves.
-type Causal = launch::Model<qwen3::Size<"0.6B">, form::Affine>;
-
 const HIDDEN: usize = 1024;
 
-/// A downstream decoder can build its loader from the public typed factory.
-struct ExternalAdapterDecoder;
-
-impl Decoder for ExternalAdapterDecoder {
-    const OUTPUT: Output = Output::Tokens;
-    const ADAPTERS: usize = decoder::SLOTS;
-    type Output = Rows<i32, m![1]>;
-    type Layers = ();
-    type Adapter = launch::Adapter<qwen3::Size<"0.6B">, Hbm>;
-
-    fn limits(&self, _: Tiling) -> Limits {
-        unreachable!("the downstream decoder is a compile-time API oracle")
-    }
-
-    fn layers(_: &[furiosa_opt_std::prelude::HbmBuffer]) -> std::io::Result<Self::Layers> {
-        unreachable!("the downstream decoder is a compile-time API oracle")
-    }
-
-    fn adapters() -> Option<decoder::Loader<Self::Adapter>> {
-        Some(decoder::Loader::<Self::Adapter>::of_with::<
-            launch::Adapter<qwen3::Size<"0.6B">, furiosa_opt_models::modules::lora::Staged>,
-        >(furiosa_opt_models::modules::lora::prepare))
-    }
-
-    async fn call(
-        &self,
-        _: &mut Device,
-        _: &mut Self::Layers,
-        _: decoder::Batch<'_, Self::Adapter>,
-        _: Tiling,
-    ) -> std::io::Result<Self::Output> {
-        unreachable!("the downstream decoder is a compile-time API oracle")
-    }
+/// A downstream caller can build its loader from the public typed factory.
+fn external_loader()
+-> decoder::Loader<launch::Adapter<qwen3::Size<"0.6B">, furiosa_opt_engine::Hbm>> {
+    decoder::Loader::of_with::<
+        launch::Adapter<qwen3::Size<"0.6B">, furiosa_opt_models::modules::lora::Staged>,
+    >(furiosa_opt_models::modules::lora::prepare)
 }
 
-/// A decoder that exposes a larger Qwen3 loader through the erased serving boundary.
-struct LargerAdapterDecoder;
+/// The stateless decoder and weights for Qwen3-0.6B's base model.
+struct LoadedBase {
+    model: Decoder,
+    weights: Weights,
+}
 
-impl Decoder for LargerAdapterDecoder {
-    const OUTPUT: Output = Output::Tokens;
-    const ADAPTERS: usize = decoder::SLOTS;
-    type Output = Rows<i32, m![1]>;
-    type Layers = ();
-    type Adapter = launch::Adapter<qwen3::Size<"1.7B">, Hbm>;
-
-    fn limits(&self, _: Tiling) -> Limits {
-        unreachable!("the foreign decoder is used only to stage a host adapter")
+impl LoadedBase {
+    fn adapters(&self) -> Option<decoder::Loader> {
+        self.model.adapters()
     }
 
-    fn layers(_: &[HbmBuffer]) -> std::io::Result<Self::Layers> {
-        unreachable!("the foreign decoder does not run calls")
+    fn limits(&self) -> decoder::Limits {
+        self.model.limits()
     }
 
-    fn adapters() -> Option<decoder::Loader<Self::Adapter>> {
-        Some(decoder::Loader::<Self::Adapter>::of::<
-            launch::Adapter<qwen3::Size<"1.7B">, furiosa_opt_models::modules::lora::Staged>,
-        >())
-    }
-
-    async fn call(
+    async fn forward(
         &self,
-        _: &mut Device,
-        _: &mut Self::Layers,
-        _: decoder::Batch<'_, Self::Adapter>,
-        _: Tiling,
-    ) -> std::io::Result<Self::Output> {
-        unreachable!("the foreign decoder does not run calls")
+        device: &mut Device,
+        cache: &Cache,
+        requests: &[Request],
+        adapters: &[Option<&Adapter>],
+    ) -> std::io::Result<decoder::HbmTensor> {
+        self.model
+            .forward(device, &self.weights, cache, requests, adapters)
+            .await
     }
 }
 
 #[test]
 fn downstream_decoder_can_build_its_adapter_loader() {
-    assert!(ExternalAdapterDecoder::adapters().is_some());
+    let _loader = external_loader();
 }
 
 /// Host staging reports every missing factor across the packed Q, K and V modules.
@@ -152,7 +109,7 @@ fn refuses_incomplete_packed_qkv_factors_together() {
     )
     .unwrap();
     let checkpoint = Checkpoint::new(directory.path(), Some(config)).unwrap();
-    let loader = ExternalAdapterDecoder::adapters().unwrap();
+    let loader = Some(external_loader()).unwrap();
 
     let error = match loader.stage(&checkpoint) {
         Err(error) => error,
@@ -177,7 +134,7 @@ fn refuses_incomplete_packed_qkv_factors_together() {
 /// Model-owned host preparation refuses unsupported PEFT features without opening a device.
 #[test]
 fn refuses_dora_during_host_staging() {
-    let loader = ExternalAdapterDecoder::adapters().unwrap();
+    let loader = Some(external_loader()).unwrap();
     let [mut refused, _] = pefts();
     refused.config["use_dora"] = json!(true);
     let directory = tempfile::tempdir().unwrap();
@@ -402,9 +359,14 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// The base model of `checkpoint`, a causal one or a merged copy, loaded on `device` and served as
 /// a load serves it.
-fn base(checkpoint: &Checkpoint, device: &mut Device) -> Instance<Base> {
-    let causal: Causal = Load::load(&mut Context::new(device), checkpoint).unwrap();
-    Instance::new(causal.model, Tiling::Adaptive)
+fn base(checkpoint: &Checkpoint, device: &mut Device) -> LoadedBase {
+    let options = decoder::Options::new()
+        .architecture("Qwen3Model")
+        .unwrap()
+        .adapters();
+    let model = Decoder::new(checkpoint, options).unwrap();
+    let weights = model.load(device, checkpoint).unwrap();
+    LoadedBase { model, weights }
 }
 
 /// Prompt `index` as a request of every row's hidden values, on blocks of its own.
@@ -461,7 +423,7 @@ fn adapted_rows_match_merged_weights() {
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
-    let served: &dyn Served = &model;
+    let served = &model;
     let loader = served.adapters().unwrap();
     let pefts = pefts();
     let directories = [(); 4].map(|()| tempfile::tempdir().unwrap());
@@ -474,13 +436,13 @@ fn adapted_rows_match_merged_weights() {
             adapter
         })
         .collect();
-    let merged: Vec<Instance<Base>> = (pefts.iter().zip(&directories[2..]))
+    let merged: Vec<LoadedBase> = (pefts.iter().zip(&directories[2..]))
         .map(|(peft, directory)| base(&peft.merged(&checkpoint, directory.path()), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.decoder().limits(Tiling::Adaptive).cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
         let invalid = request(&mut device, 0, Some(decoder::SLOTS)).await;
-        let error = match Served::forward(&model, &mut device, &cache, &[invalid], &[]).await {
+        let error = match model.forward(&mut device, &cache, &[invalid], &[]).await {
             Err(error) => error,
             Ok(_) => panic!("the call accepted an adapter slot the engine cannot bind"),
         };
@@ -498,19 +460,19 @@ fn adapted_rows_match_merged_weights() {
             requests.push(request(&mut device, index, adapter).await);
         }
         let slots = [Some(&adapters[0]), Some(&adapters[1])];
-        let rows = Served::forward(&model, &mut device, &cache, &requests, &slots)
+        let rows = model.forward(&mut device, &cache, &requests, &slots)
             .await
             .unwrap();
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
-                           model: &Instance<Base>,
+                           model: &LoadedBase,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.decoder().limits(Tiling::Adaptive).cache, 4).unwrap();
+            let cache = Cache::new(device, &model.limits().cache, 4).unwrap();
             let request = request(device, index, adapter.map(|_| 0)).await;
             let slots = [adapter];
-            let rows = Served::forward(model, device, &cache, &[request], &slots)
+            let rows = model.forward(device, &cache, &[request], &slots)
                 .await
                 .unwrap();
             hidden(device, rows).await
@@ -548,7 +510,7 @@ fn replacement_preserves_submitted_output_and_updates_later_calls() {
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
-    let served: &dyn Served = &model;
+    let served = &model;
     let loader = served.adapters().unwrap();
     let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
     let hosts = pefts()
@@ -630,7 +592,7 @@ fn refuses_unsupported_host_replacements_without_changing_the_held_adapter() {
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
-    let served: &dyn Served = &model;
+    let served = &model;
     let loader = served.adapters().unwrap();
     let [mut refused, _] = pefts();
     let directory = tempfile::tempdir().unwrap();
@@ -669,7 +631,7 @@ fn refuses_host_adapters_from_another_model_before_writing() {
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = base(&checkpoint, &mut device);
-    let served: &dyn Served = &model;
+    let served = &model;
     let loader = served.adapters().unwrap();
 
     let own = tempfile::tempdir().unwrap();
@@ -678,8 +640,17 @@ fn refuses_host_adapters_from_another_model_before_writing() {
     let mut held = loader.alloc(&mut device).unwrap();
     loader.load(&mut held, &own_host, &mut device).unwrap();
 
-    let foreign_served: &dyn Served = &Instance::new(LargerAdapterDecoder, Tiling::Adaptive);
-    let foreign_loader = foreign_served.adapters().unwrap();
+    let foreign_config = Checkpoint::new(
+        snapshot(
+            "Qwen/Qwen3-1.7B",
+            "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+            &["config.json"],
+        ),
+        None,
+    )
+    .unwrap();
+    let foreign_model = Decoder::new(&foreign_config, decoder::Options::new().adapters()).unwrap();
+    let foreign_loader = foreign_model.adapters().unwrap();
     let foreign = Peft::for_model(71, 8, 16.0, false, &["q_proj"], &LARGE_MODULES, ADAPTED);
     let foreign_directory = tempfile::tempdir().unwrap();
     let foreign_host = foreign_loader
@@ -707,7 +678,7 @@ fn refuses_host_adapters_from_another_model_before_writing() {
 /// One call through `served` with adapter slot zero, and its cache, once the device accepted it.
 fn call(
     runtime: &tokio::runtime::Runtime,
-    served: &dyn Served,
+    served: &LoadedBase,
     device: &mut Device,
     adapter: &Adapter,
 ) -> (Cache, decoder::HbmTensor) {
@@ -717,7 +688,7 @@ fn call(
 /// One call through `served` with `adapter` at `slot`, and its cache, once the device accepted it.
 fn call_at_slot(
     runtime: &tokio::runtime::Runtime,
-    served: &dyn Served,
+    served: &LoadedBase,
     device: &mut Device,
     adapter: &Adapter,
     slot: usize,
@@ -764,11 +735,18 @@ fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
         Checkpoint::new(snapshot(model, revision, &["config.json"]), None).unwrap()
     };
-    let options = LoadOptions::new().adapters();
-    let small = options.parse(&config("Qwen/Qwen3-0.6B", REVISION)).unwrap();
+    let small = Decoder::new(
+        &config("Qwen/Qwen3-0.6B", REVISION),
+        decoder::Options::new().adapters(),
+    )
+    .unwrap();
     assert_eq!(small.size(), "0.6B");
-    match options.parse(&config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED)) {
+    match Decoder::new(
+        &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
+        decoder::Options::new().adapters(),
+    ) {
         Err(LoadError::Unsupported { name, .. }) => assert_eq!(name, "adapters"),
-        other => panic!("block-scaled Qwen3-8B for adapters: {other:?}"),
+        Err(other) => panic!("block-scaled Qwen3-8B for adapters: {other:?}"),
+        Ok(_) => panic!("block-scaled Qwen3-8B for adapters: expected refusal"),
     }
 }

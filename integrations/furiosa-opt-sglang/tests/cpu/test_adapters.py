@@ -132,8 +132,9 @@ def device(monkeypatch: pytest.MonkeyPatch) -> Device:
         device.hosts.append(Host(source))
         return device.hosts[-1]
 
-    def adapter(spec: object) -> Adapter:
+    def adapter(spec: object, target: object) -> Adapter:
         assert spec is SPEC, "a device adapter is of its decoder's adapter type"
+        assert target is device, "the device adapter is allocated on the decoder's device"
         device.adapters.append(Adapter(device))
         return device.adapters[-1]
 
@@ -152,7 +153,9 @@ def manager(device: Device) -> Callable[..., Adapters]:
     def make(**changes: object) -> Adapters:
         # The decoder fields the manager reads, and the model configuration SGLang holds.
         config = SimpleNamespace(num_hidden_layers=2, hidden_size=16, vocab_size=VOCABULARY)
-        decoder = SimpleNamespace(model=SimpleNamespace(adapters=SPEC), vocabulary=VOCABULARY)
+        decoder = SimpleNamespace(
+            model=SimpleNamespace(adapters=SPEC), device=device, vocabulary=VOCABULARY
+        )
         with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1):
             return Adapters(
                 cast("Decoder", cast("object", decoder)),

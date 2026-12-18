@@ -43,7 +43,7 @@ def test_allocates_every_device_adapter_when_the_model_loads(
 
     def loaded(config: VllmConfig) -> SimpleNamespace:
         _ = config
-        return SimpleNamespace(model=model)
+        return SimpleNamespace(model=model, device=device)
 
     def choose(*arguments: object) -> None:
         _ = arguments
@@ -71,7 +71,7 @@ def test_allocates_every_device_adapter_when_the_model_loads(
 
 
 def test_reload_unloads_every_adapter(
-    device: Device, request_of: Callable[..., LoRARequest], monkeypatch: pytest.MonkeyPatch
+    device: Device, request_of: Callable[..., LoRARequest]
 ) -> None:
     """`reload_weights` ends with no adapter loaded, as vLLM's own workers end it, and keeps the
     device adapters for the next loads."""
@@ -79,18 +79,16 @@ def test_reload_unloads_every_adapter(
     a = request_of("a")
     assert adapters.add(a) and adapters.pin(a.lora_int_id)
 
-    def loaded(self: Decoder, checkpoint: object) -> Decoder:
-        _ = checkpoint
-        return self
-
-    monkeypatch.setattr(Decoder, "loaded", loaded)
     # The decoder fields a reload reads: its checkpoint's files and the device it waits for.
     checkpoint = cast("Location", cast("object", SimpleNamespace(mapped=lambda: None)))
     chips = cast("engine.Device", cast("object", SimpleNamespace(synchronize=lambda: None)))
-    options = cast("engine.LoadOptions", cast("object", None))
+    model = cast(
+        "engine.Decoder",
+        cast("object", SimpleNamespace(load=lambda _source, _device: object())),
+    )
     runner = SimpleNamespace(
         asleep={},
-        model=Decoder(None, None, checkpoint, options, chips, 1),
+        model=Decoder(model, object(), None, checkpoint, chips, 1),
         adapters=adapters,
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=False)),
     )

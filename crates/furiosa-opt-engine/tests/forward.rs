@@ -12,8 +12,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Adapter, Cache, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, LoadOptions};
+use furiosa_opt_engine::decoder::{self, Adapter, Cache, Keep, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder, Weights};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 use safetensors::Dtype;
 use safetensors::tensor::TensorView;
@@ -57,18 +57,14 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let options = LoadOptions::new();
     // The gate forward benchmark for Qwen3-0.6B also records the adapter path below.
     let options = if repo == "Qwen/Qwen3-0.6B" {
-        options.adapters()
+        decoder::Options::new().adapters()
     } else {
-        options
+        decoder::Options::new()
     };
-    let model = options
-        .load(&mut device, &checkpoint)
-        .unwrap()
-        .decoder()
-        .unwrap();
+    let model = Decoder::new(&checkpoint, options).unwrap();
+    let weights = model.load(&mut device, &checkpoint).unwrap();
     let limits = model.limits();
     let (chunk, block) = (
         limits.rows,
@@ -104,7 +100,7 @@ fn measure((repo, revision): (&str, &str)) {
         .filter(|&rows| rows <= chunk)
         .collect::<Vec<_>>();
     let rows = cases.iter().map(|&(.., rows)| rows).max().unwrap();
-    let adapters = (repo == "Qwen/Qwen3-0.6B").then(|| lora_slots(&*model, &mut device));
+    let adapters = (repo == "Qwen/Qwen3-0.6B").then(|| lora_slots(&model, &mut device));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -141,7 +137,9 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &cache, &requests, &[]).await?;
+                    let _rows = model
+                        .forward(&mut device, &weights, &cache, &requests, &[])
+                        .await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(io::Error::other)
@@ -157,7 +155,8 @@ fn measure((repo, revision): (&str, &str)) {
             let rows = lora_rows.iter().copied().max().unwrap();
             let lora_cache = Cache::new(&device, &limits.cache, blocks * rows).unwrap();
             measure_catalog_lora_decode(
-                &*model,
+                &model,
+                &weights,
                 &mut device,
                 &lora_cache,
                 &ids,
@@ -177,7 +176,8 @@ fn measure((repo, revision): (&str, &str)) {
 /// a decode-time control. Every measured forward call uses the same cached-token count and one
 /// decode token per request; the bench workflow records these spans without a new pass threshold.
 async fn measure_catalog_lora_decode(
-    model: &dyn Served,
+    model: &Decoder,
+    weights: &Weights,
     device: &mut Device,
     cache: &Cache,
     ids: &furiosa_opt_std::prelude::HbmBuffer,
@@ -233,7 +233,9 @@ async fn measure_catalog_lora_decode(
                     None => tracing::Span::none(),
                 };
                 async {
-                    model.forward(device, cache, &requests, bound).await?;
+                    model
+                        .forward(device, weights, cache, &requests, bound)
+                        .await?;
                     device.synchronize().await.map_err(io::Error::other)
                 }
                 .instrument(span)
@@ -246,7 +248,7 @@ async fn measure_catalog_lora_decode(
 
 /// Loads rank-8 and rank-32 synthetic PEFT adapters into the two reusable HBM slots. Zero factors
 /// keep the benchmark focused on the adapter flag and row-selection path rather than LoRA values.
-fn lora_slots(model: &dyn Served, device: &mut Device) -> [Adapter; 2] {
+fn lora_slots(model: &Decoder, device: &mut Device) -> [Adapter; 2] {
     let loader = model
         .adapters()
         .expect("the Qwen3 benchmark loads adapters");

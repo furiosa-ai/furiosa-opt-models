@@ -88,7 +88,7 @@ class Adapters:
         self.num_pinned_loras: int = 0
         # Each loaded ID's adapter on host, which the pool loads into the entry it picks.
         self.hosts: dict[str, engine.decoder.HostAdapter] = {}
-        self.memory_pool: Pool = Pool(spec, self.hosts, config, options)
+        self.memory_pool: Pool = Pool(spec, decoder.device, self.hosts, config, options)
         # SGLang seats the base model before any adapter or request binding exists.
         self._prepare({None})
 

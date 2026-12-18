@@ -46,16 +46,21 @@ class Adapters:
     holding the active adapter's ID in its `DeviceSlot`."""
 
     def __init__(
-        self, config: LoRAConfig, spec: engine.decoder.AdapterSpec, positions: int
+        self,
+        config: LoRAConfig,
+        spec: engine.decoder.AdapterSpec,
+        device: engine.Device,
+        positions: int,
     ) -> None:
         """The adapters of a decoder of `spec` under vLLM's LoRA `config`; the device adapters
         are allocated now."""
         self.config: LoRAConfig = config
         self.spec: engine.decoder.AdapterSpec = spec
+        self.device: engine.Device = device
         # The checkpoint's position limit, which vLLM's PEFT parser records.
         self.positions: int = positions
         self._slots: list[DeviceSlot] = [
-            DeviceSlot(engine.decoder.Adapter(spec)) for _ in range(config.max_loras)
+            DeviceSlot(engine.decoder.Adapter(spec, device)) for _ in range(config.max_loras)
         ]
         self._call_slots: list[engine.decoder.Adapter | None] = [None] * config.max_loras
         # vLLM's caches: an inactive adapter frees its slot, an unloaded one leaves it.

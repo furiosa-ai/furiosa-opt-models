@@ -45,12 +45,14 @@ class Pool(LoRAMemoryPool):
     def __init__(
         self,
         spec: engine.decoder.AdapterSpec,
+        device: engine.Device,
         hosts: Mapping[str, engine.decoder.HostAdapter],
         config: PretrainedConfig,
         options: Lora,
     ) -> None:
         """SGLang's pool of the model of `config` under the LoRA `options`, as SGLang builds one."""
         self.spec: engine.decoder.AdapterSpec = spec
+        self.device: engine.Device = device
         self.hosts: Mapping[str, engine.decoder.HostAdapter] = hosts
         self.entries: list[engine.decoder.Adapter] = []
         super().__init__(
@@ -70,7 +72,9 @@ class Pool(LoRAMemoryPool):
     def init_buffers(self, base_model: torch.nn.Module) -> None:
         """Take every entry on the device, each updating no row."""
         _ = base_model
-        self.entries = [engine.decoder.Adapter(self.spec) for _ in range(self.max_loras_per_batch)]
+        self.entries = [
+            engine.decoder.Adapter(self.spec, self.device) for _ in range(self.max_loras_per_batch)
+        ]
 
     @override
     def load_lora_weight_to_buffer(
