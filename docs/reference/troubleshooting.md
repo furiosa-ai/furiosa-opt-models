@@ -57,7 +57,7 @@ The plugin cannot honor the option, and the message states what it accepts.
 furiosa_opt_vllm.admission.Refused: furiosa-opt-vllm serves no LoRA adapter
 ```
 
-Remove the option, or set a value from [vLLM options](../serving/vllm.md#options) or [SGLang options](../serving/sglang.md#options).
+Remove the option, or set a value from [vLLM options](vllm.md#options) or [SGLang options](sglang.md#options).
 
 ### The checkpoint has no compiled cache dtype
 

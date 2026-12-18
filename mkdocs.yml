@@ -165,6 +165,7 @@ nav:
       - design/ci.md
   - APIs and options:
       - reference/engine.md
-      - serving/vllm.md
-      - serving/sglang.md
+      - reference/serve.md
+      - reference/vllm.md
+      - reference/sglang.md
       - reference/environment.md

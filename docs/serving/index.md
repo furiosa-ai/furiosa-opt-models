@@ -106,7 +106,7 @@ The parser names depend on the checkpoint's chat template.
 With vLLM, `--speculative-config '{"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_min": 2, "prompt_lookup_max": 4}'` drafts tokens by copying from the request's own text, and `{"method": "suffix"}` also from earlier responses; the target verifies the drafts, so greedy output does not change.
 
 With SGLang, `--speculative-algorithm NGRAM --speculative-ngram-max-bfs-breadth 1` drafts from the requests' own text; SGLang has no suffix decoding.
-[SGLang options](sglang.md#speculative-decoding) lists the flags it accepts.
+[SGLang options](../reference/sglang.md#speculative-decoding) lists the flags it accepts.
 
 Suffix decoding runs through Arctic Inference, which builds from source with a C++ compiler, such as `sudo apt install g++`.
 To install Arctic Inference, add the plugin's `suffix` extra:
@@ -137,7 +137,7 @@ vLLM places the draft model on a separate chip beside the target; SGLang loads i
       --speculative-algorithm STANDALONE --speculative-draft-model-path Qwen/Qwen3-0.6B
     ```
 
-[vLLM options](vllm.md#options) and [SGLang options](sglang.md#speculative-decoding) list what the draft model shares with the target.
+[vLLM options](../reference/vllm.md#options) and [SGLang options](../reference/sglang.md#speculative-decoding) list what the draft model shares with the target.
 
 ## Reuse cached prefixes
 
@@ -179,7 +179,7 @@ Both servers copy the cache blocks of computed prompts to a tier of host memory,
     The memory saver frees the cache storage the host tier copies, so startup refuses `--enable-memory-saver` beside the hierarchical cache.
     A `/generate` response reports reused tokens by tier in `meta_info.cached_tokens_details`.
 
-Only the attention cache moves, so both servers refuse offloading at startup for a model with recurrent state, and vLLM also for one with encoder memory; the [vLLM](vllm.md#options) and [SGLang](sglang.md#options) option pages name the other refused settings.
+Only the attention cache moves, so both servers refuse offloading at startup for a model with recurrent state, and vLLM also for one with encoder memory; the [vLLM](../reference/vllm.md#options) and [SGLang](../reference/sglang.md#options) option pages name the other refused settings.
 A failed copy poisons the memory it touched, and neither server recovers once it observes the failure, so vLLM's `kv_load_failure_policy` takes only `fail`.
 vLLM observes the failure as soon as the copy ends; SGLang may observe it only later, when a call or copy next uses that memory.
 
@@ -350,7 +350,7 @@ A loaded adapter stays on the device, out of the memory the KV cache leaves free
 `llm.llm_engine.add_lora`, `pin_lora` and `remove_lora` act on the loaded adapters: a load also makes its adapter one of the `max_loras` active ones, as vLLM activates every adapter it adds, and a pinned adapter stays loaded and active until it is removed, so a load while `max_loras` pinned adapters are active is refused and changes nothing; a `LoRARequest` with `load_inplace=True` replaces the adapter of its ID.
 
 The adapter directory holds `adapter_config.json` and `adapter_model.safetensors`.
-An adapter that adapts another module, such as the embedding or the output head, or that uses DoRA, bias terms or per-module ranks is refused when it loads, naming what it holds, before any of it reaches the device; [vLLM options](vllm.md#options) lists the refused settings.
+An adapter that adapts another module, such as the embedding or the output head, or that uses DoRA, bias terms or per-module ranks is refused when it loads, naming what it holds, before any of it reaches the device; [vLLM options](../reference/vllm.md#options) lists the refused settings.
 
 ## Keep outputs independent of the batch
 
@@ -382,7 +382,7 @@ An encoder-only instance embeds image, video and audio features on the device, t
 
 The batching, cache and transfer paths are model-neutral. A framework-specific processor adapter maps each model's inputs and placeholder counts to the engine's media API. Adding a model requires an engine encoder and one adapter in each framework plugin; Gemma 4 is the only registered adapter today.
 
-See the [vLLM encoder-only producer](vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
+See the [vLLM encoder-only producer](../reference/vllm.md#gemma-4-encoder-only-producer) and [SGLang encoder-only server](../reference/sglang.md#gemma-4-encoder-only-server) instructions for framework-specific setup.
 
 ## Choose the chips
 
@@ -396,7 +396,7 @@ Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `
 
 Both plugins validate frontend options and model placement before serving a checkpoint.
 
-- Each plugin overrides or checks some frontend options and refuses unsupported values at startup: [vLLM options](vllm.md), [SGLang options](sglang.md). Other options keep the frontend's behavior.
+- Each plugin overrides or checks some frontend options and refuses unsupported values at startup: [vLLM options](../reference/vllm.md), [SGLang options](../reference/sglang.md). Other options keep the frontend's behavior.
 - The engine accepts a tensor degree of 1 or a chip count the model is compiled to split over, and a pipeline degree of 1; startup refuses any other with the engine's reason.
 - The commands name checkpoints as examples; [Models](../models/index.md) lists every checkpoint that runs.
 
@@ -404,13 +404,13 @@ Both plugins validate frontend options and model placement before serving a chec
 
 Asking for a feature that is not supported yet has one of three outcomes:
 
-- **Refused** before it runs, with the reason: an option the [vLLM](vllm.md#options) or [SGLang](sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type the engine does not compute; an unsupported field [SGLang requests](sglang.md#requests) names fails its request with HTTP 400.
+- **Refused** before it runs, with the reason: an option the [vLLM](../reference/vllm.md#options) or [SGLang](../reference/sglang.md#options) page names stops startup, and so does a checkpoint config no served decoder holds, such as a rope type the engine does not compute; an unsupported field [SGLang requests](../reference/sglang.md#requests) names fails its request with HTTP 400.
 - **Not verified**: tool calling and reasoning outputs with vLLM and `tool_choice` `auto` may work, as its parsers read the greedy answer, but no test runs them on RNGD yet.
 - **Not refused**: any other way to ask may fail with an internal error or not take effect.
 
 Why each feature is not served yet:
 
-- **Sampling, logprobs and logit controls**: both plugins use the current token-output decoder path; [SGLang requests](sglang.md#requests) lists explicit refusals.
+- **Sampling, logprobs and logit controls**: both plugins use the current token-output decoder path; [SGLang requests](../reference/sglang.md#requests) lists explicit refusals.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal inputs**: neither frontend plugin connects Gemma 4 unified's media encoder to a multimodal language decoder; `furiosa-opt-serve` also rejects decoder media-feature overrides.

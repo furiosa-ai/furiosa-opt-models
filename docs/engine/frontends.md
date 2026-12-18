@@ -1,6 +1,6 @@
 # Integrating serving frontends
 
-A serving frontend owns its request API, scheduling, and token-selection policy. A plugin turns each scheduled step into engine calls and returns the rows the frontend needs. This page describes that shared contract; [vLLM](../serving/vllm.md#options) and [SGLang](../serving/sglang.md#requests) describe their own adapters. [Using the engine](python.md) introduces requests and the cache.
+A serving frontend owns its request API, scheduling, and token-selection policy. A plugin turns each scheduled step into engine calls and returns the rows the frontend needs. This page describes that shared contract; [vLLM](../reference/vllm.md#options) and [SGLang](../reference/sglang.md#requests) describe their own adapters. [Using the engine](python.md) introduces requests and the cache.
 
 ## Map a scheduled chunk to a request
 

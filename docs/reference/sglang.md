@@ -1,7 +1,7 @@
 # SGLang options
 
 This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [the frontend adapter guide](../engine/frontends.md#return-the-rows-the-frontend-needs) explains which steps take their tokens from the device.
+[Serving](../serving/index.md) shows each serving task, and [the frontend adapter guide](../engine/frontends.md#return-the-rows-the-frontend-needs) explains which steps take their tokens from the device.
 
 ## Options
 
@@ -9,7 +9,7 @@ The platform accepts these values:
 
 | Option | Accepted values |
 | --- | --- |
-| `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-by-vllm-and-sglang) is not supported yet) |
+| `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](../serving/index.md#features-not-supported-by-vllm-and-sglang) is not supported yet) |
 | `--dtype` | `auto`, `bfloat16` |
 | `--load-format` | `auto`, `safetensors` |
 | `--device` | Unset or `cpu` (frontend tensors stay on the host; the model runs on RNGD) |
@@ -21,9 +21,9 @@ The platform accepts these values:
 | `--dp-size` | Any, or 1 with speculative decoding; replica `i` runs on the `--tp-size` chips from position `i` × `--tp-size` of `FURIOSA_VISIBLE_CHIPS`, or of every installed chip when it is unset |
 | `--gpu-id-step` | Unset; the platform spaces the replicas by the tensor degree |
 | `--context-length` | At most the decoder's compiled window, which startup names otherwise |
-| `rope_parameters` or `rope_scaling` and `max_position_embeddings` in `--json-model-override-args` | A `rope_type` the engine computes, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
+| `rope_parameters` or `rope_scaling` and `max_position_embeddings` in `--json-model-override-args` | A `rope_type` the engine computes, within the compiled window ([Extend the context](../serving/index.md#extend-the-context-past-the-trained-length)) |
 | `--mem-fraction-static` | Unset defaults to 0.9, leaving the headroom a model split over chips needs |
-| `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
+| `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](../serving/index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
 | `--enable-hierarchical-cache` | A model without recurrent state, with the host tier sized by `--hicache-ratio` or `--hicache-size` and kept in memory: `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first`, no `--hicache-storage-backend` and no memory saver |
 | `--encoder-only` | Gemma 4 unified only; serves the media producer for SGLang encoder disaggregation and requires `--tp-size 1` |
 
