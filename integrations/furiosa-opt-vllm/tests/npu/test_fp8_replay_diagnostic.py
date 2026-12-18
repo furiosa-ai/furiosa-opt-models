@@ -17,6 +17,8 @@ The separate ``enable-channel-query-proxy`` sentinel enables an eight-head-at-a-
 query-weight-through-key-path check against a copied ``hf-layer0-*.npz`` sidecar.
 ``enable-channel-context-selector`` enables a scratch O selector for a bounded
 inversion of the final-norm readout; small context differences remain unresolved.
+``enable-online-0.6b-layer-zero`` enables a scratch readout of the exact saved
+online 0.6B prefix after layer-zero attention, then after its MLP.
 """
 
 from __future__ import annotations
@@ -636,6 +638,178 @@ def test_channel_layer_zero_attention_residual_probe() -> None:
         )
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary))
+
+
+def test_online_fp8_layer_zero_boundary_probe() -> None:
+    """Read the saved 0.6B prefix after layer-zero attention and after its MLP.
+
+    This is a scratch-checkpoint diagnostic, never part of the ordinary NPU suite.
+    Later layer branches are zeroed; an identity slice of the tied embedding
+    exposes the final-norm output without changing any prompt embedding.
+    """
+    import tempfile
+
+    import numpy as np
+    import torch
+    from huggingface_hub import snapshot_download
+    from integrations.reference import Reference
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModelForCausalLM
+
+    import furiosa_opt_engine as engine
+
+    references = Path(
+        os.environ.get("FURIOSA_OPT_REFERENCES", "/workspace/.cache/furiosa-opt-models")
+    )
+    root = references / "pr-66-fp8-replay"
+    if not (root / "enable-online-0.6b-layer-zero").is_file():
+        pytest.skip("online 0.6B layer-zero probe is explicitly disabled")
+    # Exact consumed prefix of the matched app01 replay on head 338fba96:
+    # the 17-token colors prompt and its first four generated tokens.
+    ids = [
+        151644, 872, 198, 675, 2326, 6028, 7987, 13, 151645, 198,
+        151644, 77091, 198, 151667, 271, 151668, 271, 19641, 6028, 7987, 525,
+    ]
+    revision = INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    assert revision == "c1899de289a04d12100db370d81485cdf75e47ca"
+    checkpoint = Path(
+        snapshot_download(
+            "Qwen/Qwen3-0.6B",
+            revision=revision,
+            allow_patterns=["config.json", "model.safetensors"],
+        )
+    )
+    config = json.loads((checkpoint / "config.json").read_text())
+    assert config["num_hidden_layers"] == 28 and config["hidden_size"] == 1024
+    assert config["tie_word_embeddings"]
+    output = root / "output" / "online-0.6b-layer-zero"
+    output.mkdir(parents=True, exist_ok=True)
+    offset, width = 100000, 1024
+    assert all(not offset <= token < offset + width for token in ids)
+    results: dict[str, Any] = {}
+
+    with tempfile.TemporaryDirectory(prefix="online-layer-zero-", dir=output) as temporary:
+        fixture = Path(temporary)
+        (fixture / "config.json").write_text(json.dumps(config) + "\n")
+        with Device.open(1) as lease:
+            device = engine.Device(engine.Placement(lease.chips, range(8)))
+            for mode in ("attention_only", "attention_and_mlp"):
+                state = load_file(checkpoint / "model.safetensors")
+                original_embeddings = state["model.embed_tokens.weight"][ids].clone()
+                embedding = state["model.embed_tokens.weight"].clone()
+                embedding[offset : offset + width] = torch.eye(width, dtype=embedding.dtype)
+                state["model.embed_tokens.weight"] = embedding
+                if "lm_head.weight" in state:
+                    state["lm_head.weight"] = embedding.clone()
+                assert torch.equal(state["model.embed_tokens.weight"][ids], original_embeddings)
+                for layer in range(config["num_hidden_layers"]):
+                    for name in ("self_attn.o_proj", "mlp.down_proj"):
+                        if layer == 0 and (
+                            name == "self_attn.o_proj"
+                            or (name == "mlp.down_proj" and mode == "attention_and_mlp")
+                        ):
+                            continue
+                        key = f"model.layers.{layer}.{name}.weight"
+                        state[key] = torch.zeros_like(state[key])
+                save_file(state, fixture / "model.safetensors", metadata={"format": "pt"})
+                del state, embedding, original_embeddings
+
+                reference = AutoModelForCausalLM.from_pretrained(
+                    fixture, dtype=torch.bfloat16
+                ).eval()
+                Reference.qwen3_fp8_per_tensor_vllm(reference)
+                Reference.qwen3_norms(reference)
+                expected_parts = []
+                expected_hidden_parts = []
+
+                def final_norm(_module: Any, _inputs: Any, values: Any) -> None:
+                    expected_hidden_parts.append(values[0].detach().float().cpu().numpy().copy())
+
+                hook = reference.model.norm.register_forward_hook(final_norm)
+                try:
+                    cache = None
+                    consumed = 0
+                    with torch.inference_mode():
+                        for size in (16, 1, 1, 1, 1, 1):
+                            result = reference(
+                                input_ids=torch.tensor([ids[consumed : consumed + size]]),
+                                past_key_values=cache,
+                                use_cache=True,
+                                logits_to_keep=0,
+                            )
+                            cache = result.past_key_values
+                            expected_parts.append(result.logits[0].float().cpu().numpy().copy())
+                            consumed += size
+                    assert consumed == len(ids)
+                finally:
+                    hook.remove()
+                expected = np.concatenate(expected_parts)
+                expected_hidden = np.concatenate(expected_hidden_parts)
+                np.testing.assert_array_equal(
+                    expected[:, offset : offset + width], expected_hidden
+                )
+                del reference, cache, result, expected_parts, expected_hidden_parts
+
+                source = decoder = weights = cache = tokens = request = logits = None
+                actual_parts = []
+                try:
+                    source = engine.Checkpoint(str(fixture))
+                    decoder = engine.Decoder(
+                        source, batch_invariant=True, quantization="fp8_per_tensor"
+                    )
+                    weights = decoder.load(source, device)
+                    block = decoder.cache.pools[0].block
+                    blocks = list(range((len(ids) + block - 1) // block))
+                    cache = engine.decoder.Cache(decoder.cache, device, len(blocks))
+                    consumed = 0
+                    for size in (16, 1, 1, 1, 1, 1):
+                        tokens = engine.HostTensor(
+                            ids[consumed : consumed + size], dtype="int32"
+                        ).to_hbm(device)
+                        request = engine.decoder.Request(
+                            [blocks], consumed, tokens, engine.decoder.Keep.ALL
+                        )
+                        logits = decoder.logits(weights, cache, [request])
+                        actual_parts.append(logits.to_host().numpy().copy())
+                        consumed += size
+                    assert consumed == len(ids)
+                finally:
+                    del logits, request, tokens, cache, weights, decoder, source
+                actual = np.concatenate(actual_parts)
+                actual_hidden = actual[:, offset : offset + width]
+                assert actual_hidden.shape == expected_hidden.shape == (len(ids), width)
+                delta = actual_hidden - expected_hidden
+                selected = [0, 1, 4, 16, 17, 20]
+                results[mode] = {
+                    "max_abs": float(np.abs(delta).max()),
+                    "rms": float(np.sqrt(np.mean(delta.astype(np.float64) ** 2))),
+                    "sampled_rows": [
+                        {
+                            "position": row,
+                            "max_abs": float(np.abs(delta[row]).max()),
+                            "rms": float(np.sqrt(np.mean(delta[row].astype(np.float64) ** 2))),
+                        }
+                        for row in selected
+                    ],
+                }
+                np.savez_compressed(
+                    output / f"{mode}.npz",
+                    input_ids=np.asarray(ids, dtype=np.int64),
+                    actual=actual_hidden,
+                    expected=expected_hidden,
+                    delta=delta,
+                )
+            del device
+    summary = {
+        "checkpoint": "Qwen/Qwen3-0.6B",
+        "revision": revision,
+        "input_ids": ids,
+        "execution": "17-token prompt in 16+1 calls, then four singleton decode calls",
+        "readout": "scratch final norm and tied-embedding identity; later O/down branches zero",
+        "modes": results,
+    }
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary))
 
 
 def test_channel_layer_zero_query_weight_key_proxy() -> None:
