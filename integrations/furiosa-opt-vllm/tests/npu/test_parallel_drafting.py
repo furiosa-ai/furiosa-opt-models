@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm
+from conftest import leased_llm, shutdown
 from integrations.conftest import INVENTORY, Device, Session
 from integrations.reference import CausalReference, GreedyCache, Reference
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
@@ -271,7 +271,7 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
             assert after_level_two == expected
         finally:
             if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
+                shutdown(llm)
             llm = None
             _ = gc.collect()
 

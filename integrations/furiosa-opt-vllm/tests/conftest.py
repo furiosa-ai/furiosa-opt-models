@@ -310,8 +310,47 @@ def leased_llm(*args: Any, **kwargs: Any) -> Generator[LLM]:
             yield llm
         finally:
             if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
+                shutdown(llm)
             _ = gc.collect()
+
+
+def shutdown(llm: LLM, timeout: float = 60) -> None:
+    """Shut down `llm`'s engine core and wait for its processes to exit. vLLM kills a core still
+    running five seconds after SIGTERM without waiting for it, and until it exits it holds the
+    chips that the caller's released lease hands the next test."""
+    import psutil
+
+    client = llm.llm_engine.engine_core
+    manager = getattr(getattr(client, "resources", None), "engine_manager", None)
+    processes: list[psutil.Process] = []
+    for engine in getattr(manager, "processes", ()):
+        if engine.pid is not None:
+            with suppress(psutil.NoSuchProcess):
+                root = psutil.Process(engine.pid)
+                processes += [root, *root.children(recursive=True)]
+    client.shutdown()
+
+    def running() -> list[psutil.Process]:
+        alive: list[psutil.Process] = []
+        for process in processes:
+            with suppress(psutil.NoSuchProcess):
+                if process.status() != psutil.STATUS_ZOMBIE:
+                    alive.append(process)
+        return alive
+
+    for final in (False, True):
+        deadline = time.monotonic() + timeout
+        while alive := running():
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.2)
+        else:
+            return
+        if final:
+            raise TimeoutError(f"engine core processes {[p.pid for p in alive]} outlived SIGKILL")
+        for process in alive:
+            with suppress(psutil.NoSuchProcess):
+                process.kill()
 
 
 @contextmanager
