@@ -89,6 +89,54 @@ def test_qwen3_reference_keeps_the_gain_in_fp32() -> None:
         assert model.model.norm(values)[0, 2].item() == 1.125
 
 
+@pytest.mark.parametrize(
+    "rope_parameters",
+    [
+        {
+            "rope_type": "yarn",
+            "factor": 4.0,
+            "original_max_position_embeddings": 32,
+            "rope_theta": 1000000.0,
+        },
+        {"rope_type": "linear", "factor": 3.2, "rope_theta": 1000000.0},
+    ],
+    ids=["yarn", "linear"],
+)
+def test_qwen3_cached_prefill_matches_full_cpu_reference(
+    rope_parameters: dict[str, float | int | str],
+) -> None:
+    """Chunked HF cache preserves the final prompt and first decode scores with RoPE scaling."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    config = Qwen3Config(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=128,
+        rope_parameters=rope_parameters,
+    )
+    with torch.random.fork_rng():
+        torch.manual_seed(42)
+        model = Qwen3ForCausalLM(config).eval()
+    prompt = (torch.arange(63).unsqueeze(0) % 128).long()
+    next_token = torch.tensor([[71]])
+    with torch.inference_mode():
+        full = model(prompt, use_cache=True, logits_to_keep=1)
+        chunked_logits, chunked_cache = GreedyCache.cached_prefill(model, prompt, 16)
+        torch.testing.assert_close(chunked_logits, full.logits[0, -1].float())
+        full_next = model(
+            next_token, past_key_values=full.past_key_values, use_cache=True, logits_to_keep=1
+        )
+        chunked_next = model(
+            next_token, past_key_values=chunked_cache, use_cache=True, logits_to_keep=1
+        )
+        torch.testing.assert_close(chunked_next.logits, full_next.logits)
+
+
 def test_cached_logits_scores_each_complete_prefix() -> None:
     """Each score row includes earlier tokens through the cache and ends at its own token."""
 
