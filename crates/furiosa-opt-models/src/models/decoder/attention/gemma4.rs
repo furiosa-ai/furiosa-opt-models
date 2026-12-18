@@ -1558,7 +1558,7 @@ mod tests {
             #[tokio::test]
             async fn $test() {
                 let _lease = DEVICE.lock().await;
-                let mut device = Device::new($entry.topology()).unwrap();
+                let mut device = crate::tests::open($entry.topology());
                 type InputShape = m![ServedProbeRows, $heads, $head];
                 type OutputShape = $destination;
                 let width = $heads::SIZE * $head::SIZE;
@@ -2273,7 +2273,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn softcap_matches_oracle_and_preserves_tied_greedy_output() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let directory = tempfile::tempdir().unwrap();
         let checkpoint = Checkpoint::new(
             directory.path(),
@@ -2364,7 +2364,7 @@ mod tests {
     #[tokio::test]
     async fn copies_encoder_rows_and_projects_served_call_rows() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(replace.topology()).unwrap();
+        let mut device = crate::tests::open(replace.topology());
         let table = HostTensor::<bf16, m![OracleVocabulary, OracleHidden]>::from_vec(vec![
             bf16::from_f32(0.5);
             OracleVocabulary::SIZE * OracleHidden::SIZE
@@ -2533,7 +2533,7 @@ mod tests {
     #[tokio::test]
     async fn rotates_served_sliding_heads_and_preserves_padding() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(rotate_served_sliding_heads.topology()).unwrap();
+        let mut device = crate::tests::open(rotate_served_sliding_heads.topology());
         let values = |heads: usize,
                       row_factor: usize,
                       head_factor: usize,
