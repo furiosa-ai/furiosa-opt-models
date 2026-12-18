@@ -36,6 +36,18 @@ def test_fp8_weight_uses_the_scalar_reciprocal_at_a_midpoint() -> None:
     assert torch.isfinite(actual).all()
 
 
+def test_fp8_online_vllm_weight_multiplies_in_bf16() -> None:
+    """vLLM batch-invariant dequant rounds its scale before multiplying the FP8 code."""
+    weight = torch.tensor([[1.625, 0.3046875], [0.0, 0.0]], dtype=torch.bfloat16)
+    maximum = weight.float().abs().amax(1, keepdim=True)
+
+    actual = Reference.fp8_online_vllm_weight(weight, maximum)
+
+    expected = torch.tensor([[1.625, 0.3203125], [0.0, 0.0]], dtype=torch.bfloat16)
+    assert torch.equal(actual, expected)
+    assert actual.dtype == torch.bfloat16
+
+
 def test_qwen3_reference_keeps_the_gain_in_fp32() -> None:
     """The real Transformers norm's extra BF16 round is removed from the Qwen3 reference."""
     from transformers import Qwen3Config, Qwen3ForCausalLM

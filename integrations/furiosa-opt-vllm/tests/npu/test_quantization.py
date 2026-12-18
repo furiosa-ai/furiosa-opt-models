@@ -157,7 +157,8 @@ def llm(checkpoint: str) -> Generator[LLM]:
 @pytest.fixture(scope="module")
 def reference(checkpoint: str) -> PreTrainedModel:
     """Transformers' `checkpoint` with every projection vLLM quantizes restored from its codes: one
-    scale for each layer vLLM fuses, as its model's `packed_modules_mapping` groups them."""
+    scale for each layer vLLM fuses, as its model's `packed_modules_mapping` groups them. With
+    VLLM_BATCH_INVARIANT, vLLM multiplies the FP8 codes and scale after both become BF16."""
     import torch
     from transformers import AutoModelForCausalLM
     from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
@@ -175,7 +176,7 @@ def reference(checkpoint: str) -> PreTrainedModel:
                 parts = [modules[name] for name in group]
                 amax = torch.stack([weight_amax(part.weight) for part in parts]).max().reshape(1)
                 for part in parts:
-                    part.weight.copy_(Reference.fp8_weight(part.weight, amax))
+                    part.weight.copy_(Reference.fp8_online_vllm_weight(part.weight, amax))
     Reference.qwen3_norms(model)
     return model
 

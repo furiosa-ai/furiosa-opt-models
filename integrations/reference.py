@@ -317,6 +317,17 @@ class Reference:
         return (codes.float() * scale).to(torch.bfloat16)
 
     @staticmethod
+    def fp8_online_vllm_weight(weight: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
+        """Restore online E4M3 codes with vLLM batch-invariant BF16 scale multiplication."""
+        import torch
+
+        limit = torch.tensor(torch.finfo(torch.float8_e4m3fn).max, dtype=torch.float32)
+        scale = maximum.float() / limit
+        inverse = torch.where(scale == 0, 0.0, 1.0 / scale)
+        codes = (weight.float() * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn)
+        return codes.to(torch.bfloat16) * scale.to(torch.bfloat16)
+
+    @staticmethod
     def rms_norm(weight: torch.Tensor, epsilon: float) -> torch.nn.Module:
         """RMS normalization with FP32 statistics and gain, rounded once as vLLM's fused kernel."""
         import torch
