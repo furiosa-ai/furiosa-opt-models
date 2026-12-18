@@ -52,6 +52,9 @@ UPSTREAM: Final = frozenset(map(str, get_args(SpeculativeMethod)))
         {"chips": [1, 1], "pes": [0, 8]},
         {"chips": [True], "pes": [0, 8]},
         {"chips": [1], "pes": [4, 2]},
+        {"chips": [256], "pes": [0, 8]},
+        {"chips": [1], "pes": [0, 256]},
+        {"chips": [1], "pes": [0, 9]},
     ],
 )
 def test_refuses_bad_placement(placement: dict[str, list[int]]) -> None:
@@ -104,9 +107,7 @@ def test_refuses_unserved_requests(
 
 
 @pytest.mark.parametrize("name", sorted(UPSTREAM - set(Method)))
-@pytest.mark.feature(
-    "Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models)", when="unsupported"
-)
+@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 def test_refuses_unbuilt_methods(name: str) -> None:
     """Admission refuses every speculative method vLLM names but ngram, suffix and a draft model."""
     with pytest.raises(Refused) as error:
@@ -211,6 +212,8 @@ def drafting(checkpoint: Path, settings: Overrides) -> EngineArgs:
         ),
         (Overrides(use_heterogeneous_vocab=True), "speculative_config.use_heterogeneous_vocab"),
         (Overrides(kv_cache_dtype="fp8_e5m2"), "speculative_config.kv_cache_dtype"),
+        # vLLM accepts this alias, but the engine rejects FP8 KV for its BF16-only decoder.
+        (Overrides(kv_cache_dtype="fp8"), "speculative_config.model"),
         (
             Overrides(draft_load_config=LoadConfig(load_format="safetensors")),
             "speculative_config.draft_load_config",
@@ -302,7 +305,7 @@ def test_refuses_hits(hybrid: Path) -> None:
 
 
 def test_refuses_recurrent_models(hybrid: Path) -> None:
-    """Draft rejection cannot undo a recurrent state's updates."""
+    """The speculative path has no rollback path for recurrent-state updates."""
     arguments = EngineArgs(
         model=str(hybrid),
         dtype="bfloat16",

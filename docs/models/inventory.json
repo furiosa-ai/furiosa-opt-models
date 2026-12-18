@@ -142,6 +142,10 @@
   ],
   "fixtures": [
     {
+      "id": "amd/PARD-Qwen3-0.6B",
+      "revision": "f9f650fbab180c26498817718f0db5cae8f25136"
+    },
+    {
       "id": "unsloth/gemma-4-12b-it-NVFP4",
       "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
     },

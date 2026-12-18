@@ -42,7 +42,7 @@ def choose(
     target: Decoder | None,
     requests: Mapping[str, CachedRequestState],
 ) -> Sampling | Speculation:
-    """Choose sampling or rejection; a draft model loads beside the target cache."""
+    """Choose sampling or rejection; a draft model loads beside the `target` decoder."""
     model = config.model_config
 
     def sampler() -> Sampler:
@@ -59,7 +59,7 @@ def choose(
         case Method.SUFFIX:
             proposer = SuffixDecodingProposer(config)
         case Draft():
-            proposer = Drafter.load(speculative, target)
+            proposer = Drafter.load(speculative, target, config.model_config)
         case _:
             assert_never(speculative)
     return Speculation(RejectionSampler(sampler()), proposer)
@@ -134,7 +134,7 @@ class Sampling:
             masks,
         )
 
-    def capacity(self, blocks: int) -> int:
+    def capacity(self, blocks: int, _target_bytes_per_block: int) -> int:
         """`blocks`, since sampling holds no cache."""
         return blocks
 
@@ -206,13 +206,14 @@ class Speculation:
             result.sampled_token_ids, batch.vocab_size, logprobs_tensors=result.logprobs_tensors
         )
 
-    def capacity(self, blocks: int) -> int:
-        """The target's cache `blocks`, or fewer when a draft model's cache must hold as many."""
+    def capacity(self, blocks: int, target_bytes_per_block: int) -> int:
+        """The target's `blocks` at `target_bytes_per_block`, or fewer when its draft cache must
+        hold as many blocks."""
         match self.proposer:
             case NgramProposer() | SuffixDecodingProposer():
                 return blocks
             case (Drafter() as drafter) | Drafting(drafter=drafter):
-                return min(blocks, drafter.capacity())
+                return drafter.capacity(blocks, target_bytes_per_block)
             case _:
                 assert_never(self.proposer)
 

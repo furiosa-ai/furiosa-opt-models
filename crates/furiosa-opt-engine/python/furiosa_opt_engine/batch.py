@@ -1,53 +1,71 @@
-"""What a sequence call takes from the framework's batch.
+"""Framework-neutral planning for the rows and token operands of engine calls."""
 
-- `Batch` parses the framework's flat token buffer once, before the engine runs.
-- `Call.plan` groups a call's rows into one request per sequence and names the rows it returns.
-- `admit` refuses token IDs outside the vocabulary, which the engine reads unchecked, and
-  `operand` makes a call's token operand of admitted IDs.
-
-`furiosa_opt_vllm.batch` is a copy of this module; a change goes into both.
-"""
+from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import accumulate, groupby, pairwise
+from itertools import accumulate, groupby, islice
 from typing import Generic, TypeVar, final
 
 import numpy as np
 from numpy.typing import NDArray
 from typing_extensions import override
 
-Identity = TypeVar("Identity", int, str)
+Identity = TypeVar("Identity")
+__all__ = [
+    "Batch",
+    "Call",
+    "Framing",
+    "Identity",
+    "Request",
+    "Row",
+    "admit",
+    "operand",
+]
 
 
 @dataclass(frozen=True, slots=True)
 class Batch:
-    """A scheduled token batch, copied before engine execution."""
+    """A scheduled token batch with immutable token rows and cache positions.
+
+    Use `parse` to snapshot framework sequences. Direct construction requires tuple rows and a
+    tuple of cache positions.
+    """
 
     tokens: tuple[tuple[int, ...], ...]
     cached: tuple[int, ...]
 
+    def __post_init__(self) -> None:
+        if len(self.tokens) != len(self.cached):
+            raise ValueError("batch token rows and cache positions must have the same length")
+        if any(not tokens for tokens in self.tokens):
+            raise ValueError("batch token rows must not be empty")
+        if any(position < 0 for position in self.cached):
+            raise ValueError("batch cache positions must be nonnegative")
+
     @classmethod
-    def parse(cls, tokens: Sequence[int], lengths: Sequence[int], totals: Sequence[int]) -> "Batch":
-        """Refine the framework's flat batch framing, not the engine's serving limits."""
+    def parse(cls, tokens: Sequence[int], lengths: Sequence[int], totals: Sequence[int]) -> Batch:
+        """Refine framework row framing, without applying engine serving limits."""
         offsets = (0, *accumulate(lengths))
         if (
             offsets[-1] != len(tokens)
+            or len(lengths) != len(totals)
             or any(length < 1 for length in lengths)
             or any(total < length for total, length in zip(totals, lengths, strict=True))
         ):
             raise Framing(len(tokens), offsets[-1], tuple(lengths), tuple(totals))
+        remaining = iter(tokens)
         return cls(
-            tuple(tuple(tokens[start:stop]) for start, stop in pairwise(offsets)),
+            tuple(tuple(islice(remaining, length)) for length in lengths),
             tuple(total - length for total, length in zip(totals, lengths, strict=True)),
         )
 
 
 @final
 class Framing(ValueError):
-    """The framework's row counts do not partition its flat token buffer within each sequence."""
+    """Framework row counts do not partition its flat token buffer within each sequence."""
 
-    # A plain exception: context managers and pickling set and read exception attributes.
+    # Context managers and pickle restore exception attributes; keep this a plain ValueError.
     def __init__(
         self, tokens: int, scheduled: int, lengths: tuple[int, ...], totals: tuple[int, ...]
     ) -> None:
@@ -61,7 +79,8 @@ class Framing(ValueError):
     def __str__(self) -> str:
         return (
             f"scheduled input lengths {self.lengths} must be positive, within the sequence "
-            f"lengths {self.totals} and partition {self.tokens} tokens, got {self.scheduled} rows"
+            f"lengths {self.totals} and partition {self.tokens} tokens; their sum is "
+            f"{self.scheduled}"
         )
 
 
@@ -92,27 +111,29 @@ class Call(Generic[Identity]):
     kept: tuple[int, ...]
 
     @staticmethod
-    def plan(rows: Sequence[Row[Identity]], *, every: bool) -> "Call[Identity]":
-        """One request per run of a sequence's rows; `every` returns all rows, not only the
-        complete ones."""
+    def plan(rows: Sequence[Row[Identity]], *, every: bool) -> Call[Identity]:
+        """Make one request per contiguous sequence run.
+
+        For each run, callers must supply consecutive positions. `every` keeps all rows; otherwise,
+        only rows marked complete are kept.
+        """
+        requests: list[Request[Identity]] = []
+        for sequence, group in groupby(range(len(rows)), key=lambda i: rows[i].sequence):
+            run = tuple(group)
+            requests.append(Request(sequence, rows[run[0]].position, run, rows[run[-1]].complete))
         return Call(
-            tuple(
-                Request(sequence, rows[run[0]].position, run, rows[run[-1]].complete)
-                for sequence, group in groupby(range(len(rows)), key=lambda i: rows[i].sequence)
-                for run in [tuple(group)]
-            ),
+            tuple(requests),
             tuple(i for i, row in enumerate(rows) if every or row.complete),
         )
 
 
 def admit(ids: Sequence[int], vocabulary: int | None) -> None:
-    """Refuse `ids` unless each lies below `vocabulary`; a model without a vocabulary (`None`)
-    takes no token IDs."""
+    """Refuse token IDs outside `vocabulary`; a model without a vocabulary takes no IDs."""
     if vocabulary is None or any(id < 0 or id >= vocabulary for id in ids):
         raise ValueError(f"token IDs must lie in the vocabulary of {vocabulary} tokens")
 
 
 def operand(ids: Sequence[int], vocabulary: int | None) -> NDArray[np.int32]:
-    """`ids` as an engine call's int32 token operand, once `admit` takes them."""
+    """Make the int32 token operand of an engine call after admitting its IDs."""
     admit(ids, vocabulary)
     return np.asarray(ids, dtype=np.int32)

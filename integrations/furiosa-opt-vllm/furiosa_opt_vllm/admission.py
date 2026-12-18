@@ -449,6 +449,17 @@ def quantization(config: ModelConfig, scope: str = "") -> Quantization | None:
     return "fp8_per_tensor"
 
 
+ROLLBACK: Final = (
+    "speculative decoding requires an attention-cache rollback path; recurrent-state rollback "
+    "is unsupported"
+)
+
+
+def recurrent(model: ModelConfig) -> bool:
+    """Whether `model` keeps recurrent state the speculative path cannot restore."""
+    return model.is_hybrid or model.hf_text_config.model_type in ("mamba", "mamba2", "bamba")
+
+
 class Method(StrEnum):
     """A speculative method the plugin serves, under its vLLM name."""
 
@@ -470,24 +481,32 @@ class Method(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Draft:
-    """A draft model to load beside the target: its checkpoint, parallelism and cache dtype, where
-    it loads, and the context its cache must hold."""
+    """A draft model beside its target: checkpoint, placement, cache budget and context."""
 
     model: ModelConfig
     parallel: ParallelConfig
-    # By default the draft model loads on the chips the target leaves free.
+    # By default the draft model loads on the target's chips.
     placement: Placement | None
     download_dir: str | None
     # The engine's dtype name; `None` keeps the engine's.
     cache_dtype: str | None
     # The target's context length, to which drafting extends a request.
     max_model_len: int
+    # Disjoint draft cache fraction; a colocated draft uses the target's resolved block budget.
+    memory_utilization: float
+    # Under parallel drafting, the token the draft model reads at each draft position after the
+    # first; `None` drafts each position from the draft before it.
+    mask: int | None
 
     @classmethod
     def parse(cls, config: VllmConfig, settings: SpeculativeConfig, section: Section) -> Draft:
         """The draft model of `config`'s speculative `settings`, whose load config and cache dtype
         default to the target's; refuses a setting the drafter would not honor, naming its
         option."""
+        # This proposer rewrites attention blocks after rejection; it does not manage recurrent
+        # state snapshots. Refuse before the engine reads the draft checkpoint.
+        if recurrent(settings.draft_model_config):
+            raise Refused("speculative_config.model", ROLLBACK)
         if settings.draft_sample_method != "greedy":
             raise Refused(
                 "speculative_config.draft_sample_method",
@@ -515,11 +534,32 @@ class Draft:
             )
         if quantization(settings.draft_model_config, "speculative_config.") is not None:
             raise Refused("speculative_config.quantization", "quantizes no draft model at load")
+        mask = None
+        if settings.parallel_drafting:
+            # The engine reads no token ID, so one past the vocabulary would read other memory.
+            from furiosa_opt_engine.speculative import resolve_mask_token
+
+            vocabulary = settings.draft_model_config.get_vocab_size()
+            try:
+                config_dict = settings.draft_model_config.hf_config.to_dict()
+                mask = resolve_mask_token(config_dict, vocabulary)
+                reason = "the config names none"
+            except ValueError as error:
+                reason = str(error)
+            if mask is None:
+                raise Refused(
+                    "speculative_config.parallel_drafting",
+                    "requires a draft config whose mask token (dflash_config.mask_token_id, "
+                    "mask_token_id, dspark_noise_token_id, pard_token or ptd_token_id) lies in "
+                    f"the draft vocabulary of {vocabulary} tokens: {reason}",
+                )
         # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
         import furiosa_opt_engine as engine
 
         cache_dtype = CACHE_DTYPES[dtype]
         loads = engine.LoadOptions().chips(settings.draft_parallel_config.tensor_parallel_size)
+        if envs.VLLM_BATCH_INVARIANT:
+            loads = loads.batch_invariant()
         verify_checkpoint(
             settings.draft_model_config,
             load,
@@ -533,6 +573,8 @@ class Draft:
             load.download_dir,
             cache_dtype,
             config.model_config.max_model_len,
+            config.cache_config.gpu_memory_utilization,
+            mask,
         )
 
 
@@ -629,20 +671,25 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
     without speculation; refuses a setting the plugin would not honor, naming its option."""
     settings = config.speculative_config
     if settings is None:
+        if section.draft_placement is not None:
+            raise Refused(
+                "additional_config.furiosa.draft_placement",
+                "requires speculative_config.method=draft_model",
+            )
         return None
     method = Method.parse(settings.method)
+    if section.draft_placement is not None and method != Method.MODEL:
+        raise Refused(
+            "additional_config.furiosa.draft_placement",
+            "requires speculative_config.method=draft_model",
+        )
     if settings.rejection_sample_method != "standard":
         raise Refused(
             "speculative_config.rejection_sample_method",
             "requires speculative_config.rejection_sample_method=standard",
         )
-    model = config.model_config
-    if model and (
-        model.is_hybrid or model.hf_text_config.model_type in ("mamba", "mamba2", "bamba")
-    ):
-        raise Refused(
-            "speculative_config", "cannot roll back recurrent state for speculative decoding"
-        )
+    if config.model_config and recurrent(config.model_config):
+        raise Refused("speculative_config", ROLLBACK)
     match method:
         case Method.NGRAM:
             return method

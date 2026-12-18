@@ -28,6 +28,7 @@ use pyo3::types::{
 use pyo3::{ffi, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use pyo3_stub_gen::{PyStubType, TypeInfo};
+use std::collections::HashSet;
 use std::env::{self, VarError};
 use std::ffi::{c_int, c_void};
 use std::ops::Range;
@@ -42,27 +43,42 @@ use std::{io, slice};
 #[derive(Clone, PartialEq)]
 pub(super) struct Placement(furiosa_opt_std::Placement);
 
+impl Placement {
+    /// The PEs of an RNGD chip.
+    const PES: u8 = 8;
+}
+
 #[gen_stub_pymethods]
 #[pymethods]
 impl Placement {
+    /// The distinct chips `chips`, in rank order, with the PEs `pes` on each.
+    ///
     /// Raises:
-    ///     ValueError: `pes` has a step other than 1.
+    ///     ValueError: `chips` is empty or names a chip twice, or `pes` is no nonempty range of
+    ///         consecutive PEs within a chip's 8.
+    ///     OverflowError: A chip or PE index is past 255.
     #[new]
     fn new(
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
         chips: Vec<u8>,
         #[gen_stub(override_type(type_repr = "range"))] pes: &Bound<'_, PyRange>,
     ) -> PyResult<Self> {
-        if pes.step()? != 1 {
+        let distinct = chips.iter().collect::<HashSet<_>>().len() == chips.len();
+        if chips.is_empty() || !distinct {
             return Err(PyValueError::new_err(
-                "pes must be a range of consecutive PEs",
+                "chips must name one or more distinct chips",
             ));
         }
         let bound = |name: &str| pes.getattr(name)?.extract::<u8>();
-        Ok(Self(furiosa_opt_std::Placement {
-            chips,
-            pes: bound("start")?..bound("stop")?,
-        }))
+        let step = pes.step()?;
+        let pes = bound("start")?..bound("stop")?;
+        if step != 1 || pes.is_empty() || pes.end > Self::PES {
+            return Err(PyValueError::new_err(format!(
+                "pes must be a nonempty range of consecutive PEs within a chip's {}",
+                Self::PES
+            )));
+        }
+        Ok(Self(furiosa_opt_std::Placement { chips, pes }))
     }
 
     /// The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
@@ -70,8 +86,8 @@ impl Placement {
     /// framework numbers the devices a process sees.
     ///
     /// Raises:
-    ///     ValueError: An entry of the variable is no chip index, or `pes` has a step other
-    ///         than 1.
+    ///     ValueError: An entry of the variable is no chip index, or the chips and `pes` are no
+    ///         placement, as `Placement` refuses them.
     ///     IndexError: A position lies past the chips the variable lists, or past the installed
     ///         chips while it lists none.
     ///     OSError: No chip is listed and the installed chips cannot be read.
@@ -168,7 +184,11 @@ impl Placement {
 /// bytes per chip.
 #[gen_stub_pyclass]
 #[pyclass(module = "engine")]
-pub(super) struct Device(pub(super) Shared);
+#[derive(Clone)]
+pub(super) struct Device {
+    pub(super) shared: Shared,
+    placement: Placement,
+}
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -179,20 +199,34 @@ impl Device {
     ///     RuntimeError: The chips are taken or fail to open.
     #[new]
     fn new(py: Python<'_>, placement: &Placement) -> Result<Self, Error> {
+        let opened = placement.clone();
         let placement = placement.0.clone();
-        Ok(Self(py.detach(|| Context::open(placement))?))
+        Ok(Self {
+            shared: py.detach(|| Context::open(placement))?,
+            placement: opened,
+        })
+    }
+
+    /// The placement used to open this device.
+    #[getter]
+    fn placement(&self) -> Placement {
+        self.placement.clone()
     }
 
     /// Total device memory in bytes per chip.
     #[getter]
     fn capacity(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(Context::lock(&self.0, py).device.memory().capacity())
+        Ok(Context::lock(&self.shared, py).device.memory().capacity())
     }
 
     /// Unallocated device memory in bytes per chip.
     #[getter]
     fn available(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(Context::lock(&self.0, py).device.memory().usage().available)
+        Ok(Context::lock(&self.shared, py)
+            .device
+            .memory()
+            .usage()
+            .available)
     }
 
     /// Wait until every call submitted on the device before this one has ended.
@@ -200,7 +234,7 @@ impl Device {
     /// Raises:
     ///     RuntimeError: The device failed.
     fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
-        Context::transfer(&self.0, py, async |device| device.synchronize().await)
+        Context::transfer(&self.shared, py, async |device| device.synchronize().await)
     }
 }
 
@@ -226,10 +260,10 @@ impl HbmBuffer {
     ///     RuntimeError: The allocation fails.
     #[new]
     fn new(py: Python<'_>, device: &Device, size: usize) -> Result<Self, Error> {
-        let inner = prelude::HbmBuffer::alloc(&Context::lock(&device.0, py).device, size)?;
+        let inner = prelude::HbmBuffer::alloc(&Context::lock(&device.shared, py).device, size)?;
         Ok(Self {
             inner,
-            context: device.0.clone(),
+            context: device.shared.clone(),
         })
     }
 
@@ -736,7 +770,7 @@ impl HostTensor {
     /// Raises:
     ///     RuntimeError: The transfer fails.
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> PyResult<HbmTensor> {
-        let chips = usize::from(Context::lock(&device.0, py).device.topology().chips);
+        let chips = usize::from(Context::lock(&device.shared, py).device.topology().chips);
         let copies;
         let source = match chips {
             1 => &self.buffer,
@@ -745,12 +779,12 @@ impl HostTensor {
                 &copies
             }
         };
-        let inner = Context::transfer(&device.0, py, async move |device| {
+        let inner = Context::transfer(&device.shared, py, async move |device| {
             source.to_hbm(&mut device.pdma).await
         })?;
         let buffer = HbmBuffer {
             inner,
-            context: device.0.clone(),
+            context: device.shared.clone(),
         };
         HbmTensor::new(&buffer, self.shape(), self.dtype())
     }
@@ -1104,7 +1138,20 @@ pub(crate) mod tests {
             let scope = PyDict::new(py);
             scope.set_item("engine", engine).unwrap();
             scope
-                .set_item("device", Py::new(py, Device(context)).unwrap())
+                .set_item(
+                    "device",
+                    Py::new(
+                        py,
+                        Device {
+                            shared: context,
+                            placement: Placement(furiosa_opt_std::Placement {
+                                chips: vec![0],
+                                pes: 0..8,
+                            }),
+                        },
+                    )
+                    .unwrap(),
+                )
                 .unwrap();
             let result = py.run(code, Some(&scope), None);
             // Functions `code` defines hold `scope` as their globals; clearing it breaks that cycle,
@@ -1114,18 +1161,27 @@ pub(crate) mod tests {
         });
     }
 
-    /// A placement takes a range of consecutive PEs and refuses a strided one with `ValueError`.
+    /// A placement takes distinct chips and a nonempty range of consecutive PEs within a chip, and
+    /// refuses others with `ValueError`.
     #[test]
     fn refuses_strided_pes() {
         Python::initialize();
         Python::attach(|py| {
             let placement = py.get_type::<Placement>();
-            let pes = |step| PyRange::new_with_step(py, 0, 8, step).unwrap();
-            assert!(placement.call1((vec![0u8], pes(1))).is_ok());
-            let refused = placement.call1((vec![0u8], pes(2))).unwrap_err();
-            assert!(refused.is_instance_of::<PyValueError>(py));
-            let reason = refused.value(py).to_string();
-            assert_eq!(reason, "pes must be a range of consecutive PEs");
+            let pes = |start, stop, step| PyRange::new_with_step(py, start, stop, step).unwrap();
+            assert!(placement.call1((vec![0u8, 1], pes(2, 6, 1))).is_ok());
+            let refused = |chips: Vec<u8>, pes| {
+                let error = placement.call1((chips, pes)).unwrap_err();
+                assert!(error.is_instance_of::<PyValueError>(py));
+                error.value(py).to_string()
+            };
+            let chips = "chips must name one or more distinct chips";
+            let range = "pes must be a nonempty range of consecutive PEs within a chip's 8";
+            assert_eq!(refused(vec![], pes(0, 8, 1)), chips);
+            assert_eq!(refused(vec![1, 1], pes(0, 8, 1)), chips);
+            assert_eq!(refused(vec![0], pes(0, 8, 2)), range);
+            assert_eq!(refused(vec![0], pes(4, 2, 1)), range);
+            assert_eq!(refused(vec![0], pes(0, 9, 1)), range);
         });
     }
 

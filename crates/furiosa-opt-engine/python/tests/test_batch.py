@@ -1,4 +1,4 @@
-"""The binding parses its batch, plans its calls and makes its token operand."""
+"""Framework-neutral framing, call planning and token operands."""
 
 import pickle
 from contextlib import contextmanager
@@ -6,9 +6,7 @@ from typing import cast
 
 import pytest
 
-from furiosa_opt_vllm import batch
-
-pytestmark = pytest.mark.cpu
+import furiosa_opt_engine.batch as batch
 
 
 def test_call_preserves_chunks_and_kept_order() -> None:

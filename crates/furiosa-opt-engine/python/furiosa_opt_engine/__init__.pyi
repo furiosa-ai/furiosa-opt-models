@@ -142,6 +142,11 @@ class Device:
     bytes per chip.
     """
     @property
+    def placement(self) -> Placement:
+        r"""
+        The placement used to open this device.
+        """
+    @property
     def capacity(self) -> builtins.int:
         r"""
         Total device memory in bytes per chip.
@@ -505,8 +510,12 @@ class Placement:
     def __eq__(self, other: builtins.object, /) -> builtins.bool: ...
     def __new__(cls, chips: collections.abc.Sequence[int], pes: range) -> Placement:
         r"""
+        The distinct chips `chips`, in rank order, with the PEs `pes` on each.
+
         Raises:
-        ValueError: `pes` has a step other than 1.
+            ValueError: `chips` is empty or names a chip twice, or `pes` is no nonempty range of
+                consecutive PEs within a chip's 8.
+            OverflowError: A chip or PE index is past 255.
         """
     @staticmethod
     def visible(positions: collections.abc.Sequence[int], pes: range) -> Placement:
@@ -516,8 +525,8 @@ class Placement:
         framework numbers the devices a process sees.
 
         Raises:
-            ValueError: An entry of the variable is no chip index, or `pes` has a step other
-                than 1.
+            ValueError: An entry of the variable is no chip index, or the chips and `pes` are no
+                placement, as `Placement` refuses them.
             IndexError: A position lies past the chips the variable lists, or past the installed
                 chips while it lists none.
             OSError: No chip is listed and the installed chips cannot be read.

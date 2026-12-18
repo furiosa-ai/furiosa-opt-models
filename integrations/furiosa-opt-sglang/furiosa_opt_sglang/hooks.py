@@ -34,6 +34,7 @@ def register() -> None:
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.speculative.standalone import pinned
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
@@ -137,6 +138,12 @@ def register() -> None:
             saver,
         ),
         (manager, HookType.REPLACE, Controls),
+        # SGLang reads a draft's config without the draft's revision to resolve its algorithm.
+        (
+            "sglang.srt.arg_groups.speculative_hook.handle_speculative_decoding",
+            HookType.AROUND,
+            pinned,
+        ),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",

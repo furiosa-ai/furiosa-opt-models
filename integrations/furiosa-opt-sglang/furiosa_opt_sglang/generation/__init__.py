@@ -19,7 +19,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_engine as engine
-from furiosa_opt_sglang.batch import Batch
+from furiosa_opt_engine.batch import Batch
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.model import Model
