@@ -3,7 +3,7 @@
 # Serving
 
 This page lists feature availability for `furiosa-opt-serve`, vLLM, and SGLang.
-The `furiosa-opt-serve` column describes registered model profiles; the vLLM and SGLang columns describe their plugins. The [furiosa-opt-serve README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) describes its architecture and public Rust API.
+The `furiosa-opt-serve` column describes its native frontend; the vLLM and SGLang columns describe their plugins. The [furiosa-opt-serve README](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-serve/README.md) describes its architecture and public Rust API.
 
 For vLLM or SGLang, [install a plugin](../getting-started/installation.md) and follow [Quickstart](../getting-started/quickstart.md) to generate text.
 

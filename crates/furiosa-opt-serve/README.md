@@ -65,7 +65,7 @@ The OpenAI-compatible API preserves its documented request and response fields, 
 
 Non-loopback HTTP binds require an environment-backed API key. The server uses plain HTTP, so deployments terminate TLS at a trusted proxy; configured health and readiness routes bypass authentication, and metrics remain protected.
 
-Request bodies, media downloads, queues, and processor work have configured bounds. Readiness becomes true only after required model groups, weights, processors, and cache pools are usable.
+Request bodies, media downloads, queues, and processor work have configured bounds. Readiness requires usable model groups, weights, processors, and cache pools, and an engine accepting new requests. Shutdown stops admission and marks the service unready before draining existing work.
 
 ## Design choices
 
