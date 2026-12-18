@@ -167,7 +167,6 @@ class Decoder:
             NotImplementedError: A request asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
-
     def forward_scheduled_batch(
         self,
         weights: Weights,
@@ -528,7 +527,7 @@ class Placement:
         r"""
         The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
         the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
-        framework numbers the devices a process sees.
+        frontend numbers the devices a process sees.
 
         Raises:
             ValueError: An entry of the variable is no chip index, or `pes` has a step other
