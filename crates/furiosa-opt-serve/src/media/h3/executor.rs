@@ -127,6 +127,7 @@ impl H3VideoExecutor {
         model: ModelConfig,
         snapshot: CheckpointSnapshot,
         limits: RequestLimits,
+        devices: crate::devices::Devices,
     ) -> Result<Arc<Self>, ServeError> {
         let placement = model.resolve_placement()?;
         let processor_snapshot = snapshot.clone();
@@ -151,6 +152,7 @@ impl H3VideoExecutor {
             let thread_alias = model.alias.clone();
             let thread_model_alias = thread_alias.clone();
             let thread_chips_for_log = group_chips.clone();
+            let thread_devices = devices.clone();
             let name = format!("opt-serve-{}-video-dp{group}", model.alias);
             let thread = thread::Builder::new().name(name).spawn(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
@@ -161,6 +163,7 @@ impl H3VideoExecutor {
                         receiver,
                         ready_sender,
                         Arc::clone(&thread_healthy),
+                        thread_devices,
                     );
                 }));
                 if let Err(payload) = result {
@@ -345,6 +348,7 @@ fn run_video_group(
     mut commands: mpsc::Receiver<VideoCommand>,
     ready: std_mpsc::SyncSender<Result<(), String>>,
     healthy: Arc<AtomicBool>,
+    devices: crate::devices::Devices,
 ) {
     let runtime = match worker_runtime() {
         Ok(runtime) => runtime,
@@ -359,7 +363,7 @@ fn run_video_group(
                 ServeError::Unsupported(format!("model {:?} pipeline: {error}", model.alias))
             });
         let pipeline = match plan {
-            Ok(plan) => match plan.load().await {
+            Ok(plan) => match plan.load(devices).await {
                 Ok(pipeline) => pipeline,
                 Err(error) => {
                     let _ = ready.send(Err(format!("load H3 pipeline: {error}")));

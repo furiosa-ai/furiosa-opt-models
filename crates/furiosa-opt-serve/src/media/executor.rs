@@ -123,6 +123,7 @@ impl MediaEncoderExecutor {
         model: ModelConfig,
         snapshot: CheckpointSnapshot,
         limits: RequestLimits,
+        devices: crate::devices::Devices,
     ) -> Result<Arc<Self>, ServeError> {
         let placement = model.resolve_placement()?;
         let topology = placement.decoder_topology()?;
@@ -142,6 +143,7 @@ impl MediaEncoderExecutor {
             let thread_model = model.clone();
             let thread_topology = topology;
             let thread_snapshot = snapshot.clone();
+            let thread_devices = devices.clone();
             let name = format!("opt-serve-{}-media-dp{group}", model.alias);
             thread::Builder::new()
                 .name(name)
@@ -155,6 +157,7 @@ impl MediaEncoderExecutor {
                         ready_sender,
                         thread_healthy,
                         stopped_sender,
+                        thread_devices,
                     );
                 })
                 .map_err(ServeError::Io)?;
@@ -320,6 +323,7 @@ fn run_media_group(
     ready: std_mpsc::SyncSender<Result<usize, String>>,
     healthy: Arc<AtomicBool>,
     stopped: tokio::sync::watch::Sender<bool>,
+    devices: crate::devices::Devices,
 ) {
     let runtime = match worker_runtime() {
         Ok(runtime) => runtime,
@@ -328,8 +332,8 @@ fn run_media_group(
             return;
         }
     };
-    let state =
-        runtime.block_on(async { initialize_media_group(topology, &snapshot, &chips).await });
+    let state = runtime
+        .block_on(async { initialize_media_group(topology, &snapshot, &chips, &devices).await });
     let mut state = match state {
         Ok(state) => state,
         Err(error) => {
@@ -362,13 +366,15 @@ async fn initialize_media_group(
     topology: ModelTopology,
     snapshot: &CheckpointSnapshot,
     chips: &[u8],
+    devices: &crate::devices::Devices,
 ) -> Result<MediaWorkerState, ServeError> {
     let load_plan = MediaEncoderLoadPlan::resolve(snapshot, topology)?;
-    let mut device = Device::new(Placement {
-        chips: chips.to_vec(),
-        pes: 0..PE_COUNT,
-    })
-    .map_err(|error| ServeError::Device(error.to_string()))?;
+    let mut device = devices
+        .open(Placement {
+            chips: chips.to_vec(),
+            pes: 0..PE_COUNT,
+        })
+        .map_err(|error| ServeError::Device(error.to_string()))?;
     let encoder = load_plan.load(&mut device)?;
     Ok(MediaWorkerState { device, encoder })
 }

@@ -25,17 +25,29 @@ use super::{
 
 pub struct ServeEngineBuilder {
     config: ServeConfig,
+    devices: crate::devices::Devices,
 }
 
 impl super::ServeEngine {
     pub fn builder(config: ServeConfig) -> ServeEngineBuilder {
-        ServeEngineBuilder { config }
+        ServeEngineBuilder {
+            config,
+            devices: Default::default(),
+        }
     }
 }
 
 impl ServeEngineBuilder {
+    /// Consume caller-owned devices matched to each configured exact placement.
+    ///
+    /// Every configured device must be supplied, and unused devices are rejected.
+    pub fn with_devices(mut self, devices: Vec<furiosa_opt_std::prelude::Device>) -> Self {
+        self.devices = crate::devices::Devices::supplied(devices);
+        self
+    }
+
     pub async fn build(self) -> Result<ServeEngine, ServeError> {
-        let ServeEngineBuilder { config } = self;
+        let ServeEngineBuilder { config, devices } = self;
         config.validate()?;
         let media_fetch_slots = Arc::new(Semaphore::new(config.limits.media_workers));
         let media_url_fetchers = config
@@ -78,15 +90,23 @@ impl ServeEngineBuilder {
             let mut registered = TaskExecutors::default();
             match task {
                 TaskKind::Encode => {
-                    let executor: Arc<dyn EncodeExecutor> =
-                        MediaEncoderExecutor::load(model.clone(), snapshot, config.limits.clone())
-                            .await?;
+                    let executor: Arc<dyn EncodeExecutor> = MediaEncoderExecutor::load(
+                        model.clone(),
+                        snapshot,
+                        config.limits.clone(),
+                        devices.clone(),
+                    )
+                    .await?;
                     registered.register(&model.alias, ExecutorRegistration::Encode(executor))?;
                 }
                 TaskKind::Pipeline => {
-                    let executor: Arc<dyn VideoGenerationExecutor> =
-                        H3VideoExecutor::load(model.clone(), snapshot, config.limits.clone())
-                            .await?;
+                    let executor: Arc<dyn VideoGenerationExecutor> = H3VideoExecutor::load(
+                        model.clone(),
+                        snapshot,
+                        config.limits.clone(),
+                        devices.clone(),
+                    )
+                    .await?;
                     registered.register(&model.alias, ExecutorRegistration::Video(executor))?;
                 }
                 TaskKind::Generate | TaskKind::Embed | TaskKind::Rerank | TaskKind::Classify => {
@@ -97,6 +117,7 @@ impl ServeEngineBuilder {
                         config.limits.clone(),
                         config.scheduler.clone(),
                         config.dp_routing_profile,
+                        devices.clone(),
                     )
                     .await?;
                     match task {
@@ -128,6 +149,7 @@ impl ServeEngineBuilder {
             }
             executors.insert(model.alias.clone(), registered);
         }
+        devices.finish()?;
         let mut catalog = Catalog::from_config(&config.models)?;
         for model in &config.models {
             if let Some(executor) = executors.get(&model.alias) {

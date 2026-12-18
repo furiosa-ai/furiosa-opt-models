@@ -1,7 +1,7 @@
 use crate::{ServeError, execution::CheckpointSnapshot};
 use furiosa_opt_engine::diffusion::minimax_h3;
+use furiosa_opt_std::prelude::Placement;
 use furiosa_opt_std::prelude::bf16;
-use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::HashSet;
 use std::future::Future;
 use std::io;
@@ -178,7 +178,10 @@ impl VideoPipelineLoadPlan {
     }
 
     /// Load host weights off the async worker, open the checked placement, then place the tree.
-    pub async fn load(self) -> Result<VideoPipelineInstance, ServeError> {
+    pub(crate) async fn load(
+        self,
+        devices: crate::devices::Devices,
+    ) -> Result<VideoPipelineInstance, ServeError> {
         let snapshot = self.snapshot;
         let placement = Placement {
             chips: self.chips,
@@ -193,7 +196,7 @@ impl VideoPipelineLoadPlan {
         })
         .await
         .map_err(|error| ServeError::Internal(format!("H3 host-weight load task: {error}")))??;
-        let device = tokio::task::spawn_blocking(move || Device::new(placement))
+        let device = tokio::task::spawn_blocking(move || devices.open(placement))
             .await
             .map_err(|error| ServeError::Internal(format!("H3 device-open task: {error}")))?
             .map_err(|error| ServeError::Device(format!("open H3 device: {error}")))?;

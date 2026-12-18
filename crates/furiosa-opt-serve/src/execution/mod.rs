@@ -169,6 +169,7 @@ impl EngineExecutor {
         limits: RequestLimits,
         scheduler: SchedulerConfig,
         router_profile: DpRoutingProfile,
+        devices: crate::devices::Devices,
     ) -> Result<Arc<Self>, ServeError> {
         let placement = model.resolve_placement()?;
         let topology = placement.decoder_topology()?;
@@ -210,6 +211,7 @@ impl EngineExecutor {
             let thread_topology = topology;
             let thread_scheduler = scheduler.clone();
             let thread_processor = processor.clone();
+            let thread_devices = devices.clone();
             let name = format!("opt-serve-{}-dp{}", model.alias, group_index);
             thread::Builder::new()
                 .name(name)
@@ -226,6 +228,7 @@ impl EngineExecutor {
                         thread_healthy,
                         stopped_sender,
                         failure_sender,
+                        thread_devices,
                     );
                 })
                 .map_err(ServeError::Io)?;

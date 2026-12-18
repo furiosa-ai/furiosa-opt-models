@@ -102,7 +102,10 @@ impl DecoderGroupLoadPlan {
     }
 
     /// Open one device per stage, load stage roots, and attach caches to one logical group.
-    pub fn load(self) -> Result<DecoderGroupInstance, ServeError> {
+    pub(crate) fn load(
+        self,
+        devices: &crate::devices::Devices,
+    ) -> Result<DecoderGroupInstance, ServeError> {
         const PE_COUNT: u8 = 8;
 
         let mut loaded_stages: Vec<LoadedDecoderStage<_>> = Vec::with_capacity(self.stages.len());
@@ -116,8 +119,9 @@ impl DecoderGroupLoadPlan {
                     stage.decoder.decoder_layers(),
                 )));
             }
-            let mut device =
-                Device::new(placement.device_placement(0..PE_COUNT)).map_err(|error| {
+            let mut device = devices
+                .open(placement.device_placement(0..PE_COUNT))
+                .map_err(|error| {
                     ServeError::Device(format!(
                         "open decoder group stage {} device: {error}",
                         placement.stage()

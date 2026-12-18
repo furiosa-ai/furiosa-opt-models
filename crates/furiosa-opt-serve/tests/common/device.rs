@@ -29,14 +29,16 @@ pub(crate) async fn build(
             }
         })
         .collect::<Vec<_>>();
-    let guard = tokio::task::spawn_blocking(move || {
-        furiosa_opt_models::tests::wait_for_placements(&placements)
+    let devices = tokio::task::spawn_blocking(move || {
+        placements
+            .into_iter()
+            .map(furiosa_opt_models::tests::open)
+            .collect()
     })
     .await
     .expect("the shared device reservation queue completes");
-    let engine = furiosa_opt_serve::ServeEngine::builder(config)
+    furiosa_opt_serve::ServeEngine::builder(config)
+        .with_devices(devices)
         .build()
-        .await;
-    drop(guard);
-    engine
+        .await
 }

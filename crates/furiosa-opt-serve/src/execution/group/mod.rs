@@ -240,6 +240,7 @@ pub(super) fn run_group_thread(
     healthy: Arc<AtomicBool>,
     stopped: tokio::sync::watch::Sender<bool>,
     worker_failure: tokio::sync::watch::Sender<Option<String>>,
+    devices: crate::devices::Devices,
 ) {
     let chips_for_log = placement.chips().to_vec();
     let runtime = match worker_runtime() {
@@ -257,6 +258,7 @@ pub(super) fn run_group_thread(
             placement,
             &scheduler_config,
             processor,
+            devices,
         )
         .await
     });
@@ -300,6 +302,7 @@ async fn initialize_worker(
     placement: ModelGroupPlacement,
     scheduler_config: &SchedulerConfig,
     processor: Arc<Processor>,
+    devices: crate::devices::Devices,
 ) -> Result<(WorkerState, WorkerInfo), ServeError> {
     let cache_budget = CacheBudget::new(model.kv_cache_blocks, model.max_kv_cache_bytes_per_group)?;
     let load_plan = DecoderGroupLoadPlan::resolve(
@@ -310,7 +313,7 @@ async fn initialize_worker(
         cache_budget,
     )?;
     task_for_output(load_plan.output(), model.task_profile.as_ref())?;
-    let group = load_plan.load()?;
+    let group = load_plan.load(&devices)?;
     let profile = group.profile().decoder();
     let output = profile.output();
     if profile.row_limit() == 0 || profile.context_window() == 0 {

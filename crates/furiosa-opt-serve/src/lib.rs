@@ -9,6 +9,7 @@ extern crate self as furiosa_opt_serve;
 mod api;
 mod catalog;
 mod config;
+mod devices;
 mod error;
 mod execution;
 mod lifecycle;

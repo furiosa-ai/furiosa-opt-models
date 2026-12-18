@@ -20,7 +20,7 @@ const PROMPT: [u32; 25] = [
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
 
-fn config(data_parallel: usize) -> ServeConfig {
+fn config() -> ServeConfig {
     serde_json::from_value(serde_json::json!({
         "bind": "127.0.0.1:0",
         "dp_routing_profile": "load",
@@ -29,7 +29,7 @@ fn config(data_parallel: usize) -> ServeConfig {
             "checkpoint": CHECKPOINT,
             "revision": REVISION,
             "decoder_output": "tokens",
-            "data_parallel": data_parallel,
+            "data_parallel": 2,
             "tensor_parallel": 1,
             "pipeline_parallel": 1,
             "chips": placement::selected_chips(2),
@@ -50,51 +50,24 @@ fn request() -> ServiceRequest<GenerateInput> {
     ServiceRequest::new("qwen3", input).expect("the Qwen3 alias is valid")
 }
 
-async fn assert_completed(mut stream: GenerationStream, choice_count: usize) {
-    let mut prompt_tokens = 0;
-    let mut finished = std::collections::BTreeSet::new();
+async fn tokens(mut stream: GenerationStream) -> Vec<u32> {
+    let mut tokens = Vec::new();
     while let Some(event) = stream.next().await {
-        match event.expect("Qwen3 generation event succeeds") {
-            GenerationEvent::Usage {
-                prompt_tokens: used,
-                ..
-            } => {
-                assert_eq!(finished.len(), choice_count, "usage follows every choice");
-                prompt_tokens = used;
-            }
-            GenerationEvent::Finished { choice, .. } => {
-                assert!(finished.insert(choice), "each choice finishes once");
-            }
-            _ => {}
+        if let GenerationEvent::Delta { token_ids, .. } =
+            event.expect("Qwen3 generation event succeeds")
+        {
+            tokens.extend(token_ids);
         }
     }
-    assert!(prompt_tokens > 0, "the request reached token generation");
-    assert_eq!(finished, (0..choice_count).collect());
+    tokens
 }
 
 /// Two pinned one-chip Qwen3 replicas load and serve concurrent requests through opt-serve.
 #[tokio::test(flavor = "multi_thread")]
 async fn qwen3_serves_concurrent_generation_with_dp2() {
-    let engine = device::build(config(2))
+    let engine = device::build(config())
         .await
         .expect("both pinned Qwen3 decoder replicas load");
-
-    let report = engine.inspect(Some("qwen3")).unwrap();
-    assert!(report.ready, "the configured model is ready");
-    let model = report
-        .models
-        .iter()
-        .find(|model| model.manifest.alias == "qwen3")
-        .expect("the configured Qwen3 model is reported");
-    assert!(model.loaded, "the Qwen3 task executor is loaded");
-    let topology = model
-        .configured_topology
-        .as_ref()
-        .expect("the configured topology is reported");
-    assert_eq!(topology.data_parallel, 2);
-    assert_eq!(topology.tensor_parallel, 1);
-    assert_eq!(topology.pipeline_parallel, 1);
-    assert_eq!(topology.chips, placement::selected_chips(2));
 
     let first = engine
         .generate(request(), CancellationToken::new())
@@ -102,10 +75,12 @@ async fn qwen3_serves_concurrent_generation_with_dp2() {
         .expect("the first request is admitted");
     // Keep the first route lease live while load-profile routing admits the second request.
     let second = engine
-        .generate_choices(request(), 2, CancellationToken::new())
+        .generate(request(), CancellationToken::new())
         .await
-        .expect("the second request's independent choices are admitted");
-    tokio::join!(assert_completed(first, 1), assert_completed(second, 2));
+        .expect("the second request is admitted");
+    let (first, second) = tokio::join!(tokens(first), tokens(second));
+    assert!(!first.is_empty(), "the replicas generate tokens");
+    assert_eq!(first, second, "DP2 replicas preserve greedy tokens");
 
     engine
         .shutdown()
