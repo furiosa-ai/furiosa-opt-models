@@ -216,6 +216,187 @@ fn layer<P: for<'a> Load<&'a Checkpoint>>(
     loaded.unwrap()
 }
 
+/// A saved, same-revision channel prefill's input to layer zero's output projection. This probe
+/// does not run in the ordinary suite: it isolates one real projection operand from the 33-token
+/// failure, without changing a production layer or its checkpoint. The source is the pinned
+/// `hf-layer0-70b545c65318c31e.npz` capture of the prompt in test_quantization.py; its BF16
+/// bytes have SHA256 7cf77944d98f25e7ad3e427c22c2c2590844ae37d28cfe8188cb5e969a953cf3.
+#[cfg(test)]
+mod channel_o_probe {
+    use super::*;
+    use furiosa_opt_models::Op;
+    use furiosa_opt_models::ops::linear::Affine;
+    use furiosa_opt_models::tensor::axis;
+    use furiosa_opt_models::tensor::live::Live;
+    use furiosa_opt_std::runtime::launch;
+    use std::fs;
+
+    type Rows = axis::Rows<1024>;
+    const INPUT: &[u8] = include_bytes!("data/qwen3-channel-attention-33x2048.bf16");
+    const PREFIX: usize = 33;
+    const SAMPLED: [usize; 5] = [0, 1, 2, 6, 32];
+    const TOKENS: [i32; PREFIX] = [
+        785, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 576, 3974, 13876, 38835, 34208,
+        916, 279, 15678, 5562, 13, 576, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 576,
+        3974, 13876,
+    ];
+
+    #[device(chip = 1)]
+    fn project(
+        device: &mut Device,
+        weight: &Projection<Queries, Hidden>,
+        input: &HbmTensor<bf16, m![1], m![Rows, Queries]>,
+    ) -> HbmTensor<bf16, m![1], m![Rows, Hidden]> {
+        let mut output = HbmTensor::new();
+        Op::forward(
+            &Affine::new(weight.held(), ()),
+            device,
+            (Live::<(), Rows>::over(PREFIX), input, &mut output),
+        );
+        output
+    }
+
+    fn dot(input: &[bf16], weight: &[bf16]) -> bf16 {
+        let sum = input
+            .iter()
+            .zip(weight)
+            .map(|(x, w)| f64::from(x.to_f32()) * f64::from(w.to_f32()))
+            .sum::<f64>();
+        bf16::from_f32(sum as f32)
+    }
+
+    fn difference(actual: &[bf16], expected: &[bf16]) -> serde_json::Value {
+        let mut maximum = 0.0_f32;
+        let mut squared = 0.0_f64;
+        let mut unequal = 0_usize;
+        for (&got, &want) in actual.iter().zip(expected) {
+            let delta = (got.to_f32() - want.to_f32()).abs();
+            maximum = maximum.max(delta);
+            squared += f64::from(delta) * f64::from(delta);
+            unequal += usize::from(got != want);
+        }
+        serde_json::json!({
+            "max_abs": maximum,
+            "rms": (squared / actual.len() as f64).sqrt(),
+            "unequal": unequal,
+        })
+    }
+
+    fn bytes(values: &[bf16]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_bits().to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "targeted NPU probe of saved Qwen3-0.6B channel prefill"]
+    fn saved_channel_o_projection_against_cpu() {
+        assert_eq!(INPUT.len(), PREFIX * Queries::SIZE * 2);
+        assert_eq!(digest(INPUT), 2422210175099035958);
+        let checkpoint = checkpoint();
+        let quantized = checkpoint.quantized(Granularity::Channel).unwrap();
+        let mut device = device();
+        let weight: Projection<Queries, Hidden> =
+            layer(&mut device, &quantized, "self_attn.o_proj", &[]);
+        let (codes, scales) = held(&mut device, weight.held());
+        assert_eq!(codes.len(), Hidden::SIZE * Queries::SIZE);
+        assert_eq!(scales.len(), Hidden::SIZE * 4);
+
+        let rows: Vec<bf16> = INPUT
+            .chunks_exact(2)
+            .map(|bits| bf16::from_bits(u16::from_le_bytes(bits.try_into().unwrap())))
+            .collect();
+        let mut padded = vec![bf16::from_f32(0.0); Rows::SIZE * Queries::SIZE];
+        padded[..rows.len()].copy_from_slice(&rows);
+        let got = runtime().block_on(async {
+            let input: HbmTensor<bf16, m![1], m![Rows, Queries]> =
+                HostTensor::<bf16, m![Rows, Queries]>::from_vec(padded)
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            launch(project, (&mut device, &weight, &input))
+                .await
+                .unwrap()
+                .to_host::<m![Rows, Hidden]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec()
+        });
+        let original = checkpoint
+            .get("model.layers.0.self_attn.o_proj.weight")
+            .unwrap();
+        assert_eq!(original.dtype(), Dtype::BF16);
+        assert_eq!(original.shape(), [Hidden::SIZE, Queries::SIZE]);
+        let original: Vec<bf16> = original
+            .data()
+            .chunks_exact(2)
+            .map(|bits| bf16::from_bits(u16::from_le_bytes(bits.try_into().unwrap())))
+            .collect();
+        let restored: Vec<bf16> = codes
+            .iter()
+            .enumerate()
+            .map(|(index, &code)| {
+                let row = index / Queries::SIZE;
+                let scale = f32::from_le_bytes(scales[4 * row..][..4].try_into().unwrap());
+                let code = <f8e4m3 as ScalarBytes>::from_le_bytes(&[code]);
+                bf16::from_f32(code.to_f32() * scale)
+            })
+            .collect();
+        let mut reconstructed = Vec::with_capacity(SAMPLED.len() * Hidden::SIZE);
+        let mut unquantized = Vec::with_capacity(SAMPLED.len() * Hidden::SIZE);
+        let mut measured = Vec::with_capacity(SAMPLED.len() * Hidden::SIZE);
+        let mut per_row = Vec::new();
+        for row in SAMPLED {
+            let values = &rows[row * Queries::SIZE..][..Queries::SIZE];
+            let mut decoded_row = Vec::with_capacity(Hidden::SIZE);
+            let mut original_row = Vec::with_capacity(Hidden::SIZE);
+            for output in 0..Hidden::SIZE {
+                let start = output * Queries::SIZE;
+                decoded_row.push(dot(values, &restored[start..][..Queries::SIZE]));
+                original_row.push(dot(values, &original[start..][..Queries::SIZE]));
+            }
+            let got_row = &got[row * Hidden::SIZE..][..Hidden::SIZE];
+            per_row.push(serde_json::json!({
+                "row": row,
+                "engine_vs_restored": difference(got_row, &decoded_row),
+                "restored_vs_original_bf16": difference(&decoded_row, &original_row),
+            }));
+            measured.extend_from_slice(got_row);
+            reconstructed.extend_from_slice(&decoded_row);
+            unquantized.extend_from_slice(&original_row);
+        }
+        let destination = std::env::var_os("FURIOSA_OPT_REFERENCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/workspace/.cache/furiosa-opt-models".into())
+            .join("pr-66-fp8-replay/output/channel-o-probe");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("input.bf16"), INPUT).unwrap();
+        fs::write(destination.join("engine-sampled.bf16"), bytes(&measured)).unwrap();
+        fs::write(
+            destination.join("restored-sampled.bf16"),
+            bytes(&reconstructed),
+        )
+        .unwrap();
+        fs::write(
+            destination.join("original-sampled.bf16"),
+            bytes(&unquantized),
+        )
+        .unwrap();
+        let summary = serde_json::json!({
+            "checkpoint": "Qwen/Qwen3-0.6B",
+            "revision": REVISION,
+            "quantization": "fp8_per_channel",
+            "input": "saved full-prefill layer-0 attention output, BF16, 33x2048",
+            "input_ids": TOKENS,
+            "sampled_rows": SAMPLED,
+            "per_row": per_row,
+        });
+        fs::write(destination.join("summary.json"), summary.to_string()).unwrap();
+        println!("channel O projection probe: {summary}");
+    }
+}
+
 /// Layer 0's projections, loaded alone from the checkpoint read quantized, hold torch's codes and
 /// scales: vLLM's tensor scale shared by the joined query, key and value rows and by gate and up,
 /// SGLang's channel scales.
