@@ -1284,8 +1284,6 @@ mod tests {
     use furiosa_opt_models::models::decoder::attention::qwen3;
     use furiosa_opt_std::prelude::Topology;
 
-    mod qwen3_layer_zero_probe;
-
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
     /// its last position, under a fixed tiling as many as the launch admits.

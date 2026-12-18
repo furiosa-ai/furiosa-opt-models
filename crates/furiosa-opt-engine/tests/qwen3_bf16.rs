@@ -334,12 +334,18 @@ const QWEN3_8B_BF16_LOGIT_TOLERANCE: f32 = 0.5;
 fn qwen3_0_6b_logits_match_the_answer_key() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let model = causal(&checkpoint, &mut device);
+    let (model, weights) = causal(&checkpoint, &mut device);
     let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
     runtime().block_on(async {
         let prompt = request(&mut device, &BLOCKS, (0, &QWEN), Keep::Last).await;
         let output = model
-            .logits(&mut device, &cache, std::slice::from_ref(&prompt), &[])
+            .logits(
+                &mut device,
+                &weights,
+                &cache,
+                std::slice::from_ref(&prompt),
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
@@ -350,6 +356,7 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
         let greedy_tokens = model
             .forward(
                 &mut device,
+                &weights,
                 &greedy_cache,
                 std::slice::from_ref(&greedy_prompt),
                 &[],
@@ -368,7 +375,13 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
         let token = [QWEN3_0_6B.continuation[0]];
         let decode = request(&mut device, &BLOCKS, (QWEN.len(), &token), Keep::Last).await;
         let output = model
-            .logits(&mut device, &cache, std::slice::from_ref(&decode), &[])
+            .logits(
+                &mut device,
+                &weights,
+                &cache,
+                std::slice::from_ref(&decode),
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
@@ -381,7 +394,8 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
 
 /// A complete-score call matches published next-token IDs and optionally checks sparse CPU scores.
 async fn logits_match_qwen3_8b_answer_key(
-    model: &dyn Served,
+    model: &Decoder,
+    weights: &Weights,
     device: &mut Device,
     probes: Option<(&[(usize, f32, f32)], f32)>,
 ) {
@@ -389,7 +403,7 @@ async fn logits_match_qwen3_8b_answer_key(
     let cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
     let prompt = request(device, &BLOCKS, (0, &QWEN), Keep::None).await;
     let empty = model
-        .logits(device, &cache, std::slice::from_ref(&prompt), &[])
+        .logits(device, weights, &cache, std::slice::from_ref(&prompt), &[])
         .await
         .unwrap();
     assert_eq!(empty.shape, [0, vocab]);
@@ -404,7 +418,7 @@ async fn logits_match_qwen3_8b_answer_key(
     )
     .await;
     let next_scores = model
-        .logits(device, &cache, std::slice::from_ref(&next), &[])
+        .logits(device, weights, &cache, std::slice::from_ref(&next), &[])
         .await
         .unwrap();
     assert_eq!(next_scores.shape, [1, vocab]);
@@ -415,6 +429,7 @@ async fn logits_match_qwen3_8b_answer_key(
     let _ = model
         .forward(
             device,
+            weights,
             &greedy_cache,
             std::slice::from_ref(&greedy_prompt),
             &[],
@@ -431,6 +446,7 @@ async fn logits_match_qwen3_8b_answer_key(
     let greedy_tokens = model
         .forward(
             device,
+            weights,
             &greedy_cache,
             std::slice::from_ref(&greedy_next),
             &[],
@@ -457,7 +473,7 @@ async fn logits_match_qwen3_8b_answer_key(
     )
     .await;
     let partial_scores = model
-        .logits(device, &cache, std::slice::from_ref(&partial), &[])
+        .logits(device, weights, &cache, std::slice::from_ref(&partial), &[])
         .await
         .unwrap();
     assert_eq!(partial_scores.shape, [7, vocab]);
@@ -687,11 +703,10 @@ fn a_call_of_requests_returns_each_alone() {
 fn qwen3_8b_bf16_logits_match_the_answer_key() {
     let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
     let mut device = device();
-    let model: launch::Model<qwen3::Size<"8B">, form::Affine> =
-        Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let instance = Instance::new(model, Tiling::Adaptive);
+    let (model, weights) = causal(&checkpoint, &mut device);
     runtime().block_on(logits_match_qwen3_8b_answer_key(
-        &instance,
+        &model,
+        &weights,
         &mut device,
         Some((&QWEN3_8B_BF16_LOGIT_PROBES, QWEN3_8B_BF16_LOGIT_TOLERANCE)),
     ));
@@ -710,11 +725,11 @@ fn qwen3_8b_block_fp8_logits_match_the_answer_key() {
     );
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = device();
-    let model: qwen3::fp8::ForCausalLM =
-        Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let instance = Instance::new(model, Tiling::Adaptive);
+    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let weights = model.load(&mut device, &checkpoint).unwrap();
     runtime().block_on(logits_match_qwen3_8b_answer_key(
-        &instance,
+        &model,
+        &weights,
         &mut device,
         None,
     ));

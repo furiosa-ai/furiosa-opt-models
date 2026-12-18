@@ -32,7 +32,6 @@ use crate::tensor::cache::Blocks;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::DeviceOutput;
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -103,33 +102,6 @@ pub type Scores<S> = HbmTensor<f32, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<C
 
 /// A launch's input: its token IDs, live count and the operands its preparation reads.
 pub type Input<'a, S> = language::Input<Capacity<S>, Ids<S>, &'a Operands<S>>;
-
-/// Layer-zero BF16 sidecars passed as the environment of a concrete diagnostic launch.
-/// Ordinary launches use `()` and bind no capture buffers.
-#[derive(DeviceSend)]
-pub struct Diagnostics<S: Geometry + Decode + 'static> {
-    pub rotated_query: HbmTensor<
-        bf16,
-        Chip,
-        m![{ Symbol<<S as Decode>::Reach> }, KvHeads, { Symbol<Groups<S>> }, Head],
-    >,
-    pub attention_output: HbmTensor<
-        bf16,
-        Chip,
-        m![{ Symbol<<S as Decode>::Reach> }, KvHeads, { Symbol<Groups<S>> }, Head],
-    >,
-    pub mlp_output: HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity<S>>>,
-}
-
-impl<S: Geometry + Decode + 'static> Diagnostics<S> {
-    pub fn allocate(device: &mut Device) -> std::io::Result<Self> {
-        Ok(Self {
-            rotated_query: DeviceOutput::alloc(device).map_err(std::io::Error::other)?,
-            attention_output: DeviceOutput::alloc(device).map_err(std::io::Error::other)?,
-            mlp_output: DeviceOutput::alloc(device).map_err(std::io::Error::other)?,
-        })
-    }
-}
 
 /// A launch's operands beside its token IDs and live count: its rows, its attention work and the
 /// rows it returns; its rows' rotation is gathered in tiles of the size's `Slots`.

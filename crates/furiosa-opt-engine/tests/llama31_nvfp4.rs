@@ -101,27 +101,6 @@ async fn tokens(device: &mut Device, buffer: HbmTensor) -> Vec<i32> {
         .collect()
 }
 
-async fn logit_argmax(device: &mut Device, scores: HbmTensor) -> usize {
-    type Vocabulary = <nvfp4::Size as Geometry>::Vocabulary;
-    assert_eq!(scores.shape, [1, Vocabulary::SIZE]);
-    assert_eq!(scores.dtype, Dtype::BF16);
-    let mut bytes = vec![0; scores.buffer.size()];
-    scores
-        .buffer
-        .to_host(&mut device.pdma)
-        .output(&mut bytes[..])
-        .await
-        .unwrap();
-    bytes
-        .chunks_exact(2)
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |best, (token, bits)| {
-            let score = bf16::from_bits(u16::from_le_bytes(bits.try_into().unwrap())).to_f32();
-            if score > best.1 { (token, score) } else { best }
-        })
-        .0
-}
-
 #[test]
 fn continues_the_prompt_with_w4a16_tokens() {
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
@@ -277,7 +256,6 @@ fn batch_invariant_tokens_keep_their_bits() {
 
 /// The normalized NVFP4 root writes vocabulary scores through its unquantized output head.
 #[test]
-#[ignore = "opens a device and loads the pinned checkpoint"]
 fn scores_the_prompt_and_continues_with_w4a16_logits() {
     let checkpoint = checkpoint();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
@@ -305,45 +283,6 @@ fn scores_the_prompt_and_continues_with_w4a16_logits() {
             let step = request(&mut device, &[selected as i32], cached, &blocks, Keep::Last).await;
             let scores = model
                 .logits(&mut device, &weights, &cache, &[step], &[])
-                .await
-                .unwrap();
-            selected = logit_argmax(&mut device, scores).await;
-            assert_eq!(selected as i32, expected);
-            cached += 1;
-        }
-    });
-}
-
-/// The normalized NVFP4 root writes vocabulary scores through its existing unquantized head.
-#[test]
-fn scores_the_prompt_and_continues_with_w4a16_logits() {
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let model = Instance::new(
-        checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
-        Tiling::Adaptive,
-    );
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let block_count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
-        let blocks: Vec<u32> = (0..block_count as u32).rev().collect();
-        let cache = Cache::new(&device, &model.limits().cache, block_count).unwrap();
-        let mut cached = 0;
-        let prompt = request(&mut device, &PROMPT, cached, &blocks, Keep::Last).await;
-        let scores = model
-            .logits(&mut device, &cache, &[prompt], &[])
-            .await
-            .unwrap();
-        let mut selected = logit_argmax(&mut device, scores).await;
-        assert_eq!(selected as i32, CONTINUATION[0]);
-        cached += PROMPT.len();
-
-        for &expected in &CONTINUATION[1..] {
-            let step = request(&mut device, &[selected as i32], cached, &blocks, Keep::Last).await;
-            let scores = model
-                .logits(&mut device, &cache, &[step], &[])
                 .await
                 .unwrap();
             selected = logit_argmax(&mut device, scores).await;
