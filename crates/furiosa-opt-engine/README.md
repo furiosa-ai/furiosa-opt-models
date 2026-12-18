@@ -10,5 +10,3 @@ Frontends call it through the `furiosa_opt_engine` Python package, which the bin
 - [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#4-engine-host-composition): why the engine is shaped this way.
 
 To add a model, follow [Adding a model](https://developer.furiosa.ai/furiosa-opt-models/develop/add-model/).
-
-Serving frontends keep scheduling and sampling policy. `sampling` applies their normalized token transforms and request-local RNG history in Rust; `sampling.sample_hbm_batch` is the Python bridge for submitted FP32 logit rows and copies them to the host before sampling.

@@ -14,7 +14,7 @@ from sglang.srt.server_args import prepare_server_args
 from transformers import PretrainedConfig
 
 from furiosa_opt_sglang.platform import Refused
-from furiosa_opt_sglang.request import SAMPLING, SCORES, validate_request
+from furiosa_opt_sglang.request import validate_request
 
 Value: TypeAlias = float | int | str | dict[str, float] | dict[str, bool]
 
@@ -111,40 +111,90 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
-@pytest.mark.parametrize(
-    "params",
-    [
-        {"temperature": 0.8, "top_p": 0.9, "top_k": 8},
-        {"temperature": 0, "frequency_penalty": 0.2, "presence_penalty": 0.1, "min_new_tokens": 2},
-        {"temperature": 0, "logit_bias": {"1": 2.0}, "regex": "a"},
-    ],
-)
-def test_admits_shared_sampling(manager: TokenizerManager, params: dict[str, Value]) -> None:
-    """Normalized sampling and grammar requests reach the shared engine path."""
-    validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params=params), [1, 2])
+REFUSED = "serves only greedy decoding, without logprobs or logit changes"
 
 
 @pytest.mark.parametrize(
-    "params, option",
+    ("sampling", "option", "requirement"),
     [
-        ({"beam_width": 2}, "beam_width"),
-        ({"n": 2}, "n"),
-        ({"watermark": {"enabled": True}}, "watermark"),
+        pytest.param(
+            {"temperature": 0.8},
+            "top_k",
+            f"requires temperature 0 or top_k 1: {REFUSED}",
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="top_k",
+        ),
+        *(
+            pytest.param(
+                {field: value},
+                field,
+                REFUSED,
+                marks=pytest.mark.feature(
+                    "Sampling, logprobs and logit controls", when="unsupported"
+                ),
+                id=field,
+            )
+            for field, value in (
+                ("repetition_penalty", 1.2),
+                ("logit_bias", {"1": 2.0}),
+                ("frequency_penalty", 0.2),
+                ("presence_penalty", 0.2),
+                ("min_new_tokens", 2),
+                ("beam_width", 2),
+            )
+        ),
+        *(
+            pytest.param(
+                {field: value},
+                field,
+                REFUSED,
+                marks=pytest.mark.feature("Structured outputs", when="unsupported"),
+                id=field,
+            )
+            for field, value in (
+                ("regex", "a"),
+                ("json_schema", "{}"),
+                ("ebnf", 'root ::= "a"'),
+                ("structural_tag", "{}"),
+            )
+        ),
+        pytest.param(
+            {"watermark": {"enabled": True}},
+            "watermark",
+            REFUSED,
+            marks=pytest.mark.feature("Watermarking", when="unsupported"),
+            id="watermark",
+        ),
+        # SGLang biases the scores of a request given any logit bias, even an empty one.
+        pytest.param(
+            {"logit_bias": {}},
+            "logit_bias",
+            REFUSED,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
+            id="logit_bias-empty",
+        ),
     ],
 )
-def test_refuses_unserved_sampling_policy(
-    manager: TokenizerManager, params: dict[str, Value], option: str
+@pytest.mark.feature("Text generation")
+def test_refuses_sampling(
+    manager: TokenizerManager, sampling: dict[str, Value], option: str, requirement: str
 ) -> None:
+    """A request's sampling other than plain greedy decoding, which the engine's calls return, is
+    refused by name and reason."""
+    request = GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | sampling)
     with pytest.raises(Refused) as error:
-        validate_request(
-            manager, GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY | params), [1, 2]
-        )
-    assert error.value.option == option
+        validate_request(manager, request, [1, 2])
+    assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
-def test_applies_preferred_sampling(manager: TokenizerManager) -> None:
+@pytest.mark.feature("Text generation")
+@pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported")
+def test_refuses_preferred_sampling(manager: TokenizerManager) -> None:
+    """The server's preferred sampling counts where a request leaves a parameter out."""
     manager.preferred_sampling_params = {"temperature": 0.7}
-    validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params={}), [1, 2])
+    with pytest.raises(Refused) as error:
+        validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params={}), [1, 2])
+    assert error.value.option == "top_k"
     validate_request(manager, GenerateReqInput(input_ids=[1, 2], sampling_params=GREEDY), [1, 2])
 
 
@@ -161,6 +211,7 @@ def test_applies_preferred_sampling(manager: TokenizerManager) -> None:
             True,
             marks=[
                 pytest.mark.feature("Text generation"),
+                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             ],
         ),
         pytest.param(
@@ -168,6 +219,7 @@ def test_applies_preferred_sampling(manager: TokenizerManager) -> None:
             True,
             marks=[
                 pytest.mark.feature("Text generation"),
+                pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             ],
         ),
     ],
@@ -179,8 +231,7 @@ def test_refuses_readout(manager: TokenizerManager, option: str, value: str | bo
     setattr(request, option, value)
     with pytest.raises(Refused) as error:
         validate_request(manager, request, [1, 2])
-    requirement = SAMPLING if option == "custom_logit_processor" else SCORES
-    assert (error.value.option, error.value.requirement) == (option, requirement)
+    assert (error.value.option, error.value.requirement) == (option, REFUSED)
 
 
 @pytest.mark.parametrize(

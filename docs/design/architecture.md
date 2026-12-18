@@ -19,9 +19,9 @@ No layer reaches back up.
 | Owner | Owns | Leaves to others |
 | --- | --- | --- |
 | Models | Module trees, their weights and how they load, the registry | Launches, requests, serving |
-| Engine | Load options, launches, decoder calls and their cache storage, shared sampling transforms, the Python binding | Scheduling, block assignment |
+| Engine | Load options, launches, decoder calls and their cache storage, the Python binding | Scheduling, block assignment, sampling |
 | Integrations | Frontend conversions | Mathematics |
-| Frontend | Scheduling, cache blocks, sampling policy | Models, engine |
+| Frontend | Scheduling, cache blocks, sampling | Models, engine |
 
 A loaded model is callable without a serving stack, and one engine serves frontends that disagree on policy.
 

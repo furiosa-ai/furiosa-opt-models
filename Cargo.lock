@@ -506,11 +506,8 @@ dependencies = [
  "furiosa-opt-models",
  "furiosa-opt-std",
  "futures-executor",
- "rand 0.9.5",
- "rand_chacha 0.9.0",
  "rustix",
  "safetensors",
- "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -520,7 +517,6 @@ dependencies = [
  "tracing-core",
  "tracing-subscriber",
  "ureq",
- "uuid",
 ]
 
 [[package]]
@@ -2409,18 +2405,6 @@ name = "utf8-zero"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8c0a043c9540bae7c578c88f91dda8bd82e59ae27c21baca69c8b191aaf5a6e"
-
-[[package]]
-name = "uuid"
-version = "1.29.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
-dependencies = [
- "getrandom 0.4.3",
- "js-sys",
- "serde_core",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "valuable"

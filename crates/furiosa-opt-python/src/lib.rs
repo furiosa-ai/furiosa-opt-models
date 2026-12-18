@@ -32,9 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use tokio::runtime::Runtime;
 
 mod decoder;
-mod embedding;
 mod model;
-mod sampling;
 mod stub;
 mod tensor;
 mod vision_language;
@@ -60,8 +58,6 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::HbmTensor>()?;
     // Calls
     submodule(module, "decoder", decoder::register)?;
-    submodule(module, "embedding", embedding::register)?;
-    submodule(module, "sampling", sampling::register)?;
     submodule(module, "vision_language", vision_language::register)?;
     for (name, register, _) in model::FAMILIES {
         submodule(module, name, register)?;
@@ -229,26 +225,6 @@ impl From<Error> for PyErr {
                 | LoadError::InvalidData { .. } => PyValueError::new_err(message),
                 LoadError::Unsupported { .. } => PyNotImplementedError::new_err(message),
                 LoadError::Device { .. } => PyRuntimeError::new_err(message),
-            };
-        }
-        if let Some(error) = error.downcast_ref::<furiosa_opt_engine::sampling::SamplingError>() {
-            return match error {
-                furiosa_opt_engine::sampling::SamplingError::InvalidRequest(_) => {
-                    PyValueError::new_err(error.to_string())
-                }
-                furiosa_opt_engine::sampling::SamplingError::Device(_) => {
-                    PyRuntimeError::new_err(error.to_string())
-                }
-            };
-        }
-        if let Some(error) = error.downcast_ref::<furiosa_opt_engine::embedding::EmbeddingError>() {
-            return match error {
-                furiosa_opt_engine::embedding::EmbeddingError::InvalidRequest(_) => {
-                    PyValueError::new_err(message)
-                }
-                furiosa_opt_engine::embedding::EmbeddingError::Device(_) => {
-                    PyRuntimeError::new_err(message)
-                }
             };
         }
         let error = match error.downcast::<io::Error>() {

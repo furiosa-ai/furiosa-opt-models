@@ -157,13 +157,10 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
         assert output is not None, "a reference prefix holds a token"
         tokens: list[int] = []
         for offset in range(3):
-            row = output.to_host().numpy()[0]
-            token = int(row.argmax()) if model.output == engine.decoder.Output.LOGITS else int(row)
-            tokens.append(token)
+            tokens.append(int(output.to_host().numpy()[0]))
             if offset < 2:
-                operand = engine.HostTensor((token,), dtype="int32").to_hbm(standalone.device)
                 output = model.forward(
-                    [engine.decoder.Request([blocks], len(prefix) + offset, operand)], cache
+                    [engine.decoder.Request([blocks], len(prefix) + offset, output)], cache
                 )
         return tokens
 
@@ -238,9 +235,8 @@ def baseline() -> list[int]:
         )
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def llm(_baseline: list[int]) -> Generator[LLM]:
-    """Release both chips after each case so independent load/refusal cases can acquire them."""
     with leased_llm(
         model="Qwen/Qwen3-1.7B",
         revision=INVENTORY.revisions["Qwen/Qwen3-1.7B"],

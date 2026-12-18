@@ -160,4 +160,4 @@ def image(
 
 
 def upload(model: Media, rows: torch.Tensor) -> engine.HbmTensor:
-    return engine.HbmTensor.from_dlpack(rows.detach().contiguous(), model.device)
+    return engine.HostTensor.from_dlpack(rows.detach().contiguous()).to_hbm(model.device)

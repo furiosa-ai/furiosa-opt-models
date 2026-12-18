@@ -76,11 +76,7 @@ class Decoder:
         copy = mapped.read() if backup else None
         loaded = options.load(mapped if copy is None else copy, device)
         match loaded:
-            case engine.Decoder(
-                output=engine.decoder.Output.TOKENS
-                | engine.decoder.Output.LOGITS
-                | engine.decoder.Output.HIDDEN
-            ):
+            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
                 pass
             case _:
                 raise NotImplementedError(f"{type(loaded).__name__} is no served decoder")

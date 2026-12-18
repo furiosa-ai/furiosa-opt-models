@@ -44,15 +44,6 @@ impl<A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branc
         let positions = Order::<FIRST, SECOND>::new(ORDER).positions;
         (positions.0, positions.1)
     };
-
-    /// The shortest repeating length of `ORDER`, or one for an empty composition.
-    pub const PERIOD: usize = Order::<FIRST, SECOND>::new(ORDER).period;
-
-    /// Layers supplied by each collection in one period of `ORDER`.
-    pub const COUNTS: [usize; 2] = {
-        let counts = Order::<FIRST, SECOND>::new(ORDER).counts;
-        [counts[0], counts[1]]
-    };
 }
 
 /// Each layer under its position in the order, as a checkpoint numbers the layers of every

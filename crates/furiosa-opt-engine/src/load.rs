@@ -42,7 +42,6 @@ pub struct LoadOptions {
     quantization: Option<Quantization>,
     part: Part,
     adapters: bool,
-    output: Option<crate::decoder::Output>,
 }
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
@@ -105,14 +104,6 @@ impl LoadOptions {
             architecture: Some(name),
             ..self
         })
-    }
-
-    /// Select the decoder output explicitly; default loads keep their existing output.
-    pub fn output(self, output: crate::decoder::Output) -> Self {
-        Self {
-            output: Some(output),
-            ..self
-        }
     }
 
     /// Load only the layers `layers`, at their positions in the whole model.
@@ -239,8 +230,7 @@ impl LoadOptions {
             });
         }
         let (architecture, implementations) = Implementation::listed(&names)?;
-        let implementation =
-            Implementation::choose_output(architecture, implementations, checkpoint, self.output)?;
+        let implementation = Implementation::choose(architecture, implementations, checkpoint)?;
         let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
             name: name.into(),
             reason: reason.into(),
@@ -313,11 +303,6 @@ impl Config {
     /// The class of the implementation's type.
     pub fn class(&self) -> furiosa_opt_models::models::Class {
         self.implementation.class()
-    }
-
-    /// The selected decoder output; non-decoder implementations expose none.
-    pub fn output(&self) -> Option<crate::decoder::Output> {
-        self.implementation.output()
     }
 
     /// The part of the model the implementation reads.

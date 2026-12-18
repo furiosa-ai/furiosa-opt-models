@@ -10,6 +10,7 @@ use std::{future::Future, panic, pin::Pin};
 pub struct Completion {
     work: Mutex<Work>,
     waiters: Arc<Waiters>,
+    retained: bool,
 }
 
 type Running = Pin<Box<dyn Future<Output = Result<(), CompletionError>> + Send>>;
@@ -105,11 +106,13 @@ impl Completion {
 
     /// Keep `lease` alive until this completion ends, including after failure.
     pub fn retain<T: Send + 'static>(self, lease: T) -> Self {
-        Self::from_future(async move {
+        let mut retained = Self::from_future(async move {
             let result = self.ended().await;
             drop(lease);
             result
-        })
+        });
+        retained.retained = true;
+        retained
     }
 
     fn from_future(
@@ -118,6 +121,7 @@ impl Completion {
         Self {
             work: Mutex::new(Work::Running(Box::pin(work))),
             waiters: Arc::default(),
+            retained: false,
         }
     }
 
@@ -179,6 +183,23 @@ impl Completion {
         match &*work {
             Work::Ended(ended) => Poll::Ready(ended.clone()),
             Work::Running(_) => unreachable!("a ready poll ends the work"),
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        // A retained lease belongs to the running future. Drain it before the last completion
+        // releases that future; bare completions do not own a lease and may be deliberately pending.
+        if !self.retained {
+            return;
+        }
+        let running = {
+            let work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+            matches!(&*work, Work::Running(_))
+        };
+        if running {
+            let _ = self.wait();
         }
     }
 }
@@ -392,6 +413,36 @@ mod tests {
         }
         ready.store(true, Ordering::Release);
         assert!(work.wait().is_ok());
+    }
+
+    /// Dropping the last completion drains accepted work before releasing its retained lease.
+    #[test]
+    fn dropping_unpolled_completion_finishes_work_before_releasing_lease() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Lease(Arc<AtomicBool>);
+        impl Drop for Lease {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (lease_flag, poll_count) = (released.clone(), polls.clone());
+        let work = Completion::new(std::future::poll_fn(move |cx| {
+            assert!(!lease_flag.load(Ordering::Acquire));
+            if poll_count.fetch_add(1, Ordering::AcqRel) == 0 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }))
+        .retain(Lease(released.clone()));
+        drop(work);
+        assert_eq!(polls.load(Ordering::Acquire), 2);
+        assert!(released.load(Ordering::Acquire));
     }
 
     /// Keeping the completion's cached result must not retain the executor of a finished waiter.

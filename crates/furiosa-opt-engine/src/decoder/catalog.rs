@@ -56,23 +56,6 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
     type Adapting = P;
 }
 
-/// The causal model writes full vocabulary logits for host-side sampling.
-impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
-    for ForCausalLM<
-        S,
-        launch::Over<S, B, P>,
-        furiosa_opt_models::models::decoder::attention::qwen3::LogitsHead<S, Hbm>,
-        P,
-    >
-{
-    const OUTPUT: Output = Output::Logits;
-
-    type Size = S;
-    type Place = launch::Logits<S>;
-    type Row = m![{ Symbol<<S as Geometry>::Vocabulary> }];
-    type Adapting = P;
-}
-
 /// The base model writes the selected rows' hidden values; its projections' form runs its
 /// adapters.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root for launch::Over<S, B, P> {
@@ -221,15 +204,12 @@ impl<S: Geometry + Decode + 'static> Adapting<S> for Infallible {
 pub trait Place: DeviceOutput {
     /// The element type of the rows a call returns.
     type Scalar: Scalar;
-    /// What a call returns of each kept row.
-    const OUTPUT: Output;
 
     fn into_buffer(self) -> HbmBuffer;
 }
 
 impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<i32, Chip, E> {
     type Scalar = i32;
-    const OUTPUT: Output = Output::Tokens;
 
     fn into_buffer(self) -> HbmBuffer {
         furiosa_opt_std::prelude::HbmTensor::into_buffer(self)
@@ -238,7 +218,6 @@ impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<i32, Chip, E> {
 
 impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<bf16, Chip, E> {
     type Scalar = bf16;
-    const OUTPUT: Output = Output::Hidden;
 
     fn into_buffer(self) -> HbmBuffer {
         furiosa_opt_std::prelude::HbmTensor::into_buffer(self)
@@ -247,7 +226,6 @@ impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<bf16, Chip, E> {
 
 impl<E: M> Place for furiosa_opt_std::prelude::HbmTensor<f32, Chip, E> {
     type Scalar = f32;
-    const OUTPUT: Output = Output::Scores;
 
     fn into_buffer(self) -> HbmBuffer {
         furiosa_opt_std::prelude::HbmTensor::into_buffer(self)

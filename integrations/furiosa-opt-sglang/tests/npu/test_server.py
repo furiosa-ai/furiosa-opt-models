@@ -1084,27 +1084,20 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
-    """Ordinary sampling works; unsupported logprob reporting refuses only that request."""
-    from urllib.error import HTTPError
-
-    from furiosa_opt_sglang.request import SCORES
-
-    body = {
-        "text": "The capital of France is",
-        "sampling_params": {"temperature": 0.8, "max_new_tokens": 4, "frequency_penalty": 0.2},
-    }
-    with server("/generate", body) as response:
-        result = json.load(response)
-    assert 0 < len(result["output_ids"]) <= 4
-    with pytest.raises(HTTPError) as refused:
-        server("/generate", body | {"return_logprob": True, "logprob_start_len": 0})
-    assert refused.value.code == 400
-    assert json.load(refused.value)["error"]["message"] == f"furiosa-opt-sglang {SCORES}"
     with server(
         "/generate",
-        body | {"sampling_params": {"temperature": 0, "max_new_tokens": 1}},
+        {
+            "text": "The capital of France is",
+            "return_logprob": True,
+            "logprob_start_len": 0,
+            "sampling_params": {"temperature": 0.8, "max_new_tokens": 4, "frequency_penalty": 0.2},
+        },
     ) as response:
-        assert "Paris" in json.load(response)["text"]
+        result = json.load(response)
+    meta = result["meta_info"]
+    # Each output token carries its logprob, and each prompt token from `logprob_start_len`.
+    assert [token for _, token, _ in meta["output_token_logprobs"]] == result["output_ids"]
+    assert len(meta["input_token_logprobs"]) == meta["prompt_tokens"]
 
 
 @pytest.fixture(scope="module")

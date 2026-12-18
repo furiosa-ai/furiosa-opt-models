@@ -13,7 +13,7 @@ import typing_extensions
 
 import furiosa_opt_engine.frontend
 
-from . import decoder, embedding, llama, minimax_h3, mistral, qwen3, sampling, vision_language
+from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
 
 __all__ = [
     "Checkpoint",
@@ -28,12 +28,10 @@ __all__ = [
     "Placement",
     "Transfer",
     "decoder",
-    "embedding",
     "llama",
     "minimax_h3",
     "mistral",
     "qwen3",
-    "sampling",
     "vision_language",
 ]
 
@@ -151,7 +149,9 @@ class Decoder:
         Plan one frontend batch, split it by decoder row and prompt-slot limits, and submit all
         slices in one Python/Rust call. Each `scheduled_row` names a local sequence index, position,
         chunk-final marker, token-source index and source row. Each `sequence_input` names its cache
-        blocks and adapter slot. Optional host token IDs are validated and uploaded in this call;
+        blocks and adapter slot. Device token sources must already contain nonnegative I32 IDs
+        below the model vocabulary; the engine does not read their values before launch. Optional
+        host token IDs are validated and uploaded in this call;
         their source index follows `token_sources`. Optional framing is checked before submission.
         Each result exposes its `submission`, half-open `input_rows` range and indexes of retained
         output rows in the original frontend batch.
@@ -299,15 +299,6 @@ class HbmTensor:
     def buffer(self) -> HbmBuffer:
         r"""
         The storage backing the tensor.
-        """
-    @staticmethod
-    def from_dlpack(value: object, device: Device) -> HbmTensor:
-        r"""
-        Copy any host tensor that exports DLPack directly to device memory.
-
-        Raises:
-            ValueError: The tensor is not on the host or its dtype is unsupported.
-            RuntimeError: The transfer fails.
         """
     def __new__(cls, buffer: HbmBuffer, shape: list[int], dtype: builtins.str) -> HbmTensor:
         r"""
@@ -482,10 +473,6 @@ class LoadOptions:
         Raises:
             ValueError: The model list holds no architecture `name`.
             NotImplementedError: The list refuses `name`.
-        """
-    def output(self, output: decoder.Output) -> LoadOptions:
-        r"""
-        Select a registered decoder output instead of its default.
         """
     def layers(self, layers: range) -> LoadOptions:
         r"""

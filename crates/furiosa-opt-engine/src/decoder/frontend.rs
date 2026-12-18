@@ -123,7 +123,9 @@ impl CacheLayout<'_> {
 
 impl CacheAccesses {
     fn conflicts(&self, other: &Self) -> bool {
-        !self.read.is_disjoint(&other.written) || !self.written.is_disjoint(&other.read)
+        !self.read.is_disjoint(&other.written)
+            || !self.written.is_disjoint(&other.read)
+            || !self.written.is_disjoint(&other.written)
     }
 
     fn extend(&mut self, other: Self) {
@@ -242,7 +244,7 @@ impl ScheduledCall {
     ///
     /// `sequences` holds each sequence's physical block lists, one per cache group; `block_sizes`
     /// gives tokens per block in the same group order. Shared blocks are conservatively separated
-    /// whenever one request writes and another reads them, including partial-block accesses.
+    /// whenever one request writes a block another reads or writes, including partial blocks.
     pub fn partition_cached(
         rows: &[ScheduledRow],
         selection: RowSelection,
@@ -557,6 +559,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0..16, 16..144]
         );
+    }
+
+    #[test]
+    fn separates_shared_writers_but_batches_distinct_blocks() {
+        let rows = [row(0, 0, true, 0, 0), row(1, 0, true, 0, 1)];
+        let shared = [vec![vec![7]], vec![vec![7]]];
+        let distinct = [vec![vec![7]], vec![vec![8]]];
+        for (tables, expected) in [(&shared, vec![0..1, 1..2]), (&distinct, vec![0..2])] {
+            let sequences = tables.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let chunks = ScheduledCall::partition_cached(
+                &rows,
+                RowSelection::ChunkFinal,
+                8,
+                None,
+                &sequences,
+                &[16],
+            )
+            .unwrap();
+            assert_eq!(
+                chunks.iter().map(|chunk| chunk.input_rows.clone()).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]

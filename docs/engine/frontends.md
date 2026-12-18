@@ -4,7 +4,7 @@ A serving frontend owns its request API, scheduling, and token-selection policy.
 
 ## Map a scheduled chunk to a request
 
-Each scheduled sequence becomes one `engine.decoder.Request`: a block-ID list for each cache group, the number of positions already cached, its new tokens, and the rows to return. The frontend assigns blocks, and its plugin translates those assignments into the engine's block IDs.
+A scheduled sequence is represented by one or more `engine.decoder.Request` values when its rows cross token-source or call boundaries. Each request carries a block-ID list for every cache group, the number of positions already cached, its new tokens, and the rows to return. The frontend assigns blocks, and its plugin translates those assignments into the engine's block IDs.
 
 A scheduler step can hold more rows than one engine call accepts, so the plugin splits it into bounded calls in order. Chunks with no kept rows finish inside the engine, releasing their output backing before the next chunk; useful output rows retain their asynchronous completion contract.
 
@@ -18,7 +18,7 @@ The `keep` setting chooses which rows a call returns:
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row used to select the next token |
 | Prompt logprobs or pooling | `Keep.ALL`: every appended row |
 
-A token-output root keeps greedy tokens on the device. A registered `Output.LOGITS` root lets the plugin copy FP32 logits to host memory and use the engine's request-local Rust sampler for supported requests. The frontend retains scheduling, sampling-policy selection, and completion handling. [Sampling](../serving/index.md#sampling) describes the supported models and controls; each plugin page describes its own eligibility and fallback rules.
+A decoder call returns greedy tokens on the device, which the next call can use without a host copy. Requests that need vocabulary scores or change the token distribution are refused because the served decoders do not return those scores. The frontend retains scheduling and completion handling; each plugin page describes its own greedy eligibility rules.
 
 ## Keep the cache allocation alive
 

@@ -12,11 +12,11 @@ use std::ops::Range;
 mod common;
 use common::QWEN3_INSTRUCT_PROMPT as QWEN;
 
-use furiosa_opt_engine::decoder::{Cache, HbmTensor, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions};
+use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Served};
+use furiosa_opt_engine::{Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
-use furiosa_opt_models::models::decoder::form;
+use furiosa_opt_models::models::decoder::{form, launch};
 use furiosa_opt_std::prelude::{Device, Symbol, Topology, bf16, m};
 use safetensors::Dtype;
 
@@ -394,7 +394,7 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 
 // # A smaller root and a subtree
 
-/// The head-free Qwen3 selection returns one BF16 hidden row at the model's declared width.
+/// The head-free Qwen3 selection returns the same hidden values as the causal model's body.
 #[test]
 fn qwen3_model_selection_returns_hidden_rows() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
@@ -405,16 +405,24 @@ fn qwen3_model_selection_returns_hidden_rows() {
         .unwrap()
         .decoder()
         .unwrap();
+    type Causal = launch::Model<qwen3::Size<"0.6B">, form::Affine>;
+    let causal: Causal = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
+    let body = Instance::new(causal.model, Tiling::Adaptive);
     common::runtime().block_on(async {
         assert_eq!(model.output(), furiosa_opt_engine::decoder::Output::Hidden);
-        let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
-        let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
-        let rows = model
-            .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
-            .await
-            .unwrap();
-        assert_eq!(rows.dtype, Dtype::BF16);
-        assert_eq!(rows.shape, [1, 1024]);
+        let mut outputs = Vec::new();
+        for decoder in [&*model, &body as &dyn Served] {
+            let cache = Cache::new(&mut device, &decoder.limits().cache, CACHED).unwrap();
+            let request = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
+            let rows = decoder
+                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                .await
+                .unwrap();
+            assert_eq!(rows.dtype, Dtype::BF16);
+            assert_eq!(rows.shape, [1, 1024]);
+            outputs.push(hidden(&mut device, rows).await);
+        }
+        assert_eq!(outputs[0], outputs[1]);
     });
 }
 

@@ -16,8 +16,7 @@
 //!   model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
 //!   `furiosa_opt_engine` wheel.
-//! - `embedding` validates and finalizes pooled output shared by frontend adapters.
-//! - Scheduling and cache block assignment stay in the frontend; shared sampling applies its policy.
+//! - Scheduling, cache block assignment and sampling stay in the frontend.
 
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]
@@ -26,11 +25,9 @@ mod function;
 
 pub mod decoder;
 pub mod diffusion;
-pub mod embedding;
 pub mod load;
 pub mod registry;
 pub mod residency;
-pub mod sampling;
 pub mod vision_language;
 
 pub use function::{AsyncModule, Function, forward, forward_four};

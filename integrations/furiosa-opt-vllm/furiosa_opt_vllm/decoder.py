@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, ClassVar, Final
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.frontend import prefer_logits
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused, options
 
@@ -62,8 +61,6 @@ class Decoder:
         located = checkpoint.located(model, config.load_config.download_dir)
         mapped = located.mapped()
         loads = options(config)
-        if model.runner_type == "generate":
-            loads = prefer_logits(loads, mapped)
         copy = mapped.read() if model.enable_sleep_mode else None
         device = engine.Device(engine.Placement(chips, PES))
         decoder = cls(None, copy, located, loads, device, model.get_vocab_size())
@@ -80,11 +77,7 @@ class Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options."""
         model = self.options.load(checkpoint, self.device)
         match model:
-            case engine.Decoder(
-                output=engine.decoder.Output.TOKENS
-                | engine.decoder.Output.LOGITS
-                | engine.decoder.Output.HIDDEN
-            ):
+            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
                 return replace(self, model=model)
             case _:
                 raise NotImplementedError(f"{type(model).__name__} is no served decoder")

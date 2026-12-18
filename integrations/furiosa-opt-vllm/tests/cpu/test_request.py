@@ -10,7 +10,6 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
-import furiosa_opt_engine as engine
 from furiosa_opt_vllm.generation import draw, record, report
 from furiosa_opt_vllm.request import update
 from furiosa_opt_vllm.runner import Runner
@@ -178,16 +177,10 @@ def test_keeps_resent(runner: Runner, later: bool) -> None:
 
 
 @pytest.mark.parametrize("generated", [[6], [6, 8]], ids=["shorter", "same-length"])
-def test_restores_v1_confirmed_prefix(runner: Runner, generated: list[int]) -> None:
-    """V1 reset restores actual tokens and RNG history despite optimistic output counts."""
+def test_restores_v1_confirmed_tokens_after_reset(runner: Runner, generated: list[int]) -> None:
+    """V1's authoritative tokens replace optimistic tokens after a cache reset."""
     update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
     request = runner.requests["a"]
-    sampler = engine.sampling.LogitsSampler(
-        "a", 0, [1, 2], seed=7, temperature=1, presence_penalty=2, frequency_penalty=1
-    )
-    snapshots = engine.sampling.observe_batch([sampler, sampler], [7, 9], snapshots=True)
-    runner.rust_samplers["a"] = sampler
-    runner.rust_draws["a"] = dict(enumerate(snapshots))
     runner.extend(request, [7, 9])
     step = schedule(runner, {}, {"a": 2}, {})
     step.scheduled_cached_reqs.resumed_req_ids = {"a"}
@@ -204,16 +197,6 @@ def test_restores_v1_confirmed_prefix(runner: Runner, generated: list[int]) -> N
     assert batch.req_output_token_ids[index] == generated
     known = batch.token_ids_cpu[index, : batch.num_tokens_no_spec[index]]
     assert list(map(int, known)) == [1, 2, *generated]
-    assert batch.num_computed_tokens_cpu[index] == 0
-    reference = engine.sampling.LogitsSampler(
-        "a", 0, [1, 2], seed=7, temperature=1, presence_penalty=2, frequency_penalty=1
-    )
-    _ = engine.sampling.observe_batch([reference] * len(generated), generated)
-    logits = torch.linspace(-1, 1, 32).numpy()
-    for _ in range(8):
-        actual, _ = engine.sampling.sample_batch([runner.rust_samplers["a"]], [logits])
-        expected, _ = engine.sampling.sample_batch([reference], [logits])
-        assert actual == expected
 
 
 def test_continues_stream(runner: Runner) -> None:

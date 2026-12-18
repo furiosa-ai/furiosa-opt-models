@@ -144,11 +144,6 @@ impl LoadOptions {
         Ok(Self(self.0.clone().architecture(name)?))
     }
 
-    /// Select a registered decoder output instead of its default.
-    fn output(&self, output: Output) -> Self {
-        Self(self.0.clone().output(output.into()))
-    }
-
     /// Load only the layers `layers`, at their positions in the whole model.
     ///
     /// Raises:
@@ -385,7 +380,9 @@ impl Decoder {
     /// Plan one frontend batch, split it by decoder row and prompt-slot limits, and submit all
     /// slices in one Python/Rust call. Each `scheduled_row` names a local sequence index, position,
     /// chunk-final marker, token-source index and source row. Each `sequence_input` names its cache
-    /// blocks and adapter slot. Optional host token IDs are validated and uploaded in this call;
+    /// blocks and adapter slot. Device token sources must already contain nonnegative I32 IDs
+    /// below the model vocabulary; the engine does not read their values before launch. Optional
+    /// host token IDs are validated and uploaded in this call;
     /// their source index follows `token_sources`. Optional framing is checked before submission.
     /// Each result exposes its `submission`, half-open `input_rows` range and indexes of retained
     /// output rows in the original frontend batch.

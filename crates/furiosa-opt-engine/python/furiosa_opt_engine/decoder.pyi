@@ -259,10 +259,6 @@ class Output(enum.Enum):
     r"""
     Its scores.
     """
-    LOGITS = ...
-    r"""
-    Its full vocabulary logits.
-    """
 
 def _validate_framing(
     token_count: builtins.int,

@@ -165,8 +165,6 @@ pub enum Output {
     Hidden,
     /// Its scores.
     Scores,
-    /// Its full vocabulary logits.
-    Logits,
 }
 
 /// The rows a call returns, their element type erased: `shape` is `[rows]` for one-element rows,
@@ -208,12 +206,6 @@ pub trait Decoder: Send + Sync {
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
 
-    /// Whether calls may replace token embeddings with typed BF16 hidden rows.
-    fn supports_input_overrides(&self) -> bool {
-        self.limits(Tiling::default())
-            .input_override_width
-            .is_some()
-    }
     /// What a call returns: the kept rows' token IDs, hidden values or scores.
     type Output: TryInto<HbmTensor, Error = io::Error>;
     /// The views a call borrows of a cache's layers.
@@ -321,15 +313,15 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
         (cache, adapters): (&'c Cache, &'l [Option<&'a D::Adapter>]),
         requests: &'r [Request],
     ) -> io::Result<D::Output> {
+        let limits = Decoder::limits(&self.decoder, self.tiling);
         if requests.iter().any(|request| !request.overrides.is_empty())
-            && !self.decoder.supports_input_overrides()
+            && limits.input_override_width.is_none()
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "decoder does not accept input override rows",
             ));
         }
-        let limits = Decoder::limits(&self.decoder, self.tiling);
         let batch = Batch::new(requests, &limits, cache, adapters)?;
         let mut layers = cache.lend(D::layers)?;
         self.decoder
@@ -413,15 +405,10 @@ pub trait Served: Send + Sync {
                 {
                     Ok(submission) => submissions.push(submission),
                     Err(error) => {
-                        return match drain_accepted(&submissions).await {
-                            Some(drain_error) => Err(io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "chunk submission failed: {error}; accepted work failed while draining: {drain_error}"
-                                ),
-                            )),
-                            None => Err(error),
-                        };
+                        return Err(
+                            drain_after_failure(&submissions, error, "chunk submission failed")
+                                .await,
+                        );
                     }
                 }
             }
@@ -431,8 +418,8 @@ pub trait Served: Send + Sync {
 }
 
 /// End every accepted chunk and return the first completion failure, if any.
-async fn drain_accepted(
-    submissions: &[Submission<HbmTensor>],
+async fn drain_accepted<T>(
+    submissions: &[Submission<T>],
 ) -> Option<crate::residency::CompletionError> {
     let mut failure = None;
     for submission in submissions {
@@ -443,6 +430,66 @@ async fn drain_accepted(
         }
     }
     failure
+}
+
+async fn drain_after_failure<T>(
+    submissions: &[Submission<T>],
+    error: io::Error,
+    context: &str,
+) -> io::Error {
+    match drain_accepted(submissions).await {
+        Some(drain_error) => io::Error::new(
+            error.kind(),
+            format!("{context}: {error}; accepted work failed while draining: {drain_error}"),
+        ),
+        None => error,
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::task::Poll;
+
+    struct CacheLoan(Arc<AtomicBool>);
+
+    impl Drop for CacheLoan {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn drains_first_chunk_and_releases_its_loan_after_later_failure() {
+        let released = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (loan, count) = (released.clone(), polls.clone());
+        let completion = Completion::new(std::future::poll_fn(move |context| {
+            assert!(!loan.load(Ordering::Acquire));
+            if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                context.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }))
+        .retain(CacheLoan(released.clone()));
+        let first = Submission::new((), completion);
+        let later_error = io::Error::new(io::ErrorKind::InvalidInput, "second chunk refused");
+        let result = crate::residency::block_on(drain_after_failure(
+            &[first],
+            later_error,
+            "decoder chunk submission failed",
+        ));
+        assert_eq!(result.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(result.to_string(), "second chunk refused");
+        assert_eq!(polls.load(Ordering::Acquire), 2);
+        assert!(released.load(Ordering::Acquire));
+    }
 }
 
 /// Convert a decoder's typed output while keeping its accepted completion available on failure.
@@ -545,7 +592,7 @@ impl<D: Decoder> Served for Instance<D> {
     }
 
     fn supports_input_overrides(&self) -> bool {
-        self.decoder.supports_input_overrides()
+        self.limits().input_override_width.is_some()
     }
 
     fn adapters(&self) -> Option<Loader> {
@@ -561,8 +608,9 @@ impl<D: Decoder> Served for Instance<D> {
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
         Box::pin(async move {
+            let limits = Decoder::limits(&self.decoder, self.tiling);
             if requests.iter().any(|request| !request.overrides.is_empty())
-                && !self.decoder.supports_input_overrides()
+                && limits.input_override_width.is_none()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -586,8 +634,9 @@ impl<D: Decoder> Served for Instance<D> {
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
         Box::pin(async move {
+            let limits = Decoder::limits(&self.decoder, self.tiling);
             if requests.iter().any(|request| !request.overrides.is_empty())
-                && !self.decoder.supports_input_overrides()
+                && limits.input_override_width.is_none()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -597,7 +646,6 @@ impl<D: Decoder> Served for Instance<D> {
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let limits = Decoder::limits(&self.decoder, self.tiling);
             let batch = Batch::new(requests, &limits, cache, &adapters)?;
             let mut layers = cache.lend(D::layers)?;
             let submission = self
@@ -619,11 +667,12 @@ impl<D: Decoder> Served for Instance<D> {
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Submission<HbmTensor>>>> + Send + 'a>> {
         Box::pin(async move {
+            let limits = Decoder::limits(&self.decoder, self.tiling);
             if chunks
                 .iter()
                 .flat_map(|chunk| chunk.iter())
                 .any(|request| !request.overrides.is_empty())
-                && !self.decoder.supports_input_overrides()
+                && limits.input_override_width.is_none()
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -633,7 +682,6 @@ impl<D: Decoder> Served for Instance<D> {
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let limits = Decoder::limits(&self.decoder, self.tiling);
             let batches = chunks
                 .iter()
                 .map(|requests| Batch::new(requests, &limits, cache, &adapters))
@@ -652,15 +700,12 @@ impl<D: Decoder> Served for Instance<D> {
                 {
                     Ok(submission) => submission,
                     Err(error) => {
-                        return Err(match drain_accepted(&submissions).await {
-                            Some(drain_error) => io::Error::new(
-                                error.kind(),
-                                format!(
-                                    "decoder chunk submission failed: {error}; accepted work failed while draining: {drain_error}"
-                                ),
-                            ),
-                            None => error,
-                        });
+                        return Err(drain_after_failure(
+                            &submissions,
+                            error,
+                            "decoder chunk submission failed",
+                        )
+                        .await);
                     }
                 };
                 submissions.push(submission);
