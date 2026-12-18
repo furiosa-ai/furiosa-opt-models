@@ -5,6 +5,7 @@ use super::{
     GenerateInput, ImageDetail, InputLimits, MediaInput, Modality, PreparedMediaSegment,
     PreparedPrompt, ProcessedMedia, Processor, Prompt, ServeError, TokenizerBackend,
     check_prompt_length, decode_h264_mp4, preflight_encode_input, preflight_generate,
+    special_token,
 };
 use serde_json::Value;
 use std::{fs, path::Path};
@@ -31,6 +32,7 @@ pub(super) struct Gemma4MediaProfile {
     pub audio_sampling_rate: u32,
 }
 
+#[derive(Clone, Debug)]
 struct Gemma4MediaTokens {
     boi: String,
     eoi: String,

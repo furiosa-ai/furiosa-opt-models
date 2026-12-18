@@ -138,8 +138,6 @@ pub enum ProcessedMedia {
     },
 }
 
-#[derive(Clone, Debug)]
-
 impl Processor {
     pub fn load(snapshot: &CheckpointSnapshot) -> Result<Self, ServeError> {
         let checkpoint = snapshot.path();
