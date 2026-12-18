@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from integrations.conftest import INVENTORY
+from integrations.conftest import INVENTORY, Device
 
 
 def _probabilities(values: Any) -> Any:
@@ -112,18 +112,18 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     )
 
     device = engine.Device(engine.Placement([chip], range(8)))
-    decoder = cache = logits = ids = request = None
+    decoder = weights = cache = logits = ids = request = None
+    layer = visible = None
     try:
-        options = engine.LoadOptions()
-        if fixed:
-            options = options.batch_invariant()
-        if quantization is not None:
-            options = options.quantization(quantization)
-        decoder = options.load(engine.Checkpoint(directory), device)
+        source = engine.Checkpoint(directory)
+        decoder = engine.Decoder(
+            source, batch_invariant=fixed, quantization=quantization
+        )
         assert isinstance(decoder, engine.Decoder)
+        weights = decoder.load(source, device)
         block = decoder.cache.pools[0].block
         blocks = list(range((len(context) + block - 1) // block))
-        cache = engine.decoder.Cache(decoder.cache, len(blocks))
+        cache = engine.decoder.Cache(decoder.cache, device, len(blocks))
         consumed = 0
         # Reproduce the channel test's single 33-row adaptive call. Fixed tiling
         # admits 16 rows on online 0.6B/4B, so split only those prefixes.
@@ -133,12 +133,12 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
             part = prompt[start : start + decoder.rows]
             ids = engine.HostTensor(part, dtype="int32").to_hbm(device)
             request = engine.decoder.Request([blocks], consumed, ids, engine.decoder.Keep.ALL)
-            logits = decoder.logits([request], cache)
+            logits = decoder.logits(weights, cache, [request])
             consumed += len(part)
         for token in generated[:target]:
             ids = engine.HostTensor([token], dtype="int32").to_hbm(device)
             request = engine.decoder.Request([blocks], consumed, ids, engine.decoder.Keep.ALL)
-            logits = decoder.logits([request], cache)
+            logits = decoder.logits(weights, cache, [request])
             consumed += 1
         assert consumed == len(context) and logits is not None
         selected = -1 if fixed else target
@@ -161,8 +161,8 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
                 .reshape(len(context), 2, heads, width)
             )
     finally:
-        # Release device aliases before releasing their owning cache and model.
-        del logits, request, ids, cache, decoder, device
+        # Release every device alias before the fixture lease can be released on failure.
+        del visible, layer, logits, request, ids, cache, weights, decoder, device
 
     with np.load(artifact, allow_pickle=False) as saved:
         saved_actual = saved["actual"][target, : metadata["expected_shape"][1]]
@@ -346,6 +346,7 @@ def test_replay_saved_fp8_prefixes() -> None:
         "online-fp8:Qwen/Qwen3-0.6B",
         "online-fp8:Qwen/Qwen3-4B",
     }
-    chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])
-    for index, artifact in enumerate(artifacts):
-        _replay(artifact, root / "output" / f"case-{index}", chip)
+    # Hold the fixture lease until each replay has dropped all device aliases.
+    with Device.open(1) as lease:
+        for index, artifact in enumerate(artifacts):
+            _replay(artifact, root / "output" / f"case-{index}", lease.chips[0])

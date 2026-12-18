@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 from conftest import leased_llm
-from integrations.conftest import INVENTORY
+from integrations.conftest import INVENTORY, Device
 from integrations.reference import Reference
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
@@ -264,35 +264,33 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     Reference.qwen3_norms(reference)
     _capture_channel_reference_layer0(reference, tokens)
 
-    chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])
-    device = engine.Device(engine.Placement([chip], range(8)))
-    decoder = cache = request = logits = None
-    try:
-        # Fixed tiling holds one compiled work item; the 33-row call uses adaptive tiling.
-        decoder = (
-            engine.LoadOptions()
-            .quantization("fp8_per_channel")
-            .load(engine.Checkpoint(checkpoint), device)
-        )
-        assert isinstance(decoder, engine.Decoder)
-        block_tokens = decoder.cache.pools[0].block
-        block_count = (tokens.shape[1] + block_tokens - 1) // block_tokens
-        cache = engine.decoder.Cache(decoder.cache, block_count)
-        request = engine.decoder.Request(
-            [list(range(block_count))],
-            0,
-            engine.HostTensor(tokens[0].tolist(), dtype="int32").to_hbm(device),
-            engine.decoder.Keep.ALL,
-        )
-        logits = decoder.logits([request], cache)
-        shape, dtype = logits.shape, logits.dtype
-        host_logits = logits.to_host().numpy()
-        _capture_channel_key_values(
-            cache, tokens, reference.config.num_key_value_heads, reference.config.head_dim
-        )
-    finally:
-        # A failed launch must release the chip before pytest retains its traceback frame.
-        del logits, request, cache, decoder, device
+    with Device.open(1) as lease:
+        device = engine.Device(engine.Placement(lease.chips, range(8)))
+        decoder = weights = cache = request = logits = None
+        try:
+            # Fixed tiling holds one compiled work item; the 33-row call uses adaptive tiling.
+            source = engine.Checkpoint(checkpoint)
+            decoder = engine.Decoder(source, quantization="fp8_per_channel")
+            assert isinstance(decoder, engine.Decoder)
+            weights = decoder.load(source, device)
+            block_tokens = decoder.cache.pools[0].block
+            block_count = (tokens.shape[1] + block_tokens - 1) // block_tokens
+            cache = engine.decoder.Cache(decoder.cache, device, block_count)
+            request = engine.decoder.Request(
+                [list(range(block_count))],
+                0,
+                engine.HostTensor(tokens[0].tolist(), dtype="int32").to_hbm(device),
+                engine.decoder.Keep.ALL,
+            )
+            logits = decoder.logits(weights, cache, [request])
+            shape, dtype = logits.shape, logits.dtype
+            host_logits = logits.to_host().numpy()
+            _capture_channel_key_values(
+                cache, tokens, reference.config.num_key_value_heads, reference.config.head_dim
+            )
+        finally:
+            # Drop device aliases before releasing the fixture lease or retaining a traceback.
+            del logits, request, cache, weights, decoder, device
     assert shape[0] == 33
     assert dtype == "bfloat16"
     assert str(host_logits.dtype) == "float32"

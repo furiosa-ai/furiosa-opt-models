@@ -156,7 +156,7 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
     import torch
     from huggingface_hub import snapshot_download
     from transformers import AutoConfig, AutoTokenizer
-    from vllm import LLM, SamplingParams
+    from vllm import SamplingParams
 
     checkpoint = snapshot_download(QWEN3_8B_FP8, revision=QWEN3_8B_FP8_REVISION)
     config = AutoConfig.from_pretrained(checkpoint)
@@ -165,7 +165,7 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
     # The oracle scores one-token cache steps; fixed loading keeps those rows independent
     # of the prompt's larger prefill call.
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    llm = LLM(
+    with leased_llm(
         checkpoint,
         dtype="bfloat16",
         generation_config="vllm",
@@ -173,8 +173,7 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
         max_num_seqs=1,
         max_num_batched_tokens=BUDGET,
         max_logprobs=-1,
-    )
-    try:
+    ) as llm:
         prompt = tokenizer("The capital of France is", return_tensors="pt").input_ids
         actual = llm.generate(
             [{"prompt_token_ids": prompt[0].tolist()}],
@@ -208,8 +207,6 @@ def test_block_fp8_logits_match_dequantized_transformers_reference(
         )
         for measured, expected in zip(measured_rows, expected_rows, strict=True):
             assert (measured.exp() - expected).abs().sum() / 2 < 0.02
-    finally:
-        llm.llm_engine.engine_core.shutdown()
 
 
 @pytest.mark.feature("Prompt embeddings")
