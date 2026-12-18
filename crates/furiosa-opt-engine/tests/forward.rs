@@ -9,8 +9,8 @@
 //!   `trace/<org>--<name>/forward.json`; kernel spans join them under `FURIOSA_OPT_PROFILE`.
 
 use std::io;
-
-mod common;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
 use furiosa_opt_engine::{Checkpoint, Decoder};
@@ -48,7 +48,7 @@ forward! {
 /// One call of each case the workloads reach on the decoder that the checkpoint of hub `repo` at
 /// `revision` selects, repeated. Timing reads no cache values, so the histories stay unwritten.
 fn measure((repo, revision): (&str, &str)) {
-    let checkpoint = common::hub_checkpoint(repo, revision, &["*.json", "*.safetensors"]);
+    let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
     let weights = model.load(&mut device, &checkpoint).unwrap();
@@ -186,4 +186,19 @@ fn trace(
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
         trace,
     )
+}
+
+/// The directory of the weights and configs of hub checkpoint `repo` at `revision`, fetched into
+/// the hub cache once.
+fn snapshot((repo, revision): (&str, &str)) -> PathBuf {
+    let mut command = Command::new("uvx");
+    command.args(["--from", "huggingface-hub", "hf", "download"]);
+    command.args([repo, "--revision", revision, "--quiet"]);
+    command.args(["--include", "*.json", "--include", "*.safetensors"]);
+    let output = command
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("uvx fetches the test checkpoint");
+    assert!(output.status.success(), "the {repo} download failed");
+    String::from_utf8(output.stdout).unwrap().trim().into()
 }
