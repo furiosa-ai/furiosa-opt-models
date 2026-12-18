@@ -250,6 +250,40 @@ fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
                     if let Some(score_token) = score_token {
                         assert_eq!(selected as usize, score_token);
                     }
+                    if expected == CONTINUATION && selected != expected[generated.len()] {
+                        // A failure-only score readout for the first divergent continuation row.
+                        // The original forward already selected its token; scoring the same row
+                        // now leaves the ordinary passing path and its assertion unchanged.
+                        let score_request = Request {
+                            rows: vec![blocks.clone()],
+                            cached,
+                            tokens: Rows::new(&tokens, 0..ids.len()).unwrap(),
+                            keep: Keep::Last,
+                            adapter: None,
+                            positions: None,
+                            mask: None,
+                            overrides: Vec::new(),
+                        };
+                        let output = model
+                            .logits(&mut device, &weights, &cache, &[score_request], &[])
+                            .await
+                            .unwrap();
+                        let scores = score_rows(&mut device, output).await;
+                        let row = &scores[0];
+                        let score_top = argmax(row) as i32;
+                        eprintln!(
+                            "llama31 FP8 divergence at step {}: forward={} score_top={} \
+                             score[25]={} score[220]={} score[16]={} gap[25-220]={}",
+                            generated.len(),
+                            selected,
+                            score_top,
+                            row[25],
+                            row[220],
+                            row[16],
+                            row[25] - row[220],
+                        );
+                        assert_eq!(score_top, selected, "full scores must match forward argmax");
+                    }
                     cached += ids.len();
                     generated.push(selected);
                     ids = vec![selected];
