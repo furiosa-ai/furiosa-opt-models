@@ -362,27 +362,41 @@ class Reference:
         return Linear()
 
     @classmethod
-    def qwen3_fp8_per_channel(cls, model: PreTrainedModel) -> None:
-        """Apply Qwen3's row-scaled W8A8 contract to transformer projections."""
+    def qwen3_fp8_per_channel_w8a16(cls, model: PreTrainedModel) -> None:
+        """Restore row-scaled E4M3 weights to BF16 and keep Qwen3 activations BF16."""
         import torch
 
-        for layer in model.model.layers:
-            for name, module in list(layer.named_modules()):
-                if not name or not isinstance(module, torch.nn.Linear):
-                    continue
-                round_scale = name in {
-                    "self_attn.q_proj",
-                    "self_attn.k_proj",
-                    "self_attn.v_proj",
+        limit = torch.tensor(torch.finfo(torch.float8_e4m3fn).max, dtype=torch.float32)
+        with torch.no_grad():
+            for layer in model.model.layers:
+                for name, module in list(layer.named_modules()):
+                    if not name or not isinstance(module, torch.nn.Linear):
+                        continue
+                    weight = module.weight.detach().float()
+                    maximum = weight.abs().amax(dim=1, keepdim=True)
+                    scale = maximum / limit
+                    inverse = torch.where(scale == 0, 0.0, 1.0 / scale)
+                    codes = (weight * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn)
+                    module.weight.copy_((codes.float() * scale).to(torch.bfloat16))
+
+    @classmethod
+    def qwen3_fp8_per_tensor_vllm(cls, model: PreTrainedModel) -> None:
+        """Restore vLLM batch-invariant, fused per-tensor FP8 weights to BF16."""
+        import torch
+        from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
+        from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+
+        groups = [*Qwen3ForCausalLM.packed_modules_mapping.values(), ["o_proj"], ["down_proj"]]
+        with torch.inference_mode():
+            for layer in model.model.layers:
+                modules = {
+                    name.rsplit(".", 1)[-1]: module for name, module in layer.named_modules()
                 }
-                layer.set_submodule(
-                    name,
-                    cls.fp8_channel_linear(
-                        module.weight,
-                        module.bias,
-                        round_weight_scale_to_bf16=round_scale,
-                    ),
-                )
+                for group in groups:
+                    parts = [modules[name] for name in group]
+                    maximum = torch.stack([weight_amax(part.weight) for part in parts]).max()
+                    for part in parts:
+                        part.weight.copy_(cls.fp8_online_vllm_weight(part.weight, maximum))
 
     @staticmethod
     def fp8_online_vllm_weight(weight: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:

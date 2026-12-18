@@ -27,7 +27,11 @@ TOKENS: Final = 16
 
 
 def _capture_channel_key_values(
-    cache: engine.decoder.Cache, tokens: torch.Tensor, heads: int, width: int
+    cache: engine.decoder.Cache,
+    tokens: torch.Tensor,
+    heads: int,
+    width: int,
+    label: str,
 ) -> None:
     """Read the initialized K/V prefix; drop DMA aliases before the test drops its device."""
     import os
@@ -55,7 +59,7 @@ def _capture_channel_key_values(
             values = torch.from_numpy(values.reshape(rows, 2, heads, width))
             layers.append((values[:, 0], values[:, 1]))
         Reference.capture_key_values(
-            "channel-scaled:Qwen/Qwen3-0.6B",
+            label,
             "actual",
             layers,
             tokens[0].tolist(),
@@ -161,22 +165,11 @@ def reference(checkpoint: str) -> PreTrainedModel:
     VLLM_BATCH_INVARIANT, vLLM multiplies the FP8 codes and scale after both become BF16."""
     import torch
     from transformers import AutoModelForCausalLM
-    from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
-    from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
     model = AutoModelForCausalLM.from_pretrained(
         checkpoint, revision=INVENTORY.revisions[checkpoint], dtype=torch.bfloat16
     )
-    # vLLM's layers: each group of projections it fuses, and each projection it leaves alone.
-    groups = [*Qwen3ForCausalLM.packed_modules_mapping.values(), ["o_proj"], ["down_proj"]]
-    with torch.inference_mode():
-        for layer in model.model.layers:
-            modules = {name.rsplit(".", 1)[-1]: module for name, module in layer.named_modules()}
-            for group in groups:
-                parts = [modules[name] for name in group]
-                amax = torch.stack([weight_amax(part.weight) for part in parts]).max().reshape(1)
-                for part in parts:
-                    part.weight.copy_(Reference.fp8_online_vllm_weight(part.weight, amax))
+    Reference.qwen3_fp8_per_tensor_vllm(model)
     Reference.qwen3_norms(model)
     return model
 
@@ -253,7 +246,8 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     ).input_ids[:, :33]
     assert tokens.shape[1] == 33
     reference = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
-    Reference.qwen3_fp8_per_channel(reference)
+    label = "channel-scaled:Qwen/Qwen3-0.6B"
+    Reference.qwen3_fp8_per_channel_w8a16(reference)
     Reference.qwen3_norms(reference)
     _capture_channel_reference_layer0(reference, tokens)
 
@@ -279,7 +273,11 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
             shape, dtype = logits.shape, logits.dtype
             host_logits = logits.to_host().numpy()
             _capture_channel_key_values(
-                cache, tokens, reference.config.num_key_value_heads, reference.config.head_dim
+                cache,
+                tokens,
+                reference.config.num_key_value_heads,
+                reference.config.head_dim,
+                label,
             )
         finally:
             # Drop device aliases before releasing the fixture lease or retaining a traceback.
@@ -294,7 +292,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     expected = prefill.logits[0].float()
     if os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS"):
         Reference.capture_key_values(
-            "channel-scaled:Qwen/Qwen3-0.6B",
+            label,
             "expected",
             [
                 (layer.keys[0].transpose(0, 1), layer.values[0].transpose(0, 1))
@@ -312,8 +310,6 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     actual = actual[:, :vocabulary]
     assert actual.shape == expected.shape
     row_variation = (actual.softmax(-1) - expected.softmax(-1)).abs().sum(-1) / 2
-    Reference.capture_logits(
-        "channel-scaled:Qwen/Qwen3-0.6B", actual, expected, row_variation, tokens[0].tolist()
-    )
+    Reference.capture_logits(label, actual, expected, row_variation, tokens[0].tolist())
     total_variation = row_variation.max()
     assert total_variation < 0.02

@@ -1,12 +1,13 @@
 """Replay captured FP8 failures on the engine and save their cache boundaries.
 
-This diagnostic is opt-in. Put ``pr-66-fp8-replay/manifest.json`` under
-``FURIOSA_OPT_REFERENCES`` (default ``/workspace/.cache/furiosa-opt-models``).
-Its ``artifacts`` list names four NPZ files relative to that directory. Copy
-their adjacent JSON files and block/channel KV sidecars there too. Results go
-to ``pr-66-fp8-replay/output``. Compare ``replay_vs_saved_tv`` before
-interpreting KV differences: a replay with different logits did not reproduce
-the saved call.
+This diagnostic is opt-in. Set ``FURIOSA_OPT_LOGIT_DIAGNOSTICS`` and put
+``pr-66-fp8-replay/manifest.json`` under ``FURIOSA_OPT_REFERENCES`` (default
+``/workspace/.cache/furiosa-opt-models``). Its ``artifacts`` list names four
+NPZ files relative to that directory; copy each adjacent JSON file too. Results
+go to ``pr-66-fp8-replay/output``. The opt-in capture contains full-vocabulary
+engine logits, reference scoring logits, and per-layer actual/reference K/V.
+Compare ``replay_vs_saved_tv`` before interpreting K/V differences: a replay
+with different logits did not reproduce the saved call.
 """
 
 from __future__ import annotations
@@ -42,15 +43,82 @@ def _expected_kv(directory: Path, label: str, prefix: list[int]) -> Path | None:
     return None
 
 
+def _layer_differences(actual: dict[str, Any], expected: Any, rows: int) -> dict[str, Any]:
+    """Summarize the earliest K/V boundary mismatch and preserve exact first coordinates."""
+    import numpy as np
+
+    differences: dict[str, Any] = {}
+    earliest = None
+    for name, measured_all in actual.items():
+        measured = measured_all[:rows].astype(np.float32)
+        values = expected[name][:rows].astype(np.float32)
+        assert measured.shape == values.shape
+        delta = measured - values
+        first = np.argwhere(delta != 0)
+        record = {
+            "max_abs": float(np.abs(delta).max()),
+            "rms": float(np.sqrt(np.mean(delta * delta))),
+            "first_difference": None,
+        }
+        if len(first):
+            index = tuple(int(value) for value in first[0])
+            record["first_difference"] = {
+                "position_keyvalue_head_dimension": list(index),
+                "engine": float(measured[index]),
+                "reference": float(values[index]),
+                "delta": float(delta[index]),
+            }
+            if earliest is None:
+                earliest = name
+        differences[name] = record
+    return {"earliest_divergent_layer": earliest, "layers": differences}
+
+
+def _reference_logits(
+    directory: str,
+    quantization: str | None,
+    context: list[int],
+    prefill: int,
+    diagnostic_label: str,
+) -> Any:
+    """Capture the exact independent reference rows and K/V used for a replay prefix."""
+    import torch
+    from integrations.reference import Reference
+
+    if quantization == "fp8_per_tensor":
+        from transformers import AutoModelForCausalLM
+
+        model = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.bfloat16).eval()
+        Reference.qwen3_fp8_per_tensor_vllm(model)
+        Reference.qwen3_norms(model)
+    else:
+        from transformers import AutoConfig
+
+        model = Reference.load(directory, AutoConfig.from_pretrained(directory))
+    return (
+        Reference.cached_logits(
+            model,
+            context,
+            prefill=prefill,
+            diagnostic_label=diagnostic_label,
+        )
+        .detach()
+        .float()
+        .cpu()
+        .numpy()
+        .copy()
+    )
+
+
 def _channel_full_prefill(directory: str, tokens: list[int]) -> tuple[Any, dict[str, Any]]:
-    """Run the channel test's token-dynamic W8A8 oracle in one 33-token HF call."""
+    """Run the direct test's per-row W8A16 oracle in one full-prefix HF call."""
     import numpy as np
     import torch
     from integrations.reference import Reference
     from transformers import AutoModelForCausalLM
 
     model = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.bfloat16).eval()
-    Reference.qwen3_fp8_per_channel(model)
+    Reference.qwen3_fp8_per_channel_w8a16(model)
     Reference.qwen3_norms(model)
     with torch.inference_mode():
         result = model(
@@ -108,6 +176,7 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     device = engine.Device(engine.Placement([chip], range(8)))
     decoder = weights = cache = logits = ids = request = None
     layer = visible = None
+    logit_rows = []
     try:
         source = engine.Checkpoint(directory)
         decoder = engine.Decoder(source, batch_invariant=fixed, quantization=quantization)
@@ -126,15 +195,17 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
             ids = engine.HostTensor(part, dtype="int32").to_hbm(device)
             request = engine.decoder.Request([blocks], consumed, ids, engine.decoder.Keep.ALL)
             logits = decoder.logits(weights, cache, [request])
+            logit_rows.append(logits.to_host().numpy().copy())
             consumed += len(part)
         for token in generated[:target]:
             ids = engine.HostTensor([token], dtype="int32").to_hbm(device)
             request = engine.decoder.Request([blocks], consumed, ids, engine.decoder.Keep.ALL)
             logits = decoder.logits(weights, cache, [request])
+            logit_rows.append(logits.to_host().numpy().copy())
             consumed += 1
         assert consumed == len(context) and logits is not None
         selected = -1 if fixed else target
-        host_logits = logits.to_host().numpy().copy()
+        host_logits = np.concatenate(logit_rows, axis=0)
         actual_logits = host_logits[selected]
 
         # All four Qwen3 forms keep BF16 K/V in one pool, in position/KV/head/feature order.
@@ -213,44 +284,14 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     if channel_replay_row_tv is not None:
         summary["channel_replay_vs_saved_row_tv"] = channel_replay_row_tv
         summary["channel_replay_vs_saved_raw_max_abs"] = channel_replay_raw_max
-    # Online expected K/V sidecars used the pre-3a0 FP32-scale oracle. Comparing
-    # them with the corrected BF16-scale contract would misidentify divergence.
-    # The channel saved K/V sidecar came from 33 one-token HF calls. Only the
-    # block sidecar shares this replay's prefill execution mode.
-    reference = _expected_kv(artifact.parent, label, context) if quantization is None else None
     summary["kv_comparison_interpretable"] = False
-    if label.startswith("online-fp8:"):
-        summary["kv_comparison_status"] = "suppressed: saved online oracle predates BF16 correction"
-    elif not fixed:
-        summary["kv_comparison_status"] = "suppressed: saved channel KV used tokenwise HF calls"
-    elif reproduced:
-        summary["kv_comparison_status"] = "reproduced replay"
-    else:
-        summary["kv_comparison_status"] = "replay drifted from saved actual logits"
-    if reference is None and not label.startswith("online-fp8:"):
-        if fixed:
-            summary["kv_comparison_status"] = "saved expected KV sidecar is absent"
-    if reference is not None:
-        comparisons = {}
-        with np.load(reference, allow_pickle=False) as expected:
-            for name, actual in layers.items():
-                values = expected[name][: target_position + 1]
-                measured = actual[: target_position + 1]
-                assert measured.shape == values.shape
-                delta = measured.astype(np.float32) - values.astype(np.float32)
-                comparisons[name] = {
-                    "prefix_max_abs": float(np.abs(delta).max()),
-                    "prefix_rms": float(np.sqrt(np.mean(delta * delta))),
-                    "target_max_abs": float(np.abs(delta[-1]).max()),
-                    "target_rms": float(np.sqrt(np.mean(delta[-1] * delta[-1]))),
-                }
-        summary["expected_kv"] = str(reference)
-        summary["kv_difference"] = comparisons
-        summary["kv_comparison_interpretable"] = reproduced and fixed
+    summary["kv_comparison_status"] = "diagnostics disabled"
     output.mkdir(parents=True, exist_ok=True)
+    channel_reference: Any = None
     if not fixed:
         assert channel_saved_actual is not None and channel_saved_expected is not None
         full_logits, full_kv = _channel_full_prefill(directory, prompt)
+        channel_reference = full_kv
         actual_rows = host_logits[:, : full_logits.shape[1]]
         assert actual_rows.shape == full_logits.shape == channel_saved_expected.shape
         row_tv = [
@@ -265,17 +306,8 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
             float(np.abs(_probabilities(saved) - _probabilities(full)).sum() / 2)
             for saved, full in zip(channel_saved_expected, full_logits, strict=True)
         ]
-        full_kv_difference = {}
         assert full_kv.keys() == layers.keys()
-        for name, actual in layers.items():
-            expected = full_kv[name]
-            assert actual.shape == expected.shape == (len(prompt), 2, heads, width)
-            delta = actual - expected
-            full_kv_difference[name] = {
-                "max_abs": float(np.abs(delta).max()),
-                "rms": float(np.sqrt(np.mean(delta * delta))),
-                "row_rms": np.sqrt(np.mean(delta * delta, axis=(1, 2, 3))).tolist(),
-            }
+        full_kv_difference = _layer_differences(layers, full_kv, len(prompt))
         summary["channel_full_prefill"] = {
             "snapshot_commit": Path(directory).name,
             "execution_mode": "one 33-token HF prefill, matching the engine call",
@@ -296,6 +328,70 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
             saved_tokenwise=channel_saved_expected,
         )
         np.savez_compressed(output / "channel-full-prefill-kv.npz", **full_kv)
+
+    diagnostics = os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
+    if diagnostics:
+        diagnostic_dir = Path(diagnostics)
+        if fixed:
+            reference_label = f"{label}:replay:{artifact.stem}:{os.getpid()}"
+            expected_logits = _reference_logits(
+                directory,
+                quantization,
+                context,
+                len(prompt),
+                reference_label,
+            )
+            reference_positions = np.arange(len(prompt) - 1, len(context), dtype=np.int64)
+            assert len(reference_positions) == len(expected_logits)
+            reference_kv_path = _expected_kv(diagnostic_dir, reference_label, context)
+            if reference_kv_path is None:
+                summary["kv_comparison_status"] = "reference K/V capture unavailable"
+            else:
+                with np.load(reference_kv_path, allow_pickle=False) as expected_kv_file:
+                    expected_kv = {name: expected_kv_file[name] for name in layers}
+                summary["kv_comparison_interpretable"] = reproduced
+                summary["kv_comparison_status"] = (
+                    "reproduced replay" if reproduced else "replay drifted from saved actual logits"
+                )
+                summary["kv_difference"] = _layer_differences(
+                    layers, expected_kv, target_position + 1
+                )
+                np.savez_compressed(
+                    output / "expected-kv.npz",
+                    input_ids=np.asarray(context, dtype=np.int64),
+                    **expected_kv,
+                )
+            actual_scoring_logits = host_logits[reference_positions, : expected_logits.shape[1]]
+            reference_full_logits = expected_logits
+        else:
+            assert channel_reference is not None
+            reference_full_logits = full_logits
+            reference_positions = np.arange(len(prompt), dtype=np.int64)
+            actual_scoring_logits = host_logits[:, : reference_full_logits.shape[1]]
+            assert actual_scoring_logits.shape == reference_full_logits.shape
+            summary["kv_comparison_interpretable"] = True
+            summary["kv_comparison_status"] = "single 33-token W8A16 prefill"
+            summary["kv_difference"] = _layer_differences(layers, channel_reference, len(prompt))
+            np.savez_compressed(
+                output / "expected-kv.npz",
+                input_ids=np.asarray(context, dtype=np.int64),
+                **channel_reference,
+            )
+        row_tv = [
+            float(np.abs(_probabilities(actual) - _probabilities(expected)).sum() / 2)
+            for actual, expected in zip(actual_scoring_logits, reference_full_logits, strict=True)
+        ]
+        summary["diagnostic_full_logit_rows"] = len(host_logits)
+        summary["diagnostic_reference_rows"] = len(reference_full_logits)
+        summary["diagnostic_reference_positions"] = reference_positions.tolist()
+        summary["diagnostic_engine_vs_reference_row_tv"] = row_tv
+        np.savez_compressed(
+            output / "full-logits.npz",
+            engine_full_sequence=host_logits[:, : reference_full_logits.shape[1]],
+            reference_scoring_rows=reference_full_logits,
+            engine_input_ids=np.asarray(context, dtype=np.int64),
+            reference_positions=reference_positions,
+        )
     np.savez_compressed(
         output / "actual-kv.npz", input_ids=np.asarray(context, dtype=np.int64), **layers
     )
