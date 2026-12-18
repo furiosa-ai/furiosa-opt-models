@@ -26,6 +26,7 @@ use crate::tensor::scalar::F32;
 use std::marker::PhantomData;
 
 mod half;
+mod quarter;
 
 axes![Channel = 136];
 
@@ -303,13 +304,13 @@ impl<
     V: Visibility<Spans, Chips>,
     Chips: M,
     const SCALE: usize,
-    const HALF: bool,
+    const SHORT: usize,
 >
     Op<(
         &Queries<R, Pairs, Chips>,
         &mut Queries<R, Pairs, Chips>,
         Live<(), R>,
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, SHORT>
 {
     /// softmax(scale * QKᵀ)V of every row of `query` over the visible keys of the first `spans` spans,
     /// a 4,096-row tile at a time; a tile's first unit lands and scores under the previous tile's last.
@@ -473,8 +474,8 @@ impl<
 }
 
 /// What every unit of a call sweeps: the keys and values of its spans, their visibility, and the
-/// live spans; `SCALE` holds the bits of the FP32 scale, and `HALF` whether no live key lies past
-/// the first half of the last span.
+/// live spans; `SCALE` holds the bits of the FP32 scale, and `SHORT` where the last span's live keys
+/// end: 0 anywhere, 1 within its first half, 2 within its first quarter.
 struct Sweep<
     'a,
     Spans: AxisName,
@@ -482,7 +483,7 @@ struct Sweep<
     V,
     Chips: M,
     const SCALE: usize,
-    const HALF: bool,
+    const SHORT: usize,
 > {
     key: &'a Tokens<Spans, Pairs, Chips>,
     value: &'a Tokens<Spans, Pairs, Chips>,
@@ -498,12 +499,12 @@ impl<
     V: Visibility<Spans, Chips>,
     Chips: M,
     const SCALE: usize,
-    const HALF: bool,
-    U: half::Halves<Pairs>,
+    const SHORT: usize,
+    U: half::Halves<Pairs> + quarter::Quarters<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
 > Op<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
-    for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
+    for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, SHORT>>
 {
     type Output = Ready<Chips>;
 
@@ -551,8 +552,12 @@ impl<
                 .1
                 .forward(&mut *device, (trip, (&rows, staged), landed));
         }
-        if const { HALF } {
+        if const { SHORT == 1 } {
             return half::Finish::<U, _>(core::marker::PhantomData, self.1)
+                .forward(device, ((trip, rows, transposed), (unit, following), store));
+        }
+        if const { SHORT == 2 } {
+            return quarter::Finish::<U, _>(core::marker::PhantomData, self.1)
                 .forward(device, ((trip, rows, transposed), (unit, following), store));
         }
         let landed = (
@@ -746,13 +751,13 @@ impl<
     V: Visibility<Spans, Chips>,
     Chips: M,
     const SCALE: usize,
-    const HALF: bool,
+    const SHORT: usize,
 >
     Op<(
         Trip<Chips>,
         (&Query<Chips>, (&V, usize, &mut Transposed<Chips>)),
         (Key<Chips>, Key<Chips>),
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, SHORT>
 {
     type Output = Trip<Chips>;
 
@@ -1336,25 +1341,37 @@ impl<
         }
         let keys = spans.extent();
         let live = (keys + Span::SIZE - 1) / Span::SIZE;
-        // The last span's live keys within its first half take the half span's geometry.
-        let short = V::PREFIX && keys - (live - 1) * Span::SIZE <= half::HalfSpan::SIZE;
-        if short {
-            Sweep::<_, _, _, _, BITS, true> {
-                key,
-                value,
-                visible,
-                live,
+        // The last span's live keys within its first quarter or half take that short span's
+        // geometry.
+        let last = keys - (live - 1) * Span::SIZE;
+        let sweep = |device: &mut Device, output: &mut Queries<R, Pairs, Chips>| {
+            if V::PREFIX && last <= quarter::QuarterSpan::SIZE {
+                Sweep::<_, _, _, _, BITS, 2> {
+                    key,
+                    value,
+                    visible,
+                    live,
+                }
+                .forward(device, (query, output, interval));
+            } else if V::PREFIX && last <= half::HalfSpan::SIZE {
+                Sweep::<_, _, _, _, BITS, 1> {
+                    key,
+                    value,
+                    visible,
+                    live,
+                }
+                .forward(device, (query, output, interval));
+            } else {
+                Sweep::<_, _, _, _, BITS, 0> {
+                    key,
+                    value,
+                    visible,
+                    live,
+                }
+                .forward(device, (query, output, interval));
             }
-            .forward(device, (query, &mut output, interval));
-        } else {
-            Sweep::<_, _, _, _, BITS, false> {
-                key,
-                value,
-                visible,
-                live,
-            }
-            .forward(device, (query, &mut output, interval));
-        }
+        };
+        sweep(device, &mut output);
         interval.with(output)
     }
 }

@@ -429,7 +429,7 @@ impl<
     V: Visibility<Spans, Chips>,
     Chips: M,
     const SCALE: usize,
-    const HALF: bool,
+    const SHORT: usize,
     U: Halves<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
@@ -438,7 +438,7 @@ impl<
         (Trip<Chips>, Query<Chips>, &mut super::Transposed<Chips>),
         (usize, F),
         S,
-    )> for Finish<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
+    )> for Finish<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, SHORT>>
 {
     type Output = Ready<Chips>;
 

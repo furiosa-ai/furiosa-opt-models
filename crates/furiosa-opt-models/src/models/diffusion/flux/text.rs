@@ -6,12 +6,15 @@
 //!   The embedding gather and the final norm are launches of their own.
 //! - The position bias depends only on the query and key positions, so it is computed on host
 //!   once, from block 0's bucket table, as FP32 `[heads, queries, keys]`; every block adds it.
-//! - Attention runs head by head on row projections: the scores are the queries projected by the
-//!   head's keys as coefficients, in FP32; the bias is added and each row's softmax taken; the
-//!   weighted values are the weights projected by the head's transposed values. The transposed
-//!   values come out of one projection: the value coefficients' rows projected by the normed
-//!   rows as coefficients. A projection writes at least 128 outputs, so each head's weights
-//!   project by its pair's values and keep the head's half.
+//! - Attention runs on row projections, eight heads at a time for the scores: a group's queries,
+//!   block-diagonal, each head's rows holding its features alone, projected by the group's keys as
+//!   coefficients are every head's scores, in FP32, one projection for the eight; a head's queries
+//!   alone contract over only 64 features, a projection's slowest shape. The bias is added and
+//!   each row's softmax taken for the group at once. The weighted values are, head by head, the
+//!   weights projected by the head's transposed values. The transposed values come out of one
+//!   projection: the value coefficients' rows projected by the normed rows as coefficients. A
+//!   projection writes at least 128 outputs, so each head's weights project by its pair's values
+//!   and keep the head's half.
 //!
 //! Source: https://github.com/huggingface/transformers/blob/v4.57.0/src/transformers/models/t5/modeling_t5.py
 
@@ -64,6 +67,22 @@ axis!(
     Keys = 512
 );
 axis!(
+    /// Heads whose scores one projection computes.
+    Grouped = 8
+);
+axis!(
+    /// The groups of heads.
+    Groups = 8
+);
+axis!(
+    /// A group's query rows: each head's tokens, head-major.
+    GroupRows = 4096
+);
+axis!(
+    /// A group's features: each head's, in order.
+    GroupFeatures = 512
+);
+axis!(
     /// Token ids of the vocabulary: `vocab_size`.
     Vocabulary = 32128
 );
@@ -81,9 +100,13 @@ type HeadMajor =
 /// T5's RMS norm, epsilon 1e-6, under `weight`.
 pub type Norm = RmsNorm<Model, { crate::ops::normalization::EPSILON }, m![1], Weight<m![Model]>>;
 
-/// The position bias every block adds to its scores: FP32 `[heads, queries, keys]`.
+/// The position bias every block adds to its scores: FP32 `[heads, queries, keys]`; and the
+/// zeros a group's block-diagonal queries start from.
 #[derive(DeviceSend)]
-pub struct PositionBias(pub HbmTensor<f32, m![1], m![Heads, Tokens, Keys]>);
+pub struct PositionBias(
+    pub HbmTensor<f32, m![1], m![Heads, Tokens, Keys]>,
+    pub HbmTensor<bf16, m![1], m![GroupRows, GroupFeatures]>,
+);
 
 /// Self-attention's projections, none biased: `q`, `k`, `o` as coefficients; `v` as rows.
 #[derive(DeviceSend, Load)]
@@ -153,14 +176,11 @@ impl Block {
 impl SelfAttention {
     /// `o` of every head's softmax(q kᵀ + bias) v.
     fn forward(&self, device: &mut Device, bias: &PositionBias, normed: &Rows) -> Rows {
-        let (mut query, mut key): (HeadMajor, HeadMajor) = (HbmTensor::new(), HbmTensor::new());
+        let (mut query, mut key): (HeadMajor, Rows<Inner>) = (HbmTensor::new(), HbmTensor::new());
         rows::Projection::new(self.q.tensor(), &()).forward(&mut *device, (normed, &mut query));
         rows::Projection::new(self.k.tensor(), &()).forward(&mut *device, (normed, &mut key));
         // SAFETY: head-major rows are each head's rows in order; only the axes are renamed.
-        let (query, key): (
-            HbmTensor<bf16, m![1], m![Heads, Tokens, Dim]>,
-            HbmTensor<bf16, m![1], m![Heads, Keys, Dim]>,
-        ) = unsafe { (query.reshape(), key.reshape()) };
+        let query: HbmTensor<bf16, m![1], m![Heads, Tokens, Dim]> = unsafe { query.reshape() };
         // The normed rows as coefficients project the value coefficients' rows: each head's values
         // transposed, `[features, keys]`.
         // SAFETY: the rows are read, not written, while the alias lives; only the axis is renamed.
@@ -169,47 +189,92 @@ impl SelfAttention {
         let mut transposed: HbmTensor<bf16, m![1], m![Inner, Keys]> = HbmTensor::new();
         rows::Projection::<Model, Keys, Inner, m![1], ()>::new(&tokens, &())
             .forward(&mut *device, (&self.v, &mut transposed));
+        // Zeros outside each head's block: every group writes the same blocks.
+        let mut diagonal: HbmTensor<bf16, m![1], m![GroupRows, GroupFeatures]> = HbmTensor::new();
+        bias.1
+            .view()
+            .to_hbm_view(&mut device.tdma, diagonal.view_mut());
         let mut attended: Rows<Inner> = HbmTensor::new();
-        for head in 0..Heads::SIZE {
-            let (q, k) = (head_rows(&query, head), head_rows(&key, head));
-            let mut scores: HbmTensor<f32, m![1], m![Tokens, Keys]> = HbmTensor::new();
-            rows::Projection::<Dim, Keys, Tokens, m![1], (), f32>::new(&k, &())
-                .forward(&mut *device, (&q, &mut scores));
-            // SAFETY: a head's bias is contiguous and only read.
-            let offset: HbmTensor<f32, m![1], m![Tokens, Keys]> = unsafe {
+        for group in 0..Groups::SIZE {
+            for within in 0..Grouped::SIZE {
+                let head = group * Grouped::SIZE + within;
+                let source = head_rows(&query, head);
+                // SAFETY: the head's block is its rows' features of the head, in order.
+                let target = unsafe {
+                    diagonal
+                        .view_mut()
+                        .tile::<m![GroupRows], { Tokens::SIZE }, m![
+                            GroupRows = ({ Symbol<Tokens> }) #{!} GroupRows,
+                            GroupFeatures
+                        ]>(within * Tokens::SIZE)
+                        .tile::<m![GroupFeatures], { Dim::SIZE }, m![
+                            GroupRows = ({ Symbol<Tokens> }) #{!} GroupRows,
+                            GroupFeatures = Dim #{!} GroupFeatures
+                        ]>(within * Dim::SIZE)
+                        .reshape::<m![1], m![{ Symbol<Tokens> } #{!} GroupRows, Dim #{!} GroupFeatures]>()
+                };
+                source.view().to_hbm_view(&mut device.tdma, target);
+            }
+            // A projection's coefficients are contiguous: the group's key columns gathered.
+            let mut keys: HbmTensor<bf16, m![1], m![Keys, GroupFeatures]> = HbmTensor::new();
+            let source = key.view().tile::<m![Inner], { GroupFeatures::SIZE }, m![
+                Tokens,
+                Inner = ({ Symbol<GroupFeatures> }) # Inner
+            ]>(group * GroupFeatures::SIZE);
+            // SAFETY: the tile is every key row's features of the group; only the axes are renamed.
+            let source = unsafe { source.reshape::<m![1], m![Keys, GroupFeatures # Inner]>() };
+            source.to_hbm_view(&mut device.tdma, keys.view_mut());
+            let mut scores: HbmTensor<f32, m![1], m![GroupRows, Keys]> = HbmTensor::new();
+            rows::Projection::<GroupFeatures, Keys, GroupRows, m![1], (), f32>::new(&keys, &())
+                .forward(&mut *device, (&diagonal, &mut scores));
+            // SAFETY: a group's bias is contiguous and only read.
+            let offset: HbmTensor<f32, m![1], m![GroupRows, Keys]> = unsafe {
                 bias.0
                     .view()
-                    .tile::<m![Heads], 1, m![Heads = 1 # Heads, Tokens, Keys]>(head)
-                    .alias::<m![1], m![Tokens, Keys]>()
+                    .reshape::<m![1], m![Groups, GroupRows, Keys]>()
+                    .tile::<m![Groups], 1, m![Groups = 1 # Groups, GroupRows, Keys]>(group)
+                    .alias::<m![1], m![GroupRows, Keys]>()
             };
             let scores = Add.forward(&mut *device, (&scores, &offset));
-            let weights = Softmax.forward(&mut *device, &scores);
-            // SAFETY: a pair's transposed values are contiguous rows, only read.
-            let values: HbmTensor<bf16, m![1], m![HeadPair, Keys]> = unsafe {
-                transposed
+            let weights: HbmTensor<bf16, m![1], m![GroupRows, Keys]> =
+                Softmax.forward(&mut *device, &scores);
+            for within in 0..Grouped::SIZE {
+                let head = group * Grouped::SIZE + within;
+                // SAFETY: a head's weights are contiguous rows of its group's, only read.
+                let weights: HbmTensor<bf16, m![1], m![Tokens, Keys]> = unsafe {
+                    weights
+                        .view()
+                        .reshape::<m![1], m![Grouped, Tokens, Keys]>()
+                        .tile::<m![Grouped], 1, m![Grouped = 1 # Grouped, Tokens, Keys]>(within)
+                        .alias::<m![1], m![Tokens, Keys]>()
+                };
+                // SAFETY: a pair's transposed values are contiguous rows, only read.
+                let values: HbmTensor<bf16, m![1], m![HeadPair, Keys]> = unsafe {
+                    transposed
+                        .view()
+                        .reshape::<m![1], m![Pairs, HeadPair, Keys]>()
+                        .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, HeadPair, Keys]>(head / 2)
+                        .alias::<m![1], m![HeadPair, Keys]>()
+                };
+                let mut weighted: HbmTensor<bf16, m![1], m![Tokens, HeadPair]> = HbmTensor::new();
+                rows::Projection::<Keys, HeadPair, Tokens, m![1], ()>::new(&values, &())
+                    .forward(&mut *device, (&weights, &mut weighted));
+                let source = weighted
                     .view()
-                    .reshape::<m![1], m![Pairs, HeadPair, Keys]>()
-                    .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, HeadPair, Keys]>(head / 2)
-                    .alias::<m![1], m![HeadPair, Keys]>()
-            };
-            let mut weighted: HbmTensor<bf16, m![1], m![Tokens, HeadPair]> = HbmTensor::new();
-            rows::Projection::<Keys, HeadPair, Tokens, m![1], ()>::new(&values, &())
-                .forward(&mut *device, (&weights, &mut weighted));
-            let source = weighted
-                .view()
-                .tile::<m![HeadPair], { Dim::SIZE }, m![Tokens, HeadPair = Dim # HeadPair]>(
-                    head % 2 * Dim::SIZE,
-                );
-            // SAFETY: the tile is every row's head features; only the axis is renamed.
-            let source = unsafe { source.reshape::<m![1], m![Tokens, Dim # HeadPair]>() };
-            let target = attended
-                .view_mut()
-                .tile::<m![Inner], { Dim::SIZE }, m![Tokens, Inner = Dim #{!} Inner]>(
-                    head * Dim::SIZE,
-                );
-            // SAFETY: the tile is every row's features of the head.
-            let target = unsafe { target.reshape::<m![1], m![Tokens, Dim #{!} Inner]>() };
-            source.to_hbm_view(&mut device.tdma, target);
+                    .tile::<m![HeadPair], { Dim::SIZE }, m![Tokens, HeadPair = Dim # HeadPair]>(
+                        head % 2 * Dim::SIZE,
+                    );
+                // SAFETY: the tile is every row's head features; only the axis is renamed.
+                let source = unsafe { source.reshape::<m![1], m![Tokens, Dim # HeadPair]>() };
+                let target = attended
+                    .view_mut()
+                    .tile::<m![Inner], { Dim::SIZE }, m![Tokens, Inner = Dim #{!} Inner]>(
+                        head * Dim::SIZE,
+                    );
+                // SAFETY: the tile is every row's features of the head.
+                let target = unsafe { target.reshape::<m![1], m![Tokens, Dim #{!} Inner]>() };
+                source.to_hbm_view(&mut device.tdma, target);
+            }
         }
         self.o.forward(device, &attended)
     }
@@ -255,7 +320,16 @@ impl<'a> Load<&'a Checkpoint> for PositionBias {
                     HostTensor::<f32, m![Heads, Tokens, Keys]>::from_vec(position_bias(&table)),
                 )
             })?;
-            Ok(Self(bias))
+            let zeros = cx.field("zeros", "", |cx| {
+                Load::load(
+                    cx,
+                    HostTensor::<bf16, m![GroupRows, GroupFeatures]>::from_vec(vec![
+                        bf16::from_f32(0.0);
+                        GroupRows::SIZE * GroupFeatures::SIZE
+                    ]),
+                )
+            })?;
+            Ok(Self(bias, zeros))
         })
     }
 }

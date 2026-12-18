@@ -6,7 +6,78 @@ use super::{
     CoefficientRows, Lines, OutputHalf, RotateTile, Rotation, Row, TileCoefficients, tiles,
 };
 use crate::Op;
+use crate::ops::attention::full::heads::tiles::{Normalize, Pass};
 use crate::tensor::live::Live;
+
+type Tile<W, H, C> = tiles::Tile<bf16, W, H, C, tiles::Rows<W, H>>;
+
+/// What a tile's landed query and key rows go through on their way to the rotation.
+pub(super) trait Before<Width: AxisName, Head: AxisName, Chips: M> {
+    /// The landed `rows` rotated by `coefficients` into `outputs`.
+    fn rotate(
+        &mut self,
+        device: &mut Device,
+        rows: (&Tile<Width, Head, Chips>, &Tile<Width, Head, Chips>),
+        coefficients: &(
+            TileCoefficients<Width, Head, Chips>,
+            TileCoefficients<Width, Head, Chips>,
+        ),
+        outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
+    );
+}
+
+/// The rows rotated as they land.
+impl<Width: AxisName, Head: AxisName, Chips: M> Before<Width, Head, Chips> for () {
+    fn rotate(
+        &mut self,
+        device: &mut Device,
+        (query, key): (&Tile<Width, Head, Chips>, &Tile<Width, Head, Chips>),
+        coefficients: &(
+            TileCoefficients<Width, Head, Chips>,
+            TileCoefficients<Width, Head, Chips>,
+        ),
+        outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
+    ) {
+        RotateTile::<Head>(core::marker::PhantomData)
+            .forward(device, (query, coefficients, &mut outputs.0));
+        RotateTile::<Head>(core::marker::PhantomData)
+            .forward(device, (key, coefficients, &mut outputs.1));
+    }
+}
+
+/// The query and key rows head-normalized in the tile, each by its own norm, then rotated: the
+/// normalized rows never leave the data memory.
+pub(super) struct Normalized<'n, Width: AxisName, Head: AxisName, Chips: M> {
+    pub(super) norms: (
+        &'n Normalize<Width, Head, Chips>,
+        &'n Normalize<Width, Head, Chips>,
+    ),
+    pub(super) scratch: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
+}
+
+impl<Width: AxisName, Head: AxisName, Chips: M> Before<Width, Head, Chips>
+    for Normalized<'_, Width, Head, Chips>
+{
+    fn rotate(
+        &mut self,
+        device: &mut Device,
+        (query, key): (&Tile<Width, Head, Chips>, &Tile<Width, Head, Chips>),
+        coefficients: &(
+            TileCoefficients<Width, Head, Chips>,
+            TileCoefficients<Width, Head, Chips>,
+        ),
+        outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
+    ) {
+        self.norms.0.apply(device, query, 0, &mut self.scratch.0);
+        self.norms.1.apply(device, key, 0, &mut self.scratch.1);
+        ().rotate(
+            device,
+            (&self.scratch.0, &self.scratch.1),
+            coefficients,
+            outputs,
+        );
+    }
+}
 
 type LandedTable<Width, Head, Chips> = DmTensor<
     bf16,
@@ -16,8 +87,16 @@ type LandedTable<Width, Head, Chips> = DmTensor<
     m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> }],
 >;
 
-pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>(
+pub(super) fn write_live<
+    Head: AxisName,
+    Width: AxisName,
+    R: AxisName,
+    Q: AxisName,
+    Chips: M,
+    B: Before<Width, Head, Chips>,
+>(
     device: &mut Device,
+    before: &mut B,
     (input, rotation): (
         Live<
             (
@@ -29,11 +108,10 @@ pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
         &Rotation<Head, Chips, R>,
     ),
     output: (
-        &mut HbmTensor<bf16, Chips, m![R, Width]>,
+        &mut HbmTensor<bf16, Chips, m![Q, Width]>,
         &mut HbmTensor<bf16, Chips, m![R, Width]>,
     ),
 ) -> Live<(), R> {
-    type Tile<W, H, C> = tiles::Tile<bf16, W, H, C, tiles::Rows<W, H>>;
     type Landing<W, H, C> = (
         (Tile<W, H, C>, Tile<W, H, C>),
         (LandedTable<W, H, C>, LandedTable<W, H, C>),
@@ -70,21 +148,18 @@ pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
             .collect::<m![{ Lines<Width, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
             .to_vrf()
     };
-    let rotate =
+    let mut rotate =
         |device: &mut Device,
          landing: &Landing<Width, Head, Chips>,
          outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>)| {
             let coefficients = (operand(device, &landing.1.0), operand(device, &landing.1.1));
-            RotateTile::<Head>(core::marker::PhantomData)
-                .forward(device, (&landing.0.0, &coefficients, &mut outputs.0));
-            RotateTile::<Head>(core::marker::PhantomData)
-                .forward(device, (&landing.0.1, &coefficients, &mut outputs.1));
+            before.rotate(device, (&landing.0.0, &landing.0.1), &coefficients, outputs);
         };
     let (rotated_query, rotated_key) = output;
     let mut store = |device: &mut Device,
                      rotated: &(Tile<Width, Head, Chips>, Tile<Width, Head, Chips>),
                      at: usize| {
-        tiles::Layout::<R, Width, Head, Chips>::store(rotated_query, device, &rotated.0, at);
+        tiles::Layout::<Q, Width, Head, Chips>::store(rotated_query, device, &rotated.0, at);
         tiles::Layout::<R, Width, Head, Chips>::store(rotated_key, device, &rotated.1, at);
     };
     let mut first: Landing<Width, Head, Chips> = (

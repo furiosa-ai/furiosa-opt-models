@@ -30,6 +30,7 @@ use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::gated;
 use crate::ops::rotary::{Rotary, Rotation};
 use crate::specialize::attention::{Flash, Strategy};
+use crate::tensor::form::grouped;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::scalar::F32;
@@ -117,13 +118,20 @@ pub type Dense<I, O, X = Hbm> =
 /// A projection from the hidden width back to it.
 pub type Square<X = Hbm> = Dense<Hidden, Projected, X>;
 
+/// BF16 coefficients K-grouped as the 256-row projection lands them, with an FP32 bias: a pass's
+/// slab arrives in long runs, which a projection over the joint rows waits for once.
+pub type GroupedDense<I, O, X = Hbm> = Affine<
+    grouped::Grouped<I, O, m![1], <X as Memory>::Tensor<bf16, m![1], grouped::Layout<I, O>>>,
+    <X as Memory>::Tensor<f32, m![1], m![O]>,
+>;
+
 /// The feed-forward branch: `net.0.proj`, tanh-approximated GELU, `net.2`.
 #[derive(DeviceSend, Load)]
 pub struct FeedForward<X: Memory = Hbm> {
     #[load(rename = "net.0.proj")]
-    pub up: Dense<Hidden, Expanded, X>,
+    pub up: GroupedDense<Hidden, Expanded, X>,
     #[load(rename = "net.2")]
-    pub down: Dense<Expanded, Hidden, X>,
+    pub down: GroupedDense<Expanded, Hidden, X>,
 }
 
 /// A query or key head norm's gain, reordered as its projection, with FLUX's epsilon.
@@ -144,7 +152,7 @@ pub struct Norm<X: Memory = Hbm>(
 /// or the added (text) ones when `ADDED`.
 #[derive(DeviceSend)]
 pub struct Stream<X: Memory = Hbm, const ADDED: bool = false> {
-    pub qkv: Dense<Hidden, Triple, X>,
+    pub qkv: GroupedDense<Hidden, Triple, X>,
     pub query_norm: Norm<X>,
     pub key_norm: Norm<X>,
 }
@@ -162,9 +170,9 @@ pub struct PairedAttention<X: Memory = Hbm> {
     #[load(rename = "")]
     pub text: Added<X>,
     #[load(rename = "to_out.0")]
-    pub image_out: Square<X>,
+    pub image_out: GroupedDense<Hidden, Projected, X>,
     #[load(rename = "to_add_out")]
-    pub text_out: Square<X>,
+    pub text_out: GroupedDense<Hidden, Projected, X>,
 }
 
 /// The modulation projection of an adaptive norm, `linear`, of the SiLU of the conditioning:
@@ -211,8 +219,8 @@ pub struct Joint<X: Memory = Hbm> {
     pub norm: Modulation<3, X>,
     #[load(rename = "attn")]
     pub attention: Projections<X>,
-    pub proj_mlp: Dense<Hidden, Expanded, X>,
-    pub proj_out: Dense<Fused, Hidden, X>,
+    pub proj_mlp: GroupedDense<Hidden, Expanded, X>,
+    pub proj_out: GroupedDense<Fused, Hidden, X>,
 }
 
 /// Epsilon of every FLUX norm, as FP32 bits.
@@ -317,6 +325,10 @@ pub type Timing<'a> = (
 pub type StepRow<'a, const N: usize> =
     HbmTensorView<'a, bf16, m![1], m![Batch = 1 # Batch, { Symbol<Chunks<N>> }, Hidden]>;
 
+/// A window of 32 rows of expanded features, half a cluster's rows a slice.
+type GeluTile<D, R> =
+    DmTensor<D, m![1], m![R % 32 / 16], m![R % 16, Expanded / 768], m![Expanded % 768]>;
+
 /// One modulation's table of every batch row: with a conditioning row per step, element `s` is
 /// step `s`'s. A step's launch takes a one-element [`Slice::pick`] of it and reads element 0.
 pub type Tables = Slice<Table>;
@@ -338,9 +350,9 @@ impl<const N: usize> Modulation<N> {
 /// `up`, the tanh-approximated GELU, then `down`.
 impl FeedForward {
     pub fn forward<R: AxisName>(&self, device: &mut Device, rows: &Rows<R>) -> Rows<R> {
-        let expanded: Rows<R, Expanded> = self.up.forward(&mut *device, rows);
+        let expanded: Rows<R, Expanded> = project_grouped(&mut *device, &self.up, rows);
         let activated = gelu(&mut *device, &expanded);
-        self.down.forward(device, &activated)
+        project_grouped(device, &self.down, &activated)
     }
 }
 
@@ -367,11 +379,37 @@ impl Paired {
         let query = joined(&mut *device, &tq, &iq);
         let key = joined(&mut *device, &tk, &ik);
         let value = joined(&mut *device, &tv, &iv);
-        let attended = attend(&mut *device, step, (&query, &key, &value));
-        let text_attended: Rows<Text> = take(&mut *device, &attended, 0);
-        let image_attended: Rows<Image> = take(&mut *device, &attended, Text::SIZE);
-        let image_branch = square(&mut *device, &a.image_out, &image_attended);
-        let text_branch = square(&mut *device, &a.text_out, &text_attended);
+        let all = Live::<(), Sequence>::all();
+        let (mut q, mut k): (Rows<Queried>, Rows<Sequence>) = (HbmTensor::new(), HbmTensor::new());
+        // Each stream's rows normalized by its own norms.
+        let text_span = (
+            all.subrange(0, Text::SIZE),
+            (&a.text.query_norm, &a.text.key_norm),
+        );
+        rotated(
+            &mut *device,
+            step,
+            (&query, &key),
+            text_span,
+            (&mut q, &mut k),
+        );
+        let image_span = (
+            all.subrange(Text::SIZE, Image::SIZE),
+            (&a.image.query_norm, &a.image.key_norm),
+        );
+        rotated(
+            &mut *device,
+            step,
+            (&query, &key),
+            image_span,
+            (&mut q, &mut k),
+        );
+        let attended = attend(&mut *device, step, (q, &k, &value));
+        // SAFETY: the attended rows are only read from here on.
+        let text_attended: Rows<Text> = unsafe { rows_at(&attended, 0) };
+        let image_attended: Rows<Image> = unsafe { rows_at(&attended, Text::SIZE) };
+        let image_branch = renamed(project_grouped(&mut *device, &a.image_out, &image_attended));
+        let text_branch = renamed(project_grouped(&mut *device, &a.text_out, &text_attended));
         let image = gated::<_, 2>(&mut *device, image_table, (image, &image_branch));
         let text = gated::<_, 2>(&mut *device, text_table, (text, &text_branch));
         let image_normed = modulate(&mut *device, step, (image_table, 3, 4), &image);
@@ -396,29 +434,16 @@ impl Joint {
         let normed = modulate(&mut *device, step, (table, 0, 1), rows);
         let a = &self.attention;
         let (query, key, value) = project(&mut *device, a, &normed);
-        let attended = attend(&mut *device, step, (&query, &key, &value));
-        let expanded: Rows<Sequence, Expanded> = self.proj_mlp.forward(&mut *device, &normed);
-        let activated = gelu(&mut *device, &expanded);
+        let (mut q, mut k): (Rows<Queried>, Rows<Sequence>) = (HbmTensor::new(), HbmTensor::new());
+        let span = (Live::all(), (&a.query_norm, &a.key_norm));
+        rotated(&mut *device, step, (&query, &key), span, (&mut q, &mut k));
+        let attended = attend(&mut *device, step, (q, &k, &value));
+        let expanded: Rows<Sequence, Expanded> =
+            project_grouped(&mut *device, &self.proj_mlp, &normed);
         let mut fused: Rows<Sequence, Fused> = HbmTensor::new();
-        {
-            let target = fused
-                .view_mut()
-                .tile::<m![Fused], { Hidden::SIZE }, m![Sequence, Fused = Hidden #{!} Fused]>(0);
-            // SAFETY: the tile is every row's first hidden-width features.
-            let target = unsafe { target.reshape::<m![1], m![Sequence, Hidden #{!} Fused]>() };
-            attended.view().to_hbm_view(&mut device.tdma, target);
-        }
-        {
-            let target = fused
-                .view_mut()
-                .tile::<m![Fused], { Expanded::SIZE }, m![Sequence, Fused = Expanded #{!} Fused]>(
-                    Hidden::SIZE,
-                );
-            // SAFETY: the tile is every row's features after its first hidden width.
-            let target = unsafe { target.reshape::<m![1], m![Sequence, Expanded #{!} Fused]>() };
-            activated.view().to_hbm_view(&mut device.tdma, target);
-        }
-        let branch = self.proj_out.forward(&mut *device, &fused);
+        attended_fused(&mut *device, &attended, &mut fused);
+        gelu_fused(&mut *device, &expanded, &mut fused);
+        let branch = project_grouped(&mut *device, &self.proj_out, &fused);
         gated::<_, 2>(device, table, (rows, &branch))
     }
 }
@@ -567,6 +592,36 @@ impl<'i> crate::Module<Embedded<'i>, (), &mut ()> for Embeddings {
         inputs: Embedded<'i>,
     ) -> Self::Output {
         Embeddings::forward(self, device, inputs)
+    }
+}
+
+/// The image rows alone, for a step whose text rows and modulations are computed ahead.
+impl<'i> crate::Module<&'i Rows<Image, Latent>, (), &mut ()> for Embeddings {
+    type Output = Rows<Image>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        latents: &'i Rows<Image, Latent>,
+    ) -> Self::Output {
+        Op::forward(&self.x_embedder, device, latents)
+    }
+}
+
+/// The text rows alone: the same at every step of a generation.
+impl<'i> crate::Module<&'i Rows<Text, Encoded>, (), &mut ()> for Embeddings {
+    type Output = Rows<Text>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        encoded: &'i Rows<Text, Encoded>,
+    ) -> Self::Output {
+        Op::forward(&self.context_embedder, device, encoded)
     }
 }
 
@@ -844,6 +899,26 @@ fn place<const N: usize, R: AxisName, W: AxisName>(
     Span::<N, N>::new().forward(device, (rows, (sequence, at)));
 }
 
+/// Rows `at..at + N` of `sequence` as rows of their own: another owner of them, no copy.
+///
+/// # Safety
+///
+/// No launch reads the rows through one owner while another launch writes them through the other.
+unsafe fn rows_at<const N: usize, R: AxisName, W: AxisName>(
+    sequence: &Rows<R, W>,
+    at: usize,
+) -> Rows<Span<N, N>, W> {
+    type S<const N: usize> = Symbol<Span<N, N>>;
+    // SAFETY: the tile's rows are the span's in order, contiguous in `sequence`.
+    unsafe {
+        sequence
+            .view()
+            .tile::<m![R], N, m![R = ({ S<N> }) # R, W]>(at)
+            .reshape::<m![1], m![{ S<N> } # R, W]>()
+            .alias::<m![1], m![{ S<N> }, W]>()
+    }
+}
+
 /// The rows `at..` of `sequence`, copied.
 fn take<const N: usize, R: AxisName, W: AxisName>(
     device: &mut Device,
@@ -853,7 +928,8 @@ fn take<const N: usize, R: AxisName, W: AxisName>(
     Span::<N, N>::new().forward(device, (sequence, at))
 }
 
-/// The query, key and value rows of one stream: projected, the query and key head-normed.
+/// The query, key and value rows of one stream, projected; [`attend`] head-norms the query and
+/// key rows as it rotates them.
 fn project<R: AxisName, const ADDED: bool>(
     device: &mut Device,
     stream: &Stream<Hbm, ADDED>,
@@ -861,15 +937,9 @@ fn project<R: AxisName, const ADDED: bool>(
 ) -> (Rows<R>, Rows<R>, Rows<R>) {
     let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
     // One pass of the three projections, each part of a row's outputs leaving for its own rows.
-    rows::Projection::<Hidden, Triple, R, m![1], _>::new(&stream.qkv.weight, &stream.qkv.bias)
-        .forward(&mut *device, (rows, &mut (&mut q, &mut k, &mut v)));
-    let all = Live::<(), R>::all();
-    let q = stream
-        .query_norm
-        .0
-        .forward(&mut *device, all.with(&q))
-        .into_value();
-    let k = stream.key_norm.0.forward(device, all.with(&k)).into_value();
+    let packed = rows::grouped::Packed(stream.qkv.weight.tensor());
+    rows::LiveProjection::<Hidden, Triple, R, m![1], _, bf16, _>::new(&packed, &stream.qkv.bias)
+        .forward(device, (rows, &mut (&mut q, &mut k, &mut v)));
     (q, k, v)
 }
 
@@ -883,6 +953,12 @@ fn reordered<T: Copy>(values: &[T], width: usize) -> Vec<T> {
         reordered[to * width..][..width].copy_from_slice(chunk);
     }
     reordered
+}
+
+/// Projected rows renamed hidden features.
+fn renamed<R: AxisName>(projected: Rows<R, Projected>) -> Rows<R> {
+    // SAFETY: the projected features are the hidden features; only the axis is renamed.
+    unsafe { projected.reshape::<m![1], m![R, Hidden]>() }
 }
 
 /// `rows` projected by `dense`, its outputs renamed hidden features.
@@ -931,32 +1007,37 @@ pub const fn split(d: usize) -> usize {
     (d % 2) * (flash::Head::SIZE / 2) + d / 2
 }
 
-/// Attention of the joint query, key and value rows: queries and keys rotated, keys and values
-/// packed head-major, every query over every key.
+/// The query and key rows of `span` head-normalized by a stream's `norms` and rotated, in one
+/// pass into `rotated`, the query rows the first of the padded query rows: each tile's coefficient rows prefetch with it, and the normalized rows
+/// stay on chip.
+fn rotated(
+    device: &mut Device,
+    step: &Operands,
+    (query, key): (&Rows<Sequence>, &Rows<Sequence>),
+    (span, (query_norm, key_norm)): (Live<(), Sequence>, (&Norm, &Norm)),
+    (rotated_query, rotated_key): (&mut Rows<Queried>, &mut Rows<Sequence>),
+) {
+    let _ = Rotary::<flash::Head, flash::Head, bf16, m![1]>::new().write_live_normalized(
+        device,
+        (span.with((query, key)), &step.rotation),
+        (&query_norm.0, &key_norm.0),
+        (rotated_query, rotated_key),
+    );
+}
+
+/// Attention of the joint query, key and value rows: the rotated queries, already the first of
+/// the padded query rows, and the rotated keys and values packed head-major, every query over
+/// every key: the padded query rows, the joint rows first.
 fn attend(
     device: &mut Device,
     step: &Operands,
-    (query, key, value): (&Rows<Sequence>, &Rows<Sequence>, &Rows<Sequence>),
-) -> Rows<Sequence> {
-    let (query, key) = Rotary::<flash::Head, flash::Head, bf16, m![1]>::new()
-        .forward(&mut *device, ((query, key), &step.rotation));
-    let plan = step.keys.read();
+    (padded, key, value): (Rows<Queried>, &Rows<Sequence>, &Rows<Sequence>),
+) -> Rows<Queried> {
     let all = Live::<(), Sequence>::all();
+    let plan = step.keys.read();
     let pack = PackKeys::<KeySpans>::default();
-    let keys: Keys<KeySpans> = pack.forward(&mut *device, (all.with(&key), &plan));
+    let keys: Keys<KeySpans> = pack.forward(&mut *device, (all.with(key), &plan));
     let values: Keys<KeySpans> = pack.forward(&mut *device, (all.with(value), &plan));
-    let mut padded: Rows<Queried> = HbmTensor::new();
-    {
-        let target = padded.view_mut().tile::<
-            m![Queried],
-            { Sequence::SIZE },
-            m![Queried = ({ Symbol<Sequence> }) #{!} Queried, Hidden],
-        >(0);
-        // SAFETY: the tile's rows are the padded rows' first rows in order.
-        let target =
-            unsafe { target.reshape::<m![1], m![{ Symbol<Sequence> } #{!} Queried, Hidden]>() };
-        query.view().to_hbm_view(&mut device.tdma, target);
-    }
     // SAFETY: a row's features are its head pairs, each two heads, in order.
     let query: flash::Queries<Queried, flash::HeadPairs<Hidden>, m![1]> =
         unsafe { padded.reshape() };
@@ -970,7 +1051,15 @@ fn attend(
         ),
     );
     // SAFETY: the inverse of the query view.
-    let attended: Rows<Queried> = unsafe { attended.reshape() };
+    unsafe { attended.reshape() }
+}
+
+/// The joint rows of attention's padded rows, written as the first hidden width of `fused`.
+fn attended_fused(
+    device: &mut Device,
+    attended: &Rows<Queried>,
+    fused: &mut Rows<Sequence, Fused>,
+) {
     let source = attended.view().tile::<
         m![Queried],
         { Sequence::SIZE },
@@ -978,9 +1067,12 @@ fn attend(
     >(0);
     // SAFETY: the tile's rows are the joint rows in order; only the row axis is renamed.
     let source = unsafe { source.reshape::<m![1], m![{ Symbol<Sequence> } # Queried, Hidden]>() };
-    let mut joint: Rows<Sequence> = HbmTensor::new();
-    source.to_hbm_view(&mut device.tdma, joint.view_mut());
-    joint
+    let target = fused
+        .view_mut()
+        .tile::<m![Fused], { Hidden::SIZE }, m![Sequence, Fused = Hidden #{!} Fused]>(0);
+    // SAFETY: the tile is every row's first hidden-width features.
+    let target = unsafe { target.reshape::<m![1], m![Sequence, Hidden #{!} Fused]>() };
+    source.to_hbm_view(&mut device.tdma, target);
 }
 
 /// `[cos | sin]` of `value` turning at `10000^(-j / 128)` for `j < 128`: diffusers' `Timesteps`
@@ -1033,8 +1125,55 @@ pub(super) fn read(
 ///   in its registers, so one pass computes the argument and a second the product; windows
 ///   alternate between two buffers so a window's transfers overlap the next one's passes.
 pub fn gelu<R: AxisName>(device: &mut Device, input: &Rows<R, Expanded>) -> Rows<R, Expanded> {
-    type Tile<D, R> =
-        DmTensor<D, m![1], m![R % 32 / 16], m![R % 16, Expanded / 768], m![Expanded % 768]>;
+    let mut output = HbmTensor::new();
+    activate(
+        device,
+        input,
+        |device: &mut Device, tile: &GeluTile<bf16, R>, at| {
+            tile.view().to_hbm_view(
+                &mut device.tdma,
+                output
+                    .view_mut()
+                    .tile::<m![R / 32], 1, m![R / 32 = 1 #{!} (R / 32), R % 32, Expanded]>(at),
+            );
+        },
+    );
+    output
+}
+
+/// The GELU of `input` written as the features of `fused` after its first hidden width.
+pub fn gelu_fused<R: AxisName>(
+    device: &mut Device,
+    input: &Rows<R, Expanded>,
+    fused: &mut Rows<R, Fused>,
+) {
+    activate(
+        device,
+        input,
+        |device: &mut Device, tile: &GeluTile<bf16, R>, at| {
+            let target = fused
+                .view_mut()
+                .tile::<m![Fused], { Expanded::SIZE }, m![R, Fused = Expanded #{!} Fused]>(
+                    Hidden::SIZE,
+                );
+            // SAFETY: the tile is every row's features after its first hidden width.
+            let target = unsafe { target.reshape::<m![1], m![R, Expanded #{!} Fused]>() };
+            let target = target
+                .tile::<m![R / 32], 1, m![R / 32 = 1 #{!} (R / 32), R % 32, Expanded #{!} Fused]>(
+                    at,
+                );
+            tile.view().to_hbm_view(&mut device.tdma, target);
+        },
+    );
+}
+
+/// The GELU of every window of `input`, each window through `store` with its index.
+fn activate<R: AxisName, S: FnMut(&mut Device, &GeluTile<bf16, R>, usize)>(
+    device: &mut Device,
+    input: &Rows<R, Expanded>,
+    mut store: S,
+) {
+    type Tile<D, R> = GeluTile<D, R>;
     type Register<R> =
         VrfTensor<f32, m![1], m![R % 32 / 16], m![R % 16, Expanded / 768], m![Expanded % 768]>;
     const K: f32 = 1.595_769;
@@ -1048,15 +1187,6 @@ pub fn gelu<R: AxisName>(device: &mut Device, input: &Rows<R, Expanded>) -> Rows
             .view()
             .tile::<m![R / 32], 1, m![R / 32 = 1 # (R / 32), R % 32, Expanded]>(at)
             .to_dm_view(&mut device.tdma, tile.view_mut());
-    };
-    let mut output = HbmTensor::new();
-    let mut store = |device: &mut Device, tile: &Tile<bf16, R>, at: usize| {
-        tile.view().to_hbm_view(
-            &mut device.tdma,
-            output
-                .view_mut()
-                .tile::<m![R / 32], 1, m![R / 32 = 1 #{!} (R / 32), R % 32, Expanded]>(at),
-        );
     };
     let apply = |device: &mut Device, rows: &Tile<bf16, R>, activated: &mut Tile<bf16, R>| {
         let x: Register<R> = device
@@ -1118,6 +1248,18 @@ pub fn gelu<R: AxisName>(device: &mut Device, input: &Rows<R, Expanded>) -> Rows
         apply(&mut *device, &first, &mut kept);
         store(&mut *device, &kept, windows - 1);
     }
+}
+
+/// `rows` projected by a K-grouped `dense`.
+fn project_grouped<I: AxisName, O: AxisName, R: AxisName>(
+    device: &mut Device,
+    dense: &GroupedDense<I, O>,
+    rows: &Rows<R, I>,
+) -> Rows<R, O> {
+    let mut output = HbmTensor::new();
+    let packed = rows::grouped::Packed(dense.weight.tensor());
+    rows::LiveProjection::<I, O, R, m![1], _, bf16, _>::new(&packed, &dense.bias)
+        .forward(device, (rows, &mut rows::grouped::Output(&mut output)));
     output
 }
 

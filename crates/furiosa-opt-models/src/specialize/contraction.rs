@@ -35,8 +35,9 @@ const SCALED: usize = 16 * 8;
 /// slab of [`tiling`] its staged copy still fits a slice's data memory.
 pub(crate) const BAND: usize = 64;
 
-/// Data memory a slice gives a row tile's weight slab, in bytes.
-pub(crate) const SLAB: usize = 301_056;
+/// Data memory a slice gives a row tile's weight slab, in bytes: twelve of its sixteen pages, so
+/// the staged rows and two results of a block still fit beside the widest listed slab.
+pub(crate) const SLAB: usize = 12 * PAGE;
 
 /// Bytes of a BF16 weight or row element, which a projection over rows stages.
 const BF16: usize = 2;
@@ -574,7 +575,8 @@ const ROW_TILES: [RowTile; 26] = [
     // FLUX.1-dev over its 4,608 joint rows, measured on RNGD against the derived tiles: the fused
     // query, key and value projection and the feed-forward up projection in one pass (1.91 ms,
     // derived 2.42 ms; 1.70 ms, derived 1.90 ms), and the feed-forward and joint output projections
-    // with more K groups (2.21 ms from 2.84 ms, 2.48 ms from 2.97 ms).
+    // in one pass of 1,536 outputs a slice, as wide as the bias offsets allow (1.70 ms from
+    // 2.35 ms, 2.12 ms from 2.56 ms with the plain weight layout).
     RowTile {
         input: 3072,
         output: 9216,
@@ -596,16 +598,16 @@ const ROW_TILES: [RowTile; 26] = [
         output: 3072,
         half: 128,
         parts: 128,
-        kept: 96,
-        passes: 2,
+        kept: 192,
+        passes: 1,
     },
     RowTile {
         input: 15360,
         output: 3072,
         half: 128,
-        parts: 256,
-        kept: 96,
-        passes: 2,
+        parts: 128,
+        kept: 192,
+        passes: 1,
     },
     RowTile {
         input: 128,

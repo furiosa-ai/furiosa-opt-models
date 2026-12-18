@@ -255,12 +255,14 @@ where
     fn forward(&self, device: &mut Device, (pass, rows, mut store): (usize, &'s S, Store)) {
         let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
         let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+        // The first block, the offsets and the slab the first contraction waits for, then the
+        // second block, which arrives while the first contracts.
         rows.to_dm(device, 0, &mut first);
+        let offsets = self.0.bias.pass(device, pass);
         let slab = self.0.weight.slab(device, pass);
         if const { <Bs<R> as M>::SIZE > 1 } {
             rows.to_dm(device, 1, &mut second);
         }
-        let offsets = self.0.bias.pass(device, pass);
         let (_, (last, block)) = tiled::trips(
             device,
             (rows, |block| block, PhantomData::<Bs<R>>),

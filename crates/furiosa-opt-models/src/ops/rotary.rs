@@ -15,7 +15,9 @@ use core::f32::consts::TAU;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
+use crate::ops::attention::full::HeadNorm;
 use crate::ops::attention::full::heads::tiles;
+use crate::ops::attention::full::heads::tiles::Normalize;
 use crate::ops::linear::Groups;
 
 use crate::ops::attention::{RowGroups, TileGroups};
@@ -1582,7 +1584,53 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             &mut HbmTensor<bf16, Chips, m![R, Width]>,
         ),
     ) -> Live<(), R> {
-        ahead::write_live(device, (input, rotation), output)
+        ahead::write_live(device, &mut (), (input, rotation), output)
+    }
+
+    /// [`Self::write_live`] of the query rows head-normalized by `query_norm` and the key rows by
+    /// `key_norm` first, as each norm computes them alone: the normalized rows stay in the data
+    /// memory between the norm and the rotation.
+    pub fn write_live_normalized<
+        Width: AxisName,
+        R: AxisName,
+        Q: AxisName,
+        Parameter,
+        Epsilon,
+        const EPSILON: usize,
+        Rotated,
+    >(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            Live<
+                (
+                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                    &HbmTensor<bf16, Chips, m![R, Width]>,
+                ),
+                R,
+            >,
+            &Rotation<Head, Chips, R>,
+        ),
+        (query_norm, key_norm): (
+            &HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
+            &HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
+        ),
+        output: (
+            &mut HbmTensor<bf16, Chips, m![Q, Width]>,
+            &mut HbmTensor<bf16, Chips, m![R, Width]>,
+        ),
+    ) -> Live<(), R>
+    where
+        Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+        Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
+    {
+        let query_norm = Normalize::<Width, Head, Chips>::stage(device, query_norm);
+        let key_norm = Normalize::<Width, Head, Chips>::stage(device, key_norm);
+        let mut before = ahead::Normalized {
+            norms: (&query_norm, &key_norm),
+            scratch: (DmTensor::new(), DmTensor::new()),
+        };
+        ahead::write_live(device, &mut before, (input, rotation), output)
     }
 }
 

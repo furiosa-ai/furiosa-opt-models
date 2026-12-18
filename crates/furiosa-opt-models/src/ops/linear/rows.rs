@@ -410,30 +410,46 @@ where
         // Two results, so that a block contracts while the block before it is stored.
         let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
         let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-        // The first rows are written ahead of the weight, which the first contraction waits for
-        // anyway.
+        // The first block, the offsets and the weight the first contraction waits for, then the
+        // second block, which arrives while the first contracts.
         rows.to_dm(device, 0, &mut first);
+        let offsets = self.0.bias.pass(device, pass);
+        let slab: Weight<I, O, R, Chips> = self.0.weight.tile::<Chunked<I, O, R>>(device, pass);
         if const { <Bs<R> as M>::SIZE > 1 } {
             rows.to_dm(device, 1, &mut second);
         }
-        let slab: Weight<I, O, R, Chips> = self.0.weight.tile::<Chunked<I, O, R>>(device, pass);
-        let offsets = self.0.bias.pass(device, pass);
-        // Block b contracts while block b + 1 fills and block b + 2 arrives.
-        for pair in 0..blocks / 2 {
-            let block = 2 * pair;
+        // Block b contracts while block b + 1 fills, block b + 2 arrives and block b - 1 is
+        // stored: a block's store is issued after the next block's contraction, so the
+        // contractions follow one another instead of each waiting for the store before it.
+        if const { <Bs<R> as M>::SIZE > 1 } {
             let register = fill(device, &first);
             Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
             let next = fill(device, &second);
-            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
-            store(device, &kept, block);
+            rows.to_dm(device, 2.min(blocks - 1), &mut first);
             Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
+            store(device, &kept, 0);
+            rows.to_dm(device, 3.min(blocks - 1), &mut second);
+        }
+        for pair in 1..blocks / 2 {
+            let block = 2 * pair;
+            let register = fill(device, &first);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+            store(device, &held, block - 1);
+            let next = fill(device, &second);
+            rows.to_dm(device, (block + 2).min(blocks - 1), &mut first);
+            Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
+            store(device, &kept, block);
             rows.to_dm(device, (block + 3).min(blocks - 1), &mut second);
-            store(device, &held, block + 1);
         }
         if const { <Bs<R> as M>::SIZE % 2 == 1 } {
             let register = fill(device, &first);
             Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
+            if const { <Bs<R> as M>::SIZE > 1 } {
+                store(device, &held, blocks - 2);
+            }
             store(device, &kept, blocks - 1);
+        } else {
+            store(device, &held, blocks - 1);
         }
     }
 }
