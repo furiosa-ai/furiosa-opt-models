@@ -289,7 +289,14 @@ class Reference:
             @override
             def forward(self, value: torch.Tensor) -> torch.Tensor:
                 blocks = value.float().reshape(-1, inputs // group, group)
-                scale = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-10) * (1.0 / 448.0)
+                # The native block kernel stores each activation scale in BF16 before
+                # quantizing its input codes and restores that same rounded scale.
+                scale = (
+                    (blocks.abs().amax(-1, keepdim=True) / 448.0)
+                    .clamp_min(1e-12)
+                    .to(torch.bfloat16)
+                    .float()
+                )
                 codes = (blocks / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
                 weights = self.get_buffer("weight").float().reshape(outputs, inputs // group, group)
                 products = torch.einsum("mgk,ogk->mgo", codes, weights)

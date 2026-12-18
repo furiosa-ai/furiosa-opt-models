@@ -48,6 +48,22 @@ def test_fp8_online_vllm_weight_multiplies_in_bf16() -> None:
     assert actual.dtype == torch.bfloat16
 
 
+def test_fp8_block_linear_quantizes_with_bf16_activation_scale() -> None:
+    """A midpoint code changes when a block's row scale is rounded before division."""
+    weight = torch.zeros((128, 256), dtype=torch.float8_e4m3fn)
+    weight[0, 1] = 1.0
+    scales = torch.ones((1, 2), dtype=torch.float32)
+    values = torch.zeros((1, 256), dtype=torch.bfloat16)
+    values[0, 0] = 1.0
+    values[0, 1] = 0.005859375
+
+    actual = Reference.fp8_block_linear(weight, scales, None)(values)
+
+    assert actual.dtype == torch.bfloat16
+    assert actual[0, 0].item() == 0.006134033203125
+    assert torch.count_nonzero(actual).item() == 1
+
+
 def test_qwen3_reference_keeps_the_gain_in_fp32() -> None:
     """The real Transformers norm's extra BF16 round is removed from the Qwen3 reference."""
     from transformers import Qwen3Config, Qwen3ForCausalLM
