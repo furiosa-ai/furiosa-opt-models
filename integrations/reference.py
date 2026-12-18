@@ -332,9 +332,7 @@ class Reference:
         maximum = wide_weight.abs().amax(dim=1, keepdim=True)
         weight_scale = maximum / limit
         inverse = torch.where(weight_scale == 0, 0.0, 1.0 / weight_scale)
-        weight_codes = (
-            (wide_weight * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
-        )
+        weight_codes = (wide_weight * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
         if round_weight_scale_to_bf16:
             weight_scale = weight_scale.to(torch.bfloat16).float()
 
@@ -348,9 +346,9 @@ class Reference:
             @override
             def forward(self, value: torch.Tensor) -> torch.Tensor:
                 wide = value.float()
-                input_scale = (
-                    wide.abs().amax(dim=-1, keepdim=True) / limit
-                ).clamp_min(1.0 / (448.0 * 512.0))
+                input_scale = (wide.abs().amax(dim=-1, keepdim=True) / limit).clamp_min(
+                    1.0 / (448.0 * 512.0)
+                )
                 input_codes = (
                     (wide / input_scale).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
                 )

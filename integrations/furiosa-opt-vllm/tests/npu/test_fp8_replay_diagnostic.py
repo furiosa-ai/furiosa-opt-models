@@ -110,9 +110,7 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     layer = visible = None
     try:
         source = engine.Checkpoint(directory)
-        decoder = engine.Decoder(
-            source, batch_invariant=fixed, quantization=quantization
-        )
+        decoder = engine.Decoder(source, batch_invariant=fixed, quantization=quantization)
         assert isinstance(decoder, engine.Decoder)
         weights = decoder.load(source, device)
         block = decoder.cache.pools[0].block
