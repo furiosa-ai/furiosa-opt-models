@@ -210,6 +210,7 @@ class Inventory:
             repo_type=repo_type,
             revision=entry["revision"],
             allow_patterns=list(patterns) if patterns is not None else None,
+            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
         )
 
     def row(self, checkpoint: str) -> Row:

@@ -82,10 +82,24 @@ class Decoder:
                 pool = model.cache.pools[group.pool]
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention group")
+        layers = group.layers
+        if not layers or layers != list(range(layers[0], layers[0] + len(layers))):
+            raise NotImplementedError(
+                "the plugin requires one contiguous full-history attention group"
+            )
         mapped = checkpoint.mapped()
         copy = mapped.read() if backup else None
         weights = model.load(mapped if copy is None else copy, device)
-        return cls(model, weights, copy, checkpoint, device, vocabulary, pool, group.layers)
+        return cls(
+            model,
+            weights,
+            copy,
+            checkpoint,
+            device,
+            vocabulary,
+            pool,
+            range(layers[0], layers[0] + len(layers)),
+        )
 
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device: the line of its

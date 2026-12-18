@@ -15,7 +15,8 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired, final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, NotRequired, final
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
@@ -24,6 +25,8 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
 from typing_extensions import TypedDict
+
+from furiosa_opt_sglang.diagnostics import TRANSFER_TRACE_ENV, TRANSFER_TRACE_REQUEST_FILE_ENV
 
 if TYPE_CHECKING:
     import torch
@@ -76,6 +79,16 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
+
+
+def transfer_trace_env(env: dict[str, str], request_file: Path) -> dict[str, str]:
+    """Enable server transfer traces only when the diagnostic workflow requests them."""
+    if os.environ.get(TRANSFER_TRACE_ENV) != "1":
+        return env
+    return env | {
+        TRANSFER_TRACE_ENV: "1",
+        TRANSFER_TRACE_REQUEST_FILE_ENV: str(request_file),
+    }
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -197,27 +210,58 @@ class Chips:
 
     def __init__(self) -> None:
         self._live: Live | None = None
+        self._diagnostic_paths: tuple[Path, ...] = ()
+
+    def failure_diagnostics(self) -> str:
+        """Return bounded tails of the current or last server's logs for a failed assertion."""
+        sections = []
+        for path in self._diagnostic_paths:
+            try:
+                with path.open("rb") as source:
+                    size = source.seek(0, os.SEEK_END)
+                    source.seek(max(0, size - 8192))
+                    tail = source.read(8192)
+            except OSError as error:
+                sections.append(f"--- {path}: unavailable ({error}) ---")
+            else:
+                sections.append(
+                    f"--- {path} (last {len(tail)} bytes) ---\n"
+                    f"{tail.decode('utf-8', errors='replace').rstrip()}"
+                )
+        return "\n".join(sections)
 
     @contextmanager
     def serve(
-        self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
+        self,
+        tmp_path_factory: pytest.TempPathFactory,
+        row: dict[str, Any],
+        *,
+        diagnostic_paths: Sequence[Path] = (),
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
         cwd = tmp_path_factory.mktemp("sglang")
         log = cwd / "server.log"
+        self._diagnostic_paths = (log, *diagnostic_paths)
         process, url, stack = self.start(row, cwd, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
         ) -> HTTPResponse:
-            return urlopen(
-                Request(
-                    url + path,
-                    data=json.dumps(body).encode() if body is not None else None,
-                    headers={"Content-Type": "application/json"},
-                ),
-                timeout=timeout,
-            )
+            try:
+                return urlopen(
+                    Request(
+                        url + path,
+                        data=json.dumps(body).encode() if body is not None else None,
+                        headers={"Content-Type": "application/json"},
+                    ),
+                    timeout=timeout,
+                )
+            except HTTPError:
+                raise
+            except OSError as error:
+                raise AssertionError(
+                    f"SGLang request {path!r} failed: {error}\n{self.failure_diagnostics()}"
+                ) from error
 
         self._live = Live(process, send, stack)
         try:
@@ -290,6 +334,11 @@ class Chips:
             port = get_free_port()
             with ExitStack() as io:
                 output = io.enter_context(log.open("w")) if log is not None else None
+                process_env = os.environ | row.get("env", {})
+                # The diagnostic workflow enables tracing globally, but only target servers opt in.
+                if TRANSFER_TRACE_ENV not in row.get("env", {}):
+                    process_env.pop(TRANSFER_TRACE_ENV, None)
+                    process_env.pop(TRANSFER_TRACE_REQUEST_FILE_ENV, None)
                 process = subprocess.Popen(
                     [
                         sys.executable,
@@ -328,7 +377,7 @@ class Chips:
                     stdout=output,
                     stderr=subprocess.STDOUT if output is not None else None,
                     cwd=cwd,
-                    env=device.env(os.environ | row.get("env", {})),
+                    env=device.env(process_env),
                 )
         except BaseException:
             stack.close()
@@ -761,10 +810,11 @@ class Generated(TypedDict):
 
 @with_config(ConfigDict(extra="forbid"))
 class Allocation(TypedDict):
-    """A host-pool allocation, as the watcher logs it: its pages that held a copy, and those whose
-    copy still ran."""
+    """A host-page reuse wait, recorded before and after its pending copies settle."""
 
+    phase: Literal["waiting", "finished", "failed"]
     reused: int
+    pending: int
     running: int
 
 
@@ -799,12 +849,58 @@ def ask(checkpoint: str, people: tuple[tuple[str, str, str], ...]) -> list[int]:
 
 
 def generate(
-    send: Callable[[str, dict[str, object]], HTTPResponse], prompt: list[int], tokens: int = 32
+    send: Callable[[str, dict[str, object]], HTTPResponse],
+    prompt: list[int],
+    tokens: int = 32,
+    *,
+    trace_label: str | None = None,
+    trace_file: Path | None = None,
 ) -> Generated:
     """The server's greedy answer to `prompt`, `tokens` long."""
     params = {"temperature": 0, "max_new_tokens": tokens, "ignore_eos": True}
-    with send("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
-        return GENERATED.validate_json(response.read())
+    tracing = os.environ.get(TRANSFER_TRACE_ENV) == "1"
+    if tracing:
+        if trace_file is not None and trace_label is not None:
+            trace_file.write_text(trace_label)
+        print(
+            f"HICACHE_REQUEST phase=start label={trace_label or 'unlabeled'} "
+            f"pid={os.getpid()} prompt_tokens={len(prompt)} max_new_tokens={tokens} "
+            f"monotonic={time.monotonic():.6f}",
+            flush=True,
+        )
+    try:
+        with send("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
+            result = GENERATED.validate_json(response.read())
+    except BaseException as error:
+        if tracing:
+            print(
+                f"HICACHE_REQUEST phase=error label={trace_label or 'unlabeled'} "
+                f"pid={os.getpid()} error_type={type(error).__name__} "
+                f"error={str(error).splitlines()[0]!r} monotonic={time.monotonic():.6f}",
+                flush=True,
+            )
+        raise
+    if tracing:
+        print(
+            f"HICACHE_REQUEST phase=complete label={trace_label or 'unlabeled'} "
+            f"pid={os.getpid()} monotonic={time.monotonic():.6f}",
+            flush=True,
+        )
+    return result
+
+
+def watcher_plugin(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Install the server-side watcher used to diagnose host-page reuse failures."""
+    plugin = tmp_path_factory.mktemp("watcher")
+    (plugin / "watcher.py").symlink_to(Path(__file__).with_name("watcher.py"))
+    (plugin / "watcher-0.dist-info").mkdir()
+    _ = (plugin / "watcher-0.dist-info/METADATA").write_text(
+        "Metadata-Version: 2.1\nName: watcher\nVersion: 0\n"
+    )
+    _ = (plugin / "watcher-0.dist-info/entry_points.txt").write_text(
+        "[sglang.srt.plugins]\nwatcher = watcher:register\n"
+    )
+    return plugin
 
 
 @pytest.mark.feature("KV cache offloading")
@@ -820,14 +916,40 @@ def test_reloads_evicted_prefix(
     with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as server:
         _ = generate(server, first)
         resident = generate(server, first)
-    assert resident["meta_info"]["cached_tokens"] == cached
-    with chips.serve(tmp_path_factory, DEFAULT | {"flags": [*flags, *HIERARCHICAL]}) as server:
-        _ = generate(server, first)
-        for prompt in others:
-            _ = generate(server, prompt)
-        reloaded = generate(server, first)
-    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": cached}
-    assert reloaded["output_ids"] == resident["output_ids"]
+        assert resident["meta_info"]["cached_tokens"] == cached, chips.failure_diagnostics()
+    plugin = watcher_plugin(tmp_path_factory)
+    allocation_log = plugin / "allocations.jsonl"
+    request_trace_file = plugin / "current-request.txt"
+    path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
+    hierarchical = DEFAULT | {
+        "flags": [*flags, *HIERARCHICAL],
+        "env": transfer_trace_env({"PYTHONPATH": path}, request_trace_file),
+    }
+    with chips.serve(tmp_path_factory, hierarchical, diagnostic_paths=(allocation_log,)) as server:
+        _ = generate(
+            server,
+            first,
+            trace_label="evicted-prefix:first",
+            trace_file=request_trace_file,
+        )
+        for index, prompt in enumerate(others):
+            _ = generate(
+                server,
+                prompt,
+                trace_label=f"evicted-prefix:write-back-{index}",
+                trace_file=request_trace_file,
+            )
+        reloaded = generate(
+            server,
+            first,
+            trace_label="evicted-prefix:reload",
+            trace_file=request_trace_file,
+        )
+        assert reloaded["meta_info"].get("cached_tokens_details") == {
+            "device": 0,
+            "host": cached,
+        }, chips.failure_diagnostics()
+        assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
 
 
 # A host tier smaller than the device pool, which SGLang fills only with the prompts it evicts.
@@ -844,7 +966,7 @@ WRITE_BACK: Final = (
 def test_reloads_reallocated_host_pages(
     chips: Chips, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
-    """Reallocated host pages reload the new prompt, whether prior copies finished or not."""
+    """Reused host pages reload the latest prompt correctly."""
     model: str = DEFAULT["id"]
     reloaded_prompt = ask(model, NOTES[0])
     assert 4 * PAGE < len(reloaded_prompt) < 5 * PAGE
@@ -854,29 +976,46 @@ def test_reloads_reallocated_host_pages(
     with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as server:
         _ = generate(server, prefix, tokens=1)
         resident = generate(server, reloaded_prompt)
-    assert resident["meta_info"]["cached_tokens"] == 4 * PAGE
+        assert resident["meta_info"]["cached_tokens"] == 4 * PAGE, chips.failure_diagnostics()
     # SGLang loads the watcher in each server process as the plugin of a distribution here.
-    plugin = tmp_path_factory.mktemp("watcher")
-    (plugin / "watcher.py").symlink_to(Path(__file__).with_name("watcher.py"))
-    (plugin / "watcher-0.dist-info").mkdir()
-    _ = (plugin / "watcher-0.dist-info/METADATA").write_text(
-        "Metadata-Version: 2.1\nName: watcher\nVersion: 0\n"
-    )
-    _ = (plugin / "watcher-0.dist-info/entry_points.txt").write_text(
-        "[sglang.srt.plugins]\nwatcher = watcher:register\n"
-    )
+    plugin = watcher_plugin(tmp_path_factory)
+    request_trace_file = plugin / "current-request.txt"
     path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
-    hierarchical = DEFAULT | {"flags": [*flags, *WRITE_BACK], "env": {"PYTHONPATH": path}}
-    with chips.serve(tmp_path_factory, hierarchical) as server:
+    hierarchical = DEFAULT | {
+        "flags": [*flags, *WRITE_BACK],
+        "env": transfer_trace_env({"PYTHONPATH": path}, request_trace_file),
+    }
+    allocation_log = plugin / "allocations.jsonl"
+    with chips.serve(tmp_path_factory, hierarchical, diagnostic_paths=(allocation_log,)) as server:
         # The last prompt evicts both others: SGLang frees a page beyond a prefill's own pages.
-        for prompt in (ask(model, NOTES[1])[: 2 * PAGE], prefix, ask(model, NOTES[2])[: 4 * PAGE]):
-            _ = generate(server, prompt, tokens=1)
-        reloaded = generate(server, reloaded_prompt)
-    log = (plugin / "allocations.jsonl").read_text().splitlines()
-    allocations = [ALLOCATION.validate_json(line) for line in log]
-    assert any(allocation["reused"] for allocation in allocations), allocations
-    assert reloaded["meta_info"].get("cached_tokens_details") == {"device": 0, "host": 4 * PAGE}
-    assert reloaded["output_ids"] == resident["output_ids"]
+        prompts = (ask(model, NOTES[1])[: 2 * PAGE], prefix, ask(model, NOTES[2])[: 4 * PAGE])
+        for index, prompt in enumerate(prompts):
+            _ = generate(
+                server,
+                prompt,
+                tokens=1,
+                trace_label=f"reallocated-pages:write-back-{index}",
+                trace_file=request_trace_file,
+            )
+        reloaded = generate(
+            server,
+            reloaded_prompt,
+            trace_label="reallocated-pages:reload",
+            trace_file=request_trace_file,
+        )
+        log = allocation_log.read_text().splitlines()
+        allocations = [ALLOCATION.validate_json(line) for line in log]
+        assert any(
+            allocation["phase"] == "finished"
+            and allocation["reused"] > 0
+            and allocation["running"] == 0
+            for allocation in allocations
+        ), chips.failure_diagnostics()
+        assert reloaded["meta_info"].get("cached_tokens_details") == {
+            "device": 0,
+            "host": 4 * PAGE,
+        }, chips.failure_diagnostics()
+        assert reloaded["output_ids"] == resident["output_ids"], chips.failure_diagnostics()
 
 
 # SGLang accepts input embeddings only with the radix cache off.

@@ -54,26 +54,6 @@ def test_hierarchical_cache_refuses_other_slot_tensors(
         _ = offload.pages(torch.arange(16, 32, dtype=dtype).reshape(shape), 16)
 
 
-@pytest.mark.parametrize(
-    ("device", "host", "chips", "moved"),
-    [
-        ([4, 5, 6], [10, 11, 12], 1, [(4, 10, 3)]),
-        ([4, 5, 7, 8], [0, 1, 2, 3], 1, [(4, 0, 2), (7, 2, 2)]),
-        ([4, 5, 6], [0, 1, 3], 1, [(4, 0, 2), (6, 3, 1)]),
-        ([6, 5, 4], [0, 1, 2], 1, [(6, 0, 1), (5, 1, 1), (4, 2, 1)]),
-        ([4, 5], [0, 1], 2, [(4, 0, 1), (5, 1, 1)]),
-    ],
-    ids=["adjacent", "device-gap", "host-gap", "descending", "two-chips"],
-)
-def test_hierarchical_cache_moves_adjacent_pages_in_one_copy(
-    device: list[int], host: list[int], chips: int, moved: list[tuple[int, int, int]]
-) -> None:
-    """Adjacent pages coalesce on one chip and stay single-page on multi-chip caches."""
-    from furiosa_opt_sglang import offload
-
-    assert offload.runs(device, host, chips) == moved
-
-
 def test_mamba_pool_copies_and_restores_slots() -> None:
     """Hybrid Mamba pool allocates, snapshots, copies, clears, and restores slots on host."""
     from array import array

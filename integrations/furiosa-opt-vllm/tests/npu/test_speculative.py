@@ -12,6 +12,7 @@ from vllm.sampling_params import RequestOutputKind
 from vllm.v1.metrics.reader import Counter
 
 if TYPE_CHECKING:
+    from conftest import Options, Row
     from transformers import PreTrainedTokenizerBase
 
 TASK = "text"

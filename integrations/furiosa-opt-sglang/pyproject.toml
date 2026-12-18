@@ -19,7 +19,12 @@ dependencies = [
 
 [project.optional-dependencies]
 # pytest 9.2 reads Node._id instead of _nodeid, breaking pytest-xdist 3.8 loadgroup grouping.
-test = ["pytest>=8,<9.2", "pytest-timeout>=2", "pytest-xdist>=3"]
+test = [
+    "mooncake-transfer-engine-non-cuda>=0.3.12,<0.4.0",
+    "pytest>=8,<9.2",
+    "pytest-timeout>=2",
+    "pytest-xdist>=3",
+]
 diffusion = [
     "addict==2.4.0",
     "cache-dit==1.5.1",
@@ -28,6 +33,7 @@ diffusion = [
     "imageio-ffmpeg==0.5.1",
     "omegaconf==2.4.0",
 ]
+mooncake = ["mooncake-transfer-engine-non-cuda>=0.3.12,<0.4.0"]
 
 # --8<-- [start:entry-points]
 [project.entry-points."sglang.srt.platforms"]

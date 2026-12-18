@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self, cast, final
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Self, cast, final
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -14,11 +16,14 @@ from typing_extensions import override
 
 import furiosa_opt_engine as engine
 from furiosa_opt_sglang.decoder import RELEASED
+from furiosa_opt_sglang.diagnostics import trace_transfer
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
 
     from furiosa_opt_sglang.decoder import Decoder
+
+HICACHE_LOAD_WAIT_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +71,8 @@ class Cache(KVCache):
             end_layer=layers.stop - 1,
         )
         self.pages = pages
+        self._hicache_load_lock = Lock()
+        self._latest_hicache_load_operation: Any | None = None
         # The token pool's pages, rounded up, and its dummy page; None while released.
         self.storage: engine.decoder.Cache | None = engine.decoder.Cache(
             spec, device, (size + 2 * block - 1) // block
@@ -128,6 +135,97 @@ class Cache(KVCache):
         snapshot = self.get_cpu_copy(src_loc)
         self.load_cpu_copy(snapshot, tgt_loc)
 
+    def register_hicache_load_operation(self, operation: Any) -> None:
+        """Keep the newest FIFO H2D operation as the cache's completion fence."""
+        with self._hicache_load_lock:
+            self._latest_hicache_load_operation = operation
+
+    def wait_for_hicache_load(self, consumer_index: int) -> None:
+        """Wait before the engine reads pages loaded asynchronously from HiCache.
+
+        The ordinary SGLang attention path waits in ``KVCache.get_key_buffer`` and
+        ``get_value_buffer``. Furiosa executes the decoder directly over ``storage``
+        and does not call those tensor accessors. SGLang's native event query treats
+        an unrecorded event as ready, so wait on the submitted transfer operation,
+        whose completion includes host-side DMA settlement and event recording. The
+        newest operation also fences earlier loads because one FIFO lane submits them.
+        """
+        requested_consumer_index = consumer_index
+        with self._hicache_load_lock:
+            operation = self._latest_hicache_load_operation
+        counter = getattr(self, "layer_transfer_counter", None)
+        counter_consumer_index = getattr(counter, "consumer_index", None)
+        producer_index = getattr(counter, "producer_index", None)
+        if operation is None and consumer_index < 0:
+            trace_transfer(
+                "hicache.load.wait.skip",
+                consumer_index=requested_consumer_index,
+                counter_consumer_index=counter_consumer_index,
+                producer_index=producer_index,
+                reason="no_pending_transfer",
+            )
+            return
+        if operation is None:
+            trace_transfer(
+                "hicache.load.wait.missing_operation",
+                consumer_index=requested_consumer_index,
+                counter_consumer_index=counter_consumer_index,
+                producer_index=producer_index,
+            )
+            raise RuntimeError(
+                "SGLang scheduled a HiCache load without a registered Furiosa transfer operation "
+                f"(consumer index {requested_consumer_index})"
+            )
+        started = time.monotonic()
+        deadline = started + HICACHE_LOAD_WAIT_TIMEOUT_SECONDS
+        while not operation.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                trace_transfer(
+                    "hicache.load.wait.timeout",
+                    requested_consumer_index=requested_consumer_index,
+                    counter_consumer_index=counter_consumer_index,
+                    operation=getattr(operation, "operation_id", None),
+                    wait_seconds=time.monotonic() - started,
+                )
+                raise TimeoutError(
+                    "HiCache load operation did not complete within "
+                    f"{HICACHE_LOAD_WAIT_TIMEOUT_SECONDS:g} seconds "
+                    f"(consumer index {consumer_index})"
+                )
+            time.sleep(min(0.001, remaining))
+        operation.synchronize()
+        # The transfer worker records this event before marking the operation
+        # done. Only then is query safe: an unrecorded native event reports ready.
+        finish_event = operation.finish_event
+        while not finish_event.query():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                trace_transfer(
+                    "hicache.load.wait.timeout",
+                    requested_consumer_index=requested_consumer_index,
+                    counter_consumer_index=counter_consumer_index,
+                    operation=getattr(operation, "operation_id", None),
+                    event_id=id(finish_event),
+                    wait_seconds=time.monotonic() - started,
+                )
+                raise TimeoutError(
+                    "HiCache load finish event did not become ready within "
+                    f"{HICACHE_LOAD_WAIT_TIMEOUT_SECONDS:g} seconds "
+                    f"(consumer index {requested_consumer_index})"
+                )
+            time.sleep(min(0.001, remaining))
+        finish_event.synchronize()
+        trace_transfer(
+            "hicache.load.wait.complete",
+            requested_consumer_index=requested_consumer_index,
+            counter_consumer_index=counter_consumer_index,
+            operation=getattr(operation, "operation_id", None),
+            operation_id=id(operation),
+            event_id=id(finish_event),
+            wait_seconds=time.monotonic() - started,
+        )
+
 
 @final
 class Allocator(PagedTokenToKVPoolAllocator):
@@ -178,7 +276,8 @@ def copy(
     pages, page, dtype = cache.pages, cache.page_size, cache.dtype
     shape = (2, pages.heads, pages.width)
     if indices.numel() == 0:
-        return torch.empty((0, *shape), dtype=dtype)
+        # Match torch.frombuffer's CPU output even if PyTorch's default device changed.
+        return torch.empty((0, *shape), dtype=dtype, device="cpu")
     # PyTorch's overloads leave the inverse-index form of unique untyped.
     unique = cast("Callable[..., tuple[torch.Tensor, torch.Tensor]]", torch.unique)
     blocks, inverse = unique(indices // page, sorted=True, return_inverse=True)

@@ -2,7 +2,8 @@
 //!
 //! A framework copies inputs to the device before a call and reads results back after it. A
 //! `HostBuffer` holds host bytes and an `HbmBuffer` device bytes; `to_hbm` and `to_host` copy
-//! between them and return the copy as a `Transfer` once it is submitted. A `HostTensor` or
+//! between them and return the copy as a `Transfer` once it is submitted. For a buffer from
+//! `HostBufferPool`, call `access()` before using its buffer protocol. A `HostTensor` or
 //! `HbmTensor` gives such bytes a shape and a dtype. For example,
 //! `HostTensor.from_dlpack(rows).to_hbm(device)` copies a PyTorch tensor to `device`. Device
 //! memory belongs to one `Device`, which stays open while any buffer on it lives.
@@ -32,7 +33,8 @@ use std::env::{self, VarError};
 use std::ffi::{c_int, c_void};
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::task::{Poll, Waker};
 use std::{io, slice};
 
@@ -270,34 +272,248 @@ impl HbmBuffer {
     ///     RuntimeError: The transfer, or a call that writes the bytes, failed before this
     ///         returns; the `Transfer` raises a later failure.
     fn to_host(&self, py: Python<'_>, host: &HostBuffer) -> PyResult<Transfer> {
+        let access = host.access_for_dma(py)?;
         let source = self.inner.alias(..).map_err(Error::from)?;
         Transfer::new(
             py,
             Context::transfer(&self.context, py, async move |device| {
                 let mut memory = host.memory.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok::<Running, _>(Box::pin(
+                let copy = Box::pin(
                     source
                         .to_host(&mut device.pdma)
                         .output(memory.slice_mut(host.bytes.clone())?)
                         .submit(),
-                ))
+                );
+                Ok::<Running, _>(retain_access(copy, access))
             })?,
         )
     }
 }
 
-/// Host memory that copies read and write, page-locked where the system provides it; a `slice`
-/// shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-/// NumPy and PyTorch read and change its bytes in place once a copy's `Transfer` is done.
-///
-/// Exporting waits for the copies already submitted on the bytes, and only for those. A later
-/// copy through any view of the same bytes reads or writes them while the export is held, so wait
-/// for that copy's `Transfer` before using the export.
+/// Python binding for a runtime host allocation or a byte-range view into one. Call `access()` on
+/// a buffer from `HostBufferPool` before using its buffer protocol. Release that view before
+/// submitting a direct transfer from the buffer; queued copier transfers wait for the view. Wait
+/// for the corresponding `Transfer` or `Copy` before reusing bytes.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
+#[derive(Clone)]
 pub(super) struct HostBuffer {
-    memory: Arc<Mutex<prelude::HostBuffer>>,
-    bytes: Range<usize>,
+    /// Shared runtime allocation. `Arc` shares it across page views and queued DMA; `Mutex`
+    /// protects mutable runtime slicing during access and DMA submission, not DMA completion.
+    pub(super) memory: Arc<Mutex<prelude::HostBuffer>>,
+    /// This wrapper's logical byte range within `memory`.
+    pub(super) bytes: Range<usize>,
+    /// Per-view exclusion between CPU access and DMA; clones of this view share the gate.
+    access: Option<Arc<BufferAccess>>,
+    /// Keeps an acquired Python buffer view active for its full exported lifetime.
+    guard: Option<Arc<AccessGuard>>,
+}
+
+#[derive(Default)]
+struct BufferAccessState {
+    dma: bool,
+    active_accesses: usize,
+    waiting_dma: usize,
+    waiting_accesses: usize,
+}
+
+/// Coordinates CPU access and DMA for one logical host buffer, not its whole allocation.
+pub(super) struct BufferAccess {
+    state: Mutex<BufferAccessState>,
+    changed: Condvar,
+    buffer_index: Option<usize>,
+}
+
+/// Holds a pool-backed buffer for CPU or file access.
+pub(super) struct AccessGuard {
+    access: Arc<BufferAccess>,
+    guard_id: u64,
+}
+
+/// Holds a pool-backed buffer for the duration of DMA.
+pub(super) struct DmaGuard {
+    access: Arc<BufferAccess>,
+    guard_id: u64,
+    copy_id: Option<usize>,
+}
+
+pub(crate) const TRANSFER_TRACE_ENV: &str = "FURIOSA_SGLANG_TRANSFER_TRACE";
+static NEXT_BUFFER_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Default for BufferAccess {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(BufferAccessState::default()),
+            changed: Condvar::new(),
+            buffer_index: None,
+        }
+    }
+}
+
+impl BufferAccess {
+    pub(super) fn for_pool_buffer(buffer_index: usize) -> Self {
+        Self {
+            buffer_index: Some(buffer_index),
+            ..Self::default()
+        }
+    }
+
+    fn trace_state(
+        &self,
+        event: &str,
+        state: &BufferAccessState,
+        guard_id: Option<u64>,
+        copy_id: Option<usize>,
+    ) {
+        if !env::var(TRANSFER_TRACE_ENV).is_ok_and(|value| value == "1") {
+            return;
+        }
+        let buffer_index = self
+            .buffer_index
+            .map_or_else(|| "null".to_owned(), |index| index.to_string());
+        let guard_id = guard_id.map_or_else(|| "null".to_owned(), |id| id.to_string());
+        let copy_id = copy_id.map_or_else(|| "null".to_owned(), |id| id.to_string());
+        let buffer_access_id = self as *const Self as usize;
+        let mut timestamp = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let monotonic_ns =
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut timestamp) } == 0 {
+                ((timestamp.tv_sec as u128) * 1_000_000_000 + timestamp.tv_nsec as u128)
+                    .min(u64::MAX as u128) as u64
+            } else {
+                0
+            };
+        eprintln!(
+            "HICACHE_BUFFER_ACCESS {{\"event\":\"{event}\",\"buffer_access_id\":{buffer_access_id},\"buffer_index\":{buffer_index},\"guard_id\":{guard_id},\"copy_id\":{copy_id},\"dma\":{},\"active_accesses\":{},\"waiting_dma\":{},\"waiting_accesses\":{},\"monotonic_ns\":{monotonic_ns}}}",
+            state.dma, state.active_accesses, state.waiting_dma, state.waiting_accesses,
+        );
+    }
+
+    pub(super) fn acquire_access(self: &Arc<Self>) -> io::Result<Arc<AccessGuard>> {
+        let guard_id = NEXT_BUFFER_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        self.trace_state("access.acquire.begin", &state, Some(guard_id), None);
+        if state.dma || state.waiting_dma != 0 {
+            state.waiting_accesses = state
+                .waiting_accesses
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("too many pending host-buffer accesses"))?;
+            self.trace_state("access.wait.begin", &state, Some(guard_id), None);
+            while state.dma || state.waiting_dma != 0 {
+                state = match self.changed.wait(state) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        let mut state = error.into_inner();
+                        state.waiting_accesses -= 1;
+                        return Err(io::Error::other("host-buffer access state is poisoned"));
+                    }
+                };
+                self.trace_state("access.wait.wake", &state, Some(guard_id), None);
+            }
+            state.waiting_accesses -= 1;
+            self.trace_state("access.wait.end", &state, Some(guard_id), None);
+        }
+        state.active_accesses = state
+            .active_accesses
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("too many active host-buffer accesses"))?;
+        self.trace_state("access.acquired", &state, Some(guard_id), None);
+        Ok(Arc::new(AccessGuard {
+            access: Arc::clone(self),
+            guard_id,
+        }))
+    }
+
+    pub(super) fn acquire_dma(self: &Arc<Self>, copy_id: Option<usize>) -> io::Result<DmaGuard> {
+        self.acquire_dma_inner(false, copy_id)
+    }
+
+    fn acquire_dma_for_submit(self: &Arc<Self>) -> io::Result<DmaGuard> {
+        self.acquire_dma_inner(true, None)
+    }
+
+    fn acquire_dma_inner(
+        self: &Arc<Self>,
+        reject_access: bool,
+        copy_id: Option<usize>,
+    ) -> io::Result<DmaGuard> {
+        let guard_id = NEXT_BUFFER_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.trace_state("dma.acquire.begin", &state, Some(guard_id), copy_id);
+        if reject_access && state.active_accesses != 0 {
+            self.trace_state("dma.acquire.rejected", &state, Some(guard_id), copy_id);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "release the host-buffer access view before submitting a direct transfer",
+            ));
+        }
+        if state.dma || state.active_accesses != 0 {
+            state.waiting_dma = state
+                .waiting_dma
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("too many pending host-buffer transfers"))?;
+            self.trace_state("dma.wait.begin", &state, Some(guard_id), copy_id);
+            while state.dma || state.active_accesses != 0 {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.trace_state("dma.wait.wake", &state, Some(guard_id), copy_id);
+            }
+            state.waiting_dma -= 1;
+            self.trace_state("dma.wait.end", &state, Some(guard_id), copy_id);
+        }
+        state.dma = true;
+        self.trace_state("dma.acquired", &state, Some(guard_id), copy_id);
+        Ok(DmaGuard {
+            access: Arc::clone(self),
+            guard_id,
+            copy_id,
+        })
+    }
+
+    fn release_dma(&self, guard_id: u64, copy_id: Option<usize>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.trace_state("dma.release.begin", &state, Some(guard_id), copy_id);
+        debug_assert!(state.dma);
+        state.dma = false;
+        if state.waiting_dma != 0 || state.waiting_accesses != 0 {
+            self.changed.notify_all();
+        }
+        self.trace_state("dma.released", &state, Some(guard_id), copy_id);
+    }
+}
+
+impl Drop for AccessGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .access
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.access
+            .trace_state("access.release.begin", &state, Some(self.guard_id), None);
+        debug_assert!(state.active_accesses > 0);
+        if state.active_accesses > 0 {
+            state.active_accesses -= 1;
+        }
+        if state.active_accesses == 0 && state.waiting_dma != 0 {
+            self.access.changed.notify_all();
+        }
+        self.access
+            .trace_state("access.released", &state, Some(self.guard_id), None);
+    }
+}
+
+impl Drop for DmaGuard {
+    fn drop(&mut self) {
+        self.access.release_dma(self.guard_id, self.copy_id);
+    }
 }
 
 /// All of `memory`.
@@ -306,7 +522,57 @@ impl From<prelude::HostBuffer> for HostBuffer {
         Self {
             bytes: 0..memory.len(),
             memory: Arc::new(Mutex::new(memory)),
+            access: None,
+            guard: None,
         }
+    }
+}
+
+impl HostBuffer {
+    pub(super) fn from_shared(
+        memory: Arc<Mutex<prelude::HostBuffer>>,
+        bytes: Range<usize>,
+        access: Option<Arc<BufferAccess>>,
+    ) -> Self {
+        Self {
+            memory,
+            bytes,
+            access,
+            guard: None,
+        }
+    }
+
+    fn access_for_dma(&self, py: Python<'_>) -> PyResult<Option<DmaGuard>> {
+        if self.guard.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot submit DMA using an accessed host-buffer view",
+            ));
+        }
+        let access = self.access.clone();
+        match py.detach(|| {
+            access
+                .as_ref()
+                .map(|access| Arc::clone(access).acquire_dma_for_submit())
+                .transpose()
+        }) {
+            Ok(access) => Ok(access),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                Err(PyValueError::new_err(error.to_string()))
+            }
+            Err(error) => Err(Error::from(error).into()),
+        }
+    }
+
+    pub(super) fn acquire_dma(&self, copy_id: Option<usize>) -> io::Result<Option<DmaGuard>> {
+        if self.guard.is_some() {
+            return Err(io::Error::other(
+                "cannot submit DMA using an accessed host-buffer view",
+            ));
+        }
+        self.access
+            .as_ref()
+            .map(|access| Arc::clone(access).acquire_dma(copy_id))
+            .transpose()
     }
 }
 
@@ -361,6 +627,43 @@ impl HostBuffer {
         Ok(Self {
             memory: Arc::clone(&self.memory),
             bytes: self.bytes.start + offset..self.bytes.start + end,
+            access: self.access.clone(),
+            guard: self.guard.clone(),
+        })
+    }
+
+    /// Return a writable view held against cache DMA until this view and its derived views end.
+    #[gen_stub(override_return_type(type_repr = "builtins.memoryview", imports = ("builtins",)))]
+    fn access<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyMemoryView>> {
+        let guard = match (&self.guard, &self.access) {
+            (Some(guard), _) => Some(Arc::clone(guard)),
+            (None, Some(access)) => {
+                let access = Arc::clone(access);
+                Some(
+                    py.detach(move || access.acquire_access())
+                        .map_err(Error::from)?,
+                )
+            }
+            (None, None) => None,
+        };
+        let host = Py::new(
+            py,
+            Self {
+                memory: Arc::clone(&self.memory),
+                bytes: self.bytes.clone(),
+                access: self.access.clone(),
+                guard,
+            },
+        )?;
+        PyMemoryView::from(host.bind(py).as_any())
+    }
+
+    #[gen_stub(skip)]
+    fn _trace_access_id(&self) -> Option<u64> {
+        self.guard.as_ref().and_then(|guard| {
+            env::var(TRANSFER_TRACE_ENV)
+                .is_ok_and(|value| value == "1")
+                .then_some(guard.guard_id)
         })
     }
 
@@ -372,18 +675,20 @@ impl HostBuffer {
     ///     RuntimeError: The transfer failed before this returns; the `Transfer` raises a later
     ///         failure.
     fn to_hbm(&self, py: Python<'_>, buffer: &HbmBuffer) -> PyResult<Transfer> {
+        let access = self.access_for_dma(py)?;
         let mut target = buffer.inner.alias(..).map_err(Error::from)?;
         Transfer::new(
             py,
             Context::transfer(&buffer.context, py, async move |device| {
                 let memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok::<Running, _>(Box::pin(
+                let copy = Box::pin(
                     memory
                         .slice(self.bytes.clone())?
                         .to_hbm(&mut device.pdma)
                         .output(&mut target)
                         .submit(),
-                ))
+                );
+                Ok::<Running, _>(retain_access(copy, access))
             })?,
         )
     }
@@ -400,6 +705,11 @@ impl HostBuffer {
     ) -> PyResult<()> {
         let (buf, len) = {
             let host = slf.get();
+            if host.access.is_some() && host.guard.is_none() {
+                return Err(PyValueError::new_err(
+                    "use access() before reading or writing a pooled host buffer",
+                ));
+            }
             let mut memory = host.memory.lock().unwrap_or_else(PoisonError::into_inner);
             let mut bytes = memory
                 .slice_mut(host.bytes.clone())
@@ -417,6 +727,14 @@ impl HostBuffer {
             _ => Err(PyErr::fetch(slf.py())),
         }
     }
+}
+
+fn retain_access(copy: Running, access: Option<DmaGuard>) -> Running {
+    Box::pin(async move {
+        let result = copy.await;
+        drop(access);
+        result
+    })
 }
 
 /// A submitted copy between a `HostBuffer` and an `HbmBuffer`. It runs to its end whether or not
@@ -1077,6 +1395,120 @@ pub(crate) mod tests {
     use pyo3::exceptions::PyRuntimeError;
     use pyo3::types::PyDict;
     use std::ffi::CStr;
+
+    #[test]
+    fn host_access_and_dma_are_exclusive_and_dma_waiters_take_priority() {
+        let access = Arc::new(BufferAccess::default());
+        let host = access.acquire_access().unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (dma_tx, dma_rx) = std::sync::mpsc::channel();
+        let (release_dma_tx, release_dma_rx) = std::sync::mpsc::channel();
+        let dma_access = Arc::clone(&access);
+        let dma_worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let dma = dma_access.acquire_dma(None).unwrap();
+            dma_tx.send(()).unwrap();
+            release_dma_rx.recv().unwrap();
+            drop(dma);
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        wait_for(&access, |state| state.waiting_dma == 1);
+
+        let (host_started_tx, host_started_rx) = std::sync::mpsc::channel();
+        let (host_tx, host_rx) = std::sync::mpsc::channel();
+        let waiting_access = Arc::clone(&access);
+        let host_worker = std::thread::spawn(move || {
+            host_started_tx.send(()).unwrap();
+            let host = waiting_access.acquire_access().unwrap();
+            host_tx.send(()).unwrap();
+            drop(host);
+        });
+        host_started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        wait_for(&access, |state| state.waiting_accesses == 1);
+
+        drop(host);
+        dma_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            host_rx
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_err()
+        );
+        release_dma_tx.send(()).unwrap();
+        dma_worker.join().unwrap();
+        host_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        host_worker.join().unwrap();
+    }
+
+    #[test]
+    fn direct_transfer_rejects_a_live_access_view() {
+        let access = Arc::new(BufferAccess::default());
+        let view = access.acquire_access().unwrap();
+
+        let result = access.acquire_dma_for_submit();
+
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+        drop(view);
+        assert!(access.acquire_dma_for_submit().is_ok());
+    }
+
+    #[test]
+    fn access_memoryview_holds_guard_through_derived_views() {
+        Python::initialize();
+        Python::attach(|py| {
+            let engine = PyModule::new(py, "engine").unwrap();
+            crate::register(&engine).unwrap();
+            let access = Arc::new(BufferAccess::default());
+            let buffer = Py::new(
+                py,
+                HostBuffer::from_shared(
+                    Arc::new(Mutex::new(prelude::HostBuffer::from_vec(vec![0; 8]))),
+                    0..8,
+                    Some(Arc::clone(&access)),
+                ),
+            )
+            .unwrap();
+            let scope = PyDict::new(py);
+            scope.set_item("buffer", buffer).unwrap();
+            py.run(
+                c"
+try:
+    memoryview(buffer)
+except ValueError as error:
+    assert str(error) == 'use access() before reading or writing a pooled host buffer'
+else:
+    raise AssertionError('a managed buffer must require access()')
+view = buffer.access()
+view[:] = b'12345678'
+child = view[2:6]
+view.release()
+assert bytes(child) == b'3456'
+",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+            assert_eq!(access.state.lock().unwrap().active_accesses, 1);
+            py.run(c"child.release()", Some(&scope), None).unwrap();
+            assert_eq!(access.state.lock().unwrap().active_accesses, 0);
+        });
+    }
+
+    fn wait_for(access: &BufferAccess, ready: impl Fn(&BufferAccessState) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while !ready(&access.state.lock().unwrap()) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(ready(&access.state.lock().unwrap()));
+    }
 
     /// Run `code` with `HostTensor`, `HostBuffer` and NumPy (`np`) in scope.
     fn run(code: &CStr) {
