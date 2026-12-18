@@ -105,7 +105,11 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     # The channel test used an unpinned snapshot, and its capture did not record
     # the resolved commit. Its current snapshot cannot prove checkpoint identity.
     revision = INVENTORY.revisions[checkpoint] if fixed else None
-    directory = snapshot_download(checkpoint, revision=revision)
+    # The engine and HF reference load config and weights. Offline Pod caches need not contain
+    # unrelated repository files such as LICENSE or README for this opt-in replay.
+    directory = snapshot_download(
+        checkpoint, revision=revision, allow_patterns=["*.json", "*.safetensors"]
+    )
 
     device = engine.Device(engine.Placement([chip], range(8)))
     decoder = cache = logits = ids = request = None
