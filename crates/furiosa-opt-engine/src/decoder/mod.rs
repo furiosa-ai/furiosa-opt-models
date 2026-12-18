@@ -1080,7 +1080,10 @@ mod tests {
         assert_eq!(decoder.tiling(), Tiling::Adaptive);
         assert_eq!(decoder.output(), Output::Tokens);
         assert!(decoder.adapters().is_some());
-        assert_eq!(decoder.limits().cache.groups[0].layers, 0..28);
+        assert_eq!(
+            decoder.limits().cache.groups[0].layers,
+            (0..28).collect::<Vec<_>>()
+        );
 
         let quantized = Decoder::new(
             &checkpoint,
