@@ -7,7 +7,7 @@ use super::packing::{
 use super::{embeddings::Chips, positions::Positions};
 use crate::ops::attention::{
     flash,
-    full::{PackInputs, PackPlan},
+    full::{PackInputs, PackPlan, SCRATCH_TAIL},
 };
 use crate::ops::collective::Pieces;
 use crate::ops::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
@@ -239,7 +239,14 @@ impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
 pub struct BlockInputs<R, K> {
     spans: SpanInputs<R, Chips, TEXT_STRIP, TABLE_ROWS>,
     blocks: PrefixInputs<R, Transfers, Rows<ROW_BLOCK>, Chips>,
-    keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::MULTI_SPAN_MIN_KEYS }>,
+    keys: PackInputs<
+        Pieces<R, PARTS>,
+        K,
+        Chips,
+        KEY_RUNS,
+        { flash::MULTI_SPAN_MIN_KEYS },
+        { SCRATCH_TAIL },
+    >,
 }
 
 impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
@@ -249,8 +256,7 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
         BlockCall {
             spans: self.spans.read(),
             prefix: self.blocks.read(),
-            keys: self.keys.read(),
-            key_count: self.keys.flash_key_count(),
+            key_inputs: &self.keys,
         }
     }
 }
@@ -260,11 +266,10 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
 pub struct BlockCall<'a, R, K> {
     spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
     prefix: WorkPlan<R>,
-    keys: Keys<R, K>,
-    key_count: &'a flash::KeyCount<K, Chips>,
+    key_inputs: &'a KeyInputs<R, K>,
 }
 
-impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
+impl<'a, R: AxisName, K: AxisName> BlockCall<'a, R, K> {
     pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP, TABLE_ROWS> {
         &self.spans
     }
@@ -277,19 +282,32 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
         &self.prefix
     }
 
-    pub fn keys(&self) -> &Keys<R, K> {
-        &self.keys
+    pub fn keys(&self) -> Keys<R, K> {
+        self.key_inputs.read()
     }
 
-    pub fn key_count(&self) -> &flash::KeyCount<K, Chips> {
-        self.key_count
+    pub(crate) fn key_inputs(&self) -> &'a KeyInputs<R, K> {
+        self.key_inputs
+    }
+
+    pub fn key_count(&self) -> &'a flash::KeyCount<K, Chips> {
+        self.key_inputs.flash_key_count()
     }
 }
 
 /// A block's local initialized work, within the compiled gather allocation.
 pub type Prefix<R> = BlockPrefix<(), R, Rows<ROW_BLOCK>>;
-/// Valid semantic K/V transfers from the compact joined projection.
-pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS>;
+/// Valid semantic K/V transfers from the compact joined projection, reserving the scratch tail.
+pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS, { SCRATCH_TAIL }>;
+/// Uploaded key-pack transport decoded lazily per stage to stay within SPM scalar limits.
+pub(crate) type KeyInputs<R, K> = PackInputs<
+    Pieces<R, PARTS>,
+    K,
+    Chips,
+    KEY_RUNS,
+    { flash::MULTI_SPAN_MIN_KEYS },
+    { SCRATCH_TAIL },
+>;
 
 /// Whole-transfer work extents inside the Live envelope, derived from the modality geometry.
 /// These are not token buckets: every valid text length still supplies its own keys and spans.
@@ -349,9 +367,36 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         let exact = Capacity::new(1202).unwrap().plan(1202).unwrap();
-        let prepared = BlockPlan::<Local, Nineteen>::new(exact).unwrap();
-        assert_eq!(prepared.keys().key_count(), 38912);
-        assert_eq!(prepared.keys().runs().last().unwrap().1.end, 38912);
+        assert_eq!(exact.capacity().key_spans(), 20);
+        assert_eq!(
+            Envelope::<Local, Nineteen>::new(exact.capacity())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            BlockPlan::<Local, Nineteen>::new(exact)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let over_nineteen = Capacity::new(947).unwrap();
+        assert_eq!(over_nineteen.key_spans(), 20);
+        assert_eq!(
+            Envelope::<Local, Nineteen>::new(over_nineteen)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let with_scratch = Capacity::new(946).unwrap().plan(946).unwrap();
+        assert_eq!(with_scratch.capacity().key_spans(), 19);
+        Envelope::<Local, Nineteen>::new(with_scratch.capacity()).unwrap();
+        let prepared = BlockPlan::<Local, Nineteen>::new(with_scratch).unwrap();
+        assert_eq!(prepared.keys().key_count(), 38656);
+        assert_eq!(prepared.keys().runs().last().unwrap().1.end, 38656);
     }
 
     #[test]
@@ -412,12 +457,8 @@ mod device_tests {
         let normalized: PackedRows<Local, GateUp<Intermediate<128>>, Chips> =
             unsafe { normalized.into_value().reshape() };
         let product = SwiGlu.forward(&mut *device, &call.prefix().with(&normalized));
-        full::PackKeys::<K>::default().write(
-            device,
-            call.keys().source_work().with(source),
-            call.keys(),
-            keys,
-        );
+        let plan = call.keys();
+        full::PackKeys::<K>::default().write(device, plan.source_work().with(source), &plan, keys);
         product.into_value()
     }
 
@@ -584,6 +625,6 @@ mod device_tests {
         .unwrap();
         let tables: Modulation = (shift, scale);
         run::<Twenty>(&mut device, &norm, &tables, 2048, &[77, 2048, 129, 77]).await;
-        run::<Nineteen>(&mut device, &norm, &tables, 1202, &[1202]).await;
+        run::<Nineteen>(&mut device, &norm, &tables, 946, &[946]).await;
     }
 }

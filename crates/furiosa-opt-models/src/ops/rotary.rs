@@ -1586,6 +1586,71 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
     }
 }
 
+type RowPair<'a, R, Width, Chips> = (
+    &'a HbmTensor<bf16, Chips, m![R, Width]>,
+    &'a HbmTensor<bf16, Chips, m![R, Width]>,
+);
+
+type PackedRotaryOut<'a, R, Width, S, Chips> = (
+    &'a mut HbmTensor<bf16, Chips, m![R, Width]>,
+    &'a mut HbmTensor<bf16, Chips, m![R, Width]>,
+    &'a mut crate::ops::attention::flash::Tokens<
+        S,
+        crate::ops::attention::flash::HeadPairs<Width>,
+        Chips,
+    >,
+);
+
+pub(crate) struct PackRotated<
+    'a,
+    Width: AxisName,
+    R: AxisName,
+    S: AxisName,
+    Chips: M,
+    const N: usize,
+    const MIN_KEYS: usize,
+    const SCRATCH: usize,
+> {
+    pub(crate) rows: Live<RowPair<'a, R, Width, Chips>, R>,
+    pub(crate) norms: (
+        &'a tiles::Normalize<Width, crate::ops::attention::flash::Head, Chips>,
+        &'a tiles::Normalize<Width, crate::ops::attention::flash::Head, Chips>,
+    ),
+    pub(crate) rotation: &'a Rotation<crate::ops::attention::flash::Head, Chips, R>,
+    pub(crate) inputs:
+        &'a crate::ops::attention::full::PackInputs<R, S, Chips, N, MIN_KEYS, SCRATCH>,
+    pub(crate) output: PackedRotaryOut<'a, R, Width, S, Chips>,
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    S: AxisName,
+    Chips: M,
+    const N: usize,
+    const MIN_KEYS: usize,
+    const SCRATCH: usize,
+> crate::Op<PackRotated<'_, Width, R, S, Chips, N, MIN_KEYS, SCRATCH>>
+    for Rotary<crate::ops::attention::flash::Head, crate::ops::attention::flash::Head, bf16, Chips>
+{
+    type Output = Live<(), R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: PackRotated<'_, Width, R, S, Chips, N, MIN_KEYS, SCRATCH>,
+    ) -> Live<(), R> {
+        ahead::pack_rotated(
+            device,
+            input.rows,
+            input.norms,
+            input.rotation,
+            input.inputs,
+            input.output,
+        )
+    }
+}
+
 struct Heads<Width, R, Head, Chips, Q>(PhantomData<(Width, R, Head, Chips, Q)>);
 
 impl<Head: AxisName, Chips: M, Width: AxisName, R: AxisName, Q: M, L>
@@ -1760,14 +1825,14 @@ impl<Head: AxisName, R: AxisName, Chips: M, Width: AxisName>
 
 struct RotateTile<Head>(PhantomData<Head>);
 
-impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
+impl<Head: AxisName, Chips: M, Width: AxisName, QIn: M, QOut: M>
     crate::Op<(
-        &tiles::Tile<bf16, Width, Head, Chips, Q>,
+        &tiles::Tile<bf16, Width, Head, Chips, QIn>,
         &(
             TileCoefficients<Width, Head, Chips>,
             TileCoefficients<Width, Head, Chips>,
         ),
-        &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+        &mut tiles::Tile<bf16, Width, Head, Chips, QOut>,
     )> for RotateTile<Head>
 {
     type Output = ();
@@ -1775,60 +1840,21 @@ impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
     fn forward(
         &self,
         device: &mut Device,
-        (rows, (low, high), output): (
-            &tiles::Tile<bf16, Width, Head, Chips, Q>,
+        (rows, coeffs, output): (
+            &tiles::Tile<bf16, Width, Head, Chips, QIn>,
             &(
                 TileCoefficients<Width, Head, Chips>,
                 TileCoefficients<Width, Head, Chips>,
             ),
-            &mut tiles::Tile<bf16, Width, Head, Chips, Q>,
+            &mut tiles::Tile<bf16, Width, Head, Chips, QOut>,
         ),
     ) {
-        // SAFETY: a head is its two halves in order.
-        let halves = unsafe {
-            rows.view().reshape::<
-                Chips,
-                tiles::Half<Width, Head>,
-                tiles::Slices<Width, Head>,
-                m![{ Q }, Half, { Symbol<Row<Head>> }],
-            >()
-        };
-        // SAFETY: the two output halves are the head in order.
-        let rotated = unsafe {
-            output.view_mut().reshape::<
-                Chips,
-                tiles::Half<Width, Head>,
-                tiles::Slices<Width, Head>,
-                m![{ Q }, OutputHalf, { Symbol<Row<Head>> }],
-            >()
-        };
-        device.main.begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
-            .fetch::<
-                m![{ Q }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
-                m![{ Symbol<Row<Head>> } % 16],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ Q }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
-                m![{ Symbol<Row<Head>> } % 8],
-            >()
-            .vector_init()
-            .vector_intra_slice_unzip::<Half, m![{ Q }, OutputHalf, { Symbol<Row<Head>> } / 8]>()
-            .vector_narrow_split::<
-                m![{ Q }, OutputHalf, { Symbol<Row<Head>> } / 4],
-                m![{ Symbol<Row<Head>> } % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<
-                m![{ Q }, OutputHalf, { Symbol<Row<Head>> } / 8],
-                m![{ Symbol<Row<Head>> } % 8],
-            >()
-            .vector_final()
-            .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
-            .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
-            .commit_view(rotated);
+        rotate_tile_view::<Head, Chips, Width, QIn, QOut, QOut, _, _>(
+            device,
+            rows.view(),
+            coeffs,
+            output.view_mut(),
+        );
     }
 }
 
@@ -3382,4 +3408,85 @@ impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
         let value = unsafe { scaled.reshape() };
         (query.with(value), key)
     }
+}
+
+pub(super) fn rotate_tile_view<
+    Head: AxisName,
+    Chips: M,
+    Width: AxisName,
+    QIn: M,
+    QFetch: M,
+    QOut: M,
+    InInSlice: M,
+    OutInSlice: M,
+>(
+    device: &mut Device,
+    rows: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        tiles::Half<Width, Head>,
+        tiles::Slices<Width, Head>,
+        InInSlice,
+    >,
+    (low, high): &(
+        TileCoefficients<Width, Head, Chips>,
+        TileCoefficients<Width, Head, Chips>,
+    ),
+    output: DmTensorViewMut<
+        '_,
+        bf16,
+        Chips,
+        tiles::Half<Width, Head>,
+        tiles::Slices<Width, Head>,
+        OutInSlice,
+    >,
+) {
+    // SAFETY: a head is its two halves in order.
+    let halves = unsafe {
+        rows.reshape::<
+            Chips,
+            tiles::Half<Width, Head>,
+            tiles::Slices<Width, Head>,
+            m![{ QIn }, Half, { Symbol<Row<Head>> }],
+        >()
+    };
+    // SAFETY: the two output halves are the head in order.
+    let rotated = unsafe {
+        output.reshape::<
+            Chips,
+            tiles::Half<Width, Head>,
+            tiles::Slices<Width, Head>,
+            m![{ QOut }, OutputHalf, { Symbol<Row<Head>> }],
+        >()
+    };
+    device
+        .main
+        .begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
+        .fetch::<
+            m![{ QFetch }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
+            m![{ Symbol<Row<Head>> } % 16],
+        >()
+        .fetch_cast::<f32>()
+        .collect::<
+            m![{ QFetch }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
+            m![{ Symbol<Row<Head>> } % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_unzip::<Half, m![{ QFetch }, OutputHalf, { Symbol<Row<Head>> } / 8]>()
+        .vector_narrow_split::<
+            m![{ QFetch }, OutputHalf, { Symbol<Row<Head>> } / 4],
+            m![{ Symbol<Row<Head>> } % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), low, ())
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), high)
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<
+            m![{ QFetch }, OutputHalf, { Symbol<Row<Head>> } / 8],
+            m![{ Symbol<Row<Head>> } % 8],
+        >()
+        .vector_final()
+        .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+        .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+        .commit_view(rotated);
 }

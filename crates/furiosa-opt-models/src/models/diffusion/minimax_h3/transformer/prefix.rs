@@ -1,25 +1,18 @@
-//! Bind a request's checked block prefix to a leaf while preserving owned live results.
+//! Bind a request's checked block prefix to a feed-forward MLP while preserving owned live results.
 
 use crate::Module;
 use crate::load::Load;
+use crate::modules::feedforward;
+use crate::ops::linear::FusedSwiGlu;
+use crate::ops::pointwise::SwiGlu;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::memory::residency::Residency;
-use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
+use furiosa_opt_std::prelude::*;
 
-/// Project `&Live<T, R>` to a borrowed checked-prefix operand for `M`.
+/// Execute a gated MLP over a checked block prefix, routing gate/up through [`FusedSwiGlu`].
 ///
-/// The environment is `(&prefix, env)`. The child receives `&prefix.with(input.value())`,
-/// the remaining `env` and the state unchanged. Its owned [`Live`] result is returned directly;
-/// no tensor allocation, copy, repacking or metadata read is added.
-///
-/// **Same-interval precondition:** request preparation must derive `prefix` and the input's
-/// initialized live interval from the same checked work geometry. The input must start at zero
-/// and have exactly `prefix.rows()` initialized rows; the child must preserve that interval.
-/// This adapter does not round, truncate or extend arbitrary live ranges. It does not check or
-/// assert the precondition on the device. Derive both readers once at the checked request
-/// boundary and preserve the interval through the composition.
-///
-/// Loading and residency preserve the wrapped child's existing names and leaf identities.
+/// The environment is `(&prefix, env)`. Loading and residency preserve the wrapped child's
+/// existing names and leaf identities.
 #[derive(Clone, Copy, DeviceSend, Load, Residency)]
 #[residency(children(M))]
 pub struct Prefix<M>(
@@ -30,22 +23,58 @@ pub struct Prefix<M>(
 
 impl<I, M> !crate::Op<I> for Prefix<M> {}
 
-impl<'i, 'p, T, U, R: AxisName, B: AxisName, M, E, S>
-    Module<&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E), S> for Prefix<M>
+impl<
+    'i,
+    'p,
+    's,
+    W: AxisName,
+    F: AxisName,
+    R: AxisName,
+    B: AxisName,
+    Chips: M,
+    Up,
+    Down,
+    UpState,
+    DownState,
+    E: Copy,
+>
+    Module<
+        &'i Live<HbmTensor<bf16, Chips, m![R, W]>, R>,
+        (&'p BlockPrefix<(), R, B>, E),
+        &'s mut (UpState, ((), DownState)),
+    > for Prefix<feedforward::Mlp<Up, SwiGlu, Down>>
 where
-    M: for<'v> Module<&'v BlockPrefix<&'i T, R, B>, E, S, Output = Live<U, R>>,
+    Up: for<'v> Module<
+            FusedSwiGlu<'v, R, B, W, Chips>,
+            E,
+            &'s mut UpState,
+            Output = Live<HbmTensor<bf16, Chips, m![R, F]>, R>,
+        >,
+    Down: for<'v> Module<
+            &'v BlockPrefix<&'v HbmTensor<bf16, Chips, m![R, F]>, R, B>,
+            E,
+            &'s mut DownState,
+            Output = Live<HbmTensor<bf16, Chips, m![R, W]>, R>,
+        >,
 {
-    type Output = Live<U, R>;
+    type Output = Live<HbmTensor<bf16, Chips, m![R, W]>, R>;
 
     fn forward(
         &self,
         device: &mut Device,
         (prefix, env): (&'p BlockPrefix<(), R, B>, E),
-        state: S,
-        input: &'i Live<T, R>,
+        (up_state, ((), down_state)): &'s mut (UpState, ((), DownState)),
+        input: &'i Live<HbmTensor<bf16, Chips, m![R, W]>, R>,
     ) -> Self::Output {
         let rows = prefix.with(input.value());
-        self.0.forward(device, env, state, &rows)
+        let activated = self
+            .0
+            .0
+            .forward(&mut *device, env, up_state, FusedSwiGlu(&rows));
+        self.0
+            .1
+            .1
+            .forward(device, env, down_state, &prefix.with(activated.value()))
     }
 }
 
@@ -55,7 +84,6 @@ mod tests {
     use crate::load::{Checkpoint, Context, LoadError, Named};
     use crate::tensor::memory::Memory;
     use crate::tensor::memory::residency::{Leaves, Path, Visit};
-    use furiosa_opt_std::prelude::*;
     use std::convert::Infallible;
     use std::sync::Arc;
 
