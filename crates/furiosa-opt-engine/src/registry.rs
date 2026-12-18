@@ -9,6 +9,7 @@
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
 use crate::decoder;
+use crate::decoder::Gemma4;
 use crate::diffusion::minimax_h3;
 use crate::encoder;
 use furiosa_opt_models::encoder as encoder_model;
@@ -117,7 +118,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForCausalLM", &[]),
     ("Gemma4AssistantForCausalLM", &[]),
     ("Gemma4DSparkModel", &[]),
-    ("Gemma4ForCausalLM", &[]),
+    ("Gemma4ForCausalLM", &[Implementation::of::<Gemma4>()]),
     ("Gemma4ForConditionalGeneration", &[]),
     ("Gemma4MTPModel", &[]),
     ("Gemma4UnifiedAssistantForCausalLM", &[]),
@@ -480,7 +481,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForConditionalGeneration", &[]),
     (
         "Gemma4UnifiedForConditionalGeneration",
-        &[Implementation::encoder::<gemma4_unified::Encoder<Hbm>>()],
+        &[
+            Implementation::of::<Gemma4>(),
+            Implementation::encoder::<gemma4_unified::Encoder<Hbm>>(),
+        ],
     ),
     ("Glm4vForConditionalGeneration", &[]),
     ("Glm4vMoeForConditionalGeneration", &[]),
@@ -817,7 +821,7 @@ pub struct Implementation {
 enum Entry {
     Decoder {
         adapters: usize,
-        serve: fn(Tiling) -> Box<dyn decoder::Served>,
+        serve: fn(&Checkpoint, Tiling) -> Result<Box<dyn decoder::Served>, LoadError>,
     },
     Encoder {
         serve: fn() -> Box<dyn encoder::Served>,
@@ -875,9 +879,13 @@ impl Implementation {
             scope: A::scope,
             entry: Entry::Decoder {
                 adapters: A::ADAPTERS,
-                serve: |tiling| match tiling {
-                    Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
-                    Tiling::Fixed => Box::new(decoder::Stateless::<F>::new(tiling)),
+                serve: |source, tiling| match tiling {
+                    Tiling::Adaptive => Ok(Box::new(decoder::Stateless::<A>::configured(
+                        source, tiling,
+                    )?)),
+                    Tiling::Fixed => Ok(Box::new(decoder::Stateless::<F>::configured(
+                        source, tiling,
+                    )?)),
                 },
             },
         }
@@ -1046,9 +1054,13 @@ impl Implementation {
         }
     }
 
-    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn decoder::Served> {
+    pub(crate) fn serve_decoder(
+        &self,
+        source: &Checkpoint,
+        tiling: Tiling,
+    ) -> Result<Box<dyn decoder::Served>, LoadError> {
         match self.entry {
-            Entry::Decoder { serve, .. } => serve(tiling),
+            Entry::Decoder { serve, .. } => serve(source, tiling),
             _ => unreachable!("choose_decoder selects a decoder implementation"),
         }
     }
@@ -1098,7 +1110,7 @@ impl Implementation {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Implementation, Tiling};
-    use crate::decoder::{Batch, Limits, Model, Output, Rows};
+    use crate::decoder::{Batch, CacheSpec, Limits, Model, Output, Rows};
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
     use furiosa_opt_models::models::{Class, Implements};
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
@@ -1143,8 +1155,21 @@ mod tests {
         type Layers = ();
         type Adapter = std::convert::Infallible;
 
-        fn limits(_: Tiling) -> Limits {
-            unreachable!("a registry test calls no decoder")
+        fn limits(tiling: Tiling) -> Limits {
+            // Executable selection captures geometry before any weight is loaded or call runs.
+            Limits {
+                window: if LARGE { 128 } else { 64 },
+                rows: 8,
+                prompt_slots: match tiling {
+                    Tiling::Adaptive => Some(1),
+                    Tiling::Fixed => None,
+                },
+                cache: CacheSpec {
+                    pools: Vec::new(),
+                    groups: Vec::new(),
+                },
+                adapters: 0,
+            }
         }
 
         fn layers(_: &[HbmBuffer]) -> io::Result<()> {
@@ -1214,10 +1239,10 @@ mod tests {
         let large = source("large");
         let (chosen, scope) = Implementation::choose_decoder("Causal", SIZES, &large).unwrap();
         assert_eq!((chosen.size(), scope), ("large", ""));
-        assert_eq!(
-            chosen.serve_decoder(Tiling::Adaptive).output(),
-            Output::Hidden
-        );
+        let served = chosen.serve_decoder(&large, Tiling::Adaptive).unwrap();
+        assert_eq!(served.output(), Output::Hidden);
+        assert_eq!(served.limits().window, 128);
+        assert_eq!(served.limits().prompt_slots, Some(1));
         let refusal = |implementations, size| {
             let chosen = Implementation::choose_decoder("Causal", implementations, &source(size));
             match chosen {
@@ -1260,26 +1285,32 @@ mod tests {
         let (chosen, scope) =
             Implementation::choose_decoder("Causal", &SIZES[..1], &small).unwrap();
         assert_eq!((chosen.size(), scope), ("small", ""));
-        for refused in [
-            Implementation::choose_decoder(name, encoders, &media),
-            Implementation::choose_encoder("Causal", &SIZES[..1], &small),
-        ] {
-            assert!(
-                matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
-                "{refused:?}"
-            );
-        }
+        let incomplete = Implementation::choose_decoder(name, encoders, &media);
+        assert!(
+            matches!(&incomplete, Err(LoadError::InvalidData { name, .. }) if name == "config.json:text_config"),
+            "{incomplete:?}"
+        );
+        let refused = Implementation::choose_encoder("Causal", &SIZES[..1], &small);
+        assert!(
+            matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
+            "{refused:?}"
+        );
     }
 
     /// A tiled implementation serves its adaptive type under adaptive tiling and its fixed type
     /// under fixed tiling.
     #[test]
     fn serves_by_tiling() {
+        let empty = tempfile::tempdir().unwrap();
+        let source = Checkpoint::new(empty.path(), Some(serde_json::json!({}))).unwrap();
         let tiled = Implementation::tiled::<Fixture<false>, Fixture<true>>();
-        assert_eq!(
-            tiled.serve_decoder(Tiling::Adaptive).output(),
-            Output::Tokens
-        );
-        assert_eq!(tiled.serve_decoder(Tiling::Fixed).output(), Output::Hidden);
+        let adaptive = tiled.serve_decoder(&source, Tiling::Adaptive).unwrap();
+        assert_eq!(adaptive.output(), Output::Tokens);
+        assert_eq!(adaptive.limits().window, 64);
+        assert_eq!(adaptive.limits().prompt_slots, Some(1));
+        let fixed = tiled.serve_decoder(&source, Tiling::Fixed).unwrap();
+        assert_eq!(fixed.output(), Output::Hidden);
+        assert_eq!(fixed.limits().window, 128);
+        assert_eq!(fixed.limits().prompt_slots, None);
     }
 }

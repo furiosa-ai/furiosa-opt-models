@@ -33,12 +33,12 @@ class Limits:
     states: int | None
     radix: bool
     layers: int
-    head: int | None
+    head: int | None = None
 
 
 def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
     """Lend the framework a token pool over `pages` of `decoder`'s cache."""
-    runner.kv_cache_dtype = pages.dtype
+    runner.kv_cache_dtype = pages.layers[0].dtype
     runner.kv_cache_dtype_str = (
         "fp8_e4m3" if runner.kv_cache_dtype == torch.float8_e4m3fn else "auto"
     )
@@ -160,8 +160,6 @@ def model(runner: Runner, limits: Limits, loaded: Model) -> tuple[Model, int]:
             # Engine block IDs are request-table page starts divided by the page size.
             if limits.page != pool.block:
                 raise ValueError(f"the compiled cache pages hold {pool.block} tokens")
-            if limits.head is None:
-                raise ValueError("the framework must resolve the attention head width")
             heads = runner.model_config.get_num_kv_heads(1)
             pages = Pages.parse(core, heads, limits.head)
             loaded = replace(loaded, cache=tokens(runner, limits, core, pages))

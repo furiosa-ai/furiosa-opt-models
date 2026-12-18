@@ -4,6 +4,8 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, assert_never, final
 
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.gpu.kv_connector import get_kv_connector
 
 from furiosa_opt_vllm import embedding, encoder, generation, load, paging, request
@@ -17,7 +19,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.outputs import AsyncModelRunnerOutput
 
 
 @final
@@ -57,17 +59,35 @@ class FuriosaModelRunner(Runner):
         if isinstance(self.model, Encoder):
             return encoder.step(self.model, scheduler_output, self.requests)
         if not scheduler_output.num_scheduled_tokens:
-            return self.kv_connector.no_forward(scheduler_output)
+            with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
+                scheduler_output, encoder_cache=self.encoder_cache
+            ) as ec_output:
+                output = self.kv_connector.no_forward(scheduler_output)
+            return ModelRunnerOutput.with_ec_conn_output(output, ec_output)
         self.kv_connector.pre_forward(scheduler_output)
-        match self.model:
-            case Decoder():
-                output = sequence.forward(self, self.model, scheduler_output)
-            case _:
-                assert_never(self.model)
-        self.kv_connector.finish_forward()
+        try:
+            with ECConnectorModelRunnerMixin.maybe_get_ec_connector_output(
+                scheduler_output, encoder_cache=self.encoder_cache
+            ) as ec_output:
+                match self.model:
+                    case Decoder():
+                        output = sequence.forward(self, self.model, scheduler_output)
+                    case _:
+                        assert_never(self.model)
+        except BaseException as forward_error:
+            # Media validation or upload can fail after connector loads have started.
+            try:
+                self.kv_connector.finish_forward()
+            except BaseException as cleanup_error:
+                raise forward_error from cleanup_error
+            raise
+        else:
+            self.kv_connector.finish_forward()
         if output is None:
-            # Sampling reports the step's transfers with its tokens.
+            # Sampling reports both connectors' transfers with its tokens.
+            self.pending_ec_connector_output = ec_output
             return None
+        output = ModelRunnerOutput.with_ec_conn_output(output, ec_output)
         transferred = self.kv_connector.post_forward(scheduler_output.finished_req_ids)
         return output if transferred is None else replace(output, kv_connector_output=transferred)
 

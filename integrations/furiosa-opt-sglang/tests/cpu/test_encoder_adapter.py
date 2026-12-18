@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ class Processor:
             Modality.AUDIO: audio,
         }
         self.video_processor = self._process_video
+        self.audio_processor = SimpleNamespace(feature_extractor=self._extract_audio)
         self.preproc_executor = None
 
     async def _process_image_items(
@@ -42,10 +44,15 @@ class Processor:
         assert not do_sample_frames
         return self.outputs[Modality.VIDEO]
 
-    async def _process_audio_items(
-        self, _items: object, _model_preprocessor: object
-    ) -> dict[str, object]:
+    def _extract_audio(self, audios: object, **_config: object) -> dict[str, object]:
+        assert audios == []
         return self.outputs[Modality.AUDIO]
+
+    async def _process_audio_items(
+        self, _items: object, model_preprocessor: object
+    ) -> dict[str, object]:
+        assert callable(model_preprocessor)
+        return model_preprocessor([], Modality.AUDIO, {})
 
 
 @pytest.fixture
@@ -91,7 +98,8 @@ def test_image_processor_batches_become_one_rowwise_item_per_image(processor: Pr
     assert items is not None
     assert [tuple(item.feature.shape) for item in items] == [(4, 3), (4, 3)]
     assert [tuple(item.image_position_ids.shape) for item in items] == [(4, 2), (4, 2)]
-    assert result.grid_thw.tolist() == [[1, 1, 4], [1, 1, 4]]
+    assert result.mm_inputs["image_grid_thw"].tolist() == [[1, 1, 4], [1, 1, 4]]
+    assert result.grid_thw.tolist() == [[1, 1, 2], [1, 1, 3]]
     assert result.token_counts == [2, 3]
     rows, positions = _vision_rows(items[0].feature, items[0].image_position_ids, width=3)
     assert rows.tolist() == [[0, 1, 2], [3, 4, 5]]
@@ -133,12 +141,72 @@ def test_video_processor_batch_preserves_each_video_and_frame(processor: Process
     rows, positions = _vision_rows(items[0].feature, items[0].video_position_ids, width=3)
     assert rows.tolist() == [[0, 1, 2], [6, 7, 8], [9, 10, 11]]
     assert positions.tolist() == [[0, 0], [1, 0], [1, 1]]
-    assert result.grid_thw.tolist() == [[2, 1, 2], [2, 1, 2]]
+    assert result.mm_inputs["video_grid_thw"].tolist() == [[2, 1, 2], [2, 1, 2]]
+    assert result.grid_thw.tolist() == [[1, 1, 3], [1, 1, 4]]
     assert result.token_counts == [3, 4]
 
 
-def test_audio_masks_trim_token_counts(processor: Processor) -> None:
+@pytest.mark.parametrize("frame_counts", [(32,), (2, 3)])
+def test_flattened_video_frames_preserve_item_boundaries_and_padding(
+    processor: Processor, frame_counts: tuple[int, ...]
+) -> None:
+    """Transformers' concatenated frames retain each video's rows, positions and valid count."""
+    frames, patches, width = sum(frame_counts), 70, 3
+    features = torch.arange(frames * patches * width).reshape(frames, patches, width)
+    positions = torch.stack(
+        (torch.zeros(frames, patches, dtype=torch.long), torch.arange(patches).expand(frames, -1)),
+        dim=-1,
+    )
+    positions[:, -1] = -1
+    processor.outputs[Modality.VIDEO] = {
+        "pixel_values_videos": features,
+        "video_position_ids": positions,
+        "num_frames_per_video": torch.tensor(frame_counts),
+    }
+
+    result = preprocess(processor, Modality.VIDEO)
+
+    items = get_encoder_preprocessed_items(result.mm_inputs)
+    assert items is not None
+    assert len(items) == len(frame_counts)
+    start = 0
+    for item, count in zip(items, frame_counts, strict=True):
+        expected_rows = features[start : start + count].reshape(-1, width)
+        expected_positions = positions[start : start + count].reshape(-1, 2)
+        assert torch.equal(item.feature, expected_rows)
+        assert torch.equal(item.video_position_ids, expected_positions)
+        rows, xy = _vision_rows(item.feature, item.video_position_ids, width)
+        valid = (expected_positions != -1).any(dim=-1)
+        assert torch.equal(rows, expected_rows[valid])
+        assert torch.equal(xy, expected_positions[valid])
+        start += count
+    assert result.mm_inputs["video_grid_thw"].tolist() == [
+        [count, 1, patches] for count in frame_counts
+    ]
+    assert result.grid_thw.tolist() == [[1, 1, count * (patches - 1)] for count in frame_counts]
+    assert result.token_counts == [count * (patches - 1) for count in frame_counts]
+
+
+@pytest.mark.parametrize("counts", [None, [], [0, 4], [-1, 5], [3], [[2, 2]], [1.5, 2.5], [True]])
+def test_flattened_video_rejects_invalid_frame_partitions(
+    processor: Processor, counts: object
+) -> None:
+    processor.outputs[Modality.VIDEO] = {
+        "pixel_values_videos": torch.zeros(4, 2, 3),
+        "video_position_ids": torch.zeros(4, 2, 2),
+    }
+    if counts is not None:
+        processor.outputs[Modality.VIDEO]["num_frames_per_video"] = counts
+    with pytest.raises(ValueError, match="num_frames_per_video"):
+        preprocess(processor, Modality.VIDEO)
+
+
+@pytest.mark.parametrize("mask_name", ["feature_attention_mask", "input_features_mask"])
+def test_audio_masks_trim_token_counts(processor: Processor, mask_name: str) -> None:
     """Gemma 4 audio uses batched features, a valid-frame mask, and raw lengths."""
+    audio = processor.outputs[Modality.AUDIO]
+    assert isinstance(audio, dict)
+    audio[mask_name] = audio.pop("feature_attention_mask")
     result = preprocess(processor, Modality.AUDIO)
 
     items = get_encoder_preprocessed_items(result.mm_inputs)
@@ -155,6 +223,69 @@ def test_audio_masks_trim_token_counts(processor: Processor) -> None:
         [12, 13, 14],
         [15, 16, 17],
     ]
+
+
+def test_audio_epd_uses_native_mask_through_sglang_loader() -> None:
+    """The real generic loader must bypass its attention_mask read for Gemma waveform frames."""
+    import warnings
+
+    from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
+
+    # The generic loader imports unrelated DeepSeek classes using SGLang's deprecated base.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=(
+                r"^MultiPlatformOp is deprecated; subclass "
+                r"sglang\.kernels\.fused_op\.BaseFusedOp instead \(RFC #29630\)\.$"
+            ),
+            category=DeprecationWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"^Triton is not supported on current platform, roll back to CPU\.$",
+            category=UserWarning,
+        )
+        from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
+
+    audios = [np.arange(640, dtype=np.float32), np.arange(1280, dtype=np.float32)]
+    features = torch.arange(2 * 4 * 640).reshape(2, 4, 640)
+    mask = torch.tensor([[True, False, True, False], [True, True, False, False]])
+
+    def extract(loaded: object, **config: object) -> dict[str, object]:
+        assert loaded is audios
+        assert config == {"padding": True, "return_attention_mask": True}
+        return {"input_features": features, "input_features_mask": mask}
+
+    class Preprocessor:
+        model_type = "gemma4_unified"
+        audio_processor = SimpleNamespace(feature_extractor=extract)
+        vision_config = {"audio": {"padding": True, "return_attention_mask": True}}
+        preproc_executor = None
+        _process_audio_items = EncoderPreprocessor._process_audio_items
+
+        async def _flatten_and_load_audios(self, _items: object) -> list[np.ndarray]:
+            return audios
+
+    result = asyncio.run(
+        PositionedEncoderAdapter().preprocess_encoder_items(Preprocessor(), [], Modality.AUDIO)
+    )
+
+    assert result is not None
+    items = get_encoder_preprocessed_items(result.mm_inputs)
+    assert items is not None
+    assert len(items) == 2
+    assert torch.equal(result.mm_inputs["input_features_mask"], mask)
+    assert result.token_counts == [2, 2]
+    assert result.grid_thw.tolist() == [2, 2]
+    assert result.mm_inputs["audio_feature_lens_raw"].tolist() == [2, 2]
+    for index, item in enumerate(items):
+        assert torch.equal(item.feature, features[index])
+        assert torch.equal(item.feature_attention_mask, mask[index])
+        assert torch.equal(
+            _audio_rows(item.feature, item.feature_attention_mask, 640),
+            features[index][mask[index]],
+        )
 
 
 def test_video_rejects_positions_that_do_not_match_patches(processor: Processor) -> None:

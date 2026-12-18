@@ -30,8 +30,10 @@ def register() -> None:
     from furiosa_opt_sglang import speculative
     from furiosa_opt_sglang.encoder import (
         allow_encoder_disaggregation,
+        initialize_gemma_processor,
         load_encoder_model,
         preprocess_media,
+        rebuild_gemma_media,
     )
     from furiosa_opt_sglang.generation import Sampled
     from furiosa_opt_sglang.offload import Strategy
@@ -109,6 +111,18 @@ def register() -> None:
     for target, kind, function in (
         # The engine executes the scheduled batches.
         ("sglang.srt.managers.tp_worker.TpModelWorker", HookType.REPLACE, Worker),
+        # Gemma stores token IDs in mm_tokens; the inherited EPD receiver reads legacy aliases.
+        (
+            "sglang.srt.multimodal.processors.gemma4_unified.Gemma4UnifiedSGLangProcessor.__init__",
+            HookType.AROUND,
+            initialize_gemma_processor,
+        ),
+        # EPD receives plain text and encoded rows rather than the inline processor's placeholders.
+        (
+            "sglang.srt.multimodal.processors.gemma4_unified.Gemma4UnifiedSGLangProcessor.get_mm_data",
+            HookType.AROUND,
+            rebuild_gemma_media,
+        ),
         # SGLang's EPD service keeps preprocessing, caching and transport; the engine runs a
         # registered media encoder through its model-specific processor adapter.
         (

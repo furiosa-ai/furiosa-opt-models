@@ -1,10 +1,6 @@
-//! The key/value cache stage, which writes this call's keys and values and reads the history
-//! back, and the cached attention built on it.
-//!
-//! - Sequentially, the stage writes every row of the call, then reads the history.
-//! - In phases over a paged cache, it retains a launch's rows, stores the rows attended as items
-//!   before attention and the other rows once attention no longer reads them; a family's schedule
-//!   calls the phases in that order.
+//! The key/value cache stage writes this call's keys and values and supplies the history read by
+//! cached attention. Paged paths keep history as cache blocks plus page operands instead of
+//! gathering the full history into separate key and value tensors.
 
 use super::{Attention, Context, History, Paged, Positioned};
 use crate::tensor::memory::residency::Residency;
@@ -12,12 +8,167 @@ use crate::tensor::memory::residency::Residency;
 use crate::Module;
 use crate::load::Load;
 use crate::ops::attention::full::paged;
+use crate::ops::attention::{
+    self as attention_op,
+    gqa::{self, VirtualGroups, VirtualKv},
+};
 use crate::ops::index::scatter;
 use crate::tensor::cache::{Blocks, Layer};
 use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;
+use core::marker::PhantomData;
 use core::ops::Deref;
 use furiosa_opt_std::prelude::*;
+
+/// A windowed history combines this layer's stored cache with the page table for one call.
+pub(crate) struct GqaHistory<
+    'b,
+    'p,
+    Rows: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+> {
+    blocks: &'b Blocks<Heads, Head>,
+    pages: &'p gqa::Pages<Rows, Windows>,
+    live: Live<(), Rows>,
+}
+
+impl<'b, 'p, 'l, Rows, Heads, Groups, Head, Windows>
+    ReadHistory<&'b Blocks<Heads, Head>, &'p gqa::Pages<Rows, Windows>, &'l Live<(), Rows>>
+    for super::key_value::Windowed<Groups>
+where
+    Rows: AxisName,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+{
+    type History = GqaHistory<'b, 'p, Rows, Heads, Head, Windows>;
+
+    fn read(
+        &self,
+        _: &mut Device,
+        blocks: &'b Blocks<Heads, Head>,
+        pages: &'p gqa::Pages<Rows, Windows>,
+        live: &'l Live<(), Rows>,
+    ) -> Self::History {
+        GqaHistory {
+            blocks,
+            pages,
+            live: live.with(()),
+        }
+    }
+}
+
+/// Uses the paged GQA kernel after spilling the live query rows into the layout it consumes.
+impl<'b, 'p, Rows, Heads, Groups, Head, Windows, Query, const SCALE: usize>
+    super::Attend<Live<Query, Rows>, GqaHistory<'b, 'p, Rows, Heads, Head, Windows>>
+    for attention_op::Attention<
+        core::marker::PhantomData<(Heads, Groups, Head)>,
+        crate::tensor::scalar::F32<SCALE>,
+        { crate::specialize::attention::Strategy::Windows },
+    >
+where
+    Rows: AxisName,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    HbmTensor<bf16, Chip, m![Rows, Heads, Groups, Head]>:
+        for<'q> Spill<Device, &'q Live<Query, Rows>, usize>,
+{
+    type Output = Live<gqa::Attended<Rows, Heads, Groups, Head>, Rows>;
+
+    fn attend(
+        &self,
+        device: &mut Device,
+        (query, history): (
+            &Live<Query, Rows>,
+            GqaHistory<'b, 'p, Rows, Heads, Head, Windows>,
+        ),
+    ) -> Self::Output {
+        let live = query.with(());
+        let mut rows = HbmTensor::new();
+        rows.spill(&mut *device, query, 0);
+        let query: gqa::Heads<Rows, Heads, Groups, Head> = rows.to_dm(&mut device.tdma);
+        let paged = gqa::Paged {
+            blocks: history.blocks,
+            table: &history.pages.table,
+            lengths: &history.pages.lengths,
+        };
+        let attended = crate::Op::forward(
+            self,
+            device,
+            (
+                &query,
+                &paged,
+                &history.pages.bias,
+                &history.pages.rest,
+                history.live,
+            ),
+        );
+        live.with(attended)
+    }
+}
+
+/// Uses the eight-slot kernel for Gemma 4's one physical KV head and sixteen query groups.
+#[derive(DeviceSend, Load)]
+pub struct SingleKvWindowed<const SCALE: usize, Groups: AxisName>(PhantomData<fn() -> Groups>);
+
+impl<'b, 'p, Rows, KvHeads, Groups, Head, Windows, Query, const SCALE: usize>
+    super::Attend<Live<Query, Rows>, GqaHistory<'b, 'p, Rows, KvHeads, Head, Windows>>
+    for SingleKvWindowed<SCALE, Groups>
+where
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    HbmTensor<bf16, Chip, m![Rows, KvHeads, Groups, Head]>:
+        for<'q> Spill<Device, &'q Live<Query, Rows>, usize>,
+{
+    type Output = Live<gqa::Attended<Rows, gqa::VirtualKv, gqa::VirtualGroups, Head>, Rows>;
+
+    fn attend(
+        &self,
+        device: &mut Device,
+        (query, history): (
+            &Live<Query, Rows>,
+            GqaHistory<'b, 'p, Rows, KvHeads, Head, Windows>,
+        ),
+    ) -> Self::Output {
+        let live = query.with(());
+        const {
+            assert!(Groups::SIZE == 16);
+            assert!(KvHeads::SIZE == 1);
+            assert!(
+                KvHeads::SIZE * Groups::SIZE == gqa::VirtualKv::SIZE * gqa::VirtualGroups::SIZE
+            );
+        }
+        let mut rows = HbmTensor::new();
+        rows.spill(&mut *device, query, 0);
+        let query = unsafe {
+            rows.view()
+                .reshape::<Chip, m![Rows, VirtualKv, VirtualGroups, Head]>()
+        };
+        let query: gqa::Heads<Rows, VirtualKv, VirtualGroups, Head> = query.to_dm(&mut device.tdma);
+        let paged = gqa::Paged {
+            blocks: history.blocks,
+            table: &history.pages.table,
+            lengths: &history.pages.lengths,
+        };
+        let attended = gqa::attend_single_kv::<Rows, KvHeads, Head, Windows, SCALE>(
+            device,
+            &query,
+            &paged,
+            &history.pages.bias,
+            &history.pages.rest,
+            history.live,
+        );
+        live.with(attended)
+    }
+}
 
 /// Writes this call's keys and values to the cache and returns the history attention reads.
 #[derive(DeviceSend, Load, Residency)]

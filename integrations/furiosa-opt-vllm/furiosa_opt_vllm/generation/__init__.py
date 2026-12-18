@@ -15,7 +15,12 @@ from typing import TYPE_CHECKING, assert_never, final
 import torch
 from typing_extensions import override
 from vllm.sampling_params import SamplingType
-from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
+from vllm.v1.outputs import (
+    AsyncModelRunnerOutput,
+    ECConnectorOutput,
+    LogprobsTensors,
+    ModelRunnerOutput,
+)
 from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
@@ -59,12 +64,14 @@ class Collected(AsyncModelRunnerOutput):
         ids: list[str],
         tokens: Tokens,
         transferred: KVConnectorOutput | None,
+        ec_output: ECConnectorOutput | None,
     ) -> None:
         self.runner = runner
         self.ids = ids
         self.tokens = tokens
         # The KV connector's report of the step's transfers.
         self.transferred = transferred
+        self.ec_output = ec_output
         self.output: ModelRunnerOutput | None = None
 
     @override
@@ -72,6 +79,7 @@ class Collected(AsyncModelRunnerOutput):
         if self.output is None:
             self.output = collect(self.runner, self.ids, self.tokens)
             self.output.kv_connector_output = self.transferred
+            self.output = ModelRunnerOutput.with_ec_conn_output(self.output, self.ec_output)
             self.runner.issued.remove(self)
         return self.output
 
@@ -150,6 +158,8 @@ def sample(
         raise RuntimeError("execute_model must precede sampling")
     scheduler, outputs = runner.pending
     runner.pending = None
+    ec_output = runner.pending_ec_connector_output
+    runner.pending_ec_connector_output = None
     # As vLLM's runners do, the connector finishes the step's transfers once it is sampled.
     transferred = runner.kv_connector.post_forward(scheduler.finished_req_ids)
     ids = list(runner.input_batch.req_ids)
@@ -162,7 +172,7 @@ def sample(
                     # may take on the device.
                     tokens = Tokens({req_id: row for req_id, (row,) in values.items()})
                     runner.selecting.update(tokens.values)
-                    collected = Collected(runner, ids, tokens, transferred)
+                    collected = Collected(runner, ids, tokens, transferred, ec_output)
                     runner.issued.append(collected)
                     return collected
                 case Speculation() as speculation:
@@ -175,6 +185,7 @@ def sample(
             assert_never(outputs)
     sampled = {req_id: drawn.get(req_id, []) for req_id in ids}
     output = report(runner, sampled, logprobs, masks)
+    output = ModelRunnerOutput.with_ec_conn_output(output, ec_output)
     output.kv_connector_output = transferred
     runner.selection.propose(
         runner.input_batch, list(sampled.values()), scheduler.num_spec_tokens_to_schedule

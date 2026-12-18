@@ -118,10 +118,11 @@ class Host(HostKVCache):
     def __init__(self, cache: Cache, ratio: float, size: int, page_size: int) -> None:
         # The platform refuses the memory saver beside this tier, so the storage is never released.
         assert cache.storage is not None, "a token pool holds its storage until it is released"
-        self.layers = cache.storage.layers
+        storage = cache.storage.layers
+        self.layers = [storage[page.storage] for page in cache.pages.layers]
         # Bytes one page of each layer takes on each chip.
         self.sizes = [len(layer) // cache.storage.blocks for layer in self.layers]
-        self.chips = cache.pages.chips
+        self.chips = cache.pages.layers[0].chips
         # SGLang's pool reads these while it allocates the pages.
         self.device_pool = cache
         self.layer_num = self.target_layer_num = cache.layer_num

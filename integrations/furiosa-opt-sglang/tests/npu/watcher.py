@@ -94,7 +94,7 @@ def register() -> None:
     ) -> None:
         init(self, cache, ratio, size, page_size)
         device = engine.HbmBuffer(devices[-1], SCRATCH)
-        scratch.append((device, engine.HostBuffer(SCRATCH * cache.pages.chips)))
+        scratch.append((device, engine.HostBuffer(SCRATCH * self.chips)))
 
     def watched(
         self: offload.Host,

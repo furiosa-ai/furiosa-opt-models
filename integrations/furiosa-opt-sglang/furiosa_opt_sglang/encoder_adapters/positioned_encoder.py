@@ -16,6 +16,8 @@ POSITION_COMPONENTS = 2
 DEFAULT_VIDEO_FRAME_COUNT = 32
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
@@ -59,7 +61,7 @@ class PositionedEncoderAdapter:
                 inputs = await _process_videos(preprocessor, items)
                 return _video_result(inputs, modality)
             case SGLangModality.AUDIO:
-                inputs = await preprocessor._process_audio_items(items, None)
+                inputs = await _process_audio(preprocessor, items)
                 return _audio_result(inputs, modality)
             case _:
                 return None
@@ -90,7 +92,10 @@ class PositionedEncoderAdapter:
         device: engine.Device,
     ) -> engine.encoder.Audio:
         # EncoderPreprocessOutput preserves feature/mask alignment checked by _audio_result.
-        rows = _audio_rows(item.feature, item.feature_attention_mask, input_width)
+        mask = getattr(item, "feature_attention_mask", None)
+        if mask is None:
+            mask = item.input_features_mask
+        rows = _audio_rows(item.feature, mask, input_width)
         return engine.encoder.Audio(
             engine.HostTensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_hbm(device)
         )
@@ -144,31 +149,49 @@ def _visual_result(
 
 
 def _video_result(inputs: Mapping[str, object], modality: Modality) -> EncoderResult:
-    """Use Gemma's processor video axis to restore one EPD item per video."""
+    """Restore one EPD item per video from Gemma's frame counts or explicit video axis."""
     from sglang.srt.managers.schedule_batch import MultimodalDataItem
 
     features = _processor_tensor(inputs, "pixel_values_videos")
     positions = _processor_tensor(inputs, "video_position_ids")
     # EPD checks grid/token counts, but cannot verify processor frames align with position IDs.
     if (
-        features.ndim != 4
-        or positions.ndim != 4
+        features.ndim not in (3, 4)
+        or positions.ndim != features.ndim
         or positions.shape[-1] != POSITION_COMPONENTS
-        or features.shape[:3] != positions.shape[:3]
+        or features.shape[:-1] != positions.shape[:-1]
     ):
         raise ValueError(
             "video processor must return matching "
-            f"[videos, frames, patches, width] and "
-            f"[videos, frames, patches, {POSITION_COMPONENTS}] tensors; got "
+            f"[frames, patches, width] and [frames, patches, {POSITION_COMPONENTS}] tensors "
+            "or those layouts with a leading videos axis; got "
             f"{tuple(features.shape)} and {tuple(positions.shape)}"
         )
+
+    if features.ndim == 3:
+        # Transformers concatenates videos along frames, including unequal video lengths.
+        if "num_frames_per_video" not in inputs:
+            raise ValueError("flattened video frames require num_frames_per_video")
+        counts = _processor_tensor(inputs, "num_frames_per_video")
+        if (
+            counts.ndim != 1
+            or counts.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+            or counts.numel() == 0
+            or bool((counts <= 0).any())
+            or int(counts.sum()) != features.shape[0]
+        ):
+            raise ValueError("num_frames_per_video must partition every frame into nonempty videos")
+        sizes = cast(list[int], counts.tolist())
+        videos = zip(features.split(sizes), positions.split(sizes), strict=True)
+    else:
+        videos = zip(features, positions, strict=True)
 
     items = []
     grids = []
     token_counts = []
-    frame_count = features.shape[1]
-    patch_count = features.shape[2]
-    for video, video_positions in zip(features, positions, strict=True):
+    patch_count = features.shape[-2]
+    for video, video_positions in videos:
+        frame_count = video.shape[0]
         rows = video.reshape(-1, features.shape[-1]).contiguous()
         xy = video_positions.reshape(-1, POSITION_COMPONENTS).contiguous()
         grid = torch.tensor([[frame_count, 1, patch_count]], dtype=torch.long)
@@ -195,7 +218,10 @@ def _audio_result(inputs: Mapping[str, object], modality: Modality) -> EncoderRe
     from sglang.srt.managers.schedule_batch import MultimodalDataItem
 
     features = _processor_tensor(inputs, "input_features")
-    masks = _processor_tensor(inputs, "feature_attention_mask")
+    mask_name = (
+        "feature_attention_mask" if "feature_attention_mask" in inputs else "input_features_mask"
+    )
+    masks = _processor_tensor(inputs, mask_name)
     # SGLang 0.5.22 derives audio_feature_lens_raw from feature_attention_mask.sum(-1); use that
     # same mask as the row-count source instead of rechecking the copied length metadata.
     if features.ndim != 3 or masks.ndim != 2 or features.shape[:2] != masks.shape:
@@ -248,11 +274,37 @@ def _preprocess_result(
     output[feature_key] = torch.cat([item.feature for item in items], dim=0)
     grids = torch.cat(item_grids, dim=0)
     output[grid_key] = grids
-    return EncoderResult(mm_inputs=output, grid_thw=grids, token_counts=token_counts)
+    # The encoder keeps physical patch/frame grids. EPD expands one token per valid output row,
+    # so its wire grids describe those rows rather than the processor's padded patch storage.
+    receiver_grids = (
+        grids
+        if grid_key == "audio_feature_lens_raw"
+        else torch.tensor([[1, 1, count] for count in token_counts], dtype=grids.dtype)
+    )
+    return EncoderResult(mm_inputs=output, grid_thw=receiver_grids, token_counts=token_counts)
 
 
 def _processor_tensor(inputs: Mapping[str, object], key: str) -> torch.Tensor:
     return torch.as_tensor(cast(torch.Tensor, inputs[key])).detach().cpu()
+
+
+async def _process_audio(
+    preprocessor: EncoderPreprocessor, items: Sequence[object]
+) -> Mapping[str, object]:
+    """Keep Gemma's native waveform frames and mask after SGLang loads/resamples the audio."""
+    extractor = getattr(getattr(preprocessor, "audio_processor", None), "feature_extractor", None)
+    if not callable(extractor):
+        raise ValueError("No audio processor available")
+    extract = cast("Callable[..., Mapping[str, object]]", extractor)
+
+    def native(
+        audios: Sequence[object], _modality: Modality, config: Mapping[str, Mapping[str, object]]
+    ) -> Mapping[str, object]:
+        # Generic EPD preprocessing expects attention_mask and conventional output-length rules;
+        # Gemma returns input_features_mask and one output row per valid raw waveform frame.
+        return extract(audios, **config.get("audio", {}))
+
+    return await preprocessor._process_audio_items(items, native)
 
 
 async def _process_videos(

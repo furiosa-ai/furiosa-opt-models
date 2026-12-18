@@ -208,6 +208,38 @@ pub(crate) fn codes<C: M + 'static, In: AxisName, Out: AxisName>(
     })
 }
 
+/// One E4M3 scale per 16 inputs, read once in its physical checkpoint shape.
+pub(crate) fn block_scales<In: AxisName, Out: AxisName>(
+    from: &Checkpoint,
+    context: &mut Context<'_>,
+) -> Result<HostTensor<f8e4m3, Scales<In, Out>>, LoadError> {
+    const { assert!(In::SIZE.is_multiple_of(16)) };
+    let (name, view) = context.tensor(from)?;
+    let (rows, blocks) = (Out::SIZE, In::SIZE / 16);
+    if view.dtype() != Dtype::F8_E4M3 || view.shape() != [rows, blocks] {
+        return Err(LoadError::InvalidData {
+            name,
+            reason: format!("expected F8_E4M3 [{rows}, {blocks}], one scale per 16 inputs"),
+        });
+    }
+    if view
+        .data()
+        .iter()
+        .any(|&value| value & 0x7f == 0x7f || value > 0x80)
+    {
+        return Err(LoadError::InvalidData {
+            name,
+            reason: "block scales must be finite and nonnegative".into(),
+        });
+    }
+    HostTensor::try_from(HostBuffer::from_vec(view.data().to_vec())).map_err(|error| {
+        LoadError::InvalidData {
+            name,
+            reason: error.to_string(),
+        }
+    })
+}
+
 /// The tensor scales `leaves` beside the context's name, absent ones reported together.
 pub(crate) fn scales<const N: usize>(
     from: &Checkpoint,
@@ -349,5 +381,90 @@ mod tests {
             );
         }
         assert_eq!(missing(read(&[], "", scale)), ["s"]);
+    }
+
+    /// Every physical block scale survives loading in its original row and block order.
+    #[test]
+    fn reads_block_scale_bytes_once_per_sixteen_inputs() {
+        let values = vec![0x00, 0x38, 0x40, 0x46];
+        let tensors = [(
+            "proj.weight_scale",
+            Dtype::F8_E4M3,
+            &[2, 2][..],
+            values.clone(),
+        )];
+        let loaded = read(
+            &tensors,
+            "proj.weight_scale",
+            block_scales::<Inputs, Outputs>,
+        )
+        .unwrap();
+        assert_eq!(Vec::<u8>::from(loaded.into_buffer()), values);
+    }
+
+    /// Full per-input matrices and other shapes or dtypes cannot stand in for block scales.
+    #[test]
+    fn refuses_non_block_scale_shapes_and_dtypes() {
+        for (dtype, shape) in [
+            (Dtype::F8_E4M3, &[2, 32][..]),
+            (Dtype::F8_E4M3, &[2, 1][..]),
+            (Dtype::F8_E4M3, &[1, 4][..]),
+            (Dtype::F8_E4M3, &[1, 2, 2][..]),
+            (Dtype::BF16, &[2, 2][..]),
+        ] {
+            let bytes = vec![0; shape.iter().product::<usize>() * dtype.size()];
+            let tensors = [("proj.weight_scale", dtype, shape, bytes)];
+            assert_eq!(
+                invalid(read(
+                    &tensors,
+                    "proj.weight_scale",
+                    block_scales::<Inputs, Outputs>,
+                )),
+                (
+                    "proj.weight_scale".to_owned(),
+                    "expected F8_E4M3 [2, 2], one scale per 16 inputs".to_owned(),
+                ),
+                "{dtype:?} {shape:?}"
+            );
+        }
+        assert_eq!(
+            missing(read(
+                &[],
+                "proj.weight_scale",
+                block_scales::<Inputs, Outputs>,
+            )),
+            ["proj.weight_scale"]
+        );
+    }
+
+    /// The tiled scale contract permits signed zero and rejects negative or NaN scales.
+    #[test]
+    fn preserves_finite_nonnegative_block_scale_contract() {
+        let valid = vec![0, 0x80, 0x38, 0x7e];
+        let loaded = read(
+            &[("weight_scale", Dtype::F8_E4M3, &[2, 2][..], valid.clone())],
+            "weight_scale",
+            block_scales::<Inputs, Outputs>,
+        )
+        .unwrap();
+        assert_eq!(Vec::<u8>::from(loaded.into_buffer()), valid);
+        for invalid_value in [0x7f, 0xff, 0xb8] {
+            assert_eq!(
+                invalid(read(
+                    &[(
+                        "weight_scale",
+                        Dtype::F8_E4M3,
+                        &[2, 2][..],
+                        vec![invalid_value; 4]
+                    )],
+                    "weight_scale",
+                    block_scales::<Inputs, Outputs>,
+                )),
+                (
+                    "weight_scale".to_owned(),
+                    "block scales must be finite and nonnegative".to_owned(),
+                )
+            );
+        }
     }
 }

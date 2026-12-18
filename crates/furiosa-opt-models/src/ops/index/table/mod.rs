@@ -4,7 +4,6 @@
 use crate::Op;
 use crate::ops::attention::gqa::Cache;
 use crate::ops::index::gather::RowStorage;
-use crate::ops::linear::Groups;
 use crate::tensor::cache::Block;
 use crate::tensor::scalar::{self, Value};
 use crate::tensor::{
@@ -28,6 +27,22 @@ pub type Offset<Chips = m![1]> = HbmTensor<i32, Chips, m![Single]>;
 /// `D`, laid out as `O`. The caller supplies indices whose product with the row size fits I32.
 #[derive(DeviceSend)]
 pub struct ByteOffset<D, S, O = m![Single]>(PhantomData<(D, S, O)>);
+
+/// A bounded packet transfer for a launch's row indices.
+#[derive(Clone, Debug)]
+struct OffsetTileRows<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for OffsetTileRows<Rows> {
+    const NAME: Ident = Ident::new("OffsetTileRows");
+    const SIZE: usize = {
+        let mut rows = if Rows::SIZE < 32 { Rows::SIZE } else { 32 };
+        while Rows::SIZE % rows != 0 || rows % Lanes::<Rows>::SIZE != 0 {
+            rows -= 1;
+            assert!(rows >= Lanes::<Rows>::SIZE);
+        }
+        rows
+    };
+}
 
 impl<D, S, O> Default for ByteOffset<D, S, O> {
     fn default() -> Self {
@@ -63,25 +78,55 @@ impl<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M> Op<&HbmTensor<i32, Chips, 
         ids: &HbmTensor<i32, Chips, Packets<Rows>>,
     ) -> Self::Output {
         use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices};
+        type TileRows<Rows> = OffsetTileRows<Rows>;
+        type TileAxis<Rows> = Symbol<TileRows<Rows>>;
+        type TileCount<Rows> = m![Rows / ({ TileAxis<Rows> })];
+        type TileExtent<Rows> = m![Rows % ({ TileAxis<Rows> })];
+        type TileGroups<Rows> = m![{ TileExtent<Rows> } / ({ Symbol<Lanes<TileRows<Rows>>> })];
+        type TileLanes<Rows> = m![{ TileExtent<Rows> } % ({ Symbol<Lanes<TileRows<Rows>>> })];
+        type TilePackets<Rows> = m![{ TileGroups<Rows> }, { TileLanes<Rows> } # 8];
+        type TileSource<Rows> = m![
+            { TileCount<Rows> } = 1 # ({ TileCount<Rows> }),
+            { TileGroups<Rows> },
+            { TileLanes<Rows> } # 8
+        ];
 
-        let ids: DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>> =
-            ids.to_dm(&mut device.tdma);
-        let offsets: DmTensor<i32, Chips, Cluster, BroadcastSlices, Packets<Rows>> = device
-            .main
-            .begin(ids.view())
-            .fetch::<m![{ Groups<Rows> }], m![{ Layout<Rows>::Lanes } # 8]>()
-            .fetch_cast::<i32>()
-            .collect::<m![{ Groups<Rows> }], m![{ Layout<Rows>::Lanes } # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(
-                FxpBinaryOp::MulInt,
-                const { (S::SIZE * D::BITS / 8) as i32 },
-            )
-            .vector_final()
-            .commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
-            .commit();
-        offsets.to_hbm(&mut device.tdma)
+        const { assert!(Rows::SIZE == O::SIZE) };
+        let mut output: HbmTensor<i32, Chips, m![Rows]> = HbmTensor::new();
+        #[unroll]
+        for tile in 0..<TileCount<Rows> as M>::SIZE {
+            let ids: DmTensor<i32, Chips, Cluster, BroadcastSlices, TilePackets<Rows>> = ids
+                .view()
+                .tile::<TileCount<Rows>, 1, TileSource<Rows>>(tile)
+                .to_dm(&mut device.tdma);
+            let offsets: DmTensor<i32, Chips, Cluster, BroadcastSlices, TilePackets<Rows>> = device
+                .main
+                .begin(ids.view())
+                .fetch::<TileGroups<Rows>, m![{ TileLanes<Rows> } # 8]>()
+                .fetch_cast::<i32>()
+                .collect::<TileGroups<Rows>, m![{ TileLanes<Rows> } # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(
+                    FxpBinaryOp::MulInt,
+                    const { (S::SIZE * D::BITS / 8) as i32 },
+                )
+                .vector_final()
+                .commit_trim::<m![{ TileLanes<Rows> } # 8]>()
+                .commit();
+            let tile_offsets: HbmTensor<i32, Chips, TileExtent<Rows>> =
+                offsets.to_hbm(&mut device.tdma);
+            tile_offsets.view().to_hbm_view(
+                &mut device.tdma,
+                output.view_mut().tile::<TileCount<Rows>, 1, m![
+                    { TileCount<Rows> } = 1 #{!} ({ TileCount<Rows> }),
+                    { TileExtent<Rows> }
+                ]>(tile),
+            );
+        }
+        // SAFETY: each bounded transfer writes contiguous row offsets in order; `O` has the same
+        // number of elements and only changes their compile-time axis names.
+        unsafe { output.reshape() }
     }
 }
 
@@ -383,7 +428,8 @@ type Entries<Chips, R> = DmTensor<i32, Chips, Cluster, m![R # 256], m![BlockInde
 
 impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
     /// Each row's pool-block byte offsets for the windows the rows span: its table's window rows
-    /// from its first window, `bytes` a block; a window past the table reads its last row.
+    /// from its first window, `bytes` a block; a window past its visible history reads its last
+    /// padded table row.
     pub(crate) fn table<B: AxisName>(
         &self,
         device: &mut Device,
@@ -424,6 +470,37 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
             .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
             .commit();
         let base = operand(device, &base);
+        // Rows can cross a sliding-window boundary in the same call. The longest span
+        // drives the shared gather, so a shorter row may overfetch another window.
+        // Reuse that row's last padded table row rather than read past its history.
+        let last: Vector<R, i32, Chips> = device
+            .main
+            .begin(self.span.view())
+            .fetch::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
+            .collect::<m![R / ({ Lane<R> })], m![R % ({ Lane<R> }) # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxp, 1)
+            .vector_fxp(
+                FxpBinaryOp::ArithRightShift,
+                const { Cache::SIZE.ilog2() as i32 },
+            )
+            .vector_fxp(
+                FxpBinaryOp::MulInt,
+                const { (BlockIndex::SIZE * size_of::<i32>()) as i32 },
+            )
+            // ClipAdd is separate from the FxpAdd ALU used by subtraction above.
+            .vector_clip(ClipBinaryOpI32::AddFxp, &base)
+            // A zero span computes the preceding window; clamp it back to this row's base.
+            .vector_clip(ClipBinaryOpI32::Max, &base)
+            .vector_clip(
+                ClipBinaryOpI32::Min,
+                const { ((B::SIZE - BlockIndex::SIZE) * size_of::<i32>()) as i32 },
+            )
+            .vector_final()
+            .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
+            .commit();
+        let last = operand(device, &last);
         let windows: Table<Chips, W, R> = rows.to_dm(&mut device.tdma);
         let offsets: Table<Chips, W, R> = device
             .main
@@ -433,11 +510,8 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_fxp(FxpBinaryOp::AddFxp, &base)
+            .vector_clip(ClipBinaryOpI32::Min, &last)
             .vector_clip(ClipBinaryOpI32::Max, 0)
-            .vector_clip(
-                ClipBinaryOpI32::Min,
-                const { ((B::SIZE - BlockIndex::SIZE) * size_of::<i32>()) as i32 },
-            )
             .vector_final()
             .commit_trim::<m![R % ({ Lane<R> }) # 8]>()
             .commit();
@@ -776,9 +850,174 @@ mod tests {
 
     type PrefixGroups = QueryGroups<4>;
 
+    type OffsetRows = crate::tensor::axis::Rows<64>;
+    type SlidingRows = crate::tensor::axis::Rows<64>;
     type PrefixQuery<Count> = HbmTensor<bf16, Chip, m![Count, KvHeads, PrefixGroups, Head]>;
     type PrefixOutput<Count> = HbmTensor<bf16, Chip, m![KvHeads, Count, PrefixGroups, Head]>;
     type Bias<Count> = HbmTensor<f32, Chip, m![Count, Chunks, Cache]>;
+
+    #[device(chip = 1)]
+    fn offsets_64(
+        device: &mut Device,
+        ids: &HbmTensor<i32, Chip, Packets<OffsetRows>>,
+    ) -> HbmTensor<i32, Chip, m![OffsetRows]> {
+        ByteOffset::<bf16, m![3840], m![OffsetRows]>::default().forward(device, ids)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn byte_offsets_tile_wide_id_packets() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(offsets_64.topology());
+        let ids = HostTensor::<i32, Packets<OffsetRows>>::from_vec((0..64).collect::<Vec<_>>())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+        let offsets = launch(offsets_64, (&mut device, &ids))
+            .await
+            .unwrap()
+            .to_host::<m![OffsetRows]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(offsets, (0..64).map(|id| id * 3840 * 2).collect::<Vec<_>>());
+    }
+
+    axes![SlidingWindows = 3, SlidingTable = 6144];
+
+    #[device(chip = 1)]
+    fn sliding_tables(
+        device: &mut Device,
+        window: &Value,
+        starts: &HbmTensor<i32, Chip, m![SlidingWindows, { Packets<SlidingRows> }]>,
+        rows: &HbmTensor<i32, Chip, m![SlidingWindows, { Packets<SlidingRows> }]>,
+        lengths: &HbmTensor<i32, Chip, m![SlidingRows]>,
+        blocks: &HbmTensor<i32, Chip, m![SlidingTable]>,
+        tables: &HbmTensor<i32, Chip, m![SlidingRows]>,
+    ) -> (
+        HbmTensor<i32, Chip, m![SlidingRows, SlidingWindows, BlockIndex]>,
+        BlockCounts<SlidingRows, SlidingWindows>,
+    ) {
+        let lengths = vector(device, lengths);
+        let extents = Extents::new(device, (window, starts), &lengths);
+        let table = extents.table(device, (rows, blocks), tables, 131_072);
+        (table, extents.counts)
+    }
+
+    /// A shared read may overfetch the third window of a row that sees only two.
+    /// Poison beyond the padded history makes crossing its end observable in the table itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn sliding_tables_repeat_each_rows_last_window_across_boundaries() {
+        const WINDOW: usize = 1024;
+        const PAGE_BYTES: usize = 131_072;
+        const FIRST_BLOCK: usize = 100;
+        const POISON_BLOCK: i32 = 9000;
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(sliding_tables.topology());
+        let window = count(WINDOW).to_hbm(&mut device.pdma).await.unwrap();
+        let starts = HostTensor::<i32, m![SlidingWindows, { Packets<SlidingRows> }]>::from_vec(
+            (0..SlidingWindows::SIZE)
+                .flat_map(|w| std::iter::repeat_n(-((w * Cache::SIZE) as i32), SlidingRows::SIZE)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let rows = HostTensor::<i32, m![SlidingWindows, { Packets<SlidingRows> }]>::from_vec(
+            (0..SlidingWindows::SIZE).flat_map(|w| {
+                std::iter::repeat_n((w * BlockIndex::SIZE * 4) as i32, SlidingRows::SIZE)
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let tables = HostTensor::<i32, m![SlidingRows]>::zero()
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        for (cached, live) in [(448, 64), (960, 64), (1472, 64), (1984, 64), (2368, 55)] {
+            let lengths: Vec<_> = (0..SlidingRows::SIZE)
+                .map(|row| if row < live { cached + row + 1 } else { 0 })
+                .collect();
+            let used = (cached + live).div_ceil(Block::SIZE);
+            let padded = used.next_multiple_of(BlockIndex::SIZE);
+            let blocks =
+                HostTensor::<i32, m![SlidingTable]>::from_vec((0..SlidingTable::SIZE).map(|at| {
+                    if at < padded {
+                        (FIRST_BLOCK + at.min(used - 1)) as i32
+                    } else {
+                        POISON_BLOCK
+                    }
+                }))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let input = HostTensor::<i32, m![SlidingRows]>::from_vec(
+                lengths.iter().map(|&length| length as i32),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let (table, counts) = launch(
+                sliding_tables,
+                (
+                    &mut device,
+                    &window,
+                    &starts,
+                    &rows,
+                    &input,
+                    &blocks,
+                    &tables,
+                ),
+            )
+            .await
+            .unwrap();
+            let table = table
+                .to_host::<m![SlidingRows, SlidingWindows, BlockIndex]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let counts = counts
+                .to_host::<m![SlidingWindows, SlidingRows]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let spans: Vec<_> = lengths
+                .iter()
+                .map(|&length| {
+                    let first = length.saturating_sub(WINDOW) / Cache::SIZE * Cache::SIZE;
+                    (first, length - first)
+                })
+                .collect();
+            let shared = spans
+                .iter()
+                .map(|&(_, span)| span.div_ceil(Cache::SIZE))
+                .max()
+                .unwrap();
+            for (row, &(first, span)) in spans.iter().enumerate() {
+                for w in 0..SlidingWindows::SIZE {
+                    let readable = span.saturating_sub(w * Cache::SIZE).min(Cache::SIZE);
+                    assert_eq!(
+                        counts[w * SlidingRows::SIZE + row],
+                        readable.div_ceil(Block::SIZE) as i32,
+                        "cached {cached}, row {row}, window {w} visibility",
+                    );
+                    if w >= shared {
+                        continue;
+                    }
+                    let window = first / Cache::SIZE + w.min(span.saturating_sub(1) / Cache::SIZE);
+                    for block in 0..BlockIndex::SIZE {
+                        let index = (row * SlidingWindows::SIZE + w) * BlockIndex::SIZE + block;
+                        let id = FIRST_BLOCK + (window * BlockIndex::SIZE + block).min(used - 1);
+                        assert_eq!(
+                            table[index],
+                            (id * PAGE_BYTES) as i32,
+                            "cached {cached}, row {row}, window {w}, block {block}",
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[device(chip = 1)]
     fn checked(

@@ -11,6 +11,7 @@ pub(crate) struct Geometry<
     Rows,
     Groups,
     Head,
+    HeadAxis,
     Keys,
     Key,
     const SHARDS: usize,
@@ -25,6 +26,7 @@ pub(crate) struct Geometry<
         Rows,
         Groups,
         Head,
+        HeadAxis,
         Keys,
         Key,
     )>,
@@ -33,13 +35,14 @@ pub(crate) struct Geometry<
 impl<
     Chip: M,
     Cluster: M,
-    Slices: M,
+    Slices: M + 'static,
     Agreed: M,
     Merged: M,
     Rows: M,
     Groups: M,
-    Head: M,
-    Keys: M,
+    Head: M + 'static,
+    HeadAxis: AxisName,
+    Keys: M + 'static,
     Key: AxisName,
     const SHARDS: usize,
     const SCALE: usize,
@@ -53,6 +56,7 @@ impl<
         Rows,
         Groups,
         Head,
+        HeadAxis,
         Keys,
         Key,
         SHARDS,
@@ -67,6 +71,7 @@ impl<
     type Rows = Rows;
     type Groups = Groups;
     type Head = Head;
+    type HeadAxis = HeadAxis;
     type Keys = Keys;
     type Key = Key;
 

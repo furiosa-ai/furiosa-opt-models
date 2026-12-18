@@ -3,7 +3,7 @@
 
 pub use appended::Appended;
 
-pub use cache::{Cached, KeyValue};
+pub use cache::{Cached, KeyValue, SingleKvWindowed};
 
 pub use cross::{Cross, PositionedCross, PositionedKeyValue, PositionedProjection};
 

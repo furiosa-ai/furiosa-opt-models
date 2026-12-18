@@ -22,6 +22,22 @@ pub struct Affine<Matrix, Offset> {
     pub bias: Offset,
 }
 
+/// A matrix whose checkpoint leaves already name their weights and scales, with no bias.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Matrix))]
+pub struct Unbiased<Matrix>(#[load(rename = "")] pub Matrix);
+
+impl<I, O, Matrix> Op<I> for Unbiased<Matrix>
+where
+    for<'a> Affine<&'a Matrix, ()>: Op<I, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        Affine::new(&self.0, ()).forward(device, input)
+    }
+}
+
 impl<Matrix, Offset> Affine<Matrix, Offset> {
     /// Retain the weight and bias representations for the selected projection form.
     pub fn new(weight: Matrix, bias: Offset) -> Self {

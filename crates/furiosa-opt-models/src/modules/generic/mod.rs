@@ -9,7 +9,7 @@ pub use collection::{Stacked, View};
 pub use each::Each;
 pub use fork::Fork;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
-pub use interleave::{Branch, Interleave};
+pub use interleave::{Branch, Interleave, PerGroup};
 pub(crate) use layers::Collection;
 pub use layers::{Layers, Repeat, Rolled, Unrolled};
 pub(crate) use order::Order;

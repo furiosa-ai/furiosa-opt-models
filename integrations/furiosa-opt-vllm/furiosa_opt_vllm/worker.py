@@ -30,6 +30,7 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from furiosa_opt_vllm import cache, residency
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
+from furiosa_opt_vllm.ec_connector import install_gemma4_consumer_connector
 from furiosa_opt_vllm.encoder import Encoder
 from furiosa_opt_vllm.model_runner import FuriosaModelRunner
 from furiosa_opt_vllm.selection import Sampling, Speculation
@@ -83,6 +84,7 @@ class FuriosaWorker(WorkerBase):
         self.runner = FuriosaModelRunner(self.vllm_config)
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
+        install_gemma4_consumer_connector(self.vllm_config)
 
     @override
     def shutdown(self) -> None:
@@ -133,6 +135,7 @@ class FuriosaWorker(WorkerBase):
         return self._runner().available_memory()
 
     def reset_encoder_cache(self) -> None:
+        self._runner().encoder_cache.clear()
         model = self._runner().model
         match model:
             case Encoder():

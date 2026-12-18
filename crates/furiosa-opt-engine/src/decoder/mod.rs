@@ -19,10 +19,13 @@
 mod adapters;
 mod batch;
 mod cache;
+mod gemma4;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
-pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
+pub use cache::{Cache, CacheSpec, Group, Kind, Layers, Pool};
+pub use furiosa_opt_models::modules::language::EmbeddingOverride;
+pub use gemma4::Gemma4;
 
 use crate::load::{self, Quantization};
 use crate::registry::Implementation;
@@ -75,9 +78,8 @@ pub struct Request {
     /// `[n, n]` bytes, row-major: whether appended row `i` sees appended row `j`; every row sees
     /// the cached positions. `None` is causal.
     pub mask: Option<HbmBuffer>,
-    /// BF16 rows of the body's width that replace the embedding of the appended rows from each
-    /// offset on.
-    pub overrides: Vec<(usize, HbmBuffer)>,
+    /// BF16 rows replacing the embeddings at their appended-row offsets.
+    pub overrides: Vec<EmbeddingOverride>,
 }
 
 impl Clone for Request {
@@ -93,9 +95,7 @@ impl Clone for Request {
             adapter: self.adapter,
             positions: self.positions.as_ref().map(alias),
             mask: self.mask.as_ref().map(alias),
-            overrides: (self.overrides.iter())
-                .map(|(offset, rows)| (*offset, alias(rows)))
-                .collect(),
+            overrides: self.overrides.clone(),
         }
     }
 }
@@ -173,6 +173,8 @@ pub trait Model: Send + Sync {
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
+    /// Hidden features per BF16 embedding row accepted by this decoder, or `None` when unsupported.
+    const EMBEDDING_WIDTH: Option<usize> = None;
     /// What a call returns: the kept rows' token IDs, hidden values or scores.
     type Output: TryInto<HbmTensor, Error = io::Error>;
     /// The views a call borrows of a cache's layers.
@@ -183,6 +185,16 @@ pub trait Model: Send + Sync {
 
     /// What one call holds when its rows' attention is tiled as `tiling` says.
     fn limits(tiling: Tiling) -> Limits;
+
+    /// Capture config-dependent call bounds without loading a weight or opening a device.
+    fn config_limits(_: &Checkpoint, tiling: Tiling) -> Result<Limits, LoadError> {
+        Ok(Self::limits(tiling))
+    }
+
+    /// Bounds of a directly loaded Rust model, captured once by its instance.
+    fn loaded_limits(&self, tiling: Tiling) -> Limits {
+        Self::limits(tiling)
+    }
 
     /// Views of `storage`, the layers of a cache allocated for this decoder.
     fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers>;
@@ -212,11 +224,17 @@ pub trait Model: Send + Sync {
 pub struct Instance<D> {
     decoder: D,
     tiling: Tiling,
+    limits: Limits,
 }
 
-impl<D> Instance<D> {
+impl<D: Model> Instance<D> {
     pub fn new(decoder: D, tiling: Tiling) -> Self {
-        Self { decoder, tiling }
+        let limits = decoder.loaded_limits(tiling);
+        Self {
+            decoder,
+            tiling,
+            limits,
+        }
     }
 
     pub fn decoder(&self) -> &D {
@@ -256,8 +274,7 @@ impl<'r, 'c, 'l, 'a, D: Model>
         (cache, adapters): (&'c Cache, &'l [Option<&'a D::Adapter>]),
         requests: &'r [Request],
     ) -> io::Result<D::Output> {
-        let limits = D::limits(self.tiling);
-        let batch = Batch::new(requests, &limits, cache, adapters)?;
+        let batch = Batch::new(requests, &self.limits, cache, adapters, D::EMBEDDING_WIDTH)?;
         let mut layers = cache.lend(D::layers)?;
         self.decoder
             .call(device, &mut layers, batch, self.tiling)
@@ -267,6 +284,7 @@ impl<'r, 'c, 'l, 'a, D: Model>
 
 /// A stateless decoder executable as a framework serves it, one object whatever its model.
 pub trait Served: Send + Sync {
+    /// The cache geometry and call bounds captured by this serving instance.
     fn limits(&self) -> Limits;
 
     /// What a call returns of each kept row.
@@ -300,21 +318,23 @@ pub trait Served: Send + Sync {
 
 pub(crate) struct Stateless<D> {
     tiling: Tiling,
+    limits: Limits,
     _marker: PhantomData<fn() -> D>,
 }
 
-impl<D> Stateless<D> {
-    pub(crate) fn new(tiling: Tiling) -> Self {
-        Self {
+impl<D: Model> Stateless<D> {
+    pub(crate) fn configured(source: &Checkpoint, tiling: Tiling) -> Result<Self, LoadError> {
+        Ok(Self {
             tiling,
+            limits: D::config_limits(source, tiling)?,
             _marker: PhantomData,
-        }
+        })
     }
 }
 
 impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> {
     fn limits(&self) -> Limits {
-        D::limits(self.tiling)
+        self.limits.clone()
     }
 
     fn output(&self) -> Output {
@@ -354,8 +374,7 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let limits = D::limits(self.tiling);
-            let batch = Batch::new(requests, &limits, cache, &adapters)?;
+            let batch = Batch::new(requests, &self.limits, cache, &adapters, D::EMBEDDING_WIDTH)?;
             let mut layers = cache.lend(D::layers)?;
             let rows = decoder
                 .call(device, &mut layers, batch, self.tiling)
@@ -492,7 +511,7 @@ impl Decoder {
                 });
             }
             Ok(Self {
-                served: implementation.serve_decoder(options.tiling),
+                served: implementation.serve_decoder(checkpoint, options.tiling)?,
                 architecture,
                 implementation,
                 scope,
@@ -929,7 +948,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             }],
             groups: vec![Group {
                 pool: 0,
-                layers: 0..S::LAYERS,
+                layers: (0..S::LAYERS).into(),
                 kind: Kind::Paged,
                 window: None,
             }],
@@ -982,6 +1001,48 @@ mod tests {
     use super::*;
     use furiosa_opt_models::models::decoder::attention::qwen3;
     use furiosa_opt_std::prelude::Topology;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingLimits(AtomicUsize);
+
+    impl Model for CountingLimits {
+        const OUTPUT: Output = Output::Tokens;
+        type Output = Rows<i32, m![1]>;
+        type Layers = ();
+        type Adapter = Infallible;
+
+        fn limits(_: Tiling) -> Limits {
+            Limits {
+                window: 64,
+                rows: 8,
+                prompt_slots: None,
+                cache: CacheSpec {
+                    pools: Vec::new(),
+                    groups: Vec::new(),
+                },
+                adapters: 0,
+            }
+        }
+
+        fn loaded_limits(&self, tiling: Tiling) -> Limits {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Self::limits(tiling)
+        }
+
+        fn layers(_: &[HbmBuffer]) -> io::Result<Self::Layers> {
+            Ok(())
+        }
+
+        async fn call(
+            &self,
+            _: &mut Device,
+            _: &mut Self::Layers,
+            _: Batch<'_, Self::Adapter>,
+            _: Tiling,
+        ) -> io::Result<Self::Output> {
+            unreachable!("the limits test does not serve a call")
+        }
+    }
 
     /// A launch of Qwen3-4B admits and plans a call past the 40960 positions a Qwen3 checkpoint
     /// declares, up to the context its size is compiled for: decode rows and a prompt that end at
@@ -1022,7 +1083,7 @@ mod tests {
             for row in 0..rows / 2 {
                 requests.push(request(1, context, 2 + row)?);
             }
-            let batch = Batch::<Infallible>::new(&requests, &limits, &cache, &[])?;
+            let batch = Batch::<Infallible>::new(&requests, &limits, &cache, &[], None)?;
             batch.operands::<
                 launch::Capacity<S>,
                 <S as Decode>::Reach,
@@ -1073,7 +1134,10 @@ mod tests {
         assert_eq!(decoder.tiling(), Tiling::Adaptive);
         assert_eq!(decoder.output(), Output::Tokens);
         assert!(decoder.adapters().is_some());
-        assert_eq!(decoder.limits().cache.groups[0].layers, 0..28);
+        assert_eq!(
+            decoder.limits().cache.groups[0].layers,
+            Layers::Contiguous(0..28)
+        );
 
         let quantized = Decoder::new(
             &checkpoint,
@@ -1111,5 +1175,16 @@ mod tests {
             ),
             Err(LoadError::Unsupported { name, .. }) if name == "adapters"
         ));
+    }
+    #[test]
+    fn instance_captures_decoder_limits_once() {
+        let instance = Instance::new(CountingLimits(AtomicUsize::new(0)), Tiling::Fixed);
+        let first = &instance.limits;
+        let second = &instance.limits;
+
+        assert_eq!(first.window, 64);
+        assert_eq!(first, second);
+        assert!(std::ptr::eq(first, second));
+        assert_eq!(instance.decoder().0.load(Ordering::Relaxed), 1);
     }
 }

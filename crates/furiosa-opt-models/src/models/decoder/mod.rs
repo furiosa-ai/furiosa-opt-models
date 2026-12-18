@@ -780,7 +780,7 @@ pub mod form {
         type Stored = f4e2m1;
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
-            linear::Affine<
+            linear::affine::Unbiased<
                 tensor::form::BlockScaled<
                     In,
                     Out,
@@ -792,7 +792,6 @@ pub mod form {
                     V,
                     X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
                 >,
-                (),
             >;
 
         const REQUIREMENT: Requirement = Requirement::Undeclared;

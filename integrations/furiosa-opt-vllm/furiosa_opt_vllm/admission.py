@@ -156,6 +156,20 @@ def engine_cache(model: ModelConfig | None) -> bool:
     )
 
 
+def gemma4_ec_consumer(config: VllmConfig) -> bool:
+    """Whether `config` serves Gemma 4 as a consumer of the example encoder cache."""
+    transfer = config.ec_transfer_config
+    model = config.model_config
+    return (
+        transfer is not None
+        and transfer.ec_connector == "ECExampleConnector"
+        and transfer.ec_role == "ec_consumer"
+        and model is not None
+        and model.hf_config.model_type == "gemma4_unified"
+        and not config.is_mm_encoder_only
+    )
+
+
 # The projections the engine adds an adapter's updates to, in BF16, and the packed projections
 # vLLM names instead of some of them.
 PROJECTIONS: Final = frozenset(
@@ -351,18 +365,21 @@ CONTRACTS: Final = (
         ),
         "offloads the KV cache without sleep mode, which frees the cache its host tier copies",
     ),
-    # A consumer needs the checkpoint's language model, which the engine does not serve; of vLLM's
-    # connectors, the example one saves a producer's host rows as they are.
+    # The engine serves the Gemma 4 language model, which consumes the host rows its encoder
+    # producer saved through vLLM's example connector.
     Contract(
         "ec_transfer_config",
         lambda c: (
             c.ec_transfer_config is None
             or (
-                c.ec_transfer_config.is_encode_only
-                and c.ec_transfer_config.ec_connector == "ECExampleConnector"
+                c.ec_transfer_config.ec_connector == "ECExampleConnector"
+                and (
+                    (c.is_mm_encoder_only and c.ec_transfer_config.is_encode_only)
+                    or gemma4_ec_consumer(c)
+                )
             )
         ),
-        "serves an encoder cache connector only as an encoder-only ECExampleConnector producer",
+        "serves ECExampleConnector producers and Gemma 4 consumers",
     ),
     Contract(
         "VLLM_BATCH_INVARIANT",
