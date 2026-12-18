@@ -1565,7 +1565,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn rotates_partial_and_full_live_head_prefixes() {
         let _lease = DEVICE.lock().await;
-        let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         check_live_rotation::<Head512, Rotated128>(&mut device).await;
         check_live_rotation::<Head256, Head256>(&mut device).await;
     }
