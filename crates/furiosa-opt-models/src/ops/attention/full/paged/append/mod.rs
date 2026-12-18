@@ -1997,7 +1997,9 @@ mod tests {
         };
         let attention = Attention {
             heads: PhantomData,
-            scale: f32::from_bits(crate::ops::attention::geometry::scale(Head::SIZE) as u32),
+            // FP32 bits 0x3db504f3 = geometry::scale(128). Keep the u128
+            // geometry calculation on the host, outside NPU kernel lowering.
+            scale: 0.0883883461356163f32,
         };
         Attend.forward(
             device,
@@ -2237,6 +2239,7 @@ mod tests {
         // inputs. HF's saved SDPA result remains a separate comparator.
         let geometry_scale =
             f32::from_bits(crate::ops::attention::geometry::scale(Head::SIZE) as u32);
+        assert_eq!(geometry_scale.to_bits(), 0.0883883461356163f32.to_bits());
         let mut cpu = Vec::with_capacity(TOKENS * QUERY_WIDTH);
         for row in 0..TOKENS {
             for head in 0..16 {
