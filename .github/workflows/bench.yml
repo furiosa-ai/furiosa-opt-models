@@ -11,6 +11,8 @@ on:
       image: {description: Immutable OCI digest reference of the runner image., type: string, required: true}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, required: true}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: {required: false}
 
 permissions: {contents: read, packages: read}
 
@@ -84,10 +86,18 @@ jobs:
       - name: Fetch forward checkpoints
         uses: ./.github/actions/setup/checkpoints
 
+      - name: Configure AWS credentials
+        if: inputs.archive-source == 's3'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ vars.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
       - name: Download Rust test archive from S3
         if: inputs.archive-source == 's3'
         run: >-
-          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          uvx --from awscli aws s3 cp --region "$AWS_REGION"
           "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
           rust.tar.zst --only-show-errors
 

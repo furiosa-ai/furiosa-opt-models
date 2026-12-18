@@ -152,6 +152,8 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   bench:
     needs: [changes, build]
@@ -168,6 +170,8 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
+    secrets:
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
 
   # Branch protection needs one always-present check so pure-docs PRs that skip build and test stay green.
   run:
