@@ -160,8 +160,9 @@ class Decoder:
         that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
 
         Raises:
-            ValueError: A request breaks a rule of the call, names an empty slot, `weights` were
-                loaded for another model, or a cache, tensor or adapter lies on another device.
+            ValueError: A request breaks a rule of the call, names an empty slot, repeats an
+                adapter object in multiple slots, `weights` were loaded for another model, or a
+                cache, tensor or adapter lies on another device.
             NotImplementedError: A request asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """

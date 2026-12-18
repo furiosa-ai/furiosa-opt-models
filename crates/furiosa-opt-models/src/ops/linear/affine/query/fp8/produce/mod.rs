@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::Begin;
+use crate::modules::generic::Either;
 use crate::ops::linear::query::group::{TilePair, Tiles};
 use crate::ops::linear::query::launch::{Launch, Next};
 use crate::tensor::live::Live;
@@ -20,6 +21,28 @@ pub(crate) type Single = Tiles<1>;
 pub struct Quantized<Hidden: AxisName, KvHeads: AxisName, All: AxisName> {
     lanes: lanes::Lanes<Hidden, All>,
     next: Period<Hidden, TilePair, KvHeads>,
+}
+
+/// Routes a pair or the last single tile to its matching FP8 projection.
+impl<Hidden: AxisName, KvHeads: AxisName, W, PairOutput, SingleOutput>
+    Op<&Either<Period<Hidden, TilePair, KvHeads>, Period<Hidden, Tiles<1>, KvHeads>>>
+    for Affine<W, ()>
+where
+    Self: for<'a> Op<&'a Period<Hidden, TilePair, KvHeads>, Output = PairOutput>
+        + for<'a> Op<&'a Period<Hidden, Tiles<1>, KvHeads>, Output = SingleOutput>,
+{
+    type Output = Either<PairOutput, SingleOutput>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        period: &Either<Period<Hidden, TilePair, KvHeads>, Period<Hidden, Tiles<1>, KvHeads>>,
+    ) -> Self::Output {
+        match period {
+            Either::Left(rows) => Either::Left(self.forward(device, rows)),
+            Either::Right(rows) => Either::Right(self.forward(device, rows)),
+        }
+    }
 }
 
 /// The value projection begins the input its siblings read, as the periods' row scales lie in the

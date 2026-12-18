@@ -10,50 +10,22 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from conftest import leased_llm
 from integrations.conftest import INVENTORY
+from lora_fixture import MODEL, save_adapters
 
 if TYPE_CHECKING:
     from vllm import LLM
     from vllm.lora.request import LoRARequest
+    from vllm.outputs import RequestOutput
 
-MODEL = "Qwen/Qwen3-0.6B"
 PROMPT = "Explain briefly why the sky is blue."
+CACHE_PROMPT = (PROMPT + " ") * 8
 TOKENS = 8
-ATTENTION = ["q_proj", "k_proj", "v_proj", "o_proj"]
-MLP = ["gate_proj", "up_proj", "down_proj"]
 
 
 @pytest.fixture(scope="module")
 def adapters(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    """PEFT checkpoints of the model saved by PEFT: of rank 32, the adapter terms' rank, on every
-    attention and MLP projection, of rank 8 under rsLoRA on the attention projections, and of rank
-    4 on the query and output projections, whose larger scale keeps its update as large as the
-    others' on fewer modules.
-
-    Each factor is `0.02 * N(0, 1)`: its update changes the greedy tokens, while a much larger one
-    flattens the scores until BF16 rounding picks the token.
-    """
-    import torch
-    from huggingface_hub import snapshot_download
-    from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForCausalLM
-
-    directory = tmp_path_factory.mktemp("adapters")
-    base = snapshot_download(MODEL, revision=INVENTORY.revisions[MODEL])
-    forms = {
-        # An update grows as alpha / r times sqrt(r): alpha 45 at rank 32 keeps rank 16's size.
-        "full": LoraConfig(r=32, lora_alpha=45, target_modules=ATTENTION + MLP),
-        "rslora": LoraConfig(r=8, lora_alpha=16, use_rslora=True, target_modules=ATTENTION),
-        "partial": LoraConfig(r=4, lora_alpha=32, target_modules=["q_proj", "o_proj"]),
-    }
-    for seed, (name, config) in enumerate(forms.items()):
-        model = get_peft_model(AutoModelForCausalLM.from_pretrained(base), config)
-        generator = torch.Generator().manual_seed(seed)
-        with torch.no_grad():
-            for parameter, value in model.named_parameters():
-                if ".lora_" in parameter:
-                    _ = value.copy_(0.02 * torch.randn(value.shape, generator=generator))
-        model.save_pretrained(str(directory / name))
-    return {name: directory / name for name in forms}
+    """The three PEFT checkpoints defined by the shared fixture helper."""
+    return save_adapters(tmp_path_factory.mktemp("adapters"))
 
 
 @pytest.fixture(scope="module")
@@ -70,6 +42,7 @@ def llm() -> Generator["LLM"]:
         max_cpu_loras=3,
         max_lora_rank=32,
         max_num_seqs=4,
+        enable_prefix_caching=True,
     ) as llm:
         yield llm
 
@@ -87,8 +60,8 @@ def generate(llm: "LLM", requests: "list[LoRARequest | None]") -> list[list[int]
     return [list(output.outputs[0].token_ids) for output in outputs]
 
 
-def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
-    """Each of `tokens` is a greedy token of `PROMPT` and the tokens before it under Transformers
+def assert_peft_greedy(tokens: list[int], adapter: Path | None, prompt: str = PROMPT) -> None:
+    """Each of `tokens` is a greedy token of `prompt` and the tokens before it under Transformers
     with `adapter` merged by PEFT, in FP32: its probability is at least 95% of the highest one's."""
     import torch
     from peft import PeftModel
@@ -100,7 +73,7 @@ def assert_peft_greedy(tokens: list[int], adapter: Path | None) -> None:
     if adapter is not None:
         reference = PeftModel.from_pretrained(reference, str(adapter)).merge_and_unload()
     context = AutoTokenizer.from_pretrained(MODEL, revision=INVENTORY.revisions[MODEL])(
-        PROMPT, return_tensors="pt"
+        prompt, return_tensors="pt"
     ).input_ids
     with torch.inference_mode():
         for token in tokens:
@@ -172,6 +145,40 @@ def test_reloads_in_place(llm: "LLM", adapters: dict[str, Path], tmp_path: Path)
         assert kept == after
     finally:
         _ = engine.remove_lora(7)
+
+
+@pytest.mark.feature("LoRA")
+def test_prefix_cache_isolated_between_adapter_revisions(
+    llm: "LLM", adapters: dict[str, Path]
+) -> None:
+    """A cached prompt of an adapter ID is not reused after that ID loads different weights, and
+    the new revision can cache and reuse its own prompt."""
+    from vllm import SamplingParams
+    from vllm.lora.request import LoRARequest
+
+    assert llm.reset_prefix_cache()
+    sampling = SamplingParams(temperature=0, max_tokens=TOKENS, ignore_eos=True)
+    old = LoRARequest("swap-cache", 11, str(adapters["full"]))
+    replacement = LoRARequest("swap-cache", 11, str(adapters["rslora"]), load_inplace=True)
+    current = LoRARequest("swap-cache", 11, str(adapters["rslora"]))
+
+    def generate_one(request: "LoRARequest") -> "RequestOutput":
+        (output,) = llm.generate(CACHE_PROMPT, sampling, use_tqdm=False, lora_request=request)
+        return output
+
+    first = generate_one(old)
+    cached = generate_one(old)
+    assert cached.num_cached_tokens is not None and cached.num_cached_tokens > 0
+    assert cached.outputs[0].token_ids == first.outputs[0].token_ids
+
+    changed = generate_one(replacement)
+    assert changed.num_cached_tokens == 0
+    tokens = list(changed.outputs[0].token_ids)
+    assert_peft_greedy(tokens, adapters["rslora"], CACHE_PROMPT)
+
+    recached = generate_one(current)
+    assert recached.num_cached_tokens is not None and recached.num_cached_tokens > 0
+    assert recached.outputs[0].token_ids == changed.outputs[0].token_ids
 
 
 @pytest.mark.feature("LoRA")

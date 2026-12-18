@@ -480,24 +480,30 @@ def speculative_baseline(
     return requests, expected
 
 
-@pytest.mark.parametrize("algorithm", ["ngram", "standalone"])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        (*NGRAM, "--speculative-num-draft-tokens", "4"),
+        (
+            *STANDALONE,
+            "Qwen/Qwen3-0.6B",
+            "--speculative-draft-model-revision",
+            INVENTORY.revisions["Qwen/Qwen3-0.6B"],
+        ),
+    ],
+    ids=["ngram", "standalone"],
+)
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
     tmp_path_factory: pytest.TempPathFactory,
     chips: Chips,
     speculative_baseline: tuple[list[tuple[list[str], int]], list[list[list[int]]]],
-    algorithm: str,
+    flags: tuple[str, ...],
 ) -> None:
     """Speculation accepts drafts and returns the greedy tokens of ordinary generation, for a batch
     of requests of different lengths and up to the context's last token."""
     requests, expected = speculative_baseline
-    # TODO(upstream): SGLang's speculative_hook reads draft config without revision; pass snapshot.
-    flags = (
-        [*NGRAM, "--speculative-num-draft-tokens", "4"]
-        if algorithm == "ngram"
-        else [*STANDALONE, INVENTORY.snapshot("Qwen/Qwen3-0.6B")]
-    )
-    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": list(flags)}) as send:
         answers = []
         for texts, tokens in requests:
             body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
@@ -508,17 +514,23 @@ def test_speculative_parity(
 
 
 @pytest.mark.parametrize(
-    ("row", "draft", "requirement"),
+    ("row", "requirement"),
     [
         pytest.param(
-            DEFAULT,
-            "mistralai/Mistral-7B-v0.1",
+            DEFAULT
+            | {
+                "flags": [
+                    *STANDALONE,
+                    "mistralai/Mistral-7B-v0.1",
+                    "--speculative-draft-model-revision",
+                    INVENTORY.revisions["mistralai/Mistral-7B-v0.1"],
+                ]
+            },
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),
         pytest.param(
             EMBEDDING_WITNESS | {"flags": list(NGRAM)},
-            None,
             "speculative_algorithm requires a causal attention language model",
             id="embedding-target",
         ),
@@ -529,12 +541,28 @@ def test_refuses_checkpoints(
     tmp_path_factory: pytest.TempPathFactory,
     chips: Chips,
     row: dict[str, Any],
-    draft: str | None,
     requirement: str,
 ) -> None:
     """A draft or target checkpoint speculation cannot serve stops the server with the reason."""
-    if draft is not None:
-        row = row | {"flags": [*STANDALONE, INVENTORY.snapshot(draft)]}
+    draft = "mistralai/Mistral-7B-v0.1"
+    if draft in row.get("flags", []):
+        from huggingface_hub import snapshot_download
+
+        revision = INVENTORY.revisions[draft]
+        path = snapshot_download(
+            draft,
+            revision=revision,
+            local_files_only=True,
+            allow_patterns=[
+                "config.json",
+                "tokenizer.json",
+                "tokenizer.model",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "added_tokens.json",
+            ],
+        )
+        row = row | {"flags": [path if flag == draft else flag for flag in row["flags"]]}
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
 
