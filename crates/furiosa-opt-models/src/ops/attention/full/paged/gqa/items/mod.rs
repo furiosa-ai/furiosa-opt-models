@@ -620,10 +620,10 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The maximum key has an exact BF16 numerator, so only softmax mass rounding can move
-    /// its output across a BF16 midpoint. Check both packed and wide item reductions.
+    /// The maximum key has an exact BF16 numerator, so rounding the other value weight moves
+    /// the normalized output across a BF16 midpoint. Check both packed and wide item reductions.
     #[tokio::test(flavor = "current_thread")]
-    async fn keeps_softmax_mass_in_fp32() {
+    async fn normalizes_the_rounded_value_weights() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(attend_items.topology());
         let row_width = stride::<KvHeads, Single>();
@@ -652,8 +652,9 @@ pub(crate) mod tests {
                 .unwrap();
         let layers = count(1).to_hbm(&mut device.pdma).await.unwrap();
         let score = f64::from(8.0 * 1.4140625 * SCALE);
-        let expected = bf16::from_f32((1.875 / (1.0 + (-score).exp())) as f32);
-        assert_eq!(expected, bf16::from_f32(1.3671875));
+        let weight = bf16::from_f32((-score).exp() as f32).to_f32();
+        let expected = bf16::from_f32(1.875 / (1.0 + weight));
+        assert_eq!(expected, bf16::from_f32(1.375));
         for tiling in [Tiling::Adaptive, Tiling::Fixed] {
             let plan = Plan::new::<KvHeads, Single, Head, Waves<WAVES>, Reach>(
                 &[[0, 1, 1, 0, 1]],
