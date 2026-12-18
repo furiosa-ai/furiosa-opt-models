@@ -42,6 +42,37 @@ def _expected_kv(directory: Path, label: str, prefix: list[int]) -> Path | None:
     return None
 
 
+def _channel_full_prefill(directory: str, tokens: list[int]) -> tuple[Any, dict[str, Any]]:
+    """Run the channel test's restored-weight oracle in one 33-token HF call."""
+    import numpy as np
+    import torch
+    from integrations.reference import Reference
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(directory, dtype=torch.bfloat16).eval()
+    with torch.inference_mode():
+        for layer in model.model.layers:
+            for module in layer.modules():
+                if isinstance(module, torch.nn.Linear):
+                    weight = module.weight
+                    magnitude = weight.float().abs().amax(dim=1, keepdim=True)
+                    weight.copy_(Reference.fp8_weight(weight, magnitude))
+    Reference.qwen3_norms(model)
+    with torch.inference_mode():
+        result = model(
+            input_ids=torch.tensor([tokens]),
+            use_cache=True,
+            logits_to_keep=0,
+        )
+    logits = result.logits[0].float().cpu().numpy().copy()
+    layers = {}
+    for number, layer in enumerate(result.past_key_values.layers):
+        key = layer.keys[0].transpose(0, 1).float().cpu().numpy()
+        value = layer.values[0].transpose(0, 1).float().cpu().numpy()
+        layers[f"layer_{number:02d}"] = np.stack((key, value), axis=1)
+    return logits, layers
+
+
 def _replay(artifact: Path, output: Path, chip: int) -> None:
     import numpy as np
     from huggingface_hub import snapshot_download
@@ -107,7 +138,8 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
             consumed += 1
         assert consumed == len(context) and logits is not None
         selected = -1 if fixed else target
-        actual_logits = logits.to_host().numpy()[selected].copy()
+        host_logits = logits.to_host().numpy().copy()
+        actual_logits = host_logits[selected]
 
         # All four Qwen3 forms keep BF16 K/V in one pool, in position/KV/head/feature order.
         heads, width = 8, 128
@@ -131,6 +163,8 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     with np.load(artifact, allow_pickle=False) as saved:
         saved_actual = saved["actual"][target, : metadata["expected_shape"][1]]
         saved_expected = saved["expected"][target]
+        channel_saved_actual = saved["actual"].copy() if not fixed else None
+        channel_saved_expected = saved["expected"].copy() if not fixed else None
     actual_logits = actual_logits[: len(saved_expected)]
     actual_prob = _probabilities(actual_logits)
     saved_prob = (
@@ -148,6 +182,18 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
     # This is a reproduction gate, separate from the model test's 0.02 limit.
     # It prevents interpreting KV drift after a materially different replay.
     reproduced = replay_tv <= 0.001 and (replay_raw_max is None or replay_raw_max <= 0.001)
+    channel_replay_row_tv = None
+    if not fixed:
+        assert channel_saved_actual is not None
+        replayed_rows = host_logits[:, : channel_saved_actual.shape[1]]
+        assert replayed_rows.shape == channel_saved_actual.shape
+        channel_replay_row_tv = [
+            float(np.abs(_probabilities(actual) - _probabilities(saved)).sum() / 2)
+            for actual, saved in zip(replayed_rows, channel_saved_actual, strict=True)
+        ]
+        channel_replay_raw_max = float(np.abs(replayed_rows - channel_saved_actual).max())
+        reproduced = reproduced and max(channel_replay_row_tv) <= 0.001
+        reproduced = reproduced and channel_replay_raw_max <= 0.001
     summary: dict[str, Any] = {
         "label": label,
         "artifact": str(artifact),
@@ -168,22 +214,26 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
         "replay_vs_expected_tv": float(np.abs(actual_prob - expected_prob).sum() / 2),
         "saved_vs_expected_tv": float(np.abs(saved_prob - expected_prob).sum() / 2),
     }
+    if channel_replay_row_tv is not None:
+        summary["channel_replay_vs_saved_row_tv"] = channel_replay_row_tv
+        summary["channel_replay_vs_saved_raw_max_abs"] = channel_replay_raw_max
     # Online expected K/V sidecars used the pre-3a0 FP32-scale oracle. Comparing
     # them with the corrected BF16-scale contract would misidentify divergence.
-    reference = (
-        None if label.startswith("online-fp8:") else _expected_kv(artifact.parent, label, context)
-    )
+    # The channel saved K/V sidecar came from 33 one-token HF calls. Only the
+    # block sidecar shares this replay's prefill execution mode.
+    reference = _expected_kv(artifact.parent, label, context) if quantization is None else None
     summary["kv_comparison_interpretable"] = False
     if label.startswith("online-fp8:"):
         summary["kv_comparison_status"] = "suppressed: saved online oracle predates BF16 correction"
     elif not fixed:
-        summary["kv_comparison_status"] = "provisional: saved channel revision was not recorded"
+        summary["kv_comparison_status"] = "suppressed: saved channel KV used tokenwise HF calls"
     elif reproduced:
         summary["kv_comparison_status"] = "reproduced replay"
     else:
         summary["kv_comparison_status"] = "replay drifted from saved actual logits"
     if reference is None and not label.startswith("online-fp8:"):
-        summary["kv_comparison_status"] = "saved expected KV sidecar is absent"
+        if fixed:
+            summary["kv_comparison_status"] = "saved expected KV sidecar is absent"
     if reference is not None:
         comparisons = {}
         with np.load(reference, allow_pickle=False) as expected:
@@ -202,6 +252,54 @@ def _replay(artifact: Path, output: Path, chip: int) -> None:
         summary["kv_difference"] = comparisons
         summary["kv_comparison_interpretable"] = reproduced and fixed
     output.mkdir(parents=True, exist_ok=True)
+    if not fixed:
+        assert channel_saved_actual is not None and channel_saved_expected is not None
+        full_logits, full_kv = _channel_full_prefill(directory, prompt)
+        actual_rows = host_logits[:, : full_logits.shape[1]]
+        assert actual_rows.shape == full_logits.shape == channel_saved_expected.shape
+        row_tv = [
+            float(np.abs(_probabilities(actual) - _probabilities(expected)).sum() / 2)
+            for actual, expected in zip(actual_rows, full_logits, strict=True)
+        ]
+        centered = (actual_rows - actual_rows.mean(axis=1, keepdims=True)) - (
+            full_logits - full_logits.mean(axis=1, keepdims=True)
+        )
+        row_centered_max_abs = np.abs(centered).max(axis=1).tolist()
+        tokenwise_vs_full_tv = [
+            float(np.abs(_probabilities(saved) - _probabilities(full)).sum() / 2)
+            for saved, full in zip(channel_saved_expected, full_logits, strict=True)
+        ]
+        full_kv_difference = {}
+        assert full_kv.keys() == layers.keys()
+        for name, actual in layers.items():
+            expected = full_kv[name]
+            assert actual.shape == expected.shape == (len(prompt), 2, heads, width)
+            delta = actual - expected
+            full_kv_difference[name] = {
+                "max_abs": float(np.abs(delta).max()),
+                "rms": float(np.sqrt(np.mean(delta * delta))),
+                "row_rms": np.sqrt(np.mean(delta * delta, axis=(1, 2, 3))).tolist(),
+            }
+        summary["channel_full_prefill"] = {
+            "snapshot_commit": Path(directory).name,
+            "execution_mode": "one 33-token HF prefill, matching the engine call",
+            "engine_vs_full_prefill_row_tv": row_tv,
+            "engine_vs_full_prefill_row_centered_max_abs": row_centered_max_abs,
+            "saved_tokenwise_vs_full_prefill_row_tv": tokenwise_vs_full_tv,
+            "kv_difference": full_kv_difference,
+            "saved_capture_revision_known": False,
+        }
+        # Both sides above used this run's resolved snapshot and one full prefill.
+        # The older saved-artifact reproduction gate is an independent result.
+        summary["channel_full_prefill_comparison_interpretable"] = True
+        np.savez_compressed(
+            output / "channel-full-prefill-logits.npz",
+            engine=actual_rows,
+            reference=full_logits,
+            saved_actual=channel_saved_actual,
+            saved_tokenwise=channel_saved_expected,
+        )
+        np.savez_compressed(output / "channel-full-prefill-kv.npz", **full_kv)
     np.savez_compressed(
         output / "actual-kv.npz", input_ids=np.asarray(context, dtype=np.int64), **layers
     )
