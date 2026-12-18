@@ -339,7 +339,8 @@ class HbmBuffer:
         Raises:
             ValueError: `len(host)` is not this buffer's `len` times the chip count.
             RuntimeError: The transfer, or a call that writes the bytes, failed before this
-                returns; the `Transfer` raises a later failure.
+                returns; both failures are reported if they coincide. The `Transfer` raises a
+                later failure.
         """
 
 @typing.final
