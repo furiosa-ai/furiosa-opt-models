@@ -12,9 +12,9 @@ mod operands;
 mod staging;
 
 pub use compact::Table;
-pub use staging::{GroupOperands, Staged, StagedGroup};
+pub use staging::Staged;
 
-use super::{Binding, Cache, Group, HbmTensor, Keep, Kind, Limits, Request};
+use super::{Binding, Cache, Group, Keep, Kind, Limits, Request};
 use furiosa_opt_models::ops::index::table::FIELDS;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
@@ -89,7 +89,6 @@ pub struct Batch<'a, A> {
     appended: Vec<Vec<operands::Appended>>,
     /// The call rows the call returns, in order.
     kept: Vec<usize>,
-    input_overrides: Vec<(usize, HbmTensor)>,
     /// The call's adapters bound to its slots and rows; none when no row runs with one.
     adapters: Option<Binding<'a, A>>,
 }
@@ -153,22 +152,7 @@ impl<'a, A> Batch<'a, A> {
                 return Some(unsupported("visibility masks are not served"));
             }
             if !request.overrides.is_empty() {
-                let Some(width) = limits.input_override_width else {
-                    return Some(unsupported("row overrides are not served"));
-                };
-                let Some(row_bytes) = width.checked_mul(2).filter(|bytes| *bytes > 0) else {
-                    return Some(invalid("row override width is invalid"));
-                };
-                for (offset, rows) in &request.overrides {
-                    if rows.size() == 0
-                        || !rows.size().is_multiple_of(row_bytes)
-                        || offset
-                            .checked_add(rows.size() / row_bytes)
-                            .is_none_or(|end| end > request.tokens.len())
-                    {
-                        return Some(invalid("row override does not fit the appended tokens"));
-                    }
-                }
+                return Some(unsupported("row overrides are not served"));
             }
             let len = request.tokens.len();
             let end = request.cached.saturating_add(len);
@@ -227,21 +211,6 @@ impl<'a, A> Batch<'a, A> {
                 Keep::Range(from, to) => span.start + from..span.start + to,
             })
             .collect();
-        let mut input_overrides = Vec::new();
-        if let Some(width) = limits.input_override_width {
-            for (request, span) in requests.iter().zip(&spans) {
-                for (offset, rows) in &request.overrides {
-                    input_overrides.push((
-                        span.start + *offset,
-                        HbmTensor {
-                            buffer: rows.alias(..).map_err(io::Error::other)?,
-                            shape: vec![rows.size() / (width * 2), width],
-                            dtype: safetensors::Dtype::BF16,
-                        },
-                    ));
-                }
-            }
-        }
         let mut ascending = kept.clone();
         ascending.sort_unstable();
         let mut slots = vec![None; count];
@@ -277,7 +246,6 @@ impl<'a, A> Batch<'a, A> {
                 .map(|(request, rows)| (request.tokens.clone(), rows))
                 .collect(),
             kept,
-            input_overrides,
             adapters: Binding::new(adapters, slots),
         })
     }
@@ -290,11 +258,6 @@ impl<'a, A> Batch<'a, A> {
     /// The adapters the call runs, bound to its slots and rows; none when no row runs with one.
     pub fn adapters(&self) -> Option<&Binding<'a, A>> {
         self.adapters.as_ref()
-    }
-
-    /// BF16 row replacements at offsets within the call's staged token rows.
-    pub fn input_overrides(&self) -> &[(usize, HbmTensor)] {
-        &self.input_overrides
     }
 
     /// Each call row as a segment of its own in cache group `group`, its history the request's
@@ -326,8 +289,6 @@ mod tests {
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {
         Limits {
-            input_override_width: None,
-
             window: 64,
             rows: 8,
             prompt_slots: None,
@@ -489,14 +450,10 @@ mod tests {
         let other = Cache::new(&device, &self::limits(4).cache, 64)?;
         let request = |blocks: &[u32], cached, count| request(&device, blocks, cached, count);
         let short = Limits {
-            input_override_width: None,
-
             window: 4,
             ..limits.clone()
         };
         let wide = Limits {
-            input_override_width: None,
-
             window: (1 << 24) + 1,
             cache: CacheSpec {
                 pools: vec![Pool {

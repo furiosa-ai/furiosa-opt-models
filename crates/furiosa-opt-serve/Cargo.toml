@@ -26,7 +26,6 @@ furiosa-opt-std = { workspace = true }
 hf-hub = { version = "1.0", default-features = false, features = ["rustls-tls"] }
 http = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-llguidance = "=1.9.1"
 minijinja = { version = "2.12", features = ["builtins", "loader"] }
 mp4 = "0.14.0"
 metrics = "0.24"

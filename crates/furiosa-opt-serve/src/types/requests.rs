@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as Sha2Digest, Sha256};
 
-use crate::sampling::{LogitsSamplerConfig, RequestId, SampleResult};
+use crate::sampling::{RequestId, SampleResult, SamplingOptions};
 
 use crate::error::ServeError;
 
@@ -730,7 +730,7 @@ impl GenerateInput {
 #[serde(default)]
 pub struct SamplingConfig {
     #[serde(flatten)]
-    pub sampler: LogitsSamplerConfig,
+    pub sampler: SamplingOptions,
     pub stop: Vec<String>,
     pub include_stop_str_in_output: bool,
     pub prompt_logprobs: Option<usize>,
@@ -739,7 +739,7 @@ pub struct SamplingConfig {
 impl Default for SamplingConfig {
     fn default() -> Self {
         Self {
-            sampler: LogitsSamplerConfig::default(),
+            sampler: SamplingOptions::default(),
             stop: Vec::new(),
             include_stop_str_in_output: false,
             prompt_logprobs: None,
@@ -750,14 +750,11 @@ impl Default for SamplingConfig {
 impl SamplingConfig {
     pub fn validate(&self) -> Result<(), ServeError> {
         self.sampler.validate()?;
-        if self
-            .prompt_logprobs
-            .is_some_and(|count| count > crate::sampling::MAX_LOGPROB_COUNT)
-        {
-            return Err(ServeError::InvalidRequest(format!(
-                "prompt logprob count exceeds the maximum of {}",
-                crate::sampling::MAX_LOGPROB_COUNT
-            )));
+        if self.prompt_logprobs.is_some() {
+            return Err(ServeError::Unsupported(
+                "prompt logprobs require vocabulary logits, which this frontend does not expose"
+                    .into(),
+            ));
         }
         if self.stop.iter().any(String::is_empty) {
             return Err(ServeError::InvalidRequest(

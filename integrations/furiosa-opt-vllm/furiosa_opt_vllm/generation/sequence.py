@@ -14,7 +14,7 @@ from furiosa_opt_vllm import embedding, generation
 from furiosa_opt_vllm.batch import Row
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.generation import Sampled, paged
-from furiosa_opt_vllm.runner import Argmax, DeviceLogit, Logits, Runner
+from furiosa_opt_vllm.runner import Argmax, Logits, Runner
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -78,7 +78,7 @@ def forward(
     )
     pending = dict(scheduled)
     sampled: dict[str, list[tuple[engine.decoder.Submission, int]]] = {}
-    logits: dict[str, list[torch.Tensor | DeviceLogit]] = {}
+    logits: dict[str, list[torch.Tensor]] = {}
     pending_rows: list[PendingRow] = []
     features: dict[str, list[torch.Tensor]] = {req_id: [] for req_id in scheduled}
     hidden_width: int | None = None
@@ -188,8 +188,6 @@ def forward(
             read: PendingOutput | Sampled | None = None
             hidden: engine.decoder.Submission | None = None
             match output:
-                case engine.decoder.Output.LOGITS:
-                    read = PendingOutput(submission)
                 case engine.decoder.Output.HIDDEN:
                     hidden = submission
                     if hidden_width is None:
@@ -254,16 +252,8 @@ def forward(
                         case _:
                             assert_never(read)
                 complete = request.num_computed_tokens >= request.num_tokens
-                native_logit = (
-                    isinstance(read, PendingOutput)
-                    and output == engine.decoder.Output.LOGITS
-                    and complete
-                    and not prompt
-                )
-                if native_logit:
-                    logits.setdefault(req_id, []).append(DeviceLogit(submission, selected[row]))
                 if isinstance(read, PendingOutput) and (
-                    prompt or runner.pooler is not None or (complete and not native_logit)
+                    prompt or runner.pooler is not None or complete
                 ):
                     pending_rows.append(
                         PendingRow(

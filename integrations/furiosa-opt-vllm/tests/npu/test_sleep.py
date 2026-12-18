@@ -79,8 +79,6 @@ def available(llm: LLM) -> int:
     def read(worker: FuriosaWorker) -> int:
         runner = worker.runner
         assert runner is not None and runner.model is not None
-        # Weight/cache budgets exclude completed transient decoder output owners.
-        runner.retain_many([])
         return runner.model.device.available
 
     [free] = llm.collective_rpc(read)

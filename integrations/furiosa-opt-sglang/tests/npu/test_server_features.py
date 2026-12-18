@@ -57,7 +57,7 @@ def test_preserves_long_prompt(server: Callable[..., HTTPResponse]) -> None:
 
 
 @pytest.mark.feature("Tensor parallelism over a compiled chip count")
-@pytest.mark.feature("Prompt and token logprobs")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 @pytest.mark.parametrize("row", [DEFAULT], ids=[DEFAULT["id"]])
 def test_preserves_tokens(tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: Row) -> None:
     """TP2 and TP1 greedy tokens are mutually top-five-close from their first differing token."""

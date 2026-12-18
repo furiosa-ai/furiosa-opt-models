@@ -4,7 +4,7 @@ pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embeddings, NgramEmbedding};
 pub use head::{
     Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, RetrievalHead, RowWise,
-    SelectRow, Selected, SequenceHead, SparseHead, VocabularyScores,
+    SelectRow, Selected, SequenceHead, SparseHead,
 };
 
 use crate::load::Named;

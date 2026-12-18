@@ -18,7 +18,7 @@ use std::marker::PhantomData;
 use serde::Deserialize;
 
 use super::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
-use crate::load::{Checkpoint, Context, Load, LoadError, Named};
+use crate::load::Named;
 use crate::models::Family;
 use crate::models::config::{self, scaling::Spectrum};
 use crate::models::decoder::attention::{Chunks, Head, KvHeads, PaddedVocabulary, Windows};
@@ -26,14 +26,14 @@ use crate::models::decoder::{Form, launch};
 use crate::modules::attention::{self, NormalizedQkv};
 use crate::modules::generic::collection::Array;
 use crate::modules::generic::collection::{Stack, View};
-use crate::modules::language::{Greedy, Selected, VocabularyScores};
+use crate::modules::language::Greedy;
 use crate::ops::attention::full::{self, head::Replicated, paged};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth, scale};
 use crate::ops::embedding::Embedding;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::scatter::Scatter;
 use crate::ops::linear::Affine;
-use crate::ops::normalization::{Blocked, RmsNorm, span::Tiled};
+use crate::ops::normalization::{RmsNorm, span::Tiled};
 use crate::ops::pointwise::add::Add;
 use crate::ops::reduction::Argmax;
 use crate::ops::rotary::Rotary;
@@ -41,7 +41,7 @@ use crate::ops::swiglu;
 use crate::specialize::attention::Decode;
 use crate::tensor::axis::{self, Limit};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::Memory;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use catalog::Depth;
@@ -52,52 +52,17 @@ pub mod fp8;
 /// A published Qwen3 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 
-/// The checkpoint-backed projection over the vocabulary rows.
-pub type LmProjection<S, X> = Affine<
-    <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
-    <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
->;
-
-/// The greedy head over vocabulary rows: its bias lowers padded rows before argmax.
+/// The greedy head over the vocabulary rows: the projection whose bias lowers the padded rows, and
+/// the first maximum of each row's scores.
 pub type LmHead<S, X> = Greedy<
     Hidden<S>,
     Vocabulary<S>,
-    LmProjection<S, X>,
+    Affine<
+        <X as Memory>::Tensor<bf16, Chip, m![{ Symbol<Vocabulary<S>> }, { Symbol<Hidden<S>> }]>,
+        <X as Memory>::Tensor<f32, Chip, m![{ Symbol<Vocabulary<S>> }]>,
+    >,
     Argmax<Vocabulary<S>, Chip, <X as Memory>::Tensor<i32, Chip, m![{ Symbol<Vocabulary<S>> }]>>,
 >;
-
-/// A language-model head that returns every vocabulary logit for host-side sampling.
-#[derive(DeviceSend)]
-pub struct LogitsHead<S: Geometry, X: Memory> {
-    inner: LmHead<S, X>,
-    shape: PhantomData<fn() -> (S, X)>,
-}
-
-impl<S: Geometry> LogitsHead<S, Hbm> {
-    pub(crate) fn read<Capacity: AxisName>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Hidden<S>, Capacity>>,
-        selected: &Selected<Capacity>,
-        scores: &mut HbmTensor<f32, Chip, m![Capacity, { Symbol<Vocabulary<S>> }]>,
-    ) {
-        let projection = self.inner.to_dm(context).head;
-        VocabularyScores::new(projection).read(context, hidden, selected, scores);
-    }
-}
-
-impl<'a, S: Geometry, X: Memory> Load<&'a Checkpoint> for LogitsHead<S, X>
-where
-    LmHead<S, X>: Load<&'a Checkpoint>,
-{
-    fn load(context: &mut Context<'_>, source: &'a Checkpoint) -> Result<Self, LoadError> {
-        let greedy = LmHead::<S, X>::load(context, source)?;
-        Ok(Self {
-            inner: greedy,
-            shape: PhantomData,
-        })
-    }
-}
 
 type Hidden<S> = <S as Geometry>::Hidden;
 type Vocabulary<S> = <S as Geometry>::Vocabulary;

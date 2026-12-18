@@ -80,33 +80,3 @@ def test_forward_consumes_structured_chunk_results(
     assert sequence.forward(runner, model, scheduler) is None
     assert request.num_computed_tokens == 4 + len(drafts)
     assert runner.pending[1].values == {"a": [(final, row) for row in range(1 + len(drafts))]}
-
-
-@pytest.mark.parametrize("final", [False, True], ids=["prefill-only", "prefill-and-sampled"])
-def test_paged_drains_empty_outputs_before_next_prefill(monkeypatch, final):
-    """Unobserved prefill work finishes; useful output remains available without an extra wait."""
-    unused, last = object(), object()
-    outputs = [
-        ScheduledResult(unused, range(0, 2), []),
-        ScheduledResult(last, range(2, 3), [2] if final else []),
-    ]
-    retained, waited = [], []
-    runner = SimpleNamespace(
-        cache=object(),
-        requests={"a": SimpleNamespace(block_ids=([0],))},
-        adapters=None,
-        retain_many=lambda submissions: retained.append(list(submissions)),
-    )
-    monkeypatch.setattr(
-        paged, "wait_submissions", lambda submissions: waited.append(list(submissions))
-    )
-    rows = [Row("a", position, final and position == 2) for position in range(3)]
-    feed = paged.Feed([1, 2, 3], {}, False, {}, 8)
-
-    def entry(**kwargs):
-        assert retained == [[]], "completed owners must retire before allocating new outputs"
-        return outputs
-
-    assert paged.forward(runner, entry, rows, feed) is outputs
-    assert retained == [[], [unused, last], []]
-    assert waited == ([[unused]] if final else [[unused, last]])

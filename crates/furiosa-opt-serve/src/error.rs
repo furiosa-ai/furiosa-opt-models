@@ -103,17 +103,6 @@ impl ServeError {
     }
 }
 
-impl From<furiosa_opt_engine::embedding::EmbeddingError> for ServeError {
-    fn from(error: furiosa_opt_engine::embedding::EmbeddingError) -> Self {
-        use furiosa_opt_engine::embedding::EmbeddingError;
-
-        match error {
-            EmbeddingError::InvalidRequest(message) => Self::InvalidRequest(message),
-            EmbeddingError::Device(message) => Self::Device(message),
-        }
-    }
-}
-
 impl From<furiosa_opt_engine::LoadError> for ServeError {
     fn from(error: furiosa_opt_engine::LoadError) -> Self {
         match error {
@@ -121,17 +110,6 @@ impl From<furiosa_opt_engine::LoadError> for ServeError {
                 Self::Device(format!("{path}: {source}"))
             }
             error => Self::Unsupported(format!("model load: {error}")),
-        }
-    }
-}
-
-impl From<furiosa_opt_engine::sampling::SamplingError> for ServeError {
-    fn from(error: furiosa_opt_engine::sampling::SamplingError) -> Self {
-        match error {
-            furiosa_opt_engine::sampling::SamplingError::InvalidRequest(message) => {
-                Self::InvalidRequest(message)
-            }
-            furiosa_opt_engine::sampling::SamplingError::Device(message) => Self::Device(message),
         }
     }
 }

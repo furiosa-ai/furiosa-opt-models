@@ -13,10 +13,6 @@ readme = "README.md"
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 futures-executor = "0.3"
-rand = "0.9"
-rand_chacha = "0.9"
-serde = { version = "1", features = ["derive"] }
-uuid = { version = "1", features = ["v4", "serde"] }
 safetensors = "=0.4.5"
 furiosa-opt-models = { path = "../furiosa-opt-models", version = "0.1.0" }
 furiosa-opt-std = { workspace = true }

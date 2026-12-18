@@ -20,7 +20,7 @@ START: Final = 2
 
 
 @pytest.mark.parametrize("cached", [False, True], ids=["scores", "prefix-hit"])
-@pytest.mark.feature("Prompt and token logprobs")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None:
     """Requested prompt-token scores match prompt logprobs, or are omitted after a prefix hit."""
     match tokenizer.apply_chat_template(

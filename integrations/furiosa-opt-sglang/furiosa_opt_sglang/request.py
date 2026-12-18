@@ -19,9 +19,8 @@ if TYPE_CHECKING:
     from transformers import PretrainedConfig
 
 
-# Sampling and logit transforms use opt-engine's Rust sampler; logprob output stays framework-owned.
-SAMPLING: Final = "serves one sampled sequence with opt-engine sampling and SGLang grammar masks"
-SCORES: Final = "does not return per-token or prompt logprobs and sampling-mask outputs"
+# Every generation request reads its tokens from a decoder call, which returns no scores.
+GREEDY: Final = "serves only greedy decoding, without logprobs or logit changes"
 EMBEDS: Final = "takes token IDs, not input embeddings"
 OVERRIDES: Final = "takes token IDs, without embedding overrides"
 
@@ -40,28 +39,29 @@ class Generation(Served):
     positional_embed_overrides: None = Field(description=OVERRIDES)
     image_data: Unset
     video_data: Unset
-    return_logprob: Unset = Field(description=SCORES)
-    return_sampling_mask: Unset = Field(description=SCORES)
-    custom_logit_processor: Unset = Field(description=SAMPLING)
+    return_logprob: Unset = Field(description=GREEDY)
+    return_sampling_mask: Unset = Field(description=GREEDY)
+    custom_logit_processor: Unset = Field(description=GREEDY)
 
 
-class Sampling(Served):
-    """One SGLang sequence sampled by the Rust engine, including supported grammar constraints."""
+class Greedy(Served):
+    """The sampling parameters the plugin serves: plain greedy decoding, the token a decoder call
+    selects on the device."""
 
-    n: Literal[1] = Field(description=SAMPLING)
-    top_k: int = Field(description=SAMPLING)
-    repetition_penalty: float = Field(description=SAMPLING)
-    frequency_penalty: float = Field(description=SAMPLING)
-    presence_penalty: float = Field(description=SAMPLING)
-    min_new_tokens: int = Field(description=SAMPLING)
-    logit_bias: dict[str, float] | None = Field(description=SAMPLING)
-    json_schema: str | None = None
-    regex: str | None = None
-    ebnf: str | None = None
-    structural_tag: str | None = None
-    beam_width: Unset = Field(description=SAMPLING)
-    watermark: Unset = Field(description=SAMPLING)
-    custom_params: Unset = Field(description=SAMPLING)
+    # SGLang turns a zero temperature into top_k 1.
+    top_k: Literal[1] = Field(description=f"requires temperature 0 or top_k 1: {GREEDY}")
+    repetition_penalty: Literal[1] = Field(description=GREEDY)
+    frequency_penalty: Unset = Field(description=GREEDY)
+    presence_penalty: Unset = Field(description=GREEDY)
+    min_new_tokens: Unset = Field(description=GREEDY)
+    # SGLang biases the scores of a request given any logit bias, even an empty one.
+    logit_bias: None = Field(description=GREEDY)
+    regex: Unset = Field(description=GREEDY)
+    json_schema: Unset = Field(description=GREEDY)
+    ebnf: Unset = Field(description=GREEDY)
+    structural_tag: Unset = Field(description=GREEDY)
+    beam_width: Unset = Field(description=GREEDY)
+    watermark: Unset = Field(description=GREEDY)
 
 
 class Embedding(Served):
@@ -91,7 +91,7 @@ def validate_request(
             # preferred ones, which it declares a string and parses from JSON, as tokenization does.
             sampling = cast("Callable[..., SamplingParams]", SamplingParams)
             preferred = cast("dict[str, object] | None", manager.preferred_sampling_params) or {}
-            _ = Sampling.parse(sampling(**(preferred | generation.sampling_params)))
+            _ = Greedy.parse(sampling(**(preferred | generation.sampling_params)))
         case EmbeddingReqInput():
             audio = None
             _ = Embedding.parse(obj)

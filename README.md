@@ -44,7 +44,7 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 
 The stack combines reusable model functions, shared engine APIs, and serving adapters on RNGD.
 
-- **Frontend agnostic.** The models and Rust engine know no serving frontend. `furiosa-opt-serve` calls Rust directly; thin vLLM and SGLang plugins keep frontend APIs and scheduling, while opt-engine provides shared sampling transforms.
+- **Frontend agnostic.** The models and Rust engine know no serving frontend. `furiosa-opt-serve` calls Rust directly; thin vLLM and SGLang plugins keep frontend APIs and scheduling, while opt-engine provides model execution and cache storage.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](https://developer.furiosa.ai/furiosa-opt-models/models/) lists the ones that do.
 - **One engine underneath.** The same compiled functions are callable from Python without a frontend.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request, and reports regressions.

@@ -10,14 +10,6 @@ use crate::types::Modality;
 #[serde(rename_all = "snake_case")]
 pub enum SamplerFeature {
     Greedy,
-    Temperature,
-    TopP,
-    TopK,
-    MinP,
-    Penalties,
-    LogitBias,
-    Seed,
-    Logprobs,
 }
 
 /// Complete capability declaration validated before it becomes a task profile.

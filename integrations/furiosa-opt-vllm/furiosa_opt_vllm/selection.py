@@ -74,19 +74,13 @@ class Sampling:
     watermark: tuple[Watermark, Mapping[str, CachedRequestState]] | None = None
 
     def sample(
-        self,
-        logits: torch.Tensor,
-        batch: InputBatch,
-        replay: Replay,
-        *,
-        metadata: SamplingMetadata | None = None,
+        self, logits: torch.Tensor, batch: InputBatch, replay: Replay
     ) -> tuple[list[list[int]], LogprobsLists | None, SamplingMaskLists | None]:
         """Each request's token from its one row of `logits`, in batch order, as `replay` forces
         or draws it, its logprobs, and the supports `replay` reports."""
-        metadata = batch.sampling_metadata if metadata is None else metadata
         masks = None
         if self.watermark is None and not replay.forced and replay.supported is None:
-            result = self.sampler.forward(logits, metadata)
+            result = self.sampler.forward(logits, batch.sampling_metadata)
         else:
             marked = (
                 (self.watermark[0], self.watermark[0].mark(batch, self.watermark[1]))
@@ -132,7 +126,7 @@ class Sampling:
             scoped.topk_topp_sampler = TopKTopPSampler(
                 "processed_logits", self.sampler.use_fp64_gumbel
             )
-            result = scoped.forward(logits, metadata)
+            result = scoped.forward(logits, batch.sampling_metadata)
         logprobs = result.logprobs_tensors
         return (
             result.sampled_token_ids.tolist(),

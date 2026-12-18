@@ -10,7 +10,6 @@ use super::batch::DecoderOutput;
 pub(super) fn decoder_output_name(output: DecoderOutput) -> &'static str {
     match output {
         DecoderOutput::Tokens => "tokens",
-        DecoderOutput::Logits => "logits",
         DecoderOutput::Hidden => "hidden",
         DecoderOutput::Scores => "scores",
     }

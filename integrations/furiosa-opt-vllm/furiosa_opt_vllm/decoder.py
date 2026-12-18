@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, ClassVar, Final
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.frontend import prefer_logits
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused, decoder_options
 
@@ -59,17 +58,9 @@ class Decoder:
         settings = config.model_config
         located = checkpoint.located(settings, config.load_config.download_dir)
         mapped = located.mapped()
-        model = (
-            prefer_logits(mapped, **decoder_options(config))
-            if settings.runner_type == "generate"
-            else engine.Decoder(mapped, **decoder_options(config))
-        )
+        model = engine.Decoder(mapped, **decoder_options(config))
         match model.output:
-            case (
-                engine.decoder.Output.TOKENS
-                | engine.decoder.Output.LOGITS
-                | engine.decoder.Output.HIDDEN
-            ):
+            case engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN:
                 pass
             case _:
                 raise NotImplementedError(f"{model.architecture} is no served decoder")

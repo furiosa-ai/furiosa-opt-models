@@ -8,7 +8,7 @@ Its public `ServeEngine` API owns model discovery, task dispatch, admission, sch
 
 The service runs on one host, with all required chips and model processes there and one process by default. Multi-host execution remains future work.
 
-Decoder generation supports data-parallel replicas of registered single-chip decoders, without tensor or pipeline parallelism. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
+Decoder generation supports greedy text output and data-parallel replicas of registered single-chip token-output decoders, without tensor or pipeline parallelism. Non-default sampling controls, constrained generation, and logprob requests are rejected. Pooled embedding serving and decoder media-feature overrides are unavailable. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
 
 The [model inventory](../../docs/models/inventory.json) and [serving profiles](../../docs/models/serving-profiles.json) define pinned checkpoints and required task profiles; `inspect-model` checks a configured checkpoint against the compiled registry.
 
@@ -47,18 +47,18 @@ Data-parallel routing selects a healthy group using the configured policy and re
 
 ## Tasks and media
 
-The execution adapter validates each request against the selected model profile before allocating device operands. The media path accepts typed image, audio, and video values, applies bounded preprocessing, and rejects unsupported model combinations before device execution.
+The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. Decoder prompts requiring image, audio, or video feature overrides are rejected.
 
 ## Interfaces and deployment
 
-The HTTP API exposes task routes and operational endpoints, while native Rust task methods accept typed inputs for media and scoring. Authentication and resource limits are configured for deployment.
+The HTTP API exposes task routes and operational endpoints, while native Rust task methods accept typed inputs for media and scoring. The embeddings route remains present and returns an unsupported-task error. Authentication and resource limits are configured for deployment.
 
 | Interface | Routes or operations |
 | --- | --- |
 | Health and operations | `GET /health`, `GET /ready`, `GET /metrics` |
 | Model discovery | `GET /v1/models` |
 | Generation | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/native/generate` |
-| Embedding and scoring | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /classify` |
+| Scoring | `POST /v1/rerank`, `POST /classify` |
 | Media | `POST /v1/encode`, `POST /v1/videos/sync` |
 
 The OpenAI-compatible API preserves its documented request and response fields, and unsupported fields fail validation.

@@ -27,7 +27,7 @@ A step split into several calls runs them one after another, so its time grows w
 ## The frontend and the engine
 
 The frontend decides which requests run in each step; its adapter turns that step into engine calls, and the engine runs them on the device.
-A plain greedy step can take token IDs directly from the device. Registered logits roots also provide vocabulary scores for [sampling, logprobs and logit controls](serving/index.md#sampling); each frontend's supported request fields are listed there.
+A greedy step takes token IDs directly from the device. The serving frontend rejects sampling, logprob and constrained-generation requests that require vocabulary scores; [Sampling](serving/index.md#sampling) lists its supported request fields.
 [Integrating serving frontends](engine/frontends.md) describes their shared Rust APIs, and [Architecture](design/architecture.md#boundaries) lists each part's responsibilities.
 
 ## Calls are asynchronous

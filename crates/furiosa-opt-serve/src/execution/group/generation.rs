@@ -2,7 +2,6 @@
 
 use std::{collections::VecDeque, sync::Arc, time::Instant};
 
-use crate::sampling::{HostLogitsSampler, SampleResult, SamplerContext, TokenConstraint};
 use furiosa_opt_engine::decoder::Keep;
 
 use crate::execution::{GenerationStopMatcher, StopConditions, StopReason};
@@ -10,17 +9,15 @@ use crate::{
     error::ServeError,
     execution::{
         cache::CacheNamespace,
-        constraint::ConstraintSession,
         model::{
             CompletedSequence, DecoderBatch, DecoderCall, DecoderCallParts, DecoderOutput,
             DecoderStepError,
         },
     },
     lifecycle::check_lifecycle,
-    media::processor::Processor,
     scheduling::ids::SequenceId,
     scheduling::scheduler::{StepPlan, WorkKind},
-    types::{DecodedSample, FinishReason, GenerationEvent, PromptLogprobEntry},
+    types::{FinishReason, GenerationEvent},
 };
 
 use super::{Command, PendingDelta, PreparedGeneration, RuntimeSequence, WorkerState};
@@ -48,17 +45,8 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         atomic_spans,
         max_cached_prefix_tokens,
         max_output_tokens,
-        mut sampling,
-        constraint,
+        sampling,
     } = generation;
-    if let Some(constraint) = &constraint {
-        for &eos_token_id in constraint.eos_token_ids() {
-            if !sampling.sampler.stop_token_ids.contains(&eos_token_id) {
-                sampling.sampler.stop_token_ids.push(eos_token_id);
-            }
-        }
-    }
-    let request_id = context.id().clone();
     let max_context = token_ids
         .len()
         .checked_add(max_output_tokens)
@@ -123,22 +111,6 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
             return;
         }
     };
-    let logprobs = sampling.sampler.logprobs.is_some();
-    let prompt_logprobs = sampling.prompt_logprobs;
-    let sampler = match HostLogitsSampler::new(
-        sampling.sampler,
-        &request_id,
-        choice_index,
-        &prompt_tokens,
-        &[],
-    ) {
-        Ok(sampler) => sampler,
-        Err(error) => {
-            drop(lease);
-            let _ = accepted.send(Err(error.into()));
-            return;
-        }
-    };
     let id = match state
         .scheduler
         .enqueue_with_atomic_spans(prompt_tokens.len(), &atomic_spans)
@@ -164,10 +136,6 @@ pub(super) fn admit(state: &mut WorkerState, command: Command) {
         pending_token: None,
         max_output_tokens,
         stop_matcher,
-        logprobs,
-        prompt_logprobs,
-        sampler,
-        constraint,
         cached_prompt_tokens,
         deadline: context.deadline(),
         cancel,
@@ -198,7 +166,6 @@ pub(super) async fn execute_step(
     let work = plan.work().to_vec();
     let mut calls = Vec::with_capacity(work.len());
     let mut executed_work = Vec::new();
-    let mut call_input_starts = Vec::with_capacity(work.len());
     for item in &work {
         let sequence_id = item.sequence();
         let Some(sequence) = state.sequences.get(&sequence_id) else {
@@ -222,9 +189,7 @@ pub(super) async fn execute_step(
                     .checked_add(token_count)
                     .filter(|end| *end <= sequence.prompt_tokens.len())
                     .ok_or_else(|| ServeError::Internal("prefill range is out of bounds".into()))?;
-                let keep = if sequence.prompt_logprobs.is_some() {
-                    Keep::All
-                } else if end == sequence.prompt_tokens.len() {
+                let keep = if end == sequence.prompt_tokens.len() {
                     Keep::Last
                 } else {
                     Keep::None
@@ -302,7 +267,6 @@ pub(super) async fn execute_step(
             call = call.with_media_features(features);
         }
         calls.push(call);
-        call_input_starts.push(input_start);
         executed_work.push(*item);
     }
     if calls.is_empty() {
@@ -409,14 +373,8 @@ pub(super) async fn execute_step(
         };
         let retained_rows = rows.rows_per_call()[call_index];
         let expected_rows = match kind {
-            WorkKind::Prefill { token_count } => {
-                if state
-                    .sequences
-                    .get(&sequence_id)
-                    .is_some_and(|sequence| sequence.prompt_logprobs.is_some())
-                {
-                    token_count
-                } else if prefill_finishes {
+            WorkKind::Prefill { .. } => {
+                if prefill_finishes {
                     1
                 } else {
                     0
@@ -437,127 +395,9 @@ pub(super) async fn execute_step(
                         .tokens()
                         .and_then(|tokens| tokens.get(output_at))
                         .ok_or_else(|| ServeError::Device("decoder token row is missing".into()))?;
-                    output_token = Some((checked_output_token(token)?, None));
+                    output_token = Some(checked_output_token(token)?);
                 }
                 output_at += retained_rows;
-            }
-            DecoderOutput::Logits => {
-                let vocabulary = rows.shape()[1];
-                let input_start = call_input_starts[call_index];
-                let mut prompt_entries = Vec::new();
-                let mut output_error = None;
-                for row_offset in 0..retained_rows {
-                    let row = output_at.checked_add(row_offset).ok_or_else(|| {
-                        ServeError::Device("decoder logits row offset overflows".into())
-                    })?;
-                    let start = row.checked_mul(vocabulary).ok_or_else(|| {
-                        ServeError::Device("decoder logits offset overflows".into())
-                    })?;
-                    let end = start.checked_add(vocabulary).ok_or_else(|| {
-                        ServeError::Device("decoder logits extent overflows".into())
-                    })?;
-                    let logits = rows
-                        .values()
-                        .and_then(|values| values.get(start..end))
-                        .ok_or_else(|| {
-                            ServeError::Device("decoder logits row is missing".into())
-                        })?;
-                    let prompt_position = input_start.checked_add(row_offset).ok_or_else(|| {
-                        ServeError::Device("prompt token position overflows".into())
-                    })?;
-                    let target_position = prompt_position.checked_add(1);
-                    let target = state.sequences.get(&sequence_id).and_then(|sequence| {
-                        sequence.prompt_logprobs.and_then(|top_count| {
-                            target_position.and_then(|target_position| {
-                                sequence
-                                    .prompt_tokens
-                                    .get(target_position)
-                                    .copied()
-                                    .map(|token| (top_count, token, target_position))
-                            })
-                        })
-                    });
-                    if let Some((top_count, token_id, token_index)) = target {
-                        let sample = crate::sampling::score_token(logits, token_id, top_count)?;
-                        let decoded_top_tokens = decode_top_tokens(&state.processor, &sample)?;
-                        let sample = DecodedSample::new(sample, decoded_top_tokens);
-                        let token = state
-                            .processor
-                            .decode_tokens(&[token_id], false)
-                            .map_err(ServeError::from)?;
-                        prompt_entries.push(PromptLogprobEntry {
-                            token_index,
-                            token,
-                            sample,
-                        });
-                    }
-
-                    let is_generation_row = matches!(kind, WorkKind::Decode)
-                        || (prefill_finishes && row_offset + 1 == retained_rows);
-                    if is_generation_row {
-                        let sequence = state.sequences.get_mut(&sequence_id).ok_or_else(|| {
-                            ServeError::Internal(format!("missing sequence {}", sequence_id.get()))
-                        })?;
-                        let allowed_token_ids = match sequence
-                            .constraint
-                            .as_mut()
-                            .map(ConstraintSession::allowed_token_ids)
-                            .transpose()
-                        {
-                            Ok(allowed) => allowed,
-                            Err(error) => {
-                                output_error = Some(error.into());
-                                break;
-                            }
-                        };
-                        let sample = crate::sampling::sample(
-                            &mut sequence.sampler,
-                            logits,
-                            SamplerContext {
-                                token_constraint: allowed_token_ids
-                                    .as_deref()
-                                    .map(TokenConstraint::Ids),
-                            },
-                        )?;
-                        let token = sample.token_id;
-                        if let Some(constraint) = &mut sequence.constraint {
-                            if let Err(error) = constraint.consume_token(token) {
-                                output_error = Some(error.into());
-                                break;
-                            }
-                        }
-                        let metadata = sequence.logprobs.then_some(sample);
-                        output_token = Some((token, metadata));
-                    }
-                }
-                output_at += retained_rows;
-                if let Some(error) = output_error {
-                    finish_sequence(state, sequence_id, Some(Err(error))).await;
-                    continue;
-                }
-                let prompt_info = state.sequences.get(&sequence_id).and_then(|sequence| {
-                    sequence.prompt_logprobs.map(|_| {
-                        (
-                            sequence.choice_index,
-                            sequence.prompt_tokens.len(),
-                            sequence.events.clone(),
-                        )
-                    })
-                });
-                if let Some((choice, prompt_tokens, events)) = prompt_info
-                    && matches!(kind, WorkKind::Prefill { .. })
-                {
-                    let event = GenerationEvent::PromptLogprobs {
-                        choice,
-                        prompt_tokens,
-                        entries: prompt_entries,
-                    };
-                    if events.send(Ok(event)).await.is_err()
-                        && let Some(sequence) = state.sequences.get(&sequence_id)
-                    {
-                        sequence.cancel.cancel();
-                    }
-                }
             }
             output_mode => {
                 return Err(ServeError::Unsupported(format!(
@@ -578,8 +418,8 @@ pub(super) async fn execute_step(
             finish_sequence(state, sequence_id, Some(Err(error.into()))).await;
             continue;
         }
-        if let Some((token, sample)) = output_token {
-            emit_token(state, sequence_id, token, sample).await?;
+        if let Some(token) = output_token {
+            emit_token(state, sequence_id, token).await?;
         }
     }
     Ok(())
@@ -645,12 +485,7 @@ fn restore_completed_sequences(
     Ok(())
 }
 
-async fn emit_token(
-    state: &mut WorkerState,
-    id: SequenceId,
-    token: u32,
-    sample: Option<SampleResult>,
-) -> Result<(), ServeError> {
+async fn emit_token(state: &mut WorkerState, id: SequenceId, token: u32) -> Result<(), ServeError> {
     let processor = state.processor.clone();
     let (event_sender, events, finish) = {
         let sequence = state
@@ -668,12 +503,6 @@ async fn emit_token(
         let decision = sequence.stop_matcher.observe(token, &decoded_delta);
         let stopped_by_token = decision.stop_reason == Some(StopReason::StopTokenId);
         if !stopped_by_token {
-            let sample = if let Some(sample) = sample {
-                let decoded_top_tokens = decode_top_tokens(&processor, &sample)?;
-                Some(DecodedSample::new(sample, decoded_top_tokens))
-            } else {
-                None
-            };
             let token_at = Instant::now();
             if let Some(previous) = sequence.last_token_at.replace(token_at) {
                 metrics::histogram!("opt_serve_generation_time_per_output_token_seconds")
@@ -687,7 +516,7 @@ async fn emit_token(
                 choice_index: sequence.choice_index,
                 token_id: token,
                 text: decoded_delta,
-                sample,
+                sample: None,
             });
             sequence.visible_text = full_text;
         }
@@ -738,21 +567,6 @@ async fn emit_token(
         finish_sequence(state, id, Some(Ok(reason))).await;
     }
     Ok(())
-}
-
-fn decode_top_tokens(
-    processor: &Processor,
-    sample: &SampleResult,
-) -> Result<Vec<String>, ServeError> {
-    sample
-        .top_logprobs
-        .iter()
-        .map(|(token_id, _)| {
-            processor
-                .decode_tokens(&[*token_id], false)
-                .map_err(ServeError::from)
-        })
-        .collect()
 }
 
 fn release_pending_deltas(

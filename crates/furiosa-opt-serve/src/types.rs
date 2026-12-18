@@ -8,7 +8,7 @@ use crate::{RequestId, ServeError};
 mod requests;
 
 pub use crate::execution::{ClassificationActivation, ScoringTaskProfile};
-pub use crate::sampling::LogitsSamplerConfig;
+pub use crate::sampling::SamplingOptions;
 pub use requests::*;
 
 /// A nonempty model alias that ServeEngine resolves against its validated configuration.

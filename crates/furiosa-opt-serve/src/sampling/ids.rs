@@ -2,9 +2,9 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::error::SamplingError;
+use crate::ServeError;
 
-/// Opaque request key shared with frontend sampling adapters.
+/// Opaque request key for serving requests.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct RequestId(String);
@@ -16,10 +16,10 @@ impl RequestId {
     }
 
     /// Parse a caller-provided request key.
-    pub fn parse(value: impl Into<String>) -> Result<Self, SamplingError> {
+    pub fn parse(value: impl Into<String>) -> Result<Self, ServeError> {
         let value = value.into();
         if value.trim().is_empty() {
-            return Err(SamplingError::InvalidRequest(
+            return Err(ServeError::InvalidRequest(
                 "request ID must not be empty".into(),
             ));
         }

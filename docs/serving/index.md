@@ -7,6 +7,8 @@ The `furiosa-opt-serve` column describes its native frontend; the vLLM and SGLan
 
 For vLLM or SGLang, [install a plugin](../getting-started/installation.md) and follow [Quickstart](../getting-started/quickstart.md) to generate text.
 
+`furiosa-opt-serve` supports greedy text generation through opt-engine's token-output decoders. Non-default sampling controls, constraints, and logprobs are rejected. Pooled embeddings and decoder media-feature overrides are unavailable; standalone media encoding and the MiniMax H3 pipeline use their existing engine APIs.
+
 ## Feature support
 
 This table compares frontend features for decoder and pooling servers.
@@ -15,39 +17,36 @@ For text-to-video with stereo audio, see the separate [MiniMax H3 media pipeline
 
 | Feature | `furiosa-opt-serve` | vLLM | SGLang | Details |
 | --- | --- | --- | --- | --- |
-| Text generation | Supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling | Supported (logits-output models) | <span class="support support-yes">Supported</span> (registered logits roots) | <span class="support support-yes">Supported</span> (registered logits roots) | [Sampling](#sampling) |
-| Prompt and token logprobs | Supported (logits-output models) | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Sampling](#sampling) |
-| Logit bias, token constraints and penalties | Supported (logits-output models) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (registered logits roots) | [Sampling](#sampling) |
-| Sampling-mask outputs | Not yet | <span class="support support-yes">Supported</span> (Model Runner V2) | <span class="support support-no">Not yet</span> | [Sampling](#sampling) |
-| Embeddings | Supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
-| Reranking | Supported (profile-bound) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Classification and rewards from a score head | Supported (profile-bound) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Multimodal inputs (images, video, audio) | Supported (registered profiles) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Structured outputs | Supported (JSON Schema and tool grammars) | <span class="support support-yes">Supported</span> (JSON, regex and choices) | <span class="support support-yes">Supported</span> (packed grammar masks) | [Sampling](#sampling) |
-| Tool calling and reasoning outputs | Tool calls supported; reasoning field not yet | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
-| Prompt embeddings | Not yet | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Custom logits processors | Not yet | <span class="support support-yes">Supported</span> (Model Runner V1) | <span class="support support-no">Not yet</span> | [vLLM options](vllm.md#options) |
-| Watermarking | Not yet | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [vLLM options](vllm.md#options) |
-| Speculative decoding (ngram, suffix, draft model) | Not yet | <span class="support support-yes">Supported</span> (ngram, suffix and draft model) | <span class="support support-yes">Supported</span> (ngram and draft model; no suffix decoding in SGLang) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
-| Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | Not yet | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Automatic prefix caching | Supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
-| FP8 KV cache | Not yet | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Quantized checkpoints (FP8, NVFP4) | Supported (registered implementations) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md), [NVFP4](../models/llama3.1-8b-nvfp4.md) |
-| Online quantization | Not yet | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
-| KV cache offloading | Not yet | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
-| Sleep mode | Not yet | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
-| Reload weights | Not yet | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
-| Long contexts, up to the compiled window | Supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
-| Context extension past the trained length | Supported (registered rope types) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Extend the context past the trained length](#extend-the-context-past-the-trained-length) |
+| Text generation | Supported (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | <span class="support support-yes">Supported</span> (greedy decoding) | [Quickstart](../getting-started/quickstart.md#serve-over-http) |
+| Sampling, logprobs and logit controls | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Embeddings | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
+| Reranking | Supported (score-head profiles) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Classification and rewards from a score head | Supported (score-head profiles) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Multimodal inputs (images, video, audio) | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Structured outputs | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Tool calling and reasoning outputs | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
+| Prompt embeddings | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Custom logits processors | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Watermarking | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Speculative decoding (ngram, suffix, draft model) | Not supported | <span class="support support-yes">Supported</span> (ngram, suffix and draft model) | <span class="support support-yes">Supported</span> (ngram and draft model; no suffix decoding in SGLang) | [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
+| Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Automatic prefix caching | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
+| FP8 KV cache | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Quantized checkpoints (FP8, NVFP4) | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md), [NVFP4](../models/llama3.1-8b-nvfp4.md) |
+| Online quantization | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Quantize a BF16 checkpoint at load](#quantize-a-bf16-checkpoint-at-load) |
+| KV cache offloading | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Offload the KV cache to host memory](#offload-the-kv-cache-to-host-memory) |
+| Sleep mode | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> (without speculative decoding) | [Put the server to sleep](#put-the-server-to-sleep) |
+| Reload weights | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reload the served checkpoint](#put-the-server-to-sleep) |
+| Long contexts, up to the compiled window | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve long contexts](#serve-long-contexts) |
+| Context extension past the trained length | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Extend the context past the trained length](#extend-the-context-past-the-trained-length) |
 | Tensor parallelism over a compiled chip count | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [MiniMax H3](minimax-h3.md#serving) uses four chips through one vLLM-Omni worker |
-| Data parallelism | Supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
+| Data parallelism | Supported (single-chip replicas) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Run data-parallel replicas](#run-data-parallel-replicas) |
 | Pipeline, expert and context parallelism | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| LoRA | Not yet | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
-| Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | Not yet | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Disaggregated encoder and encoder caches | Not yet | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
-| Per-request metrics | Partial (bounded aggregate metrics) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
-| Batch invariance | Not yet guaranteed | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
+| LoRA | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Serve LoRA adapters](#serve-lora-adapters) |
+| Disaggregated prefill and KV connectors (NIXL, Mooncake, MoRIIO, LMCache) | Not supported | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-by-vllm-and-sglang) |
+| Disaggregated encoder and encoder caches | Not supported | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | <span class="support support-yes">Supported</span> (Gemma 4 producer only) | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
+| Per-request metrics | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Report per-request metrics](#report-per-request-metrics) |
+| Batch invariance | Not supported | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Keep outputs independent of the batch](#keep-outputs-independent-of-the-batch) |
 
 A feature that is not supported yet is refused only in the ways [Features not supported yet](#features-not-supported-by-vllm-and-sglang) lists.
 
@@ -99,7 +98,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --tool-call-parser q
 ```
 
 Send `tools` with `/v1/chat/completions`; the parser returns the call the model writes, and the thinking is in `message.reasoning_content`.
-A `tool_choice` of `required` or a named function constrains the answer with SGLang's grammar mask, which the shared Rust sampler applies; `--enable-strict-thinking` remains unsupported.
+A `tool_choice` of `required` or a named function and `--enable-strict-thinking` remain unsupported.
 The parser names depend on the checkpoint's chat template.
 
 ## Speculate with ngram or suffix decoding
@@ -391,13 +390,7 @@ Set `FURIOSA_VISIBLE_CHIPS` to a comma-separated list of chip indices, such as `
 
 ## Sampling
 
-Ordinary generation uses a registered logits root when available. Token-output checkpoints retain plain greedy decoding; sampling and logit controls require logits. vLLM speculative targets use registered logits for non-greedy rejection, while token-only models retain greedy verification. SGLang speculative verification keeps its token-output path.
-
-The shared Rust sampler applies temperature, top-k, top-p, min-p, repetition/presence/frequency penalties, minimum-token stop suppression, logit bias and token constraints. `furiosa-opt-serve` calls it directly. vLLM uses it for ordinary requests and retains its native sampling path for score reporting, structured outputs and frontend-specific processors.
-
-SGLang sends ordinary requests and packed grammar masks to the shared sampler. `sampling_seed` keeps each request's sampling stream reproducible, while SGLang retains grammar state and response parsing. It does not report prompt or token logprobs or sampling-mask outputs, and refuses custom logits processors and watermarking.
-
-vLLM reports prompt and token logprobs through its native path, including scores of requested token IDs. Sampling-mask outputs use Model Runner V2, while custom logits processors use Model Runner V1; [vLLM options](vllm.md#options) lists the configuration requirements.
+`furiosa-opt-serve` uses opt-engine's device-selected greedy tokens. It rejects non-default temperature, top-p/top-k/min-p, penalties, logit bias, allowed-token masks, seeds, minimum-token suppression, structured constraints, and prompt/token logprobs. Stop strings, stop-token IDs, and output length limits apply after token selection.
 
 ## What both plugins accept
 
@@ -417,10 +410,10 @@ Asking for a feature that is not supported yet has one of three outcomes:
 
 Why each feature is not served yet:
 
-- **SGLang score reporting, sampling masks, custom logits processors and watermarking**: [Sampling](#sampling) lists their request limits.
+- **Sampling, logprobs and logit controls**: both plugins use the current token-output decoder path; [SGLang requests](sglang.md#requests) lists explicit refusals.
 - **Reranking and score heads**: SGLang's reranking reads the logprobs of two tokens; vLLM's reranking and either plugin's classification run a score head, which the engine loads but neither plugin calls yet.
 - **Prompt embeddings**: a decoder call takes token IDs.
-- **Multimodal inputs**: neither frontend plugin connects Gemma 4 unified's media encoder to a multimodal language decoder; the Rust path in `furiosa-opt-serve` serves registered profiles with image, video or audio inputs.
+- **Multimodal inputs**: neither frontend plugin connects Gemma 4 unified's media encoder to a multimodal language decoder; `furiosa-opt-serve` also rejects decoder media-feature overrides.
 - **Speculative methods other than ngram, suffix and draft model** (vLLM) or NGRAM and STANDALONE (SGLang).
 - **FP8 KV cache**: every served model caches keys and values in BF16.
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.

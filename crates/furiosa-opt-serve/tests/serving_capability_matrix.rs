@@ -651,7 +651,6 @@ fn registry_entries() -> Vec<RegistryEntry> {
                         implementation: class.name,
                         output: profile.output.as_deref().map(|output| match output {
                             "tokens" => "tokens",
-                            "logits" => "logits",
                             "hidden" => "hidden",
                             "scores" => "scores",
                             _ => unreachable!("catalog output is a known decoder contract"),

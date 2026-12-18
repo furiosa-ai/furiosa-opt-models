@@ -106,9 +106,9 @@ impl DecoderGroupLoadPlan {
             }]
         } else {
             let final_output = full_model.output();
-            if !matches!(final_output, DecoderOutput::Tokens | DecoderOutput::Logits) {
+            if !matches!(final_output, DecoderOutput::Tokens) {
                 return Err(ServeError::Unsupported(
-                    "pipeline decoders must return tokens or logits from the final stage".into(),
+                    "pipeline decoders must return tokens from the final stage".into(),
                 ));
             }
             stage_placements
@@ -219,7 +219,7 @@ impl DecoderGroupLoadPlan {
                     limits.rows,
                     model.output().into(),
                     model.output_width(),
-                    limits.input_override_width,
+                    None,
                     None,
                 )
             })

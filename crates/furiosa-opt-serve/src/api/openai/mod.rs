@@ -20,7 +20,7 @@ use crate::{
     service::ServeEngine,
     types::{
         ChatToolDefinition, FinishReason, GenerateInput, GenerationConstraint, ImageDetail,
-        LogitsSamplerConfig, RequestMetadata, SamplingConfig, ServiceRequest,
+        RequestMetadata, SamplingConfig, SamplingOptions, ServiceRequest,
     },
 };
 
@@ -355,7 +355,7 @@ impl OpenAiSamplingOptions {
             None => Vec::new(),
         };
         let sampling = SamplingConfig {
-            sampler: LogitsSamplerConfig {
+            sampler: SamplingOptions {
                 seed: self.seed.map(|seed| seed as u64),
                 min_tokens: self.min_tokens.unwrap_or(0),
                 temperature: self.temperature.unwrap_or(1.0),
@@ -664,7 +664,7 @@ mod wire_conformance_fixtures {
         );
         assert!(matches!(&messages[1].content[0], ContentPart::Text(text) if text == "Hello."));
 
-        let sampling = OpenAiSamplingOptions {
+        let result = OpenAiSamplingOptions {
             temperature: request.temperature,
             top_p: request.top_p,
             top_k: request.top_k,
@@ -686,25 +686,8 @@ mod wire_conformance_fixtures {
                 .logprobs
                 .unwrap_or(false)
                 .then_some(request.top_logprobs.unwrap_or(0) as usize),
-        )
-        .unwrap();
-        assert_eq!(sampling.sampler.seed, Some((-7_i64) as u64));
-        assert_eq!(sampling.sampler.min_tokens, 2);
-        assert_eq!(sampling.sampler.temperature, 0.7);
-        assert_eq!(sampling.sampler.top_p, 0.9);
-        assert_eq!(sampling.sampler.top_k, Some(40));
-        assert_eq!(sampling.sampler.min_p, Some(0.05));
-        assert_eq!(sampling.stop, ["<stop>"]);
-        assert_eq!(sampling.sampler.stop_token_ids, [2]);
-        assert_eq!(sampling.sampler.repetition_penalty, 1.1);
-        assert_eq!(sampling.sampler.presence_penalty, 0.2);
-        assert_eq!(sampling.sampler.frequency_penalty, 0.3);
-        assert_eq!(sampling.sampler.logit_bias.get(&42), Some(&-1.5));
-        assert_eq!(sampling.sampler.logprobs, Some(3));
-        assert_eq!(sampling.prompt_logprobs, Some(2));
-
-        let expected_sampling = serde_json::to_value(sampling).unwrap();
-        assert_eq!(expected_sampling, expected["sampling"]);
+        );
+        assert!(matches!(result, Err(ServeError::Unsupported(_))));
     }
 
     #[test]
@@ -733,7 +716,7 @@ mod wire_conformance_fixtures {
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
         assert!(matches!(request.prompt, CompletionPrompt::TokenIds(ref ids) if ids == &[11, 12]));
 
-        let sampling = OpenAiSamplingOptions {
+        let result = OpenAiSamplingOptions {
             temperature: request.temperature,
             top_p: request.top_p,
             top_k: request.top_k,
@@ -754,20 +737,8 @@ mod wire_conformance_fixtures {
             request
                 .logprobs
                 .map(|logprobs| usize::try_from(logprobs).unwrap()),
-        )
-        .unwrap();
-        assert_eq!(sampling.sampler.seed, Some((-7_i64) as u64));
-        assert_eq!(sampling.sampler.temperature, 0.7);
-        assert_eq!(sampling.sampler.top_p, 0.9);
-        assert_eq!(sampling.sampler.top_k, Some(20));
-        assert_eq!(sampling.stop, ["STOP"]);
-        assert_eq!(sampling.sampler.logprobs, None);
-        assert_eq!(expected["prompt_token_ids"], json!([11, 12]));
-        assert_eq!(expected["max_output_tokens"], 4);
-        assert_eq!(expected["choices"], 2);
-        assert_eq!(expected["include_usage"], true);
-        assert_eq!(expected["tenant"], "tenant-a");
-        assert_eq!(expected["sampling"]["seed"], 18446744073709551609_u64);
+        );
+        assert!(matches!(result, Err(ServeError::Unsupported(_))));
     }
 
     #[test]

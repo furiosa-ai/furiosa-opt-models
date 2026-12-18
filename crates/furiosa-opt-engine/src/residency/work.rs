@@ -66,49 +66,6 @@ impl Completion {
         Self::from_future(async move { work.await.map_err(CompletionError::from) })
     }
 
-    /// Preserve a submission failure in the same observable completion as accepted device work.
-    pub fn failed(error: impl Error + Send + Sync + 'static) -> Self {
-        Self::from_future(async move { Err(CompletionError::new(error)) })
-    }
-
-    /// Join accepted work. Every completion is observed before this one ends, even if one fails.
-    pub fn join(completions: Vec<Self>) -> Self {
-        Self::from_future(async move {
-            let count = completions.len();
-            let mut completions: Vec<_> = completions.into_iter().map(Some).collect();
-            let mut results = vec![None; count];
-            std::future::poll_fn(move |context| {
-                let mut pending = false;
-                for index in 0..count {
-                    if results[index].is_some() {
-                        continue;
-                    }
-                    let result = completions[index]
-                        .as_ref()
-                        .expect("unfinished completion is retained")
-                        .poll(context);
-                    match result {
-                        Poll::Ready(result) => {
-                            completions[index] = None;
-                            results[index] = Some(result);
-                        }
-                        Poll::Pending => pending = true,
-                    }
-                }
-                if pending {
-                    return Poll::Pending;
-                }
-                let failure = results
-                    .iter()
-                    .filter_map(Option::as_ref)
-                    .find_map(|result| result.as_ref().err())
-                    .cloned();
-                Poll::Ready(failure.map_or(Ok(()), Err))
-            })
-            .await
-        })
-    }
-
     /// Keep `lease` alive until this completion ends, including after failure.
     pub fn retain<T: Send + 'static>(self, lease: T) -> Self {
         let mut retained = Self::from_future(async move {

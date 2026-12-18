@@ -1,8 +1,6 @@
 //! Validate decoder calls and prepare their paged inputs before model submission.
 
-use super::super::super::batch::{
-    DecoderBatch, DecoderProfile, decoder_input_overrides, kept_rows,
-};
+use super::super::super::batch::{DecoderBatch, DecoderProfile, kept_rows};
 use super::super::DecoderInstance;
 use crate::{ServeError, execution::cache::PagedCache};
 use furiosa_opt_engine::decoder;
@@ -142,7 +140,7 @@ pub(super) async fn upload_requests(
             call.lease.request_pages(),
             call_plan.extent,
         )?;
-        let mut request = upload_token_request(
+        let request = upload_token_request(
             device,
             &call.token_ids,
             rows,
@@ -155,7 +153,6 @@ pub(super) async fn upload_requests(
         )
         .await
         .map_err(|error| ServeError::Device(format!("upload decoder input: {error}")))?;
-        request.overrides = decoder_input_overrides(call)?;
         requests.push(request);
     }
     Ok(requests)

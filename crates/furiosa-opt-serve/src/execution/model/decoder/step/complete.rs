@@ -105,7 +105,7 @@ pub(super) async fn read_output(
                 values: None,
             })
         }
-        output_kind @ (DecoderOutput::Logits | DecoderOutput::Hidden | DecoderOutput::Scores) => {
+        output_kind @ (DecoderOutput::Hidden | DecoderOutput::Scores) => {
             if shape.len() != 2 || shape[0] != plan.expected_output_rows || shape[1] == 0 {
                 return Err(ServeError::Device(format!(
                     "decoder returned {output_kind:?} shape {shape:?}; expected [{}, width]",

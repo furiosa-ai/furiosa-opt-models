@@ -29,7 +29,7 @@ from vllm.config.cache import CacheDType, KVOffloadingBackend
 from vllm.config.speculative import DraftSampleMethod, RejectionSampleMethod, SpeculativeMethod
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
-from vllm.inputs import embeds_input, tokens_input
+from vllm.inputs import EngineInput, embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
@@ -79,24 +79,29 @@ def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "params",
-    [SamplingParams(temperature=1.0), SamplingParams(temperature=0, logprobs=1)],
-    ids=["sampling", "logprobs"],
+    ("inputs", "params", "option"),
+    [
+        (tokens_input([1, 2]), SamplingParams(temperature=1.0), "sampling_params"),
+        (
+            tokens_input([1, 2]),
+            SamplingParams(temperature=0, logprobs=1),
+            "sampling_params",
+        ),
+        (
+            embeds_input(torch.zeros(2, 8)),
+            SamplingParams(temperature=0),
+            "prompt_embeds",
+        ),
+    ],
+    ids=["sampling", "logprobs", "embeddings"],
 )
-def test_admits_requests_whose_policy_is_checked_by_the_loaded_output(
-    params: SamplingParams,
+def test_refuses_unserved_requests(
+    inputs: EngineInput, params: SamplingParams, option: str
 ) -> None:
-    """The platform must not reject score-based requests before the loaded logits root sees them."""
-    FuriosaPlatform.validate_request(tokens_input([1, 2]), params)
-
-
-def test_refuses_unserved_embeddings() -> None:
-    """Embedding inputs remain unsupported at the token-only request boundary."""
+    """A request that needs vocabulary scores or takes embeddings is refused before it is queued."""
     with pytest.raises(Refused) as error:
-        FuriosaPlatform.validate_request(
-            embeds_input(torch.zeros(2, 8)), SamplingParams(temperature=0)
-        )
-    assert error.value.option == "prompt_embeds"
+        FuriosaPlatform.validate_request(inputs, params)
+    assert error.value.option == option
 
 
 def test_refuses_tensor_parallel_encoder_only() -> None:

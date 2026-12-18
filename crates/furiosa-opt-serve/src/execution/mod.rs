@@ -1,7 +1,6 @@
 //! Frontend task adapters that execute accepted work on loaded engine groups.
 
 pub(crate) mod cache;
-pub(crate) mod constraint;
 pub(crate) mod model;
 
 use std::{
@@ -29,7 +28,6 @@ use crate::{
     error::ServeError,
     execution::{
         cache::CacheNamespace,
-        constraint::ConstraintSession,
         model::{CacheBudget, DecoderGroupLoadPlan, DecoderOutput},
     },
     lifecycle::{check_lifecycle, join_shutdowns, wait_with_lifecycle},
@@ -127,7 +125,6 @@ struct PreparedGeneration {
     max_cached_prefix_tokens: usize,
     max_output_tokens: usize,
     sampling: SamplingConfig,
-    constraint: Option<ConstraintSession>,
 }
 
 enum WorkerMessage {
@@ -404,16 +401,6 @@ impl EngineExecutor {
         let sampler = if self.task == TaskKind::Generate {
             match self.output {
                 DecoderOutput::Tokens => vec![SamplerFeature::Greedy],
-                DecoderOutput::Logits => vec![
-                    SamplerFeature::Temperature,
-                    SamplerFeature::TopP,
-                    SamplerFeature::TopK,
-                    SamplerFeature::MinP,
-                    SamplerFeature::Penalties,
-                    SamplerFeature::LogitBias,
-                    SamplerFeature::Seed,
-                    SamplerFeature::Logprobs,
-                ],
                 _ => Vec::new(),
             }
         } else {
@@ -470,7 +457,6 @@ impl EngineExecutor {
         let choice_index = context.choice_index();
         match self.output {
             DecoderOutput::Tokens => validate_greedy_request(&request)?,
-            DecoderOutput::Logits => {}
             _ => {
                 return Err(ServeError::Unsupported(
                     "configured decoder output does not support generation".into(),
@@ -511,10 +497,6 @@ impl EngineExecutor {
         check_lifecycle(&cancel, context.deadline())?;
         let max_output_tokens = request.max_output_tokens();
         let sampling = request.sampling().clone();
-        let constraint = request
-            .constraint()
-            .map(|constraint| self.processor.start_constraint(constraint))
-            .transpose()?;
         drop(request);
         let namespace = CacheNamespace::new(format!(
             "{}|tenant={}",
@@ -566,7 +548,6 @@ impl EngineExecutor {
                     max_cached_prefix_tokens: prefix_matches.get(&group).copied().unwrap_or(0),
                     max_output_tokens,
                     sampling,
-                    constraint,
                 },
                 context,
                 choice_index,
@@ -869,27 +850,27 @@ impl ClassificationExecutor for EngineExecutor {
 fn validate_greedy_request(request: &GenerateInput) -> Result<(), ServeError> {
     if request.constraint().is_some() {
         return Err(ServeError::Unsupported(
-            "structured output requires a logits-output decoder".into(),
+            "structured output is unsupported by this greedy frontend".into(),
         ));
     }
-    let sampling = request.sampling();
-    let sampler = &sampling.sampler;
-    let default_penalties = sampler.repetition_penalty == 1.0
-        && sampler.presence_penalty == 0.0
-        && sampler.frequency_penalty == 0.0;
-    if sampler.temperature != 0.0
-        || sampler.top_p != 1.0
-        || sampler.top_k.is_some()
-        || sampler.min_p.is_some()
-        || !default_penalties
-        || !sampler.logit_bias.is_empty()
-        || sampler.allowed_token_ids.is_some()
-        || sampler.logprobs.is_some()
-        || sampling.prompt_logprobs.is_some()
-        || sampler.min_tokens != 0
-    {
+    request.sampling().validate()?;
+    let has_media = match request.prompt() {
+        crate::types::Prompt::Media(parts) => parts
+            .iter()
+            .any(|part| !matches!(part, crate::types::ContentPart::Text(_))),
+        crate::types::Prompt::Chat(messages) => messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|part| !matches!(part, crate::types::ContentPart::Text(_))),
+        crate::types::Prompt::ChatWithTools { messages, .. } => messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|part| !matches!(part, crate::types::ContentPart::Text(_))),
+        _ => false,
+    };
+    if has_media {
         return Err(ServeError::Unsupported(
-            "current opt-engine decoder returns greedy tokens; set temperature=0 and avoid sampler processors".into(),
+            "decoder media-feature overrides are unavailable in this frontend".into(),
         ));
     }
     Ok(())

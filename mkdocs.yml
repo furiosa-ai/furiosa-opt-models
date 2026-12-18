@@ -65,7 +65,6 @@ exclude_docs: |
   /theme/partials/
   /theme/data/
   /theme/macros.py
-  /theme/overloads.py
   /theme/__pycache__/
 
 validation:
@@ -113,7 +112,6 @@ plugins:
         python:
           paths: [crates/furiosa-opt-engine/python]
           options:
-            extensions: [docs/theme/overloads.py]
             heading_level: 3
             show_root_heading: true
             show_root_full_path: false

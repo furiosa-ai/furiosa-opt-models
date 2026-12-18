@@ -337,7 +337,7 @@ impl PagedCache {
                 "a sequence-cache lease requires a non-empty prompt".into(),
             ));
         }
-        // PrefixIndex leaves the final prompt position uncached so its logits are computed here.
+        // PrefixIndex leaves the final prompt position uncached so its next token is computed here.
         let prefix =
             self.acquire_prefix_up_to(&namespace, &prompt_tokens, max_cached_prefix_tokens)?;
         let cached_prefix_tokens = prefix.tokens();

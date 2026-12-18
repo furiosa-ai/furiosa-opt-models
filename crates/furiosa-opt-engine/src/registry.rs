@@ -118,10 +118,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma4AssistantForCausalLM", &[]),
     ("Gemma4DSparkModel", &[]),
     ("Gemma4ForCausalLM", &[]),
-    (
-        "Gemma4ForConditionalGeneration",
-        &[Implementation::of::<decoder::gemma4::Gemma4Decoder>()],
-    ),
+    ("Gemma4ForConditionalGeneration", &[]),
     ("Gemma4MTPModel", &[]),
     ("Gemma4UnifiedAssistantForCausalLM", &[]),
     ("GemmaForCausalLM", &[]),
@@ -192,8 +189,6 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
             >(),
             Implementation::of::<llama::fp8::ForCausalLM>(),
             Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine>>(),
-            Implementation::alternate_output::<launch::LogitsModel<llama::Size<"8B">, form::Affine>>(
-            ),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -233,12 +228,9 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Ministral3ForCausalLM", &[]),
     (
         "MistralForCausalLM",
-        &[
-            Implementation::of::<launch::Model<llama::Size<"Mistral-7B">, form::Affine>>(),
-            Implementation::alternate_output::<
-                launch::LogitsModel<llama::Size<"Mistral-7B">, form::Affine>,
-            >(),
-        ],
+        &[Implementation::of::<
+            launch::Model<llama::Size<"Mistral-7B">, form::Affine>,
+        >()],
     ),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
@@ -300,32 +292,13 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         "Qwen3ForCausalLM",
         &[
             Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::alternate_output::<
-                launch::LogitsModel<qwen3::Size<"0.6B">, form::Affine>,
-            >(),
             Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::alternate_output::<
-                launch::LogitsModel<qwen3::Size<"1.7B">, form::Affine>,
-            >(),
             Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::alternate_output::<launch::LogitsModel<qwen3::Size<"4B">, form::Affine>>(
-            ),
             Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
-            Implementation::alternate_output::<launch::LogitsModel<qwen3::Size<"8B">, form::Affine>>(
-            ),
             Implementation::of::<qwen3::fp8::ForCausalLM>(),
             Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
-            Implementation::alternate_output::<
-                launch::LogitsModel<qwen3::Size<"0.6B">, form::ChannelScaled>,
-            >(),
             Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
-            Implementation::alternate_output::<
-                launch::LogitsModel<qwen3::Size<"1.7B">, form::ChannelScaled>,
-            >(),
             Implementation::of::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
-            Implementation::alternate_output::<
-                launch::LogitsModel<qwen3::Size<"4B">, form::ChannelScaled>,
-            >(),
         ],
     ),
     ("Qwen3ForRewardModel", &[]),
@@ -838,8 +811,6 @@ pub struct Implementation {
     class: Class,
     scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
     entry: Entry,
-    output: Option<decoder::Output>,
-    alternate: bool,
 }
 
 #[derive(Debug)]
@@ -847,7 +818,6 @@ enum Entry {
     Decoder {
         adapters: usize,
         serve: fn(Tiling) -> Box<dyn decoder::Served>,
-        configure: fn(&Checkpoint, Tiling) -> Result<Box<dyn decoder::Served>, LoadError>,
     },
     Encoder {
         serve: fn() -> Box<dyn encoder::Served>,
@@ -890,21 +860,6 @@ impl Implementation {
         Self::tiled::<D, D>()
     }
 
-    /// Explicitly selected output of an existing decoder family.
-    pub(crate) const fn alternate_output<D>() -> Self
-    where
-        D: Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
-    {
-        let mut implementation = Self::of::<D>();
-        implementation.alternate = true;
-        implementation
-    }
-
-    /// Decoder output; encoder and pipeline entries have none.
-    pub fn output(&self) -> Option<decoder::Output> {
-        self.output
-    }
-
     /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
     const fn tiled<A, F>() -> Self
     where
@@ -918,18 +873,8 @@ impl Implementation {
             size: A::SIZE,
             class: A::CLASS,
             scope: A::scope,
-            output: Some(A::OUTPUT),
-            alternate: false,
             entry: Entry::Decoder {
                 adapters: A::ADAPTERS,
-                configure: |checkpoint, tiling| match tiling {
-                    Tiling::Adaptive => Ok(Box::new(decoder::Stateless::<A>::configured(
-                        checkpoint, tiling,
-                    )?)),
-                    Tiling::Fixed => Ok(Box::new(decoder::Stateless::<F>::configured(
-                        checkpoint, tiling,
-                    )?)),
-                },
                 serve: |tiling| match tiling {
                     Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
                     Tiling::Fixed => Box::new(decoder::Stateless::<F>::new(tiling)),
@@ -959,8 +904,6 @@ impl Implementation {
             size: E::SIZE,
             class: E::CLASS,
             scope: E::scope,
-            output: None,
-            alternate: false,
             entry: Entry::Encoder {
                 serve: || encoder::Builder::<E>::new().vision().audio().build(),
             },
@@ -973,8 +916,6 @@ impl Implementation {
             size: P::SIZE,
             class: P::CLASS,
             scope: P::scope,
-            output: None,
-            alternate: false,
             entry: Entry::Pipeline {
                 chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
@@ -1009,7 +950,7 @@ impl Implementation {
     ) -> Result<(&'static Self, &'static str), LoadError> {
         let decoders: Vec<&'static Self> = implementations
             .iter()
-            .filter(|entry| matches!(entry.entry, Entry::Decoder { .. }) && !entry.alternate)
+            .filter(|entry| matches!(entry.entry, Entry::Decoder { .. }))
             .collect();
         if decoders.is_empty() {
             let (kind, reason) = if implementations
@@ -1026,31 +967,6 @@ impl Implementation {
             });
         }
         Self::choose_from(name, &decoders, source)
-    }
-
-    pub(crate) fn choose_decoder_output(
-        name: &str,
-        implementations: &'static [Self],
-        source: &Checkpoint,
-        output: Option<decoder::Output>,
-    ) -> Result<(&'static Self, &'static str), LoadError> {
-        let default = Self::choose_decoder(name, implementations, source)?;
-        let Some(output) = output else {
-            return Ok(default);
-        };
-        let candidates: Vec<_> = implementations
-            .iter()
-            .filter(|entry| {
-                matches!(entry.entry, Entry::Decoder { .. }) && entry.output == Some(output)
-            })
-            .collect();
-        Self::choose_from(name, &candidates, source).map_err(|_| LoadError::Unsupported {
-            name: "output".into(),
-            reason: format!(
-                "the {name} {} implementation has no {output:?} output",
-                default.0.size()
-            ),
-        })
     }
 
     /// Select the media encoder implementation among `implementations` whose scope serves `source`.
@@ -1127,17 +1043,6 @@ impl Implementation {
                         .collect()
                 )
             ))),
-        }
-    }
-
-    pub(crate) fn configure_decoder(
-        &self,
-        checkpoint: &Checkpoint,
-        tiling: Tiling,
-    ) -> Result<Box<dyn decoder::Served>, LoadError> {
-        match self.entry {
-            Entry::Decoder { configure, .. } => configure(checkpoint, tiling),
-            _ => unreachable!("decoder selection chooses a decoder"),
         }
     }
 
@@ -1364,26 +1269,6 @@ mod tests {
                 "{refused:?}"
             );
         }
-    }
-
-    #[test]
-    fn missing_output_preserves_default_checkpoint_validation() {
-        let empty = tempfile::tempdir().unwrap();
-        let source = |size: &str| {
-            Checkpoint::new(empty.path(), Some(serde_json::json!({"size": size}))).unwrap()
-        };
-        assert!(
-            matches!(Implementation::choose_decoder_output("Causal", SIZES, &source("small"), Some(Output::Logits)), Err(LoadError::Unsupported { name, .. }) if name == "output")
-        );
-        assert!(matches!(
-            Implementation::choose_decoder_output(
-                "Causal",
-                SIZES,
-                &source("unknown"),
-                Some(Output::Logits)
-            ),
-            Err(LoadError::InvalidData { .. })
-        ));
     }
 
     /// A tiled implementation serves its adaptive type under adaptive tiling and its fixed type

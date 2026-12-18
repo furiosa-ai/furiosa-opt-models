@@ -11,8 +11,8 @@ use crate::{
     error::ServeError,
     service::{ServeEngine, TopologyInfo},
     types::{
-        FinishReason, GenerateInput, GenerationEvent, LogitsSamplerConfig, ModelAlias, Prompt,
-        SamplingConfig, ServiceRequest,
+        FinishReason, GenerateInput, GenerationEvent, ModelAlias, Prompt, SamplingConfig,
+        SamplingOptions, ServiceRequest,
     },
 };
 
@@ -411,19 +411,18 @@ impl BenchmarkPlan {
                 Prompt::TokenIds(token_ids)
             }
         };
-        let min_tokens = if self.ignore_eos {
-            self.max_output_tokens.get()
-        } else {
-            0
-        };
+        if self.ignore_eos {
+            return Err(ServeError::Unsupported(
+                "ignore_eos benchmark control is unsupported by the greedy frontend".into(),
+            ));
+        }
         Ok(GenerateInput::new(
             prompt,
             self.max_output_tokens.get(),
             SamplingConfig {
-                sampler: LogitsSamplerConfig {
+                sampler: SamplingOptions {
                     temperature: 0.0,
-                    min_tokens,
-                    ..LogitsSamplerConfig::default()
+                    ..SamplingOptions::default()
                 },
                 ..SamplingConfig::default()
             },

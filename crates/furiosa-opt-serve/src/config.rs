@@ -174,7 +174,6 @@ pub enum DecoderOutputMode {
     #[default]
     Auto,
     Tokens,
-    Logits,
     Hidden,
     Scores,
 }
@@ -187,7 +186,6 @@ impl DecoderOutputMode {
         match self {
             Self::Auto => None,
             Self::Tokens => Some(DecoderOutput::Tokens),
-            Self::Logits => Some(DecoderOutput::Logits),
             Self::Hidden => Some(DecoderOutput::Hidden),
             Self::Scores => Some(DecoderOutput::Scores),
         }

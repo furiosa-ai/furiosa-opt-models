@@ -110,24 +110,15 @@ fn inspect_checkpoint_snapshot(
             )));
         }
     }
-    let processor = if model.tool_parser.is_some() {
-        if config.output() != Some(furiosa_opt_engine::decoder::Output::Logits) {
-            return Err(ServeError::Unsupported(format!(
-                "model {:?} tool parser requires a logits-output decoder",
-                model.alias
-            )));
-        }
-        let processor = Processor::load(checkpoint_snapshot)?;
-        processor.validate_chat_tool_support().map_err(|error| {
-            ServeError::Unsupported(format!(
-                "model {:?} tool parser preflight: {error}",
-                model.alias
-            ))
-        })?;
-        Some(processor)
-    } else {
-        None
-    };
+    if model.tool_parser.is_some() {
+        return Err(ServeError::Unsupported("tool parsing and constrained generation require vocabulary logits, which this frontend does not expose".into()));
+    }
+    if config.output() == Some(furiosa_opt_engine::decoder::Output::Hidden) {
+        return Err(ServeError::Unsupported(
+            "pooled embedding serving is not available with this frontend's opt-engine API".into(),
+        ));
+    }
+    let processor = None;
     if model.task_profile.is_some()
         && config.output() != Some(furiosa_opt_engine::decoder::Output::Scores)
     {

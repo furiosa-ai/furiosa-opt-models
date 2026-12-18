@@ -33,9 +33,8 @@ impl TaskKind {
             return Some(Self::Pipeline);
         }
         match output {
-            Some(furiosa_opt_engine::decoder::Output::Tokens)
-            | Some(furiosa_opt_engine::decoder::Output::Logits) => Some(Self::Generate),
-            Some(furiosa_opt_engine::decoder::Output::Hidden) => Some(Self::Embed),
+            Some(furiosa_opt_engine::decoder::Output::Tokens) => Some(Self::Generate),
+            Some(furiosa_opt_engine::decoder::Output::Hidden) => None,
             Some(furiosa_opt_engine::decoder::Output::Scores) => None,
             None => Some(Self::Encode),
         }

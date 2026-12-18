@@ -542,6 +542,8 @@ fn token_source_on(
             PyValueError::new_err("token sources are HBM tensors or decoder submissions").into(),
         );
     };
+    // Device sources preserve the Request contract: their IDs stay in HBM, so the caller must
+    // ensure every value is nonnegative and below the selected model's vocabulary.
     let source = source.borrow(py);
     if !Arc::ptr_eq(&source.context, context) {
         return Err(PyValueError::new_err("a request tensor lies on another device").into());
@@ -762,12 +764,6 @@ impl Submission {
     }
 
     /// Copy output after a batched caller has already observed every completion.
-    /// Wait and copy an FP32 logit matrix for the shared sampling bridge.
-    pub(crate) fn to_host_f32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<f32>), Error> {
-        self.wait_for_completion(py)?;
-        self.output.borrow(py).to_host_f32(py)
-    }
-
     pub(crate) fn to_host_numpy_ready(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         self.output.borrow(py).to_host_numpy(py)
     }
@@ -916,37 +912,33 @@ pub(super) enum Keep {
     All,
 }
 
-macro_rules! output_enum {
-    ($( $(#[$doc:meta])* $variant:ident = $value:literal ),+ $(,)?) => {
-        /// What a decoder's call returns of each kept row.
-        #[gen_stub_pyclass_enum]
-        #[pyclass(frozen, eq, eq_int, rename_all = "SCREAMING_SNAKE_CASE", module = "engine.decoder")]
-        #[derive(Clone, Copy, PartialEq)]
-        pub(super) enum Output { $( $(#[$doc])* $variant = $value, )+ }
-
-        impl From<decoder::Output> for Output {
-            fn from(output: decoder::Output) -> Self {
-                match output { $( decoder::Output::$variant => Self::$variant, )+ }
-            }
-        }
-
-        impl From<Output> for decoder::Output {
-            fn from(output: Output) -> Self {
-                match output { $( Output::$variant => Self::$variant, )+ }
-            }
-        }
-    };
+/// What a decoder's call returns of each kept row.
+#[gen_stub_pyclass_enum]
+#[pyclass(
+    frozen,
+    eq,
+    eq_int,
+    rename_all = "SCREAMING_SNAKE_CASE",
+    module = "engine.decoder"
+)]
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Output {
+    /// Its greedy token ID.
+    Tokens,
+    /// Its hidden values.
+    Hidden,
+    /// Its scores.
+    Scores,
 }
 
-output_enum! {
-    /// Its greedy token ID.
-    Tokens = 0,
-    /// Its hidden values.
-    Hidden = 1,
-    /// Its scores.
-    Scores = 2,
-    /// Its vocabulary logits, before frontend sampling.
-    Logits = 3,
+impl From<decoder::Output> for Output {
+    fn from(output: decoder::Output) -> Self {
+        match output {
+            decoder::Output::Tokens => Self::Tokens,
+            decoder::Output::Hidden => Self::Hidden,
+            decoder::Output::Scores => Self::Scores,
+        }
+    }
 }
 
 /// A `Keep`, or the `range` of the rows a request keeps.

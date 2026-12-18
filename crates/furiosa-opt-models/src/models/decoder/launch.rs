@@ -9,9 +9,7 @@
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
 use crate::load::Named;
-use crate::models::decoder::attention::qwen3::{
-    CatalogBody, LmHead, LogitsHead, QueryHeads, tiles,
-};
+use crate::models::decoder::attention::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
 };
@@ -95,10 +93,6 @@ pub type Ids<S> = embedding::Ids<Capacity<S>>;
 /// A launch's next tokens, one I32 for each selected row in order; rows past them are unspecified.
 pub type Tokens<S> = HbmTensor<i32, Chip, m![{ Symbol<Capacity<S>> }]>;
 
-/// A launch's full FP32 vocabulary logits, one row for each selected row in order.
-pub type Logits<S> =
-    HbmTensor<f32, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<<S as Geometry>::Vocabulary> }]>;
-
 /// A launch's hidden values, a row for each selected row in order; rows past them are unspecified.
 pub type Values<S> = HbmTensor<bf16, Chip, m![{ Symbol<Capacity<S>> }, { Symbol<Hidden<S>> }]>;
 
@@ -136,9 +130,6 @@ pub type Base<S, P> = Over<S, CatalogBody<S, P, bf16, Hbm>, P>;
 
 /// The catalog's causal model of size `S` in form `P`: the base model and the greedy head.
 pub type Model<S, P> = ForCausalLM<S, Base<S, P>, LmHead<S, Hbm>, P>;
-
-/// The catalog's causal model with full logits for shared host-side sampling.
-pub type LogitsModel<S, P> = ForCausalLM<S, Base<S, P>, LogitsHead<S, Hbm>, P>;
 
 /// The catalog's sequence classifier of size `S` in form `P`: the base model and its score head.
 pub type Classifier<S, P> =

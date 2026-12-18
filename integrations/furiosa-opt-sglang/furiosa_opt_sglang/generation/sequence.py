@@ -38,7 +38,7 @@ def forward(
     snapshot: ScheduledBatch | SequenceInputRows,
     *,
     keep_all_rows: bool,
-    feed: Mapping[int, engine.HbmTensor | tuple[engine.HbmTensor | engine.decoder.Submission, int]],
+    feed: Mapping[int, engine.HbmTensor | tuple[engine.decoder.Submission, int]],
 ) -> Rows:
     """Each call's rows with the request rows they hold: hidden rows, or a causal decoder's greedy
     token of each kept row; a request in `feed` takes its one row's token on the device."""
@@ -46,18 +46,10 @@ def forward(
     pool = runner.req_to_token_pool
     if pool is None:
         raise RuntimeError("cache initialization must precede scheduled generation")
-    # Retire completed outputs before allocating another full model output backing.
-    runner.retain_many([])
     calls = list(
         paged(model, model.core, pool, batch, snapshot, keep_all_rows=keep_all_rows, feed=feed)
     )
     runner.retain_many([submission for _, submission in calls])
-    unused = [submission for kept, submission in calls if not kept]
-    if unused:
-        # No sampling/readback will wait for empty prefill outputs; finish them before
-        # the scheduler can accumulate more full-size logit output allocations.
-        engine.decoder.wait_submissions(unused)
-        runner.retain_many([])
     yield from calls
 
 
@@ -69,7 +61,7 @@ def paged(
     snapshot: ScheduledBatch | SequenceInputRows,
     *,
     keep_all_rows: bool,
-    feed: Mapping[int, engine.HbmTensor | tuple[engine.HbmTensor | engine.decoder.Submission, int]],
+    feed: Mapping[int, engine.HbmTensor | tuple[engine.decoder.Submission, int]],
 ) -> Rows:
     """Submit one scheduler batch and yield its decoder-sized submissions over the paged cache."""
     positions = snapshot.cached

@@ -25,8 +25,6 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 # Pydantic parses only this module's TypedDict before Python 3.12.
 from typing_extensions import TypedDict
 
-from furiosa_opt_sglang.request import SCORES
-
 if TYPE_CHECKING:
     import torch
 
@@ -549,24 +547,20 @@ GREEDY = "serves only greedy decoding, without logprobs or logit changes"
         pytest.param(
             {"sampling_params": {"temperature": 0.8}},
             f"requires temperature 0 or top_k 1: {GREEDY}",
-            marks=pytest.mark.feature("Sampling", when="unsupported"),
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="sampling",
         ),
         pytest.param(
             {"sampling_params": {"temperature": 0, "frequency_penalty": 0.2}},
             GREEDY,
-            marks=pytest.mark.feature(
-                "Logit bias, token constraints and penalties", when="unsupported"
-            ),
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="penalty",
         ),
         # SGLang biases the scores of a request given any logit bias, even an empty one.
         pytest.param(
             {"sampling_params": {"temperature": 0, "logit_bias": {}}},
             GREEDY,
-            marks=pytest.mark.feature(
-                "Logit bias, token constraints and penalties", when="unsupported"
-            ),
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="empty-bias",
         ),
         pytest.param(
@@ -577,8 +571,8 @@ GREEDY = "serves only greedy decoding, without logprobs or logit changes"
         ),
         pytest.param(
             {"sampling_params": {"temperature": 0}, "return_logprob": True},
-            SCORES,
-            marks=pytest.mark.feature("Prompt and token logprobs", when="unsupported"),
+            GREEDY,
+            marks=pytest.mark.feature("Sampling, logprobs and logit controls", when="unsupported"),
             id="logprobs",
         ),
     ],
@@ -944,6 +938,7 @@ def test_chat_completion(server: Callable[..., HTTPResponse]) -> None:
     ids=["overlap", "serial"],
 )
 @pytest.mark.feature("Structured outputs")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_follows_grammar(server: Callable[..., HTTPResponse]) -> None:
     """Constrained decoding keeps the answer inside a regex and a JSON schema."""
     params = {"temperature": 0, "max_new_tokens": 16}
@@ -1028,6 +1023,7 @@ def test_separates_reasoning(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.parametrize("server", [WATERMARKED], indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Watermarking")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     """SGLang's detector finds the server key in a watermarked answer and not in a plain one."""
     from sglang.srt.sampling.watermarking.detector import WatermarkDetector
@@ -1087,6 +1083,7 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
 
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Custom logits processors")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_applies_logit_processor(server: Callable[..., HTTPResponse]) -> None:
     """A request's custom logit processor reaches the step's scores: a disallowed greedy token is
     never chosen, and a request without the processor keeps it."""
@@ -1136,29 +1133,22 @@ def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:
         assert "Paris" in json.load(response)["text"]
 
 
-@pytest.mark.feature("Sampling")
-@pytest.mark.feature("Logit bias, token constraints and penalties")
-@pytest.mark.feature("Prompt and token logprobs", when="unsupported")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_sampling_and_logprobs(server: Callable[..., HTTPResponse]) -> None:
-    """Ordinary sampling works; unsupported logprob reporting refuses only that request."""
-    from urllib.error import HTTPError
-
-    body = {
-        "text": "The capital of France is",
-        "sampling_params": {"temperature": 0.8, "max_new_tokens": 4, "frequency_penalty": 0.2},
-    }
-    with server("/generate", body) as response:
-        result = json.load(response)
-    assert 0 < len(result["output_ids"]) <= 4
-    with pytest.raises(HTTPError) as refused:
-        server("/generate", body | {"return_logprob": True, "logprob_start_len": 0})
-    assert refused.value.code == 400
-    assert json.load(refused.value)["error"]["message"] == f"furiosa-opt-sglang {SCORES}"
     with server(
         "/generate",
-        body | {"sampling_params": {"temperature": 0, "max_new_tokens": 1}},
+        {
+            "text": "The capital of France is",
+            "return_logprob": True,
+            "logprob_start_len": 0,
+            "sampling_params": {"temperature": 0.8, "max_new_tokens": 4, "frequency_penalty": 0.2},
+        },
     ) as response:
-        assert "Paris" in json.load(response)["text"]
+        result = json.load(response)
+    meta = result["meta_info"]
+    # Each output token carries its logprob, and each prompt token from `logprob_start_len`.
+    assert [token for _, token, _ in meta["output_token_logprobs"]] == result["output_ids"]
+    assert len(meta["input_token_logprobs"]) == meta["prompt_tokens"]
 
 
 @pytest.fixture(scope="module")
@@ -1235,6 +1225,7 @@ def test_dimensions_truncate_and_normalize(
 
 @pytest.mark.parametrize("server", RERANKING, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Reranking")
+@pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_reranking_ranks_relevant_document_first(server: Callable[..., HTTPResponse]) -> None:
     """The relevant document ranks first, and a repeated request, whose prompts the cache holds,
     ranks and scores the documents as the first does, up to rounding."""

@@ -1,10 +1,7 @@
 //! Media embeddings merged into token embeddings at the spans the caller supplies.
 
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::tensor::parallel::Chip;
-use furiosa_opt_std::prelude::*;
-use std::marker::PhantomData;
+use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 
 /// Encodes and projects media, then merges its selected features into token embeddings.
 #[derive(Clone, DeviceSend)]
@@ -13,79 +10,6 @@ pub struct InputEmbedding<Tokens, Encoder, Project, Merge> {
     pub encoder: Encoder,
     pub projector: Project,
     pub merge: Merge,
-}
-
-/// Replace one token embedding with one typed media row, selected by the host adapter.
-#[derive(DeviceSend)]
-pub struct ReplaceRows<Hidden>(PhantomData<Hidden>);
-
-impl<Hidden> Default for ReplaceRows<Hidden> {
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<'s, 'x, 'y, 'b, Hidden: AxisName, Env: Copy>
-    Module<(&'x HbmTensor<bf16, Chip, m![Hidden]>, &'y (), &'b ()), Env, &'s mut ()>
-    for ReplaceRows<Hidden>
-{
-    type Output = HbmTensor<bf16, Chip, m![Hidden]>;
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &'s mut (),
-        (tokens, _, _): (&'x HbmTensor<bf16, Chip, m![Hidden]>, &'y (), &'b ()),
-    ) -> Self::Output {
-        tokens.to_hbm(&mut device.tdma)
-    }
-}
-
-impl<'s, 'x, 'y, 'b, Hidden: AxisName, Env: Copy>
-    Module<
-        (
-            &'x HbmTensor<bf16, Chip, m![Hidden]>,
-            &'y HbmTensor<bf16, Chip, m![Hidden]>,
-            &'b (),
-        ),
-        Env,
-        &'s mut (),
-    > for ReplaceRows<Hidden>
-{
-    type Output = HbmTensor<bf16, Chip, m![Hidden]>;
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &'s mut (),
-        (_, features, _): (
-            &'x HbmTensor<bf16, Chip, m![Hidden]>,
-            &'y HbmTensor<bf16, Chip, m![Hidden]>,
-            &'b (),
-        ),
-    ) -> Self::Output {
-        features.to_hbm(&mut device.tdma)
-    }
-}
-
-/// Pre-encoded-only input embeddings load just their token table; their encoder and projector
-/// slots are empty and their merge op has no checkpoint parameters.
-impl<'a, Tokens, Merge> Load<&'a Checkpoint> for InputEmbedding<Tokens, (), (), Merge>
-where
-    Tokens: Load<&'a Checkpoint>,
-    Merge: Default,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        let tokens = context.checkpoint(from, |cx| {
-            cx.field("tokens", "", |cx| Tokens::load(cx, from))
-        })?;
-        Ok(Self {
-            tokens,
-            encoder: (),
-            projector: (),
-            merge: Merge::default(),
-        })
-    }
 }
 
 /// The encoder is a tower of its own, with an empty env; the state holds the tokens', the

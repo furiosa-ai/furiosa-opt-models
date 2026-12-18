@@ -1,6 +1,5 @@
 use std::{collections::HashSet, fs, ops::Range, path::Path, time::Duration};
 
-use llguidance::{token_bytes_from_tokenizer_json, toktrie::TokTrie};
 use minijinja::{Environment, Error, ErrorKind};
 use sentencepiece_rust::{PieceType, SentencePieceProcessor};
 use serde_json::{Value, json};
@@ -18,12 +17,11 @@ use crate::config::InputLimits;
 use crate::{
     ServeError,
     execution::CheckpointSnapshot,
-    execution::constraint::{ConstraintFactory, ConstraintSession},
     scheduling::admission::{preflight_encode_input, preflight_generate, preflight_texts},
     types::{
         ChatConversationMessage, ChatMessage, ChatToolDefinition, ContentPart, EncodeInput,
-        EncodeItem, GenerateInput, GenerationConstraint, ImageDetail, MediaDigest, MediaInput,
-        Modality, Prompt, RerankPairTemplate,
+        EncodeItem, GenerateInput, ImageDetail, MediaDigest, MediaInput, Modality, Prompt,
+        RerankPairTemplate,
     },
 };
 use video::decode_h264_mp4;
@@ -37,16 +35,10 @@ pub struct Processor {
     tokenizer: TokenizerBackend,
     media_processor: Option<MediaProcessor>,
     media_token_ids: Option<MediaTokenIds>,
-    constraint_backend: ConstraintBackend,
     chat_template: Option<String>,
     tool_chat_template: Option<String>,
     bos_token: Option<String>,
     eos_token: Option<String>,
-}
-
-enum ConstraintBackend {
-    Available(ConstraintFactory),
-    Unavailable,
 }
 
 enum TokenizerBackend {
@@ -209,10 +201,6 @@ impl Processor {
             .as_ref()
             .map(|processor| processor.token_ids(&tokenizer))
             .transpose()?;
-        let constraint_backend = match load_constraint_factory(checkpoint, &config, &tokenizer) {
-            Ok(factory) => ConstraintBackend::Available(factory),
-            Err(_) => ConstraintBackend::Unavailable,
-        };
         let chat_template = match select_chat_template(config.get("chat_template"))? {
             Some(template) => Some(template),
             None => {
@@ -233,7 +221,6 @@ impl Processor {
             tokenizer,
             media_processor,
             media_token_ids,
-            constraint_backend,
             chat_template,
             tool_chat_template,
             bos_token: special_token(&config, "bos_token"),
@@ -263,20 +250,6 @@ impl Processor {
         }
     }
 
-    /// Compile one request constraint against this checkpoint's tokenizer.
-    pub fn start_constraint(
-        &self,
-        constraint: &GenerationConstraint,
-    ) -> Result<ConstraintSession, ServeError> {
-        match &self.constraint_backend {
-            ConstraintBackend::Available(factory) => factory.start(constraint),
-            ConstraintBackend::Unavailable => Err(ServeError::Unsupported(
-                "checkpoint tokenizer has no supported structured-output grammar backend".into(),
-            )),
-        }
-    }
-
-    /// Preflight the chat-template and grammar dependencies required by function tool profiles.
     pub fn validate_chat_tool_support(&self) -> Result<(), ServeError> {
         let Some(template) = &self.tool_chat_template else {
             return Err(ServeError::Unsupported(
@@ -286,11 +259,6 @@ impl Processor {
         if !template.contains("tools") {
             return Err(ServeError::Unsupported(
                 "tool parser requires a chat template that consumes the tools context".into(),
-            ));
-        }
-        if matches!(&self.constraint_backend, ConstraintBackend::Unavailable) {
-            return Err(ServeError::Unsupported(
-                "tool parser requires a tokenizer with the JSON grammar backend".into(),
             ));
         }
         Ok(())
@@ -806,87 +774,6 @@ fn load_tokenizer(checkpoint: &Path, config: &Value) -> Result<TokenizerBackend,
         eos_token_id,
         special_token_ids,
     })
-}
-
-fn load_constraint_factory(
-    checkpoint: &Path,
-    config: &Value,
-    tokenizer: &TokenizerBackend,
-) -> Result<ConstraintFactory, ServeError> {
-    match tokenizer {
-        TokenizerBackend::HuggingFace(tokenizer) => {
-            let path = checkpoint.join("tokenizer.json");
-            let tokenizer_json = serde_json::from_slice::<Value>(&fs::read(&path)?)?;
-            let token_bytes =
-                token_bytes_from_tokenizer_json(&tokenizer_json).map_err(|error| {
-                    ServeError::Unsupported(format!(
-                        "tokenizer {:?} has no supported byte decoder: {error}",
-                        path
-                    ))
-                })?;
-            let eos_token_id = special_token(config, "eos_token")
-                .and_then(|token| tokenizer.token_to_id(&token))
-                .or_else(|| {
-                    config
-                        .get("eos_token_id")
-                        .and_then(Value::as_u64)
-                        .and_then(|id| u32::try_from(id).ok())
-                })
-                .ok_or_else(|| {
-                    ServeError::Unsupported(
-                        "tokenizer config does not declare an EOS token for grammar decoding"
-                            .into(),
-                    )
-                })?;
-            ConstraintFactory::new(token_bytes, eos_token_id)
-        }
-        TokenizerBackend::SentencePiece {
-            processor,
-            eos_token_id: Some(eos_token_id),
-            ..
-        } => {
-            let mut token_bytes = Vec::with_capacity(processor.piece_size());
-            for index in 0..processor.piece_size() {
-                let id = i32::try_from(index).map_err(|_| {
-                    ServeError::Config("SentencePiece vocabulary exceeds i32".into())
-                })?;
-                let piece = processor.id_to_piece(id).ok_or_else(|| {
-                    ServeError::Config(format!("SentencePiece vocabulary has no piece {id}"))
-                })?;
-                let bytes = match processor.vocab().kind(id) {
-                    Some(PieceType::Byte) => {
-                        let hex = piece
-                            .strip_prefix("<0x")
-                            .and_then(|piece| piece.strip_suffix('>'))
-                            .ok_or_else(|| {
-                                ServeError::Config(format!(
-                                    "invalid SentencePiece byte token {piece:?}"
-                                ))
-                            })?;
-                        vec![u8::from_str_radix(hex, 16).map_err(|error| {
-                            ServeError::Config(format!(
-                                "invalid SentencePiece byte token {piece:?}: {error}"
-                            ))
-                        })?]
-                    }
-                    Some(PieceType::Control | PieceType::Unknown | PieceType::Unused) => {
-                        let mut bytes = Vec::with_capacity(piece.len() + 1);
-                        bytes.push(TokTrie::SPECIAL_TOKEN_MARKER);
-                        bytes.extend_from_slice(piece.as_bytes());
-                        bytes
-                    }
-                    _ => piece.replace('▁', " ").into_bytes(),
-                };
-                token_bytes.push(bytes);
-            }
-            ConstraintFactory::new(token_bytes, *eos_token_id)
-        }
-        TokenizerBackend::SentencePiece {
-            eos_token_id: None, ..
-        } => Err(ServeError::Unsupported(
-            "SentencePiece tokenizer has no EOS token for grammar decoding".into(),
-        )),
-    }
 }
 
 fn decode_sentencepiece(

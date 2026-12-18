@@ -47,8 +47,8 @@ pub use types::{
     ChatToolCall, ChatToolDefinition, ClassificationActivation, ClassificationInput,
     ClassificationResponse, ClassificationResult, ContentPart, DecodedSample, EmbeddingInput,
     EmbeddingResponse, EncodeInput, EncodeItem, EncodeResponse, EncodedMedia, FinishReason,
-    GenerateInput, GenerationEvent, LabelScore, LogitsSamplerConfig, MediaInput, Modality,
-    ModelAlias, Prompt, RequestContext, RequestMetadata, RerankInput, RerankPairTemplate,
-    RerankResponse, RerankResult, SamplingConfig, ScoringTaskProfile, ServiceRequest,
-    ServiceResponse, VideoFrame, VideoGenerationInput, VideoGenerationResponse,
+    GenerateInput, GenerationEvent, LabelScore, MediaInput, Modality, ModelAlias, Prompt,
+    RequestContext, RequestMetadata, RerankInput, RerankPairTemplate, RerankResponse, RerankResult,
+    SamplingConfig, SamplingOptions, ScoringTaskProfile, ServiceRequest, ServiceResponse,
+    VideoFrame, VideoGenerationInput, VideoGenerationResponse,
 };

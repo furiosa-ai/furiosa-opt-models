@@ -11,7 +11,6 @@ use std::{
     time::Instant,
 };
 
-use crate::sampling::HostLogitsSampler;
 use crate::topology::ModelTopology;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -24,7 +23,6 @@ use crate::{
     execution::{CheckpointSnapshot, model::DecoderGroupLoadPlan},
     execution::{
         cache::{CacheNamespace, SequenceCacheLease},
-        constraint::ConstraintSession,
         model::{CacheBudget, DecoderGroupInstance, DecoderOutput, DecoderStepError},
     },
     lifecycle::worker_runtime,
@@ -60,10 +58,6 @@ struct RuntimeSequence {
     pending_token: Option<u32>,
     max_output_tokens: usize,
     stop_matcher: GenerationStopMatcher,
-    logprobs: bool,
-    prompt_logprobs: Option<usize>,
-    sampler: HostLogitsSampler,
-    constraint: Option<ConstraintSession>,
     cached_prompt_tokens: usize,
     deadline: Option<Instant>,
     cancel: CancellationToken,

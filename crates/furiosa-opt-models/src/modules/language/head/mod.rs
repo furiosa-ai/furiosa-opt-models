@@ -9,10 +9,10 @@ use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine::{self, COLUMNS, Weights};
 use crate::ops::linear::stream::{Columns, ToDm};
 use crate::ops::linear::{Affine, Bias, Biased};
-use crate::ops::normalization::span::{Selection, Span};
+use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
-use crate::tensor::live::{Fill, Live, OnTile};
+use crate::tensor::live::Live;
 use crate::tensor::{axis::Tile, parallel::Chip};
 use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
@@ -447,110 +447,6 @@ where
             .to_dm(&mut *device)
             .forward(&mut *device, env, &mut (), &hidden);
         Store.forward(device, env, &mut (), &tokens)
-    }
-}
-
-type ScoreWide = crate::tensor::axis::Rows<128>;
-type ScoreMedium = crate::tensor::axis::Rows<64>;
-type ScoreSmall = crate::tensor::axis::Rows<8>;
-
-/// Projects the launch-selected hidden rows onto every vocabulary row.
-///
-/// Unlike [`Greedy`], this retains the full FP32 vocabulary logits for host-side sampling. It is
-/// intentionally a separate head because its output storage scales with vocabulary size.
-#[derive(DeviceSend)]
-pub struct VocabularyScores<Hidden: AxisName, Vocabulary: AxisName, Projection> {
-    pub projection: Projection,
-    shape: PhantomData<(Hidden, Vocabulary)>,
-}
-
-impl<Hidden: AxisName, Vocabulary: AxisName, Projection>
-    VocabularyScores<Hidden, Vocabulary, Projection>
-{
-    pub const fn new(projection: Projection) -> Self {
-        Self {
-            projection,
-            shape: PhantomData,
-        }
-    }
-
-    /// Computes the full FP32 logits of selected rows into the leading output rows.
-    pub(crate) fn read<Capacity: AxisName>(
-        &self,
-        context: &mut Device,
-        hidden: &HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>,
-        selected: &Selected<Capacity>,
-        scores: &mut HbmTensor<f32, Chip, m![Capacity, Vocabulary]>,
-    ) where
-        Projection: for<'rows, 'output> crate::Op<
-                (
-                    &'rows Spread<Hidden, ScoreWide>,
-                    &'output mut HbmTensor<f32, Chip, m![ScoreWide, Vocabulary]>,
-                ),
-                Output = (),
-            > + for<'rows, 'output> crate::Op<
-                (
-                    &'rows Spread<Hidden, ScoreMedium>,
-                    &'output mut HbmTensor<f32, Chip, m![ScoreMedium, Vocabulary]>,
-                ),
-                Output = (),
-            > + for<'rows, 'output> crate::Op<
-                (
-                    &'rows Spread<Hidden, ScoreSmall>,
-                    &'output mut HbmTensor<f32, Chip, m![ScoreSmall, Vocabulary]>,
-                ),
-                Output = (),
-            >,
-    {
-        let chosen = Live::<(), Capacity>::read(&selected.live);
-        let selection = Selection {
-            hidden,
-            rows: &selected.rows,
-        };
-        for index in 0..chosen.count::<Span>() {
-            let tile = chosen.tile::<Span>(index);
-            tile.tiles::<_, ScoreWide, ScoreMedium, ScoreSmall>(
-                context,
-                &mut VocabularyTiles {
-                    selection: &selection,
-                    projection: &self.projection,
-                    scores,
-                    tile,
-                },
-            );
-        }
-    }
-}
-
-/// Project only initialized head tiles; the rest of a selected span is unspecified padding.
-struct VocabularyTiles<'a, Hidden: AxisName, Vocabulary: AxisName, Capacity: AxisName, Projection> {
-    selection: &'a Selection<'a, Hidden, Capacity>,
-    projection: &'a Projection,
-    scores: &'a mut HbmTensor<f32, Chip, m![Capacity, Vocabulary]>,
-    tile: Live<(), Capacity>,
-}
-
-impl<R: AxisName, Hidden: AxisName, Vocabulary: AxisName, Capacity: AxisName, Projection>
-    OnTile<Device, R> for VocabularyTiles<'_, Hidden, Vocabulary, Capacity, Projection>
-where
-    Projection: for<'rows, 'output> crate::Op<
-            (
-                &'rows Spread<Hidden, R>,
-                &'output mut HbmTensor<f32, Chip, m![R, Vocabulary]>,
-            ),
-            Output = (),
-        >,
-{
-    fn run(&mut self, device: &mut Device, index: usize) {
-        let rows = self.selection.gather::<R>(device, self.tile, index);
-        let mut scores = HbmTensor::<f32, Chip, m![R, Vocabulary]>::new();
-        crate::Op::forward(self.projection, device, (&rows, &mut scores));
-        scores.view().to_hbm_view(
-            &mut device.tdma,
-            self.scores.view_mut().tile::<m![Capacity / R], 1, m![
-                Capacity / R = 1 #{!} (Capacity / R), Capacity % R, Vocabulary
-            ]>(self.tile.start() / R::SIZE + index),
-        );
     }
 }
 

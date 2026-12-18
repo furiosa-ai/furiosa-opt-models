@@ -118,7 +118,7 @@ impl DecoderInstance {
             limits.rows,
             decoder.output().into(),
             decoder.output_width(),
-            limits.input_override_width,
+            None,
             None,
         );
         let request_pool_indexes = (0..limits.cache.pools.len()).collect();
@@ -166,12 +166,31 @@ impl DecoderInstance {
                 "decoder exposes an empty KV cache pool".into(),
             ));
         }
-        limits
+        if blocks == 0 || chips == 0 {
+            return Err(ServeError::Config(
+                "cache blocks and chips must be positive".into(),
+            ));
+        }
+        let invalid = || ServeError::Config("invalid or overflowing KV cache geometry".into());
+        let per_chip = limits
             .cache
-            .allocation_bytes(blocks, chips)
-            .map_err(|error| {
-                ServeError::Config(format!("invalid KV cache allocation size: {error}"))
-            })
+            .groups
+            .iter()
+            .try_fold(0usize, |total, group| {
+                let pool = limits.cache.pools.get(group.pool).ok_or_else(invalid)?;
+                if group.layers.is_empty() || pool.bytes % pool.block != 0 {
+                    return Err(invalid());
+                }
+                let layer = blocks
+                    .checked_mul(pool.bytes)
+                    .filter(|&bytes| bytes <= 1 << 31)
+                    .ok_or_else(invalid)?;
+                layer
+                    .checked_mul(group.layers.len())
+                    .and_then(|bytes| total.checked_add(bytes))
+                    .ok_or_else(invalid)
+            })?;
+        per_chip.checked_mul(chips).ok_or_else(invalid)
     }
 
     /// Return stable serving capabilities without exposing model-specific cache structures.

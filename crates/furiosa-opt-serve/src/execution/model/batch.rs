@@ -5,7 +5,6 @@ use crate::{
     scheduling::ids::SequenceId,
 };
 use furiosa_opt_engine::decoder;
-use furiosa_opt_std::prelude::{HbmBuffer, bf16};
 use std::collections::BTreeSet;
 
 /// Task output kind exposed by a loaded serving decoder.
@@ -13,8 +12,6 @@ use std::collections::BTreeSet;
 pub enum DecoderOutput {
     /// Decoder selects one token ID for each kept row.
     Tokens,
-    /// Decoder returns vocabulary logits for host-side sampling.
-    Logits,
     /// Decoder returns hidden values for pooling or embeddings.
     Hidden,
     /// Decoder returns model-specific scores.
@@ -25,7 +22,6 @@ impl From<decoder::Output> for DecoderOutput {
     fn from(output: decoder::Output) -> Self {
         match output {
             decoder::Output::Tokens => Self::Tokens,
-            decoder::Output::Logits => Self::Logits,
             decoder::Output::Hidden => Self::Hidden,
             decoder::Output::Scores => Self::Scores,
         }
@@ -36,7 +32,6 @@ impl From<DecoderOutput> for decoder::Output {
     fn from(output: DecoderOutput) -> Self {
         match output {
             DecoderOutput::Tokens => Self::Tokens,
-            DecoderOutput::Logits => Self::Logits,
             DecoderOutput::Hidden => Self::Hidden,
             DecoderOutput::Scores => Self::Scores,
         }
@@ -235,55 +230,6 @@ fn validate_media_features(call: &DecoderCall) -> Result<(), ServeError> {
     Ok(())
 }
 
-pub(super) fn decoder_input_overrides(
-    call: &DecoderCall,
-) -> Result<Vec<(usize, HbmBuffer)>, ServeError> {
-    let bf16_dtype = furiosa_opt_models::tensor::memory::dtype::<bf16>()
-        .map_err(|error| ServeError::Internal(format!("resolve BF16 dtype: {error}")))?;
-    let mut overrides = Vec::new();
-    for media in &call.media_features {
-        let feature_span = media.feature_token_span();
-        let rows = media.rows();
-        let [expected_rows, width] = rows.shape();
-        let mut offset = feature_span
-            .start
-            .checked_sub(call.input_start)
-            .ok_or_else(|| {
-                ServeError::InvalidRequest("media feature precedes decoder append".into())
-            })?;
-        let first_offset = offset;
-        for chunk in rows.chunks() {
-            if chunk.shape.len() != 2
-                || chunk.shape[0] == 0
-                || chunk.shape[1] != width
-                || chunk.dtype != bf16_dtype
-            {
-                return Err(ServeError::Internal(
-                    "encoded media chunk has invalid BF16 row geometry".into(),
-                ));
-            }
-            overrides.push((
-                offset,
-                chunk
-                    .buffer
-                    .alias(..)
-                    .map_err(|error| ServeError::Device(format!("alias media rows: {error}")))?,
-            ));
-            offset = offset
-                .checked_add(chunk.shape[0])
-                .ok_or_else(|| ServeError::Internal("media row offset overflows".into()))?;
-        }
-        if offset.checked_sub(first_offset) != Some(expected_rows)
-            || offset != feature_span.end - call.input_start
-        {
-            return Err(ServeError::Internal(
-                "encoded media chunks do not cover their placeholder span".into(),
-            ));
-        }
-    }
-    Ok(overrides)
-}
-
 /// Batch-construction failure with original calls available for retry or cleanup.
 #[derive(Debug)]
 pub struct DecoderBatchBuildError {
@@ -334,7 +280,7 @@ impl DecoderRows {
         self.tokens.as_deref()
     }
 
-    /// Return floating-point logits, hidden rows, or scores.
+    /// Return floating-point hidden rows or scores.
     pub fn values(&self) -> Option<&[f32]> {
         self.values.as_deref()
     }

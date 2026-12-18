@@ -78,7 +78,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="features" markdown>
 
-- **Frontend agnostic.** Rust opt-engine shares model execution and embedding finalization across frontends; each frontend keeps its request API, scheduling, and sampling policy.
+- **Frontend agnostic.** Rust opt-engine shares model execution and cache storage across frontends; each frontend keeps its request API, scheduling, and sampling policy.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](models/index.md) lists the ones that do.
 - **One engine underneath.** The same compiled functions are callable from Python without a frontend.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request ([Models](models/index.md#how-availability-is-kept)).
