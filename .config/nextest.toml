@@ -6,3 +6,9 @@ test-threads = 10
 fail-fast = false
 failure-output = "immediate-final"
 test-threads = 10
+
+# Serving integration tests select fixed chips before opening their devices.
+# Keep that selection and reservation exclusive with every other test process.
+[[profile.default.overrides]]
+filter = 'package(furiosa-opt-serve) & binary(/^(gemma4_media_encoder|qwen3_score_profiles|qwen3_topology_generation|minimax_h3_video_generation)$/)'
+threads-required = "num-test-threads"
