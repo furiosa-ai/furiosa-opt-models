@@ -22,7 +22,7 @@ def test_available_memory_reads_runner_workspace(monkeypatch: MonkeyPatch) -> No
     runner.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(kv_cache_memory_bytes=None, gpu_memory_utilization=1),
     )
-    runner.state = SimpleNamespace(workspace=32)
+    monkeypatch.setattr(Decoder, "workspace", 32)
     runner.selection = SimpleNamespace(capacity=lambda blocks: blocks)
     monkeypatch.setattr(
         paging, "describe", lambda _: {"layer": SimpleNamespace(page_size_bytes=64)}
