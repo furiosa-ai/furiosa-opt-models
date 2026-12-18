@@ -1461,7 +1461,3 @@ mod tests {
         ));
     }
 }
-
-fn config_error(error: LoadError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, error)
-}

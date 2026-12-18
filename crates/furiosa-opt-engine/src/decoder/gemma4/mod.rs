@@ -6,7 +6,6 @@ mod operands;
 use cache::{CallPlan, cache_spec};
 use operands::CallOperands;
 
-use super::config_error;
 use super::submission::{output_rows, submit_waves};
 use super::{Batch, Completion, Limits, Model, Output, Rows, Submission};
 use crate::{Checkpoint, Function, Load, LoadError, Tiling, forward};
@@ -251,7 +250,7 @@ impl Model for Gemma4Decoder {
     }
 
     fn configured_limits(checkpoint: &Checkpoint, _: Tiling) -> Result<Limits, LoadError> {
-        let config = ModelConfig::parse(checkpoint.config())?;
+        let config = ModelConfig::parse(checkpoint.config()).map_err(config_error)?;
         Ok(gemma_limits(config.positions, config.window))
     }
 
@@ -401,5 +400,12 @@ fn gemma_limits(positions: usize, window: usize) -> Limits {
         cache: cache_spec(window).expect("validated Gemma 4 sliding window"),
         adapters: 0,
         input_override_width: Some(Hidden::SIZE),
+    }
+}
+
+fn config_error(error: io::Error) -> LoadError {
+    LoadError::InvalidData {
+        name: "config.json".into(),
+        reason: error.to_string(),
     }
 }

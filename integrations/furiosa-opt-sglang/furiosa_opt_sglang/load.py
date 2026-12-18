@@ -63,8 +63,8 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
     import furiosa_opt_engine as engine
-    from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_engine.frontend import prefer_logits
+    from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
     settings, features = get_model(), get_exec().features

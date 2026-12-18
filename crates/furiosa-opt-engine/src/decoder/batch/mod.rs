@@ -14,7 +14,7 @@ mod staging;
 pub use compact::Table;
 pub use staging::{GroupOperands, Staged, StagedGroup};
 
-use super::{Binding, Cache, Group, Keep, Kind, Limits, Request};
+use super::{Binding, Cache, Group, HbmTensor, Keep, Kind, Limits, Request};
 use furiosa_opt_models::ops::index::table::FIELDS;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
@@ -160,10 +160,10 @@ impl<'a, A> Batch<'a, A> {
                     return Some(invalid("row override width is invalid"));
                 };
                 for (offset, rows) in &request.overrides {
-                    if rows.len() == 0
-                        || !rows.len().is_multiple_of(row_bytes)
+                    if rows.size() == 0
+                        || !rows.size().is_multiple_of(row_bytes)
                         || offset
-                            .checked_add(rows.len() / row_bytes)
+                            .checked_add(rows.size() / row_bytes)
                             .is_none_or(|end| end > request.tokens.len())
                     {
                         return Some(invalid("row override does not fit the appended tokens"));
@@ -235,7 +235,7 @@ impl<'a, A> Batch<'a, A> {
                         span.start + *offset,
                         HbmTensor {
                             buffer: rows.alias(..).map_err(io::Error::other)?,
-                            shape: vec![rows.len() / (width * 2), width],
+                            shape: vec![rows.size() / (width * 2), width],
                             dtype: safetensors::Dtype::BF16,
                         },
                     ));
