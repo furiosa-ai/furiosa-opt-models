@@ -2,7 +2,9 @@
 //! quantization holds the codes and scales the frameworks' quantizers give it, and decodes; the
 //! quantizations it refuses are refused before any weight is read.
 
-#![feature(adt_const_params, unsized_const_params)]
+#![feature(adt_const_params, unsized_const_params, register_tool)]
+#![feature(proc_macro_hygiene, stmt_expr_attributes)]
+#![register_tool(furiosa_opt)]
 
 use std::future::IntoFuture;
 use std::path::PathBuf;
@@ -249,7 +251,7 @@ mod channel_o_probe {
     ) -> HbmTensor<bf16, m![1], m![Rows, Hidden]> {
         let mut output = HbmTensor::new();
         Op::forward(
-            &Affine::new(weight.held(), ()),
+            &Affine::new(weight, ()),
             device,
             (Live::<(), Rows>::over(PREFIX), input, &mut output),
         );
@@ -299,7 +301,7 @@ mod channel_o_probe {
         let mut device = device();
         let weight: Projection<Queries, Hidden> =
             layer(&mut device, &quantized, "self_attn.o_proj", &[]);
-        let (codes, scales) = held(&mut device, weight.held());
+        let (codes, scales) = held(&mut device, &weight);
         assert_eq!(codes.len(), Hidden::SIZE * Queries::SIZE);
         assert_eq!(scales.len(), Hidden::SIZE * 4);
 
@@ -388,7 +390,7 @@ mod channel_o_probe {
             "revision": REVISION,
             "quantization": "fp8_per_channel",
             "input": "saved full-prefill layer-0 attention output, BF16, 33x2048",
-            "input_ids": TOKENS,
+            "input_ids": TOKENS.as_slice(),
             "sampled_rows": SAMPLED,
             "per_row": per_row,
         });
