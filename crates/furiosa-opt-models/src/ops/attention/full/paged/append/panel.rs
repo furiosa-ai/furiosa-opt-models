@@ -514,7 +514,11 @@ impl<
             .vector_final()
             .commit_trim::<m![{ Symbol<K> } % 8]>()
             .commit();
-        Op::forward(&Total::<K>(PhantomData), &mut *context, (wide.view(), total, t));
+        Op::forward(
+            &Total::<K>(PhantomData),
+            &mut *context,
+            (wide.view(), &mut *total, t),
+        );
         context
             .main
             .begin(wide.view())
