@@ -244,7 +244,9 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
 
     import furiosa_opt_engine as engine
 
-    checkpoint = snapshot_download("Qwen/Qwen3-0.6B")
+    checkpoint = snapshot_download(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    )
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     tokens = tokenizer(
         "The quick brown fox jumps over the lazy dog. " * 8, return_tensors="pt"
@@ -295,11 +297,21 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     assert dtype == "bfloat16"
     assert str(host_logits.dtype) == "float32"
     actual = torch.from_numpy(host_logits)
-    expected = Reference.cached_logits(
-        reference,
-        tokens[0].tolist(),
-        diagnostic_label="channel-scaled:Qwen/Qwen3-0.6B",
-    )
+    # Match the engine's single adaptive 33-token prefill at the same checkpoint revision.
+    with torch.inference_mode():
+        prefill = reference(input_ids=tokens, use_cache=True, logits_to_keep=0)
+    expected = prefill.logits[0].float()
+    if os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS"):
+        Reference.capture_key_values(
+            "channel-scaled:Qwen/Qwen3-0.6B",
+            "expected",
+            [
+                (layer.keys[0].transpose(0, 1), layer.values[0].transpose(0, 1))
+                for layer in prefill.past_key_values.layers
+            ],
+            tokens[0].tolist(),
+            prefill=tokens.shape[1],
+        )
     # The engine transports the compiled vocabulary, whose unused token rows are masked.
     # vLLM reads only the checkpoint's vocabulary from those rows.
     assert actual.shape == (33, 152064)
