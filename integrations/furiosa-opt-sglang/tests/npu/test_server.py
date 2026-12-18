@@ -16,6 +16,7 @@ from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, NotRequired, final
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
@@ -458,6 +459,12 @@ def test_gemma4_epd_producer_rows_reach_language_only_consumer(
     consumer_flags = ["--language-only", "--encoder-transfer-backend", "zmq_to_scheduler"]
     consumer = GEMMA4_MEDIA | {"flags": consumer_flags}
 
+    def log_tail(path: Path) -> str:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - SERVER_LOG_TAIL_BYTES))
+            return stream.read().decode("utf-8", errors="replace")
+
     def wait_ready(process: subprocess.Popen[bytes], url: str, log: Path) -> None:
         deadline = time.monotonic() + ENCODER_START_TIMEOUT_SECONDS
         while True:
@@ -491,25 +498,34 @@ def test_gemma4_epd_producer_rows_reach_language_only_consumer(
             wait_ready(consumer_process, consumer_url, consumer_log)
             for request in MEDIA_REQUESTS:
                 field, media, text = request.values
-                with urlopen(
-                    Request(
-                        consumer_url + "/generate",
-                        data=json.dumps(
-                            {
-                                "text": text,
-                                field: media,
-                                "sampling_params": {
-                                    "temperature": 0,
-                                    "max_new_tokens": 1,
-                                    "ignore_eos": True,
-                                },
-                            }
-                        ).encode(),
-                        headers={"Content-Type": "application/json"},
-                    ),
-                    timeout=600,
-                ) as response:
-                    result = json.load(response)
+                try:
+                    with urlopen(
+                        Request(
+                            consumer_url + "/generate",
+                            data=json.dumps(
+                                {
+                                    "text": text,
+                                    field: media,
+                                    "sampling_params": {
+                                        "temperature": 0,
+                                        "max_new_tokens": 1,
+                                        "ignore_eos": True,
+                                    },
+                                }
+                            ).encode(),
+                            headers={"Content-Type": "application/json"},
+                        ),
+                        timeout=600,
+                    ) as response:
+                        result = json.load(response)
+                except HTTPError as error:
+                    body = error.read(SERVER_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+                    pytest.fail(
+                        f"Gemma 4 EPD {field} returned HTTP {error.code}: {body}\n"
+                        f"encoder log {encoder_log}:\n{log_tail(encoder_log)}\n"
+                        f"consumer log {consumer_log}:\n{log_tail(consumer_log)}",
+                        pytrace=False,
+                    )
                 assert len(result["output_ids"]) == 1
         finally:
             if consumer_process is not None:
@@ -713,8 +729,6 @@ def test_refuses_scored_requests(
 ) -> None:
     """A request that reads scores, which the engine's calls do not return, fails alone with the
     reason, and the server goes on answering greedy requests."""
-    from urllib.error import HTTPError
-
     prompt = {"text": "The capital of France is"}
     with pytest.raises(HTTPError) as error:
         server("/generate", prompt | body)
