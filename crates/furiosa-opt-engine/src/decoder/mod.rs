@@ -405,6 +405,7 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
     fn logits<'a>(
         &'a self,
         device: &'a mut Device,
+        weights: &'a Weights,
         cache: &'a Cache,
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
@@ -417,7 +418,9 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
             let limits = D::limits(self.tiling);
             let batch = Batch::new(requests, &limits, cache, &adapters)?;
             let mut layers = cache.lend(D::layers)?;
-            decoder.logits(device, &mut layers, batch, self.tiling).await
+            decoder
+                .logits(device, &mut layers, batch, self.tiling)
+                .await
         })
     }
 }

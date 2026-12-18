@@ -288,7 +288,14 @@ impl Decoder {
         ))]
         adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
     ) -> Result<HbmTensor, Error> {
-        decoder::logits(py, &self.inner, weights, cache, requests, adapters.unwrap_or_default())
+        decoder::logits(
+            py,
+            &self.inner,
+            weights,
+            cache,
+            requests,
+            adapters.unwrap_or_default(),
+        )
     }
 }
 

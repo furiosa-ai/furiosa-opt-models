@@ -105,13 +105,7 @@ pub(super) fn logits(
     let logits = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.logits(
-            device,
-            &weights.inner,
-            &cache.inner,
-            &requests,
-            &adapters,
-        ))
+        runtime.block_on(model.logits(device, &weights.inner, &cache.inner, &requests, &adapters))
     })?;
     Ok(HbmTensor {
         buffer: logits.buffer,
