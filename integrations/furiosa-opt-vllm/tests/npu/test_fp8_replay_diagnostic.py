@@ -667,8 +667,27 @@ def test_online_fp8_layer_zero_boundary_probe() -> None:
     # Exact consumed prefix of the matched app01 replay on head 338fba96:
     # the 17-token colors prompt and its first four generated tokens.
     ids = [
-        151644, 872, 198, 675, 2326, 6028, 7987, 13, 151645, 198,
-        151644, 77091, 198, 151667, 271, 151668, 271, 19641, 6028, 7987, 525,
+        151644,
+        872,
+        198,
+        675,
+        2326,
+        6028,
+        7987,
+        13,
+        151645,
+        198,
+        151644,
+        77091,
+        198,
+        151667,
+        271,
+        151668,
+        271,
+        19641,
+        6028,
+        7987,
+        525,
     ]
     revision = INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     assert revision == "c1899de289a04d12100db370d81485cdf75e47ca"
@@ -746,9 +765,7 @@ def test_online_fp8_layer_zero_boundary_probe() -> None:
                     hook.remove()
                 expected = np.concatenate(expected_parts)
                 expected_hidden = np.concatenate(expected_hidden_parts)
-                np.testing.assert_array_equal(
-                    expected[:, offset : offset + width], expected_hidden
-                )
+                np.testing.assert_array_equal(expected[:, offset : offset + width], expected_hidden)
                 del reference, cache, result, expected_parts
 
                 source = decoder = weights = cache = tokens = request = logits = None

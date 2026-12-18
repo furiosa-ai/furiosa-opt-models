@@ -828,20 +828,36 @@ class GreedyCache:
         revision: str | None,
         config_overrides: Mapping[str, object] | None,
         prompt_ids: Sequence[int],
+        *,
+        prefill_chunk_size: int | None = None,
     ) -> Path:
-        payload = json.dumps(
-            {
-                "version": self.VERSION,
-                "checkpoint": checkpoint,
-                "revision": revision,
-                "overrides": config_overrides,
-                "prompt": self.prefix_hash(prompt_ids, ()),
-                "code": self.code_hash(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
+        identity = {
+            "version": self.VERSION,
+            "checkpoint": checkpoint,
+            "revision": revision,
+            "overrides": config_overrides,
+            "prompt": self.prefix_hash(prompt_ids, ()),
+            "code": self.code_hash(),
+        }
+        if prefill_chunk_size is not None:
+            identity["prefill_chunk_size"] = prefill_chunk_size
+        payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         return self.root / f"{hashlib.sha256(payload).hexdigest()[:32]}.json"
+
+    @staticmethod
+    def cached_prefill(
+        reference: CausalReference, tokens: torch.Tensor, chunk_size: int
+    ) -> tuple[torch.Tensor, object]:
+        """Score the final prompt row with HF's ordinary causal cache in bounded chunks."""
+        assert chunk_size > 0 and tokens.shape[1] > 0
+        cache_state: object = None
+        last: torch.Tensor | None = None
+        for chunk in tokens.split(chunk_size, dim=1):
+            step = reference(chunk, past_key_values=cache_state, use_cache=True, logits_to_keep=1)
+            cache_state = step.past_key_values
+            last = step.logits[0, -1].float()
+        assert last is not None
+        return last, cache_state
 
     def read(self, path: Path) -> dict[str, CachedStep]:
         try:
@@ -946,10 +962,18 @@ class GreedyCache:
         config_overrides: Mapping[str, object] | None = None,
         min_ratio: float = 0.95,
         use_cache: bool = False,
+        prefill_chunk_size: int | None = None,
     ) -> None:
         """Verify greedy tokens against a CPU reference, reusing atomic on-disk ratio entries."""
         assert generated_ids, "expected at least one generated token"
-        path = self.entry_path(checkpoint, revision, config_overrides, prompt_ids)
+        assert prefill_chunk_size is None or (use_cache and prefill_chunk_size > 0)
+        path = self.entry_path(
+            checkpoint,
+            revision,
+            config_overrides,
+            prompt_ids,
+            prefill_chunk_size=prefill_chunk_size,
+        )
         prefix_hashes = [
             self.prefix_hash(prompt_ids, generated_ids[:i]) for i in range(len(generated_ids))
         ]
@@ -966,11 +990,19 @@ class GreedyCache:
             with torch.inference_mode():
                 for prefix_hash, token in zip(prefix_hashes, generated_ids, strict=True):
                     if use_cache:
-                        step = reference(
-                            tokens, past_key_values=cache_state, use_cache=True, logits_to_keep=1
-                        )
-                        expected = step.logits[0, -1].float()
-                        cache_state = step.past_key_values
+                        if cache_state is None and prefill_chunk_size is not None:
+                            expected, cache_state = self.cached_prefill(
+                                reference, tokens, prefill_chunk_size
+                            )
+                        else:
+                            step = reference(
+                                tokens,
+                                past_key_values=cache_state,
+                                use_cache=True,
+                                logits_to_keep=1,
+                            )
+                            expected = step.logits[0, -1].float()
+                            cache_state = step.past_key_values
                         next_tokens = torch.tensor([[token]])
                     else:
                         expected = reference(tokens).logits[0, -1].float()
