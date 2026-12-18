@@ -1,5 +1,6 @@
 //! One Wan text-to-video pipeline on the device opened by the framework.
 
+use super::Checkpoint;
 use crate::tensor::Device;
 use crate::{Context, Error, Shared};
 use furiosa_opt_engine::diffusion::wan as engine;
@@ -29,6 +30,26 @@ impl Pipeline {
     #[classattr]
     fn chips() -> usize {
         engine::Pipeline::CHIPS
+    }
+
+    /// Validate the registry entry and component documents without opening a device.
+    #[staticmethod]
+    fn check(checkpoint: &Checkpoint) -> Result<(), Error> {
+        engine::Pipeline::check(&checkpoint.0)?;
+        Ok(())
+    }
+
+    /// Load the complete Wan pipeline on four chips with all eight PEs per chip.
+    #[staticmethod]
+    fn load(py: Python<'_>, checkpoint: &Checkpoint, device: &Device) -> Result<Self, Error> {
+        let model = py.detach(|| {
+            let mut shared = device.0.lock().unwrap_or_else(PoisonError::into_inner);
+            engine::Pipeline::load(&checkpoint.0, &mut shared.device)
+        })?;
+        Ok(Self {
+            model,
+            context: device.0.clone(),
+        })
     }
 
     #[getter]
@@ -115,24 +136,4 @@ impl Pipeline {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Pipeline>()
-}
-
-pub(super) fn load(
-    py: Python<'_>,
-    options: &furiosa_opt_engine::LoadOptions,
-    checkpoint: &furiosa_opt_engine::Checkpoint,
-    device: &Device,
-) -> Result<Py<PyAny>, Error> {
-    let model = py.detach(|| {
-        let mut shared = device.0.lock().unwrap_or_else(PoisonError::into_inner);
-        engine::Pipeline::load(options, checkpoint, &mut shared.device)
-    })?;
-    Ok(Py::new(
-        py,
-        Pipeline {
-            model,
-            context: device.0.clone(),
-        },
-    )?
-    .into_any())
 }

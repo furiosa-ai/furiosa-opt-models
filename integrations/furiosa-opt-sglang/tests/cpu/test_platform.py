@@ -92,13 +92,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),
         (["--ple-offload-embedding"], "ple_offload_embedding"),
         (["--return-hidden-states-mode", "last"], "enable_return_hidden_states"),
-        pytest.param(
-            ["--encoder-only"],
-            "encoder_only",
-            marks=pytest.mark.feature(
-                "Disaggregated encoder and encoder caches", when="unsupported"
-            ),
-        ),
         (["--language-only"], "language_only"),
         pytest.param(
             ["--enable-watermark"],
@@ -150,6 +143,16 @@ def test_refuses_unserved_cache(dtype: str) -> None:
     assert error.value.option == "model_path"
 
 
+def test_refuses_tensor_parallel_encoder_only() -> None:
+    """The encoder-only adapter loads one chip and refuses a requested multi-chip TP layout."""
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--encoder-only", "--tp-size", "2"]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "tp_size"
+
+
 def test_reads_only_options_sglang_declares() -> None:
     """Every option the platform reads is an SGLang server option, so none reads as missing."""
     declared = set(ServerArgs.__annotations__)
@@ -166,6 +169,49 @@ STANDALONE = (
     "--speculative-draft-model-revision",
     INVENTORY.revisions["Qwen/Qwen3-0.6B"],
 )
+
+
+@pytest.mark.parametrize(
+    ("flags", "option", "requirement"),
+    [
+        (
+            ("--kv-cache-dtype", "bf16"),
+            "kv_cache_dtype",
+            "uses no KV cache in --encoder-only mode",
+        ),
+        (
+            ("--enable-deterministic-inference",),
+            "enable_deterministic_inference",
+            "applies to decoder attention only",
+        ),
+        (
+            ("--enable-hierarchical-cache",),
+            "enable_hierarchical_cache",
+            "uses no KV cache in --encoder-only mode",
+        ),
+        (
+            NGRAM,
+            "speculative_algorithm",
+            "serves no speculative decoding in --encoder-only mode",
+        ),
+    ],
+    ids=["kv-cache-dtype", "deterministic", "hierarchical-cache", "speculative"],
+)
+def test_refuses_encoder_options(flags: tuple[str, ...], option: str, requirement: str) -> None:
+    """Encoder-only mode refuses decoder-only cache, attention and speculation options."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--encoder-only",
+            *flags,
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert (error.value.option, error.value.requirement) == (option, requirement)
 
 
 def test_accepts_embedding_offload_options_without_the_offload() -> None:
@@ -372,4 +418,4 @@ def test_refuses_extension(tmp_path: Path) -> None:
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
-        engine.LoadOptions().parse(engine.Checkpoint(tmp_path, config=config))
+        _ = engine.Decoder(engine.Checkpoint(tmp_path, config=config))

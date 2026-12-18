@@ -24,6 +24,16 @@ class Pipeline:
     def max_num_seqs(self) -> builtins.int: ...
     @property
     def device(self) -> engine.Device: ...
+    @staticmethod
+    def check(checkpoint: engine.Checkpoint) -> None:
+        r"""
+        Validate the registry entry and component documents without opening a device.
+        """
+    @staticmethod
+    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> Pipeline:
+        r"""
+        Load the complete Wan pipeline on four chips with all eight PEs per chip.
+        """
     def generate(
         self,
         prompt: typing.Sequence[builtins.int],

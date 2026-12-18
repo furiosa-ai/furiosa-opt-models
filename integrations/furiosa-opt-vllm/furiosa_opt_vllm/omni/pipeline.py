@@ -34,8 +34,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     supported = od_config.model_class_name in pipelines
     if remote and supported:
         validate(od_config)
-    # Omni chooses the adapter, while the engine selects a pipeline from the index.
-    # Reject a mismatch before fetching shards or opening the device.
+    # Check Omni's choice against the checkpoint before fetching shards or opening a device.
     index = path / "model_index.json"
     if supported and index.is_file():
         document = json.loads(index.read_bytes())
@@ -44,11 +43,12 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
             raise ValueError(
                 f"Omni selected {od_config.model_class_name} for a {declared} checkpoint"
             )
-    options = engine.LoadOptions()
+    wan = od_config.model_class_name == "WanPipeline"
     # Preserve the registry's refusal for other architectures before fetching weights.
+    check = engine.wan.Pipeline.check if wan else engine.minimax_h3.Pipeline.check
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
-        options.parse(checkpoint)
+        check(checkpoint)
     if not supported:
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
@@ -56,7 +56,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         checkpoint = engine.Checkpoint(path)
     else:
         validate(od_config)
-    if od_config.model_class_name == "WanPipeline":
+    if wan:
         from transformers import T5Tokenizer
 
         from .wan import WanPipeline
@@ -65,18 +65,14 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         tokenizer = T5Tokenizer.from_pretrained(
             path / "tokenizer", local_files_only=True, truncation_side="right"
         )
-        pipeline = options.load(checkpoint, device_for(engine.wan.Pipeline.chips))
-        if not isinstance(pipeline, engine.wan.Pipeline):
-            raise TypeError(f"{type(pipeline).__name__} is not the selected Wan pipeline")
+        pipeline = engine.wan.Pipeline.load(checkpoint, device_for(engine.wan.Pipeline.chips))
         od_config.max_num_seqs = pipeline.max_num_seqs
         return WanPipeline(pipeline, tokenizer)
 
     profile = engine.minimax_h3.Pipeline
     served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
-    pipeline = options.load(checkpoint, device_for(profile.chips))
-    if not isinstance(pipeline, profile):
-        raise TypeError(f"{type(pipeline).__name__} is not the selected H3 pipeline")
+    pipeline = profile.load(checkpoint, device_for(profile.chips))
     od_config.max_num_seqs = pipeline.max_num_seqs
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 

@@ -1,13 +1,12 @@
 //! Register one Wan 2.1 text-to-video implementation on the caller's placement.
 
 use super::Pipeline;
-use crate::{LoadOptions, Quantization};
-use furiosa_opt_models::load::{Checkpoint, Context, LoadError, Part};
+use crate::load;
+use crate::registry::{Implementation, Pipeline as RegistryPipeline};
+use furiosa_opt_models::load::{Checkpoint, Context, LoadError};
 use furiosa_opt_models::models::diffusion::wan::{Chips, Inputs};
 use furiosa_opt_models::models::{Class, Implements};
-use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_std::prelude::{Device, M, Placement};
-use safetensors::Dtype;
 
 impl Pipeline {
     pub const CLASS: Class = Class {
@@ -16,14 +15,21 @@ impl Pipeline {
     };
     pub const CHIPS: usize = Chips::SIZE;
 
-    /// Load all three components on the original four-chip device. Placement and
-    /// checkpoint options are checked before loading the first tensor.
-    pub fn load(
-        options: &LoadOptions,
-        source: &Checkpoint,
-        device: &mut Device,
-    ) -> Result<Self, LoadError> {
-        let prepared = options.prepare_pipeline::<Self>(source, device.placement())?;
+    /// Validate the selected family and its component documents without opening a device.
+    pub fn check(checkpoint: &Checkpoint) -> Result<(), LoadError> {
+        Self::check_entry(checkpoint)?.check(checkpoint)
+    }
+
+    fn check_entry(checkpoint: &Checkpoint) -> Result<&'static Implementation, LoadError> {
+        let (name, implementations) = load::resolve_architecture(checkpoint, None)?;
+        Implementation::choose_pipeline::<Self>(name, implementations, checkpoint)
+    }
+
+    /// Check the four-chip placement before reading the component documents or weights.
+    pub fn load(source: &Checkpoint, device: &mut Device) -> Result<Self, LoadError> {
+        Self::check_entry(source)?;
+        Self::check_placement(device.placement())?;
+        let prepared = <Self as RegistryPipeline>::prepare(source, Self::inputs(source)?)?;
         let weights = prepared.load(&mut Context::new(&mut *device))?;
         Ok(Self {
             weights,
@@ -43,8 +49,6 @@ impl Implements for Pipeline {
                 reason: "expected WanPipeline".into(),
             });
         }
-        // LoadOptions applies online quantization to the checkpoint before selection.
-        // This also covers a caller passing a preconfigured checkpoint.
         if source.quantization().is_some() {
             return Err(unsupported("quantization", "Wan reads unquantized weights"));
         }
@@ -52,38 +56,10 @@ impl Implements for Pipeline {
     }
 }
 
-impl crate::registry::Pipeline for Pipeline {
+impl RegistryPipeline for Pipeline {
     const CHIPS: usize = Pipeline::CHIPS;
     type Inputs = Inputs;
     type Prepared = Inputs;
-
-    fn reads(part: Part) -> Result<(), LoadError> {
-        match part {
-            Part::Whole => Ok(()),
-            Part::Encoder => Err(unsupported("encoder", "Wan loads as one complete pipeline")),
-        }
-    }
-
-    fn options(
-        chips: Option<usize>,
-        kv_cache: Option<Dtype>,
-        _: Option<Quantization>,
-        tiling: Tiling,
-    ) -> Result<(), LoadError> {
-        if chips.is_some_and(|chips| chips != Self::CHIPS) {
-            return Err(unsupported("chips", "Wan runs on four chips"));
-        }
-        if kv_cache.is_some() {
-            return Err(unsupported("kv_cache", "Wan has no decoder KV cache"));
-        }
-        if tiling == Tiling::Fixed {
-            return Err(unsupported(
-                "batch_invariant",
-                "Wan selects its own attention tiling",
-            ));
-        }
-        Ok(())
-    }
 
     fn inputs(source: &Checkpoint) -> Result<Inputs, LoadError> {
         Inputs::read(source)
