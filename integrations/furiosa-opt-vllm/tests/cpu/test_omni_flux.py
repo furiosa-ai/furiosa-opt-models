@@ -16,6 +16,7 @@ class Engine:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
+        self.schedules: list[list[float]] = []
 
     def pooled(self, ids: np.ndarray) -> np.ndarray:
         self.calls.append(("pooled", (ids,)))
@@ -36,8 +37,20 @@ class Engine:
         self.calls.append(("velocity", (latents, prompt, pooled, timestep, guidance)))
         return latents.numpy() * 2
 
-    def schedule(self, timesteps: list[float], pooled: torch.Tensor, guidance: float) -> None:
-        self.calls.append(("schedule", (timesteps, pooled, guidance)))
+    def schedule(
+        self, timesteps: list[float], prompt: torch.Tensor, pooled: torch.Tensor, guidance: float
+    ) -> int:
+        self.calls.append(("schedule", (timesteps, prompt, pooled, guidance)))
+        self.schedules.append(timesteps)
+        return len(self.schedules) - 1
+
+    def scheduled_velocity(
+        self, id: int, latents: torch.Tensor, timestep: float
+    ) -> np.ndarray | None:
+        self.calls.append(("scheduled_velocity", (id, latents, timestep)))
+        if timestep not in self.schedules[id]:
+            return None
+        return latents.numpy() * 2
 
     def decode(self, latents: torch.Tensor) -> np.ndarray:
         self.calls.append(("decode", (latents,)))
@@ -64,6 +77,7 @@ class Pipeline(nn.Module):
 
     def diffuse(
         self,
+        prompt_embeds: torch.Tensor,
         pooled_prompt_embeds: torch.Tensor,
         latents: torch.Tensor,
         timesteps: torch.Tensor,
@@ -74,7 +88,7 @@ class Pipeline(nn.Module):
             timestep = t.expand(latents.shape[0]).to(dtype=latents.dtype)
             _ = self.transformer(
                 hidden_states=latents,
-                encoder_hidden_states=torch.zeros(latents.shape[0], 512, 4096),
+                encoder_hidden_states=prompt_embeds,
                 pooled_projections=pooled_prompt_embeds,
                 timestep=timestep / 1000,
                 guidance=guidance,
@@ -168,13 +182,56 @@ def test_diffusion_schedules_each_row_at_the_timesteps_the_transformer_receives(
 ) -> None:
     pipeline, engine = composed
     latents = torch.randn(2, 4096, 64, dtype=torch.bfloat16)
+    prompt = torch.randn(2, 512, 4096, dtype=torch.bfloat16)
     pooled = torch.randn(2, 768, dtype=torch.bfloat16)
     timesteps = torch.tensor([1000.0, 987.3, 501.25, 3.1])
     guidance = torch.full([1], 3.5).expand(2)
-    _ = pipeline.diffuse(pooled, latents, timesteps, guidance)
+    _ = pipeline.diffuse(prompt, pooled, latents, timesteps, guidance)
     schedules = [call for name, call in engine.calls if name == "schedule"]
-    assert [scale for _, _, scale in schedules] == [3.5, 3.5]
-    for (steps, row, _), expected in zip(schedules, pooled, strict=True):
+    assert [scale for *_, scale in schedules] == [3.5, 3.5]
+    for (_, rows, row, _), expected_rows, expected in zip(schedules, prompt, pooled, strict=True):
+        assert torch.equal(torch.as_tensor(rows), expected_rows.float())
         assert torch.equal(torch.as_tensor(row), expected.float())
-        velocities = [call for name, call in engine.calls if name == "velocity"]
-        assert sorted({timestep for *_, timestep, _ in velocities}) == sorted(steps)
+    # Every step reads its row's schedule, its prompt rows embedded there: none uploads them.
+    steps = [call for name, call in engine.calls if name == "scheduled_velocity"]
+    assert sorted({timestep for *_, timestep in steps}) == sorted(schedules[0][0])
+    assert {id for id, *_ in steps} == {0, 1}
+    assert not [call for name, call in engine.calls if name == "velocity"]
+    assert pipeline.transformer.scheduled is None
+
+
+def test_a_step_of_other_conditioning_uploads_its_own(composed: tuple[Pipeline, Engine]) -> None:
+    pipeline, engine = composed
+    latents = torch.randn(1, 4096, 64, dtype=torch.bfloat16)
+    prompt = torch.randn(1, 512, 4096, dtype=torch.bfloat16)
+    pooled = torch.randn(1, 768, dtype=torch.bfloat16)
+    guidance = torch.full([1], 3.5)
+    scheduled = flux._schedule(
+        engine,
+        {
+            "latents": latents,
+            "timesteps": torch.tensor([1000.0]),
+            "prompt_embeds": prompt,
+            "pooled_prompt_embeds": pooled,
+            "guidance": guidance,
+        },
+    )
+    assert scheduled is not None
+    pipeline.transformer.scheduled = scheduled
+
+    def step(prompt: torch.Tensor, timestep: float) -> None:
+        _ = pipeline.transformer(
+            hidden_states=latents,
+            timestep=torch.tensor([timestep]),
+            guidance=guidance,
+            pooled_projections=pooled,
+            encoder_hidden_states=prompt,
+        )
+
+    step(prompt.clone(), 1.0)
+    step(prompt, 0.5)
+    _ = prompt.mul_(2)
+    step(prompt, 1.0)
+    names = [name for name, _ in engine.calls if name != "schedule"]
+    # Another prompt tensor, a timestep outside the schedule, and a prompt changed in place.
+    assert names == ["velocity", "scheduled_velocity", "velocity", "velocity"]

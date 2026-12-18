@@ -108,29 +108,67 @@ impl Pipeline {
         )?)
     }
 
-    /// Computes every step's modulations of one generation ahead, so each later `velocity` of the
-    /// same `pooled_projections` and `guidance` at one of `timesteps` skips its own: `timesteps`
-    /// as the pipeline passes them to the transformer, at most 128.
+    /// Computes every step's modulations of one generation ahead, and embeds its prompt rows once:
+    /// each later `velocity` of the same `pooled_projections` and `guidance` at one of `timesteps`
+    /// skips its own modulations, and `scheduled_velocity` of the returned identifier skips both.
+    /// `timesteps` as the pipeline passes them to the transformer, at most 128.
     ///
     /// Raises:
-    ///     ValueError: `pooled_projections` is not 768 floats, or `timesteps` is empty or longer
-    ///         than 128.
+    ///     ValueError: `encoder_hidden_states` is not 512 by 4096 floats, `pooled_projections` is
+    ///         not 768 floats, or `timesteps` is empty or longer than 128.
     ///     RuntimeError: The device fails.
     fn schedule(
         &self,
         py: Python<'_>,
         timesteps: Vec<f32>,
+        encoder_hidden_states: &Bound<'_, PyAny>,
         pooled_projections: &Bound<'_, PyAny>,
         guidance: f32,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
+        let prompt = floats(
+            encoder_hidden_states,
+            engine::Pipeline::T5_TOKENS * engine::Pipeline::ENCODED,
+            "encoder_hidden_states",
+        )?;
         let pooled = floats(
             pooled_projections,
             engine::Pipeline::POOLED,
             "pooled_projections",
         )?;
         let pipeline = Arc::clone(&self.0);
-        py.detach(|| pipeline.schedule(&timesteps, &pooled, guidance))?;
-        Ok(())
+        Ok(py.detach(|| pipeline.schedule(&timesteps, &prompt, &pooled, guidance))?)
+    }
+
+    /// The transformer's velocity `[4096, 64]` of packed latents at `timestep`, as `velocity`
+    /// computes it, of the prompt, pooled embedding and guidance scale of schedule `schedule`.
+    /// `None` when the schedule is no longer kept or does not hold `timestep`.
+    ///
+    /// Raises:
+    ///     ValueError: `hidden_states` is not 4096 by 64 floats.
+    ///     RuntimeError: The device fails.
+    fn scheduled_velocity(
+        &self,
+        py: Python<'_>,
+        schedule: u64,
+        hidden_states: &Bound<'_, PyAny>,
+        timestep: f32,
+    ) -> Result<Option<Py<PyAny>>, Error> {
+        let latents = floats(
+            hidden_states,
+            engine::Pipeline::IMAGE_ROWS * engine::Pipeline::LATENT,
+            "hidden_states",
+        )?;
+        let pipeline = Arc::clone(&self.0);
+        let Some(velocity) =
+            py.detach(|| pipeline.scheduled_velocity(schedule, &latents, timestep))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(array(
+            py,
+            velocity,
+            &[engine::Pipeline::IMAGE_ROWS, engine::Pipeline::LATENT],
+        )?))
     }
 
     /// The VAE decoder's image `[3, 1024, 1024]` of `[16, 128, 128]` latents, unscaled and

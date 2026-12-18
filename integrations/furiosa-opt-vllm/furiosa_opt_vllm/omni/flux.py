@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Final, final
@@ -94,12 +95,42 @@ class T5Encoder(_Component):
 
 
 @final
+@dataclass(frozen=True)
+class Scheduled:
+    """The engine schedules of one generation's batch rows, and the conditioning they hold: its
+    prompt rows, pooled embeddings and guidance scales, at the versions they were scheduled at."""
+
+    ids: list[int]
+    prompt: torch.Tensor
+    pooled: torch.Tensor
+    stamps: tuple[object, object]
+    scales: list[float]
+
+    def holds(self, prompt: torch.Tensor, pooled: torch.Tensor, scales: list[float]) -> bool:
+        """Whether a step of `prompt`, `pooled` and `scales` is of this generation."""
+        return (
+            prompt is self.prompt
+            and pooled is self.pooled
+            and (_stamp(prompt), _stamp(pooled)) == self.stamps
+            and scales == self.scales
+        )
+
+
+def _stamp(tensor: torch.Tensor) -> object:
+    """`tensor`'s storage and, outside inference mode, its in-place version: inference tensors
+    track none, and the framework's loop writes none of its conditioning."""
+    return (tensor.data_ptr(), None if tensor.is_inference() else tensor._version)
+
+
+@final
 class Transformer(_Component):
     """FLUX.1-dev's velocity of the packed latents, as `FluxTransformer2DModel(..)[0]`."""
 
     in_channels: int = LATENT
     out_channels: int = LATENT
     guidance_embeds: bool = True
+    #: The generation in progress, whose steps upload only their latents.
+    scheduled: Scheduled | None = None
 
     @override
     def forward(
@@ -121,22 +152,31 @@ class Transformer(_Component):
             raise NotImplementedError(f"img_ids {tuple(img_ids.shape)} is not a 64x64 latent grid")
         if guidance is None:
             raise ValueError("FLUX.1-dev embeds guidance; the pipeline passes none")
-        timesteps = timestep.detach().float().cpu().expand(batch)
-        guidances = guidance.detach().float().cpu().expand(batch)
-        velocity = [
-            torch.from_numpy(
-                self.pipeline.velocity(latents, prompt, pooled, float(step), float(scale))
-            )
-            for latents, prompt, pooled, step, scale in zip(
-                _floats(hidden_states),
-                _floats(encoder_hidden_states),
-                _floats(pooled_projections),
-                timesteps,
-                guidances,
-                strict=True,
-            )
-        ]
-        return (torch.stack(velocity).to(hidden_states.dtype),)
+        timesteps = [float(step) for step in timestep.detach().float().cpu().expand(batch)]
+        scales = [float(scale) for scale in guidance.detach().float().cpu().expand(batch)]
+        latents = _floats(hidden_states)
+        velocity: list[np.ndarray | None] = [None] * batch
+        scheduled = self.scheduled
+        if scheduled is not None and scheduled.holds(
+            encoder_hidden_states, pooled_projections, scales
+        ):
+            # The schedule holds the prompt rows embedded: the step uploads only its latents.
+            velocity = [
+                self.pipeline.scheduled_velocity(id, rows, step)
+                for id, rows, step in zip(scheduled.ids, latents, timesteps, strict=True)
+            ]
+        if any(row is None for row in velocity):
+            prompts = _floats(encoder_hidden_states)
+            pooled = _floats(pooled_projections)
+            velocity = [
+                row
+                if row is not None
+                else self.pipeline.velocity(
+                    rows, prompts[at], pooled[at], timesteps[at], scales[at]
+                )
+                for at, (row, rows) in enumerate(zip(velocity, latents, strict=True))
+            ]
+        return (torch.stack([torch.from_numpy(row) for row in velocity]).to(hidden_states.dtype),)
 
 
 @final
@@ -244,33 +284,46 @@ def compose(pipeline: nn.Module, engine_pipeline: engine.flux.Pipeline) -> nn.Mo
     pipeline.forward = served
     diffuse = pipeline.diffuse
 
+    transformer = pipeline.transformer
+
     def scheduled(*args: object, **kwargs: object) -> torch.Tensor:
         bound = inspect.signature(diffuse).bind(*args, **kwargs)
-        _schedule(engine_pipeline, bound.arguments)
-        return diffuse(*args, **kwargs)
+        transformer.scheduled = _schedule(engine_pipeline, bound.arguments)
+        try:
+            return diffuse(*args, **kwargs)
+        finally:
+            transformer.scheduled = None
 
     pipeline.diffuse = scheduled
     return pipeline
 
 
-def _schedule(engine_pipeline: engine.flux.Pipeline, arguments: dict[str, object]) -> None:
+def _schedule(
+    engine_pipeline: engine.flux.Pipeline, arguments: dict[str, object]
+) -> Scheduled | None:
     """Every step's modulations of each batch row computed ahead, with the timesteps exactly as
-    the loop will pass them to the transformer: `t` in the latents' dtype, over 1000."""
+    the loop will pass them to the transformer: `t` in the latents' dtype, over 1000; and each
+    row's prompt rows embedded once."""
     latents = arguments["latents"]
     timesteps = arguments["timesteps"]
+    prompt = arguments["prompt_embeds"]
     pooled = arguments["pooled_prompt_embeds"]
     guidance = arguments["guidance"]
     if (
         not (
             isinstance(latents, torch.Tensor)
             and isinstance(timesteps, torch.Tensor)
+            and isinstance(prompt, torch.Tensor)
             and isinstance(pooled, torch.Tensor)
             and isinstance(guidance, torch.Tensor)
         )
         or len(timesteps) > SCHEDULED_STEPS
     ):
-        return
+        return None
     steps = [float(t.to(dtype=latents.dtype) / 1000) for t in timesteps]
-    scales = guidance.detach().float().cpu().expand(pooled.shape[0])
-    for row, scale in zip(_floats(pooled), scales, strict=True):
-        engine_pipeline.schedule(steps, row, float(scale))
+    scales = [float(scale) for scale in guidance.detach().float().cpu().expand(pooled.shape[0])]
+    ids = [
+        engine_pipeline.schedule(steps, rows, row, scale)
+        for rows, row, scale in zip(_floats(prompt), _floats(pooled), scales, strict=True)
+    ]
+    return Scheduled(ids, prompt, pooled, (_stamp(prompt), _stamp(pooled)), scales)

@@ -28,6 +28,7 @@ use furiosa_opt_models::tensor::memory::blocks;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// FLUX.1-dev's rotary base.
@@ -74,6 +75,7 @@ impl Prepared {
             device,
             weights,
             schedules: Mutex::new(Vec::new()),
+            scheduled: AtomicU64::new(0),
             buffers: Mutex::new(buffers),
         }))
     }
@@ -434,22 +436,104 @@ macro_rules! upsample {
     }};
 }
 
+/// The velocity of a step's embedded text and image rows through every block, downloaded.
+async fn transform(
+    device: &mut Device,
+    weights: &Weights,
+    (text, mut image): (&Rows<Text>, Rows<Image>),
+    tables: Modulations<'_>,
+) -> io::Result<Vec<f32>> {
+    let step = &weights.rotary;
+    // The embedded text rows are read, not consumed: a schedule keeps its prompt's.
+    let mut blocked: Option<Rows<Text>> = None;
+    let velocity = match tables {
+        Modulations::Ahead(kept, at) => {
+            for (block, (image_tables, text_tables)) in weights.paired.iter().zip(&kept.paired) {
+                let image_table = picked(image_tables, at)?;
+                let text_table = picked(text_tables, at)?;
+                let tables = (&image_table, &text_table);
+                let text = blocked.as_ref().unwrap_or(text);
+                let (next, rows) =
+                    run!(&mut *device, block, (step, tables), &mut (), (text, &image));
+                (blocked, image) = (Some(next), rows);
+            }
+            let text = blocked.as_ref().unwrap_or(text);
+            let mut sequence = run!(&mut *device, &dit::Join, (), &mut (), (text, &image));
+            for (block, tables) in weights.joint.iter().zip(&kept.joint) {
+                let table = picked(tables, at)?;
+                sequence = run!(&mut *device, block, (step, &table), &mut (), &sequence);
+            }
+            let table = picked(&kept.output, at)?;
+            run!(
+                &mut *device,
+                &weights.output,
+                (step, &table),
+                &mut (),
+                &sequence
+            )
+        }
+        Modulations::Computed(conditioning) => {
+            for block in &weights.paired {
+                let text = blocked.as_ref().unwrap_or(text);
+                let (next, rows) = run!(
+                    &mut *device,
+                    block,
+                    (step, conditioning),
+                    &mut (),
+                    (text, &image)
+                );
+                (blocked, image) = (Some(next), rows);
+            }
+            let text = blocked.as_ref().unwrap_or(text);
+            let mut sequence = run!(&mut *device, &dit::Join, (), &mut (), (text, &image));
+            for block in &weights.joint {
+                sequence = run!(
+                    &mut *device,
+                    block,
+                    (step, conditioning),
+                    &mut (),
+                    &sequence
+                );
+            }
+            run!(
+                &mut *device,
+                &weights.output,
+                (step, conditioning),
+                &mut (),
+                &sequence
+            )
+        }
+    };
+    download::<Image, Latent>(device, velocity).await
+}
+
 /// FLUX.1-dev's four components on one chip of the framework's device.
 pub struct Pipeline {
     device: SharedDevice,
     weights: Weights,
     schedules: Mutex<Vec<Schedule>>,
+    /// Schedules made so far, the next one's identifier.
+    scheduled: AtomicU64,
     buffers: Mutex<Buffers>,
 }
 
 /// One generation's every step's modulations, computed ahead: batch row `s` is step `s`'s.
+/// Its prompt's text rows are the same at every step, so they are embedded once with it.
 struct Schedule {
+    id: u64,
     timesteps: Vec<f32>,
     pooled: Vec<f32>,
     guidance: f32,
+    text: Rows<Text>,
     paired: Vec<(Tables, Tables)>,
     joint: Vec<Tables>,
     output: Tables,
+}
+
+/// A step's modulations: computed ahead, at a step of a schedule, or from the step's conditioning.
+enum Modulations<'a> {
+    Ahead(&'a Schedule, usize),
+    Computed(&'a dit::Conditioning),
 }
 
 /// Element `at` of `tables` alone, as a step's launch reads it.
@@ -530,21 +614,29 @@ impl Pipeline {
         })
     }
 
-    /// One step's velocity of the packed latents, `[4096, 64]` row-major, as
-    /// `FluxTransformer2DModel(hidden_states, timestep, guidance, pooled_projections,
-    /// encoder_hidden_states, ..)`: `timestep` and `guidance` as the pipeline passes them, before
-    /// the transformer's own scaling by 1000.
-    /// Computes every step's modulations of one generation ahead, in one launch per adaptive norm:
-    /// a later [`Self::velocity`] of the same `pooled` and `guidance` at one of `timesteps` reads
-    /// them instead of projecting its own. Keeps the latest few generations.
-    pub fn schedule(&self, timesteps: &[f32], pooled: &[f32], guidance: f32) -> io::Result<()> {
+    /// Computes every step's modulations of one generation ahead, in one launch per adaptive norm,
+    /// and embeds its prompt's T5 rows `[512, 4096]` once: a later [`Self::velocity`] of the same
+    /// `pooled` and `guidance` at one of `timesteps` reads the modulations instead of projecting its
+    /// own, and [`Self::scheduled_velocity`] of the returned identifier reads both. Keeps the latest
+    /// few generations.
+    pub fn schedule(
+        &self,
+        timesteps: &[f32],
+        prompt: &[f32],
+        pooled: &[f32],
+        guidance: f32,
+    ) -> io::Result<u64> {
         if timesteps.is_empty() || timesteps.len() > Batch::SIZE {
             return Err(invalid("a schedule holds 1 to 128 timesteps"));
+        }
+        if prompt.len() != Text::SIZE * Encoded::SIZE {
+            return Err(invalid("encoder_hidden_states must be [512, 4096]"));
         }
         if pooled.len() != Pooled::SIZE {
             return Err(invalid("pooled_projections must be [768]"));
         }
         let weights = &self.weights;
+        let id = self.scheduled.fetch_add(1, Ordering::Relaxed);
         let schedule = self.device.with_device(|device| {
             block_on(async {
                 let rows = |row: &dyn Fn(usize) -> Vec<f32>| {
@@ -560,6 +652,8 @@ impl Pipeline {
                     upload(device, rows(&|_| dit::sinusoid(guidance * 1000.0))).await?;
                 let pooled_rows: Rows<Batch, Pooled> =
                     upload(device, rows(&|_| pooled.to_vec())).await?;
+                let encoded: Rows<Text, Encoded> = upload(device, bf16s(prompt)).await?;
+                let text = run!(&mut *device, &weights.embeddings, (), &mut (), &encoded);
                 let embed = &weights.embeddings.time_text_embed;
                 let conditioning = run!(
                     &mut *device,
@@ -596,9 +690,11 @@ impl Pipeline {
                 );
                 device.synchronize().await.map_err(io::Error::other)?;
                 Ok::<_, io::Error>(Schedule {
+                    id,
                     timesteps: timesteps.to_vec(),
                     pooled: pooled.to_vec(),
                     guidance,
+                    text,
                     paired,
                     joint,
                     output,
@@ -609,14 +705,17 @@ impl Pipeline {
             .schedules
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        schedules.retain(|kept| kept.pooled != schedule.pooled || kept.guidance != guidance);
         if schedules.len() == SCHEDULES {
             schedules.remove(0);
         }
         schedules.push(schedule);
-        Ok(())
+        Ok(id)
     }
 
+    /// One step's velocity of the packed latents, `[4096, 64]` row-major, as
+    /// `FluxTransformer2DModel(hidden_states, timestep, guidance, pooled_projections,
+    /// encoder_hidden_states, ..)`: `timestep` and `guidance` as the pipeline passes them, before
+    /// the transformer's own scaling by 1000.
     pub fn velocity(
         &self,
         latents: &[f32],
@@ -635,7 +734,6 @@ impl Pipeline {
             return Err(invalid("pooled_projections must be [768]"));
         }
         let weights = &self.weights;
-        let step = &weights.rotary;
         let schedules = self
             .schedules
             .lock()
@@ -647,80 +745,81 @@ impl Pipeline {
             block_on(async {
                 let latents: Rows<Image, Latent> = upload(device, bf16s(latents)).await?;
                 let encoded: Rows<Text, Encoded> = upload(device, bf16s(prompt)).await?;
+                if let Some((kept, at)) = ahead {
+                    let text = run!(&mut *device, &weights.embeddings, (), &mut (), &encoded);
+                    let image = run!(&mut *device, &weights.embeddings, (), &mut (), &latents);
+                    return transform(
+                        device,
+                        weights,
+                        (&text, image),
+                        Modulations::Ahead(kept, at),
+                    )
+                    .await;
+                }
                 let batch = |values: Vec<f32>| bf16s(&values.repeat(Batch::SIZE));
                 let timestep: Rows<Batch, Frequencies> =
                     upload(device, batch(dit::sinusoid(timestep * 1000.0))).await?;
                 let guidance: Rows<Batch, Frequencies> =
                     upload(device, batch(dit::sinusoid(guidance * 1000.0))).await?;
                 let pooled: Rows<Batch, Pooled> = upload(device, batch(pooled.to_vec())).await?;
-                let (mut text, mut image, conditioning) = run!(
+                let (text, image, conditioning) = run!(
                     &mut *device,
                     &weights.embeddings,
                     (),
                     &mut (),
                     (&latents, &encoded, &timestep, &guidance, &pooled)
                 );
-                if let Some((kept, at)) = ahead {
-                    for (block, (image_tables, text_tables)) in
-                        weights.paired.iter().zip(&kept.paired)
-                    {
-                        let image_table = picked(image_tables, at)?;
-                        let text_table = picked(text_tables, at)?;
-                        let tables = (&image_table, &text_table);
-                        (text, image) = run!(
-                            &mut *device,
-                            block,
-                            (step, tables),
-                            &mut (),
-                            (&text, &image)
-                        );
-                    }
-                } else {
-                    for block in &weights.paired {
-                        (text, image) = run!(
-                            &mut *device,
-                            block,
-                            (step, &conditioning),
-                            &mut (),
-                            (&text, &image)
-                        );
-                    }
-                }
-                let mut sequence = run!(&mut *device, &dit::Join, (), &mut (), (&text, &image));
-                let velocity = if let Some((kept, at)) = ahead {
-                    for (block, tables) in weights.joint.iter().zip(&kept.joint) {
-                        let table = picked(tables, at)?;
-                        sequence = run!(&mut *device, block, (step, &table), &mut (), &sequence);
-                    }
-                    let table = picked(&kept.output, at)?;
-                    run!(
-                        &mut *device,
-                        &weights.output,
-                        (step, &table),
-                        &mut (),
-                        &sequence
-                    )
-                } else {
-                    for block in &weights.joint {
-                        sequence = run!(
-                            &mut *device,
-                            block,
-                            (step, &conditioning),
-                            &mut (),
-                            &sequence
-                        );
-                    }
-                    run!(
-                        &mut *device,
-                        &weights.output,
-                        (step, &conditioning),
-                        &mut (),
-                        &sequence
-                    )
-                };
-                download::<Image, Latent>(device, velocity).await
+                transform(
+                    device,
+                    weights,
+                    (&text, image),
+                    Modulations::Computed(&conditioning),
+                )
+                .await
             })
         })
+    }
+
+    /// One step's velocity of the packed latents, as [`Self::velocity`] computes it, of the prompt,
+    /// pooled embedding and guidance scale of schedule `id` at its timestep `timestep`: uploads
+    /// only the latents. `None` when the schedule is no longer kept or lacks the timestep.
+    pub fn scheduled_velocity(
+        &self,
+        id: u64,
+        latents: &[f32],
+        timestep: f32,
+    ) -> io::Result<Option<Vec<f32>>> {
+        if latents.len() != Image::SIZE * Latent::SIZE {
+            return Err(invalid("hidden_states must be [4096, 64]"));
+        }
+        let weights = &self.weights;
+        let schedules = self
+            .schedules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some((kept, at)) = schedules
+            .iter()
+            .find(|kept| kept.id == id)
+            .and_then(|kept| {
+                let at = kept
+                    .timesteps
+                    .iter()
+                    .position(|t| t.to_bits() == timestep.to_bits())?;
+                Some((kept, at))
+            })
+        else {
+            return Ok(None);
+        };
+        self.device
+            .with_device(|device| {
+                block_on(async {
+                    let latents: Rows<Image, Latent> = upload(device, bf16s(latents)).await?;
+                    let image = run!(&mut *device, &weights.embeddings, (), &mut (), &latents);
+                    let text = &kept.text;
+                    transform(device, weights, (text, image), Modulations::Ahead(kept, at)).await
+                })
+            })
+            .map(Some)
     }
 
     /// The VAE decoder's image of `[16, 128, 128]` latents, already unscaled and unshifted as the

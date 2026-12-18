@@ -50,17 +50,31 @@ class Pipeline:
     def schedule(
         self,
         timesteps: typing.Sequence[builtins.float],
+        encoder_hidden_states: typing.Any,
         pooled_projections: typing.Any,
         guidance: builtins.float,
-    ) -> None:
+    ) -> builtins.int:
         r"""
-        Computes every step's modulations of one generation ahead, so each later `velocity` of the
-        same `pooled_projections` and `guidance` at one of `timesteps` skips its own: `timesteps`
-        as the pipeline passes them to the transformer, at most 128.
+        Computes every step's modulations of one generation ahead, and embeds its prompt rows once:
+        each later `velocity` of the same `pooled_projections` and `guidance` at one of `timesteps`
+        skips its own modulations, and `scheduled_velocity` of the returned identifier skips both.
+        `timesteps` as the pipeline passes them to the transformer, at most 128.
 
         Raises:
-            ValueError: `pooled_projections` is not 768 floats, or `timesteps` is empty or longer
-                than 128.
+            ValueError: `encoder_hidden_states` is not 512 by 4096 floats, `pooled_projections` is
+                not 768 floats, or `timesteps` is empty or longer than 128.
+            RuntimeError: The device fails.
+        """
+    def scheduled_velocity(
+        self, schedule: builtins.int, hidden_states: typing.Any, timestep: builtins.float
+    ) -> typing.Any | None:
+        r"""
+        The transformer's velocity `[4096, 64]` of packed latents at `timestep`, as `velocity`
+        computes it, of the prompt, pooled embedding and guidance scale of schedule `schedule`.
+        `None` when the schedule is no longer kept or does not hold `timestep`.
+
+        Raises:
+            ValueError: `hidden_states` is not 4096 by 64 floats.
             RuntimeError: The device fails.
         """
     def decode(self, latents: typing.Any) -> typing.Any:
