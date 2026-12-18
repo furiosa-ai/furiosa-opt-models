@@ -687,6 +687,7 @@ def test_online_fp8_layer_zero_boundary_probe() -> None:
     offset, width = 100000, 1024
     assert all(not offset <= token < offset + width for token in ids)
     results: dict[str, Any] = {}
+    expected_hidden_parts: list[Any] = []
 
     with tempfile.TemporaryDirectory(prefix="online-layer-zero-", dir=output) as temporary:
         fixture = Path(temporary)
@@ -720,7 +721,7 @@ def test_online_fp8_layer_zero_boundary_probe() -> None:
                 Reference.qwen3_fp8_per_tensor_vllm(reference)
                 Reference.qwen3_norms(reference)
                 expected_parts = []
-                expected_hidden_parts = []
+                expected_hidden_parts.clear()
 
                 def final_norm(_module: Any, _inputs: Any, values: Any) -> None:
                     expected_hidden_parts.append(values[0].detach().float().cpu().numpy().copy())
@@ -748,7 +749,7 @@ def test_online_fp8_layer_zero_boundary_probe() -> None:
                 np.testing.assert_array_equal(
                     expected[:, offset : offset + width], expected_hidden
                 )
-                del reference, cache, result, expected_parts, expected_hidden_parts
+                del reference, cache, result, expected_parts
 
                 source = decoder = weights = cache = tokens = request = logits = None
                 actual_parts = []
