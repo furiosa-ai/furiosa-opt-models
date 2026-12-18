@@ -333,7 +333,7 @@ fn submit(
         .map(|adapter| {
             adapter
                 .as_ref()
-                .map(|adapter| adapter.on(context))
+                .map(|adapter| adapter.on(context).map(Clone::clone))
                 .transpose()
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -417,7 +417,7 @@ fn submit_chunks(
             .map(|adapter| {
                 adapter
                     .as_ref()
-                    .map(|adapter| adapter.on(context))
+                    .map(|adapter| adapter.on(context).map(Clone::clone))
                     .transpose()
             })
             .collect::<Result<Vec<_>, Error>>()?,
@@ -619,17 +619,7 @@ fn batch_request_on(
         mask: mask.as_ref().map(|tensor| buffer(tensor)).transpose()?,
         overrides: overrides
             .iter()
-            .map(|(offset, rows)| {
-                let source = rows.get();
-                Ok((
-                    *offset,
-                    decoder::HbmTensor {
-                        buffer: buffer(rows)?,
-                        shape: source.shape.clone(),
-                        dtype: source.dtype,
-                    },
-                ))
-            })
+            .map(|(offset, rows)| Ok((*offset, buffer(rows)?)))
             .collect::<Result<_, Error>>()?,
     })
 }
@@ -1261,6 +1251,7 @@ impl Cache {
             Ok(HbmBuffer {
                 inner: layer.alias(..)?,
                 context: self.context.clone(),
+                completion: None,
             })
         };
         self.inner.layers().iter().map(layer).collect()

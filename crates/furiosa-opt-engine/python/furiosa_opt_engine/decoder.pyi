@@ -347,7 +347,6 @@ def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
     Wait for accepted decoder work as one Python/Rust call.
     """
 
-
 @typing.final
 class ScheduledBatchResult:
     r"""
