@@ -2,11 +2,73 @@
 
 use core::borrow::Borrow;
 
-use super::Linear;
+use super::{Affine, Linear, rows};
 use crate::Op;
 use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use furiosa_opt_std::prelude::*;
+
+/// K-grouped BF16 coefficients with an FP32 output bias.
+pub(crate) type GroupedBiased<In, Out, Chips = m![1]> =
+    Affine<Grouped<In, Out, Chips>, HbmTensor<f32, Chips, m![Out]>>;
+
+impl<I: AxisName, O: AxisName, Chips: M> GroupedBiased<I, O, Chips> {
+    /// Issue a transfer from a preceding projection alongside each contraction.
+    pub(crate) fn project_with<R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, I]>,
+        send: impl FnMut(&mut Device, usize),
+    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        let weight = rows::grouped::Packed(self.weight.tensor());
+        rows::LiveProjection::<I, O, R, Chips, _, bf16, _>::new(&weight, &self.bias)
+            .interleaved(device, input, send)
+    }
+
+    /// Receive one block of input columns at a time for a single-pass projection.
+    pub(crate) fn project_blocks<R: AxisName, H: AxisName>(
+        &self,
+        device: &mut Device,
+        receive: impl FnMut(&mut Device, usize) -> rows::grouped::ColumnBlock<I, R, H, Chips>,
+    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        let weight = rows::grouped::Packed(self.weight.tensor());
+        rows::LiveProjection::<I, O, R, Chips, _, bf16, _>::new(&weight, &self.bias)
+            .project_blocks::<H>(device, receive)
+    }
+
+    /// Contract rows with grouped weights and an FP32 bias, preserving the caller's row layouts.
+    pub(crate) fn project<R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &impl rows::Source<I, O, R, Chips>,
+        output: &mut impl rows::Sink<bf16, I, O, R, Chips>,
+    ) {
+        let weight = rows::grouped::Packed(self.weight.tensor());
+        let projection =
+            rows::LiveProjection::<I, O, R, Chips, _, bf16, _>::new(&weight, &self.bias);
+        if const { rows::RowBlocks::<R>::SIZE.is_multiple_of(2) } {
+            projection.carried(device, input, output);
+        } else {
+            projection.forward(device, (input, output));
+        }
+    }
+}
+
+impl<'x, I: AxisName, O: AxisName, R: AxisName, Chips: M> Op<&'x HbmTensor<bf16, Chips, m![R, I]>>
+    for GroupedBiased<I, O, Chips>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, O]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, I]>,
+    ) -> Self::Output {
+        let mut output = HbmTensor::new();
+        self.project::<R>(device, input, &mut rows::grouped::Output(&mut output));
+        output
+    }
+}
 
 impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
     Op<(

@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::PoisonError;
 
 pub(super) mod minimax_h3;
+pub(super) mod wan;
 
 /// The tensors of a checkpoint directory, mapped or read into host memory, and the config of its
 /// model.

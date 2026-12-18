@@ -9,7 +9,7 @@
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
 use crate::decoder;
-use crate::diffusion::minimax_h3;
+use crate::diffusion::{minimax_h3, wan};
 use crate::encoder;
 use furiosa_opt_models::encoder as encoder_model;
 use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
@@ -793,7 +793,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("WanI2VDMD2Pipeline", &[]),
     ("WanImageToVideoPipeline", &[]),
     ("WanModel", &[]),
-    ("WanPipeline", &[]),
+    (
+        "WanPipeline",
+        &[Implementation::pipeline::<wan::Pipeline>()],
+    ),
     ("WanS2VPipeline", &[]),
     ("WanT2VDMD2Pipeline", &[]),
     ("WanTransformer3DModel", &[]),
@@ -838,13 +841,13 @@ pub trait Pipeline: Implements + 'static {
     /// Checked component documents, read before any weight is loaded.
     type Inputs;
 
-    /// Strictly loaded host weights, ready for placement by the family binding.
+    /// Host weights or a mapped checkpoint with the checked inputs for placement.
     type Prepared;
 
     /// Read and validate the component documents without reading a weight.
     fn inputs(source: &Checkpoint) -> Result<Self::Inputs, LoadError>;
 
-    /// Load strictly using those already checked documents, without rereading them.
+    /// Prepare placement using the checked documents, without rereading them.
     fn prepare(source: &Checkpoint, inputs: Self::Inputs) -> Result<Self::Prepared, LoadError>;
 
     /// Refuse a device placement before preparing any host weight or device allocation.

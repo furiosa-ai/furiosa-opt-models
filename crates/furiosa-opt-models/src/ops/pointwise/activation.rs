@@ -1,5 +1,6 @@
 //! Activation functions: each one function of one element.
 
+use super::add::Term;
 use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
 use crate::Op;
 use crate::load::Load;
@@ -195,6 +196,85 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
                 .commit_trim::<m![{ Width<S> } % 8]>()
                 .commit()
         })
+    }
+}
+
+/// Tanh GELU of an already rounded BF16 projection tile. Each pass keeps its
+/// intermediate in DM and the multiplications use interleaved operands.
+impl<'x, Chip: M, Cluster: M, Slice: M, E: M> Op<DmTensorView<'x, bf16, Chip, Cluster, Slice, E>>
+    for NewGelu
+{
+    type Output = DmTensor<bf16, Chip, Cluster, Slice, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'x, bf16, Chip, Cluster, Slice, E>,
+    ) -> Self::Output {
+        type Time<E> = m![{ E } / 8];
+        type PackedTime<E> = m![{ E } / 8, Term];
+        type Pack<E> = m![{ E } % 8];
+        type VectorTime<E> = m![{ E } / 4];
+        type VectorPack<E> = m![{ E } % 4];
+        type Wide<Chip, Cluster, Slice, E> = DmTensor<f32, Chip, Cluster, Slice, E>;
+        let source: Wide<Chip, Cluster, Slice, E> = device
+            .main
+            .begin(input)
+            .fetch::<Time<E>, Pack<E>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<E>, Pack<E>>()
+            .commit_trim::<Pack<E>>()
+            .commit();
+        let polynomial: Wide<Chip, Cluster, Slice, E> = device
+            .main
+            .begin(source.view())
+            .fetch::<Time<E>, Pack<E>>()
+            .collect::<Time<E>, Pack<E>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<VectorTime<E>, VectorPack<E>>()
+            .vector_fp_binary_with_mode(
+                FpBinaryOp::MulF(FpMulAlu::Mul0),
+                BinaryArgMode::Mode00,
+                0.0_f32,
+            )
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.044715_f32)
+            .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
+            .vector_widen_concat::<Time<E>, Pack<E>>()
+            .vector_final()
+            .commit_trim::<Pack<E>>()
+            .commit();
+        let factor: Wide<Chip, Cluster, Slice, E> = device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(polynomial.view(), source.view())
+            .fetch::<PackedTime<E>, Pack<E>>()
+            .collect::<PackedTime<E>, Pack<E>>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, Time<E>>()
+            .vector_narrow_split::<VectorTime<E>, VectorPack<E>>()
+            .vector_fp_zip(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.797_884_6_f32)
+            .vector_fp_unary(FpUnaryOp::Tanh)
+            .vector_fp_binary(FpBinaryOp::AddF, 1_f32)
+            .vector_widen_concat::<Time<E>, Pack<E>>()
+            .vector_final()
+            .commit_trim::<Pack<E>>()
+            .commit();
+        device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(factor.view(), source.view())
+            .fetch::<PackedTime<E>, Pack<E>>()
+            .collect::<PackedTime<E>, Pack<E>>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, Time<E>>()
+            .vector_narrow_split::<VectorTime<E>, VectorPack<E>>()
+            .vector_fp_zip(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), 0.5_f32)
+            .vector_widen_concat::<Time<E>, Pack<E>>()
+            .vector_final()
+            .cast::<bf16, m![{ Pack<E> } # 16]>()
+            .commit_trim::<Pack<E>>()
+            .commit()
     }
 }
 

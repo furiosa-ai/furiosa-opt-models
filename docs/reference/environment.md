@@ -25,3 +25,4 @@ Model selection (`--all-models`), [reference outputs](../develop/testing.md#refe
 | Variable | Effect |
 | --- | --- |
 | `FURIOSA_H3_CHECKPOINT` | Local MiniMax H3 checkpoint root or `FL2VA` directory for the opt-in [H3 reference tests](../develop/testing.md#h3-reference-tests). |
+| `FURIOSA_WAN_CHECKPOINT` | Local Wan 2.1 T2V 14B or Wan 2.2 T2V A14B Diffusers snapshot for the [Wan pipeline test](../develop/testing.md#wan-pipeline-test). |

@@ -84,6 +84,12 @@ See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
+For [Wan 2.1 and 2.2](../serving/wan.md), `wan.Pipeline.check(checkpoint)` validates component configurations before reading weights or opening a device.
+`wan.Pipeline.load(checkpoint, device)` returns a four-chip pipeline.
+Its `generate` call takes two sequences of UMT5 token IDs and initial noise and returns a complete RGB video as a NumPy array.
+
+::: furiosa_opt_engine.wan.Pipeline
+
 ## Requests and cache
 
 A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.

@@ -77,6 +77,20 @@ The same test file covers callback failure, cache recovery, and queued reset.
 The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
 Keep reference files and test logs in private storage.
 
+### Wan pipeline test
+
+Set `FURIOSA_WAN_CHECKPOINT` to a local [Wan 2.1 or 2.2](../serving/wan.md#checkpoint-and-settings) snapshot to run the vLLM-Omni integration test.
+It serves 9, 81 and 9 frames in the same worker.
+The test uses two steps for Wan 2.1 and three for Wan 2.2 so that it exercises both experts.
+It checks the output range and shape and verifies that replaying the short request with the same seed reproduces the same frames.
+Without the checkpoint variable, this test is skipped.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+FURIOSA_WAN_CHECKPOINT=/path/to/Wan2.1-T2V-14B-Diffusers \
+python -m pytest integrations/furiosa-opt-vllm/tests/npu/test_wan.py
+```
+
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
