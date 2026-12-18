@@ -147,7 +147,6 @@ class Copy:
         """
 
 @typing.final
-@typing_extensions.disjoint_base
 class Decoder:
     r"""
     A stateless decoder executable selected from a checkpoint's config: what its calls hold and
