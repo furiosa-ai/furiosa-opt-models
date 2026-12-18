@@ -925,6 +925,11 @@ fn monotonic_ns() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use furiosa_opt_engine::decoder::PageFormat;
+
+    fn format(page_bytes: usize) -> PageFormat {
+        PageFormat::contiguous(vec![1, page_bytes], 1).unwrap()
+    }
 
     fn page(buffer_index: usize, routes: Vec<(usize, u32)>) -> TransferPage {
         use crate::tensor::BufferAccess;
@@ -1098,6 +1103,7 @@ mod tests {
         let layer = LayerLayout {
             id: 0,
             page_bytes: 8,
+            format: format(8),
             host_range: 24..40,
         };
 

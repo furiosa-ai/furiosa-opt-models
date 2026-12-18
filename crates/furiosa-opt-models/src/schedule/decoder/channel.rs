@@ -602,7 +602,7 @@ impl<'i, 'a, 's, 'b, Env>
         state: launch::State<'s, S, launch::Stack<'b, [launch::Layer; fp8::DEPTH]>>,
         input: &'i mut launch::Input<'a, S>,
     ) {
-        Decoder(&self.model).forward(device, env, state, input)
+        Decoder::<_, bf16>(&self.model, PhantomData).forward(device, env, state, input)
     }
 }
 

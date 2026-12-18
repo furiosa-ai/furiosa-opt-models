@@ -6,6 +6,32 @@ use crate::tensor::mapping;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+/// A cache scalar's conversion from projected BF16 rows to its stored representation.
+pub(crate) trait CacheStoreScalar: MaterializableScalar + Sized {
+    fn encode<Chips: M, K: M, S: M, E: M + 'static>(
+        device: &mut Device,
+        input: DmTensor<bf16, Chips, K, S, E>,
+    ) -> DmTensor<Self, Chips, K, S, E>;
+}
+
+impl CacheStoreScalar for bf16 {
+    fn encode<Chips: M, K: M, S: M, E: M + 'static>(
+        _: &mut Device,
+        input: DmTensor<bf16, Chips, K, S, E>,
+    ) -> DmTensor<Self, Chips, K, S, E> {
+        input
+    }
+}
+
+impl CacheStoreScalar for f8e4m3 {
+    fn encode<Chips: M, K: M, S: M, E: M + 'static>(
+        device: &mut Device,
+        input: DmTensor<bf16, Chips, K, S, E>,
+    ) -> DmTensor<Self, Chips, K, S, E> {
+        convert(device, input)
+    }
+}
+
 /// A narrow float format, by the largest finite magnitude its quantizers scale a group to.
 pub(crate) trait Finite {
     const LARGEST: f32;
@@ -92,4 +118,24 @@ where
         .commit();
     // SAFETY: conversion preserves each element's physical position; restore its labels.
     unsafe { output.reshape() }
+}
+
+#[cfg(test)]
+mod tests {
+    use furiosa_opt_std::prelude::{bf16, f8e4m3};
+
+    #[test]
+    fn unit_scale_fp8_kv_rounding_matches_e4m3_host_values() {
+        // Midpoints exercise ties-to-even: 1.0625 rounds to 1.0, while 1.1875 rounds to 1.25.
+        let keys = [1.0, 1.0625, 1.1875, -1.1875];
+        let values = [0.5, 0.53125, 0.59375, -0.59375];
+        let encoded = |items: &[f32]| {
+            items
+                .iter()
+                .map(|&item| f8e4m3::from_f32(bf16::from_f32(item).to_f32()).to_f32() * 1.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(encoded(&keys), [1.0, 1.0, 1.25, -1.25]);
+        assert_eq!(encoded(&values), [0.5, 0.5, 0.625, -0.625]);
+    }
 }

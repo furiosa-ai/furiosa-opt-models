@@ -43,7 +43,14 @@ pub struct Plan {
 impl Plan {
     /// The items of decode rows `segments`, block IDs `ids` padded to whole runs, tiled as `tiling`
     /// says in `Waves` wide waves; `Reach` holds the rows as group tiles, the last [`SINKS`] sinks.
-    pub fn new<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
+    pub fn new<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Reach: AxisName,
+        D: Scalar,
+    >(
         segments: &[[i32; FIELDS]],
         ids: &[i32],
         tiling: Tiling,
@@ -74,10 +81,10 @@ impl Plan {
         };
         Self {
             rows: i32::try_from(segments.len()).expect("the decode rows fit i32"),
-            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>>(
+            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
                 &packed, ids, tiling,
             ),
-            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>>(
+            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>, D>(
                 &wide, ids, tiling,
             ),
         }
@@ -111,6 +118,8 @@ mod tests {
     use super::*;
     use crate::specialize::attention::{HISTORY_WAVES, WAVES};
     use crate::tensor::axis::Rows;
+    use crate::tensor::cache::{Block, Blocks};
+    use furiosa_opt_std::prelude::f8e4m3;
 
     use super::super::tests::{Heads, QueryGroups as Groups, QueryPairs as Pairs, Width as Head};
 
@@ -123,9 +132,33 @@ mod tests {
             .map(|(row, &keys)| [row, 1, keys - 1, 0, keys.div_ceil(16)].map(|field| field as i32))
             .collect();
         let ids = vec![1; 1 << 18];
-        let plan = Plan::new::<Heads, G, Head, Waves<WAVES>, Rows<1280>>(&segments, &ids, tiling);
+        let plan =
+            Plan::new::<Heads, G, Head, Waves<WAVES>, Rows<1280>, bf16>(&segments, &ids, tiling);
         let leading = |at: usize| plan.reads().nth(at).map_or(0, |(read, _)| read[0]);
         [leading(1), leading(1 + packed::plan::ARRAYS)]
+    }
+
+    /// FP8 cache reads use one-byte page strides in both item planners.
+    #[test]
+    fn fp8_page_offsets_use_the_fp8_block_stride() {
+        let ids: Vec<i32> = (3..67).collect();
+        let stride = Blocks::<Heads, Head, f8e4m3>::BLOCK_STRIDE;
+        let plan = |keys: usize| {
+            let segments = [[0, 1, keys as i32 - 1, 0, keys.div_ceil(Block::SIZE) as i32]];
+            Plan::new::<Heads, Groups, Head, Waves<WAVES>, Rows<1280>, f8e4m3>(
+                &segments,
+                &ids,
+                Tiling::Fixed,
+            )
+        };
+
+        let packed = plan(32);
+        let packed_entries = packed.packed.reads().nth(3).unwrap().0;
+        assert_eq!(packed_entries[0], ids[0] * stride);
+
+        let wide = plan(512);
+        let wide_entries = wide.wide.reads().nth(4).unwrap().0;
+        assert_eq!(wide_entries[0], ids[0] * stride);
     }
 
     /// A short row is packed only when that takes fewer waves in all than every row wide would;

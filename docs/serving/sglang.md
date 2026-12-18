@@ -9,7 +9,7 @@ The platform accepts these values:
 
 | Option | Accepted values |
 | --- | --- |
-| `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
+| `--kv-cache-dtype` | `auto`, `bf16`, `bfloat16`, `fp8_e4m3`; unsupported FP8 cache pairs are refused at startup with the engine's reason |
 | `--dtype` | `auto`, `bfloat16` |
 | `--load-format` | `auto`, `safetensors` |
 | `--device` | Unset or `cpu` (framework tensors stay on the host; the model runs on RNGD) |

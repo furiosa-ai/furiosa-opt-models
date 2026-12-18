@@ -12,6 +12,7 @@ impl<
     H,
     S,
     Env: Copy,
+    D,
 >
     Module<
         (
@@ -22,7 +23,7 @@ impl<
             (
                 &Wide<KvHeads, Head, Waves>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             ),
             ((&H, &mut S), usize),
         ),
@@ -30,6 +31,7 @@ impl<
         &mut (),
     > for Attention<KvHeads, Groups, Head>
 where
+    D: CacheFetch,
     H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
 {
     type Output = ();
@@ -47,12 +49,12 @@ where
             (
                 &Wide<KvHeads, Head, Waves>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
             ),
             ((&H, &mut S), usize),
         ),
     ) {
-        self.run_wide::<Waves, Rows, H, S, Env, false>(
+        self.run_wide::<Waves, Rows, H, S, Env, D, false>(
             context,
             env,
             (query, attended),
@@ -69,6 +71,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         H,
         S,
         Env: Copy,
+        D: CacheFetch,
         const SINGLE: bool,
     >(
         &self,
@@ -81,7 +84,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         (items, shape, pool): (
             &Wide<KvHeads, Head, Waves>,
             Shape,
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            (&Gather, Layer<&Blocks<KvHeads, Head, D>>),
         ),
         (boundary, state, guests): (&H, &mut S, usize),
     ) -> Self::WideRounded<Waves>
@@ -89,7 +92,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
     {
         // Wave `wave`'s history, in flight.
-        let history = |context: &mut Device, wave: usize| -> Self::WideInDm {
+        let history = |context: &mut Device, wave: usize| -> Self::WideInDm<D> {
             let tables = &items.tables;
             let indices = &Tables::wave(&tables.entries, wave);
             let read = Read {
@@ -214,7 +217,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         let attend =
             |context: &mut Device,
              (shape, (keys, limits)): (Shape, (&Self::WideKeys, &Self::WideLimits<Waves>)),
-             ((queries, in_dm), wave): ((&Self::WideQueries<Waves>, &Self::WideInDm), usize),
+             ((queries, in_dm), wave): ((&Self::WideQueries<Waves>, &Self::WideInDm<D>), usize),
              rounded: &mut Self::WideRounded<Waves>|
              -> Self::WideKept {
                 let heads: Self::WideDm<bf16, m![{ Self::WideRows }, Head]> = Self::spread::<
@@ -251,7 +254,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     .fetch::<m![1], m![1 # 8]>()
                     .collect::<m![1], m![1 # 8]>()
                     .to_vrf();
-                self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _>(
+                self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _, D>(
                     context,
                     ((&heads, &limit), (keys, in_dm)),
                     (shape.units, shape.depth),
@@ -272,7 +275,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             let chain =
                 |context: &mut Device,
                  queries: &Self::WideQueries<Waves>,
-                 in_dm: &Self::WideInDm,
+                 in_dm: &Self::WideInDm<D>,
                  (wave, rounded): (usize, &mut Self::WideRounded<Waves>)| {
                     attend(
                         context,
@@ -303,7 +306,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 let chain =
                     |context: &mut Device,
                      queries: &Self::WideQueries<Waves>,
-                     in_dm: &Self::WideInDm,
+                     in_dm: &Self::WideInDm<D>,
                      (wave, rounded): (usize, &mut Self::WideRounded<Waves>)| {
                         attend(
                             context,

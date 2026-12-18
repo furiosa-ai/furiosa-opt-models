@@ -3,6 +3,7 @@
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::table::{self, Access, Offsets};
+use crate::ops::pointwise::cast::Convert;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
 use crate::tensor::{
@@ -10,6 +11,32 @@ use crate::tensor::{
 };
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData};
+
+/// Cache scalars a paged history gather can decode into BF16.
+pub(crate) trait Bf16CacheRead: MaterializableScalar {
+    fn gathered_bf16<Chips: M, C: M, S: M, E: M + 'static>(
+        context: &mut Device,
+        values: DmTensor<Self, Chips, C, S, E>,
+    ) -> DmTensor<bf16, Chips, C, S, E>;
+}
+
+impl Bf16CacheRead for bf16 {
+    fn gathered_bf16<Chips: M, C: M, S: M, E: M + 'static>(
+        _: &mut Device,
+        values: DmTensor<Self, Chips, C, S, E>,
+    ) -> DmTensor<bf16, Chips, C, S, E> {
+        values
+    }
+}
+
+impl Bf16CacheRead for f8e4m3 {
+    fn gathered_bf16<Chips: M, C: M, S: M, E: M + 'static>(
+        context: &mut Device,
+        values: DmTensor<Self, Chips, C, S, E>,
+    ) -> DmTensor<bf16, Chips, C, S, E> {
+        Op::forward(&Convert::<bf16>::default(), context, values)
+    }
+}
 
 /// Runtime list of individually retained contiguous rows.
 pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m![Width]>>;
@@ -333,14 +360,17 @@ pub(crate) struct Read<
     E: M,
     I: M,
     Chips: M + 'static = Chip,
+    D: Scalar = bf16,
 > {
-    pub pool: Layer<&'a Blocks<Heads, Head, bf16, Chips>>,
+    pub pool: Layer<&'a Blocks<Heads, Head, D, Chips>>,
     pub indices: &'a HbmTensor<i32, Chips, I>,
     pub output: PhantomData<(C, S, E)>,
 }
 
 /// `read` limited to each batch's first `lengths` sparse positions past `offset`; a batch may read
 /// up to the longest prefix, so its cells past its own are unspecified.
+pub(crate) struct Bf16Read<Read>(pub Read);
+
 pub(crate) struct Prefix<Read, Sparse: M, Lengths> {
     pub read: Read,
     pub lengths: Lengths,
@@ -348,15 +378,17 @@ pub(crate) struct Prefix<Read, Sparse: M, Lengths> {
     pub sparse: PhantomData<Sparse>,
 }
 
-impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Chips: M + 'static>
-    Op<Read<'_, Heads, Head, C, S, E, I, Chips>> for Gather
+impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M + 'static, I: M, Chips: M + 'static, D>
+    Op<Read<'_, Heads, Head, C, S, E, I, Chips, D>> for Gather
+where
+    D: MaterializableScalar,
 {
-    type Output = DmTensor<bf16, Chips, C, S, E>;
+    type Output = DmTensor<D, Chips, C, S, E>;
 
     fn forward(
         &self,
         context: &mut Device,
-        Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips>,
+        Read { pool, indices, .. }: Read<'_, Heads, Head, C, S, E, I, Chips, D>,
     ) -> Self::Output {
         // SAFETY: the caller supplies offsets in range of this layer's blocks.
         unsafe {
@@ -371,11 +403,23 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Chips: M + 'static
     }
 }
 
-impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, Chips: M + 'static>
-    Op<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips>, Sparse, &HbmTensor<i32, Chips, L>>>
+impl<
+    Heads: AxisName,
+    Head: AxisName,
+    C: M,
+    S: M,
+    E: M + 'static,
+    I: M,
+    Sparse: M,
+    L: M,
+    Chips: M + 'static,
+    D,
+> Op<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips, D>, Sparse, &HbmTensor<i32, Chips, L>>>
     for Gather
+where
+    D: MaterializableScalar,
 {
-    type Output = DmTensor<bf16, Chips, C, S, E>;
+    type Output = DmTensor<D, Chips, C, S, E>;
 
     fn forward(
         &self,
@@ -386,7 +430,7 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
             offset,
             ..
         }: Prefix<
-            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Read<'_, Heads, Head, C, S, E, I, Chips, D>,
             Sparse,
             &HbmTensor<i32, Chips, L>,
         >,
@@ -403,6 +447,86 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
                 .unchecked()
                 .to_dm(&mut context.tdma)
         }
+    }
+}
+
+impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M + 'static, I: M, Chips: M + 'static, D>
+    Op<Bf16Read<Read<'_, Heads, Head, C, S, E, I, Chips, D>>> for Gather
+where
+    D: Bf16CacheRead,
+{
+    type Output = DmTensor<bf16, Chips, C, S, E>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        Bf16Read(Read { pool, indices, .. }): Bf16Read<Read<'_, Heads, Head, C, S, E, I, Chips, D>>,
+    ) -> Self::Output {
+        // SAFETY: the caller supplies offsets in range of this layer's blocks.
+        let encoded: DmTensor<D, Chips, C, S, E> = unsafe {
+            pool.blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, Heads, Head]>()
+                .by_byte_offsets(indices)
+                .entry(pool.entry)
+                .unchecked()
+                .to_dm(&mut context.tdma)
+        };
+        D::gathered_bf16(context, encoded)
+    }
+}
+
+impl<
+    Heads: AxisName,
+    Head: AxisName,
+    C: M,
+    S: M,
+    E: M + 'static,
+    I: M,
+    Sparse: M,
+    L: M,
+    Chips: M + 'static,
+    D,
+>
+    Op<
+        Prefix<
+            Bf16Read<Read<'_, Heads, Head, C, S, E, I, Chips, D>>,
+            Sparse,
+            &HbmTensor<i32, Chips, L>,
+        >,
+    > for Gather
+where
+    D: Bf16CacheRead,
+{
+    type Output = DmTensor<bf16, Chips, C, S, E>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        Prefix {
+            read: Bf16Read(Read { pool, indices, .. }),
+            lengths,
+            offset,
+            ..
+        }: Prefix<
+            Bf16Read<Read<'_, Heads, Head, C, S, E, I, Chips, D>>,
+            Sparse,
+            &HbmTensor<i32, Chips, L>,
+        >,
+    ) -> Self::Output {
+        // SAFETY: the caller bounds every index and prefix length by this layer's blocks.
+        let encoded: DmTensor<D, Chips, C, S, E> = unsafe {
+            pool.blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, Heads, Head]>()
+                .by_byte_offsets(indices)
+                .prefix::<Sparse, _>(lengths, offset)
+                .overfetch()
+                .entry(pool.entry)
+                .unchecked()
+                .to_dm(&mut context.tdma)
+        };
+        D::gathered_bf16(context, encoded)
     }
 }
 

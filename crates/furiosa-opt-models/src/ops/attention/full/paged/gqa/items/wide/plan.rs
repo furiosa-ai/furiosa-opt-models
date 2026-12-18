@@ -149,6 +149,7 @@ impl Plan {
         Head: AxisName,
         Waves: AxisName,
         Reach: AxisName,
+        D: Scalar,
     >(
         segments: &[&[i32; FIELDS]],
         ids: &[i32],
@@ -231,7 +232,7 @@ impl Plan {
                 let quad = (((slot as i32 / 4) * width) << QUAD_STRIDE.ilog2()) + origin;
                 let id = (quad.min(bound).max(0) >> 2) as usize + slot % 4;
                 entries[(wave * Time::SIZE + slot) * Column::SIZE + at] =
-                    ids[id] * Blocks::<KvHeads, Head>::BLOCK_STRIDE;
+                    ids[id] * Blocks::<KvHeads, Head, D>::BLOCK_STRIDE;
             }
         }
         // A merge tile's eight jobs take eight rows, so the launch's tiles take every row.
