@@ -70,6 +70,10 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
         runner.acknowledge(request, cached.num_output_tokens[index])
         request.num_computed_tokens = cached.num_computed_tokens[index]
         del request.output_token_ids[cached.num_output_tokens[index] :]
+        # V1 sends an authoritative prefix when a request re-enters the batch. Reset can drop
+        # and resample stale draws, so trimming the local output count alone cannot restore it.
+        if (confirmed := cached.all_token_ids.get(req_id)) is not None:
+            request.output_token_ids[:] = confirmed[request.num_prompt_tokens :]
         if (blocks := cached.new_block_ids[index]) is not None:
             if req_id in cached.resumed_req_ids:
                 request.block_ids = tuple(list(group) for group in blocks)

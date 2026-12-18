@@ -32,7 +32,12 @@ class Options(TypedDict, total=False):
 
 
 def options(
-    model_config: ModelConfig, tensor: int, dtype: CacheDtype, *, deterministic: bool
+    model_config: ModelConfig,
+    tensor: int,
+    dtype: CacheDtype,
+    *,
+    deterministic: bool,
+    speculative: bool = False,
 ) -> Options:
     """The engine keyword options for `model_config`'s checkpoint: on `tensor` chips, with the
     cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
@@ -44,7 +49,7 @@ def options(
     loads: Options = {"chips": tensor}
     if (cache_dtype := CACHE_DTYPES[dtype]) is not None:
         loads["kv_cache"] = cache_dtype
-    if deterministic:
+    if deterministic or speculative:
         loads["batch_invariant"] = True
     if not model_config.is_generation and is_generation_model(hf_config.architectures or []):
         # SGLang pools the hidden rows of a causal checkpoint's base model.
@@ -55,7 +60,7 @@ def options(
     return loads
 
 
-def bind(model_config: ModelConfig, first: int) -> Model:
+def bind(model_config: ModelConfig, first: int, *, speculative: bool = False) -> Model:
     """The checkpoint of `model_config` on the chips from SGLang's device index `first`, with the
     options the platform checked at startup: its causal model to generate with, or its base model
     when SGLang pools hidden rows."""
@@ -86,7 +91,9 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
     try:
-        loads = options(model_config, tensor, dtype, deterministic=deterministic)
+        loads = options(
+            model_config, tensor, dtype, deterministic=deterministic, speculative=speculative
+        )
         model = engine.Decoder(checkpoint.mapped(), **loads)
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None

@@ -25,7 +25,7 @@ const QWEN3_8B: Published =
 /// Qwen3-8B in block-scaled E4M3, as the hub publishes it.
 const QWEN3_8B_FP8: Published = Published::new(
     "furiosa-ai/Qwen3-8B-FP8",
-    "6124ba90c39c8e2299ddd57f4b4f0df5845480c8",
+    "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
 );
 
 /// Qwen3-8B's BF16 catalog body.

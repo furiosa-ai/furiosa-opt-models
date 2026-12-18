@@ -91,6 +91,7 @@ def test_extended_context_matches_transformers(
         config_overrides=overrides,
         load_reference=load_reference,
         use_cache=True,
+        prefill_chunk_size=2048,
     )
 
 

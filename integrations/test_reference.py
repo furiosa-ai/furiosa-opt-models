@@ -153,3 +153,11 @@ def test_cache_key_isolates_revision_overrides_and_prompt() -> None:
     diff_ovr = cache.entry_path("m", "r1", {"factor": 4.0}, [1, 2])
     diff_prompt = cache.entry_path("m", "r1", None, [1, 3])
     assert len({base, diff_rev, diff_ovr, diff_prompt}) == 4
+
+
+def test_chunked_prefill_has_its_own_greedy_cache_key() -> None:
+    """Numerically distinct prefill shapes cannot reuse a full-prefill ratio entry."""
+    cache = GreedyCache(Path("/cache"))
+    full = cache.entry_path("m", "r", None, [1, 2])
+    chunked = cache.entry_path("m", "r", None, [1, 2], prefill_chunk_size=2048)
+    assert full != chunked

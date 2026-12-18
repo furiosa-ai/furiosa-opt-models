@@ -2,9 +2,10 @@
 
 pub use backbone::Backbone;
 pub use embedding::{ConditionedEmbedding, Embeddings, NgramEmbedding};
+pub(crate) use head::ReadoutInto;
 pub use head::{
-    Classifier, FeatureHead, Greedy, MaskedHead, Pooler, Readout, RetrievalHead, RowWise,
-    SelectRow, Selected, SequenceHead, SparseHead,
+    Classifier, FeatureHead, Greedy, LogitsOutput, MaskedHead, Pooler, Readout, RetrievalHead,
+    RowWise, SelectRow, Selected, SequenceHead, SparseHead,
 };
 
 use crate::load::Named;

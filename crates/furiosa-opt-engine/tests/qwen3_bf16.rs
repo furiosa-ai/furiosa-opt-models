@@ -16,7 +16,8 @@ use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError,
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, m};
+use furiosa_opt_models::tensor::form::fp8::Granularity;
+use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Symbol, Topology, bf16, m};
 use safetensors::Dtype;
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
@@ -25,6 +26,8 @@ const QWEN: [i32; 25] = [
     641, 1235, 25, 16246, 264, 3482, 2711, 3239, 11, 17179, 9760, 46769, 429, 4226, 279, 3239,
     11361, 25, 3838, 374, 279, 6722, 315, 5616, 30,
 ];
+
+type PaddedVocabulary = <qwen3::Size<"8B"> as Geometry>::Vocabulary;
 
 /// A published Qwen3 checkpoint at the hub revision these tests read, and its greedy continuation
 /// of `QWEN` in BF16: Transformers' `generate(max_new_tokens=8, do_sample=False)` on the CPU of
@@ -241,6 +244,277 @@ async fn hidden(device: &mut Device, rows: HbmTensor) -> Vec<Vec<f32>> {
     values.chunks(width).map(<[f32]>::to_vec).collect()
 }
 
+/// The BF16-transported vocabulary rows a score call kept, represented as FP32 by NumPy.
+async fn scores(device: &mut Device, scores: HbmTensor) -> Vec<Vec<f32>> {
+    assert_eq!(scores.dtype, Dtype::BF16);
+    let width = scores.shape[1];
+    let mut host = vec![0; scores.buffer.size()];
+    scores
+        .buffer
+        .to_host(&mut device.pdma)
+        .output(&mut host[..])
+        .await
+        .unwrap();
+    let mut repeated = vec![0; host.len()];
+    scores
+        .buffer
+        .to_host(&mut device.pdma)
+        .output(&mut repeated[..])
+        .await
+        .unwrap();
+    assert_eq!(
+        host, repeated,
+        "repeated BF16 logits readback at width {width}"
+    );
+    let values: Vec<f32> = host
+        .chunks_exact(2)
+        .map(|value| bf16::from_bits(u16::from_le_bytes(value.try_into().unwrap())).to_f32())
+        .collect();
+    values.chunks(width).map(<[f32]>::to_vec).collect()
+}
+
+fn argmax(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .fold((0, f32::NEG_INFINITY), |best, current| {
+            if *current.1 > best.1 {
+                (current.0, *current.1)
+            } else {
+                best
+            }
+        })
+        .0
+}
+
+/// Print enough of a dense score row to compare its finite range and winner with greedy output.
+fn diagnose_scores(label: &str, row: &[f32]) -> usize {
+    let first_nonfinite: Vec<_> = row
+        .iter()
+        .enumerate()
+        .filter(|(_, score)| !score.is_finite())
+        .take(8)
+        .map(|(token, score)| (token, *score))
+        .collect();
+    let mut finite: Vec<_> = row
+        .iter()
+        .enumerate()
+        .filter(|(_, score)| score.is_finite())
+        .map(|(token, score)| (token, *score))
+        .collect();
+    finite.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let top_two = &finite[..finite.len().min(2)];
+    let finite_winner = top_two.first().map_or(0, |(token, _)| *token);
+    let winner = argmax(row);
+    eprintln!(
+        "{label}: finite={}/{}, first_nonfinite={first_nonfinite:?}, top_two_finite={top_two:?}, argmax={winner}, top_finite_token={finite_winner}",
+        finite.len(),
+        row.len(),
+    );
+    winner
+}
+
+/// Selected rows' target-token and token-zero logits from the independent CPU reference.
+///
+/// Transformers 5.19.0 with Torch 2.14.1+cpu, eager attention, checkpoint
+/// `Qwen/Qwen3-8B` revision `b968826d9c46dd6066d109eabc6255188de91218`, input
+/// `QWEN + QWEN3_8B.continuation`, rows `[25..32]`. A 0.5 bound covers four BF16 ULP near 30.
+const QWEN3_8B_BF16_LOGIT_PROBES: [(usize, f32, f32); 7] = [
+    (220, 26.625, 11.625),
+    (16, 30.25, 4.0625),
+    (25, 26.375, 10.9375),
+    (5616, 22.5, 3.234375),
+    (374, 27.375, 15.875),
+    (264, 28.875, 10.9375),
+    (3146, 29.75, 6.75),
+];
+const QWEN3_8B_BF16_LOGIT_TOLERANCE: f32 = 0.5;
+
+/// The small BF16 case checks the shared score path on the gate-sized Qwen checkpoint.
+#[test]
+fn qwen3_0_6b_logits_match_the_answer_key() {
+    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
+    let mut device = device();
+    let (model, weights) = causal(&checkpoint, &mut device);
+    let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+    runtime().block_on(async {
+        let prompt = request(&mut device, &BLOCKS, (0, &QWEN), Keep::Last).await;
+        let output = model
+            .logits(
+                &mut device,
+                &weights,
+                &cache,
+                std::slice::from_ref(&prompt),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
+        let output = scores(&mut device, output).await;
+        let dense_token = diagnose_scores("qwen3_0_6b prompt dense logits", &output[0]);
+        let greedy_cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+        let greedy_prompt = request(&mut device, &BLOCKS, (0, &QWEN), Keep::Last).await;
+        let greedy_tokens = model
+            .forward(
+                &mut device,
+                &weights,
+                &greedy_cache,
+                std::slice::from_ref(&greedy_prompt),
+                &[],
+            )
+            .await
+            .unwrap();
+        let greedy_token = token(&mut device, greedy_tokens).await as usize;
+        eprintln!(
+            "qwen3_0_6b prompt comparison: dense_argmax={dense_token}, greedy_token={greedy_token}, expected={}",
+            QWEN3_0_6B.continuation[0]
+        );
+        assert!(output[0].iter().all(|score| score.is_finite()));
+        assert_eq!(argmax(&output[0]), QWEN3_0_6B.continuation[0] as usize);
+        assert_eq!(greedy_token, QWEN3_0_6B.continuation[0] as usize);
+
+        let token = [QWEN3_0_6B.continuation[0]];
+        let decode = request(&mut device, &BLOCKS, (QWEN.len(), &token), Keep::Last).await;
+        let output = model
+            .logits(
+                &mut device,
+                &weights,
+                &cache,
+                std::slice::from_ref(&decode),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
+        assert_eq!(
+            argmax(&scores(&mut device, output).await[0]),
+            QWEN3_0_6B.continuation[1] as usize
+        );
+    });
+}
+
+/// A complete-score call matches published next-token IDs and optionally checks sparse CPU scores.
+async fn logits_match_qwen3_8b_answer_key(
+    model: &Decoder,
+    weights: &Weights,
+    device: &mut Device,
+    probes: Option<(&[(usize, f32, f32)], f32)>,
+) {
+    let vocab = PaddedVocabulary::SIZE;
+    let cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
+    let prompt = request(device, &BLOCKS, (0, &QWEN), Keep::None).await;
+    let empty = model
+        .logits(device, weights, &cache, std::slice::from_ref(&prompt), &[])
+        .await
+        .unwrap();
+    assert_eq!(empty.shape, [0, vocab]);
+    assert_eq!(empty.dtype, Dtype::BF16);
+
+    // Keep::None still appends the prompt to the cache for the next request.
+    let next = request(
+        device,
+        &BLOCKS,
+        (QWEN.len(), &QWEN3_8B.continuation[..1]),
+        Keep::Last,
+    )
+    .await;
+    let next_scores = model
+        .logits(device, weights, &cache, std::slice::from_ref(&next), &[])
+        .await
+        .unwrap();
+    assert_eq!(next_scores.shape, [1, vocab]);
+    let next_scores = scores(device, next_scores).await;
+    let next_token = diagnose_scores("qwen3_8b continuation dense logits", &next_scores[0]);
+    let greedy_cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
+    let greedy_prompt = request(device, &BLOCKS, (0, &QWEN), Keep::None).await;
+    let _ = model
+        .forward(
+            device,
+            weights,
+            &greedy_cache,
+            std::slice::from_ref(&greedy_prompt),
+            &[],
+        )
+        .await
+        .unwrap();
+    let greedy_next = request(
+        device,
+        &BLOCKS,
+        (QWEN.len(), &QWEN3_8B.continuation[..1]),
+        Keep::Last,
+    )
+    .await;
+    let greedy_tokens = model
+        .forward(
+            device,
+            weights,
+            &greedy_cache,
+            std::slice::from_ref(&greedy_next),
+            &[],
+        )
+        .await
+        .unwrap();
+    let greedy_token = token(device, greedy_tokens).await as usize;
+    eprintln!(
+        "qwen3_8b continuation comparison: dense_argmax={next_token}, greedy_token={greedy_token}, expected={}",
+        QWEN3_8B.continuation[1]
+    );
+    assert_eq!(next_token, QWEN3_8B.continuation[1] as usize);
+    assert_eq!(greedy_token, QWEN3_8B.continuation[1] as usize);
+    assert!(next_scores[0].iter().all(|score| score.is_finite()));
+
+    let cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
+    let mut extended = QWEN.to_vec();
+    extended.extend_from_slice(&QWEN3_8B.continuation);
+    let partial = request(
+        device,
+        &BLOCKS,
+        (0, &extended),
+        Keep::Range(QWEN.len(), QWEN.len() + 7),
+    )
+    .await;
+    let partial_scores = model
+        .logits(device, weights, &cache, std::slice::from_ref(&partial), &[])
+        .await
+        .unwrap();
+    assert_eq!(partial_scores.shape, [7, vocab]);
+    let partial_scores = scores(device, partial_scores).await;
+    let expected: Vec<usize> = QWEN3_8B.continuation[1..]
+        .iter()
+        .copied()
+        .map(|token| token as usize)
+        .collect();
+    assert_eq!(partial_scores.len(), expected.len());
+    if let Some((probes, _)) = probes {
+        assert_eq!(probes.len(), expected.len());
+    }
+    for (index, (row, expected)) in partial_scores.iter().zip(expected).enumerate() {
+        assert!(row.iter().all(|score| score.is_finite()));
+        let actual = row
+            .iter()
+            .enumerate()
+            .fold((0, f32::NEG_INFINITY), |best, current| {
+                if *current.1 > best.1 {
+                    (current.0, *current.1)
+                } else {
+                    best
+                }
+            })
+            .0;
+        assert_eq!(actual, expected);
+        if let Some((probes, tolerance)) = probes {
+            let (probe_token, probe_score, zero_score) = probes[index];
+            assert_eq!(expected, probe_token);
+            for (token, reference) in [(probe_token, probe_score), (0, zero_score)] {
+                let score = row[token];
+                assert!(
+                    (score - reference).abs() <= tolerance,
+                    "token {token}: got {score}, expected {reference} within {tolerance}"
+                );
+            }
+        }
+    }
+}
+
 /// The token `model` selects at each of `positions`, one position a call on `cache`: a prompt
 /// position appends the prompt's token, a later one the token selected before it.
 async fn greedy(
@@ -421,6 +695,44 @@ fn a_call_of_requests_returns_each_alone() {
             agree(&hidden(&mut device, row).await[0], &rows[next]);
         }
     });
+}
+
+/// The BF16 catalog launch matches sparse CPU score probes and answer-key greedy IDs, including
+/// partial rows, and advances cache state even when a call keeps no rows.
+#[test]
+fn qwen3_8b_bf16_logits_match_the_answer_key() {
+    let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
+    let mut device = device();
+    let (model, weights) = causal(&checkpoint, &mut device);
+    runtime().block_on(logits_match_qwen3_8b_answer_key(
+        &model,
+        &weights,
+        &mut device,
+        Some((&QWEN3_8B_BF16_LOGIT_PROBES, QWEN3_8B_BF16_LOGIT_TOLERANCE)),
+    ));
+}
+
+/// The block-FP8 catalog launch returns finite scores with answer-key greedy IDs, including
+/// partial rows, and advances cache state even when a call keeps no rows.
+#[test]
+fn qwen3_8b_block_fp8_logits_match_the_answer_key() {
+    let directory = snapshot(
+        (
+            "furiosa-ai/Qwen3-8B-FP8",
+            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
+        ),
+        &["*.json", "*.safetensors"],
+    );
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let mut device = device();
+    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let weights = model.load(&mut device, &checkpoint).unwrap();
+    runtime().block_on(logits_match_qwen3_8b_answer_key(
+        &model,
+        &weights,
+        &mut device,
+        None,
+    ));
 }
 
 // # Freeing and loading again

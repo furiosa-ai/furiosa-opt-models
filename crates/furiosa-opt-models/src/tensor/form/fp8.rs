@@ -183,6 +183,9 @@ const SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Granularity {
     Tensor,
+    /// Tensor quantization with a BF16 restoration scale, as vLLM's batch-invariant fallback.
+    /// Codes still quantize under the original FP32 scale.
+    TensorBf16,
     Channel,
 }
 
@@ -219,12 +222,15 @@ impl Granularity {
     /// part's scale is its largest magnitude over 448, a tensor's part also covering `fused`, the
     /// largest magnitude of the weights fused with it. A code is its value times the reciprocal of
     /// its scale, saturated, to nearest even; a part of zeros has scale zero and zero codes.
+    /// `TensorBf16` rounds the returned scale to BF16 after generating the same tensor codes.
     pub(crate) fn quantize(self, weight: &Finite, fused: f32) -> (Vec<f8e4m3>, Vec<f32>) {
         // The largest finite E4M3 value: the conversion saturates there.
         let largest = f32::from(f8e4m3::from_f32(f32::MAX));
         let rows = weight.values.chunks_exact(weight.inputs);
-        let scales: Vec<f32> = match self {
-            Self::Tensor => vec![weight.largest().max(fused) / largest; rows.len()],
+        let mut scales: Vec<f32> = match self {
+            Self::Tensor | Self::TensorBf16 => {
+                vec![weight.largest().max(fused) / largest; rows.len()]
+            }
             Self::Channel => (rows.clone())
                 .map(|row| Finite::magnitude(row) / largest)
                 .collect(),
@@ -238,6 +244,13 @@ impl Granularity {
                 })
             })
             .collect();
+        // vLLM quantizes with FP32 scales, then casts the scale to BF16 when restoring its
+        // weights in batch-invariant mode. Rounding before code generation changes the codes.
+        if self == Self::TensorBf16 {
+            for scale in &mut scales {
+                *scale = bf16::from_f32(*scale).to_f32();
+            }
+        }
         (codes, scales)
     }
 }
@@ -722,6 +735,107 @@ mod tests {
         assert_eq!(weight.weight_scale.0, layout::<In, Out>(&rounded));
     }
 
+    #[test]
+    fn packed_block_form_preserves_checkpoint_codes_and_each_parts_scales() {
+        use super::super::Projections;
+        axes![Joined = 512];
+        type Weight = BlockScaled<
+            In,
+            Joined,
+            f8e4m3,
+            f32,
+            Scales<In, Joined>,
+            Block,
+            Chip,
+            Host<f8e4m3, Chip, m![Joined, In]>,
+            Host<f32, Chip, Scales<In, Joined>>,
+        >;
+        // An absent code tensor must not hide the same projection's absent scale tensor.
+        let bare = Checkpoint::default();
+        let mut context = Context::new(None);
+        match Weight::load(
+            &mut context,
+            Projections {
+                from: &bare,
+                names: ["gate", "up"],
+            },
+        )
+        .err()
+        {
+            Some(LoadError::Missing(names)) => assert_eq!(
+                names,
+                [
+                    "gate.weight",
+                    "gate.weight_scale",
+                    "up.weight",
+                    "up.weight_scale"
+                ]
+            ),
+            other => panic!("{other:?} is not every missing code and scale"),
+        }
+        let left = codes();
+        let right: Vec<_> = left.iter().rev().copied().collect();
+        let left_scales = [0.37f32, 1.9, 0.0113, 5.3];
+        let right_scales = [0.125f32, 4.0, 0.03125, 2.0];
+        let mut source = Checkpoint::default();
+        for (name, codes, scales, inverse) in [
+            ("gate", &left, &left_scales, true),
+            ("up", &right, &right_scales, false),
+        ] {
+            source
+                .insert(
+                    &format!("{name}.weight"),
+                    Dtype::F8_E4M3,
+                    &[Out::SIZE, In::SIZE],
+                    f8e4m3::to_buf(codes),
+                )
+                .unwrap();
+            let bytes = if inverse {
+                scales
+                    .iter()
+                    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect()
+            } else {
+                scales.iter().flat_map(|&v| v.to_le_bytes()).collect()
+            };
+            source
+                .insert(
+                    &format!(
+                        "{name}.{}",
+                        if inverse {
+                            "weight_scale_inv"
+                        } else {
+                            "weight_scale"
+                        }
+                    ),
+                    if inverse { Dtype::BF16 } else { Dtype::F32 },
+                    &[2, 2],
+                    bytes,
+                )
+                .unwrap();
+        }
+        let mut context = Context::new(None);
+        let loaded = Weight::load(
+            &mut context,
+            Projections {
+                from: &source,
+                names: ["gate", "up"],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            f8e4m3::to_buf(&loaded.weight.0),
+            f8e4m3::to_buf(&[left, right].concat())
+        );
+        let rounded_left = left_scales.map(|v| half::bf16::from_f32(v).to_f32());
+        let expected = [
+            layout::<In, Out>(&rounded_left),
+            layout::<In, Out>(&right_scales),
+        ]
+        .concat();
+        assert_eq!(loaded.weight_scale.0, expected);
+    }
+
     fn weight(rows: &[[u16; 8]]) -> Finite {
         let values = rows
             .as_flattened()
@@ -767,6 +881,22 @@ mod tests {
             let (codes, scales) = granularity.quantize(&zeros, 0.0);
             assert_eq!((f8e4m3::to_buf(&codes), scales), (vec![0; 8], vec![0.0; 2]));
         }
+    }
+
+    /// vLLM's fixed W8A16 path quantizes under the fused FP32 scale, then restores under its
+    /// BF16 value. The non-power-of-two scale distinguishes both stages.
+    #[test]
+    fn fixed_tensor_restoration_rounds_scales_after_quantizing_codes() {
+        let weight = Finite::new(vec![1.0, 0.3046875, 1.625, 0.0], 2).unwrap();
+        let (ordinary, scales) = Granularity::Tensor.quantize(&weight, 8.0);
+        assert_eq!(scales, [8.0 / 448.0; 2]);
+        let (fixed, scales) = Granularity::TensorBf16.quantize(&weight, 8.0);
+        assert_eq!(f8e4m3::to_buf(&fixed), f8e4m3::to_buf(&ordinary));
+        assert_eq!(
+            f8e4m3::to_buf(&fixed),
+            f8e4m3::to_buf(&[56.0, 18.0, 88.0, 0.0].map(f8e4m3::from_f32))
+        );
+        assert_eq!(scales, [0.017822265625; 2]);
     }
 
     /// A weight holding a value that is not finite has no scale.

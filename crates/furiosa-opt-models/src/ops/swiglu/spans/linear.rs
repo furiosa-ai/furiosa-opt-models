@@ -5,7 +5,7 @@
 use crate::Begin;
 use crate::Module;
 use crate::modules::lora;
-use crate::ops::linear::{Affine, Linear, Matrix};
+use crate::ops::linear::{Affine, Linear, Project};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
@@ -23,7 +23,7 @@ type Grouped<Rows, Width> = HbmTensor<bf16, Chip, m![Rows / 8, Width / 16, Rows 
 impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<Begin<()>, Env, &mut ()>
     for Linear<Hidden, GateUp<Intermediate>, Chip, T>
 where
-    T: Matrix<In = Hidden, Out = GateUp<Intermediate>>,
+    T: Project<In = Hidden, Out = GateUp<Intermediate>>,
 {
     type Output = ();
 
@@ -39,7 +39,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Hidden, Out = GateUp<Intermediate>>,
+    T: Project<In = Hidden, Out = GateUp<Intermediate>>,
 {
     type Output = ();
 
@@ -62,7 +62,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Hidden, Out = GateUp<Intermediate>>,
+    T: Project<In = Hidden, Out = GateUp<Intermediate>>,
 {
     type Output = Lines<Rows, GateUp<Intermediate>>;
 
@@ -181,7 +181,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = Lines<Rows, Intermediate>;
 
@@ -201,7 +201,7 @@ where
 impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<Begin<usize>, Env, &mut ()>
     for Linear<Intermediate, Hidden, Chip, T>
 where
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = ();
 
@@ -212,7 +212,7 @@ where
 impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<Begin<Begin<()>>, Env, &mut ()>
     for Linear<Intermediate, Hidden, Chip, T>
 where
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = ();
 
@@ -223,7 +223,7 @@ where
 impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<&mut (), Env, &mut ()>
     for Linear<Intermediate, Hidden, Chip, T>
 where
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = ();
 
@@ -239,7 +239,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = Lines<Rows, Intermediate>;
 
@@ -263,7 +263,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = Lines<Rows, Intermediate>;
 
@@ -287,7 +287,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = Lines<Rows, Intermediate>;
 
@@ -309,7 +309,7 @@ where
     Hidden: AxisName,
     Intermediate: AxisName,
     Rows: AxisName,
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
 {
     type Output = Lines<Rows, Intermediate>;
 
@@ -392,7 +392,7 @@ where
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    T: Matrix<In = Intermediate, Out = Hidden>,
+    T: Project<In = Intermediate, Out = Hidden>,
     Lines<Rows, Hidden>: Fill<Device, Live<(), Rows>, Rows = Owned<Hidden, Rows>>,
 {
     type Output = Owned<Hidden, Rows>;

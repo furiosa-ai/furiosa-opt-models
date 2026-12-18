@@ -4,6 +4,7 @@ pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
+pub(crate) use project::Project;
 pub use rows::panels::Blocked;
 pub(crate) use rows::{LiveProjection, Projection};
 
@@ -29,6 +30,7 @@ mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
 pub mod nvfp4;
+pub(crate) mod project;
 mod projection;
 mod quantize;
 pub(crate) mod rows;
@@ -130,6 +132,46 @@ impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize>
     for Linear<In, Out, Chips, BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>>
 where
     BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>: Load<Projections<'a, N>>,
+{
+    fn load(
+        context: &mut load::Context<'_>,
+        projections: Projections<'a, N>,
+    ) -> Result<Self, LoadError> {
+        Load::load(context, projections).map(|weight| Self::new(Weight::new(weight)))
+    }
+}
+
+/// A matrix built on host written into the held tensor's storage.
+impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize>
+    Load<Projections<'a, N>>
+    for Linear<
+        In,
+        Out,
+        Chips,
+        BlockScaled<
+            In,
+            Out,
+            f8e4m3,
+            f32,
+            crate::tensor::form::fp8::Scales<In, Out>,
+            crate::tensor::form::fp8::Block,
+            Chips,
+            W,
+            T,
+        >,
+    >
+where
+    BlockScaled<
+        In,
+        Out,
+        f8e4m3,
+        f32,
+        crate::tensor::form::fp8::Scales<In, Out>,
+        crate::tensor::form::fp8::Block,
+        Chips,
+        W,
+        T,
+    >: Load<Projections<'a, N>>,
 {
     fn load(
         context: &mut load::Context<'_>,

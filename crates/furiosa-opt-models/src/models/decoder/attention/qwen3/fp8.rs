@@ -267,7 +267,7 @@ mod tests {
         use furiosa_opt_std::prelude::Topology;
         let hub = (
             "furiosa-ai/Qwen3-8B-FP8",
-            "187ef89f2eecd7685df013bebd2fe46108aecd12",
+            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
         );
         let snapshot = crate::tests::snapshot(hub, &["*.json", "*.safetensors"]);
         let _lease = DEVICE.lock().await;
@@ -277,7 +277,7 @@ mod tests {
         source.load::<ForCausalLM>(&mut device).unwrap();
     }
 
-    /// `furiosa-ai/Qwen3-8B-FP8`'s config.json at revision 187ef89f2eecd7685df013bebd2fe46108aecd12.
+    /// `furiosa-ai/Qwen3-8B-FP8`'s config.json at revision 7219d1f03ad971c5bff7d3310c6b16a5882809f9.
     fn published() -> Value {
         json!({
             "architectures": ["Qwen3ForCausalLM"], "attention_bias": false, "attention_dropout": 0.0,

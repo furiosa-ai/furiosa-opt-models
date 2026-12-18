@@ -105,8 +105,8 @@ class Worker(BaseSpecWorker):
         grammar_barrier: Callable[[], None] | None = None,
         pp_proxy_tensors: PPProxyTensors | None = None,
     ) -> GenerationBatchResult:
-        # The synchronous schedule publishes no future tokens and runs no grammar or pipeline.
-        _ = on_publish, grammar_barrier, pp_proxy_tensors
+        # Publish committed lengths before the next batch; grammar and pipeline hooks are unused.
+        _ = grammar_barrier, pp_proxy_tensors
         speculative = self.speculative
         width = speculative.width
 
@@ -195,6 +195,8 @@ class Worker(BaseSpecWorker):
                 )
             case mode:
                 raise ValueError(f"speculative decoding schedules no {mode} step")
+        if on_publish is not None:
+            on_publish(new_seq_lens)
         result.accept_lens = torch.tensor([len(tokens) for tokens in committed])
         result.new_seq_lens = new_seq_lens
         result.next_draft_input = NgramVerifyInput(

@@ -569,13 +569,12 @@ impl Requirement {
 
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
-    use super::{Form, Memory, PhantomData, Projection, Requirement, fp8, linear};
+    use super::{Form, Hbm, Memory, PhantomData, Projection, Requirement, fp8, linear};
     use crate::models::config::Scheme;
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
     use crate::tensor;
     use crate::tensor::form::fp8::Block;
-    use crate::tensor::form::fp8::Cancelled;
     use crate::tensor::form::fp8::Scales;
     use crate::tensor::form::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
     use crate::tensor::parallel::Chip;
@@ -754,22 +753,27 @@ pub mod form {
                 X::Tensor<f32, Chips, Scales<In, Out>>,
             >;
 
-        /// Each run of heads spread over the slices, the values' with their heads' scales (the head
-        /// norms cancel the queries' and keys'); every leaf in HBM, whatever `X`.
+        /// Native checkpoint blocks retain their scales and 128-input activation groups.
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::Weights<Hidden, Heads, Head, Cancelled>, ()>;
+            query::matrix::BlockScaled<Hidden, Heads, Head>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<(query::fp8::Weights<Hidden, Heads, Head, Cancelled>, ()), ()>;
-        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
-            query::fp8::Weights<Hidden, Heads, Head, query::fp8::HeadScales<Heads, Head>>,
-            (),
-        >;
+            (Self::Query<Hidden, Heads, Head, X>, ());
+        type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
+            Self::Key<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::Stored<Hidden, Queries>;
-        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate>;
-        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::DownWeights<Hidden, Intermediate>;
+            output::matrix::BlockScaled<Queries, Hidden>;
+        type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Hidden,
+            swiglu::GateUp<Intermediate>,
+            Chip,
+            Projection<Self, Hidden, swiglu::GateUp<Intermediate>, bf16, Chip, Hbm>,
+        >;
+        type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = linear::Linear<
+            Intermediate,
+            Hidden,
+            Chip,
+            Projection<Self, Intermediate, Hidden, bf16, Chip, Hbm>,
+        >;
 
         const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Block);
 

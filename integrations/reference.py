@@ -151,6 +151,8 @@ class Reference:
                 )
                 cls.load_parameter(model, state, sources, name, key)
         model.load_state_dict(state, strict=True, assign=True)
+        if language.model_type == "qwen3":
+            cls.qwen3_norms(model)
         return model.eval()
 
     @staticmethod
@@ -264,6 +266,426 @@ class Reference:
 
         return Linear()
 
+    @staticmethod
+    def fp8_block_linear(
+        weight: torch.Tensor, weight_scale: torch.Tensor, bias: torch.Tensor | None
+    ) -> torch.nn.Module:
+        """Native 128-by-128 FP8 blocks, including their dynamic activation quantization."""
+        import torch
+        from typing_extensions import override
+
+        group = 128
+        outputs, inputs = weight.shape
+        assert weight_scale.shape == (outputs // group, inputs // group)
+        assert outputs % group == inputs % (2 * group) == 0
+
+        class Linear(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("weight", weight)
+                self.register_buffer("weight_scale", weight_scale.float())
+                self.register_buffer("bias", bias)
+
+            @override
+            def forward(self, value: torch.Tensor) -> torch.Tensor:
+                blocks = value.float().reshape(-1, inputs // group, group)
+                # The native block kernel retains each activation scale in FP32
+                # through input quantization and the scaled contraction.
+                scale = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-10) * (1.0 / 448.0)
+                codes = (blocks / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
+                weights = self.get_buffer("weight").float().reshape(outputs, inputs // group, group)
+                products = torch.einsum("mgk,ogk->mgo", codes, weights)
+                scales = self.get_buffer("weight_scale").repeat_interleave(group, 0).T
+                products = (products * scale) * scales
+                # The served kernel sums each input half before adding the two halves.
+                half = inputs // (2 * group)
+                result = products[:, :half].sum(1) + products[:, half:].sum(1)
+                stored_bias = getattr(self, "bias", None)
+                if stored_bias is not None and isinstance(stored_bias, torch.Tensor):
+                    result = result + stored_bias.float()
+                return result.to(value.dtype).reshape(*value.shape[:-1], outputs)
+
+        return Linear()
+
+    @staticmethod
+    def fp8_weight(weight: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
+        """Restore online E4M3 codes under FP32 maximum/448 scales and their reciprocals."""
+        import torch
+
+        limit = torch.tensor(torch.finfo(torch.float8_e4m3fn).max, dtype=torch.float32)
+        scale = maximum.float() / limit
+        inverse = torch.where(scale == 0, 0.0, 1.0 / scale)
+        codes = (weight.float() * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn)
+        return (codes.float() * scale).to(torch.bfloat16)
+
+    @staticmethod
+    def fp8_channel_linear(
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        *,
+        round_weight_scale_to_bf16: bool = False,
+    ) -> torch.nn.Module:
+        """Run token-dynamic W8A8 with one weight scale per output row."""
+        import torch
+        from typing_extensions import override
+
+        limit = torch.finfo(torch.float8_e4m3fn).max
+        wide_weight = weight.detach().float()
+        maximum = wide_weight.abs().amax(dim=1, keepdim=True)
+        weight_scale = maximum / limit
+        inverse = torch.where(weight_scale == 0, 0.0, 1.0 / weight_scale)
+        weight_codes = (wide_weight * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
+        if round_weight_scale_to_bf16:
+            weight_scale = weight_scale.to(torch.bfloat16).float()
+
+        class Linear(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("weight_codes", weight_codes)
+                self.register_buffer("weight_scale", weight_scale)
+                self.register_buffer("bias", None if bias is None else bias.detach())
+
+            @override
+            def forward(self, value: torch.Tensor) -> torch.Tensor:
+                wide = value.float()
+                input_scale = (wide.abs().amax(dim=-1, keepdim=True) / limit).clamp_min(
+                    1.0 / (448.0 * 512.0)
+                )
+                input_codes = (
+                    (wide / input_scale).clamp(-limit, limit).to(torch.float8_e4m3fn).float()
+                )
+                result = torch.nn.functional.linear(input_codes, self.get_buffer("weight_codes"))
+                result = result * input_scale * self.get_buffer("weight_scale").squeeze(-1)
+                stored_bias = self.get_buffer("bias")
+                if isinstance(stored_bias, torch.Tensor):
+                    result = result + stored_bias.float()
+                return result.to(value.dtype)
+
+        return Linear()
+
+    @classmethod
+    def qwen3_fp8_per_channel_w8a16(cls, model: PreTrainedModel) -> None:
+        """Restore row-scaled E4M3 weights to BF16 and keep Qwen3 activations BF16."""
+        import torch
+
+        limit = torch.tensor(torch.finfo(torch.float8_e4m3fn).max, dtype=torch.float32)
+        with torch.no_grad():
+            for layer in model.model.layers:
+                for name, module in list(layer.named_modules()):
+                    if not name or not isinstance(module, torch.nn.Linear):
+                        continue
+                    weight = module.weight.detach().float()
+                    maximum = weight.abs().amax(dim=1, keepdim=True)
+                    scale = maximum / limit
+                    inverse = torch.where(scale == 0, 0.0, 1.0 / scale)
+                    codes = (weight * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn)
+                    module.weight.copy_((codes.float() * scale).to(torch.bfloat16))
+
+    @classmethod
+    def qwen3_fp8_per_tensor_vllm(cls, model: PreTrainedModel) -> None:
+        """Restore vLLM batch-invariant, fused per-tensor FP8 weights to BF16."""
+        import torch
+        from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
+        from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+
+        groups = [*Qwen3ForCausalLM.packed_modules_mapping.values(), ["o_proj"], ["down_proj"]]
+        with torch.inference_mode():
+            for layer in model.model.layers:
+                modules = {
+                    name.rsplit(".", 1)[-1]: module for name, module in layer.named_modules()
+                }
+                for group in groups:
+                    parts = [modules[name] for name in group]
+                    maximum = torch.stack([weight_amax(part.weight) for part in parts]).max()
+                    for part in parts:
+                        part.weight.copy_(cls.fp8_online_vllm_weight(part.weight, maximum))
+
+    @staticmethod
+    def fp8_online_vllm_weight(weight: torch.Tensor, maximum: torch.Tensor) -> torch.Tensor:
+        """Restore online E4M3 codes with vLLM batch-invariant BF16 scale multiplication."""
+        import torch
+
+        limit = torch.tensor(torch.finfo(torch.float8_e4m3fn).max, dtype=torch.float32)
+        scale = maximum.float() / limit
+        inverse = torch.where(scale == 0, 0.0, 1.0 / scale)
+        codes = (weight.float() * inverse).clamp(-limit, limit).to(torch.float8_e4m3fn)
+        return codes.to(torch.bfloat16) * scale.to(torch.bfloat16)
+
+    @staticmethod
+    def rms_norm(weight: torch.Tensor, epsilon: float) -> torch.nn.Module:
+        """RMS normalization with FP32 statistics and gain, rounded once as vLLM's fused kernel."""
+        import torch
+        from typing_extensions import override
+
+        class RmsNorm(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("weight", weight)
+
+            @override
+            def forward(self, value: torch.Tensor) -> torch.Tensor:
+                wide = value.float()
+                inverse = torch.rsqrt(wide.square().mean(-1, keepdim=True) + epsilon)
+                return (wide * inverse * self.get_buffer("weight").float()).to(value.dtype)
+
+        return RmsNorm()
+
+    @staticmethod
+    def qwen3_rotary(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cosine: torch.Tensor,
+        sine: torch.Tensor,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """BF16 coefficients, FP32 products and addition, then one BF16 output round."""
+        cosine, sine = (
+            cosine.unsqueeze(unsqueeze_dim).float(),
+            sine.unsqueeze(unsqueeze_dim).float(),
+        )
+
+        def rotate(value: torch.Tensor) -> torch.Tensor:
+            wide = value.float()
+            first, second = wide.chunk(2, -1)
+            from torch import cat
+
+            return (wide * cosine + cat((-second, first), -1) * sine).to(value.dtype)
+
+        return rotate(query), rotate(key)
+
+    @staticmethod
+    def qwen3_position_coefficients(
+        frequencies: torch.Tensor,
+        positions: torch.Tensor,
+        amplitude: float,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The served host table: FP32 phases, FP64 trigonometry, FP32 then output rounding."""
+        import torch
+
+        phase = (positions.float()[..., None] * frequencies.float()).double()
+        phase = torch.cat((phase, phase), -1)
+        factor = torch.tensor(amplitude, dtype=torch.float32, device=phase.device).double()
+        cosine = (phase.cos() * factor).float().to(dtype)
+        sine = (phase.sin() * factor).float().to(dtype)
+        return cosine, sine
+
+    @classmethod
+    def qwen3_norms(cls, model: PreTrainedModel) -> None:
+        """Use the served Qwen3 norm and rotary rounding contracts on this model only."""
+        from types import FunctionType, MethodType
+
+        import torch
+        from transformers.models.qwen3.modeling_qwen3 import (
+            Qwen3Attention,
+            Qwen3RMSNorm,
+            Qwen3RotaryEmbedding,
+        )
+
+        for name, module in list(model.named_modules()):
+            if isinstance(module, Qwen3RMSNorm):
+                model.set_submodule(name, cls.rms_norm(module.weight, module.variance_epsilon))
+            elif isinstance(module, Qwen3Attention):
+                original = module.forward.__func__
+                # Bind a model-local forward. Changing Transformers' module globals would
+                # alter another reference evaluated concurrently in the same process.
+                namespace = dict(original.__globals__, apply_rotary_pos_emb=cls.qwen3_rotary)
+                forward = FunctionType(
+                    original.__code__,
+                    namespace,
+                    original.__name__,
+                    original.__defaults__,
+                    original.__closure__,
+                )
+                forward.__kwdefaults__ = original.__kwdefaults__
+                module.forward = MethodType(forward, module)
+            elif isinstance(module, Qwen3RotaryEmbedding) and module.rope_type == "default":
+                # PairFrequencies binds FP64 powers as FP32 frequencies. HF's FP32 power
+                # and reciprocal are a different rounding path even before rotation.
+                parameters = getattr(module.config, "rope_parameters", None)
+                theta = (
+                    parameters["rope_theta"]
+                    if isinstance(parameters, dict)
+                    else module.config.rope_theta
+                )
+                width = 2 * module.inv_freq.numel()
+                base = torch.tensor(theta, dtype=torch.float32, device=module.inv_freq.device)
+                exponents = (
+                    -2 * torch.arange(width // 2, dtype=torch.float64, device=base.device) / width
+                )
+                frequencies = base.double().pow(exponents).float()
+                # Keep frequency buffers in FP32, including when model.to(BF16) was used.
+                module.register_buffer("inv_freq", frequencies, persistent=False)
+                module.register_buffer("original_inv_freq", frequencies.clone(), persistent=False)
+
+                def coefficients(
+                    self: Qwen3RotaryEmbedding, x: torch.Tensor, position_ids: torch.Tensor
+                ) -> tuple[torch.Tensor, torch.Tensor]:
+                    return cls.qwen3_position_coefficients(
+                        self.inv_freq.to(x.device), position_ids, self.attention_scaling, x.dtype
+                    )
+
+                module.forward = MethodType(coefficients, module)
+
+    @staticmethod
+    def capture_logits(
+        label: str,
+        actual: torch.Tensor,
+        expected: torch.Tensor,
+        row_variation: torch.Tensor,
+        input_ids: Sequence[int],
+        generated_ids: Sequence[int] = (),
+        *,
+        logprobs: bool = False,
+    ) -> None:
+        """Optional CPU-tensor evidence; diagnostic I/O never replaces the test assertion."""
+        directory = os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
+        if not directory:
+            return
+
+        import sys
+
+        import numpy as np
+
+        try:
+            tensors = (actual, expected, row_variation)
+            if any(tensor.device.type != "cpu" for tensor in tensors):
+                print(
+                    "logit diagnostics skipped: only existing CPU tensors are captured",
+                    file=sys.stderr,
+                )
+                return
+            identity = {
+                "label": label,
+                "input_ids": list(input_ids),
+                "generated_ids": list(generated_ids),
+            }
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+            destination = Path(directory)
+            destination.mkdir(parents=True, exist_ok=True)
+            stem = f"{digest}-{os.getpid()}"
+            np.savez_compressed(
+                destination / f"{stem}.npz",
+                actual=actual.detach().float().numpy(),
+                expected=expected.detach().float().numpy(),
+                row_variation=row_variation.detach().float().numpy(),
+                input_ids=np.asarray(input_ids, dtype=np.int64),
+                generated_ids=np.asarray(generated_ids, dtype=np.int64),
+            )
+            metadata = identity | {
+                "actual_shape": list(actual.shape),
+                "expected_shape": list(expected.shape),
+                "actual_dtype": str(actual.dtype),
+                "expected_dtype": str(expected.dtype),
+                "actual_kind": "logprobs" if logprobs else "logits",
+                "expected_kind": "logits",
+                "row_variation": row_variation.detach().float().tolist(),
+                "threshold": 0.02,
+            }
+            (destination / f"{stem}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            print(f"logit diagnostics could not be saved: {error}", file=sys.stderr)
+
+    @staticmethod
+    def capture_key_values(
+        label: str,
+        role: str,
+        layers: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        input_ids: Sequence[int],
+        *,
+        prefill: int,
+    ) -> None:
+        """Save existing CPU K/V rows as [position, key/value, head, dimension]."""
+        directory = os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS")
+        if not directory or not layers:
+            return
+
+        import sys
+
+        import numpy as np
+
+        try:
+            arrays = {}
+            for index, (key, value) in enumerate(layers):
+                if key.device.type != "cpu" or value.device.type != "cpu":
+                    raise ValueError("only existing CPU K/V tensors are captured")
+                if key.shape != value.shape or key.ndim != 3 or key.shape[0] != len(input_ids):
+                    raise ValueError("K/V rows must match every recorded input position")
+                arrays[f"layer_{index:02d}"] = np.stack(
+                    (key.detach().float().numpy(), value.detach().float().numpy()), axis=1
+                )
+            identity = {
+                "label": label,
+                "role": role,
+                "input_ids": list(input_ids),
+                "prefill": prefill,
+            }
+            digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+            destination = Path(directory)
+            destination.mkdir(parents=True, exist_ok=True)
+            stem = f"kv-{digest}-{os.getpid()}"
+            np.savez_compressed(
+                destination / f"{stem}.npz",
+                input_ids=np.asarray(input_ids, dtype=np.int64),
+                **arrays,
+            )
+            metadata = identity | {
+                "layout": "position,keyvalue,head,dimension",
+                "dtype": "float32",
+                "layer_shapes": {name: list(array.shape) for name, array in arrays.items()},
+            }
+            (destination / f"{stem}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        except (OSError, RuntimeError, TypeError, ValueError) as error:
+            print(f"K/V diagnostics could not be saved: {error}", file=sys.stderr)
+
+    @staticmethod
+    def cached_logits(
+        reference: CausalReference,
+        input_ids: Sequence[int],
+        *,
+        prefill: int = 1,
+        diagnostic_label: str | None = None,
+    ) -> torch.Tensor:
+        """Score the complete prefill once, then each continuation token with its KV cache.
+
+        The first row scores the prefill's last token; prefill=1 scores every causal prefix.
+        """
+        import torch
+
+        if not input_ids:
+            raise ValueError("cached logits require at least one input token")
+        if not 1 <= prefill <= len(input_ids):
+            raise ValueError("prefill must select a nonempty input prefix")
+        rows: list[torch.Tensor] = []
+        state: object = None
+        calls = [list(input_ids[:prefill]), *([token] for token in input_ids[prefill:])]
+        with torch.inference_mode():
+            for tokens in calls:
+                step = reference(
+                    torch.tensor([tokens]),
+                    past_key_values=state,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                rows.append(step.logits[0, -1].float())
+                state = step.past_key_values
+        if diagnostic_label is not None and os.environ.get("FURIOSA_OPT_LOGIT_DIAGNOSTICS"):
+            import sys
+
+            try:
+                layers = [
+                    (layer.keys[0].transpose(0, 1), layer.values[0].transpose(0, 1))
+                    for layer in getattr(state, "layers", ())
+                    if isinstance(getattr(layer, "keys", None), torch.Tensor)
+                    and isinstance(getattr(layer, "values", None), torch.Tensor)
+                ]
+                Reference.capture_key_values(
+                    diagnostic_label, "expected", layers, input_ids, prefill=prefill
+                )
+            except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as error:
+                print(f"reference K/V diagnostics could not be saved: {error}", file=sys.stderr)
+        return torch.stack(rows)
+
     @classmethod
     def nvfp4_linear(
         cls,
@@ -345,7 +767,10 @@ class Reference:
             return
         value = read(key)
         if value.dtype == torch.float8_e4m3fn:
-            scale = read(f"{prefix}.weight_scale")
+            scale_name = f"{prefix}.weight_scale"
+            if scale_name not in sources:
+                scale_name = f"{prefix}.weight_scale_inv"
+            scale = read(scale_name)
             if prefix + ".input_scale" in sources:
                 input_scale = read(f"{prefix}.input_scale")
                 module = name.removesuffix(".weight")
@@ -355,6 +780,14 @@ class Reference:
                 state[name] = value
                 state[module + ".input_scale"] = input_scale
                 state[module + ".weight_scale"] = scale
+                return
+            if scale.dim() == 2 and tuple(count * 128 for count in scale.shape) == value.shape:
+                module = name.removesuffix(".weight")
+                bias = getattr(model.get_submodule(module), "bias", None)
+                assert bias is None or isinstance(bias, torch.Tensor)
+                model.set_submodule(module, cls.fp8_block_linear(value, scale, bias))
+                state[name] = value
+                state[module + ".weight_scale"] = scale.float()
                 return
             if scale.dim() == value.dim():
                 # Each scale covers an equal block of the weight's rows and columns.
@@ -395,20 +828,36 @@ class GreedyCache:
         revision: str | None,
         config_overrides: Mapping[str, object] | None,
         prompt_ids: Sequence[int],
+        *,
+        prefill_chunk_size: int | None = None,
     ) -> Path:
-        payload = json.dumps(
-            {
-                "version": self.VERSION,
-                "checkpoint": checkpoint,
-                "revision": revision,
-                "overrides": config_overrides,
-                "prompt": self.prefix_hash(prompt_ids, ()),
-                "code": self.code_hash(),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode()
+        identity = {
+            "version": self.VERSION,
+            "checkpoint": checkpoint,
+            "revision": revision,
+            "overrides": config_overrides,
+            "prompt": self.prefix_hash(prompt_ids, ()),
+            "code": self.code_hash(),
+        }
+        if prefill_chunk_size is not None:
+            identity["prefill_chunk_size"] = prefill_chunk_size
+        payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
         return self.root / f"{hashlib.sha256(payload).hexdigest()[:32]}.json"
+
+    @staticmethod
+    def cached_prefill(
+        reference: CausalReference, tokens: torch.Tensor, chunk_size: int
+    ) -> tuple[torch.Tensor, object]:
+        """Score the final prompt row with HF's ordinary causal cache in bounded chunks."""
+        assert chunk_size > 0 and tokens.shape[1] > 0
+        cache_state: object = None
+        last: torch.Tensor | None = None
+        for chunk in tokens.split(chunk_size, dim=1):
+            step = reference(chunk, past_key_values=cache_state, use_cache=True, logits_to_keep=1)
+            cache_state = step.past_key_values
+            last = step.logits[0, -1].float()
+        assert last is not None
+        return last, cache_state
 
     def read(self, path: Path) -> dict[str, CachedStep]:
         try:
@@ -513,10 +962,18 @@ class GreedyCache:
         config_overrides: Mapping[str, object] | None = None,
         min_ratio: float = 0.95,
         use_cache: bool = False,
+        prefill_chunk_size: int | None = None,
     ) -> None:
         """Verify greedy tokens against a CPU reference, reusing atomic on-disk ratio entries."""
         assert generated_ids, "expected at least one generated token"
-        path = self.entry_path(checkpoint, revision, config_overrides, prompt_ids)
+        assert prefill_chunk_size is None or (use_cache and prefill_chunk_size > 0)
+        path = self.entry_path(
+            checkpoint,
+            revision,
+            config_overrides,
+            prompt_ids,
+            prefill_chunk_size=prefill_chunk_size,
+        )
         prefix_hashes = [
             self.prefix_hash(prompt_ids, generated_ids[:i]) for i in range(len(generated_ids))
         ]
@@ -533,11 +990,19 @@ class GreedyCache:
             with torch.inference_mode():
                 for prefix_hash, token in zip(prefix_hashes, generated_ids, strict=True):
                     if use_cache:
-                        step = reference(
-                            tokens, past_key_values=cache_state, use_cache=True, logits_to_keep=1
-                        )
-                        expected = step.logits[0, -1].float()
-                        cache_state = step.past_key_values
+                        if cache_state is None and prefill_chunk_size is not None:
+                            expected, cache_state = self.cached_prefill(
+                                reference, tokens, prefill_chunk_size
+                            )
+                        else:
+                            step = reference(
+                                tokens,
+                                past_key_values=cache_state,
+                                use_cache=True,
+                                logits_to_keep=1,
+                            )
+                            expected = step.logits[0, -1].float()
+                            cache_state = step.past_key_values
                         next_tokens = torch.tensor([[token]])
                     else:
                         expected = reference(tokens).logits[0, -1].float()

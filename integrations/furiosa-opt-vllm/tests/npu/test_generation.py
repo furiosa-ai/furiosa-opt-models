@@ -16,6 +16,8 @@ TASK = "text"
 WITNESS = "Qwen/Qwen3-0.6B"
 BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
+QWEN3_8B_FP8 = "furiosa-ai/Qwen3-8B-FP8"
+QWEN3_8B_FP8_REVISION = INVENTORY.revisions[QWEN3_8B_FP8]
 
 
 def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
@@ -145,6 +147,66 @@ def test_next_token_matches_transformers(
             # BF16 rounding can tie the two highest scores; compare the chosen probability.
             assert (expected[token] - expected.max()).exp() >= 0.95
             tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+
+
+def test_block_fp8_logits_match_dequantized_transformers_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One partial-tile row returns the block-FP8 checkpoint's full numerical logits."""
+    import torch
+    from huggingface_hub import snapshot_download
+    from transformers import AutoConfig, AutoTokenizer
+    from vllm import SamplingParams
+
+    checkpoint = snapshot_download(QWEN3_8B_FP8, revision=QWEN3_8B_FP8_REVISION)
+    config = AutoConfig.from_pretrained(checkpoint)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+    reference = Reference.load(checkpoint, config)
+    # The oracle scores one-token cache steps; fixed loading keeps those rows independent
+    # of the prompt's larger prefill call.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with leased_llm(
+        checkpoint,
+        dtype="bfloat16",
+        generation_config="vllm",
+        max_model_len=256,
+        max_num_seqs=1,
+        max_num_batched_tokens=BUDGET,
+        max_logprobs=-1,
+    ) as llm:
+        prompt = tokenizer("The capital of France is", return_tensors="pt").input_ids
+        actual = llm.generate(
+            [{"prompt_token_ids": prompt[0].tolist()}],
+            SamplingParams(temperature=0, max_tokens=2, logprobs=-1),
+        )[0].outputs[0]
+        assert actual.token_ids
+        assert actual.logprobs is not None and len(actual.logprobs) == len(actual.token_ids)
+        rows = Reference.cached_logits(
+            reference,
+            [*prompt[0].tolist(), *actual.token_ids],
+            prefill=prompt.shape[1],
+            diagnostic_label=QWEN3_8B_FP8,
+        )
+        expected_rows = rows[:-1].softmax(-1)
+        measured_values: list[torch.Tensor] = []
+        for scores in actual.logprobs:
+            assert scores is not None
+            measured_values.append(
+                torch.tensor([scores[index].logprob for index in range(expected_rows.shape[1])])
+            )
+        measured_rows = torch.stack(measured_values)
+        row_variation = (measured_rows.exp() - expected_rows).abs().sum(-1) / 2
+        Reference.capture_logits(
+            QWEN3_8B_FP8,
+            measured_rows,
+            rows[:-1],
+            row_variation,
+            prompt[0].tolist(),
+            actual.token_ids,
+            logprobs=True,
+        )
+        for measured, expected in zip(measured_rows, expected_rows, strict=True):
+            assert (measured.exp() - expected).abs().sum() / 2 < 0.02
 
 
 @pytest.mark.feature("Prompt embeddings")
@@ -371,7 +433,7 @@ def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBa
 
     schema = {
         "type": "object",
-        "properties": {"city": {"type": "string", "maxLength": 16}},
+        "properties": {"city": {"type": "string", "enum": ["Rome"]}},
         "required": ["city"],
         "additionalProperties": False,
     }
@@ -392,7 +454,8 @@ def test_structured_json_and_regex(llm: "LLM", tokenizer: "PreTrainedTokenizerBa
             ),
         ],
     )
-    assert set(json.loads(shaped.outputs[0].text)) == {"city"}
+    city = json.loads(shaped.outputs[0].text)
+    assert city == {"city": "Rome"}
     assert re.fullmatch(pattern, matched.outputs[0].text)
 
 

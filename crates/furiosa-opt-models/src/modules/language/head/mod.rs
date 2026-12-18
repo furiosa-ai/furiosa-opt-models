@@ -1,6 +1,7 @@
 //! Heads that read a body's output: readouts, poolers, and retrieval, sparse and masked heads.
 
-pub use readout::Selected;
+pub(crate) use readout::ReadoutInto;
+pub use readout::{LogitsOutput, Selected};
 
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::embedding::{Embedding, Table};
@@ -20,26 +21,6 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 mod readout;
-
-/// Applies a head to borrowed body output and returns only the head output; the body and the head
-/// read under the names their family gives them.
-pub type Readout<Body, Head> = Then<Body, Head>;
-
-impl<Body, Head> Readout<Body, Head> {
-    /// The body whose output the head reads, so a family names it through its catalog binding.
-    pub type Body = Body;
-
-    /// The head that reads the body's output, so a family names it through its catalog binding.
-    pub type Head = Head;
-
-    pub const fn body(&self) -> &Body {
-        &self.0
-    }
-
-    pub const fn head(&self) -> &Head {
-        &self.1
-    }
-}
 
 /// Returns both body features and the head output computed from those features.
 #[derive(Clone, DeviceSend)]
@@ -152,6 +133,26 @@ pub struct RetrievalHead<Dense, Tokens, Sparse> {
     pub sparse: Sparse,
 }
 
+/// Applies a head to borrowed body output and returns only the head output; the body and the head
+/// read under the names their family gives them.
+pub type Readout<Body, Head> = Then<Body, Head>;
+
+impl<Body, Head> Readout<Body, Head> {
+    /// The body whose output the head reads, so a family names it through its catalog binding.
+    pub type Body = Body;
+
+    /// The head that reads the body's output, so a family names it through its catalog binding.
+    pub type Head = Head;
+
+    pub const fn body(&self) -> &Body {
+        &self.0
+    }
+
+    pub const fn head(&self) -> &Head {
+        &self.1
+    }
+}
+
 /// The state holds the dense head's slot, the token head's and the sparse head's.
 impl<
     's,
@@ -252,7 +253,7 @@ where
 #[derive(DeviceSend)]
 pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>> {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
-    /// the lowest finite score for the padded rows.
+    /// the lowest finite BF16 score for the padded rows.
     pub head: Head,
     /// The first maximum of each row's logits.
     pub argmax: Select,
@@ -278,6 +279,10 @@ pub(crate) type InDm<'a, H, V> = Greedy<
     Argmax<V, Chip, Columns<H, V, i32>>,
 >;
 
+/// A greedy head's projection with its bias columns in data memory, without argmax ranks.
+pub(crate) type InDmProjection<'a, H, V> =
+    Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>;
+
 /// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
 /// HBM tensors, or borrows of them in a borrowed tree.
 type Tree<H, V, W, B, I> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>;
@@ -290,13 +295,15 @@ where
 {
     /// This head with its bias and indices written in data memory.
     pub(crate) fn to_dm(&self, device: &mut Device) -> InDm<'_, H, V> {
+        Greedy::new(self.to_dm_projection(device), self.argmax.to_dm(device))
+    }
+
+    /// This head's projection and bias in data memory, without copying unused argmax ranks.
+    pub(crate) fn to_dm_projection(&self, device: &mut Device) -> InDmProjection<'_, H, V> {
         let columns = ToDm::<H>(PhantomData);
-        Greedy::new(
-            Affine::new(
-                self.head.weight.borrow(),
-                columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
-            ),
-            self.argmax.to_dm(device),
+        Affine::new(
+            self.head.weight.borrow(),
+            columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
         )
     }
 }
@@ -320,12 +327,18 @@ where
                 })
             });
             let weight = children.ask(weight)?;
-            // Zero for the `vocab_size` tokens, the lowest finite score for the padded rows: no
-            // subtraction of two biases turns into a NaN.
+            // Zero for checkpoint tokens, and the lowest finite BF16 score for padded rows. The
+            // latter remains finite when this head transports logits as BF16.
             let bias = cx.field("head", "", |cx| {
                 cx.field("bias", "bias", |cx| {
                     let tokens = Embedding::<V, H, Chip>::tokens(from, cx)?;
-                    let bias = (0..V::SIZE).map(|row| if row < tokens { 0.0 } else { f32::MIN });
+                    let bias = (0..V::SIZE).map(|row| {
+                        if row < tokens {
+                            0.0
+                        } else {
+                            lowest_padded_score()
+                        }
+                    });
                     let bias = HostTensor::from_vec(bias.collect::<Vec<_>>());
                     B::load(cx, bias)
                 })
@@ -650,6 +663,13 @@ mod tests {
     /// selection.
     const LIVE: usize = 151_936 - 256;
 
+    #[test]
+    fn padded_score_remains_finite_after_bf16_transport() {
+        let score = lowest_padded_score();
+        assert!(score.is_finite());
+        assert_eq!(bf16::from_f32(score).to_f32(), score);
+    }
+
     #[device(chip = 1)]
     fn selected<V: AxisName, R: AxisName>(
         device: &mut Device,
@@ -741,4 +761,10 @@ mod tests {
             assert_eq!(token as usize, case(row).1, "row {row}");
         }
     }
+}
+
+/// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
+/// entries.
+fn lowest_padded_score() -> f32 {
+    bf16::from_bits(0xff7f).to_f32()
 }

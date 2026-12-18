@@ -56,11 +56,18 @@ pub fn dtype<D: Scalar>() -> io::Result<Dtype> {
 }
 
 /// `range` of `buffer` as a tensor of its exact size: another owner of the same storage.
+#[expect(
+    clippy::redundant_closure,
+    reason = "the pinned NPU compiler cannot lower `io::Error::other` as a function item"
+)]
 pub fn alias<D: Scalar, Chips: M, E: M>(
     buffer: &Buffer,
     range: impl RangeBounds<usize>,
 ) -> io::Result<HbmTensor<D, Chips, E>> {
-    HbmTensor::try_from(buffer.alias(range).map_err(io::Error::other)?).map_err(io::Error::other)
+    let buffer = buffer
+        .alias(range)
+        .map_err(|error| io::Error::other(error))?;
+    HbmTensor::try_from(buffer).map_err(|error| io::Error::other(error))
 }
 
 /// Split storage into consecutive `bytes`-sized blocks; refuse a partial or unaligned block.

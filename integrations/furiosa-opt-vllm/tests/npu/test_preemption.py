@@ -167,6 +167,9 @@ def test_keeps_reset(
 ) -> None:
     """Prefix-cache reset resumes in-flight requests with tokens satisfying the top-five check."""
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
+    # Reset recomputes the prefix in a different call shape. Fixed tiling isolates discarded
+    # in-flight tokens and cache restoration from adaptive attention's call-dependent rounding.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     # A step holds every request's whole context, so the resumed requests recompute in one.
     with start(budget=CONTEXT * len(TOPICS)) as llm:
         expected = generate(llm, prompts)

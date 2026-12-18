@@ -87,7 +87,7 @@ impl Checkpoint {
     ) -> Result<Quantized<In, Out, C>, LoadError> {
         let granularity = self.quantization.expect("a load quantizes this checkpoint");
         let fused = match granularity {
-            Granularity::Tensor => self.fused(context)?,
+            Granularity::Tensor | Granularity::TensorBf16 => self.fused(context)?,
             Granularity::Channel => 0.0,
         };
         let (codes, scales) = granularity.quantize(&weight, fused);

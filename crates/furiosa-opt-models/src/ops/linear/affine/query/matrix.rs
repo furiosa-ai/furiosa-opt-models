@@ -9,7 +9,7 @@ use super::{Cluster, Output, PairLocal, Pairs, Queries, QueryLocal, QuerySpread,
 use crate::Begin;
 use crate::Module;
 use crate::modules::lora::{self, Term};
-use crate::ops::linear::{Affine, Matrix, fp8};
+use crate::ops::linear::{Affine, Project, fp8};
 use crate::tensor::form::Weight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory};
@@ -56,6 +56,20 @@ type Coded<
     T = HbmTensor<f32, Chip, m![{ Symbol<Width<Heads, Head>> }, 1 # 8]>,
 > = fp8::ChannelScaled<Hidden, Width<Heads, Head>, W, T>;
 
+/// Native checkpoint E4M3 codes and 128 x 128 block scales, without a second quantization.
+type Native<Hidden, Heads, Head> = crate::tensor::form::BlockScaled<
+    Hidden,
+    Width<Heads, Head>,
+    f8e4m3,
+    f32,
+    crate::tensor::form::fp8::Scales<Hidden, Width<Heads, Head>>,
+    crate::tensor::form::fp8::Block,
+>;
+
+/// A query, key or value projection that preserves native block FP8 through execution.
+pub type BlockScaled<Hidden, Heads, Head> =
+    Weight<m![Heads, Head, Hidden], Chip, Native<Hidden, Heads, Head>>;
+
 /// A period's live rows where the launch stored them, as the dense contraction reads them.
 #[must_use]
 pub struct Period<Hidden: AxisName, G: Group, All: AxisName> {
@@ -70,20 +84,15 @@ impl<Hidden: AxisName, P: AxisName, G: Group<Period = P>, All: AxisName> Period<
     fn lines<Heads: AxisName, Head: AxisName, Env: Copy, W>(
         &self,
         device: &mut Device,
-        env: Env,
+        _env: Env,
         weight: &W,
     ) -> Lines<P, Heads, Head>
     where
-        W: Matrix<In = Hidden, Out = Width<Heads, Head>>,
+        W: Project<In = Hidden, Out = Width<Heads, Head>>,
     {
         const { assert!(G::SIZE * Tile::SIZE == P::SIZE) };
         let mut lines = Lines::new();
-        Affine::new(weight, ()).forward(
-            &mut *device,
-            env,
-            &mut (),
-            (self.live, &self.rows, &mut lines),
-        );
+        weight.project(device, self.live, &self.rows, &mut lines);
         lines
     }
 
@@ -228,9 +237,50 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<()>, E
     }
 }
 
+/// Nor does the native block-scaled query projection: the contraction restores each period's weight
+/// slabs from their codes where they are stored.
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<Begin<()>>, Env, &mut ()>
+    for BlockScaled<Hidden, Heads, Head>
+{
+    type Output = Begin<Affine<Native<Hidden, Heads, Head>, ()>>;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<Begin<()>>) -> Self::Output {
+        Begin(Affine::new(self.held().clone(), ()))
+    }
+}
+
+/// Nor in the second step of its landing.
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env>
+    Module<Begin<Affine<Native<Hidden, Heads, Head>, ()>>, Env, &mut ()>
+    for BlockScaled<Hidden, Heads, Head>
+{
+    type Output = Affine<Native<Hidden, Heads, Head>, ()>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Env,
+        _: &mut (),
+        Begin(landed): Begin<Affine<Native<Hidden, Heads, Head>, ()>>,
+    ) -> Self::Output {
+        landed
+    }
+}
+
+/// Nor the native block-scaled key or value projection.
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<()>, Env, &mut ()>
+    for (BlockScaled<Hidden, Heads, Head>, ())
+{
+    type Output = Affine<(Native<Hidden, Heads, Head>, ()), ()>;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) -> Self::Output {
+        Affine::new((self.0.held().clone(), ()), ())
+    }
+}
+
 /// The value projection begins the input its siblings read: the launch's live rows `live`,
 /// before any span arrives; dense periods keep nothing between them.
-impl<Hidden: AxisName, All: AxisName, W: Matrix<In = Hidden>>
+impl<Hidden: AxisName, All: AxisName, W: Project<In = Hidden>>
     Module<Begin<()>, Live<(), All>, &mut ()> for Affine<(W, ()), ()>
 {
     type Output = Launch<Hidden, (), All>;
@@ -254,7 +304,7 @@ where
     P: AxisName,
     Hidden: AxisName,
     All: AxisName,
-    W: Matrix<In = Hidden>,
+    W: Project<In = Hidden>,
 {
     type Output = Period<Hidden, G, All>;
 
@@ -285,7 +335,7 @@ where
     G: Group<Period = P>,
     P: AxisName,
     All: AxisName,
-    W: Matrix<In = Hidden, Out = Width<Heads, Head>>,
+    W: Project<In = Hidden, Out = Width<Heads, Head>>,
     Env: Copy,
 {
     type Output = Queries<G, Heads, Head>;
@@ -314,7 +364,7 @@ where
     G: Group<Period = P>,
     P: AxisName,
     All: AxisName,
-    W: Matrix<In = Hidden, Out = Width<Heads, Head>>,
+    W: Project<In = Hidden, Out = Width<Heads, Head>>,
     Env: Copy,
 {
     type Output = Pairs<G, Heads, Head>;

@@ -84,9 +84,11 @@ def banana(tokenizer: PreTrainedTokenizerBase) -> int:
 
 @pytest.fixture(scope="module")
 def llm() -> Generator[LLM]:
-    """An engine under Model Runner V1 with the processor, which vLLM loads at startup."""
+    """A batch-invariant V1 engine isolates processor effects from adaptive load rounding."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+        # Untargeted requests must match their alone token IDs exactly in this isolation check.
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
         with leased_llm(
             CHECKPOINT,
             revision=INVENTORY.revisions[CHECKPOINT],

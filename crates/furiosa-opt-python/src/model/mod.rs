@@ -262,6 +262,41 @@ impl Decoder {
             adapters.unwrap_or_default(),
         )
     }
+
+    /// The vocabulary scores of every kept row, `[rows, vocabulary]`, using caller-owned
+    /// `weights`. Supported causal decoders
+    /// return BF16 scores, reported by `HbmTensor.dtype`; projection accumulates in FP32 and
+    /// rounds once to BF16. `to_host().numpy()` widens those stored values to their exact FP32
+    /// representation. Llama NVFP4 uses its normalized root output for the same score path.
+    /// Scores and classifier `Scores` output are distinct APIs.
+    /// Padded vocabulary columns, if present, follow the checkpoint's vocabulary.
+    ///
+    /// Raises:
+    ///     ValueError: A request or adapter is invalid, or lies on another device or model.
+    ///     NotImplementedError: The model has no causal vocabulary head.
+    ///     RuntimeError: The device refuses the call.
+    #[pyo3(signature = (weights, cache, requests, adapters=None))]
+    fn logits(
+        &self,
+        py: Python<'_>,
+        weights: &Weights,
+        cache: &Cache,
+        requests: Vec<PyRef<'_, Request>>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[decoder.Adapter | None] | None",
+            imports = ("collections.abc",)
+        ))]
+        adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
+    ) -> Result<HbmTensor, Error> {
+        decoder::logits(
+            py,
+            &self.inner,
+            weights,
+            cache,
+            requests,
+            adapters.unwrap_or_default(),
+        )
+    }
 }
 
 /// A stateless media encoder executable selected from a checkpoint's config: `load` for HBM

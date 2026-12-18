@@ -314,6 +314,7 @@ where
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::tensor::live::Live;
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;
 
@@ -322,12 +323,68 @@ pub(super) mod tests {
         Square = 768,
         Middle = 512,
         Keys = 256,
-        Wide = 1024
+        Wide = 1024,
+        LiveRows = 64
     ];
 
     /// Activation group exponents of `inputs`: a group's largest input is 448 times two to its
     /// exponent, so its scale is exactly that power of two.
     pub(in super::super) const EXPONENTS: [i32; 6] = [-1, 0, 1, 2, -2, 1];
+
+    type LiveWeight =
+        BlockScaled<Narrow, Keys, f8e4m3, f32, Scales<Narrow, Keys>, fp8::Block, Chip>;
+    type FlatInput = HbmTensor<bf16, Chip, m![LiveRows, Narrow]>;
+    type FlatOutput = HbmTensor<bf16, Chip, m![LiveRows, Keys]>;
+    type GroupedInput =
+        HbmTensor<bf16, Chip, m![LiveRows / 8, Narrow / 16, LiveRows % 8, Narrow % 16]>;
+    type GroupedOutput =
+        HbmTensor<bf16, Chip, m![LiveRows / 8, Keys / 16, LiveRows % 8, Keys % 16]>;
+
+    #[device(chip = 1)]
+    fn project_flat_rows(
+        device: &mut Device,
+        weight: &LiveWeight,
+        input: &FlatInput,
+        output: &mut FlatOutput,
+    ) {
+        crate::ops::linear::Project::project(
+            weight,
+            device,
+            Live::all().subrange(8, 41),
+            input,
+            output,
+        );
+        crate::ops::linear::Project::project(
+            weight,
+            device,
+            Live::all().subrange(8, 0),
+            input,
+            output,
+        );
+    }
+
+    #[device(chip = 1)]
+    fn project_grouped_rows(
+        device: &mut Device,
+        weight: &LiveWeight,
+        input: &GroupedInput,
+        output: &mut GroupedOutput,
+    ) {
+        crate::ops::linear::Project::project(
+            weight,
+            device,
+            Live::all().subrange(8, 41),
+            input,
+            output,
+        );
+        crate::ops::linear::Project::project(
+            weight,
+            device,
+            Live::all().subrange(8, 0),
+            input,
+            output,
+        );
+    }
 
     #[device(chip = 1)]
     fn projected<I: AxisName, O: AxisName>(
@@ -372,6 +429,127 @@ pub(super) mod tests {
                     .sum()
             })
             .collect()
+    }
+
+    async fn check_live_rows(grouped: bool) {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(project_flat_rows.topology());
+        let input: Vec<bf16> = (0..LiveRows::SIZE * Narrow::SIZE)
+            .map(|at| {
+                let (row, column) = (at / Narrow::SIZE, at % Narrow::SIZE);
+                let scale = 2.0f32.powi(EXPONENTS[column / GROUP]);
+                bf16::from_f32(if column % GROUP == 0 {
+                    448.0 * scale
+                } else {
+                    ((row * 17 + column * 7) % 65) as f32 * scale - 32.0 * scale
+                })
+            })
+            .collect();
+        let codes: Vec<_> = (0..Keys::SIZE * Narrow::SIZE)
+            .map(|at| {
+                f8e4m3::from_f32(f32::from(
+                    at % Narrow::SIZE == (at / Narrow::SIZE * 5 + 131) % Narrow::SIZE,
+                ))
+            })
+            .collect();
+        let grid: Vec<_> = (0..Keys::SIZE / GROUP * Narrow::SIZE / GROUP)
+            .map(|at| 2.0f32.powi((at * 7 % 9) as i32 - 4))
+            .collect();
+        let weight = LiveWeight::new(
+            HostTensor::<f8e4m3, m![Keys, Narrow]>::from_vec(codes.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            HostTensor::<f32, Scales<Narrow, Keys>>::from_vec(fp8::layout::<Narrow, Keys>(&grid))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            fp8::Block,
+        );
+        let canary = bf16::from_f32(-123.0);
+        let output = vec![canary; LiveRows::SIZE * Keys::SIZE];
+        let flatten_grouped = |values: &[bf16], width: usize| -> Vec<bf16> {
+            (0..LiveRows::SIZE * width)
+                .map(|at| {
+                    let (row, column) = (at / width, at % width);
+                    values
+                        [(row / 8 * (width / 16) + column / 16) * 128 + row % 8 * 16 + column % 16]
+                })
+                .collect()
+        };
+        let got = if grouped {
+            let grouped: Vec<_> = (0..input.len())
+                .map(|at| {
+                    let (group, lane) = (at / 128, at % 128);
+                    input[(group / (Narrow::SIZE / 16) * 8 + lane / 16) * Narrow::SIZE
+                        + group % (Narrow::SIZE / 16) * 16
+                        + lane % 16]
+                })
+                .collect();
+            let input = HostTensor::<bf16, m![LiveRows / 8, Narrow / 16, LiveRows % 8, Narrow % 16]>::from_vec(grouped)
+                .to_hbm(&mut device.pdma).await.unwrap();
+            let mut output =
+                HostTensor::<bf16, m![LiveRows / 8, Keys / 16, LiveRows % 8, Keys % 16]>::from_vec(
+                    output,
+                )
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            launch(
+                project_grouped_rows,
+                (&mut device, &weight, &input, &mut output),
+            )
+            .await
+            .unwrap();
+            let got = output
+                .to_host::<m![LiveRows / 8, Keys / 16, LiveRows % 8, Keys % 16]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            flatten_grouped(&got, Keys::SIZE)
+        } else {
+            let input = HostTensor::<bf16, m![LiveRows, Narrow]>::from_vec(input.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let mut output = HostTensor::<bf16, m![LiveRows, Keys]>::from_vec(output)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            launch(
+                project_flat_rows,
+                (&mut device, &weight, &input, &mut output),
+            )
+            .await
+            .unwrap();
+            output
+                .to_host::<m![LiveRows, Keys]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec()
+        };
+        for row in 0..41 {
+            let expected = reference(
+                &input[(row + 8) * Narrow::SIZE..][..Narrow::SIZE],
+                &codes,
+                &grid,
+            );
+            assert_eq!(
+                got[row * Keys::SIZE..][..Keys::SIZE],
+                expected.into_iter().map(bf16::from_f32).collect::<Vec<_>>()
+            );
+        }
+        assert!(got[41 * Keys::SIZE..].iter().all(|&value| value == canary));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_block_projection_reads_flat_live_rows_and_preserves_canary_tail() {
+        check_live_rows(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_block_projection_reads_grouped_live_rows_and_preserves_canary_tail() {
+        check_live_rows(true).await;
     }
 
     async fn run<I: AxisName, O: AxisName>(

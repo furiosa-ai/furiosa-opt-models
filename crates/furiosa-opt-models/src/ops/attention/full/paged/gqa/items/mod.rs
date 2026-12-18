@@ -226,7 +226,7 @@ where
             context,
             env,
             &mut (),
-            ((query, attended), wide, ((boundary, state), 1)),
+            ((query, &mut *attended), wide, ((boundary, state), 1)),
         );
     }
 }
@@ -618,6 +618,81 @@ pub(crate) mod tests {
                 vec![16385, 1, 20000, 1089, LONG, 17, 2, 16384],
             ])
             .collect()
+    }
+
+    /// Independent FP64 softmax selects the side of a BF16 output midpoint. Check both packed
+    /// and wide item reductions without deriving the expected value from rounded weights.
+    #[tokio::test(flavor = "current_thread")]
+    async fn matches_independent_softmax_at_a_bf16_midpoint() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(attend_items.topology());
+        let row_width = stride::<KvHeads, Single>();
+        let width = KeyValue::SIZE * KvHeads::SIZE * Head::SIZE;
+        let rows = (0..Block::SIZE * width)
+            .map(|at| {
+                let (token, kind, channel) = (at / width, at / (width / 2) % 2, at % Head::SIZE);
+                bf16::from_f32(match (token, kind, channel) {
+                    (0, _, _) => 0.0,
+                    (1, 0, 0) => 1.4140625,
+                    (1, 0, _) => 0.0,
+                    (1, 1, _) => 1.875,
+                    _ => f32::NAN,
+                })
+            })
+            .collect();
+        let mut pool = Pool::<KvHeads>::from_rows(&mut device, rows).await;
+        let mut values = vec![bf16::from_f32(0.0); Reach::SIZE * row_width];
+        for head in 0..KvHeads::SIZE {
+            values[head * Head::SIZE] = bf16::from_f32(8.0);
+        }
+        let queries: Queries<KvHeads, Single> =
+            HostTensor::<bf16, Layout<KvHeads, Single>>::from_vec(values)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let layers = count(1).to_hbm(&mut device.pdma).await.unwrap();
+        let score = 8.0f64 * 1.4140625 * f64::from(SCALE);
+        let expected = bf16::from_f32((1.875 / (1.0 + (-score).exp())) as f32);
+        assert_eq!(expected, bf16::from_f32(1.3671875));
+        for tiling in [Tiling::Adaptive, Tiling::Fixed] {
+            let plan = Plan::new::<KvHeads, Single, Head, Waves<WAVES>, Reach>(
+                &[[0, 1, 1, 0, 1]],
+                &[0; 16],
+                tiling,
+            );
+            let mut buffers = place(&mut device, plan.reads()).await;
+            let items: Items<KvHeads, Single, Head, Waves<WAVES>> =
+                Items::bind(|| Ok(buffers.next().unwrap())).unwrap();
+            let unwritten_rows = vec![bf16::from_f32(UNWRITTEN); Reach::SIZE * row_width];
+            let mut attended: Queries<KvHeads, Single> =
+                HostTensor::<bf16, Layout<KvHeads, Single>>::from_vec(unwritten_rows)
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+            launch(
+                attend_items,
+                (
+                    &mut device,
+                    &queries,
+                    &items,
+                    &layers,
+                    &mut pool,
+                    &mut attended,
+                ),
+            )
+            .await
+            .unwrap();
+            let output = attended
+                .to_host::<Layout<KvHeads, Single>>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            assert!(
+                output[..row_width].iter().all(|&value| value == expected),
+                "{tiling:?}: {:?}",
+                &output[..Head::SIZE]
+            );
+        }
     }
 
     /// Every case of `cases` whose rows' group tiles a launch holds, rows of `H` KV heads of `G`

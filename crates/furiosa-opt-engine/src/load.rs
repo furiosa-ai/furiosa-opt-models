@@ -18,7 +18,8 @@ use serde_json::Value;
 
 /// The quantization a load gives the projections of a checkpoint that stores them in BF16: E4M3
 /// codes, restored to BF16 before each contraction, under FP32 scales of the largest magnitude
-/// over 448, each value times its scale's reciprocal rounded to nearest even.
+/// over 448, each value times its scale's reciprocal rounded to nearest even. Batch-invariant
+/// per-tensor execution rounds the restoration scale to BF16 after quantizing the codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quantization {
     /// One scale per projection, shared by the projections of one input that vLLM fuses (a layer's
@@ -74,13 +75,16 @@ pub(crate) fn resolve_architecture(
     Implementation::listed(&names)
 }
 
-/// Visit `checkpoint`, quantized online when `quantization` requests it.
+/// Visit `checkpoint`, quantized online when `quantization` requests it. Batch-invariant
+/// per-tensor FP8 restores weights under BF16 scales, as vLLM's W8A16 fallback does.
 pub(crate) fn read_quantized<R>(
     checkpoint: &Checkpoint,
     quantization: Option<Quantization>,
+    batch_invariant: bool,
     visit: impl FnOnce(&Checkpoint) -> Result<R, LoadError>,
 ) -> Result<R, LoadError> {
     let granularity = match quantization {
+        Some(Quantization::Fp8PerTensor) if batch_invariant => Granularity::TensorBf16,
         Some(Quantization::Fp8PerTensor) => Granularity::Tensor,
         Some(Quantization::Fp8PerChannel) => Granularity::Channel,
         None => return visit(checkpoint),
@@ -299,5 +303,37 @@ mod tests {
             "int4".parse::<Quantization>(),
             Err(LoadError::InvalidData { name, .. }) if name == "int4"
         ));
+    }
+
+    /// Fixed online tensor FP8 changes restoration precision alone; other quantizations retain
+    /// their existing scale contracts.
+    #[test]
+    fn fixed_tensor_quantization_selects_bf16_restoration_scales() {
+        use furiosa_opt_models::tensor::form::fp8::Granularity;
+
+        for (quantization, fixed, expected) in [
+            (
+                Some(Quantization::Fp8PerTensor),
+                true,
+                Some(Granularity::TensorBf16),
+            ),
+            (
+                Some(Quantization::Fp8PerTensor),
+                false,
+                Some(Granularity::Tensor),
+            ),
+            (
+                Some(Quantization::Fp8PerChannel),
+                true,
+                Some(Granularity::Channel),
+            ),
+            (None, true, None),
+        ] {
+            super::read_quantized(&Default::default(), quantization, fixed, |source| {
+                assert_eq!(source.quantization(), expected);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }

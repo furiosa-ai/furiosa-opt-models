@@ -78,6 +78,43 @@ pub(super) fn forward(
     })
 }
 
+/// The vocabulary scores `model` keeps for `requests`, returned once the device accepts its calls.
+pub(super) fn logits(
+    py: Python<'_>,
+    model: &decoder::Decoder,
+    weights: &Weights,
+    cache: &Cache,
+    requests: Vec<PyRef<'_, Request>>,
+    adapters: Vec<Option<PyRef<'_, Adapter>>>,
+) -> Result<HbmTensor, Error> {
+    let context = &weights.context;
+    if !Arc::ptr_eq(&cache.context, context) {
+        return Err(PyValueError::new_err("the cache lies on another device").into());
+    }
+    let requests = (requests.iter())
+        .map(|request| request.on(context))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let adapters = (adapters.iter())
+        .map(|adapter| {
+            adapter
+                .as_ref()
+                .map(|adapter| adapter.on(context))
+                .transpose()
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let logits = py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(model.logits(device, &weights.inner, &cache.inner, &requests, &adapters))
+    })?;
+    Ok(HbmTensor {
+        buffer: logits.buffer,
+        shape: logits.shape,
+        dtype: logits.dtype,
+        context: context.clone(),
+    })
+}
+
 /// One sequence's `tokens` after the `cached` positions its blocks hold: row `i`, position
 /// `p = cached + i`, writes slot `p % block` of block `rows[0][p // block]` and attends `0..=p`.
 #[gen_stub_pyclass]

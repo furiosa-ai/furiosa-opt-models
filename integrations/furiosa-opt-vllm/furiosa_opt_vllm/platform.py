@@ -219,15 +219,9 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        # The engine's calls take token IDs and return each row's greedy token, not its scores.
-        from vllm.sampling_params import SamplingParams
-
-        from furiosa_opt_vllm.generation import greedy
-
-        if isinstance(params, SamplingParams) and not greedy(params):
-            raise Refused(
-                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
-            )
+        # The sequence runner reads vocabulary scores and sends them through vLLM's sampler when
+        # request controls need them; device argmax is only the fast path for unmodified greedy
+        # requests.
         if processed_inputs["type"] == "embeds":
             raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
 

@@ -59,7 +59,7 @@ def serving(request: pytest.FixtureRequest) -> list[str]:
 @pytest.mark.feature("Tool calling and reasoning outputs")
 @pytest.mark.feature("Sampling, logprobs and logit controls")
 def test_calls_tool(server: str, row: Row, choice: object) -> None:
-    """A required or named tool choice returns one call of the tool, with its required arguments."""
+    """Required choice calls an offered tool; named choice overrides the prompt's other tool."""
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
         ChatCompletionResponse,
@@ -68,8 +68,31 @@ def test_calls_tool(server: str, row: Row, choice: object) -> None:
     request = ChatCompletionRequest.model_validate(
         {
             "model": row["id"],
-            "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
-            "tools": [TOOL],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        "What is 6 times 7?"
+                        if isinstance(choice, dict)
+                        else "Tell me a short joke."
+                    ),
+                }
+            ],
+            "tools": [
+                TOOL,
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "calculator",
+                        "description": "Evaluate a math expression",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"expression": {"type": "string"}},
+                            "required": ["expression"],
+                        },
+                    },
+                },
+            ],
             "tool_choice": choice,
             "temperature": 0,
             "max_tokens": 64,
@@ -78,8 +101,11 @@ def test_calls_tool(server: str, row: Row, choice: object) -> None:
     )
     response = post(f"{server}/v1/chat/completions", request, ChatCompletionResponse)
     (call,) = response.choices[0].message.tool_calls
-    assert call.function.name == "weather"
-    assert "city" in json.loads(call.function.arguments)
+    if isinstance(choice, dict):
+        assert call.function.name == "weather"
+        assert "city" in json.loads(call.function.arguments)
+    else:
+        assert call.function.name in {"weather", "calculator"}
 
 
 @pytest.mark.parametrize("serving", [METRICS_FLAGS], ids=["metrics"], indirect=True, scope="module")

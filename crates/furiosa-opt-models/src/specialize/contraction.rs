@@ -752,6 +752,13 @@ const ROW_TILES: [RowTile; 22] = [
 /// The `(chunk, block, passes, routing)` of `(input, output)`: a listed shape's entry, else the
 /// widest legal replicated tiling of fewest passes, preferring parts of whole E2M1 scale blocks.
 pub(crate) const fn tiling(input: usize, output: usize) -> (usize, usize, usize, Routing) {
+    // Qwen3's 1024-wide K/V projection has cancellation rows only 1.79e-8 above a BF16
+    // midpoint. Two long input parts can round them to the other BF16 value. Keep each
+    // contraction to 32 inputs before reducing its FP32 partials; this is an accuracy choice,
+    // not a measured timing. The exact checkpoint row is covered by project::tests.
+    if input == 1024 && output == 1024 {
+        return (32, 128, 1, Replicated);
+    }
     let mut at = 0;
     while at < MEASURED.len() {
         let entry = &MEASURED[at];

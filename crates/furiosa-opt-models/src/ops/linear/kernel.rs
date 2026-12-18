@@ -196,11 +196,25 @@ pub(crate) struct Batch<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
 impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Batch<In, Out, Rows> {
     const NAME: Ident = Ident::new("Batch");
 
-    const SIZE: usize = contraction::batch(
-        Rows::SIZE,
-        <Chunked<In, Out> as M>::SIZE,
-        axis::Lanes::<Rows>::SIZE,
-    );
+    const SIZE: usize = {
+        let rows = contraction::batch(
+            Rows::SIZE,
+            <Chunked<In, Out> as M>::SIZE,
+            axis::Lanes::<Rows>::SIZE,
+        );
+        // K/V's compensated reduction holds at most two whole row packets, padded to
+        // eight lanes:128 outputs * 2 packets * 8 lanes * sizeof(f32) =8192 VRF bytes.
+        // More live rows run another batch; each row's 32 input partials stay unchanged.
+        if In::SIZE == 1024 && Out::SIZE == 1024 {
+            let lanes = axis::Lanes::<Rows>::SIZE;
+            let groups = Rows::SIZE / lanes;
+            // A batch is one or two whole lane groups and divides the row envelope.
+            let limit = lanes * if groups.is_multiple_of(2) { 2 } else { 1 };
+            if rows > limit { limit } else { rows }
+        } else {
+            rows
+        }
+    };
 }
 
 /// The rows of an HBM envelope one staging is written beside a resident weight slab.
@@ -733,9 +747,9 @@ where
     Out: AxisName,
     Rows: AxisName,
     Window: AxisName,
-    S: Stored<Rows = Rows>,
-    O: Stored<Rows = Window>,
-    W: Matrix<In = In, Out = Out>,
+    S: super::project::Rows<Rows = Rows, Width = In>,
+    O: super::project::Rows<Rows = Window, Width = Out>,
+    W: super::Project<In = In, Out = Out>,
 {
     type Output = ();
 
@@ -744,21 +758,7 @@ where
         device: &mut Device,
         (live, input, output): (Live<(), Rows>, &'i S, &'o mut O),
     ) {
-        let (first, bands) = live.groups::<Band<Rows>>();
-        for band in 0..bands {
-            let rows = live.subrange(band * BAND, BAND).rows();
-            let projected = self.forward(
-                &mut *device,
-                (
-                    Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
-                    input.band(first + band),
-                    |at| input.group(first + band, at),
-                ),
-            );
-            projected
-                .view()
-                .to_hbm_view(&mut device.tdma, output.band_mut(band));
-        }
+        self.weight.project(device, live, input, output);
     }
 }
 
@@ -947,7 +947,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         #[unroll]
         for at in 0..<m![Rows / ({ Symbol<B> })] as M>::SIZE {
             let lanes = rows.forward(&mut *device, (at, PhantomData::<B>));
-            epilogue.store(Self::sums(device, weight, &lanes), result, slab, at);
+            epilogue.project(device, weight, &lanes, result, slab, at);
         }
     }
 
@@ -993,6 +993,23 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
 /// result.
 trait Epilogue<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> {
     type Result;
+
+    fn project(
+        &self,
+        device: &mut Device,
+        weight: &Resident<In, Out, X>,
+        lanes: &Lanes<In, Out, Rows, B, X>,
+        result: &mut Self::Result,
+        slab: usize,
+        at: usize,
+    ) {
+        self.store(
+            Contraction::<In, Out>::sums(device, weight, lanes),
+            result,
+            slab,
+            at,
+        );
+    }
 
     /// Writes the sums of slab `slab` and batch `at`.
     fn store(
@@ -1070,6 +1087,115 @@ impl Rounded {
             .commit_trim::<Packet>()
     }
 
+    /// Reduce cancellation-sensitive K/V partials as a BF16 high part and FP32 residual.
+    /// The high sums carry fewer significand bits, so their cancellation does not discard
+    /// the residual that determines which side of a final BF16 midpoint the result occupies.
+    fn compensated<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M>(
+        device: &mut Device,
+        partial: &DmTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![Out % ({ Block<In, Out> }), { Count<Rows, B> }, { Layout<Rows>::Lanes } # 8],
+        >,
+        result: &mut Result<In, Out, Rows, X>,
+        slab: usize,
+        at: usize,
+    ) {
+        type Time<I, O, R, B> = m![O % ({ Block<I, O> }), { Count<R, B> }];
+        type Packet<R> = m![{ Layout<R>::Lanes } # 8];
+        let high: DmTensor<
+            bf16,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .main
+            .begin(partial.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .cast::<bf16, m![{ Layout<Rows>::Lanes } # 16]>()
+            .commit_trim::<Packet<Rows>>()
+            .commit();
+        let rounded: VrfTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .sub
+            .begin(high.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .to_vrf();
+        let low: DmTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .main
+            .begin(partial.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Time<In, Out, Rows, B> }, { Packet<Rows> } / 4], m![{ Packet<Rows> } % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &rounded)
+            .vector_widen_concat::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_final()
+            .commit_trim::<Packet<Rows>>()
+            .commit();
+        drop(rounded);
+        let total: VrfTensor<
+            f32,
+            X,
+            Cluster<In, Out>,
+            Reduced<In, Out>,
+            m![{ Time<In, Out, Rows, B> }, { Packet<Rows> }],
+        > = device
+            .main
+            .begin(high.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .fetch_cast::<f32>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Reduced<In, Out>, Time<In, Out, Rows, B>>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let sums = device.main.begin(low.view())
+            .fetch::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .collect::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Reduced<In, Out>, Time<In, Out, Rows, B>>(InterSliceReduceOpF32::Add)
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Time<In, Out, Rows, B> }, { Packet<Rows> } / 4], m![{ Packet<Rows> } % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &total)
+            .vector_widen_concat::<Time<In, Out, Rows, B>, Packet<Rows>>()
+            .vector_final();
+        Self::tail::<
+            _,
+            _,
+            _,
+            _,
+            m![{ Layout<Rows>::Lanes }],
+            m![Out % ({ Block<In, Out> }) / 4, { Count<Rows, B> }, { Layout<Rows>::Lanes }],
+            m![Out % 4],
+            _,
+            _,
+        >(
+            sums,
+            Contraction::<In, Out>::cells::<Rows, B, bf16, X, 4>(result.view_mut(), slab, at),
+        );
+    }
+
     /// The table's reduced sums rounded into the cells of slab `slab` and batch `at`, four outputs
     /// a packet.
     fn round<
@@ -1117,6 +1243,33 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, X: M> Epilogue<In
     for Rounded
 {
     type Result = Result<In, Out, Rows, X>;
+
+    fn project(
+        &self,
+        device: &mut Device,
+        weight: &Resident<In, Out, X>,
+        lanes: &Lanes<In, Out, Rows, B, X>,
+        result: &mut Self::Result,
+        slab: usize,
+        at: usize,
+    ) {
+        if const { In::SIZE == 1024 && Out::SIZE == 1024 } {
+            let partial = Contraction::<In, Out>::sums(device, weight, lanes)
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
+                .commit();
+            Self::compensated::<In, Out, Rows, B, X>(device, &partial, result, slab, at);
+        } else {
+            self.store(
+                Contraction::<In, Out>::sums(device, weight, lanes),
+                result,
+                slab,
+                at,
+            );
+        }
+    }
 
     fn store(
         &self,
@@ -1432,6 +1585,37 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
     }
 }
 
+/// The existing matrix contraction, retained for dense and row-scaled projection forms.
+pub(crate) fn project_matrix<W, R, Window, S, O>(
+    affine: &Affine<W, ()>,
+    device: &mut Device,
+    live: Live<(), R>,
+    input: &S,
+    output: &mut O,
+) where
+    W: Matrix,
+    R: AxisName,
+    Window: AxisName,
+    S: Stored<Rows = R>,
+    O: Stored<Rows = Window>,
+{
+    let (first, bands) = live.groups::<Band<R>>();
+    for band in 0..bands {
+        let rows = live.subrange(band * BAND, BAND).rows();
+        let projected = affine.forward(
+            &mut *device,
+            (
+                Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
+                input.band(first + band),
+                |at| input.group(first + band, at),
+            ),
+        );
+        projected
+            .view()
+            .to_hbm_view(&mut device.tdma, output.band_mut(band));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1446,6 +1630,36 @@ mod tests {
     type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
     type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
     type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
+
+    /// The actual partial-panel schema fits the hardware VRF without padding extra rows.
+    #[test]
+    fn compensated_batches_preserve_row_groups_and_fit_vrf() {
+        axes![PrimeRows = 17, OddPackets = 24, WholePackets = 64];
+
+        fn check<R: AxisName>() {
+            type Footprint<R> = m![
+                Narrow % ({ Block<Narrow, Narrow> }),
+                { Count<R, Batch<Narrow, Narrow, R>> },
+                { Layout<R>::Lanes } # 8
+            ];
+            let batch = Batch::<Narrow, Narrow, R>::SIZE;
+            let lanes = axis::Lanes::<R>::SIZE;
+            assert!(
+                R::SIZE.is_multiple_of(batch),
+                "row envelope must contain whole batches"
+            );
+            assert!(
+                batch.is_multiple_of(lanes),
+                "every batch must contain whole row packets"
+            );
+            let bytes = <Footprint<R> as M>::SIZE * core::mem::size_of::<f32>();
+            assert!(bytes <= 8192, "partial-panel VRF is {bytes} bytes");
+        }
+
+        check::<PrimeRows>();
+        check::<OddPackets>();
+        check::<WholePackets>();
+    }
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.
     #[device(chip = 1)]

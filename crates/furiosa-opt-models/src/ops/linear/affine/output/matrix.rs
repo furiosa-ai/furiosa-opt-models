@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::modules::lora;
-use crate::ops::linear::{Matrix, fp8};
+use crate::ops::linear::{Project, fp8};
 use crate::tensor::form::Weight;
 use crate::tensor::live::Fill;
 use crate::tensor::memory::{Hbm, Memory};
@@ -32,12 +32,12 @@ impl<W> Affine<W, ()> {
     fn span<QWidth, Hidden, Capacity, Reach, KvHeads, Groups, Head, Env: Copy>(
         &self,
         device: &mut Device,
-        env: Env,
+        _env: Env,
         attended: &Attended<Reach, KvHeads, Groups, Head>,
         tile: Live<(), Capacity>,
     ) -> Owned<Hidden, Span>
     where
-        W: Matrix<In = QWidth, Out = Hidden>,
+        W: Project<In = QWidth, Out = Hidden>,
         QWidth: AxisName,
         Hidden: AxisName,
         Capacity: AxisName,
@@ -51,10 +51,24 @@ impl<W> Affine<W, ()> {
         let attended: HbmTensor<bf16, Chip, m![Reach, QWidth]> = unsafe { attended.view().alias() };
         let live = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
         let mut lines = HbmTensor::<bf16, Chip, m![Span, Hidden]>::new();
-        self.forward(&mut *device, env, &mut (), (live, &attended, &mut lines));
+        self.weight.project(device, live, &attended, &mut lines);
         lines.fill(device, Live::all().subrange(0, tile.rows()))
     }
 }
+
+/// A native block FP8 output projection: checkpoint codes and block scales retained in HBM.
+pub type BlockScaled<QWidth, Hidden> = Weight<
+    m![Hidden, QWidth],
+    Chip,
+    crate::tensor::form::BlockScaled<
+        QWidth,
+        Hidden,
+        f8e4m3,
+        f32,
+        crate::tensor::form::fp8::Scales<QWidth, Hidden>,
+        crate::tensor::form::fp8::Block,
+    >,
+>;
 
 /// The dense projection lands nothing before the attended rows arrive: the contraction reads each
 /// span's weight slabs from HBM, so no live layer holds BF16 weights in DM.
@@ -340,5 +354,103 @@ where
     ) -> Self::Output {
         let tile = attended.with(());
         Affine::new(self.held(), ()).span(device, env, attended.into_value(), tile)
+    }
+}
+
+/// The native block-scaled projection takes the dense projection's steps over its codes: it lands
+/// nothing before the attended rows arrive...
+impl<Hidden: AxisName, QWidth: AxisName, Env> Module<Begin<()>, Env, &mut ()>
+    for BlockScaled<QWidth, Hidden>
+{
+    type Output = ();
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) {}
+}
+
+/// ...nor while an attention's last history is in flight...
+impl<Hidden: AxisName, QWidth: AxisName, Env> Module<&mut (), Env, &mut ()>
+    for BlockScaled<QWidth, Hidden>
+{
+    type Output = ();
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &mut ()) {}
+}
+
+/// ...gives a begun tile back for its second step and after it for its last...
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env>
+    Module<Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>, Env, &mut ()>
+    for BlockScaled<QWidth, Hidden>
+where
+    Hidden: AxisName,
+    QWidth: AxisName,
+    Capacity: AxisName,
+    Reach: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+{
+    type Output = Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Env,
+        _: &mut (),
+        Begin(tile): Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>,
+    ) -> Self::Output {
+        tile
+    }
+}
+
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env>
+    Module<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>, Env, &mut ()>
+    for BlockScaled<QWidth, Hidden>
+where
+    Hidden: AxisName,
+    QWidth: AxisName,
+    Capacity: AxisName,
+    Reach: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+{
+    type Output = Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Env,
+        _: &mut (),
+        Begin(tile): Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>,
+    ) -> Self::Output {
+        tile
+    }
+}
+
+/// ...and projects the tile's live attended rows in the last, restoring each weight slab from its
+/// codes.
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env: Copy>
+    Module<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>, Env, &mut ()>
+    for BlockScaled<QWidth, Hidden>
+where
+    Hidden: AxisName,
+    QWidth: AxisName,
+    Capacity: AxisName,
+    Reach: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+{
+    type Output = Owned<Hidden, Span>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        ((), attended): Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+    ) -> Self::Output {
+        let tile = attended.with(());
+        Affine::new(self.held().clone(), ()).span(device, env, attended.into_value(), tile)
     }
 }

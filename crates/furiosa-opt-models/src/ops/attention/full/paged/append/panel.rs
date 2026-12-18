@@ -281,9 +281,50 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, Q: M>
     }
 }
 
+/// The causal block keeps its normalizer in FP32 before its exponents round for the BF16 value
+/// contraction. Otherwise rounding every exponent also changes the denominator.
+impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, Q: M>
+    Op<(
+        DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
+        &mut state::Running<KvHeads, Groups, T>,
+        usize,
+    )> for Total<K>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        (exponent, total, t): (
+            DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
+            &mut state::Running<KvHeads, Groups, T>,
+            usize,
+        ),
+    ) {
+        context
+            .main
+            .begin(exponent)
+            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
+            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Rows % 8, { Symbol<K> } / 4], m![{ Symbol<K> } % 4]>()
+            .vector_intra_slice_reduce::<K, m![Rows % 8], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, 1e-30f32)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit_view(
+                total
+                    .view_mut()
+                    .tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>>(t),
+            );
+    }
+}
+
 /// Unnormalized causal softmax of tile `t` over its first `K` (`KEYS`) unmasked F32 scores:
-/// `exp(score − max)` into `exponent`, the total into `total`, the lse into `lse`, later keys
-/// unwritten.
+/// `exp(score − max)` into BF16 `exponent`, its FP32 total into `total`, the lse into `lse`, later
+/// keys unwritten.
 pub(crate) struct CausalSoftmax<K, const KEYS: usize>(pub(crate) PhantomData<K>);
 
 impl<K: AxisName, const KEYS: usize> CausalSoftmax<K, KEYS> {
@@ -446,7 +487,13 @@ impl<
             .vector_widen_pad::<m![1 # 8]>()
             .vector_final()
             .to_vrf(&mut context.sub);
-        context
+        let wide: DmTensor<
+            f32,
+            Chip,
+            Cluster<KvHeads>,
+            Slice<KvHeads, Groups>,
+            m![Rows % 8, { Symbol<K> }],
+        > = context
             .main
             .begin(Self::prefix(scores, t))
             .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
@@ -465,6 +512,18 @@ impl<
             .vector_fp_unary(FpUnaryOp::Exp)
             .vector_widen_concat::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
             .vector_final()
+            .commit_trim::<m![{ Symbol<K> } % 8]>()
+            .commit();
+        Op::forward(
+            &Total::<K>(PhantomData),
+            &mut *context,
+            (wide.view(), &mut *total, t),
+        );
+        context
+            .main
+            .begin(wide.view())
+            .fetch::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
+            .collect::<m![Rows % 8, { Symbol<K> } / 8], m![{ Symbol<K> } % 8]>()
             .cast::<bf16, m![{ Symbol<K> } % 8 # 16]>()
             .commit_trim::<m![{ Symbol<K> } % 8]>()
             .commit_view(unsafe {
@@ -475,11 +534,6 @@ impl<
                 .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
                     m![{ TileSlot<T> }, Rows % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
             });
-        Op::forward(
-            &Total::<K>(PhantomData),
-            &mut *context,
-            (Self::prefix(exponent.view(), t), &mut *total, t),
-        );
         Op::forward(
             &Lse,
             context,
