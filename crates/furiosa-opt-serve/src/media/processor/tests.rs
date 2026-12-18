@@ -77,6 +77,19 @@ impl Published {
                 fs::write(path, bytes).unwrap();
             }
         }
+        if self.repository == gemma4::GEMMA4_REPOSITORY {
+            // This CPU contract exercises Gemma4 preprocessing, not decoder media execution.
+            // Load its real processor geometry and model identity from the pinned revision.
+            for file in ["config.json", "processor_config.json"] {
+                let path = directory.join(file);
+                if !path.exists() {
+                    let bytes = self.get(file).unwrap_or_else(|| {
+                        panic!("pinned Gemma4 checkpoint is missing required metadata {file}")
+                    });
+                    fs::write(path, bytes).unwrap();
+                }
+            }
+        }
         directory
     }
 
