@@ -1,14 +1,10 @@
 //! Native W8A8 scores and continuation through the engine's checkpoint and request boundaries.
-use furiosa_opt_engine::decoder::{
-    self, Cache, HbmTensor, Instance, Keep, LogitsPlace, Model, Request, Root, Rows,
-};
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Tiling};
+use furiosa_opt_engine::decoder::{self, Cache, HbmTensor, Keep, LogitsPlace, Request, Root, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
-use furiosa_opt_models::models::decoder::attention::{self, Geometry, llama::fp8, qwen3};
-use furiosa_opt_models::models::decoder::{form, launch};
+use furiosa_opt_models::models::decoder::attention::{Geometry, llama::fp8};
 use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
-use std::marker::PhantomData;
 use std::process::{Command, Stdio};
 
 const REPO: &str = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic";
@@ -295,120 +291,4 @@ fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
                 assert_eq!(generated, expected);
             }
         });
-}
-
-/// Test-only reconstruction of the first divergent row's unrounded vocabulary scores. The base
-/// model is the same native W8A8 body, with the same adaptive 27+1+1+1 execution as the token
-/// test; its BF16 hidden row is projected on the CPU with the checkpoint's BF16 head rows. This
-/// bounds head transport/argmax as a cause, but CPU addition order is not the NPU contraction.
-#[test]
-#[ignore = "diagnostic: loads the pinned 8B checkpoint and opens an NPU"]
-fn diagnoses_first_divergent_llama_fp8_head_scores() {
-    // The channel-token form has no adapter protocol of its own. Reborrow the already-loaded
-    // TokenScaled body under ChannelScaled's no-adapter root marker; that marker changes neither
-    // the body's stored projection types nor its runtime calculations.
-    type Base = launch::Over<
-        fp8::Size,
-        qwen3::CatalogBody<fp8::Size, form::TokenScaled, bf16, Hbm>,
-        form::ChannelScaled,
-    >;
-    let checkpoint = checkpoint();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let causal = checkpoint.load::<ForCausalLM>(&mut device).unwrap();
-    let source = causal.model;
-    let base: Base = attention::Model {
-        size: source.size,
-        form: PhantomData,
-        body: source.body,
-        rotary_emb: source.rotary_emb,
-    };
-    let body = Instance::new(base, Tiling::Adaptive);
-    let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
-    let blocks: Vec<u32> = (0..count as u32).rev().collect();
-    let cache = Cache::new(
-        &device,
-        &<Base as Model>::limits(Tiling::Adaptive).cache,
-        count,
-    )
-    .unwrap();
-    let hidden = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut cached = 0;
-            let mut hidden = Vec::new();
-            for ids in [PROMPT.to_vec(), vec![720], vec![12465], vec![425]] {
-                let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-                let tokens = HostBufferSlice::from(&bytes[..])
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                let request = Request {
-                    rows: vec![blocks.clone()],
-                    cached,
-                    tokens: Rows::new(&tokens, 0..ids.len()).unwrap(),
-                    keep: Keep::Last,
-                    adapter: None,
-                    positions: None,
-                    mask: None,
-                    overrides: Vec::new(),
-                };
-                let output: HbmTensor = body
-                    .forward(&mut device, (), &cache, &[request][..])
-                    .await
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
-                if cached == PROMPT.len() + 2 {
-                    assert_eq!(output.shape, [1, 4096]);
-                    assert_eq!(output.dtype, Dtype::BF16);
-                    let mut bytes = vec![0; output.buffer.size()];
-                    output
-                        .buffer
-                        .to_host(&mut device.pdma)
-                        .output(&mut bytes[..])
-                        .await
-                        .unwrap();
-                    hidden = bytes
-                        .chunks_exact(2)
-                        .map(|word| {
-                            bf16::from_bits(u16::from_le_bytes(word.try_into().unwrap())).to_f32()
-                        })
-                        .collect();
-                }
-                cached += ids.len();
-            }
-            hidden
-        });
-    assert_eq!(hidden.len(), 4096);
-    let head = checkpoint.get("lm_head.weight").unwrap();
-    assert_eq!(head.dtype(), Dtype::BF16);
-    assert_eq!(head.shape(), [128256, 4096]);
-    let score = |token: usize| {
-        let row = &head.data()[token * 4096 * 2..(token + 1) * 4096 * 2];
-        let (mut wide, mut native) = (0.0f64, 0.0f32);
-        for (&feature, coefficient) in hidden.iter().zip(row.chunks_exact(2)) {
-            let weight =
-                bf16::from_bits(u16::from_le_bytes(coefficient.try_into().unwrap())).to_f32();
-            wide += f64::from(feature) * f64::from(weight);
-            native += feature * weight;
-        }
-        (wide, native, bf16::from_f32(wide as f32).to_f32())
-    };
-    let (s25, s220, s16) = (score(25), score(220), score(16));
-    let candidate_top = [(25, s25.0), (220, s220.0), (16, s16.0)]
-        .into_iter()
-        .max_by(|left, right| left.1.total_cmp(&right.1))
-        .unwrap()
-        .0;
-    let bins_match_saved = [s25.2, s220.2, s16.2] == [16.75, 16.75, 15.3125];
-    eprintln!(
-        "llama31 FP8 step3 CPU-reconstructed head scores from BF16 body: \
-         id25={s25:?}, id220={s220:?}, id16={s16:?}, \
-         candidate_top={candidate_top}, f64_gap[220-25]={}, \
-         saved_bf16=[16.75,16.75,15.3125], bins_match_saved={bins_match_saved}",
-        s220.0 - s25.0
-    );
-    assert!([s25, s220, s16].iter().all(|score| score.0.is_finite()));
 }
