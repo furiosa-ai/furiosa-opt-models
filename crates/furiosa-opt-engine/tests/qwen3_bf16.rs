@@ -693,10 +693,7 @@ fn qwen3_8b_bf16_logits_match_the_answer_key() {
     runtime().block_on(logits_match_qwen3_8b_answer_key(
         &instance,
         &mut device,
-        Some((
-            &QWEN3_8B_BF16_LOGIT_PROBES,
-            QWEN3_8B_BF16_LOGIT_TOLERANCE,
-        )),
+        Some((&QWEN3_8B_BF16_LOGIT_PROBES, QWEN3_8B_BF16_LOGIT_TOLERANCE)),
     ));
 }
 
