@@ -371,7 +371,8 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
         scope: &str,
         quantization: Option<Quantization>,
     ) -> Result<Weights, LoadError> {
-        load::read_quantized(checkpoint, quantization, |source| {
+        let fixed = self.tiling == Tiling::Fixed;
+        load::read_quantized(checkpoint, quantization, fixed, |source| {
             let mut context = Context::new(device);
             let tree = context.field("", scope, |cx| D::load(cx, source))?;
             Ok(Weights::new(tree))
@@ -514,7 +515,8 @@ impl Decoder {
     /// Select and validate a decoder implementation from `checkpoint`'s config and `options`,
     /// reading no weights and requiring no device.
     pub fn new(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
-        load::read_quantized(checkpoint, options.quantization, |checkpoint| {
+        let fixed = options.tiling == Tiling::Fixed;
+        load::read_quantized(checkpoint, options.quantization, fixed, |checkpoint| {
             let (architecture, implementations) =
                 load::resolve_architecture(checkpoint, options.architecture)?;
             let (implementation, scope) =

@@ -183,6 +183,9 @@ const SPELLINGS: [&str; 2] = ["weight_scale", "weight_scale_inv"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Granularity {
     Tensor,
+    /// Tensor quantization with a BF16 restoration scale, as vLLM's batch-invariant fallback.
+    /// Codes still quantize under the original FP32 scale.
+    TensorBf16,
     Channel,
 }
 
@@ -219,12 +222,15 @@ impl Granularity {
     /// part's scale is its largest magnitude over 448, a tensor's part also covering `fused`, the
     /// largest magnitude of the weights fused with it. A code is its value times the reciprocal of
     /// its scale, saturated, to nearest even; a part of zeros has scale zero and zero codes.
+    /// `TensorBf16` rounds the returned scale to BF16 after generating the same tensor codes.
     pub(crate) fn quantize(self, weight: &Finite, fused: f32) -> (Vec<f8e4m3>, Vec<f32>) {
         // The largest finite E4M3 value: the conversion saturates there.
         let largest = f32::from(f8e4m3::from_f32(f32::MAX));
         let rows = weight.values.chunks_exact(weight.inputs);
-        let scales: Vec<f32> = match self {
-            Self::Tensor => vec![weight.largest().max(fused) / largest; rows.len()],
+        let mut scales: Vec<f32> = match self {
+            Self::Tensor | Self::TensorBf16 => {
+                vec![weight.largest().max(fused) / largest; rows.len()]
+            }
             Self::Channel => (rows.clone())
                 .map(|row| Finite::magnitude(row) / largest)
                 .collect(),
@@ -238,6 +244,13 @@ impl Granularity {
                 })
             })
             .collect();
+        // vLLM quantizes with FP32 scales, then casts the scale to BF16 when restoring its
+        // weights in batch-invariant mode. Rounding before code generation changes the codes.
+        if self == Self::TensorBf16 {
+            for scale in &mut scales {
+                *scale = bf16::from_f32(*scale).to_f32();
+            }
+        }
         (codes, scales)
     }
 }
@@ -868,6 +881,22 @@ mod tests {
             let (codes, scales) = granularity.quantize(&zeros, 0.0);
             assert_eq!((f8e4m3::to_buf(&codes), scales), (vec![0; 8], vec![0.0; 2]));
         }
+    }
+
+    /// vLLM's fixed W8A16 path quantizes under the fused FP32 scale, then restores under its
+    /// BF16 value. The non-power-of-two scale distinguishes both stages.
+    #[test]
+    fn fixed_tensor_restoration_rounds_scales_after_quantizing_codes() {
+        let weight = Finite::new(vec![1.0, 0.3046875, 1.625, 0.0], 2).unwrap();
+        let (ordinary, scales) = Granularity::Tensor.quantize(&weight, 8.0);
+        assert_eq!(scales, [8.0 / 448.0; 2]);
+        let (fixed, scales) = Granularity::TensorBf16.quantize(&weight, 8.0);
+        assert_eq!(f8e4m3::to_buf(&fixed), f8e4m3::to_buf(&ordinary));
+        assert_eq!(
+            f8e4m3::to_buf(&fixed),
+            f8e4m3::to_buf(&[56.0, 18.0, 88.0, 0.0].map(f8e4m3::from_f32))
+        );
+        assert_eq!(scales, [0.017822265625; 2]);
     }
 
     /// A weight holding a value that is not finite has no scale.
