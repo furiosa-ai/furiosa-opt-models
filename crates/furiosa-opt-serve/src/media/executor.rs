@@ -8,9 +8,9 @@ use std::{
     time::Instant,
 };
 
+use crate::engine_adapter::Encoder;
 use crate::topology::ModelTopology;
 use async_trait::async_trait;
-use crate::engine_adapter::Encoder;
 use furiosa_opt_std::prelude::{Device, Placement};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;

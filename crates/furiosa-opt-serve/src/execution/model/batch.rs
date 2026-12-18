@@ -5,7 +5,7 @@ use crate::{
     scheduling::ids::SequenceId,
 };
 use furiosa_opt_engine::decoder;
-use furiosa_opt_std::prelude::bf16;
+use furiosa_opt_std::prelude::{HbmBuffer, bf16};
 use std::collections::BTreeSet;
 
 /// Task output kind exposed by a loaded serving decoder.
@@ -237,7 +237,7 @@ fn validate_media_features(call: &DecoderCall) -> Result<(), ServeError> {
 
 pub(super) fn decoder_input_overrides(
     call: &DecoderCall,
-) -> Result<Vec<(usize, decoder::HbmTensor)>, ServeError> {
+) -> Result<Vec<(usize, HbmBuffer)>, ServeError> {
     let bf16_dtype = furiosa_opt_models::tensor::memory::dtype::<bf16>()
         .map_err(|error| ServeError::Internal(format!("resolve BF16 dtype: {error}")))?;
     let mut overrides = Vec::new();
@@ -264,13 +264,10 @@ pub(super) fn decoder_input_overrides(
             }
             overrides.push((
                 offset,
-                decoder::HbmTensor {
-                    buffer: chunk.buffer.alias(..).map_err(|error| {
-                        ServeError::Device(format!("alias media rows: {error}"))
-                    })?,
-                    shape: chunk.shape.clone(),
-                    dtype: chunk.dtype,
-                },
+                chunk
+                    .buffer
+                    .alias(..)
+                    .map_err(|error| ServeError::Device(format!("alias media rows: {error}")))?,
             ));
             offset = offset
                 .checked_add(chunk.shape[0])

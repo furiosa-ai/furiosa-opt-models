@@ -31,10 +31,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use tokio::runtime::Runtime;
 
 mod decoder;
-mod encoder;
 mod embedding;
-mod sampling;
+mod encoder;
 mod model;
+mod sampling;
 mod stub;
 mod tensor;
 

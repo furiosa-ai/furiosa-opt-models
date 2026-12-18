@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 
+use crate::engine_adapter::{Config, LoadOptions};
 use crate::topology::ModelTopology;
 use crate::{
     catalog::TaskKind,
@@ -11,7 +12,6 @@ use crate::{
     media::processor::Processor,
 };
 use furiosa_opt_engine::Checkpoint;
-use crate::engine_adapter::{Config, LoadOptions};
 
 /// Registry selection resolved from checkpoint config without constructing a device.
 #[derive(Clone, Debug, Serialize)]

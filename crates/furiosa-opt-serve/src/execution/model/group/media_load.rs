@@ -1,8 +1,8 @@
+use crate::engine_adapter::Encoder as MediaEncoder;
+use crate::engine_adapter::LoadOptions;
 use crate::topology::ModelTopology;
 use crate::{ServeError, execution::CheckpointSnapshot};
-use crate::engine_adapter::Encoder as MediaEncoder;
 use furiosa_opt_engine::Checkpoint;
-use crate::engine_adapter::LoadOptions;
 use furiosa_opt_std::prelude::Device;
 
 /// A checkpoint and topology validated for loading its native media encoder onto a group device.

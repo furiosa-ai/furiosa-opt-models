@@ -1,5 +1,9 @@
-import typing
 """Shared framing, option refusal and completion retention for frontend adapters."""
+
+import typing
+
+if typing.TYPE_CHECKING:
+    import furiosa_opt_engine as engine
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Generic, NamedTuple, Protocol, TypeVar
@@ -93,7 +97,6 @@ class SubmissionTracker(Generic[SubmissionT]):
                 self._decoder.wait_submissions(self.inflight)
         finally:
             self.inflight.clear()
-
 
 
 def prefer_logits(checkpoint: "engine.Checkpoint", **options: typing.Any) -> "engine.Decoder":

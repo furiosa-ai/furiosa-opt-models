@@ -65,7 +65,11 @@ class Decoder:
             else engine.Decoder(mapped, **decoder_options(config))
         )
         match model.output:
-            case engine.decoder.Output.TOKENS | engine.decoder.Output.LOGITS | engine.decoder.Output.HIDDEN:
+            case (
+                engine.decoder.Output.TOKENS
+                | engine.decoder.Output.LOGITS
+                | engine.decoder.Output.HIDDEN
+            ):
                 pass
             case _:
                 raise NotImplementedError(f"{model.architecture} is no served decoder")

@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::time::Duration;
 use std::{fmt, fmt::Formatter};
 
-use furiosa_opt_engine::decoder::HbmTensor;
 use crate::engine_adapter::Encoder;
+use furiosa_opt_engine::decoder::HbmTensor;
 use furiosa_opt_std::prelude::Device;
 
 use crate::{

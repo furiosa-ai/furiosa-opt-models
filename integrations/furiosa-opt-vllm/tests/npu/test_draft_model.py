@@ -165,7 +165,9 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
             if offset < 2:
                 operand = engine.HostTensor((token,), dtype="int32").to_hbm(standalone.device)
                 output = model.forward(
-                    weights, cache, [engine.decoder.Request([blocks], len(prefix) + offset, operand)]
+                    weights,
+                    cache,
+                    [engine.decoder.Request([blocks], len(prefix) + offset, operand)],
                 )
         return tokens
 

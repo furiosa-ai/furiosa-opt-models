@@ -143,7 +143,9 @@ impl Decoder {
         if adapters {
             opts = opts.adapters();
         }
-        if let Some(output) = output { opts = opts.output(output.into()); }
+        if let Some(output) = output {
+            opts = opts.output(output.into());
+        }
         let inner = engine::Decoder::new(&checkpoint.0, opts)?;
         Ok(Self { inner })
     }

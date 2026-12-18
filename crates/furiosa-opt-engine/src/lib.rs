@@ -20,7 +20,7 @@
 //!   `furiosa_opt_engine` wheel.
 //! - Frontends assign cache blocks and sampling policy; the shared decoder plans scheduled rows.
 
-#![feature(register_tool)]
+#![feature(register_tool, stmt_expr_attributes, proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
 mod function;
@@ -28,12 +28,12 @@ mod weights;
 
 pub mod decoder;
 pub mod diffusion;
-pub mod encoder;
 pub mod embedding;
-pub mod sampling;
+pub mod encoder;
 pub mod load;
 pub mod registry;
 pub mod residency;
+pub mod sampling;
 
 pub use decoder::Decoder;
 pub use encoder::Encoder;

@@ -8,7 +8,7 @@ use operands::CallOperands;
 
 use super::config_error;
 use super::submission::{output_rows, submit_waves};
-use super::{Batch, Completion, Model, Limits, Output, Rows, Submission};
+use super::{Batch, Completion, Limits, Model, Output, Rows, Submission};
 use crate::{Checkpoint, Function, Load, LoadError, Tiling, forward};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::{Context as LoadContext, Named};
@@ -246,7 +246,9 @@ impl Model for Gemma4Decoder {
     type Layers = LayerCaches;
     type Adapter = Infallible;
 
-    fn limits(_: Tiling) -> Limits { gemma_limits(131072, 1024) }
+    fn limits(_: Tiling) -> Limits {
+        unreachable!("Gemma 4 limits require checkpoint metadata")
+    }
 
     fn configured_limits(checkpoint: &Checkpoint, _: Tiling) -> Result<Limits, LoadError> {
         let config = ModelConfig::parse(checkpoint.config())?;
@@ -393,8 +395,11 @@ fn _load_contracts() {
 
 fn gemma_limits(positions: usize, window: usize) -> Limits {
     Limits {
-        window: positions, rows: BatchRows::SIZE, prompt_slots: Some(BatchRows::SIZE),
+        window: positions,
+        rows: BatchRows::SIZE,
+        prompt_slots: Some(BatchRows::SIZE),
         cache: cache_spec(window).expect("validated Gemma 4 sliding window"),
-        adapters: 0, input_override_width: Some(Hidden::SIZE),
+        adapters: 0,
+        input_override_width: Some(Hidden::SIZE),
     }
 }

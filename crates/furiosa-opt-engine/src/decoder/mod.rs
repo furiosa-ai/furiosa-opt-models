@@ -24,7 +24,7 @@ pub mod gemma4;
 mod submission;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Batch, Rows, Staged, Table};
+pub use batch::{Batch, GroupOperands, Rows, Staged, StagedGroup, Table};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 
 use crate::load::{self, Quantization};
@@ -129,6 +129,8 @@ pub struct Limits {
     pub cache: CacheSpec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
     pub adapters: usize,
+    /// Width of BF16 embedding replacements accepted by this decoder.
+    pub input_override_width: Option<usize>,
 }
 
 /// What a call returns of each kept row.
@@ -476,13 +478,19 @@ impl<D> Stateless<D> {
 
 impl<D: Model> Stateless<D> {
     pub(crate) fn configured(checkpoint: &Checkpoint, tiling: Tiling) -> Result<Self, LoadError> {
-        Ok(Self { tiling, limits: Some(D::configured_limits(checkpoint, tiling)?), _marker: PhantomData })
+        Ok(Self {
+            tiling,
+            limits: Some(D::configured_limits(checkpoint, tiling)?),
+            _marker: PhantomData,
+        })
     }
 }
 
 impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> {
     fn limits(&self) -> Limits {
-        self.limits.clone().unwrap_or_else(|| D::limits(self.tiling))
+        self.limits
+            .clone()
+            .unwrap_or_else(|| D::limits(self.tiling))
     }
 
     fn output(&self) -> Output {
@@ -522,7 +530,10 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let limits = self.limits.clone().unwrap_or_else(|| D::limits(self.tiling));
+            let limits = self
+                .limits
+                .clone()
+                .unwrap_or_else(|| D::limits(self.tiling));
             let batch = Batch::new(requests, &limits, cache, &adapters)?;
             let mut layers = cache.lend(D::layers)?;
             let rows = decoder
@@ -545,7 +556,10 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let limits = self.limits.clone().unwrap_or_else(|| D::limits(self.tiling));
+            let limits = self
+                .limits
+                .clone()
+                .unwrap_or_else(|| D::limits(self.tiling));
             let batch = Batch::new(requests, &limits, cache, &adapters)?;
             let mut layers = cache.lend(D::layers)?;
             let Submission { output, completion } = decoder
@@ -581,7 +595,10 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
             let adapters = (adapters.iter())
                 .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
                 .collect::<io::Result<Vec<_>>>()?;
-            let limits = self.limits.clone().unwrap_or_else(|| D::limits(self.tiling));
+            let limits = self
+                .limits
+                .clone()
+                .unwrap_or_else(|| D::limits(self.tiling));
             let batches = chunks
                 .iter()
                 .map(|requests| Batch::new(requests, &limits, cache, &adapters))
@@ -639,7 +656,12 @@ impl Options {
     }
 
     /// Select a registered output without changing the default decoder.
-    pub fn output(self, output: Output) -> Self { Self { output: Some(output), ..self } }
+    pub fn output(self, output: Output) -> Self {
+        Self {
+            output: Some(output),
+            ..self
+        }
+    }
 
     /// Run onto `chips` chips instead of the one count the selected decoder allows; refuses zero.
     pub fn chips(self, chips: usize) -> Result<Self, LoadError> {
@@ -719,8 +741,12 @@ impl Decoder {
         load::read_quantized(checkpoint, options.quantization, |checkpoint| {
             let (architecture, implementations) =
                 load::resolve_architecture(checkpoint, options.architecture)?;
-            let (implementation, scope) =
-                Implementation::choose_decoder_output(architecture, implementations, checkpoint, options.output)?;
+            let (implementation, scope) = Implementation::choose_decoder_output(
+                architecture,
+                implementations,
+                checkpoint,
+                options.output,
+            )?;
             let chips = implementation.chips();
             if options.chips.is_some_and(|chosen| chosen.get() != chips) {
                 return Err(LoadError::Unsupported {
@@ -870,8 +896,12 @@ impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
 
 /// A causal root that returns full vocabulary logits for native sampling.
 impl<S: Geometry + Decode + 'static, B, P: Adapting<S>> Root
-    for ForCausalLM<S, launch::Over<S, B, P>,
-        furiosa_opt_models::models::decoder::attention::qwen3::LogitsHead<S, Hbm>, P>
+    for ForCausalLM<
+        S,
+        launch::Over<S, B, P>,
+        furiosa_opt_models::models::decoder::attention::qwen3::LogitsHead<S, Hbm>,
+        P,
+    >
 {
     const OUTPUT: Output = Output::Logits;
     type Size = S;
@@ -1232,6 +1262,8 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
         Tiling::Adaptive => launch::Capacity::<S>::SIZE,
     };
     Limits {
+        input_override_width: None,
+
         window: launch::Positions::<S>::SIZE,
         rows,
         prompt_slots: match tiling {
@@ -1430,4 +1462,6 @@ mod tests {
     }
 }
 
-fn config_error(error: LoadError) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, error) }
+fn config_error(error: LoadError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, error)
+}

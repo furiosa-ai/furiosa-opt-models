@@ -1,5 +1,6 @@
 use super::super::batch::{DecoderOutput, DecoderProfile};
 use super::super::group::CacheBudget;
+use crate::engine_adapter::LoadOptions;
 use crate::{
     ServeError,
     execution::CheckpointSnapshot,
@@ -7,7 +8,6 @@ use crate::{
 };
 use furiosa_opt_engine::decoder;
 use furiosa_opt_engine::{Checkpoint, Submission};
-use crate::engine_adapter::LoadOptions;
 use furiosa_opt_std::prelude::Device;
 use std::io;
 

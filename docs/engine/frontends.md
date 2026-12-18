@@ -18,7 +18,7 @@ The `keep` setting chooses which rows a call returns:
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row used to select the next token |
 | Pooling over all positions | `Keep.ALL`: every appended row |
 
-A decoder call returns greedy tokens on the device, which the next call can use without a host copy. Requests that need vocabulary scores or change the token distribution are refused because the served decoders do not return those scores. The frontend retains scheduling and completion handling; each plugin page describes its own greedy eligibility rules.
+A token-output decoder returns greedy tokens on the device, which the next call can use without a host copy. A registered logits-output decoder returns vocabulary scores for sampling and logit controls. The frontend retains scheduling and completion handling; [Sampling](../serving/index.md#sampling) lists each frontend's request limits.
 
 ## Keep the cache allocation alive
 

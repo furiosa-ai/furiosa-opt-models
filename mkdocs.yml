@@ -158,6 +158,7 @@ nav:
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
+      - engine/python.md
       - engine/frontends.md
       - develop/testing.md
       - design/testing.md

@@ -43,6 +43,26 @@ Each decoder's `forward(weights, cache, requests, adapters=None)` returns its de
 
 ::: furiosa_opt_engine.encoder.Audio
 
+## Sample logits
+
+The `sampling` module keeps token-selection state in Rust for registered logits-output decoders. Frontends choose which requests use the shared sampler; [Sampling](../serving/index.md#sampling) lists their policy and request limits.
+
+::: furiosa_opt_engine.sampling.LogitsSampler
+
+::: furiosa_opt_engine.sampling.LogitsSamplerSnapshot
+
+::: furiosa_opt_engine.sampling.sample_hbm_batch
+
+::: furiosa_opt_engine.sampling.sample_batch
+
+::: furiosa_opt_engine.sampling.observe_batch
+
+## Finalize embeddings
+
+The `embedding` module validates, truncates, and normalizes decoder hidden rows for frontend pooling adapters.
+
+::: furiosa_opt_engine.embedding.finalize_embedding_rows
+
 ## Diffusion pipelines
 
 `Pipeline.check(checkpoint)` validates a MiniMax H3 checkpoint without reading weights or opening a device, and `Pipeline.load(checkpoint, device)` returns one four-chip `Pipeline` whose component views retain the same pipeline and device.

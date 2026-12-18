@@ -1,8 +1,8 @@
+use crate::engine_adapter::LoadOptions;
 use crate::{ServeError, execution::CheckpointSnapshot};
+use furiosa_opt_engine::Submission;
 use furiosa_opt_engine::decoder;
 use furiosa_opt_engine::diffusion::minimax_h3;
-use furiosa_opt_engine::Submission;
-use crate::engine_adapter::LoadOptions;
 use furiosa_opt_std::prelude::{Device, HbmBuffer, Placement};
 use furiosa_opt_std::prelude::{HostBufferSlice, bf16};
 use std::collections::HashSet;
@@ -202,8 +202,7 @@ impl VideoPipelineLoadPlan {
             let checkpoint = snapshot.open()?;
             use furiosa_opt_models::models::{Family, diffusion::minimax_h3::Config};
             let shifts = Config::parse(checkpoint.config())?.shifts().clone();
-            let prepared = LoadOptions::new()
-                .prepare_pipeline::<minimax_h3::Pipeline>(&checkpoint, &placement)?;
+            let prepared = LoadOptions::new().prepare_pipeline(&checkpoint, &placement)?;
             Ok::<_, ServeError>((prepared, placement, shifts))
         })
         .await

@@ -31,10 +31,14 @@ def test_generation_selects_registered_logits_or_keeps_token_fallback(
     monkeypatch.setattr(
         decoder.checkpoint, "located", lambda *_: SimpleNamespace(mapped=lambda: object())
     )
-    monkeypatch.setattr(decoder.current_platform, "device_id_to_physical_device_id", lambda rank: rank)
+    monkeypatch.setattr(
+        decoder.current_platform, "device_id_to_physical_device_id", lambda rank: rank
+    )
     config = SimpleNamespace(
         model_config=SimpleNamespace(
-            runner_type="generate", enable_sleep_mode=False, max_model_len=16,
+            runner_type="generate",
+            enable_sleep_mode=False,
+            max_model_len=16,
             get_vocab_size=lambda: 8,
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
@@ -46,7 +50,9 @@ def test_generation_selects_registered_logits_or_keeps_token_fallback(
     )
 
 
-def test_logits_selection_preserves_default_validation_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_logits_selection_preserves_default_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def invalid(*args, **kwargs):
         raise ValueError("invalid checkpoint")
 
