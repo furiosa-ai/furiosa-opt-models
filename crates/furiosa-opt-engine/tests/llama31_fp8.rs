@@ -2,12 +2,13 @@
 use furiosa_opt_engine::decoder::{
     self, Cache, HbmTensor, Instance, Keep, LogitsPlace, Model, Request, Root, Rows,
 };
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Tiling};
+use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
-use furiosa_opt_models::models::decoder::attention::{Geometry, llama::fp8};
-use furiosa_opt_models::models::decoder::{form::TokenScaled, launch};
+use furiosa_opt_models::models::decoder::attention::{self, Geometry, llama::fp8, qwen3};
+use furiosa_opt_models::models::decoder::{form, launch};
 use furiosa_opt_std::prelude::{AxisName, Device, HostBufferSlice, Topology, bf16};
 use safetensors::Dtype;
+use std::marker::PhantomData;
 use std::process::{Command, Stdio};
 
 const REPO: &str = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic";
@@ -303,11 +304,25 @@ fn scores_prefill_rows_and_continues_with_token_dynamic_fp8() {
 #[test]
 #[ignore = "diagnostic: loads the pinned 8B checkpoint and opens an NPU"]
 fn diagnoses_first_divergent_llama_fp8_head_scores() {
-    type Base = launch::Base<fp8::Size, TokenScaled>;
+    // The channel-token form has no adapter protocol of its own. Reborrow the already-loaded
+    // TokenScaled body under ChannelScaled's no-adapter root marker; that marker changes neither
+    // the body's stored projection types nor its runtime calculations.
+    type Base = launch::Over<
+        fp8::Size,
+        qwen3::CatalogBody<fp8::Size, form::TokenScaled, bf16, Hbm>,
+        form::ChannelScaled,
+    >;
     let checkpoint = checkpoint();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let causal = checkpoint.load::<ForCausalLM>(&mut device).unwrap();
-    let body = Instance::new(causal.model, Tiling::Adaptive);
+    let source = causal.model;
+    let base: Base = attention::Model {
+        size: source.size,
+        form: PhantomData,
+        body: source.body,
+        rotary_emb: source.rotary_emb,
+    };
+    let body = Instance::new(base, Tiling::Adaptive);
     let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
     let blocks: Vec<u32> = (0..count as u32).rev().collect();
     let cache = Cache::new(
