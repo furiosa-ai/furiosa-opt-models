@@ -14,11 +14,13 @@ use furiosa_opt_models::models::diffusion::flux;
 use common::Published;
 
 /// The transformer of a copy of the FLUX.1-schnell pipeline, whose own repository is gated.
-const FLUX_1_SCHNELL: Published = Published::new(
-    "frankjoshua/FLUX.1-schnell",
-    "741f7c3ce8b383c54771c7003378a50191e9efe9",
-)
-.folder("transformer");
+static FLUX_1_SCHNELL: std::sync::LazyLock<Published> = std::sync::LazyLock::new(|| {
+    Published::new(
+        "frankjoshua/FLUX.1-schnell",
+        "741f7c3ce8b383c54771c7003378a50191e9efe9",
+    )
+    .folder("transformer")
+});
 
 // # The published transformer
 

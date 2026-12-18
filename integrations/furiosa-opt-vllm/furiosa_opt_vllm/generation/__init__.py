@@ -1,9 +1,7 @@
-"""Select device argmax or vLLM sampling without advancing unscheduled random streams.
+"""Keep device token outputs deferred until vLLM collects them.
 
-A greedy step's tokens stay on the device until vLLM asks for its output, which it does after it
-issues the next step: that step takes each token from the device as its input, so the device runs
-the two calls back to back. A speculative step reads its greedy tokens at once, since accepting
-its drafts and proposing the next ones take them on the host.
+vLLM owns sampling and output policy. A speculative step reads target outputs at once because
+draft acceptance runs on the host.
 """
 
 from __future__ import annotations
@@ -43,9 +41,9 @@ class Scored:
 
 @dataclass(frozen=True, slots=True)
 class Sampled:
-    """Rows' greedy tokens from the device argmax, before the model call that writes them ends."""
+    """Rows' greedy tokens and the accepted call that writes them."""
 
-    tokens: engine.HbmTensor
+    tokens: engine.decoder.Submission
 
 
 @final
@@ -122,24 +120,30 @@ def flush(runner: Runner) -> None:
         _ = issued.get_output()
 
 
-def greedy(params: SamplingParams) -> bool:
+def vllm_sampler_compatible(params: SamplingParams) -> bool:
     return (
-        params.sampling_type == SamplingType.GREEDY
-        and params.logprobs is None
+        params.logprobs is None
         and params.prompt_logprobs is None
         and params.prompt_logprob_token_ids is None
         and params.logprob_token_ids is None
         and params.thinking_token_budget is None
+        and not params.bad_words
+        and params.structured_outputs is None
+        and params.trace_decode_token_ids is None
+        and not params.extra_args
+    )
+
+
+def greedy(params: SamplingParams) -> bool:
+    return (
+        params.sampling_type == SamplingType.GREEDY
+        and vllm_sampler_compatible(params)
         and params.repetition_penalty == 1
         and params.frequency_penalty == 0
         and params.presence_penalty == 0
         and params.min_tokens == 0
         and not params.logit_bias
         and not params.allowed_token_ids
-        and not params.bad_words
-        and params.structured_outputs is None
-        and params.trace_decode_token_ids is None
-        and not params.extra_args
     )
 
 
@@ -195,6 +199,12 @@ def draw(
         return {}, None, None
     ids = runner.input_batch.req_ids
     vocab = runner.vllm_config.model_config.get_vocab_size()
+    saved = {i: generator.get_state() for i, generator in runner.input_batch.generators.items()}
+    for i, state in saved.items():
+        if ids[i] in values:
+            position = len(runner.requests[ids[i]].output_token_ids)
+            runner.draws.setdefault(ids[i], {})[position] = state
+
     # The sampler draws for every batch row: a request without sampled rows takes a zero row,
     # made only for it.
     scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
@@ -202,11 +212,6 @@ def draw(
     if grammar_output is not None:
         apply_grammar_bitmask(scheduler, grammar_output, runner.input_batch, logits)
     # Preserve each seeded request's random stream when the sampler draws for idle rows.
-    saved = {i: generator.get_state() for i, generator in runner.input_batch.generators.items()}
-    for i, state in saved.items():
-        if ids[i] in values:
-            position = len(runner.requests[ids[i]].output_token_ids)
-            runner.draws.setdefault(ids[i], {})[position] = state
     match runner.selection:
         case Sampling() as sampling:
             replay = Replay.of(

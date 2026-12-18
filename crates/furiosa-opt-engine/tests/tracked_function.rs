@@ -34,8 +34,8 @@ async fn tracks_accepted_work_independently_of_output() {
         .unwrap();
     drop(output);
     work.ended().await.unwrap();
-    assert_eq!(work.result(), Some(Ok(())));
-    assert_eq!(work.wait(), Ok(()));
+    assert!(work.result().is_some_and(|result| result.is_ok()));
+    work.wait().unwrap();
 
     let (output, work) = function
         .forward_tracked(&mut device, (), &mut (), &input)

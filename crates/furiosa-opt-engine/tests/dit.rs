@@ -14,11 +14,13 @@ use furiosa_opt_models::models::diffusion::dit;
 use common::Published;
 
 /// The DiT-XL-2-256 pipeline's transformer, at the revision that stores its weights as safetensors.
-const DIT_XL_2_256: Published = Published::new(
-    "facebook/DiT-XL-2-256",
-    "32d0e3550d47bdf75c5092db378c0f32cd12e100",
-)
-.folder("transformer");
+static DIT_XL_2_256: std::sync::LazyLock<Published> = std::sync::LazyLock::new(|| {
+    Published::new(
+        "facebook/DiT-XL-2-256",
+        "32d0e3550d47bdf75c5092db378c0f32cd12e100",
+    )
+    .folder("transformer")
+});
 
 // # The published transformer
 

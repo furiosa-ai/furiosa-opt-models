@@ -3,7 +3,7 @@ name = "furiosa-opt-engine"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Serving-framework backend for FuriosaAI NPUs"
+description = "Model execution backend for FuriosaAI NPUs"
 repository = "https://github.com/furiosa-ai/furiosa-opt-models"
 homepage = "https://developer.furiosa.ai/furiosa-opt-models/"
 readme = "README.md"
@@ -17,6 +17,7 @@ safetensors = "=0.4.5"
 furiosa-opt-models = { path = "../furiosa-opt-models", version = "0.1.0" }
 furiosa-opt-std = { workspace = true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
 # Unused in code: the features the tests' tempfile and tracing enable, so the stub and the wheel
 # reuse the test build.

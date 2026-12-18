@@ -1,6 +1,6 @@
-//! Framework rows at the checked H3 packing boundary.
+//! Frontend rows at the checked H3 packing boundary.
 //!
-//! The framework owns tensor shape/dtype parsing. This host adapter accepts one canonical
+//! The frontend owns tensor shape/dtype parsing. This host adapter accepts one canonical
 //! text/audio/video sequence and preserves selected video order, including repeated indices.
 //! All device addresses come from `Plan`; a media axis supplies its actual allocation stride.
 
@@ -11,7 +11,7 @@ use furiosa_opt_models::models::diffusion::minimax_h3::packing::{
 use furiosa_opt_std::prelude::AxisName;
 use std::io;
 
-/// One request's canonical framework indices and the plan shared with request preparation.
+/// One request's canonical frontend indices and the plan shared with request preparation.
 /// No index list or count can change after parsing.
 #[derive(Debug)]
 pub(super) struct Layout {
@@ -117,9 +117,9 @@ impl Layout {
         Ok(positions)
     }
 
-    /// Split contiguous framework FP32 `[sequence, width]` media into `[4, R, width]`, chip
+    /// Split contiguous frontend FP32 `[sequence, width]` media into `[4, R, width]`, chip
     /// after chip. Pass the row axis of `denoiser::Video<V>` or `denoiser::Audio<A>` as `R`.
-    /// `width` is the positive row width already established by framework shape parsing.
+    /// `width` is the positive row width already established by frontend shape parsing.
     /// Every padding row, including any allocation tail beyond the logical span, is exact zero.
     #[cfg(test)]
     pub(super) fn split<R: AxisName>(
@@ -174,14 +174,14 @@ impl Layout {
         let input = elements(self.sequence, width)?;
         if source.len() != input {
             return Err(invalid(format!(
-                "framework media: expected {input} FP32 elements, found {}",
+                "frontend media: expected {input} FP32 elements, found {}",
                 source.len()
             )));
         }
         Ok((start, self.media_elements::<R>(width)?))
     }
 
-    /// Gather downloaded FP32 `[4, R, width]` velocities into the framework's output order.
+    /// Gather downloaded FP32 `[4, R, width]` velocities into the frontend's output order.
     /// Audio selects all its canonical rows; video uses precisely `selected_video()`, including
     /// duplicates or an empty selection. `mask` covers that selected order, not the input
     /// sequence or the complete video span. False entries remain positive zero even if the
@@ -473,7 +473,7 @@ mod tests {
                 layout.split::<Rows<111>>(&source, Modality::Audio, 1),
             ),
             (
-                "framework media",
+                "frontend media",
                 layout.split::<Rows<128>>(&[], Modality::Audio, 1),
             ),
             (

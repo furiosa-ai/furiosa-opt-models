@@ -1,6 +1,6 @@
-//! The type stubs of the `engine` module, for the type checkers of frameworks.
+//! The type stubs of the `engine` module, for the type checkers of frontends.
 //!
-//! `src/bin/stub.rs` writes the `.pyi` files that tell a framework's type checker every class and
+//! `src/bin/stub.rs` writes the `.pyi` files that tell a frontend's type checker every class and
 //! method of the module, such as the `__init__.pyi` of the wheel's `furiosa_opt_engine` package.
 //! Each binding registers its stub information as an `inventory` item. Only the crate that submits
 //! the items can gather them, so this crate provides `stub_info`.
@@ -22,10 +22,9 @@ mod tests {
     use pyo3::prelude::*;
     use std::collections::BTreeSet;
 
-    /// Every class the registered Python module exports has stub information, and the stub
-    /// information describes no other class, without opening a device.
+    /// The registered public exports and stub declarations agree, without opening a device.
     #[test]
-    fn describes_registered_classes() -> pyo3_stub_gen::Result<()> {
+    fn describes_registered_exports() -> pyo3_stub_gen::Result<()> {
         let info = super::stub_info()?;
         Python::initialize();
         Python::attach(|py| -> pyo3_stub_gen::Result<()> {
@@ -37,6 +36,8 @@ mod tests {
                     .values()
                     .map(|class| class.name)
                     .chain(module.enum_.values().map(|enumeration| enumeration.name))
+                    .chain(module.function.keys().copied())
+                    .filter(|name| !name.starts_with('_'))
                     .map(str::to_string)
                     .chain(module.submodules.iter().cloned())
                     .collect::<BTreeSet<_>>();
@@ -51,7 +52,7 @@ mod tests {
                         .extract::<Vec<String>>()?
                         .into_iter()
                         .collect::<BTreeSet<_>>(),
-                    "registered classes in {name}"
+                    "registered exports in {name}"
                 );
             }
             Ok(())

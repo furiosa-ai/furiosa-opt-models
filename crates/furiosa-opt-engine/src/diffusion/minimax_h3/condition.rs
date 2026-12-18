@@ -219,7 +219,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
     }
 
     /// Maximum conditioning storage, including independently allocated encoder rows. That
-    /// source form also covers the framework's smaller single-upload row-view representation.
+    /// source form also covers the frontend's smaller single-upload row-view representation.
     /// Metadata copies initialize their own constants; no kernel reads the sizing rows.
     pub(super) fn workspace_bytes(&self) -> io::Result<usize> {
         let plan = Capacity::new(N)?.plan(N)?;

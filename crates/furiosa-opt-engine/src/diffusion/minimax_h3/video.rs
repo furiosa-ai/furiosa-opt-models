@@ -18,7 +18,7 @@ use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 
-/// Checked framework video options owning one fixed-profile latent payload.
+/// Checked frontend video options owning one fixed-profile latent payload.
 pub(super) struct Input {
     latents: video::tiling::Latents,
     frames: FrameCount,

@@ -87,6 +87,8 @@ class FuriosaWorker(WorkerBase):
     @override
     def shutdown(self) -> None:
         try:
+            if self.runner is not None:
+                self.runner.drain()
             # Ends the connector's transfers, raising the first that failed.
             ensure_kv_transfer_shutdown()
         finally:

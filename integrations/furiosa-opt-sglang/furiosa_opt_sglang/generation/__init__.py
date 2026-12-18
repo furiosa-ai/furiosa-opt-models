@@ -1,11 +1,9 @@
 """Select each scheduled request's next token with SGLang's generation contract.
 
 - A step returns once its engine calls are submitted, without waiting for them.
-- A greedy step whose causal model selects tokens on the device (`Sampled`) leaves them there: the
-  plugin's hook reads them as SGLang processes the step (`Sampled.collect`), and each request's next
-  decode row takes its token on the device, so the next step need not wait for this one.
-- Any other step reads scores for SGLang's sampler, which a decoder's calls do not return, so it
-  raises.
+- A token-output root selects greedy tokens on the device; other sampling and scoring are refused.
+- The plugin's result hook publishes each token to SGLang and keeps its HBM value for the next
+  decode row, so that row need not upload a token already resident on the device.
 """
 
 from __future__ import annotations
@@ -19,7 +17,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_engine as engine
-from furiosa_opt_sglang.batch import Batch
+from furiosa_opt_sglang.batch import ScheduledBatch
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.model import Model
@@ -31,7 +29,7 @@ if TYPE_CHECKING:
     from furiosa_opt_sglang.runner import Runner
 
     # One engine call's output rows, with the (request, row) pair each holds.
-    Output = tuple[list[tuple[int, int]], engine.HbmTensor]
+    Output = tuple[list[tuple[int, int]], engine.decoder.Submission]
 
 # PyTorch erases element types from tensor list conversion.
 integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
@@ -41,7 +39,7 @@ integers = cast("Callable[[torch.Tensor], list[int]]", torch.Tensor.tolist)
 class Schedule:
     """Copy scheduler framing and score selection before device execution."""
 
-    inputs: Batch
+    inputs: ScheduledBatch
     extend: bool
     logprob: bool
     starts: tuple[int, ...]
@@ -51,7 +49,7 @@ class Schedule:
 
     @property
     def lengths(self) -> tuple[int, ...]:
-        return tuple(len(tokens) for tokens in self.inputs.tokens)
+        return self.inputs.lengths
 
     @classmethod
     def parse(cls, batch: ScheduleBatch) -> Schedule:
@@ -59,7 +57,7 @@ class Schedule:
         if not (extend or batch.forward_mode.is_decode()):
             raise ValueError(f"unsupported forward mode {batch.forward_mode}")
         lengths = batch.extend_lens if extend else [1] * len(batch.reqs)
-        inputs = Batch.parse(integers(batch.input_ids), lengths, integers(batch.seq_lens))
+        inputs = ScheduledBatch.parse(batch.input_ids, lengths, integers(batch.seq_lens))
         sources = batch.encoder_lens_cpu or [0] * len(lengths)
         return cls(
             inputs,
@@ -84,22 +82,37 @@ class Schedule:
 
 @dataclass(frozen=True, slots=True)
 class Token:
-    """A request slot's next token: a row of the tokens a greedy step selected on the device."""
+    """A request slot's next token, kept as a row of its device submission."""
 
-    tokens: engine.HbmTensor
+    request_id: str
+    submission: engine.decoder.Submission
     row: int
 
-    def operand(self) -> engine.HbmTensor:
-        return self.tokens[self.row : self.row + 1]
+    def operand(self) -> tuple[engine.decoder.Submission, int]:
+        return self.submission, self.row
+
+
+@dataclass(frozen=True, slots=True)
+class Choice:
+    """One scheduled request's sampling state and positions in SGLang's result and token pool."""
+
+    result_row: int
+    slot: int
+    request_id: str
 
 
 @final
 class Sampled(GenerationBatchResult):
-    """A greedy step whose tokens stay on the device until SGLang processes the step."""
+    """One sampled step; its output waits until SGLang processes the result."""
 
-    def __init__(self, calls: tuple[Output, ...], size: int) -> None:
+    def __init__(
+        self,
+        calls: tuple[Output, ...],
+        size: int,
+        choices: dict[int, Choice],
+    ) -> None:
         # SGLang copies and relays these zeros before it processes the step; the decode rows that
-        # follow take the device's tokens instead.
+        # follow take the selected token on the device.
         super().__init__(
             logits_output=LogitsProcessorOutput(next_token_logits=None),
             next_token_ids=torch.zeros(size, dtype=torch.int64),
@@ -107,15 +120,28 @@ class Sampled(GenerationBatchResult):
         )
         self.size = size
         self.calls = calls
+        self.choices = choices
 
     def collect(self) -> None:
         """Replace the step's tokens in the result SGLang is about to process, once."""
         if not self.calls:
             return
         ids = torch.zeros(self.size, dtype=torch.int64)
-        for kept, tokens in self.calls:
-            rows = torch.tensor([i for i, _ in kept])
-            ids[rows] = torch.tensor(tokens.to_host().numpy()[: len(kept)], dtype=torch.int64)
+        submissions: list[engine.decoder.Submission] = []
+        source_indexes: dict[int, int] = {}
+        rows = []
+        choices = []
+        for kept, submission in self.calls:
+            key = id(submission)
+            if key not in source_indexes:
+                source_indexes[key] = len(submissions)
+                submissions.append(submission)
+            for row, (request, _) in enumerate(kept):
+                choices.append(self.choices[request])
+                rows.append((source_indexes[key], row))
+        tokens = engine.decoder.read_tokens(submissions, rows)
+        for choice, token in zip(choices, tokens, strict=True):
+            ids[choice.result_row] = token
         self.next_token_ids = ids
         self.calls = ()
 
@@ -125,11 +151,11 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
     `overlap`, SGLang processes the step before this one while the device runs."""
     issued = runner.issued
     # SGLang processes a step before it issues the second one after it, or the next one without
-    # overlap, and the plugin's hook collects a greedy step's tokens as SGLang processes it.
+    # overlap, and the plugin's hook publishes its selected tokens as SGLang processes it.
     while len(issued) > (1 if overlap else 0):
         match issued.popleft():
             case Sampled(calls=calls) if calls:
-                raise RuntimeError("SGLang processed a greedy step without collecting its tokens")
+                raise RuntimeError("SGLang processed a step without collecting its tokens")
             case Sampled():
                 pass
     schedule = Schedule.parse(batch)
@@ -146,18 +172,29 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
         )
     selected = runner.selected
     slots = integers(batch.req_pool_indices)
+    choices = {
+        i: Choice(i, slot, str(request.rid))
+        for i, (request, slot) in enumerate(zip(batch.reqs, slots, strict=True))
+    }
     # A decoding request's one row is the token its last step selected.
     decode, running = batch.forward_mode.is_decode(), set(batch.decoding_reqs or ())
     feed = {
         i: token.operand()
         for i, request in enumerate(batch.reqs)
-        if (decode or request in running) and (token := selected.get(slots[i])) is not None
+        if (decode or request in running)
+        and (token := selected.get(slots[i])) is not None
+        and token.request_id == str(request.rid)
     }
-    outputs = sequence.forward(runner, batch, schedule.inputs, every=schedule.logprob, feed=feed)
+    outputs = sequence.forward(
+        runner, batch, schedule.inputs, keep_all_rows=schedule.logprob, feed=feed
+    )
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
+    # Keep tokens available before SGLang processes this result in its overlap loop.
     for kept, tokens in calls:
-        selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))
-    result = Sampled(calls, len(slots))
+        for row, (i, _) in enumerate(kept):
+            choice = choices[i]
+            selected[choice.slot] = Token(choice.request_id, tokens, row)
+    result = Sampled(calls, len(slots), choices)
     issued.append(result)
     return result
 

@@ -21,6 +21,8 @@ from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
 
+from furiosa_opt_engine.frontend import OptionRefused
+
 if TYPE_CHECKING:
     from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
@@ -271,18 +273,8 @@ class Recurrent(Served):
 
 
 @final
-class Refused(ValueError):
-    """A server option the plugin cannot honor, and the requirement it violates."""
-
-    # A plain exception: context managers and pickling set and read exception attributes.
-    def __init__(self, option: str, requirement: str) -> None:
-        super().__init__(option, requirement)
-        self.option = option
-        self.requirement = requirement
-
-    @override
-    def __str__(self) -> str:
-        return f"furiosa-opt-sglang {self.requirement}"
+class Refused(OptionRefused):
+    frontend = "furiosa-opt-sglang"
 
 
 @final

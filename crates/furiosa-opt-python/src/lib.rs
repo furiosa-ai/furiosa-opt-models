@@ -143,6 +143,59 @@ impl Context {
 /// Lock order: the context, then the GIL; a GIL holder only try-locks it (`Context::lock`).
 type Shared = Arc<Mutex<Context>>;
 
+/// A completion lease keeps accepted inputs alive until device work ends.
+/// Returned outputs keep a lease if a caller drops their submission.
+#[derive(Clone)]
+pub(crate) struct CompletionLease {
+    completion: Arc<furiosa_opt_engine::Completion>,
+    context: Shared,
+}
+
+impl CompletionLease {
+    pub(crate) fn new(completion: furiosa_opt_engine::Completion, context: &Shared) -> Self {
+        Self {
+            completion: Arc::new(completion),
+            context: context.clone(),
+        }
+    }
+
+    pub(crate) fn shared(
+        completion: Arc<furiosa_opt_engine::Completion>,
+        context: &Shared,
+    ) -> Self {
+        Self {
+            completion,
+            context: context.clone(),
+        }
+    }
+
+    pub(crate) fn keepalive(&self) -> Arc<furiosa_opt_engine::Completion> {
+        Arc::clone(&self.completion)
+    }
+
+    pub(crate) fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        let result = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { runtime, .. } = &mut *shared;
+            runtime.block_on(async { self.completion.result() })
+        });
+        match result {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(error)) => Err(PyRuntimeError::new_err(error.to_string())),
+        }
+    }
+
+    pub(crate) fn wait(&self, py: Python<'_>) -> PyResult<()> {
+        let result = py.detach(|| {
+            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
+            let Context { runtime, .. } = &mut *shared;
+            runtime.block_on(self.completion.ended())
+        });
+        result.map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+}
+
 /// An engine error, raised in Python by its cause as this module lists them, and a memory request
 /// the runtime refuses as `ValueError`; a Python error stays itself.
 #[derive(Debug)]
