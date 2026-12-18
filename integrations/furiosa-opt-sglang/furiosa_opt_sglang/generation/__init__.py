@@ -168,12 +168,12 @@ def device_argmax(
     """The causal model whose device argmax selects the tokens SGLang's sampler would, if any: a
     greedy step without logprobs, penalties, grammar, logit bias or sampling masks."""
     match model:
+        case Model(core=Decoder(weights=None)):
+            raise RuntimeError(RELEASED)
         case Model(
             core=Decoder(model=engine.Decoder(output=engine.decoder.Output.TOKENS) as causal)
         ):
             pass
-        case Model(core=Decoder(model=None)):
-            raise RuntimeError(RELEASED)
         case Model():
             return None
         case _:
