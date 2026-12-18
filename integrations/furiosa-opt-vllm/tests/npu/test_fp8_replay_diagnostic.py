@@ -13,6 +13,8 @@ The channel attention probe is a separate ignored diagnostic. Create
 ``pr-66-fp8-replay/enable-channel-attention-probe`` to enable its exact
 33-token scratch-checkpoint replay. Its temporary checkpoint is deleted on
 exit; matched engine/HF hidden rows go to ``output/channel-attention-residual-probe``.
+The separate ``enable-channel-query-proxy`` sentinel enables an eight-head-at-a-time
+query-weight-through-key-path check against a copied ``hf-layer0-*.npz`` sidecar.
 """
 
 from __future__ import annotations
@@ -24,6 +26,42 @@ from typing import Any
 
 import pytest
 from integrations.conftest import INVENTORY, Device
+
+CHANNEL_PREFIX_IDS = (
+    785,
+    3974,
+    13876,
+    38835,
+    34208,
+    916,
+    279,
+    15678,
+    5562,
+    13,
+    576,
+    3974,
+    13876,
+    38835,
+    34208,
+    916,
+    279,
+    15678,
+    5562,
+    13,
+    576,
+    3974,
+    13876,
+    38835,
+    34208,
+    916,
+    279,
+    15678,
+    5562,
+    13,
+    576,
+    3974,
+    13876,
+)
 
 
 def _probabilities(values: Any) -> Any:
@@ -475,41 +513,7 @@ def test_channel_layer_zero_attention_residual_probe() -> None:
     assert len(matches) == 1
     saved = json.loads(matches[0].with_suffix(".json").read_text())
     ids = [int(token) for token in saved["input_ids"]]
-    assert ids == [
-        785,
-        3974,
-        13876,
-        38835,
-        34208,
-        916,
-        279,
-        15678,
-        5562,
-        13,
-        576,
-        3974,
-        13876,
-        38835,
-        34208,
-        916,
-        279,
-        15678,
-        5562,
-        13,
-        576,
-        3974,
-        13876,
-        38835,
-        34208,
-        916,
-        279,
-        15678,
-        5562,
-        13,
-        576,
-        3974,
-        13876,
-    ]
+    assert ids == list(CHANNEL_PREFIX_IDS)
     revision = INVENTORY.revisions["Qwen/Qwen3-0.6B"]
     checkpoint = Path(
         snapshot_download(
@@ -630,3 +634,194 @@ def test_channel_layer_zero_attention_residual_probe() -> None:
         )
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary))
+
+
+def test_channel_layer_zero_query_weight_key_proxy() -> None:
+    """Read query-weight results through the layer-zero K cache, eight heads per scratch load.
+
+    This tests the Q weights, head norm and RoPE through K's projection geometry. A match
+    cannot establish that the engine's separate 16-head Q projection is correct.
+    """
+    import tempfile
+
+    import numpy as np
+    import torch
+    from huggingface_hub import snapshot_download
+    from integrations.reference import Reference
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModelForCausalLM
+
+    import furiosa_opt_engine as engine
+
+    references = Path(
+        os.environ.get("FURIOSA_OPT_REFERENCES", "/workspace/.cache/furiosa-opt-models")
+    )
+    root = references / "pr-66-fp8-replay"
+    if not (root / "enable-channel-query-proxy").is_file():
+        pytest.skip("channel query-weight proxy is explicitly disabled")
+    manifest = root / "manifest.json"
+    assert manifest.is_file()
+    matches = [
+        root / name
+        for name in json.loads(manifest.read_text())["artifacts"]
+        if json.loads((root / name).with_suffix(".json").read_text()).get("label")
+        == "channel-scaled:Qwen/Qwen3-0.6B"
+    ]
+    assert len(matches) == 1
+    ids = [
+        int(token) for token in json.loads(matches[0].with_suffix(".json").read_text())["input_ids"]
+    ]
+    assert ids == list(CHANNEL_PREFIX_IDS)
+
+    # The saved HF hook writes [batch, row, query head, feature]. Check the copied
+    # sidecar against a fresh, pinned layer-zero HF calculation before using it.
+    sidecars = [
+        path.with_suffix(".npz")
+        for path in root.glob("hf-layer0-*.json")
+        if json.loads(path.read_text()).get("label") == "channel-scaled:Qwen/Qwen3-0.6B:HF-layer0"
+        and json.loads(path.read_text()).get("input_ids") == ids
+    ]
+    assert len(sidecars) == 1 and sidecars[0].is_file(), (
+        "copy the saved hf-layer0-*.json/.npz pair beside the replay manifest"
+    )
+    with np.load(sidecars[0], allow_pickle=False) as captured:
+        assert captured["rotated_query"].shape == (1, 33, 16, 128)
+        np.testing.assert_array_equal(captured["input_ids"], ids)
+        saved_query = captured["rotated_query"][0].copy()
+
+    revision = INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    checkpoint = Path(
+        snapshot_download(
+            "Qwen/Qwen3-0.6B",
+            revision=revision,
+            allow_patterns=["config.json", "model.safetensors"],
+        )
+    )
+    config = json.loads((checkpoint / "config.json").read_text())
+    assert config["num_attention_heads"] == 16
+    assert config["num_key_value_heads"] == 8 and config["head_dim"] == 128
+    assert config["hidden_size"] == 1024 and len(ids) == 33
+    reference = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
+    Reference.qwen3_fp8_per_channel_w8a16(reference)
+    Reference.qwen3_norms(reference)
+    with torch.inference_mode():
+        embedded = reference.model.embed_tokens(torch.tensor([ids]))
+        layer = reference.model.layers[0]
+        normalized = layer.input_layernorm(embedded)
+        query = layer.self_attn.q_norm(
+            layer.self_attn.q_proj(normalized).reshape(1, len(ids), 16, 128)
+        ).transpose(1, 2)
+        cosine, sine = reference.model.rotary_emb(embedded, torch.arange(len(ids)).unsqueeze(0))
+        fresh_query = (
+            Reference.qwen3_rotary(query, query, cosine, sine)[0]
+            .transpose(1, 2)
+            .float()
+            .cpu()
+            .numpy()
+            .copy()[0]
+        )
+    np.testing.assert_array_equal(fresh_query, saved_query)
+    del reference, embedded, layer, normalized, query, cosine, sine, fresh_query
+
+    output = root / "output" / "channel-query-weight-key-proxy"
+    output.mkdir(parents=True, exist_ok=True)
+    actual_query_proxy = np.empty_like(saved_query)
+    with tempfile.TemporaryDirectory(prefix="channel-q-through-k-", dir=output) as temporary:
+        fixture = Path(temporary)
+        (fixture / "config.json").write_text(json.dumps(config) + "\n")
+        state = load_file(checkpoint / "model.safetensors")
+        query_weight = state["model.layers.0.self_attn.q_proj.weight"]
+        assert query_weight.shape == (2048, 1024)
+        with Device.open(1) as lease:
+            for half in range(2):
+                state["model.layers.0.self_attn.k_proj.weight"] = query_weight[
+                    half * 1024 : (half + 1) * 1024
+                ].clone()
+                state["model.layers.0.self_attn.k_norm.weight"] = state[
+                    "model.layers.0.self_attn.q_norm.weight"
+                ].clone()
+                save_file(state, fixture / "model.safetensors", metadata={"format": "pt"})
+                device = engine.Device(engine.Placement(lease.chips, range(8)))
+                source = decoder = weights = cache = tokens = request = logits = visible = host = (
+                    None
+                )
+                try:
+                    source = engine.Checkpoint(str(fixture))
+                    decoder = engine.Decoder(source, quantization="fp8_per_channel")
+                    weights = decoder.load(source, device)
+                    block = decoder.cache.pools[0].block
+                    blocks = list(range((len(ids) + block - 1) // block))
+                    cache = engine.decoder.Cache(decoder.cache, device, len(blocks))
+                    tokens = engine.HostTensor(ids, dtype="int32").to_hbm(device)
+                    request = engine.decoder.Request([blocks], 0, tokens, engine.decoder.Keep.ALL)
+                    logits = decoder.logits(weights, cache, [request])
+                    stride = 2 * 8 * 128 * 2
+                    assert all(pool.bytes == pool.block * stride for pool in cache.spec.pools)
+                    visible = cache.layers[0].slice(0, len(ids) * stride)
+                    host = engine.HostBuffer(len(visible))
+                    visible.to_host(host).wait()
+                    words = np.frombuffer(host, dtype="<u2").copy()
+                    key = (
+                        (words.astype(np.uint32) << 16)
+                        .view(np.float32)
+                        .reshape(len(ids), 2, 8, 128)[:, 0]
+                    )
+                    actual_query_proxy[:, half * 8 : (half + 1) * 8] = key
+                finally:
+                    del (
+                        host,
+                        visible,
+                        logits,
+                        request,
+                        tokens,
+                        cache,
+                        weights,
+                        decoder,
+                        source,
+                        device,
+                    )
+                (fixture / "model.safetensors").unlink()
+
+    delta = actual_query_proxy - saved_query
+    selected = [0, 1, 2, 6, 32]
+    summary = {
+        "checkpoint": "Qwen/Qwen3-0.6B",
+        "revision": revision,
+        "snapshot_commit": checkpoint.name,
+        "saved_sidecar": str(sidecars[0]),
+        "saved_sidecar_matches_fresh_pinned_hf_query": True,
+        "input_ids": ids,
+        "execution": "one 33-token full prefill for each of two eight-head K proxies",
+        "head_mapping": "K heads 0..7 map to original Q heads 0..7, then 8..15",
+        "limitation": (
+            "Q weights and q_norm through K projection; original Q tiling is not observed"
+        ),
+        "sampled_rows": selected,
+        "rows": [
+            {
+                "position": row,
+                "input_token_id": ids[row],
+                "max_abs": float(np.abs(delta[row]).max()),
+                "max_abs_head_feature": [
+                    int(x) for x in np.unravel_index(np.abs(delta[row]).argmax(), (16, 128))
+                ],
+                "engine_at_max_abs": float(
+                    actual_query_proxy[row].flat[np.abs(delta[row]).argmax()]
+                ),
+                "reference_at_max_abs": float(saved_query[row].flat[np.abs(delta[row]).argmax()]),
+                "rms": float(np.sqrt(np.mean(delta[row].astype(np.float64) ** 2))),
+            }
+            for row in selected
+        ],
+        "all_rows_max_abs": float(np.abs(delta).max()),
+        "all_rows_rms": float(np.sqrt(np.mean(delta.astype(np.float64) ** 2))),
+    }
+    np.savez_compressed(
+        output / "matched-query-proxy.npz",
+        input_ids=np.asarray(ids, dtype=np.int64),
+        engine_proxy=actual_query_proxy,
+        reference=saved_query,
+        delta=delta,
+    )
+    (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary))
