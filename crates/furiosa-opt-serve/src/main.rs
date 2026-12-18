@@ -7,22 +7,18 @@ use furiosa_opt_serve::{BenchmarkPlan, BenchmarkWorkload, ServeConfig, ServeEngi
 #[command(
     name = "furiosa-opt-serve",
     version,
-    about = "Serving frontend over opt-engine Rust APIs"
+    about = "Serving frontend over opt-engine Rust APIs; starts the server by default"
 )]
 struct Cli {
+    #[arg(long, short, global = true, default_value = "furiosa-opt-serve.toml")]
+    config: PathBuf,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    Serve {
-        #[arg(long, short, default_value = "furiosa-opt-serve.toml")]
-        config: PathBuf,
-    },
     Bench {
-        #[arg(long, short, default_value = "furiosa-opt-serve.toml")]
-        config: PathBuf,
         #[arg(long)]
         model: String,
         #[arg(long)]
@@ -44,9 +40,7 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         warmup_requests: usize,
     },
-    InspectModel {
-        #[arg(long, short, default_value = "furiosa-opt-serve.toml")]
-        config: PathBuf,
+    Inspect {
         #[arg(long)]
         model: Option<String>,
     },
@@ -61,14 +55,14 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), ServeError> {
+    let config = cli.config;
     match cli.command {
-        Command::Serve { config } => {
+        None => {
             let config = ServeConfig::load(&config)?;
             config.validate_http()?;
             ServeEngine::builder(config).build().await?.serve().await
         }
-        Command::Bench {
-            config,
+        Some(Command::Bench {
             model,
             prompt,
             input_tokens,
@@ -79,7 +73,7 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             requests,
             concurrency,
             warmup_requests,
-        } => {
+        }) => {
             let workload = BenchmarkWorkload::new(requests, concurrency, warmup_requests)?;
             let plan = match (prompt, input_tokens, vocab_size) {
                 (Some(prompt), None, None) => {
@@ -106,7 +100,7 @@ async fn run(cli: Cli) -> Result<(), ServeError> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Command::InspectModel { config, model } => {
+        Some(Command::Inspect { model }) => {
             let config = ServeConfig::load(&config)?;
             let report = ServeEngine::inspect_config(&config, model.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&report)?);

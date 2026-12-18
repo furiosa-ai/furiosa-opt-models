@@ -10,14 +10,14 @@ The service runs on one host, with all required chips and model processes there 
 
 Decoder generation supports greedy text output and data-parallel replicas of registered single-chip token-output decoders with paged KV caches, without tensor or pipeline parallelism. Non-default sampling controls, constrained generation, and logprob requests are rejected. Pooled embedding serving and decoder media-feature overrides are unavailable. The frontend selects default engine decoder options; quantization overrides, LoRA, and batch invariance are not exposed. The MiniMax H3 media pipeline has its own four-chip placement; it does not provide decoder pipeline parallelism.
 
-The [model inventory](../../docs/models/inventory.json) defines pinned checkpoints. The serving configuration declares task profiles, and `inspect-model` checks each configured checkpoint against opt-engine.
+The [model inventory](../../docs/models/inventory.json) defines pinned checkpoints. The serving configuration declares task profiles, and `inspect` checks each configured checkpoint against opt-engine.
 
 ## Run the service
 
 Build and run the CLI from the workspace with a TOML configuration file:
 
 ```bash
-cargo run -p furiosa-opt-serve -- serve --config furiosa-opt-serve.toml
+cargo run -p furiosa-opt-serve -- --config furiosa-opt-serve.toml
 ```
 
 The configuration selects a checkpoint alias and the NPU chips for its registered topology:
@@ -31,7 +31,7 @@ checkpoint = "/models/qwen3-0.6b"
 chips = [0]
 ```
 
-`cargo run -p furiosa-opt-serve -- --help` lists the `serve`, `bench`, and `inspect-model` commands. The public Rust configuration and service API are in [`config.rs`](src/config.rs) and [`lib.rs`](src/lib.rs).
+`furiosa-opt-serve` starts the server without a subcommand. `furiosa-opt-serve --help` lists server options and the `bench` and `inspect` commands; `--version` prints the version. The global `--config` option also applies to both subcommands. The public Rust configuration and service API are in [`config.rs`](src/config.rs) and [`lib.rs`](src/lib.rs).
 
 ## Request path
 
@@ -80,7 +80,7 @@ The frontend follows established scheduling, prefix-cache, and media conventions
 
 ## Implementation references
 
-The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config` or `inspect-model` to inspect configured checkpoints.
+The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config` or `inspect` to inspect configured checkpoints.
 
 - [Model inventory](../../docs/models/inventory.json)
 - [Processor fixtures](tests/serving_processor_fixtures.json)

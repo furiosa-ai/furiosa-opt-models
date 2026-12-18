@@ -12,7 +12,7 @@ For vLLM or SGLang, [install a plugin](../getting-started/installation.md) and f
 ## Feature support
 
 This table compares frontend features for decoder and pooling servers.
-For pinned checkpoints, consult the [model inventory](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/docs/models/inventory.json). Task profiles are declared in the serving configuration. Use `furiosa-opt-serve inspect-model` to check a configured checkpoint against opt-engine; a frontend feature still requires a model that provides its task and output.
+For pinned checkpoints, consult the [model inventory](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/docs/models/inventory.json). Task profiles are declared in the serving configuration. Use `furiosa-opt-serve inspect` to check a configured checkpoint against opt-engine; a frontend feature still requires a model that provides its task and output.
 For text-to-video with stereo audio, see the separate [MiniMax H3 media pipeline](minimax-h3.md). Its four-chip placement is distinct from decoder tensor or pipeline parallelism.
 
 | Feature | `furiosa-opt-serve` | vLLM | SGLang | Details |
