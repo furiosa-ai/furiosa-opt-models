@@ -1016,15 +1016,6 @@ impl HbmTensor {
         Ok((self.shape.clone(), values))
     }
 
-    pub(crate) fn to_host_bf16_bits(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        if self.dtype != Dtype::BF16 {
-            return Err(PyValueError::new_err("expected a BF16 tensor").into());
-        }
-        self.to_host_tensor(py)?
-            .numpy_bf16_bits(py)
-            .map_err(Error::from)
-    }
-
     /// Copy one-dimensional I32 token outputs into Rust memory after tracked work ends.
     pub(crate) fn to_host_i32(&self, py: Python<'_>) -> Result<(Vec<usize>, Vec<i32>), Error> {
         if self.dtype != Dtype::I32 || self.shape.len() != 1 {
