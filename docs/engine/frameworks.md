@@ -45,6 +45,7 @@ The plugin chooses which appended rows the decoder returns based on what the fra
 A step whose requests are all greedy, without logprobs, penalties or other sampling modifiers, takes its tokens from `Decoder.forward` and keeps them on the device for the next step.
 Every other step needs scores for the framework's sampler, which a decoder's calls do not return yet, so the plugins refuse it.
 The complete conditions are in each plugin: [`greedy` in vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) and [`device_argmax` in SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/__init__.py).
+The full step logic is in [`generation/sequence.py` of vLLM](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/sequence.py) and [of SGLang](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/sequence.py).
 
 ## Keep the cache allocation alive
 
@@ -105,3 +106,15 @@ A `Copy` covers the whole request, including every DMA batch and staging step. S
 Release accessed host-buffer views before calling `Copier.shutdown()`, which drains the queue and joins the workers. Dropping a copier without shutdown closes the queue but detaches its workers so they can drain without blocking Python while an access needs the GIL; an unreleased view can therefore retain a worker and its buffer indefinitely.
 
 `Copy.times()` returns submit, first-start, and completion timestamps in `CLOCK_MONOTONIC` nanoseconds, or zero for a stage that has not happened. Each chunk uses an atomic read-modify-write to elect the first starter; the winner stores the start timestamp atomically without taking a timestamp mutex. Set `HOST_TIMES=1` in the vLLM process to emit `KV_JOB` JSON records to stderr. Each record has `t` (log time), `job`, `store`, `blocks`, `bytes`, and `handed` (handoff time); `copy` is one `[submit, start, end]` tuple or a list of tuples when a job uses multiple copies. `t`, `handed`, and the copy timestamps are monotonic nanoseconds.
+
+## Encoder-only media
+
+The [engine encoder contract](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/encoder/mod.rs) returns one BF16 `[rows, output_width]` tensor per input item, in input order, with one output row per input row. A model must compute each row independently: the engine leaves unused compiled launch rows uninitialized and discards their outputs. The plugins rely on that contract for engine item-count, rank, and output-width guarantees.
+
+`Encoder(checkpoint)` selects a stateless media encoder directly without a device, separate from `Decoder(checkpoint, ...)` (see the [Python reference](../reference/python.md)); calling `encoder.load(checkpoint, device)` returns caller-owned `Weights` passed to `vision` and `audio`. See [vLLM's admission checks](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/admission.py) and [SGLang's encoder loader](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/encoder.py).
+
+Both encoder-only loaders use one chip. SGLang rejects `tp_size != 1` during platform config resolution; vLLM now rejects `tensor_parallel_size != 1` before checkpoint verification. Neither silently drops a requested multi-chip layout.
+
+### Framework boundary checks
+
+The frameworks own scheduling, cache lifetime, and EPD token accounting. vLLM's plugin checks output rows against placeholders because it calls the engine outside vLLM's multimodal model callback. SGLang's EPD path owns request cardinality and returned token counts. Adapters validate only processor-specific tensor axes, padding masks, and video grouping needed to build typed engine inputs; nearby comments identify those boundaries. Recheck these hook contracts when updating the pinned [vLLM 0.31.0](https://github.com/vllm-project/vllm/blob/v0.31.0/vllm/v1/worker/utils.py) and [SGLang 0.5.22](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/disaggregation/encoder/server.py) versions.

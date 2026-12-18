@@ -25,6 +25,19 @@ The platform accepts these values:
 | `--mem-fraction-static` | Unset defaults to 0.9, leaving the headroom a model split over chips needs |
 | `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
 | `--enable-hierarchical-cache` | A model without recurrent state, with the host tier sized by `--hicache-ratio` or `--hicache-size`; see [Hierarchical cache](#hierarchical-cache) for required modes and storage options |
+| `--encoder-only` | Gemma 4 unified only; serves the media producer for SGLang encoder disaggregation and requires `--tp-size 1` |
+
+These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
+
+- LoRA and speculative algorithms other than NGRAM and STANDALONE.
+- Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
+- Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
+- Quantization and quantization parameter files.
+- The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet.
+- Per-layer embedding offload (`ple_offload_embedding`).
+- Returning hidden states, routed experts or indexer top-k.
+- Diffusion LM algorithms (`dllm_algorithm`) and `prefill_only_disable_kv_cache`.
+- The language-only receiver (`--language-only`); this plugin serves the encoder producer only.
 
 ## Hierarchical cache
 
@@ -121,18 +134,6 @@ Failed copies surface at SGLang's next HiCache completion check after the engine
 
 A `/generate` response reports reused tokens by tier in `meta_info.cached_tokens_details`.
 
-These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
-
-- LoRA and speculative algorithms other than NGRAM and STANDALONE.
-- Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
-- Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
-- Quantization and quantization parameter files.
-- The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet.
-- Per-layer embedding offload (`ple_offload_embedding`).
-- Returning hidden states, routed experts or indexer top-k.
-- Diffusion LM algorithms (`dllm_algorithm`) and `prefill_only_disable_kv_cache`.
-- Encoder disaggregation (`--encoder-only`, `--language-only`).
-
 ## Model loading and scheduling
 
 The plugin loads the original checkpoint config with the user's overrides because SGLang rewrites some geometry for its own kernels.
@@ -150,6 +151,16 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
 The [SGLang step implementation](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/furiosa_opt_sglang/generation/sequence.py) defines the scheduling behavior.
+
+## Gemma 4 encoder-only server
+
+Run SGLang's EPD encoder server with the plugin:
+
+```bash
+python -m sglang.launch_server --model-path unsloth/gemma-4-12b-it-NVFP4 --encoder-only
+```
+
+The plugin runs Gemma 4 unified's image, video and audio encoder on the NPU. SGLang keeps media preprocessing, request batching, caching and transfer. Pair this producer with a compatible language-only SGLang instance; the plugin itself refuses `--language-only` because it does not serve that consumer.
 
 ## Speculative decoding
 
