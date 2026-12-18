@@ -48,8 +48,8 @@ def test_fp8_online_vllm_weight_multiplies_in_bf16() -> None:
     assert actual.dtype == torch.bfloat16
 
 
-def test_fp8_block_linear_quantizes_with_bf16_activation_scale() -> None:
-    """A midpoint code changes when a block's row scale is rounded before division."""
+def test_fp8_block_linear_keeps_fp32_activation_scale_at_midpoint() -> None:
+    """The FP32 scale makes an E4M3 midpoint tie to the even lower code."""
     weight = torch.zeros((128, 256), dtype=torch.float8_e4m3fn)
     weight[0, 1] = 1.0
     scales = torch.ones((1, 2), dtype=torch.float32)
@@ -60,7 +60,12 @@ def test_fp8_block_linear_quantizes_with_bf16_activation_scale() -> None:
     actual = Reference.fp8_block_linear(weight, scales, None)(values)
 
     assert actual.dtype == torch.bfloat16
-    assert actual[0, 0].item() == 0.006134033203125
+    scale = torch.tensor(1.0 / 448.0, dtype=torch.float32)
+    assert (values[0, 1].float() / scale).to(torch.float8_e4m3fn).float().item() == 2.5
+    assert (values[0, 1].float() / scale.to(torch.bfloat16).float()).to(
+        torch.float8_e4m3fn
+    ).float().item() == 2.75
+    assert actual[0, 0].item() == 0.005584716796875
     assert torch.count_nonzero(actual).item() == 1
 
 
