@@ -1,8 +1,6 @@
 //! Cache geometry, layer ownership, and allocation validation.
 
 use crate::decoder::Decoder;
-use furiosa_opt_models::tensor::cache::KeyValue;
-use furiosa_opt_std::prelude::AxisName;
 use std::io;
 
 /// The cache a decoder's calls read: block formats, and the groups of layers that use them.
@@ -12,15 +10,6 @@ pub struct CacheSpec {
     pub pools: Vec<Pool>,
     /// The cached layers, a kind and a pool each; a request names its blocks of every group.
     pub groups: Vec<Group>,
-}
-
-/// One cache pool and layer set for a decoder with one full-history paged group.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FullHistoryPagedCache {
-    /// The block format used by the group's layers.
-    pub pool: Pool,
-    /// The checkpoint layers owned by the group.
-    pub layers: std::ops::Range<usize>,
 }
 
 /// A block format.
@@ -43,34 +32,6 @@ impl Pool {
             return Err(invalid("cache page bytes do not divide into token rows"));
         }
         Ok(self.bytes / self.block)
-    }
-
-    /// Validate the key/value row geometry expected by a full-attention frontend adapter.
-    pub fn validate_full_attention_row_stride(
-        self,
-        kv_heads: usize,
-        head_size: usize,
-        element_bytes: usize,
-    ) -> io::Result<usize> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if kv_heads == 0 || head_size == 0 || element_bytes == 0 {
-            return Err(invalid("full-attention row dimensions must be positive"));
-        }
-        let expected = KeyValue::SIZE
-            .checked_mul(kv_heads)
-            .and_then(|bytes| bytes.checked_mul(head_size))
-            .and_then(|bytes| bytes.checked_mul(element_bytes))
-            .ok_or_else(|| invalid("full-attention row stride overflows"))?;
-        let actual = self.bytes_per_token()?;
-        if actual != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "cache row stride is {actual} bytes, but full attention requires {expected}"
-                ),
-            ));
-        }
-        Ok(actual)
     }
 }
 
@@ -103,84 +64,6 @@ impl CacheSpec {
     /// The cache the calls of `model` read, however their rows' attention is tiled.
     pub fn of(model: &Decoder) -> Self {
         model.limits().cache
-    }
-
-    /// Resolve the single full-history paged group used by frontend block-table adapters.
-    pub fn single_full_history_paged(&self) -> io::Result<FullHistoryPagedCache> {
-        let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
-        let [group] = self.groups.as_slice() else {
-            return Err(unsupported("decoder does not have exactly one cache group"));
-        };
-        if !matches!(group.kind, Kind::Paged { window: None }) {
-            return Err(unsupported(
-                "decoder cache is not full-history paged attention",
-            ));
-        }
-        if group.layers.is_empty() {
-            return Err(unsupported("decoder cache group has no layers"));
-        }
-        let pool = *self
-            .pools
-            .get(group.pool)
-            .ok_or_else(|| unsupported("decoder cache group names no pool"))?;
-        pool.bytes_per_token()
-            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error.to_string()))?;
-        Ok(FullHistoryPagedCache {
-            pool,
-            layers: group.layers.clone(),
-        })
-    }
-
-    /// Bytes required by every cache group across `chips` physical ranks.
-    ///
-    /// Pool page sizes are per layer and per rank. This returns the aggregate allocation for all
-    /// layers, blocks, groups, and ranks, using the same geometry checks as [`super::Cache::new`].
-    pub fn allocation_bytes(&self, blocks: usize, chips: usize) -> io::Result<usize> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        if chips == 0 {
-            return Err(invalid("cache chip count must be positive"));
-        }
-        let sizes = self.sizes(blocks)?;
-        sizes
-            .iter()
-            .zip(&self.groups)
-            .try_fold(0usize, |total, (bytes_per_layer, group)| {
-                group
-                    .layers
-                    .len()
-                    .checked_mul(*bytes_per_layer)
-                    .and_then(|bytes| bytes.checked_mul(chips))
-                    .and_then(|bytes| total.checked_add(bytes))
-                    .ok_or_else(|| invalid("cache allocation size overflows"))
-            })
-    }
-
-    /// Maximum equal block count for these cache specs within a per-rank byte budget.
-    ///
-    /// `others` are additional caches that share the same rank-local device memory and block
-    /// count, such as a speculative draft decoder. The result also respects every pool's I32 byte
-    /// offset limit.
-    pub fn max_blocks_for_budget(
-        &self,
-        budget_bytes: usize,
-        others: &[&Self],
-    ) -> io::Result<usize> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let mut bytes_per_block = 0usize;
-        let mut offset_limit = usize::MAX;
-        for spec in std::iter::once(self).chain(others.iter().copied()) {
-            bytes_per_block = bytes_per_block
-                .checked_add(spec.allocation_bytes(1, 1)?)
-                .ok_or_else(|| invalid("cache block allocation size overflows"))?;
-            for group in &spec.groups {
-                let pool = &spec.pools[group.pool];
-                offset_limit = offset_limit.min((1usize << 31) / pool.bytes);
-            }
-        }
-        if bytes_per_block == 0 {
-            return Err(invalid("cache block allocation size is empty"));
-        }
-        Ok((budget_bytes / bytes_per_block).min(offset_limit))
     }
 
     /// Bytes one layer of each group occupies for `blocks` blocks. Refuses no blocks or groups,

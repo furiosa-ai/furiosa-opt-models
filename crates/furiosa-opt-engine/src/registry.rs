@@ -183,12 +183,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "LlamaForCausalLM",
         &[
-            Implementation::tiled_catalog::<
+            Implementation::tiled::<
                 llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
                 llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
             >(),
-            Implementation::catalog::<llama::fp8::ForCausalLM>(),
-            Implementation::catalog::<launch::Model<llama::Size<"8B">, form::Affine>>(),
+            Implementation::of::<llama::fp8::ForCausalLM>(),
+            Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine>>(),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -228,7 +228,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Ministral3ForCausalLM", &[]),
     (
         "MistralForCausalLM",
-        &[Implementation::catalog::<
+        &[Implementation::of::<
             launch::Model<llama::Size<"Mistral-7B">, form::Affine>,
         >()],
     ),
@@ -291,33 +291,33 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
-            Implementation::catalog::<qwen3::fp8::ForCausalLM>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
-            Implementation::catalog::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
+            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<qwen3::fp8::ForCausalLM>(),
+            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
+            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
+            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
         ],
     ),
     ("Qwen3ForRewardModel", &[]),
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::catalog::<launch::Classifier<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::of::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::of::<launch::Classifier<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::of::<launch::Classifier<qwen3::Size<"8B">, form::Affine>>(),
         ],
     ),
     (
         "Qwen3Model",
         &[
-            Implementation::catalog::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::catalog::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::catalog::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::catalog::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(),
+            Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
+            Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
+            Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
         ],
     ),
     ("Qwen3MoeForCausalLM", &[]),
@@ -858,26 +858,6 @@ impl Implementation {
         D: Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
     {
         Self::tiled::<D, D>()
-    }
-
-    /// Register an existing built-in decoder root through the shared catalog launch path.
-    pub(crate) const fn catalog<R: decoder::catalog::Root>() -> Self
-    where
-        decoder::CatalogDecoder<R>:
-            Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
-    {
-        Self::of::<decoder::CatalogDecoder<R>>()
-    }
-
-    /// Register adaptive and fixed roots through that same catalog path.
-    pub(crate) const fn tiled_catalog<A: decoder::catalog::Root, F: decoder::catalog::Root>() -> Self
-    where
-        decoder::CatalogDecoder<A>:
-            Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
-        decoder::CatalogDecoder<F>:
-            Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
-    {
-        Self::tiled::<decoder::CatalogDecoder<A>, decoder::CatalogDecoder<F>>()
     }
 
     /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.

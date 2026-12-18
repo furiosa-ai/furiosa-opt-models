@@ -8,7 +8,6 @@ import typing
 
 import numpy
 import numpy.typing
-
 import typing_extensions
 
 import furiosa_opt_engine as engine

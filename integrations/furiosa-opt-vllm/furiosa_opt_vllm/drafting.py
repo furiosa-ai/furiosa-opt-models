@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING, final
 from vllm.platforms import current_platform
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
-from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_vllm.batch import Row, ScheduledInputRow, ScheduledSequence
 from furiosa_opt_vllm.decoder import PES, Decoder
 from furiosa_opt_vllm.device import read

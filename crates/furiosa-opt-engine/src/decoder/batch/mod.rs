@@ -12,11 +12,10 @@ mod operands;
 mod staging;
 
 pub use compact::Table;
-pub use staging::{GroupOperands, Staged, StagedGroup};
+pub use staging::Staged;
 
-use super::{Binding, Cache, Group, HbmTensor, Keep, Kind, Limits, Pool, Request};
+use super::{Binding, Cache, Group, Keep, Kind, Limits, Request};
 use furiosa_opt_models::ops::index::table::FIELDS;
-use furiosa_opt_models::tensor::memory::dtype;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
 
@@ -81,14 +80,10 @@ impl<D: Scalar, Row: M> Rows<D, Row> {
 /// The plan of one call: every request's appended rows, in request order, and the adapters `A`
 /// they run with.
 pub struct Batch<'a, A> {
-    /// Each cache group's block and byte format, in spec order.
-    pools: Vec<Pool>,
     /// Each cache group's compact history, in spec order.
     compact: Vec<compact::Descriptor>,
     /// Each request's token IDs and the call rows they fill.
     tokens: Vec<(Rows<i32, m![1]>, Range<usize>)>,
-    /// BF16 hidden rows that replace embeddings at call-row offsets.
-    input_overrides: Vec<(usize, HbmTensor)>,
     /// Each cache group's appended rows of every request in call row order: what a launch's
     /// attention front plans.
     appended: Vec<Vec<operands::Appended>>,
@@ -115,7 +110,7 @@ impl<'a, A> Batch<'a, A> {
         }
         // A windowed group's table is indexed by position as a whole one is; the read drops the
         // blocks below a row's window, so the host checks every group alike.
-        let pools: Vec<Pool> = (limits.cache.groups.iter())
+        let blocks: Vec<usize> = (limits.cache.groups.iter())
             .map(|group| match group {
                 Group {
                     pool,
@@ -125,18 +120,14 @@ impl<'a, A> Batch<'a, A> {
                     .cache
                     .pools
                     .get(*pool)
-                    .copied()
+                    .map(|pool| pool.block)
                     .ok_or_else(|| invalid("cache group names no pool")),
                 _ => Err(unsupported("a call plans paged cache groups")),
             })
             .collect::<io::Result<_>>()?;
-        if pools.is_empty() {
+        if blocks.is_empty() {
             return Err(unsupported("a call plans paged cache groups"));
         }
-        if limits.input_override_width == Some(0) {
-            return Err(invalid("decoder input override width must be positive"));
-        }
-        let blocks: Vec<usize> = pools.iter().map(|pool| pool.block).collect();
         if requests.is_empty() {
             return Err(invalid("call has no requests"));
         }
@@ -159,6 +150,9 @@ impl<'a, A> Batch<'a, A> {
             }
             if request.mask.is_some() {
                 return Some(unsupported("visibility masks are not served"));
+            }
+            if !request.overrides.is_empty() {
+                return Some(unsupported("row overrides are not served"));
             }
             let len = request.tokens.len();
             let end = request.cached.saturating_add(len);
@@ -193,54 +187,6 @@ impl<'a, A> Batch<'a, A> {
         if let Some(error) = requests.iter().find_map(refusal) {
             return Err(error);
         }
-        let bf16_dtype = dtype::<bf16>()?;
-        let mut override_width = None;
-        for request in requests {
-            let mut previous_end = None;
-            for (offset, rows) in &request.overrides {
-                let [count, width] = match rows.shape.as_slice() {
-                    [count, width] => [*count, *width],
-                    _ => return Err(invalid("input override rows must have rank two")),
-                };
-                let end = offset
-                    .checked_add(count)
-                    .filter(|end| *end <= request.tokens.len())
-                    .ok_or_else(|| invalid("input override rows exceed appended tokens"))?;
-                if count == 0 || width == 0 || rows.dtype != bf16_dtype {
-                    return Err(invalid(
-                        "input override rows must be non-empty BF16 hidden rows",
-                    ));
-                }
-                match limits.input_override_width {
-                    Some(expected) if width == expected => {}
-                    Some(_) => {
-                        return Err(invalid(
-                            "input override width does not match decoder hidden size",
-                        ));
-                    }
-                    None => return Err(unsupported("decoder does not accept input override rows")),
-                }
-                let expected_bytes = count
-                    .checked_mul(width)
-                    .and_then(|elements| elements.checked_mul(size_of::<bf16>()))
-                    .ok_or_else(|| invalid("input override row extent overflows"))?;
-                if rows.buffer.size() != expected_bytes {
-                    return Err(invalid(
-                        "input override shape does not match its HBM buffer",
-                    ));
-                }
-                if previous_end.is_some_and(|previous| *offset < previous) {
-                    return Err(invalid(
-                        "input override spans must be ordered and non-overlapping",
-                    ));
-                }
-                if override_width.is_some_and(|previous| previous != width) {
-                    return Err(invalid("input override rows must share one hidden width"));
-                }
-                previous_end = Some(end);
-                override_width = Some(width);
-            }
-        }
         let spans = layout(requests.iter().map(|request| request.tokens.len()));
         let count = spans.iter().map(|span| span.end).max().unwrap_or(0);
         if count > limits.rows {
@@ -265,26 +211,6 @@ impl<'a, A> Batch<'a, A> {
                 Keep::Range(from, to) => span.start + from..span.start + to,
             })
             .collect();
-        let input_overrides = requests
-            .iter()
-            .zip(&spans)
-            .flat_map(|(request, span)| {
-                request
-                    .overrides
-                    .iter()
-                    .map(move |(offset, rows)| (span.start + *offset, rows))
-            })
-            .map(|(offset, rows)| {
-                Ok((
-                    offset,
-                    HbmTensor {
-                        buffer: rows.buffer.alias(..).map_err(io::Error::other)?,
-                        shape: rows.shape.clone(),
-                        dtype: rows.dtype,
-                    },
-                ))
-            })
-            .collect::<io::Result<Vec<_>>>()?;
         let mut ascending = kept.clone();
         ascending.sort_unstable();
         let mut slots = vec![None; count];
@@ -314,13 +240,11 @@ impl<'a, A> Batch<'a, A> {
         });
         let (compact, appended) = groups.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
         Ok(Self {
-            pools,
             compact,
             appended,
             tokens: (requests.iter().zip(spans))
                 .map(|(request, rows)| (request.tokens.clone(), rows))
                 .collect(),
-            input_overrides,
             kept,
             adapters: Binding::new(adapters, slots),
         })
@@ -334,21 +258,6 @@ impl<'a, A> Batch<'a, A> {
     /// The adapters the call runs, bound to its slots and rows; none when no row runs with one.
     pub fn adapters(&self) -> Option<&Binding<'a, A>> {
         self.adapters.as_ref()
-    }
-
-    /// BF16 feature rows that replace token embeddings, indexed by call-row offset.
-    pub fn input_overrides(&self) -> &[(usize, HbmTensor)] {
-        &self.input_overrides
-    }
-
-    /// Each request's device-resident token rows and their contiguous call-row span, in call order.
-    ///
-    /// Model-specific launch adapters can tile or batch the HBM rows without reading token IDs on
-    /// the host. The span indexes the call's staged rows and output selection.
-    pub fn token_segments(&self) -> impl Iterator<Item = (&Rows<i32, m![1]>, Range<usize>)> + '_ {
-        self.tokens
-            .iter()
-            .map(|(tokens, rows)| (tokens, rows.clone()))
     }
 
     /// Each call row as a segment of its own in cache group `group`, its history the request's
@@ -392,7 +301,6 @@ mod tests {
                 }],
             },
             adapters: 0,
-            input_override_width: None,
         }
     }
 
@@ -683,57 +591,19 @@ mod tests {
                 },
                 "visibility masks are not served",
             ),
+            (
+                Request {
+                    overrides: vec![(0, values()?)],
+                    ..plain()?
+                },
+                "row overrides are not served",
+            ),
         ];
         for (request, message) in cases {
             let error = plan(&[request], &limits, &cache).err().expect(message);
             assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{message}");
             assert_eq!(error.to_string(), message);
         }
-        let rows = HbmTensor {
-            buffer: values()?,
-            shape: vec![1, 2],
-            dtype: dtype::<bf16>()?,
-        };
-        let request = Request {
-            overrides: vec![(0, rows)],
-            ..plain()?
-        };
-        let error = plan(std::slice::from_ref(&request), &limits, &cache)
-            .err()
-            .expect("decoder without an override width refuses media rows");
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-        assert_eq!(
-            error.to_string(),
-            "decoder does not accept input override rows"
-        );
-
-        let override_limits = Limits {
-            input_override_width: Some(2),
-            ..limits.clone()
-        };
-        let batch = plan(std::slice::from_ref(&request), &override_limits, &cache)?;
-        assert_eq!(batch.input_overrides()[0].0, 0);
-        assert_eq!(batch.input_overrides()[0].1.shape, [1, 2]);
-
-        let wrong_width = Request {
-            overrides: vec![(
-                0,
-                HbmTensor {
-                    buffer: HbmBuffer::alloc(&device, 6).map_err(io::Error::other)?,
-                    shape: vec![1, 3],
-                    dtype: dtype::<bf16>()?,
-                },
-            )],
-            ..plain()?
-        };
-        let error = plan(&[wrong_width], &override_limits, &cache)
-            .err()
-            .expect("mismatched hidden width must fail before launch");
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "input override width does not match decoder hidden size"
-        );
         let planned = |edit: &dyn Fn(&mut Vec<Group>)| -> io::Result<io::Error> {
             let mut layered = limits.clone();
             edit(&mut layered.cache.groups);

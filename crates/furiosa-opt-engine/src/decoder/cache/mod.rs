@@ -6,7 +6,7 @@
 mod spec;
 mod storage;
 
-pub use spec::{CacheSpec, FullHistoryPagedCache, Group, Kind, Pool};
+pub use spec::{CacheSpec, Group, Kind, Pool};
 pub use storage::Cache;
 #[cfg(test)]
 use storage::Views;
@@ -95,32 +95,6 @@ mod tests {
             assert_eq!(error.to_string(), message);
         }
         assert!(paged(64, 0..1).sizes(1 << 25).is_ok());
-    }
-
-    /// A budget covers every group's layers and the draft cache sharing the same ranks.
-    #[test]
-    fn limits_blocks_by_all_layers_and_shared_caches() -> io::Result<()> {
-        let mut target = paged(64, 0..2);
-        target.pools.push(Pool {
-            block: 16,
-            bytes: 32,
-        });
-        target.groups.push(Group {
-            pool: 1,
-            layers: 2..3,
-            kind: Kind::State,
-        });
-        let draft = paged(16, 0..3);
-        let budget = 208 * 8 - 1;
-        let blocks = target.max_blocks_for_budget(budget, &[&draft])?;
-        assert_eq!(blocks, 7);
-        let allocated = |blocks| -> io::Result<usize> {
-            Ok(target.allocation_bytes(blocks, 1)? + draft.allocation_bytes(blocks, 1)?)
-        };
-        assert!(allocated(blocks)? <= budget);
-        assert!(allocated(blocks + 1)? > budget);
-        assert_eq!(target.max_blocks_for_budget(207, &[&draft])?, 0);
-        Ok(())
     }
 
     /// The first loan of a type builds its views and later loans borrow them, one at a time; a

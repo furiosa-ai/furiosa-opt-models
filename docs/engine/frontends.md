@@ -16,7 +16,7 @@ The `keep` setting chooses which rows a call returns:
 | --- | --- |
 | Part of a prompt that continues in a later step | `Keep.NONE`: the call only writes keys and values |
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row used to select the next token |
-| Prompt logprobs or pooling | `Keep.ALL`: every appended row |
+| Pooling over all positions | `Keep.ALL`: every appended row |
 
 A decoder call returns greedy tokens on the device, which the next call can use without a host copy. Requests that need vocabulary scores or change the token distribution are refused because the served decoders do not return those scores. The frontend retains scheduling and completion handling; each plugin page describes its own greedy eligibility rules.
 

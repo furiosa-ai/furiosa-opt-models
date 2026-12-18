@@ -789,21 +789,6 @@ impl HostTensor {
     }
 }
 
-impl HostTensor {
-    fn numpy_bf16_bits(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if self.dtype != Dtype::BF16 {
-            return Err(PyValueError::new_err("expected a BF16 tensor"));
-        }
-        self.buffer
-            .chunks_exact(2)
-            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
-            .collect::<Vec<_>>()
-            .into_pyarray(py)
-            .call_method1("reshape", (self.shape(),))
-            .map(Bound::unbind)
-    }
-}
-
 /// Dense row-major elements in a `HbmBuffer`, the same on each chip; a call's launches may write it
 /// after the call returns, and later calls, `to_host` and `wait` wait for them.
 #[gen_stub_pyclass]
@@ -976,15 +961,6 @@ impl HbmTensor {
     /// Copy a tensor to a NumPy array without exposing intermediate tensor handles to Python.
     pub(crate) fn to_host_numpy(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
         self.to_host_tensor(py)?.numpy(py).map_err(Error::from)
-    }
-
-    pub(crate) fn to_host_bf16_bits(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
-        if self.dtype != Dtype::BF16 {
-            return Err(PyValueError::new_err("expected a BF16 tensor").into());
-        }
-        self.to_host_tensor(py)?
-            .numpy_bf16_bits(py)
-            .map_err(Error::from)
     }
 
     /// Copy one-dimensional I32 token outputs into Rust memory after tracked work ends.

@@ -7,11 +7,10 @@
 //!   work item of its own, so a row's values do not depend on how its prompt splits across calls.
 //! - Slots and chunk tables are pool byte offsets, selected rows blocked hidden-row byte offsets.
 
-use super::super::Pool;
 use super::Batch;
 use furiosa_opt_models::ops::attention::full::paged::{Plan, Tiling, chunks};
 use furiosa_opt_models::ops::index::table::FIELDS;
-use furiosa_opt_models::tensor::cache::Block;
+use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
 use std::{io, ops::Range};
 
@@ -50,27 +49,30 @@ struct Plans<W> {
 
 impl<W: AxisName> Plans<W> {
     /// The launch of `appended`, in call row order, returning the call rows `kept`, for the cache
-    /// pool, tiled as `tiling` says; refuses what the launch cannot hold.
-    fn new<Capacity: AxisName, Reach: AxisName, Sequences: AxisName>(
+    /// blocks of `KvHeads` heads of `Head` features, tiled as `tiling` says; refuses what the
+    /// launch cannot hold.
+    fn new<
+        Capacity: AxisName,
+        Reach: AxisName,
+        Sequences: AxisName,
+        KvHeads: AxisName,
+        Head: AxisName,
+    >(
         appended: &[Appended],
         kept: &[usize],
         tiling: Tiling,
-        pool: Pool,
     ) -> io::Result<Self> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let unsupported = |message| io::Error::new(io::ErrorKind::Unsupported, message);
         let int =
             |value: usize| i32::try_from(value).map_err(|_| invalid("an operand exceeds I32"));
         let rows = appended.last().map_or(0, |request| request.rows.end);
         if rows > Capacity::SIZE {
             return Err(invalid("live rows exceed the compiled envelope"));
         }
-        if pool.block != Block::SIZE {
-            return Err(unsupported(
-                "cache block size differs from compiled attention",
-            ));
-        }
-        let (slot, table) = (pool.bytes_per_token()?, pool.bytes);
+        let (slot, table) = (
+            Blocks::<KvHeads, Head>::ROW_STRIDE as usize,
+            Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+        );
         let mut plans = Self {
             positions: (0..Capacity::SIZE).map(int).collect::<io::Result<_>>()?,
             slots: vec![0; Reach::SIZE],
@@ -156,17 +158,11 @@ impl<A> Batch<'_, A> {
         group: usize,
         tiling: Tiling,
     ) -> io::Result<Vec<(Vec<i32>, usize)>> {
-        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let appended = self
-            .appended
-            .get(group)
-            .ok_or_else(|| invalid("cache group index is outside the call"))?;
-        let pool = *self
-            .pools
-            .get(group)
-            .ok_or_else(|| invalid("cache group index is outside the call"))?;
-        let plans =
-            Plans::<W>::new::<Capacity, Reach, Sequences>(appended, &self.kept, tiling, pool)?;
+        let plans = Plans::<W>::new::<Capacity, Reach, Sequences, KvHeads, Head>(
+            &self.appended[group],
+            &self.kept,
+            tiling,
+        )?;
         let items =
             Plan::new::<KvHeads, G, Head, Waves, Reach>(&plans.decode, &plans.history, tiling);
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
@@ -195,7 +191,6 @@ impl<A> Batch<'_, A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_models::tensor::cache::Blocks;
 
     axes![
         Capacity = 64,
@@ -224,15 +219,7 @@ mod tests {
                 blocks: blocks.to_vec(),
             })
             .collect();
-        Plans::new::<Capacity, Reach, Sequences>(
-            &appended,
-            kept,
-            tiling,
-            Pool {
-                block: Block::SIZE,
-                bytes: BYTES as usize,
-            },
-        )
+        Plans::new::<Capacity, Reach, Sequences, KvHeads, Head>(&appended, kept, tiling)
     }
 
     /// The plans of requests `(rows, cached, blocks)` in call row order, keeping `kept`.

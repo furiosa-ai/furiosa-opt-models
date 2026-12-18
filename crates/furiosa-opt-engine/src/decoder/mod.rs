@@ -19,13 +19,11 @@
 mod adapters;
 mod batch;
 mod cache;
-pub(crate) mod catalog;
 pub mod frontend;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Batch, GroupOperands, Rows, Staged, StagedGroup, Table};
-pub use cache::{Cache, CacheSpec, FullHistoryPagedCache, Group, Kind, Pool};
-pub(crate) use catalog::CatalogDecoder;
+pub use batch::{Batch, Rows, Staged, Table};
+pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 
 use crate::load::{self, Quantization};
 use crate::registry::Implementation;
@@ -129,8 +127,6 @@ pub struct Limits {
     pub cache: CacheSpec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
     pub adapters: usize,
-    /// Hidden width required by precomputed embedding rows; `None` refuses input overrides.
-    pub input_override_width: Option<usize>,
 }
 
 /// What a call returns of each kept row.
@@ -175,8 +171,6 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 pub trait Model: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
-    /// Width of each output row, when statically known.
-    const OUTPUT_WIDTH: Option<usize> = None;
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
@@ -214,11 +208,6 @@ pub trait Model: Send + Sync {
     ) -> impl Future<Output = io::Result<Self::Output>> + Send {
         async move {
             let submission = self.call_tracked(device, layers, batch, tiling).await?;
-            submission
-                .completion
-                .ended()
-                .await
-                .map_err(io::Error::other)?;
             Ok(submission.output)
         }
     }
@@ -304,14 +293,6 @@ pub trait Served: Send + Sync {
 
     /// What a call returns of each kept row.
     fn output(&self) -> Output;
-
-    fn output_width(&self) -> Option<usize> {
-        None
-    }
-
-    fn supports_input_overrides(&self) -> bool {
-        self.limits().input_override_width.is_some()
-    }
 
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
     fn adapters(&self) -> Option<adapters::Loader>;
@@ -489,10 +470,6 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
 
     fn output(&self) -> Output {
         D::OUTPUT
-    }
-
-    fn output_width(&self) -> Option<usize> {
-        D::OUTPUT_WIDTH
     }
 
     fn adapters(&self) -> Option<adapters::Loader> {
@@ -801,14 +778,6 @@ impl Decoder {
         self.served.output()
     }
 
-    pub fn output_width(&self) -> Option<usize> {
-        self.served.output_width()
-    }
-
-    pub fn supports_input_overrides(&self) -> bool {
-        self.served.supports_input_overrides()
-    }
-
     pub fn adapters(&self) -> Option<adapters::Loader> {
         self.served.adapters()
     }
@@ -1115,16 +1084,17 @@ where
 
     // The root is captured and launched in place, never held across an await: that `Send` check
     // erases lifetimes and cannot prove the root's higher-ranked bounds.
-    fn call(
+    fn call_tracked(
         &self,
         device: &mut Device,
         layers: &mut Self::Layers,
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+    ) -> impl Future<Output = io::Result<Submission<Self::Output>>> + Send {
         let root = self;
         async move {
-            let mut reads = batch.operands::<
+            let (buffer, completion) = {
+                let mut reads = batch.operands::<
                 launch::Capacity<R::Size>,
                 <R::Size as Decode>::Reach,
                 <R::Size as Decode>::Sequences,
@@ -1134,63 +1104,83 @@ where
                 launch::Waves<R::Size>,
                 <R::Size as Decode>::Windows,
             >(0, tiling)?;
-            if let Some(binding) = batch.adapters() {
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
-            }
-            // ponytail: placed each call; a load-lifetime place would spare two small uploads a
-            // call.
-            let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
-            // Staged last, so nothing of the size's axes is held across an await.
-            let (staged, views) = batch
+                if let Some(binding) = batch.adapters() {
+                    reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
+                    reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
+                }
+                // ponytail: placed each call; a load-lifetime place would spare two small uploads a
+                // call.
+                let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
+                // Staged last, so nothing of the size's axes is held across an await.
+                let (staged, views) = batch
                 .stage::<
                     launch::Capacity<R::Size>,
                     Tables<launch::Capacity<R::Size>, <R::Size as Decode>::Windows>,
                     Chip,
                 >(device, &reads, (0, Table::Blocks))
                 .await?;
-            let mut views = views.into_iter();
-            let mut next =
-                || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
-            let operands: launch::Operands<R::Size> = key_value::Operands {
-                batch: key_value::Batch {
-                    positions: alias(&next()?, ..)?,
-                    slot: alias(&next()?, ..)?,
-                },
-                work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
-                selected: Selected {
-                    live: alias(&next()?, ..)?,
-                    rows: alias(&next()?, ..)?,
-                },
-                slots: PhantomData,
+                let mut views = views.into_iter();
+                let mut next =
+                    || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
+                let operands: launch::Operands<R::Size> = key_value::Operands {
+                    batch: key_value::Batch {
+                        positions: alias(&next()?, ..)?,
+                        slot: alias(&next()?, ..)?,
+                    },
+                    work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
+                    selected: Selected {
+                        live: alias(&next()?, ..)?,
+                        rows: alias(&next()?, ..)?,
+                    },
+                    slots: PhantomData,
+                };
+                let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
+                let mut input: launch::Input<'_, R::Size> =
+                    Input::new(tokens, staged.count, &operands);
+                let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
+                let (place, completion) = match batch.adapters() {
+                    None => {
+                        let slots = (0..<R::Size as Geometry>::LAYERS)
+                            .map(|_| <launch::Layer>::default())
+                            .collect();
+                        submit(device, root, &mut input, (layers, slots), place)?
+                    }
+                    Some(binding) => {
+                        let selections = (
+                            adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
+                            adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                        );
+                        let held = binding.held();
+                        let slots = (0..<R::Size as Geometry>::LAYERS)
+                            .map(|at| -> launch::Layer<Held<'_, R>> {
+                                let states = <R::Adapting as Adapting<R::Size>>::states(
+                                    held,
+                                    at,
+                                    &selections,
+                                );
+                                (Default::default(), states)
+                            })
+                            .collect();
+                        submit(device, root, &mut input, (layers, slots), place)?
+                    }
+                };
+                (place.into_buffer(), completion)
             };
-            let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
-            let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
-            let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
-            let place = match batch.adapters() {
-                None => {
-                    let slots = (0..<R::Size as Geometry>::LAYERS)
-                        .map(|_| <launch::Layer>::default())
-                        .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
-                }
-                Some(binding) => {
-                    let selections = (
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
-                    );
-                    let held = binding.held();
-                    let slots = (0..<R::Size as Geometry>::LAYERS)
-                        .map(|at| -> launch::Layer<Held<'_, R>> {
-                            let states =
-                                <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
-                            (Default::default(), states)
-                        })
-                        .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
+            let rows = match Rows::new(&buffer, 0..batch.kept().len()) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return match completion.ended().await {
+                        Ok(()) => Err(error),
+                        Err(drain) => Err(io::Error::new(
+                            error.kind(),
+                            format!(
+                                "output view failed: {error}; accepted work failed while draining: {drain}"
+                            ),
+                        )),
+                    };
                 }
             };
-            Rows::new(&place.into_buffer(), 0..batch.kept().len())
+            Ok(Submission::new(rows, completion))
         }
     }
 }
@@ -1226,7 +1216,6 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             }],
         },
         adapters,
-        input_override_width: None,
     }
 }
 
@@ -1239,7 +1228,7 @@ fn submit<'i, 'a, 'b, R, L>(
     input: &'i mut launch::Input<'a, R::Size>,
     (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
     place: R::Place,
-) -> io::Result<R::Place>
+) -> io::Result<(R::Place, Completion)>
 where
     R: Root + DeviceSend,
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
@@ -1260,13 +1249,14 @@ where
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
     let state: launch::State<'_, R::Size, _, R::Place> = &mut places;
-    launch(forward, (&mut *device, root, (), state, input))
-        .output(&mut ())
-        .submit()
-        .accepted()
-        .map(drop)
-        .map_err(io::Error::other)?;
-    Ok(places.1)
+    let completion = Completion::new(
+        launch(forward, (&mut *device, root, (), state, input))
+            .output(&mut ())
+            .submit()
+            .accepted()
+            .map_err(io::Error::other)?,
+    );
+    Ok((places.1, completion))
 }
 
 #[cfg(test)]
