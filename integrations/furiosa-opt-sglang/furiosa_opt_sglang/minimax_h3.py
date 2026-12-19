@@ -121,7 +121,9 @@ class _EngineModule(nn.Module):
         self.component = component
 
     @staticmethod
-    def _host(host: object) -> object:
+    def _from_engine_host(host: object) -> object:
+        """Convert engine output arrays; uint16 storage contains BF16 bit patterns."""
+
         def tensor(value: np.ndarray[Any, Any]) -> torch.Tensor:
             result = torch.from_numpy(value)
             return result.view(torch.bfloat16) if value.dtype == np.uint16 else result
@@ -138,7 +140,7 @@ class _TextEncoderModule(_EngineModule):
             raise TypeError("text encoder requires one input_ids argument")
         if kwargs:
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
-        return self._host(self.component.prepare(args[0]).forward().to_host())
+        return self._from_engine_host(self.component.prepare(args[0]).forward().to_host())
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -161,7 +163,7 @@ class _VideoDecoderModule(_EngineModule):
         prepared = self.component.prepare(
             args[0], kwargs.get("frame_num"), kwargs.get("process_image", False)
         )
-        return self._host(prepared.forward().to_host())
+        return self._from_engine_host(prepared.forward().to_host())
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
@@ -180,7 +182,7 @@ class _AudioDecoderModule(_EngineModule):
             raise TypeError("audio decoder requires one latents argument")
         if kwargs:
             raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-        return self._host(self.component.prepare(args[0]).forward().to_host())
+        return self._from_engine_host(self.component.prepare(args[0]).forward().to_host())
 
     def decode(self, z: object) -> object:
         return self.forward(z)
@@ -248,7 +250,9 @@ class _TransformerModule(_EngineModule):
         prepared = prepare_transformer(
             cast("engine.minimax_h3.Transformer", self.component), **call
         )
-        return cast(tuple[torch.Tensor, torch.Tensor], self._host(prepared.forward().to_host()))
+        return cast(
+            tuple[torch.Tensor, torch.Tensor], self._from_engine_host(prepared.forward().to_host())
+        )
 
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""
@@ -268,7 +272,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
 
         self._model_index = None
         self._engine_pipeline = None
-        validate_options(server_args)
+        normalize_and_validate_options(server_args)
         self._placement = engine.Placement.visible(
             range(engine.minimax_h3.Pipeline.chips), range(8)
         )
@@ -338,8 +342,8 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         return self
 
 
-def validate_options(server_args: ServerArgs) -> None:
-    """Refuse settings that would move compute or admit unsupported H3 requests."""
+def normalize_and_validate_options(server_args: ServerArgs) -> None:
+    """Normalize H3 startup options, pin their revision, and reject unsupported execution."""
     import furiosa_opt_engine as engine
 
     engine_components = frozenset(engine.minimax_h3.Pipeline.names)

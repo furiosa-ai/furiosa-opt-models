@@ -17,7 +17,7 @@ from furiosa_opt_sglang.minimax_h3 import (
     _TextEncoderModule,
     _TransformerModule,
     _VideoDecoderModule,
-    validate_options,
+    normalize_and_validate_options,
 )
 
 
@@ -203,40 +203,42 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
 
     monkeypatch.setattr(minimax_h3.current_platform, "is_cpu", lambda: True)
     options = _server_args()
-    validate_options(options)
+    normalize_and_validate_options(options)
     assert options.revision == "42ed227ee7df40d41602854ae760620d6eb651fe"
 
     options = _server_args(model_subfolder="fl2va")
-    validate_options(options)
+    normalize_and_validate_options(options)
     assert options.model_subfolder == "FL2VA"
 
     options = _server_args(model_variant="", model_subfolder="")
-    validate_options(options)
+    normalize_and_validate_options(options)
     assert options.model_variant is None and options.model_subfolder is None
 
-    validate_options(_server_args(component_quantizations={"transformer": None}))
+    normalize_and_validate_options(_server_args(component_quantizations={"transformer": None}))
 
     options = _server_args(component_weights_paths={"transformer": "/tmp/override.safetensors"})
     with pytest.raises(NotImplementedError, match="weight overrides"):
-        validate_options(options)
+        normalize_and_validate_options(options)
     with pytest.raises(NotImplementedError, match="transformer_weights_path"):
-        validate_options(_server_args(transformer_weights_path="/tmp/override.safetensors"))
+        normalize_and_validate_options(
+            _server_args(transformer_weights_path="/tmp/override.safetensors")
+        )
     with pytest.raises(NotImplementedError, match="quantization"):
-        validate_options(_server_args(quantization="int8"))
+        normalize_and_validate_options(_server_args(quantization="int8"))
 
     with pytest.raises(NotImplementedError, match="requires revision"):
-        validate_options(_server_args(revision="main"))
+        normalize_and_validate_options(_server_args(revision="main"))
     with pytest.raises(ValueError, match="one active request"):
-        validate_options(_server_args(batching_max_size=2))
+        normalize_and_validate_options(_server_args(batching_max_size=2))
 
     options = _server_args(should_start_component_on_cpu=lambda name: name == "transformer")
     with pytest.raises(NotImplementedError, match="component offloading"):
-        validate_options(options)
+        normalize_and_validate_options(options)
 
     with pytest.raises(NotImplementedError, match="compilation"):
-        validate_options(_server_args(regional_compile=True))
+        normalize_and_validate_options(_server_args(regional_compile=True))
     with pytest.raises(NotImplementedError, match="ComfyUI"):
-        validate_options(_server_args(comfyui_mode=True))
+        normalize_and_validate_options(_server_args(comfyui_mode=True))
 
     from sglang.multimodal_gen.runtime.layers.attention import selector
 
@@ -384,6 +386,9 @@ def test_video_postprocessor_preserves_checkpoint_settings() -> None:
     assert processor.crop_mode == "center"
     assert processor.transform.mean == (0.5, 0.5, 0.5)
     assert processor.use_3d_conv is True
+    assert processor.tokens_chunk_size == 5
+    assert processor.token_overlap == 2
+    assert processor.frame_overlap == 5
 
 
 def test_pipeline_rejects_unavailable_chip_placement_before_loading_checkpoint(
