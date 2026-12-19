@@ -155,7 +155,9 @@ class _VideoDecoderModule(_EngineModule):
     def prepare_decoder_autocast_weights(self, dtype: torch.dtype) -> int:
         """Engine-owned decoder weights require no PyTorch autocast preparation."""
         if dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError(f"MiniMax H3 decoder autocast weights require fp16 or bf16, got {dtype}")
+            raise ValueError(
+                f"MiniMax H3 decoder autocast weights require fp16 or bf16, got {dtype}"
+            )
         return 0
 
     @override
