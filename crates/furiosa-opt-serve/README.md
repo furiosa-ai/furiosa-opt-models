@@ -44,13 +44,13 @@ The source boundaries follow the request's transformation and resource ownership
 | Configuration and model profiles | `config.rs`, `profiles.rs` | `ServeConfig`, `ModelConfig`, `SchedulerConfig`, `ScoringTaskProfile` |
 | Typed service inputs and outputs | `request/` | `ServiceRequest`, `GenerateInput`, `GenerationEvent`, task results |
 | Executor contracts | `ports.rs` | Generation, scoring, encoding, and video executor traits |
-| Composition and orchestration | `service/` | `ServeEngine`, builder, executor registry, dispatch, inspection, benchmark |
+| Composition and orchestration | `service/` | `ServeEngine`, builder, executor registry, dispatch, serve inspection reports, benchmark |
 | Wire protocols | `api/http/`, `api/openai/` | HTTP server, native handlers, OpenAI DTOs, collection and streaming |
 | Input preparation | `preprocessing/` | `Processor`, Gemma4 media processor, prepared media and token spans |
 | Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |
 | Accepted decoder work | `execution/`, `execution/group/` | `EngineExecutor`, worker state, generation/score execution, stop matching |
 | Cache leases and reuse | `execution/cache/` | `PagedCache`, sequence leases, prefix index, page pools |
-| Concrete model execution | `execution/model/` | Decoder load/step/cache, `media_encoding` load/upload/readback, H3 pipeline/layout |
+| Concrete model execution | `execution/model/` | Checkpoint inspection (`inspection.rs`), decoder load/step/cache, `media_encoding` load/upload/readback, H3 pipeline/layout |
 | Media orchestration and packaging | `media/` | Encoding/video workers, URL fetching, H3 denoising schedule and MP4 packaging |
 
 `checkpoint.rs` owns resolved model identity, `topology.rs` and `placement.rs` own logical and physical placement, and `devices.rs` owns the preopened-device handoff. `origins.rs` owns remote-origin policy. `lifecycle.rs`, `metrics.rs`, and `error.rs` provide shared cancellation, observation, and error contracts; transports and implementations consume them.
