@@ -71,6 +71,15 @@ impl Audio {
     }
 }
 
+/// Pure-data topology and tensor widths of a media encoder modality.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderConfig {
+    pub chips: usize,
+    pub input_width: usize,
+    pub output_width: usize,
+}
+
 /// Choices for building a stateless [`Encoder`].
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -193,6 +202,24 @@ impl Encoder {
         self.served.audio_input_width()
     }
 
+    /// Vision modality configuration, or `None` when this encoder has no vision path.
+    pub fn vision_config(&self) -> Option<EncoderConfig> {
+        self.vision_input_width().map(|input_width| EncoderConfig {
+            chips: self.chips,
+            input_width,
+            output_width: self.output_width(),
+        })
+    }
+
+    /// Audio modality configuration, or `None` when this encoder has no audio path.
+    pub fn audio_config(&self) -> Option<EncoderConfig> {
+        self.audio_input_width().map(|input_width| EncoderConfig {
+            chips: self.chips,
+            input_width,
+            output_width: self.output_width(),
+        })
+    }
+
     /// Load this encoder's weights strictly from `checkpoint` into HBM of `device`.
     pub fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Weights, LoadError> {
         self.served.load(device, checkpoint, self.scope)
@@ -291,6 +318,22 @@ mod tests {
         assert_eq!(encoder.output_width(), 3840);
         assert_eq!(encoder.vision_input_width(), Some(6912));
         assert_eq!(encoder.audio_input_width(), Some(640));
+        assert_eq!(
+            encoder.vision_config(),
+            Some(super::EncoderConfig {
+                chips: 1,
+                input_width: 6912,
+                output_width: 3840,
+            })
+        );
+        assert_eq!(
+            encoder.audio_config(),
+            Some(super::EncoderConfig {
+                chips: 1,
+                input_width: 640,
+                output_width: 3840,
+            })
+        );
 
         assert!(matches!(
             Options::new().chips(0),

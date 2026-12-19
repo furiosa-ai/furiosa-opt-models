@@ -803,6 +803,20 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("ZImageTransformer2DModel", &[]),
 ];
 
+/// Execution contract served by a registered root model implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelKind {
+    Decoder,
+    CausalLM,
+    SequenceClassifier,
+    VisionEncoder,
+    AudioEncoder,
+    Vocoder,
+    SpeakerEncoder,
+    CodecEncoder,
+    Diffusion,
+}
+
 /// A type that implements an architecture at one size: its size, its class, the scope it reads a
 /// checkpoint at, and its stateless serving or pipeline entry.
 #[derive(Debug)]
@@ -816,13 +830,16 @@ pub struct Implementation {
 #[derive(Debug)]
 enum Entry {
     Decoder {
+        kind: ModelKind,
         adapters: usize,
         serve: fn(Tiling) -> Box<dyn decoder::Served>,
     },
     Encoder {
+        kind: ModelKind,
         serve: fn() -> Box<dyn encoder::Served>,
     },
     Pipeline {
+        kind: ModelKind,
         chips: usize,
         check: fn(&Checkpoint) -> Result<(), LoadError>,
         type_id: fn() -> TypeId,
@@ -869,11 +886,17 @@ impl Implementation {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
         }
+        let kind = match A::OUTPUT {
+            decoder::Output::Hidden => ModelKind::Decoder,
+            decoder::Output::Tokens => ModelKind::CausalLM,
+            decoder::Output::Scores => ModelKind::SequenceClassifier,
+        };
         Self {
             size: A::SIZE,
             class: A::CLASS,
             scope: A::scope,
             entry: Entry::Decoder {
+                kind,
                 adapters: A::ADAPTERS,
                 serve: |tiling| match tiling {
                     Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
@@ -905,6 +928,7 @@ impl Implementation {
             class: E::CLASS,
             scope: E::scope,
             entry: Entry::Encoder {
+                kind: ModelKind::VisionEncoder,
                 serve: || encoder::Builder::<E>::new().vision().audio().build(),
             },
         }
@@ -917,6 +941,7 @@ impl Implementation {
             class: P::CLASS,
             scope: P::scope,
             entry: Entry::Pipeline {
+                kind: ModelKind::Diffusion,
                 chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
                 type_id: TypeId::of::<P>,
@@ -1055,7 +1080,7 @@ impl Implementation {
 
     pub(crate) fn serve_encoder(&self) -> Box<dyn encoder::Served> {
         match self.entry {
-            Entry::Encoder { serve } => serve(),
+            Entry::Encoder { serve, .. } => serve(),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
         }
     }
@@ -1065,6 +1090,15 @@ impl Implementation {
         match self.entry {
             Entry::Pipeline { check, .. } => check(source),
             Entry::Decoder { .. } | Entry::Encoder { .. } => Ok(()),
+        }
+    }
+
+    /// Execution contract this implementation serves.
+    pub const fn kind(&self) -> ModelKind {
+        match self.entry {
+            Entry::Decoder { kind, .. }
+            | Entry::Encoder { kind, .. }
+            | Entry::Pipeline { kind, .. } => kind,
         }
     }
 
@@ -1097,7 +1131,7 @@ impl Implementation {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARCHITECTURES, Implementation, Tiling};
+    use super::{ARCHITECTURES, Implementation, ModelKind, Tiling};
     use crate::decoder::{Batch, Limits, Model, Output, Rows};
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
     use furiosa_opt_models::models::{Class, Implements};
@@ -1281,5 +1315,32 @@ mod tests {
             Output::Tokens
         );
         assert_eq!(tiled.serve_decoder(Tiling::Fixed).output(), Output::Hidden);
+    }
+
+    /// Every registered implementation reports the root `ModelKind` matching its execution contract.
+    #[test]
+    fn reports_model_kind() {
+        assert_eq!(SIZES[0].kind(), ModelKind::CausalLM);
+        assert_eq!(SIZES[1].kind(), ModelKind::Decoder);
+        let cases = [
+            ("Qwen3ForCausalLM", ModelKind::CausalLM),
+            ("Qwen3Model", ModelKind::Decoder),
+            (
+                "Qwen3ForSequenceClassification",
+                ModelKind::SequenceClassifier,
+            ),
+            (
+                "Gemma4UnifiedForConditionalGeneration",
+                ModelKind::VisionEncoder,
+            ),
+            ("MiniMaxH3Pipeline", ModelKind::Diffusion),
+        ];
+        for (name, expected) in cases {
+            let (_, implementations) = Implementation::listed(&[name]).unwrap();
+            assert!(
+                implementations.iter().all(|entry| entry.kind() == expected),
+                "{name}: expected {expected:?}"
+            );
+        }
     }
 }

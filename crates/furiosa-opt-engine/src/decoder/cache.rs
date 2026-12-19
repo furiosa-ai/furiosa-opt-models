@@ -9,12 +9,181 @@
 
 use super::Model;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_models::tensor::memory::Dtype;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Element encoding stored inside a cache page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    /// Raw elements of `PageFormat::dtype` without an auxiliary scale factor.
+    #[default]
+    Native,
+    /// E4M3 values interpreted with unit scale.
+    Fp8E4M3UnitScale,
+}
+
+/// Physical page layout and element encoding carried across offload and RDMA boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageFormat {
+    pub dtype: Dtype,
+    pub encoding: Encoding,
+    /// Per-page shape excluding the block axis.
+    pub shape: Vec<usize>,
+    /// Byte strides per axis.
+    pub strides: Vec<usize>,
+}
+
+/// Attention history window enforced on a cache group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Window {
+    /// Sliding window covering the most recent positions.
+    Sliding(usize),
+    /// Grouped window of `count` groups, each spanning `size` positions.
+    Groups { size: usize, count: usize },
+}
+
+/// Chip replication policy for cache blocks across a multi-chip device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Copies {
+    /// Every chip stores a copy of each block.
+    #[default]
+    Every,
+    /// Each block is owned by one chip (`block / extent.run`).
+    One,
+}
+
+/// Block-table addressing strategy across cache groups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlockTables {
+    /// One block table shared across groups.
+    #[default]
+    One,
+    /// Independent block table per group.
+    Each,
+    /// Compressed groups packed into shared lane units.
+    Packed,
+}
+
+/// Per-lane page extent for a lane-packed cache layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    /// Maximum blocks owned per chip (`block / run` identifies the owner chip).
+    pub run: usize,
+    /// Total pages per lane, including spares and leading null pages.
+    pub pages: usize,
+    /// Leading null pages before block 0.
+    pub first: usize,
+}
+
+/// Byte span mapping a logical `(group, layer)` page slice into a physical lane page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub group: usize,
+    pub layer: usize,
+    /// Byte offset inside the logical group-layer page.
+    pub start: usize,
+    pub lane: usize,
+    /// Byte offset inside the lane page.
+    pub offset: usize,
+    pub bytes: usize,
+}
+
+/// Sub-page packing geometry for compressed cache groups sharing lane pages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Units {
+    /// Lane pages per packed unit.
+    pub pages: usize,
+    /// Compressed group indices packed into units.
+    pub groups: Vec<usize>,
+    /// Piece assignments for each slot within a packed unit.
+    pub slots: Vec<Vec<Piece>>,
+}
+
+/// Physical storage layout for cache pages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CacheLayout {
+    /// Contiguous per-layer storage, group by group.
+    #[default]
+    PerLayer,
+    /// Shared lane storage packing multiple logical pieces per physical lane page.
+    Lanes {
+        pages: Vec<usize>,
+        lanes: Vec<Piece>,
+        extent: Extent,
+        units: Option<Units>,
+    },
+}
+
+/// Sub-page packing mode for compressed cache allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackingMode {
+    Static { packed: usize },
+    Dynamic { packed: usize },
+}
+
+/// Pure-data cache allocation options; converts from `usize` for a blocks-only allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheAllocation {
+    pub blocks: usize,
+    pub snapshots: usize,
+    pub sequences: Option<usize>,
+    pub tables: BlockTables,
+    pub packing: Option<PackingMode>,
+}
+
+impl From<usize> for CacheAllocation {
+    fn from(blocks: usize) -> Self {
+        Self {
+            blocks,
+            ..Self::default()
+        }
+    }
+}
+
+/// Active lease over resolved physical HBM slices for one `(group, block)`; dropping it releases
+/// the page reservation after external DMA or RDMA completes.
+#[derive(Debug)]
+pub struct BlockLease {
+    chip: Option<usize>,
+    parts: Vec<(usize, HbmBuffer)>,
+    format: PageFormat,
+    accumulator_version: Option<u8>,
+    leases: Arc<AtomicUsize>,
+}
+
+impl BlockLease {
+    /// Owner chip under [`Copies::One`], or `None` under [`Copies::Every`].
+    pub fn chip(&self) -> Option<usize> {
+        self.chip
+    }
+
+    /// `(host_byte_offset, hbm_slice)` pairs covering the leased block across the group's layers.
+    pub fn parts(&self) -> &[(usize, HbmBuffer)] {
+        &self.parts
+    }
+
+    /// Physical page format and encoding of the leased slices.
+    pub fn format(&self) -> &PageFormat {
+        &self.format
+    }
+
+    /// Active double-buffer bank for open accumulators, when applicable.
+    pub fn accumulator_version(&self) -> Option<u8> {
+        self.accumulator_version
+    }
+}
+
+impl Drop for BlockLease {
+    fn drop(&mut self) {
+        self.leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The cache a decoder's calls read: block formats, and the groups of layers that use them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +266,7 @@ pub struct Cache {
     /// The spec the layers were allocated for.
     spec: CacheSpec,
     views: Mutex<Views>,
+    leases: Arc<AtomicUsize>,
 }
 
 /// The views a decoder keeps of a cache's layers.
@@ -140,6 +310,7 @@ impl Cache {
             blocks,
             spec: spec.clone(),
             views: Mutex::new(Views::Empty),
+            leases: Arc::default(),
         })
     }
 
@@ -153,9 +324,86 @@ impl Cache {
         self.blocks
     }
 
+    /// Total HBM bytes held across all layers of the cache.
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().map(HbmBuffer::size).sum()
+    }
+
     /// The spec the cache was allocated for.
     pub fn spec(&self) -> &CacheSpec {
         &self.spec
+    }
+
+    /// Storage for model layer `layer_id` within cache `group`, or `None` if out of range.
+    pub fn group_layer(&self, group: usize, layer_id: usize) -> Option<&HbmBuffer> {
+        let entry = self.spec.groups.get(group)?;
+        if !entry.layers.contains(&layer_id) {
+            return None;
+        }
+        let base: usize = self.spec.groups[..group]
+            .iter()
+            .map(|prior| prior.layers.len())
+            .sum();
+        self.layers.get(base + (layer_id - entry.layers.start))
+    }
+
+    /// Lease physical HBM slices for `(group, block)` across the group's layers for external DMA.
+    pub fn lease_block(&self, group: usize, block: u32) -> io::Result<BlockLease> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let entry = self
+            .spec
+            .groups
+            .get(group)
+            .ok_or_else(|| invalid("cache group is out of range"))?;
+        let pool = self
+            .spec
+            .pools
+            .get(entry.pool)
+            .ok_or_else(|| invalid("cache group names no pool"))?;
+        let index = usize::try_from(block).map_err(|_| invalid("cache block is out of range"))?;
+        if index >= self.blocks {
+            return Err(invalid("cache block is out of range"));
+        }
+        let slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*slot, Views::Lent) {
+            return Err(invalid("cache is already borrowed"));
+        }
+        let start = index
+            .checked_mul(pool.bytes)
+            .ok_or_else(|| invalid("cache block offset overflow"))?;
+        let end = start
+            .checked_add(pool.bytes)
+            .ok_or_else(|| invalid("cache block offset overflow"))?;
+        let base: usize = self.spec.groups[..group]
+            .iter()
+            .map(|prior| prior.layers.len())
+            .sum();
+        let group_layers = self
+            .layers
+            .get(base..base + entry.layers.len())
+            .ok_or_else(|| invalid("cache layers are incomplete"))?;
+        let mut parts = Vec::with_capacity(group_layers.len());
+        for (idx, layer) in group_layers.iter().enumerate() {
+            let offset = idx
+                .checked_mul(pool.bytes)
+                .ok_or_else(|| invalid("cache block offset overflow"))?;
+            let slice = layer.alias(start..end).map_err(io::Error::other)?;
+            parts.push((offset, slice));
+        }
+        self.leases.fetch_add(1, Ordering::AcqRel);
+        drop(slot);
+        Ok(BlockLease {
+            chip: None,
+            parts,
+            format: PageFormat {
+                dtype: Dtype::U8,
+                encoding: Encoding::Native,
+                shape: vec![pool.bytes],
+                strides: vec![1],
+            },
+            accumulator_version: None,
+            leases: Arc::clone(&self.leases),
+        })
     }
 
     /// The views `build` makes of the layers, lent to one call at a time: the first call that asks
@@ -165,6 +413,12 @@ impl Cache {
         build: impl FnOnce(&[HbmBuffer]) -> io::Result<V>,
     ) -> io::Result<Lent<'_, V>> {
         let mut slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.leases.load(Ordering::Acquire) > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cache has active block leases",
+            ));
+        }
         let views = match mem::replace(&mut *slot, Views::Lent) {
             Views::Lent => {
                 return Err(io::Error::new(
@@ -243,6 +497,7 @@ mod tests {
             blocks: 1,
             spec: paged(64, 0..0),
             views: Mutex::new(Views::Empty),
+            leases: Arc::default(),
         }
     }
 
@@ -323,6 +578,177 @@ mod tests {
         assert_eq!(*cache.lend(built)?, 8);
         assert_eq!(*cache.lend(|_| Ok(3u16))?, 3);
         assert_eq!(*cache.lend(|_| Ok(1u8))?, 1);
+        Ok(())
+    }
+
+    /// Cache metadata ADTs carry explicit defaults and distinguish sliding, grouped, and lane
+    /// layouts without sentinel values.
+    #[test]
+    fn describes_windows_and_layouts() {
+        assert_eq!(Encoding::default(), Encoding::Native);
+        assert_eq!(Copies::default(), Copies::Every);
+        assert_eq!(BlockTables::default(), BlockTables::One);
+        assert_eq!(CacheLayout::default(), CacheLayout::PerLayer);
+
+        let sliding = Window::Sliding(4096);
+        let grouped = Window::Groups { size: 64, count: 8 };
+        assert_ne!(sliding, grouped);
+
+        let format = PageFormat {
+            dtype: Dtype::F8_E4M3,
+            encoding: Encoding::Fp8E4M3UnitScale,
+            shape: vec![2, 16, 128],
+            strides: vec![2048, 128, 1],
+        };
+        assert_eq!(format.dtype, Dtype::F8_E4M3);
+
+        let piece = Piece {
+            group: 0,
+            layer: 3,
+            start: 0,
+            lane: 1,
+            offset: 64,
+            bytes: 128,
+        };
+        let layout = CacheLayout::Lanes {
+            pages: vec![256, 512],
+            lanes: vec![piece],
+            extent: Extent {
+                run: 16,
+                pages: 20,
+                first: 2,
+            },
+            units: Some(Units {
+                pages: 2,
+                groups: vec![1, 2],
+                slots: vec![vec![piece]],
+            }),
+        };
+        assert_ne!(layout, CacheLayout::PerLayer);
+    }
+
+    /// `CacheAllocation::from(blocks)` fills defaults for a blocks-only allocation.
+    #[test]
+    fn builds_allocation_from_blocks() {
+        let simple = CacheAllocation::from(32usize);
+        assert_eq!(
+            simple,
+            CacheAllocation {
+                blocks: 32,
+                snapshots: 0,
+                sequences: None,
+                tables: BlockTables::One,
+                packing: None,
+            }
+        );
+
+        let packed = CacheAllocation {
+            blocks: 64,
+            snapshots: 8,
+            sequences: Some(16),
+            tables: BlockTables::Packed,
+            packing: Some(PackingMode::Dynamic { packed: 4 }),
+        };
+        assert_ne!(packed.packing, Some(PackingMode::Static { packed: 4 }));
+    }
+
+    /// `group_layer` resolves each `(group, model_layer_id)` to its exact backing buffer.
+    #[test]
+    fn resolves_group_layers() -> io::Result<()> {
+        let mut spec = paged(64, 0..2);
+        spec.pools.push(Pool {
+            block: 16,
+            bytes: 32,
+        });
+        spec.groups.push(Group {
+            pool: 1,
+            layers: 2..3,
+            kind: Kind::State,
+            window: None,
+        });
+        let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
+            chips: 1,
+            pes: 8,
+        });
+        let cache = Cache::new(&device, &spec, 3)?;
+        assert_eq!(cache.bytes(), 192 + 192 + 96);
+        assert_eq!(
+            cache.group_layer(0, 0).unwrap().addr(),
+            cache.layers()[0].addr()
+        );
+        assert_eq!(
+            cache.group_layer(0, 1).unwrap().addr(),
+            cache.layers()[1].addr()
+        );
+        assert_eq!(
+            cache.group_layer(1, 2).unwrap().addr(),
+            cache.layers()[2].addr()
+        );
+        assert!(cache.group_layer(0, 2).is_none());
+        assert!(cache.group_layer(1, 0).is_none());
+        assert!(cache.group_layer(2, 0).is_none());
+        Ok(())
+    }
+
+    /// `lease_block` aliases each group layer's block slice and fences against `lend` until
+    /// dropped, refusing out-of-range groups and blocks.
+    #[test]
+    fn leases_blocks_and_fences() -> io::Result<()> {
+        let spec = paged(64, 0..2);
+        let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
+            chips: 1,
+            pes: 8,
+        });
+        let cache = Cache::new(&device, &spec, 3)?;
+
+        let lease = cache.lease_block(0, 1)?;
+        assert_eq!(lease.chip(), None);
+        assert_eq!(lease.accumulator_version(), None);
+        assert_eq!(
+            lease.format(),
+            &PageFormat {
+                dtype: Dtype::U8,
+                encoding: Encoding::Native,
+                shape: vec![64],
+                strides: vec![1],
+            }
+        );
+        assert_eq!(lease.parts().len(), 2);
+        assert_eq!(lease.parts()[0].0, 0);
+        assert_eq!(lease.parts()[0].1.size(), 64);
+        assert_eq!(lease.parts()[0].1.addr(), cache.layers()[0].addr() + 64);
+        assert_eq!(lease.parts()[1].0, 64);
+        assert_eq!(lease.parts()[1].1.size(), 64);
+        assert_eq!(lease.parts()[1].1.addr(), cache.layers()[1].addr() + 64);
+
+        let second = cache.lease_block(0, 2)?;
+        let busy = cache
+            .lend(|_| Ok(0u8))
+            .err()
+            .expect("active leases must fence lend");
+        assert_eq!(busy.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(busy.to_string(), "cache has active block leases");
+
+        drop(lease);
+        assert!(cache.lend(|_| Ok(0u8)).is_err());
+        drop(second);
+
+        let lent = cache.lend(|_| Ok(1u8))?;
+        let borrowed = cache
+            .lease_block(0, 0)
+            .expect_err("a lent cache must refuse block leases");
+        assert_eq!(borrowed.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(borrowed.to_string(), "cache is already borrowed");
+        drop(lent);
+
+        for (group, block, message) in [
+            (1, 0, "cache group is out of range"),
+            (0, 3, "cache block is out of range"),
+        ] {
+            let error = cache.lease_block(group, block).expect_err(message);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), message);
+        }
         Ok(())
     }
 }
