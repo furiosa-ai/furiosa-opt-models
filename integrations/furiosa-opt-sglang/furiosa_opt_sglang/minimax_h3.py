@@ -200,6 +200,11 @@ class _TransformerModule(_EngineModule):
             raise TypeError("transformer requires keyword arguments")
         return self._transformer(**kwargs)
 
+    def prepare_adaln_plans(self, step_timesteps: list[torch.Tensor]) -> None:
+        """The engine computes AdaLN; this adapter supplies no SGLang cache slots."""
+        del step_timesteps
+        return None
+
     def _transformer(self, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
         from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
 

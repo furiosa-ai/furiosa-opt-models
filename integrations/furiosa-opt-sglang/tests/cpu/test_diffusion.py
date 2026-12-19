@@ -140,6 +140,7 @@ def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
 
     monkeypatch.setattr(inputs, "prepare_transformer", prepare)
     transformer = _TransformerModule(_Component(None))
+    assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)
     positions = torch.zeros((1, 1, 3), dtype=torch.float32)
     output = transformer(
@@ -158,6 +159,8 @@ def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
 
     with pytest.raises(NotImplementedError, match="subblock_sparse_query_block_mask"):
         transformer(subblock_sparse_query_block_mask=object())
+    with pytest.raises(NotImplementedError, match="adaln_cache_slot"):
+        transformer(adaln_cache_slot=torch.tensor(0))
 
 
 def test_t2va_profile_rejects_other_h3_tasks() -> None:
