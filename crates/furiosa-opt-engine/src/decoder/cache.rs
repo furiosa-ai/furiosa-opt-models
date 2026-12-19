@@ -21,16 +21,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Element encoding stored inside a cache page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Encoding {
-    /// Raw elements of `PageFormat::dtype` without an auxiliary scale factor.
+    /// Raw elements of [`Format::dtype`] without an auxiliary scale factor.
     #[default]
     Native,
-    /// E4M3 values interpreted with unit scale.
-    Fp8E4M3UnitScale,
+    /// Scaled elements interpreted with unit scale.
+    UnitScale,
 }
 
-/// Physical page layout and element encoding carried across offload and RDMA boundaries.
+/// Page layout and element encoding carried across offload and RDMA boundaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PageFormat {
+pub struct Format {
     pub dtype: Dtype,
     pub encoding: Encoding,
     /// Per-page shape excluding the block axis.
@@ -40,10 +40,15 @@ pub struct PageFormat {
 }
 
 /// Attention history window enforced on a cache group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Window {
+    /// Attends to the entire cached history.
+    #[default]
+    Full,
     /// Sliding window covering the most recent positions.
     Sliding(usize),
+    /// Fixed-size chunked attention window.
+    Chunked(usize),
     /// Grouped window of `count` groups, each spanning `size` positions.
     Groups { size: usize, count: usize },
 }
@@ -54,90 +59,39 @@ pub enum Copies {
     /// Every chip stores a copy of each block.
     #[default]
     Every,
-    /// Each block is owned by one chip (`block / extent.run`).
+    /// Each block is owned by one chip.
     One,
 }
 
 /// Block-table addressing strategy across cache groups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum BlockTables {
+pub enum Tables {
     /// One block table shared across groups.
     #[default]
     One,
     /// Independent block table per group.
     Each,
-    /// Compressed groups packed into shared lane units.
-    Packed,
 }
 
-/// Per-lane page extent for a lane-packed cache layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Extent {
-    /// Maximum blocks owned per chip (`block / run` identifies the owner chip).
-    pub run: usize,
-    /// Total pages per lane, including spares and leading null pages.
-    pub pages: usize,
-    /// Leading null pages before block 0.
-    pub first: usize,
+/// Memory footprint breakdown for cache capacity planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Budget {
+    /// Bytes consumed per allocated block across all groups.
+    pub per_block: usize,
+    /// Fixed HBM overhead independent of block count.
+    pub overhead: usize,
 }
 
-/// Byte span mapping a logical `(group, layer)` page slice into a physical lane page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Piece {
-    pub group: usize,
-    pub layer: usize,
-    /// Byte offset inside the logical group-layer page.
-    pub start: usize,
-    pub lane: usize,
-    /// Byte offset inside the lane page.
-    pub offset: usize,
-    pub bytes: usize,
-}
-
-/// Sub-page packing geometry for compressed cache groups sharing lane pages.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Units {
-    /// Lane pages per packed unit.
-    pub pages: usize,
-    /// Compressed group indices packed into units.
-    pub groups: Vec<usize>,
-    /// Piece assignments for each slot within a packed unit.
-    pub slots: Vec<Vec<Piece>>,
-}
-
-/// Physical storage layout for cache pages.
+/// Cache allocation options; converts from `usize` for a blocks-only allocation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum CacheLayout {
-    /// Contiguous per-layer storage, group by group.
-    #[default]
-    PerLayer,
-    /// Shared lane storage packing multiple logical pieces per physical lane page.
-    Lanes {
-        pages: Vec<usize>,
-        lanes: Vec<Piece>,
-        extent: Extent,
-        units: Option<Units>,
-    },
-}
-
-/// Sub-page packing mode for compressed cache allocations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackingMode {
-    Static { packed: usize },
-    Dynamic { packed: usize },
-}
-
-/// Pure-data cache allocation options; converts from `usize` for a blocks-only allocation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CacheAllocation {
+pub struct Allocation {
     pub blocks: usize,
     pub snapshots: usize,
     pub sequences: Option<usize>,
-    pub tables: BlockTables,
-    pub packing: Option<PackingMode>,
+    pub tables: Tables,
 }
 
-impl From<usize> for CacheAllocation {
+impl From<usize> for Allocation {
     fn from(blocks: usize) -> Self {
         Self {
             blocks,
@@ -146,18 +100,18 @@ impl From<usize> for CacheAllocation {
     }
 }
 
-/// Active lease over resolved physical HBM slices for one `(group, block)`; dropping it releases
-/// the page reservation after external DMA or RDMA completes.
+/// Active lease over resolved HBM slices for one `(group, block)`; dropping it releases the
+/// reservation after external DMA or RDMA completes.
 #[derive(Debug)]
-pub struct BlockLease {
+pub struct Lease {
     chip: Option<usize>,
     parts: Vec<(usize, HbmBuffer)>,
-    format: PageFormat,
-    accumulator_version: Option<u8>,
+    format: Format,
+    version: Option<u8>,
     leases: Arc<AtomicUsize>,
 }
 
-impl BlockLease {
+impl Lease {
     /// Owner chip under [`Copies::One`], or `None` under [`Copies::Every`].
     pub fn chip(&self) -> Option<usize> {
         self.chip
@@ -168,22 +122,25 @@ impl BlockLease {
         &self.parts
     }
 
-    /// Physical page format and encoding of the leased slices.
-    pub fn format(&self) -> &PageFormat {
+    /// Page format and encoding of the leased slices.
+    pub fn format(&self) -> &Format {
         &self.format
     }
 
     /// Active double-buffer bank for open accumulators, when applicable.
-    pub fn accumulator_version(&self) -> Option<u8> {
-        self.accumulator_version
+    pub fn version(&self) -> Option<u8> {
+        self.version
     }
 }
 
-impl Drop for BlockLease {
+impl Drop for Lease {
     fn drop(&mut self) {
         self.leases.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+/// Namespace-scoped alias for [`CacheSpec`].
+pub type Spec = CacheSpec;
 
 /// The cache a decoder's calls read: block formats, and the groups of layers that use them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,21 +291,21 @@ impl Cache {
         &self.spec
     }
 
-    /// Storage for model layer `layer_id` within cache `group`, or `None` if out of range.
-    pub fn group_layer(&self, group: usize, layer_id: usize) -> Option<&HbmBuffer> {
+    /// Storage for model layer `id` within cache `group`, or `None` if out of range.
+    pub fn layer(&self, group: usize, id: usize) -> Option<&HbmBuffer> {
         let entry = self.spec.groups.get(group)?;
-        if !entry.layers.contains(&layer_id) {
+        if !entry.layers.contains(&id) {
             return None;
         }
         let base: usize = self.spec.groups[..group]
             .iter()
             .map(|prior| prior.layers.len())
             .sum();
-        self.layers.get(base + (layer_id - entry.layers.start))
+        self.layers.get(base + (id - entry.layers.start))
     }
 
-    /// Lease physical HBM slices for `(group, block)` across the group's layers for external DMA.
-    pub fn lease_block(&self, group: usize, block: u32) -> io::Result<BlockLease> {
+    /// Lease HBM slices for `(group, block)` across the group's layers for external DMA.
+    pub fn lease(&self, group: usize, block: u32) -> io::Result<Lease> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
         let entry = self
             .spec
@@ -392,16 +349,16 @@ impl Cache {
         }
         self.leases.fetch_add(1, Ordering::AcqRel);
         drop(slot);
-        Ok(BlockLease {
+        Ok(Lease {
             chip: None,
             parts,
-            format: PageFormat {
+            format: Format {
                 dtype: Dtype::U8,
                 encoding: Encoding::Native,
                 shape: vec![pool.bytes],
                 strides: vec![1],
             },
-            accumulator_version: None,
+            version: None,
             leases: Arc::clone(&self.leases),
         })
     }
@@ -581,78 +538,66 @@ mod tests {
         Ok(())
     }
 
-    /// Cache metadata ADTs carry explicit defaults and distinguish sliding, grouped, and lane
-    /// layouts without sentinel values.
+    /// Cache metadata ADTs carry explicit defaults and distinguish full, sliding, chunked, and
+    /// grouped windows without sentinel values.
     #[test]
-    fn describes_windows_and_layouts() {
+    fn describes_windows_and_formats() {
         assert_eq!(Encoding::default(), Encoding::Native);
         assert_eq!(Copies::default(), Copies::Every);
-        assert_eq!(BlockTables::default(), BlockTables::One);
-        assert_eq!(CacheLayout::default(), CacheLayout::PerLayer);
+        assert_eq!(Tables::default(), Tables::One);
+        assert_eq!(Window::default(), Window::Full);
 
         let sliding = Window::Sliding(4096);
+        let chunked = Window::Chunked(512);
         let grouped = Window::Groups { size: 64, count: 8 };
+        assert_ne!(sliding, chunked);
         assert_ne!(sliding, grouped);
+        assert_ne!(chunked, grouped);
 
-        let format = PageFormat {
+        let format = Format {
             dtype: Dtype::F8_E4M3,
-            encoding: Encoding::Fp8E4M3UnitScale,
+            encoding: Encoding::UnitScale,
             shape: vec![2, 16, 128],
             strides: vec![2048, 128, 1],
         };
         assert_eq!(format.dtype, Dtype::F8_E4M3);
+        assert_eq!(format.encoding, Encoding::UnitScale);
 
-        let piece = Piece {
-            group: 0,
-            layer: 3,
-            start: 0,
-            lane: 1,
-            offset: 64,
-            bytes: 128,
+        let budget = Budget {
+            per_block: 4096,
+            overhead: 1024,
         };
-        let layout = CacheLayout::Lanes {
-            pages: vec![256, 512],
-            lanes: vec![piece],
-            extent: Extent {
-                run: 16,
-                pages: 20,
-                first: 2,
-            },
-            units: Some(Units {
-                pages: 2,
-                groups: vec![1, 2],
-                slots: vec![vec![piece]],
-            }),
-        };
-        assert_ne!(layout, CacheLayout::PerLayer);
+        assert_eq!(budget.per_block, 4096);
+        assert_eq!(budget.overhead, 1024);
+
+        let spec: Spec = paged(64, 0..1);
+        assert_eq!(spec.pools.len(), 1);
     }
 
-    /// `CacheAllocation::from(blocks)` fills defaults for a blocks-only allocation.
+    /// `Allocation::from(blocks)` fills defaults for a blocks-only allocation.
     #[test]
     fn builds_allocation_from_blocks() {
-        let simple = CacheAllocation::from(32usize);
+        let simple = Allocation::from(32usize);
         assert_eq!(
             simple,
-            CacheAllocation {
+            Allocation {
                 blocks: 32,
                 snapshots: 0,
                 sequences: None,
-                tables: BlockTables::One,
-                packing: None,
+                tables: Tables::One,
             }
         );
 
-        let packed = CacheAllocation {
+        let per_group = Allocation {
             blocks: 64,
             snapshots: 8,
             sequences: Some(16),
-            tables: BlockTables::Packed,
-            packing: Some(PackingMode::Dynamic { packed: 4 }),
+            tables: Tables::Each,
         };
-        assert_ne!(packed.packing, Some(PackingMode::Static { packed: 4 }));
+        assert_ne!(per_group.tables, Tables::One);
     }
 
-    /// `group_layer` resolves each `(group, model_layer_id)` to its exact backing buffer.
+    /// `layer` resolves each `(group, id)` to its exact backing buffer.
     #[test]
     fn resolves_group_layers() -> io::Result<()> {
         let mut spec = paged(64, 0..2);
@@ -672,26 +617,17 @@ mod tests {
         });
         let cache = Cache::new(&device, &spec, 3)?;
         assert_eq!(cache.bytes(), 192 + 192 + 96);
-        assert_eq!(
-            cache.group_layer(0, 0).unwrap().addr(),
-            cache.layers()[0].addr()
-        );
-        assert_eq!(
-            cache.group_layer(0, 1).unwrap().addr(),
-            cache.layers()[1].addr()
-        );
-        assert_eq!(
-            cache.group_layer(1, 2).unwrap().addr(),
-            cache.layers()[2].addr()
-        );
-        assert!(cache.group_layer(0, 2).is_none());
-        assert!(cache.group_layer(1, 0).is_none());
-        assert!(cache.group_layer(2, 0).is_none());
+        assert_eq!(cache.layer(0, 0).unwrap().addr(), cache.layers()[0].addr());
+        assert_eq!(cache.layer(0, 1).unwrap().addr(), cache.layers()[1].addr());
+        assert_eq!(cache.layer(1, 2).unwrap().addr(), cache.layers()[2].addr());
+        assert!(cache.layer(0, 2).is_none());
+        assert!(cache.layer(1, 0).is_none());
+        assert!(cache.layer(2, 0).is_none());
         Ok(())
     }
 
-    /// `lease_block` aliases each group layer's block slice and fences against `lend` until
-    /// dropped, refusing out-of-range groups and blocks.
+    /// `lease` aliases each group layer's block slice and fences against `lend` until dropped,
+    /// refusing out-of-range groups and blocks.
     #[test]
     fn leases_blocks_and_fences() -> io::Result<()> {
         let spec = paged(64, 0..2);
@@ -701,12 +637,12 @@ mod tests {
         });
         let cache = Cache::new(&device, &spec, 3)?;
 
-        let lease = cache.lease_block(0, 1)?;
+        let lease = cache.lease(0, 1)?;
         assert_eq!(lease.chip(), None);
-        assert_eq!(lease.accumulator_version(), None);
+        assert_eq!(lease.version(), None);
         assert_eq!(
             lease.format(),
-            &PageFormat {
+            &Format {
                 dtype: Dtype::U8,
                 encoding: Encoding::Native,
                 shape: vec![64],
@@ -721,7 +657,7 @@ mod tests {
         assert_eq!(lease.parts()[1].1.size(), 64);
         assert_eq!(lease.parts()[1].1.addr(), cache.layers()[1].addr() + 64);
 
-        let second = cache.lease_block(0, 2)?;
+        let second = cache.lease(0, 2)?;
         let busy = cache
             .lend(|_| Ok(0u8))
             .err()
@@ -735,7 +671,7 @@ mod tests {
 
         let lent = cache.lend(|_| Ok(1u8))?;
         let borrowed = cache
-            .lease_block(0, 0)
+            .lease(0, 0)
             .expect_err("a lent cache must refuse block leases");
         assert_eq!(borrowed.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(borrowed.to_string(), "cache is already borrowed");
@@ -745,7 +681,7 @@ mod tests {
             (1, 0, "cache group is out of range"),
             (0, 3, "cache block is out of range"),
         ] {
-            let error = cache.lease_block(group, block).expect_err(message);
+            let error = cache.lease(group, block).expect_err(message);
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(error.to_string(), message);
         }

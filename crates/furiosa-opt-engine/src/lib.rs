@@ -34,12 +34,11 @@ pub mod registry;
 pub mod residency;
 pub mod transfer;
 
-pub use decoder::{ClassifierConfig, Decoder, DecoderConfig};
-pub use encoder::{Encoder, EncoderConfig};
-pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
+pub use decoder::Decoder;
+pub use encoder::Encoder;
+pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError, StorageTensor};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
 pub use load::Quantization;
 pub use module::{AsyncModule, Completion, Function, Submission, forward, forward_four};
-pub use registry::ModelKind;
 pub use transfer::{Hbm, Host, Pending, Priority, Storage, Transfer};
 pub use weights::Weights;

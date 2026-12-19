@@ -805,15 +805,17 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
 
 /// Execution contract served by a registered root model implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ModelKind {
+pub enum Kind {
     Decoder,
     CausalLM,
-    SequenceClassifier,
-    VisionEncoder,
-    AudioEncoder,
+    Drafter,
+    Classifier,
+    Text,
+    Vision,
+    Audio,
     Vocoder,
-    SpeakerEncoder,
-    CodecEncoder,
+    Speaker,
+    Codec,
     Diffusion,
 }
 
@@ -830,16 +832,16 @@ pub struct Implementation {
 #[derive(Debug)]
 enum Entry {
     Decoder {
-        kind: ModelKind,
+        kind: Kind,
         adapters: usize,
         serve: fn(Tiling) -> Box<dyn decoder::Served>,
     },
     Encoder {
-        kind: ModelKind,
+        kind: Kind,
         serve: fn() -> Box<dyn encoder::Served>,
     },
     Pipeline {
-        kind: ModelKind,
+        kind: Kind,
         chips: usize,
         check: fn(&Checkpoint) -> Result<(), LoadError>,
         type_id: fn() -> TypeId,
@@ -887,9 +889,9 @@ impl Implementation {
             assert!(A::ADAPTERS == F::ADAPTERS);
         }
         let kind = match A::OUTPUT {
-            decoder::Output::Hidden => ModelKind::Decoder,
-            decoder::Output::Tokens => ModelKind::CausalLM,
-            decoder::Output::Scores => ModelKind::SequenceClassifier,
+            decoder::Output::Hidden => Kind::Decoder,
+            decoder::Output::Tokens => Kind::CausalLM,
+            decoder::Output::Scores => Kind::Classifier,
         };
         Self {
             size: A::SIZE,
@@ -928,7 +930,7 @@ impl Implementation {
             class: E::CLASS,
             scope: E::scope,
             entry: Entry::Encoder {
-                kind: ModelKind::VisionEncoder,
+                kind: Kind::Vision,
                 serve: || encoder::Builder::<E>::new().vision().audio().build(),
             },
         }
@@ -941,7 +943,7 @@ impl Implementation {
             class: P::CLASS,
             scope: P::scope,
             entry: Entry::Pipeline {
-                kind: ModelKind::Diffusion,
+                kind: Kind::Diffusion,
                 chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
                 type_id: TypeId::of::<P>,
@@ -1094,7 +1096,7 @@ impl Implementation {
     }
 
     /// Execution contract this implementation serves.
-    pub const fn kind(&self) -> ModelKind {
+    pub const fn kind(&self) -> Kind {
         match self.entry {
             Entry::Decoder { kind, .. }
             | Entry::Encoder { kind, .. }
@@ -1131,7 +1133,7 @@ impl Implementation {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARCHITECTURES, Implementation, ModelKind, Tiling};
+    use super::{ARCHITECTURES, Implementation, Kind, Tiling};
     use crate::decoder::{Batch, Limits, Model, Output, Rows};
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
     use furiosa_opt_models::models::{Class, Implements};
@@ -1317,23 +1319,17 @@ mod tests {
         assert_eq!(tiled.serve_decoder(Tiling::Fixed).output(), Output::Hidden);
     }
 
-    /// Every registered implementation reports the root `ModelKind` matching its execution contract.
+    /// Every registered implementation reports the root `Kind` matching its execution contract.
     #[test]
-    fn reports_model_kind() {
-        assert_eq!(SIZES[0].kind(), ModelKind::CausalLM);
-        assert_eq!(SIZES[1].kind(), ModelKind::Decoder);
+    fn reports_kind() {
+        assert_eq!(SIZES[0].kind(), Kind::CausalLM);
+        assert_eq!(SIZES[1].kind(), Kind::Decoder);
         let cases = [
-            ("Qwen3ForCausalLM", ModelKind::CausalLM),
-            ("Qwen3Model", ModelKind::Decoder),
-            (
-                "Qwen3ForSequenceClassification",
-                ModelKind::SequenceClassifier,
-            ),
-            (
-                "Gemma4UnifiedForConditionalGeneration",
-                ModelKind::VisionEncoder,
-            ),
-            ("MiniMaxH3Pipeline", ModelKind::Diffusion),
+            ("Qwen3ForCausalLM", Kind::CausalLM),
+            ("Qwen3Model", Kind::Decoder),
+            ("Qwen3ForSequenceClassification", Kind::Classifier),
+            ("Gemma4UnifiedForConditionalGeneration", Kind::Vision),
+            ("MiniMaxH3Pipeline", Kind::Diffusion),
         ];
         for (name, expected) in cases {
             let (_, implementations) = Implementation::listed(&[name]).unwrap();
