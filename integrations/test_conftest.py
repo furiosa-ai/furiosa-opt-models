@@ -18,6 +18,21 @@ from integrations.conftest import INVENTORY, REPO_ROOT, Device, GroupOrder, Sess
 pytestmark = pytest.mark.cpu
 
 
+def test_h3_checkpoint_option_selects_local_fl2va(tmp_path: Path) -> None:
+    """The common pytest option accepts a repository root or its FL2VA partition."""
+    partition = tmp_path / "FL2VA"
+    partition.mkdir()
+    for selected in (tmp_path, partition):
+        config = pytest.Config.fromdictargs(
+            {}, ["-p", "integrations.conftest", "--h3-checkpoint", str(selected)]
+        )
+        assert config.getoption("--h3-checkpoint") == selected
+        assert conftest.h3_checkpoint_path(config) == partition.resolve()
+    missing = pytest.Config.fromdictargs({}, ["-p", "integrations.conftest"])
+    with pytest.raises(pytest.fail.Exception, match="--h3-checkpoint PATH"):
+        conftest.h3_checkpoint_path(missing)
+
+
 class SampleTuple(NamedTuple):
     name: str
     size: int

@@ -131,7 +131,6 @@ Download the pinned checkpoint once and reuse its Hugging Face cache:
 ```bash
 hf download MiniMaxAI/MiniMax-H3 \
   --revision 42ed227ee7df40d41602854ae760620d6eb651fe --include 'FL2VA/**'
-export FURIOSA_H3_CHECKPOINT=/path/to/the/downloaded/snapshot/FL2VA
 ```
 
 #### Engine tests
@@ -157,7 +156,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 Install the `omni` extra and supply the pinned private GPU capture under `MiniMaxAI--MiniMax-H3@42ed227/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`):
 
 ```bash
-python -m pytest --h3 \
+python -m pytest --h3 --h3-checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
@@ -171,7 +170,8 @@ Keep reference files and test logs in private storage.
 Install the `diffusion` extra and run the end-to-end device case:
 
 ```bash
-python -m pytest --h3 integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+python -m pytest --h3 --h3-checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+  integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
 ```
 
 The SGLang case checks native request orchestration, frame and audio shapes, and finite nonempty output. These checks do not compare media against an independent numerical reference.

@@ -20,9 +20,6 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 ## Tests
 
-Pytest options select test coverage (`--all-models`, `--h3`), and [reference output location](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`).
+Pytest options select test coverage (`--all-models`, `--h3`), the local H3 checkpoint (`--h3-checkpoint <path>`), and [reference output location](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`).
 The stub generator's `--ruff` option formats generated stubs.
 
-| Variable | Effect |
-| --- | --- |
-| `FURIOSA_H3_CHECKPOINT` | Local MiniMax H3 checkpoint root or `FL2VA` directory for the explicit four-chip [H3 tests](../serving/diffusion.md#tests). |

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import numpy as np
@@ -12,16 +11,10 @@ from integrations.conftest import Device
 
 @pytest.mark.h3
 def test_sglang_generates_t2va_on_four_rngd_chips(
+    h3_checkpoint: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    selected = os.environ.get("FURIOSA_H3_CHECKPOINT")
-    if not selected:
-        pytest.fail("--h3 requires FURIOSA_H3_CHECKPOINT to name the pinned local checkpoint")
-    checkpoint = Path(selected).resolve()
-    if checkpoint.name != "FL2VA":
-        checkpoint /= "FL2VA"
-    if not checkpoint.is_dir():
-        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
+    checkpoint = h3_checkpoint
     for parent in (checkpoint, *checkpoint.parents):
         if (
             parent.parent.name == "snapshots"

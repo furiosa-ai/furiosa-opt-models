@@ -389,6 +389,13 @@ class GroupOrder:
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("furiosa")
     group.addoption(
+        "--h3-checkpoint",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="pinned local H3 checkpoint root or FL2VA directory",
+    )
+    group.addoption(
         "--h3",
         action="store_true",
         default=False,
@@ -406,6 +413,24 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=None,
         help="Directory of reference outputs (default: XDG cache furiosa-opt-models/references)",
     )
+
+
+def h3_checkpoint_path(config: pytest.Config) -> Path:
+    """Resolve the explicitly selected local H3 partition before acquiring chips."""
+    selected: Path | None = config.getoption("--h3-checkpoint")
+    if selected is None:
+        pytest.fail("--h3 requires --h3-checkpoint PATH", pytrace=False)
+    checkpoint = selected.resolve()
+    if checkpoint.name != "FL2VA":
+        checkpoint /= "FL2VA"
+    if not checkpoint.is_dir():
+        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
+    return checkpoint
+
+
+@pytest.fixture(scope="module")
+def h3_checkpoint(pytestconfig: pytest.Config) -> Path:
+    return h3_checkpoint_path(pytestconfig)
 
 
 @pytest.hookimpl(tryfirst=True)
