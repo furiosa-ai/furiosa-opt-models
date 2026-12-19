@@ -1,7 +1,7 @@
 //! Fixed-profile H3 denoising state owned by the reference serving frontend.
 
 use crate::execution::model::VideoPipelineInstance;
-use crate::execution::model::h3_layout::H3LatentLayout as H3Input;
+use crate::execution::model::h3::layout::H3LatentLayout as H3Input;
 use crate::{ServeError, lifecycle::check_lifecycle, request::RequestContext};
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;

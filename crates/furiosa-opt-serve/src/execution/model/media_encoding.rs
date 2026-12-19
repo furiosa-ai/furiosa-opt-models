@@ -1,3 +1,5 @@
+mod upload;
+
 use std::ops::Range;
 use std::time::Duration;
 use std::{fmt, fmt::Formatter};
@@ -143,7 +145,7 @@ where
                 let values_end = end.checked_mul(shape[1]).ok_or_else(|| {
                     ServeError::InvalidRequest("image feature extent overflows".into())
                 })?;
-                let image = super::upload::upload_image_patches(
+                let image = upload::upload_image_patches(
                     device,
                     &values[values_start..values_end],
                     patch_positions.to_vec(),
@@ -202,11 +204,12 @@ where
             for samples in values.chunks(max_samples) {
                 check()?;
                 let input_rows = samples.len() / AUDIO_FRAME_SAMPLES;
-                let audio = super::upload::upload_audio_frames(device, samples)
-                    .await
-                    .map_err(|error| {
-                        ServeError::Device(format!("upload audio sample frames: {error}"))
-                    })?;
+                let audio =
+                    upload::upload_audio_frames(device, samples)
+                        .await
+                        .map_err(|error| {
+                            ServeError::Device(format!("upload audio sample frames: {error}"))
+                        })?;
                 let submission = encoder
                     .audio_tracked(device, std::slice::from_ref(&audio))
                     .await

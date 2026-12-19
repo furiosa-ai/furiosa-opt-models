@@ -2,6 +2,8 @@
 
 use std::f32::consts::TAU;
 
+use super::serve;
+
 pub(crate) const GEMMA4_REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 pub(crate) const GEMMA4_REVISION: &str = "b1f649734b34aa5575b03d186abd1b9be3d0d5c4";
 
@@ -30,8 +32,8 @@ pub(crate) fn short_wav() -> Vec<u8> {
     wav
 }
 
-pub(crate) fn generation_input() -> furiosa_opt_serve::GenerateInput {
-    use furiosa_opt_serve::{
+pub(crate) fn generation_input() -> serve::GenerateInput {
+    use serve::{
         AudioInputTask, ContentPart, GenerateInput, MediaInput, Prompt, SamplingConfig, VideoFrame,
     };
     use std::time::Duration;

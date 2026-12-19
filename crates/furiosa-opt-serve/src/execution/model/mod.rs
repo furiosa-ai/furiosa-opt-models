@@ -7,10 +7,9 @@ mod batch;
 mod cache_layout;
 mod decoder;
 mod group;
-mod h3;
+pub(crate) mod h3;
 mod inspection;
 pub(crate) mod readback;
-mod upload;
 
 pub(crate) use crate::checkpoint::{CheckpointRevision, CheckpointSnapshot};
 pub(crate) use batch::{
@@ -24,5 +23,3 @@ pub use inspection::EngineModelInfo;
 pub(crate) use inspection::{inspect_checkpoint, inspect_checkpoint_async};
 
 pub(crate) mod media_encoding;
-
-pub(crate) mod h3_layout;

@@ -3,9 +3,6 @@
 //! The crate uses opt-engine model execution and device primitives. API handlers submit typed jobs
 //! to a single service core; scheduler, cache and routing state stay behind that core.
 
-#[cfg(test)]
-extern crate self as furiosa_opt_serve;
-
 mod api;
 mod catalog;
 mod checkpoint;

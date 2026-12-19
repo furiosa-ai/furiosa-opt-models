@@ -16,6 +16,7 @@ use crate::{
 use serde::Deserialize;
 
 use super::{ProcessedMedia, Processor};
+use crate as serve;
 
 #[path = "../../tests/common/gemma4.rs"]
 mod gemma4;
