@@ -10,7 +10,8 @@ use crate::{
     checkpoint::CheckpointSnapshot,
     config::InputLimits,
     request::{
-        ChatMessage, ContentPart, GenerateInput, Prompt, RerankPairTemplate, SamplingConfig,
+        ChatMessage, ContentPart, GenerateInput, Modality, Prompt, RerankPairTemplate,
+        SamplingConfig,
     },
 };
 use serde::Deserialize;
@@ -301,8 +302,6 @@ fn qwen3_rerank_pair_matches_transformers() {
 
 #[test]
 fn gemma4_media_spans_preserve_modality_and_frame_order() {
-    use crate::request::Modality;
-
     let inventory: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
     let checkpoint = inventory["fixtures"]
         .as_array()

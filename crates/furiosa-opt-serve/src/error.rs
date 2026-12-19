@@ -1,3 +1,4 @@
+use axum::http::StatusCode;
 use thiserror::Error;
 
 pub type Result<T, E = ServeError> = std::result::Result<T, E>;
@@ -59,8 +60,6 @@ impl ServeError {
 
     #[must_use]
     pub const fn http_status(&self) -> axum::http::StatusCode {
-        use axum::http::StatusCode;
-
         match self {
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unsupported(_) => StatusCode::UNPROCESSABLE_ENTITY,

@@ -1,7 +1,9 @@
 pub(crate) mod layout;
 
+use crate::execution::model::h3::layout::H3LatentLayout;
 use crate::{ServeError, execution::CheckpointSnapshot};
 use furiosa_opt_engine::diffusion::minimax_h3;
+use furiosa_opt_models::models::{Family, diffusion::minimax_h3::Config};
 use furiosa_opt_std::prelude::Placement;
 use furiosa_opt_std::prelude::bf16;
 use std::collections::HashSet;
@@ -85,8 +87,6 @@ impl VideoPipelineBackend for H3PipelineBackend {
         audio: &'a [f32],
     ) -> PipelineFuture<'a, (minimax_h3::Decoded<5>, minimax_h3::Decoded<3>)> {
         Box::pin(async move {
-            use crate::execution::model::h3::layout::H3LatentLayout;
-
             let video = H3LatentLayout::unpack_t2va_video_rows(video)?;
             let audio = H3LatentLayout::unpack_t2va_audio_rows(audio)?;
             let video = self
@@ -191,7 +191,6 @@ impl VideoPipelineLoadPlan {
         };
         let (prepared, placement, shifts) = tokio::task::spawn_blocking(move || {
             let checkpoint = snapshot.open()?;
-            use furiosa_opt_models::models::{Family, diffusion::minimax_h3::Config};
             let shifts = Config::parse(checkpoint.config())?.shifts().clone();
             let prepared = minimax_h3::Prepared::load(&checkpoint, &placement)?;
             Ok::<_, ServeError>((prepared, placement, shifts))

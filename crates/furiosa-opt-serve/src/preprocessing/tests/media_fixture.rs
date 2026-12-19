@@ -1,10 +1,17 @@
 //! Media inputs scoped to the Gemma4 preprocessing unit contract.
 
+use crate::{
+    AudioInputTask, ContentPart, GenerateInput, MediaInput, Prompt, SamplingConfig, VideoFrame,
+};
+use mp4::{AvcConfig, FourCC, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
+use openh264::{
+    encoder::Encoder,
+    formats::{RgbSliceU8, YUVBuffer},
+};
+use std::io::Cursor;
+use std::time::Duration;
+
 pub(super) fn generation_input() -> crate::GenerateInput {
-    use crate::{
-        AudioInputTask, ContentPart, GenerateInput, MediaInput, Prompt, SamplingConfig, VideoFrame,
-    };
-    use std::time::Duration;
     let image = MediaInput {
         bytes: include_bytes!("../../../../../docs/assets/favicon-64.png").to_vec(),
         mime_type: "image/png".into(),
@@ -41,12 +48,6 @@ pub(super) fn generation_input() -> crate::GenerateInput {
 }
 
 fn short_h264_mp4() -> Vec<u8> {
-    use mp4::{AvcConfig, FourCC, Mp4Config, Mp4Sample, Mp4Writer, TrackConfig};
-    use openh264::{
-        encoder::Encoder,
-        formats::{RgbSliceU8, YUVBuffer},
-    };
-    use std::io::Cursor;
     const WIDTH: usize = 64;
     const HEIGHT: usize = 64;
 

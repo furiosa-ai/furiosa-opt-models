@@ -10,7 +10,8 @@ use crate::{
     execution::model::{CheckpointRevision, CheckpointSnapshot},
     preprocessing::Processor,
 };
-use furiosa_opt_engine::Checkpoint;
+use furiosa_opt_engine::{Checkpoint, diffusion::minimax_h3::Pipeline};
+use furiosa_opt_models::models::Implements;
 
 /// Registry selection resolved from checkpoint config without constructing a device.
 #[derive(Clone, Debug, Serialize)]
@@ -87,8 +88,6 @@ fn inspect_checkpoint_snapshot(
         ))
     };
     let inspect_pipeline = || {
-        use furiosa_opt_engine::diffusion::minimax_h3::Pipeline;
-        use furiosa_opt_models::models::Implements;
         Pipeline::check(&checkpoint)?;
         if placement.group_chips(0)?.len() != Pipeline::CHIPS {
             return Err(ServeError::Unsupported(

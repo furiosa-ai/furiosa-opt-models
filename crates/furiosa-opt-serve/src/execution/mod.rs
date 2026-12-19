@@ -17,7 +17,7 @@ use std::{
 
 use crate::topology::ModelTopology;
 use async_trait::async_trait;
-use futures_util::future::join_all;
+use futures_util::{StreamExt, future::join_all};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -542,7 +542,6 @@ impl EngineExecutor {
         let cancel_on_drop = cancel.drop_guard();
         let events = async_stream::stream! {
             let _cancel_on_drop = cancel_on_drop;
-            use futures_util::StreamExt;
             while let Some(event) = event_receiver.next().await {
                 match &event {
                     Ok(GenerationEvent::Usage {
