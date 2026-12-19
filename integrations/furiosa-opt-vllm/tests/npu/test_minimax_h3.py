@@ -192,18 +192,8 @@ def h3_distributed(
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
     with ExitStack() as stack:
         environment = stack.enter_context(pytest.MonkeyPatch.context())
-        if "FURIOSA_VISIBLE_CHIPS" in os.environ:
-            try:
-                selected = [int(chip) for chip in os.environ["FURIOSA_VISIBLE_CHIPS"].split(",")]
-            except ValueError:
-                pytest.fail("H3 requires four explicit FURIOSA_VISIBLE_CHIPS", pytrace=False)
-            if len(selected) != 4 or len(set(selected)) != 4 or min(selected) < 0:
-                pytest.fail(
-                    "H3 requires four distinct nonnegative FURIOSA_VISIBLE_CHIPS", pytrace=False
-                )
-        else:
-            device = stack.enter_context(Device.open(4))
-            environment.setenv("FURIOSA_VISIBLE_CHIPS", device.visible)
+        device = stack.enter_context(Device.open(4))
+        stack.enter_context(device.bind())
         stack.enter_context(patch.object(vllm.platforms, "_current_platform", CpuPlatform()))
         stack.enter_context(patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()))
         stack.enter_context(patch.object(mem_utils, "current_platform", Platform()))
