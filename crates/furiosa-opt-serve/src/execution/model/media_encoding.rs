@@ -1,12 +1,15 @@
+mod load;
 mod upload;
+
+pub(crate) use load::{LoadedEncoder, MediaEncoderLoadPlan};
 
 use std::ops::Range;
 use std::time::Duration;
 use std::{fmt, fmt::Formatter};
 
-use crate::execution::model::LoadedEncoder as Encoder;
 use furiosa_opt_engine::decoder::HbmTensor;
 use furiosa_opt_std::prelude::Device;
+use load::LoadedEncoder as Encoder;
 
 use crate::{
     ServeError,

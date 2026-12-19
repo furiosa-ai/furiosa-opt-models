@@ -37,6 +37,24 @@ chips = [0]
 
 An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The OpenAI module owns protocol DTOs and task handlers; native HTTP owns generation/encoding wire formats and operational routes. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata. `config` and `profiles` own declarative limits and model profiles; `ports` defines executor contracts independently of their implementations. Preprocessing consumes resolved checkpoint files, and media orchestration depends on execution for model loading and readback.
 
+The source boundaries follow the request's transformation and resource ownership:
+
+| Responsibility | Owning files | Central contracts |
+| --- | --- | --- |
+| Configuration and model profiles | `config.rs`, `profiles.rs` | `ServeConfig`, `ModelConfig`, `SchedulerConfig`, `ScoringTaskProfile` |
+| Typed service inputs and outputs | `request/` | `ServiceRequest`, `GenerateInput`, `GenerationEvent`, task results |
+| Executor contracts | `ports.rs` | Generation, scoring, encoding, and video executor traits |
+| Composition and orchestration | `service/` | `ServeEngine`, builder, executor registry, dispatch, inspection, benchmark |
+| Wire protocols | `api/http/`, `api/openai/` | HTTP server, native handlers, OpenAI DTOs, collection and streaming |
+| Input preparation | `preprocessing/` | `Processor`, Gemma4 media processor, prepared media and token spans |
+| Admission and scheduling | `scheduling/` | Input preflight, `Scheduler`, `DpRouter`, route leases |
+| Accepted decoder work | `execution/`, `execution/group/` | `EngineExecutor`, worker state, generation/score execution, stop matching |
+| Cache leases and reuse | `execution/cache/` | `PagedCache`, sequence leases, prefix index, page pools |
+| Concrete model execution | `execution/model/` | Decoder load/step/cache, `media_encoding` load/upload/readback, H3 pipeline/layout |
+| Media orchestration and packaging | `media/` | Encoding/video workers, URL fetching, H3 denoising schedule and MP4 packaging |
+
+`checkpoint.rs` owns resolved model identity, `topology.rs` and `placement.rs` own logical and physical placement, and `devices.rs` owns the preopened-device handoff. `origins.rs` owns remote-origin policy. `lifecycle.rs`, `metrics.rs`, and `error.rs` provide shared cancellation, observation, and error contracts; transports and implementations consume them.
+
 ## Scheduling and cache
 
 Each decoder group has an independent scheduler that mixes prompt prefill with token generation under a per-step token budget. It tracks prompt progress, chunks long prompts, preserves model-declared atomic media spans, and reserves a configurable share of each step for decode work.

@@ -1,4 +1,4 @@
-//! MiniMax H3 worker, fixed-profile denoising schedule, and latent geometry.
+//! MiniMax H3 worker, fixed-profile denoising schedule, and output packaging.
 
 mod artifact;
 mod executor;
