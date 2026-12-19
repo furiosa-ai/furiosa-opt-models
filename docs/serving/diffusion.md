@@ -174,7 +174,7 @@ python -m pytest --h3 --h3-checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
 ```
 
-The SGLang case checks native request orchestration, frame and audio shapes, and finite nonempty output. These checks do not compare media against an independent numerical reference.
+The SGLang case checks native request orchestration, profile size, and the saved media file. SGLang validates finalized media before returning its file path. These checks do not compare media against an independent numerical reference.
 
 ### Checkpoint access
 
