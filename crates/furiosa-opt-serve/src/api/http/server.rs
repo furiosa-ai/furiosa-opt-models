@@ -1,6 +1,7 @@
 //! The HTTP server binds the listener, authenticates requests, and records transport metrics.
 
 use std::{
+    future::Future,
     net::SocketAddr,
     time::{Duration, Instant},
 };
@@ -54,6 +55,29 @@ impl Drop for HttpResponseTiming {
 }
 
 pub(crate) async fn serve(engine: ServeEngine, config: HttpServerConfig) -> Result<(), ServeError> {
+    serve_http(engine, config, None, shutdown_signal()).await
+}
+
+impl ServeEngine {
+    pub async fn serve(self) -> Result<(), ServeError> {
+        let config = HttpServerConfig {
+            bind: self.configuration().bind,
+            max_request_bytes: self.configuration().limits.max_request_bytes,
+            api_key_env: self.configuration().api_key_env.clone(),
+        };
+        let server_result = serve(self.clone(), config).await;
+        let shutdown_result = self.shutdown().await;
+        server_result?;
+        shutdown_result
+    }
+}
+
+async fn serve_http(
+    engine: ServeEngine,
+    config: HttpServerConfig,
+    listener: Option<TcpListener>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), ServeError> {
     let auth = auth_state(&config)?;
     let metrics = prometheus_handle()?;
     let upkeep_metrics = metrics.clone();
@@ -79,10 +103,13 @@ pub(crate) async fn serve(engine: ServeEngine, config: HttpServerConfig) -> Resu
         .layer(middleware::from_fn(record_http_metrics))
         .layer(Extension(metrics))
         .with_state(engine);
-    let listener = TcpListener::bind(config.bind).await?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => TcpListener::bind(config.bind).await?,
+    };
     let (upkeep_stop, upkeep_task) = spawn_prometheus_upkeep(upkeep_metrics);
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await;
     upkeep_stop.cancel();
     let upkeep_result = upkeep_task
@@ -95,20 +122,6 @@ pub(crate) async fn serve(engine: ServeEngine, config: HttpServerConfig) -> Resu
         (Err(server_error), Err(upkeep_error)) => Err(ServeError::Internal(format!(
             "HTTP server failed: {server_error}; {upkeep_error}"
         ))),
-    }
-}
-
-impl ServeEngine {
-    pub async fn serve(self) -> Result<(), ServeError> {
-        let config = HttpServerConfig {
-            bind: self.configuration().bind,
-            max_request_bytes: self.configuration().limits.max_request_bytes,
-            api_key_env: self.configuration().api_key_env.clone(),
-        };
-        let server_result = serve(self.clone(), config).await;
-        let shutdown_result = self.shutdown().await;
-        server_result?;
-        shutdown_result
     }
 }
 
@@ -351,5 +364,115 @@ mod tests {
             HeaderValue::from_static("Bearer two"),
         );
         assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[cfg(backend = "npu")]
+    mod npu_tests {
+        use super::{HttpServerConfig, serve_http};
+        use crate::{ServeConfig, ServeEngine};
+        use furiosa_opt_std::prelude::Topology;
+        use reqwest::{Client, StatusCode};
+        use serde_json::{Value, json};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn qwen3_serves_chat_completion_over_http() {
+            let device = tokio::task::spawn_blocking(|| {
+                furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 })
+            })
+            .await
+            .unwrap();
+            let chips = device
+                .placement()
+                .chips
+                .iter()
+                .copied()
+                .map(usize::from)
+                .collect();
+            let engine = ServeEngine::builder(config(chips))
+                .with_devices(vec![device])
+                .build()
+                .await
+                .expect("the pinned Qwen3 HTTP model loads");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let shutdown = CancellationToken::new();
+            let _shutdown_on_drop = shutdown.clone().drop_guard();
+            let http_config = HttpServerConfig {
+                bind: address,
+                max_request_bytes: engine.configuration().limits.max_request_bytes,
+                api_key_env: engine.configuration().api_key_env.clone(),
+            };
+            let server = tokio::spawn(serve_http(
+                engine.clone(),
+                http_config,
+                Some(listener),
+                shutdown.clone().cancelled_owned(),
+            ));
+            let client = Client::builder()
+                .timeout(Duration::from_secs(120))
+                .build()
+                .unwrap();
+            let response = client
+                .post(format!("http://{address}/v1/chat/completions"))
+                .header("content-type", "application/json")
+                .body(
+                    json!({
+                        "model": "qwen3",
+                        "messages": [{"role": "user", "content": "Say hello."}],
+                        "temperature": 0,
+                        "max_tokens": 8,
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .expect("the real HTTP server answers the chat request");
+            let status = response.status();
+            let body = response.bytes().await.unwrap();
+            shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(30), server)
+                .await
+                .expect("HTTP shutdown drains promptly")
+                .expect("the HTTP server task completes")
+                .expect("the HTTP server shuts down cleanly");
+            engine
+                .shutdown()
+                .await
+                .expect("the Qwen3 engine drains cleanly");
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let response: Value = serde_json::from_slice(&body).unwrap();
+            assert!(response["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+            assert!(
+                !response["choices"][0]["message"]["content"]
+                    .as_str()
+                    .expect("the chat response contains generated text")
+                    .trim()
+                    .is_empty()
+            );
+        }
+
+        fn config(chips: Vec<usize>) -> ServeConfig {
+            let fixtures: Value = serde_json::from_str(include_str!(
+                "../../../tests/serving_processor_fixtures.json"
+            ))
+            .unwrap();
+            let row = fixtures["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "Qwen/Qwen3-0.6B")
+                .unwrap();
+            let mut model = row["serve_model"].clone();
+            model["checkpoint"] = row["id"].clone();
+            model["revision"] = row["revision"].clone();
+            model["chips"] = json!(chips);
+            serde_json::from_value(json!({
+                "bind": "127.0.0.1:0", "dp_routing_profile": "load", "models": [model],
+            }))
+            .unwrap()
+        }
     }
 }

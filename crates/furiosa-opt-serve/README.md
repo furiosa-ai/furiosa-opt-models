@@ -104,6 +104,7 @@ NPU integration tests join opt-models' shared reservation queue for their config
 
 - [Model inventory](../../docs/models/inventory.json)
 - [Processor fixtures](tests/serving_processor_fixtures.json)
+- [NPU HTTP generation contract](src/api/http/server.rs)
 - [Score task integration](tests/qwen3_score_profiles.rs)
 - [H3 integration](tests/minimax_h3_video_generation.rs)
 - [Cross-frontend Rust and Python boundary](../../docs/engine/frontends.md)
