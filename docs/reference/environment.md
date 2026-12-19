@@ -17,8 +17,3 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 | --- | --- |
 | `FURIOSA_VISIBLE_CHIPS` | Comma-separated chip indices, such as `2,3`. The engine's `Placement.visible` places position `i` on the `i`-th listed chip, and a plugin opens its device index `i` there; the runtime's automatic placement (a Rust `Device::new` of a `Topology`, as the engine's tests open devices) chooses from the listed chips. Unset or empty, position `i` is the `i`-th installed chip in index order, and automatic placement chooses from every installed chip. An explicit engine `Placement` names its own chips. |
 | `FURIOSA_OPT_PROFILE` | `info`, `debug` or `trace` records device spans at that level for a tracing subscriber installed before the functions load, as the forward tests' Chrome trace does. Another value prints a warning and runs unprofiled. |
-
-## Tests
-
-Pytest options select test coverage (`--all-models`, `--h3`), the local H3 checkpoint (`--h3-checkpoint <path>`), and [reference output location](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`).
-The stub generator's `--ruff` option formats generated stubs.

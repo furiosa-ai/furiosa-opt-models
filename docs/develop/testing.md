@@ -38,7 +38,7 @@ python -m pytest integrations/furiosa-opt-sglang/tests/npu
 
 On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `Device.open` coordinates single- and multi-chip tests in one pass.
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
-The four-chip [H3 tests](../serving/diffusion.md#tests) require explicit `--h3 --h3-checkpoint <path>` and locally supplied checkpoint and reference assets.
+See the feature's serving guide for any additional test setup and model-specific inputs.
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
 ## Reference outputs
