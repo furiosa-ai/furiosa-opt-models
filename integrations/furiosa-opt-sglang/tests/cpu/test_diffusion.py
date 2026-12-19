@@ -326,18 +326,22 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
 
     loaded_paths: list[str] = []
 
-    def read_config(*, component_path: str) -> dict[str, str]:
+    def read_config(*, component_path: str) -> dict[str, object]:
         loaded_paths.append(component_path)
+        if component_path.endswith("video_vae"):
+            return {"component": "video_vae", "source_path": "source"}
+        if component_path.endswith("source"):
+            return {"use_3d_conv": True, "pixel_norm_type": "simple"}
         return {"component": component_path.rsplit("/", 1)[-1]}
 
     monkeypatch.setattr(hf_diffusers_utils, "get_diffusers_component_config", read_config)
 
     class Config:
         def __init__(self) -> None:
-            self.updated: dict[str, str] | None = None
+            self.updated: dict[str, object] | None = None
             self.initialized = False
 
-        def update_model_arch(self, model_config: dict[str, str]) -> None:
+        def update_model_arch(self, model_config: dict[str, object]) -> None:
             self.updated = model_config
 
         def post_init(self) -> None:
@@ -357,10 +361,20 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
 
     config = update_vae_configs(pipeline, server_args)
 
-    assert loaded_paths == ["/checkpoint/video_vae", "/checkpoint/audio_vae"]
-    assert video_config.updated == {"component": "video_vae"} and video_config.initialized
+    assert loaded_paths == [
+        "/checkpoint/video_vae",
+        "/checkpoint/video_vae/source",
+        "/checkpoint/audio_vae",
+    ]
+    expected_video = {
+        "component": "video_vae",
+        "source_path": "source",
+        "use_3d_conv": True,
+        "pixel_norm_type": "simple",
+    }
+    assert video_config.updated == expected_video and video_config.initialized
     assert audio_config.updated == {"component": "audio_vae"} and audio_config.initialized
-    assert config == {"component": "video_vae"}
+    assert config == expected_video
 
 
 @pytest.mark.parametrize(

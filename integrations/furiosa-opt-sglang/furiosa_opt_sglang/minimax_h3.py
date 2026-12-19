@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -446,6 +447,10 @@ def update_vae_configs(
     ):
         component_path = pipeline._resolve_component_path(server_args, module_name, module_name)
         model_config = get_diffusers_component_config(component_path=component_path)
+        if module_name == "video_vae" and model_config.get("source_path"):
+            source_path = str(Path(component_path) / model_config["source_path"])
+            source_config = get_diffusers_component_config(component_path=source_path)
+            model_config = source_config | model_config
         component_config = getattr(server_args.pipeline_config, config_name)
         component_config.update_model_arch(model_config)
         component_config.post_init()
