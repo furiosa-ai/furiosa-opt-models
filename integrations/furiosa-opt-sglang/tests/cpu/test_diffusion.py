@@ -61,7 +61,9 @@ for path in paths:
     if Path(path).is_dir():
         pipeline = object.__new__(FuriosaMiniMaxH3Pipeline)
         pipeline.model_path = path
-        pipeline.server_args = SimpleNamespace(model_variant=None, model_subfolder=None, revision=None)
+        pipeline.server_args = SimpleNamespace(
+            model_variant=None, model_subfolder=None, revision=None
+        )
         pipeline._model_index = None
         assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
         assert pipeline.model_path == path
