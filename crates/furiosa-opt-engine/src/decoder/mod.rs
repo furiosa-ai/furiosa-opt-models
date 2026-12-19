@@ -18,7 +18,7 @@
 
 mod adapters;
 mod batch;
-mod cache;
+pub mod cache;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
@@ -44,7 +44,7 @@ use furiosa_opt_models::ops::attention::full::paged::{Tiling, chunks::Masks};
 use furiosa_opt_models::ops::index::table::BlockIndex;
 use furiosa_opt_models::ops::linear::affine::Columns;
 use furiosa_opt_models::specialize::attention::Decode;
-use furiosa_opt_models::tensor::cache::{Block, Blocks};
+use furiosa_opt_models::tensor::cache::{Block, Blocks as CacheBlocks};
 use furiosa_opt_models::tensor::memory::{Dtype, Hbm, alias, dtype};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -141,10 +141,275 @@ pub enum Output {
 
 /// The rows a call returns, their element type erased: `shape` is `[rows]` for one-element rows,
 /// else `[rows, width]`, of `dtype` elements.
+#[derive(Debug)]
 pub struct HbmTensor {
     pub buffer: HbmBuffer,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
+}
+
+impl Clone for HbmTensor {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: (self.buffer.alias(..))
+                .unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
+            shape: self.shape.clone(),
+            dtype: self.dtype,
+        }
+    }
+}
+
+/// Capabilities and compiled limits of a [`Decoder`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub chips: usize,
+    pub context: usize,
+    pub tokens: usize,
+    pub chunk: usize,
+    pub shared: usize,
+    pub positions: Option<usize>,
+    pub overrides: Option<usize>,
+    pub taps: Vec<usize>,
+    pub cache: CacheSpec,
+    pub adapters: usize,
+}
+
+/// Logical block-table addressing with explicit sequence identity for cache metadata tracking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Blocks {
+    /// Complete block-ID list per cache group for a stateless call.
+    Whole(Vec<Vec<u32>>),
+    /// First call of `sequence`, installing initial per-group block tables.
+    Started { sequence: u64, rows: Vec<Vec<u32>> },
+    /// Subsequent call of `sequence`, appending new blocks to existing tables.
+    Appended { sequence: u64, rows: Vec<Vec<u32>> },
+}
+
+impl Blocks {
+    /// Per-group block IDs carried by this request.
+    pub fn rows(&self) -> &[Vec<u32>] {
+        match self {
+            Self::Whole(rows) | Self::Started { rows, .. } | Self::Appended { rows, .. } => rows,
+        }
+    }
+
+    /// Sequence identity for stateful calls, or `None` for stateless [`Blocks::Whole`].
+    pub fn sequence(&self) -> Option<u64> {
+        match self {
+            Self::Whole(_) => None,
+            Self::Started { sequence, .. } | Self::Appended { sequence, .. } => Some(*sequence),
+        }
+    }
+}
+
+/// Integer tensor input shared by tokens and positions: host vector or device tensor.
+#[derive(Debug)]
+pub enum Ids {
+    Host(Vec<i32>),
+    Device(HbmTensor),
+}
+
+impl Clone for Ids {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Host(values) => Self::Host(values.clone()),
+            Self::Device(tensor) => Self::Device(tensor.clone()),
+        }
+    }
+}
+
+impl From<Vec<i32>> for Ids {
+    fn from(values: Vec<i32>) -> Self {
+        Self::Host(values)
+    }
+}
+
+impl From<HbmTensor> for Ids {
+    fn from(tensor: HbmTensor) -> Self {
+        Self::Device(tensor)
+    }
+}
+
+/// Attention visibility mask for a request's appended rows.
+#[derive(Debug)]
+pub enum Mask {
+    Causal,
+    Spans(Vec<Range<usize>>),
+    Matrix(HbmBuffer),
+}
+
+impl Clone for Mask {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Causal => Self::Causal,
+            Self::Spans(spans) => Self::Spans(spans.clone()),
+            Self::Matrix(buffer) => Self::Matrix(
+                (buffer.alias(..)).unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
+            ),
+        }
+    }
+}
+
+/// Position and mask overrides for attention within a request.
+#[derive(Debug, Default)]
+pub struct Attention {
+    pub positions: Option<Ids>,
+    pub mask: Option<Mask>,
+}
+
+impl Clone for Attention {
+    fn clone(&self) -> Self {
+        Self {
+            positions: self.positions.clone(),
+            mask: self.mask.clone(),
+        }
+    }
+}
+
+/// Read-only cross-chip history mirrors for single-owner ([`cache::Copies::One`]) prompt chunks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mirrors {
+    /// `[chip][group][block]`; empty for the owner chip and non-mirrored groups.
+    pub rows: Vec<Vec<Vec<u32>>>,
+    /// First position not yet covered by existing mirrors.
+    pub cover: usize,
+}
+
+/// BF16 embedding rows replacing appended token embeddings starting at `offset`.
+#[derive(Debug)]
+pub struct Override {
+    pub offset: usize,
+    /// Two-dimensional BF16 rows `[count, hidden]`.
+    pub rows: HbmTensor,
+}
+
+impl Clone for Override {
+    fn clone(&self) -> Self {
+        Self {
+            offset: self.offset,
+            rows: self.rows.clone(),
+        }
+    }
+}
+
+/// Cross-attention operand for [`Kind::Cross`] models.
+#[derive(Debug)]
+pub enum Cross {
+    /// Populate cross KV cache from projected encoder rows with an optional visibility mask.
+    Write {
+        rows: HbmTensor,
+        mask: Option<HbmTensor>,
+    },
+    /// Reuse populated cross KV cache blocks with an optional visibility mask.
+    Reuse { mask: Option<HbmTensor> },
+}
+
+impl Clone for Cross {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Write { rows, mask } => Self::Write {
+                rows: rows.clone(),
+                mask: mask.clone(),
+            },
+            Self::Reuse { mask } => Self::Reuse { mask: mask.clone() },
+        }
+    }
+}
+
+/// Multimodal embedding overrides and cross-attention inputs for a request.
+#[derive(Debug, Default)]
+pub struct Media {
+    pub overrides: Vec<Override>,
+    pub cross: Option<Cross>,
+}
+
+impl Clone for Media {
+    fn clone(&self) -> Self {
+        Self {
+            overrides: self.overrides.clone(),
+            cross: self.cross.clone(),
+        }
+    }
+}
+
+/// Recurrent-state snapshot restore, save, and resume controls for a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub restore: Vec<u32>,
+    pub save: Vec<u32>,
+    pub resume: bool,
+}
+
+/// Intermediate-layer tap or feedback conditioning tensor for a request.
+#[derive(Debug)]
+pub enum Condition {
+    Taps(HbmTensor),
+    Feedback(HbmTensor),
+}
+
+impl Clone for Condition {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Taps(tensor) => Self::Taps(tensor.clone()),
+            Self::Feedback(tensor) => Self::Feedback(tensor.clone()),
+        }
+    }
+}
+
+/// Causal language model output types.
+pub mod causal {
+    use super::HbmTensor;
+    use std::ops::Range;
+
+    /// Causal language model output under a single completion.
+    #[derive(Debug)]
+    pub enum Output {
+        /// Greedy token IDs `[kept]` in I32.
+        Tokens(HbmTensor),
+        /// Unnormalized vocabulary logits `[kept, vocab]`.
+        Logits(HbmTensor),
+        /// Greedy token IDs `[kept]` in I32 plus per-chip FP32 vocabulary shard scores.
+        Scored {
+            tokens: HbmTensor,
+            scores: HbmTensor,
+            /// Global token ID range owned by each chip shard.
+            vocab: Range<usize>,
+            /// Non-padded vocabulary columns.
+            width: usize,
+        },
+    }
+
+    impl Output {
+        /// Greedy token IDs carried by [`Output::Tokens`] or [`Output::Scored`], or `None` for
+        /// [`Output::Logits`].
+        pub fn tokens(&self) -> Option<&HbmTensor> {
+            match self {
+                Self::Tokens(tokens) | Self::Scored { tokens, .. } => Some(tokens),
+                Self::Logits(_) => None,
+            }
+        }
+    }
+
+    impl Clone for Output {
+        fn clone(&self) -> Self {
+            match self {
+                Self::Tokens(tokens) => Self::Tokens(tokens.clone()),
+                Self::Logits(logits) => Self::Logits(logits.clone()),
+                Self::Scored {
+                    tokens,
+                    scores,
+                    vocab,
+                    width,
+                } => Self::Scored {
+                    tokens: tokens.clone(),
+                    scores: scores.clone(),
+                    vocab: vocab.clone(),
+                    width: *width,
+                },
+            }
+        }
+    }
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -537,6 +802,23 @@ impl Decoder {
         self.served.limits()
     }
 
+    /// Capabilities and compiled limits of this decoder.
+    pub fn config(&self) -> Config {
+        let limits = self.served.limits();
+        Config {
+            chips: self.chips,
+            context: limits.window,
+            tokens: limits.rows,
+            chunk: limits.rows,
+            shared: limits.rows,
+            positions: None,
+            overrides: None,
+            taps: Vec::new(),
+            cache: limits.cache,
+            adapters: limits.adapters,
+        }
+    }
+
     pub fn output(&self) -> Output {
         self.served.output()
     }
@@ -803,7 +1085,7 @@ where
     const OUTPUT: Output = <R::Place as Place>::OUTPUT;
     const ADAPTERS: usize = <R::Adapting as Adapting<R::Size>>::ADAPTERS;
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
-    type Layers = Blocks<KvHeads, Head>;
+    type Layers = CacheBlocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
 
     fn limits(tiling: Tiling) -> Limits {
@@ -814,7 +1096,7 @@ where
         let layers = (storage.iter())
             .map(|layer| layer.alias(..).map_err(io::Error::other))
             .collect::<io::Result<Vec<_>>>()?;
-        Blocks::from_buffers(layers)
+        CacheBlocks::from_buffers(layers)
     }
 
     fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
@@ -925,7 +1207,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
         cache: CacheSpec {
             pools: vec![Pool {
                 block: Block::SIZE,
-                bytes: Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
+                bytes: CacheBlocks::<KvHeads, Head>::BLOCK_STRIDE as usize,
             }],
             groups: vec![Group {
                 pool: 0,
@@ -945,7 +1227,7 @@ fn submit<'i, 'a, 'b, R, L>(
     device: &mut Device,
     root: &R,
     input: &'i mut launch::Input<'a, R::Size>,
-    (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
+    (blocks, slots): (&'b mut CacheBlocks<KvHeads, Head>, Vec<L>),
     place: R::Place,
 ) -> io::Result<R::Place>
 where
@@ -1111,5 +1393,210 @@ mod tests {
             ),
             Err(LoadError::Unsupported { name, .. }) if name == "adapters"
         ));
+    }
+
+    /// `Decoder::config` mirrors compiled topology, limits, cache, and adapter capabilities.
+    #[test]
+    fn reports_decoder_config() {
+        let empty = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(
+            empty.path(),
+            Some(serde_json::json!({
+                "architectures": ["Qwen3ForCausalLM"],
+                "hidden_size": 1024,
+                "intermediate_size": 3072,
+                "num_hidden_layers": 28,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "vocab_size": 151936,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 40960,
+                "rope_scaling": null,
+                "rope_theta": 1000000,
+                "tie_word_embeddings": true,
+                "use_sliding_window": false,
+                "attention_bias": false,
+            })),
+        )
+        .unwrap();
+
+        let decoder = Decoder::new(&checkpoint, Options::new()).unwrap();
+        let limits = decoder.limits();
+        let config = decoder.config();
+        assert_eq!(config.chips, 1);
+        assert_eq!(config.context, limits.window);
+        assert_eq!(config.tokens, limits.rows);
+        assert_eq!(config.chunk, limits.rows);
+        assert_eq!(config.shared, limits.rows);
+        assert_eq!(config.positions, None);
+        assert_eq!(config.overrides, None);
+        assert!(config.taps.is_empty());
+        assert_eq!(config.cache, limits.cache);
+        assert_eq!(config.adapters, limits.adapters);
+
+        let fixed = Decoder::new(
+            &checkpoint,
+            Options::new()
+                .quantization(Quantization::Fp8PerTensor)
+                .batch_invariant(),
+        )
+        .unwrap();
+        let fixed_config = fixed.config();
+        assert_eq!(fixed_config.tokens, fixed.limits().rows);
+        assert_eq!(fixed_config.adapters, 0);
+    }
+
+    /// `Blocks` distinguishes stateless tables from sequence-bound deltas, and `Mirrors` tracks
+    /// cross-chip coverage.
+    #[test]
+    fn tracks_blocks_and_mirrors() {
+        let whole = Blocks::Whole(vec![vec![0, 1]]);
+        assert_eq!(whole.rows(), &[vec![0, 1]]);
+        assert_eq!(whole.sequence(), None);
+
+        let started = Blocks::Started {
+            sequence: 7,
+            rows: vec![vec![2, 3]],
+        };
+        assert_eq!(started.rows(), &[vec![2, 3]]);
+        assert_eq!(started.sequence(), Some(7));
+
+        let appended = Blocks::Appended {
+            sequence: 7,
+            rows: vec![vec![4]],
+        };
+        assert_eq!(appended.rows(), &[vec![4]]);
+        assert_eq!(appended.sequence(), Some(7));
+
+        let mirrors = Mirrors {
+            rows: vec![vec![vec![1, 2]], vec![Vec::new()]],
+            cover: 32,
+        };
+        assert_eq!(mirrors.cover, 32);
+        assert_eq!(mirrors.rows.len(), 2);
+    }
+
+    /// Device-backed decoder operands and outputs alias their HBM storage on clone without copies.
+    #[test]
+    fn aliases_device_operands() -> io::Result<()> {
+        let device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+        let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> io::Result<HbmTensor> {
+            Ok(HbmTensor {
+                buffer: HbmBuffer::alloc(&device, bytes).map_err(io::Error::other)?,
+                shape,
+                dtype,
+            })
+        };
+
+        let host = Ids::from(vec![10, 20, 30]);
+        assert!(matches!(host.clone(), Ids::Host(ref ids) if ids.as_slice() == [10, 20, 30]));
+
+        let ids = make(16, vec![4], Dtype::I32)?;
+        let ids_addr = ids.buffer.addr();
+        let dev_input = Ids::from(ids);
+        let cloned_input = dev_input.clone();
+        assert!(matches!(
+            cloned_input,
+            Ids::Device(ref tensor)
+                if tensor.buffer.addr() == ids_addr
+                    && tensor.shape == [4]
+                    && tensor.dtype == Dtype::I32
+        ));
+
+        let matrix = HbmBuffer::alloc(&device, 16).map_err(io::Error::other)?;
+        let matrix_addr = matrix.addr();
+        let attention = Attention {
+            positions: Some(dev_input),
+            mask: Some(Mask::Matrix(matrix)),
+        };
+        assert!(matches!(
+            attention.clone().mask,
+            Some(Mask::Matrix(ref buf)) if buf.addr() == matrix_addr
+        ));
+        assert!(matches!(Mask::Causal.clone(), Mask::Causal));
+        assert!(matches!(
+            Mask::Spans(vec![0..4]).clone(),
+            Mask::Spans(ref spans) if spans.as_slice() == [0..4]
+        ));
+
+        let rows = make(64, vec![2, 16], Dtype::BF16)?;
+        let rows_addr = rows.buffer.addr();
+        let override_rows = Override { offset: 3, rows };
+        let cloned_override = override_rows.clone();
+        assert_eq!(cloned_override.offset, 3);
+        assert_eq!(cloned_override.rows.buffer.addr(), rows_addr);
+
+        let write = Cross::Write {
+            rows: make(64, vec![2, 16], Dtype::BF16)?,
+            mask: Some(make(16, vec![4, 4], Dtype::U8)?),
+        };
+        let media = Media {
+            overrides: vec![override_rows],
+            cross: Some(write),
+        };
+        assert!(matches!(
+            media.clone().cross,
+            Some(Cross::Write { mask: Some(_), .. })
+        ));
+        let reuse = Cross::Reuse { mask: None };
+        assert!(matches!(reuse.clone(), Cross::Reuse { mask: None }));
+
+        let state = State {
+            restore: vec![1],
+            save: vec![2],
+            resume: true,
+        };
+        assert_eq!(state.clone(), state);
+        assert_eq!(
+            State::default(),
+            State {
+                restore: Vec::new(),
+                save: Vec::new(),
+                resume: false,
+            }
+        );
+
+        let taps = make(64, vec![2, 16], Dtype::BF16)?;
+        let taps_addr = taps.buffer.addr();
+        assert!(matches!(
+            Condition::Taps(taps).clone(),
+            Condition::Taps(ref tensor) if tensor.buffer.addr() == taps_addr
+        ));
+        let feedback = make(64, vec![2, 16], Dtype::BF16)?;
+        let feedback_addr = feedback.buffer.addr();
+        assert!(matches!(
+            Condition::Feedback(feedback).clone(),
+            Condition::Feedback(ref tensor) if tensor.buffer.addr() == feedback_addr
+        ));
+
+        let tokens = make(16, vec![4], Dtype::I32)?;
+        let token_addr = tokens.buffer.addr();
+        let greedy = causal::Output::Tokens(tokens);
+        assert_eq!(greedy.tokens().unwrap().buffer.addr(), token_addr);
+        assert_eq!(greedy.clone().tokens().unwrap().buffer.addr(), token_addr);
+
+        let logits = causal::Output::Logits(make(128, vec![4, 8], Dtype::F32)?);
+        assert!(logits.tokens().is_none());
+        assert!(matches!(logits.clone(), causal::Output::Logits(_)));
+
+        let scored = causal::Output::Scored {
+            tokens: make(16, vec![4], Dtype::I32)?,
+            scores: make(128, vec![4, 8], Dtype::F32)?,
+            vocab: 0..8,
+            width: 8,
+        };
+        let scored_addr = scored.tokens().unwrap().buffer.addr();
+        let cloned_scored = scored.clone();
+        assert!(matches!(
+            cloned_scored,
+            causal::Output::Scored {
+                ref tokens,
+                ref vocab,
+                width: 8,
+                ..
+            } if tokens.buffer.addr() == scored_addr && *vocab == (0..8)
+        ));
+        Ok(())
     }
 }

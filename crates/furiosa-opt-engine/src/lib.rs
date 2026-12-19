@@ -23,21 +23,22 @@
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]
 
-mod function;
 mod weights;
 
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
 pub mod load;
+pub mod module;
 pub mod registry;
 pub mod residency;
+pub mod transfer;
 
 pub use decoder::Decoder;
 pub use encoder::Encoder;
-pub use function::{AsyncModule, Function, forward, forward_four};
-pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
+pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError, StorageTensor};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
-pub use furiosa_opt_models::tensor::memory::Hbm;
 pub use load::Quantization;
+pub use module::{AsyncModule, Completion, Function, Submission, forward, forward_four};
+pub use transfer::{Hbm, Host, Pending, Priority, Storage, Transfer};
 pub use weights::Weights;

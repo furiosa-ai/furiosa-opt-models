@@ -9,12 +9,138 @@
 
 use super::Model;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_models::tensor::memory::Dtype;
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;
 use std::mem;
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Element encoding stored inside a cache page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    /// Raw elements of [`Format::dtype`] without an auxiliary scale factor.
+    #[default]
+    Native,
+    /// Scaled elements interpreted with unit scale.
+    UnitScale,
+}
+
+/// Page layout and element encoding carried across offload and RDMA boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub dtype: Dtype,
+    pub encoding: Encoding,
+    /// Per-page shape excluding the block axis.
+    pub shape: Vec<usize>,
+    /// Byte strides per axis.
+    pub strides: Vec<usize>,
+}
+
+/// Attention history window enforced on a cache group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Window {
+    /// Attends to the entire cached history.
+    #[default]
+    Full,
+    /// Sliding window covering the most recent positions.
+    Sliding(usize),
+    /// Fixed-size chunked attention window.
+    Chunked(usize),
+    /// Grouped window of `count` groups, each spanning `size` positions.
+    Groups { size: usize, count: usize },
+}
+
+/// Chip replication policy for cache blocks across a multi-chip device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Copies {
+    /// Every chip stores a copy of each block.
+    #[default]
+    Every,
+    /// Each block is owned by one chip.
+    One,
+}
+
+/// Block-table addressing strategy across cache groups.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tables {
+    /// One block table shared across groups.
+    #[default]
+    One,
+    /// Independent block table per group.
+    Each,
+}
+
+/// Memory footprint breakdown for cache capacity planning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Budget {
+    /// Bytes consumed per allocated block across all groups.
+    pub per_block: usize,
+    /// Fixed HBM overhead independent of block count.
+    pub overhead: usize,
+}
+
+/// Cache allocation options; converts from `usize` for a blocks-only allocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Allocation {
+    pub blocks: usize,
+    pub snapshots: usize,
+    pub sequences: Option<usize>,
+    pub tables: Tables,
+}
+
+impl From<usize> for Allocation {
+    fn from(blocks: usize) -> Self {
+        Self {
+            blocks,
+            ..Self::default()
+        }
+    }
+}
+
+/// Active lease over resolved HBM slices for one `(group, block)`; dropping it releases the
+/// reservation after external DMA or RDMA completes.
+#[derive(Debug)]
+pub struct Lease {
+    chip: Option<usize>,
+    parts: Vec<(usize, HbmBuffer)>,
+    format: Format,
+    version: Option<u8>,
+    leases: Arc<AtomicUsize>,
+}
+
+impl Lease {
+    /// Owner chip under [`Copies::One`], or `None` under [`Copies::Every`].
+    pub fn chip(&self) -> Option<usize> {
+        self.chip
+    }
+
+    /// `(host_byte_offset, hbm_slice)` pairs covering the leased block across the group's layers.
+    pub fn parts(&self) -> &[(usize, HbmBuffer)] {
+        &self.parts
+    }
+
+    /// Page format and encoding of the leased slices.
+    pub fn format(&self) -> &Format {
+        &self.format
+    }
+
+    /// Active double-buffer bank for open accumulators, when applicable.
+    pub fn version(&self) -> Option<u8> {
+        self.version
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.leases.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Namespace-scoped alias for [`CacheSpec`].
+pub type Spec = CacheSpec;
 
 /// The cache a decoder's calls read: block formats, and the groups of layers that use them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +223,7 @@ pub struct Cache {
     /// The spec the layers were allocated for.
     spec: CacheSpec,
     views: Mutex<Views>,
+    leases: Arc<AtomicUsize>,
 }
 
 /// The views a decoder keeps of a cache's layers.
@@ -140,6 +267,7 @@ impl Cache {
             blocks,
             spec: spec.clone(),
             views: Mutex::new(Views::Empty),
+            leases: Arc::default(),
         })
     }
 
@@ -153,9 +281,86 @@ impl Cache {
         self.blocks
     }
 
+    /// Total HBM bytes held across all layers of the cache.
+    pub fn bytes(&self) -> usize {
+        self.layers.iter().map(HbmBuffer::size).sum()
+    }
+
     /// The spec the cache was allocated for.
     pub fn spec(&self) -> &CacheSpec {
         &self.spec
+    }
+
+    /// Storage for model layer `id` within cache `group`, or `None` if out of range.
+    pub fn layer(&self, group: usize, id: usize) -> Option<&HbmBuffer> {
+        let entry = self.spec.groups.get(group)?;
+        if !entry.layers.contains(&id) {
+            return None;
+        }
+        let base: usize = self.spec.groups[..group]
+            .iter()
+            .map(|prior| prior.layers.len())
+            .sum();
+        self.layers.get(base + (id - entry.layers.start))
+    }
+
+    /// Lease HBM slices for `(group, block)` across the group's layers for external DMA.
+    pub fn lease(&self, group: usize, block: u32) -> io::Result<Lease> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let entry = self
+            .spec
+            .groups
+            .get(group)
+            .ok_or_else(|| invalid("cache group is out of range"))?;
+        let pool = self
+            .spec
+            .pools
+            .get(entry.pool)
+            .ok_or_else(|| invalid("cache group names no pool"))?;
+        let index = usize::try_from(block).map_err(|_| invalid("cache block is out of range"))?;
+        if index >= self.blocks {
+            return Err(invalid("cache block is out of range"));
+        }
+        let slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*slot, Views::Lent) {
+            return Err(invalid("cache is already borrowed"));
+        }
+        let start = index
+            .checked_mul(pool.bytes)
+            .ok_or_else(|| invalid("cache block offset overflow"))?;
+        let end = start
+            .checked_add(pool.bytes)
+            .ok_or_else(|| invalid("cache block offset overflow"))?;
+        let base: usize = self.spec.groups[..group]
+            .iter()
+            .map(|prior| prior.layers.len())
+            .sum();
+        let group_layers = self
+            .layers
+            .get(base..base + entry.layers.len())
+            .ok_or_else(|| invalid("cache layers are incomplete"))?;
+        let mut parts = Vec::with_capacity(group_layers.len());
+        for (idx, layer) in group_layers.iter().enumerate() {
+            let offset = idx
+                .checked_mul(pool.bytes)
+                .ok_or_else(|| invalid("cache block offset overflow"))?;
+            let slice = layer.alias(start..end).map_err(io::Error::other)?;
+            parts.push((offset, slice));
+        }
+        self.leases.fetch_add(1, Ordering::AcqRel);
+        drop(slot);
+        Ok(Lease {
+            chip: None,
+            parts,
+            format: Format {
+                dtype: Dtype::U8,
+                encoding: Encoding::Native,
+                shape: vec![pool.bytes],
+                strides: vec![1],
+            },
+            version: None,
+            leases: Arc::clone(&self.leases),
+        })
     }
 
     /// The views `build` makes of the layers, lent to one call at a time: the first call that asks
@@ -165,6 +370,12 @@ impl Cache {
         build: impl FnOnce(&[HbmBuffer]) -> io::Result<V>,
     ) -> io::Result<Lent<'_, V>> {
         let mut slot = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.leases.load(Ordering::Acquire) > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cache has active block leases",
+            ));
+        }
         let views = match mem::replace(&mut *slot, Views::Lent) {
             Views::Lent => {
                 return Err(io::Error::new(
@@ -243,6 +454,7 @@ mod tests {
             blocks: 1,
             spec: paged(64, 0..0),
             views: Mutex::new(Views::Empty),
+            leases: Arc::default(),
         }
     }
 
@@ -323,6 +535,156 @@ mod tests {
         assert_eq!(*cache.lend(built)?, 8);
         assert_eq!(*cache.lend(|_| Ok(3u16))?, 3);
         assert_eq!(*cache.lend(|_| Ok(1u8))?, 1);
+        Ok(())
+    }
+
+    /// Cache metadata ADTs carry explicit defaults and distinguish full, sliding, chunked, and
+    /// grouped windows without sentinel values.
+    #[test]
+    fn describes_windows_and_formats() {
+        assert_eq!(Encoding::default(), Encoding::Native);
+        assert_eq!(Copies::default(), Copies::Every);
+        assert_eq!(Tables::default(), Tables::One);
+        assert_eq!(Window::default(), Window::Full);
+
+        let sliding = Window::Sliding(4096);
+        let chunked = Window::Chunked(512);
+        let grouped = Window::Groups { size: 64, count: 8 };
+        assert_ne!(sliding, chunked);
+        assert_ne!(sliding, grouped);
+        assert_ne!(chunked, grouped);
+
+        let format = Format {
+            dtype: Dtype::F8_E4M3,
+            encoding: Encoding::UnitScale,
+            shape: vec![2, 16, 128],
+            strides: vec![2048, 128, 1],
+        };
+        assert_eq!(format.dtype, Dtype::F8_E4M3);
+        assert_eq!(format.encoding, Encoding::UnitScale);
+
+        let budget = Budget {
+            per_block: 4096,
+            overhead: 1024,
+        };
+        assert_eq!(budget.per_block, 4096);
+        assert_eq!(budget.overhead, 1024);
+
+        let spec: Spec = paged(64, 0..1);
+        assert_eq!(spec.pools.len(), 1);
+    }
+
+    /// `Allocation::from(blocks)` fills defaults for a blocks-only allocation.
+    #[test]
+    fn builds_allocation_from_blocks() {
+        let simple = Allocation::from(32usize);
+        assert_eq!(
+            simple,
+            Allocation {
+                blocks: 32,
+                snapshots: 0,
+                sequences: None,
+                tables: Tables::One,
+            }
+        );
+
+        let per_group = Allocation {
+            blocks: 64,
+            snapshots: 8,
+            sequences: Some(16),
+            tables: Tables::Each,
+        };
+        assert_ne!(per_group.tables, Tables::One);
+    }
+
+    /// `layer` resolves each `(group, id)` to its exact backing buffer.
+    #[test]
+    fn resolves_group_layers() -> io::Result<()> {
+        let mut spec = paged(64, 0..2);
+        spec.pools.push(Pool {
+            block: 16,
+            bytes: 32,
+        });
+        spec.groups.push(Group {
+            pool: 1,
+            layers: 2..3,
+            kind: Kind::State,
+            window: None,
+        });
+        let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
+            chips: 1,
+            pes: 8,
+        });
+        let cache = Cache::new(&device, &spec, 3)?;
+        assert_eq!(cache.bytes(), 192 + 192 + 96);
+        assert_eq!(cache.layer(0, 0).unwrap().addr(), cache.layers()[0].addr());
+        assert_eq!(cache.layer(0, 1).unwrap().addr(), cache.layers()[1].addr());
+        assert_eq!(cache.layer(1, 2).unwrap().addr(), cache.layers()[2].addr());
+        assert!(cache.layer(0, 2).is_none());
+        assert!(cache.layer(1, 0).is_none());
+        assert!(cache.layer(2, 0).is_none());
+        Ok(())
+    }
+
+    /// `lease` aliases each group layer's block slice and fences against `lend` until dropped,
+    /// refusing out-of-range groups and blocks.
+    #[test]
+    fn leases_blocks_and_fences() -> io::Result<()> {
+        let spec = paged(64, 0..2);
+        let device = furiosa_opt_models::tests::open(furiosa_opt_std::prelude::Topology {
+            chips: 1,
+            pes: 8,
+        });
+        let cache = Cache::new(&device, &spec, 3)?;
+
+        let lease = cache.lease(0, 1)?;
+        assert_eq!(lease.chip(), None);
+        assert_eq!(lease.version(), None);
+        assert_eq!(
+            lease.format(),
+            &Format {
+                dtype: Dtype::U8,
+                encoding: Encoding::Native,
+                shape: vec![64],
+                strides: vec![1],
+            }
+        );
+        assert_eq!(lease.parts().len(), 2);
+        assert_eq!(lease.parts()[0].0, 0);
+        assert_eq!(lease.parts()[0].1.size(), 64);
+        assert_eq!(lease.parts()[0].1.addr(), cache.layers()[0].addr() + 64);
+        assert_eq!(lease.parts()[1].0, 64);
+        assert_eq!(lease.parts()[1].1.size(), 64);
+        assert_eq!(lease.parts()[1].1.addr(), cache.layers()[1].addr() + 64);
+
+        let second = cache.lease(0, 2)?;
+        let busy = cache
+            .lend(|_| Ok(0u8))
+            .err()
+            .expect("active leases must fence lend");
+        assert_eq!(busy.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(busy.to_string(), "cache has active block leases");
+
+        drop(lease);
+        assert!(cache.lend(|_| Ok(0u8)).is_err());
+        drop(second);
+
+        let lent = cache.lend(|_| Ok(1u8))?;
+        let borrowed = cache
+            .lease(0, 0)
+            .expect_err("a lent cache must refuse block leases");
+        assert_eq!(borrowed.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(borrowed.to_string(), "cache is already borrowed");
+        drop(lent);
+
+        for (group, block, message) in [
+            (1, 0, "cache group is out of range"),
+            (0, 3, "cache block is out of range"),
+        ] {
+            let error = cache.lease(group, block).expect_err(message);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), message);
+        }
         Ok(())
     }
 }

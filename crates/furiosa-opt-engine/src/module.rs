@@ -4,14 +4,57 @@
 //! - The entry: `forward`, which runs any module on one chip.
 //! - A call returns once the runtime accepted its launch. A refusal at submission is the call's
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
+//! - A [`Submission`] pairs an accepted launch's HBM output handle with its [`Completion`],
+//!   exposing the output immediately for device-queue chaining.
 //! - Nothing loads an entry before a call, and loading a tree binds none; a binary that loads
 //!   through the registry still compiles every listed decoder's kernels, which a load may return.
 
 use std::io;
 
+pub use crate::residency::Completion;
 use furiosa_opt_models::Module;
 use furiosa_opt_std::prelude::{Device, DeviceFn, DeviceSend, device, launch};
 use furiosa_opt_std::runtime::DeviceOutput;
+
+/// Accepted device work paired with its HBM output handle, available immediately for device-queue
+/// chaining; dropping it never frees storage still used by accepted work.
+pub struct Submission<O> {
+    output: O,
+    completion: Completion,
+}
+
+impl<O> Submission<O> {
+    /// Pair an accepted output handle with its work completion.
+    pub fn new(output: O, completion: Completion) -> Self {
+        Self { output, completion }
+    }
+
+    /// Borrow the HBM output handle immediately for dependent device work.
+    pub fn output(&self) -> &O {
+        &self.output
+    }
+
+    /// Take ownership of the HBM output handle without waiting for completion.
+    pub fn into_output(self) -> O {
+        self.output
+    }
+
+    /// Borrow the underlying completion tracker.
+    pub fn completion(&self) -> &Completion {
+        &self.completion
+    }
+
+    /// Separate the HBM output handle from its completion tracker.
+    pub fn split(self) -> (O, Completion) {
+        (self.output, self.completion)
+    }
+
+    /// Wait until accepted device work ends, returning the output handle or the device failure.
+    pub async fn wait(self) -> io::Result<O> {
+        self.completion.ended().await.map_err(io::Error::other)?;
+        Ok(self.output)
+    }
+}
 
 /// A computation the host runs by launching device work: `Module`'s arguments, and a result the
 /// call returns once the runtime accepted the launches.
@@ -41,6 +84,26 @@ impl<M, F> Function<M, F> {
         Self { module, entry }
     }
 
+    /// Submit a call and return its output paired with its completion handle.
+    pub fn submit<I, E, S, O>(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: S,
+        input: I,
+    ) -> io::Result<Submission<O>>
+    where
+        M: DeviceSend + Module<I, E, S, Output = O> + Sync,
+        I: DeviceSend + Send,
+        E: DeviceSend + Send,
+        S: DeviceSend + Send,
+        O: DeviceOutput,
+        F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+    {
+        let (output, completion) = self.forward_tracked(device, env, state, input)?;
+        Ok(Submission::new(output, completion))
+    }
+
     /// Submit a call and retain its completion for weight residency. Submission refusal returns
     /// an error immediately; an accepted call returns its output and work without waiting.
     /// The caller keeps every movable weight it reads until the completion ends.
@@ -53,7 +116,7 @@ impl<M, F> Function<M, F> {
         env: E,
         state: S,
         input: I,
-    ) -> io::Result<(O, crate::residency::Completion)>
+    ) -> io::Result<(O, Completion)>
     where
         M: DeviceSend + Module<I, E, S, Output = O> + Sync,
         I: DeviceSend + Send,
@@ -78,7 +141,7 @@ impl<M, F> Function<M, F> {
         state: S,
         input: I,
         output: &mut O,
-    ) -> io::Result<crate::residency::Completion>
+    ) -> io::Result<Completion>
     where
         M: DeviceSend + Module<I, E, S, Output = O> + Sync,
         I: DeviceSend + Send,
@@ -92,7 +155,7 @@ impl<M, F> Function<M, F> {
             .submit()
             .accepted()
             .map_err(io::Error::other)?;
-        Ok(crate::residency::Completion::new(accepted))
+        Ok(Completion::new(accepted))
     }
 }
 
@@ -218,5 +281,38 @@ mod tests {
             topology(Function::new(Echo, forward_four)),
             Topology { chips: 4, pes: 8 }
         );
+    }
+
+    /// A submission exposes its output immediately and returns it once completion ends.
+    #[test]
+    fn submission_resolves_output() {
+        let submission = Submission::new(42u32, Completion::new(std::future::ready(Ok(()))));
+        assert_eq!(*submission.output(), 42);
+        assert_eq!(submission.completion().result(), Some(Ok(())));
+        assert_eq!(crate::residency::block_on(submission.wait()).unwrap(), 42);
+    }
+
+    /// Consuming or splitting a submission keeps both its output handle and completion.
+    #[test]
+    fn submission_splits_output() {
+        let direct = Submission::new("ready", Completion::new(std::future::ready(Ok(()))));
+        assert_eq!(direct.into_output(), "ready");
+
+        let paired = Submission::new(7u8, Completion::new(std::future::ready(Ok(()))));
+        let (output, completion) = paired.split();
+        assert_eq!(output, 7);
+        assert_eq!(completion.wait(), Ok(()));
+    }
+
+    /// A failed completion surfaces from `Submission::wait` as an I/O error.
+    #[test]
+    fn submission_propagates_failure() {
+        let completion = Completion::new(std::future::ready(Err(furiosa_opt_std::Error::Invalid(
+            "launch rejected",
+        ))));
+        let submission = Submission::new(99u16, completion);
+        let error = crate::residency::block_on(submission.wait()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert!(error.to_string().contains("launch rejected"));
     }
 }

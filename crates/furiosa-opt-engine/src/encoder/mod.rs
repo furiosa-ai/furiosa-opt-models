@@ -71,6 +71,15 @@ impl Audio {
     }
 }
 
+/// Topology and tensor widths of a media encoder modality.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub chips: usize,
+    pub input: usize,
+    pub output: usize,
+}
+
 /// Choices for building a stateless [`Encoder`].
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -193,6 +202,24 @@ impl Encoder {
         self.served.audio_input_width()
     }
 
+    /// Vision modality configuration, or `None` when this encoder has no vision path.
+    pub fn vision_config(&self) -> Option<Config> {
+        self.vision_input_width().map(|input| Config {
+            chips: self.chips,
+            input,
+            output: self.output_width(),
+        })
+    }
+
+    /// Audio modality configuration, or `None` when this encoder has no audio path.
+    pub fn audio_config(&self) -> Option<Config> {
+        self.audio_input_width().map(|input| Config {
+            chips: self.chips,
+            input,
+            output: self.output_width(),
+        })
+    }
+
     /// Load this encoder's weights strictly from `checkpoint` into HBM of `device`.
     pub fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Weights, LoadError> {
         self.served.load(device, checkpoint, self.scope)
@@ -244,7 +271,7 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
 
 #[cfg(test)]
 mod tests {
-    use super::{Encoder, Options};
+    use super::{Config, Encoder, Options};
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use furiosa_opt_models::models::Class;
     use safetensors::Dtype;
@@ -291,6 +318,22 @@ mod tests {
         assert_eq!(encoder.output_width(), 3840);
         assert_eq!(encoder.vision_input_width(), Some(6912));
         assert_eq!(encoder.audio_input_width(), Some(640));
+        assert_eq!(
+            encoder.vision_config(),
+            Some(Config {
+                chips: 1,
+                input: 6912,
+                output: 3840,
+            })
+        );
+        assert_eq!(
+            encoder.audio_config(),
+            Some(Config {
+                chips: 1,
+                input: 640,
+                output: 3840,
+            })
+        );
 
         assert!(matches!(
             Options::new().chips(0),

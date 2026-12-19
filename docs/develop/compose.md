@@ -102,7 +102,7 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 `furiosa_opt_engine::forward` is the `#[device]` entry that runs a module on the env, state and input of its launch:
 
 ```rust
---8<-- "crates/furiosa-opt-engine/src/function.rs:entry"
+--8<-- "crates/furiosa-opt-engine/src/module.rs:entry"
 ```
 
 Each launch compiles the entry for its module and argument types, so a model adds no entry of its own.
