@@ -9,7 +9,7 @@ mod id;
 mod options;
 mod task;
 
-pub use crate::execution::{ClassificationActivation, ScoringTaskProfile};
+pub use crate::profiles::{ClassificationActivation, RerankPairTemplate, ScoringTaskProfile};
 pub use id::RequestId;
 pub use options::SamplingOptions;
 pub use task::*;

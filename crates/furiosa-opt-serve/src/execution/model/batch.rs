@@ -1,7 +1,7 @@
 use crate::{
     ServeError,
     execution::cache::{PagedCache, SequenceCacheLease},
-    media::encoding::EncodedPromptMediaRows,
+    execution::model::media_encoding::EncodedPromptMediaRows,
     scheduling::ids::SequenceId,
 };
 use furiosa_opt_engine::decoder;

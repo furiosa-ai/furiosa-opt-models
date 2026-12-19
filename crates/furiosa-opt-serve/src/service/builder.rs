@@ -18,9 +18,8 @@ use crate::{
 };
 
 use super::{
-    ClassificationExecutor, EmbeddingExecutor, EncodeExecutor, ExecutorRegistration,
-    GenerationExecutor, RerankExecutor, ServeEngine, ServeInner, TaskExecutors,
-    VideoGenerationExecutor,
+    ClassificationExecutor, EncodeExecutor, ExecutorRegistration, GenerationExecutor,
+    RerankExecutor, ServeEngine, ServeInner, TaskExecutors, VideoGenerationExecutor,
 };
 
 pub struct ServeEngineBuilder {
@@ -127,9 +126,9 @@ impl ServeEngineBuilder {
                                 .register(&model.alias, ExecutorRegistration::Generate(executor))?;
                         }
                         TaskKind::Embed => {
-                            let executor: Arc<dyn EmbeddingExecutor> = executor;
-                            registered
-                                .register(&model.alias, ExecutorRegistration::Embed(executor))?;
+                            return Err(ServeError::Unsupported(
+                                "pooled embedding execution is unsupported by this frontend".into(),
+                            ));
                         }
                         TaskKind::Rerank => {
                             let executor: Arc<dyn RerankExecutor> = executor;
@@ -150,7 +149,7 @@ impl ServeEngineBuilder {
             executors.insert(model.alias.clone(), registered);
         }
         devices.finish()?;
-        let mut catalog = Catalog::from_config(&config.models)?;
+        let mut catalog = catalog_from_config(&config.models)?;
         for model in &config.models {
             if let Some(executor) = executors.get(&model.alias) {
                 catalog.set_tasks(&model.alias, executor.capabilities())?;
@@ -168,4 +167,15 @@ impl ServeEngineBuilder {
             }),
         })
     }
+}
+
+pub(super) fn catalog_from_config(
+    models: &[crate::config::ModelConfig],
+) -> Result<Catalog, ServeError> {
+    Catalog::from_manifests(models.iter().map(|model| crate::catalog::ModelManifest {
+        alias: model.alias.clone(),
+        checkpoint: model.checkpoint.clone(),
+        checkpoint_digest: model.revision.clone(),
+        tasks: Vec::new(),
+    }))
 }

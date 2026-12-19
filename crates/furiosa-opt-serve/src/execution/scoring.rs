@@ -1,36 +1,14 @@
-use serde::{Deserialize, Serialize};
+use crate::profiles::{ClassificationActivation, ScoringTaskProfile};
 use std::num::NonZeroUsize;
 
 use crate::{
     catalog::TaskKind,
     error::ServeError,
     request::{
-        ClassificationResponse, ClassificationResult, LabelScore, RerankPairTemplate,
-        RerankResponse, RerankResult,
+        ClassificationResponse, ClassificationResult, LabelScore, RerankResponse, RerankResult,
     },
 };
 use furiosa_opt_engine::Checkpoint;
-
-/// Host activation declared by a fixed-label classification profile.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ClassificationActivation {
-    Sigmoid,
-    Softmax,
-}
-
-/// Immutable score-task contract selected before an executor opens a device.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "task", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ScoringTaskProfile {
-    Rerank {
-        pair_template: RerankPairTemplate,
-    },
-    Classification {
-        labels: Vec<String>,
-        activation: ClassificationActivation,
-    },
-}
 
 impl ScoringTaskProfile {
     /// Return the serving task declared by this score profile.
@@ -39,28 +17,6 @@ impl ScoringTaskProfile {
             Self::Rerank { .. } => TaskKind::Rerank,
             Self::Classification { .. } => TaskKind::Classify,
         }
-    }
-
-    /// Validate the profile before checkpoint inspection or device allocation.
-    pub fn validate(&self) -> Result<(), ServeError> {
-        if let Self::Classification { labels, .. } = self {
-            if labels.is_empty() || labels.iter().any(|label| label.trim().is_empty()) {
-                return Err(ServeError::Config(
-                    "classification profile labels must be non-empty".into(),
-                ));
-            }
-            if labels
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                != labels.len()
-            {
-                return Err(ServeError::Config(
-                    "classification profile labels must be unique".into(),
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// Match declared result width to checkpoint metadata before loading model weights.

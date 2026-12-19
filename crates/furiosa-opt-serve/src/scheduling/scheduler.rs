@@ -11,89 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde::{Deserialize, Serialize};
+pub use crate::config::{DecodeProfile, SchedulerConfig};
 
 use crate::error::ServeError;
 use crate::scheduling::ids::SequenceId;
-
-const DEFAULT_MAX_QUEUED_PROMPT_TOKENS: usize = 1_048_576;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct QueuedSequence {
     id: SequenceId,
     prompt_tokens: usize,
     enqueued_at: Instant,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecodeProfile {
-    Balanced,
-    Ttft,
-    Tpot,
-    Throughput,
-}
-
-impl DecodeProfile {
-    pub const fn decode_share(self) -> f32 {
-        match self {
-            Self::Balanced | Self::Throughput => 0.50,
-            Self::Ttft => 0.25,
-            Self::Tpot => 0.75,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SchedulerConfig {
-    pub profile: DecodeProfile,
-    pub max_live_sequences: usize,
-    /// Waiting generation sequence count allowed in each model group.
-    pub max_queued_requests: usize,
-    /// Prompt-token IDs retained by waiting sequences in each model group.
-    #[serde(default = "default_max_queued_prompt_tokens")]
-    pub max_queued_prompt_tokens: usize,
-    pub step_token_budget: usize,
-    pub prefill_chunk_tokens: usize,
-}
-
-const fn default_max_queued_prompt_tokens() -> usize {
-    DEFAULT_MAX_QUEUED_PROMPT_TOKENS
-}
-
-impl Default for SchedulerConfig {
-    fn default() -> Self {
-        Self {
-            profile: DecodeProfile::Balanced,
-            max_live_sequences: 128,
-            max_queued_requests: 1024,
-            max_queued_prompt_tokens: DEFAULT_MAX_QUEUED_PROMPT_TOKENS,
-            step_token_budget: 2048,
-            prefill_chunk_tokens: 512,
-        }
-    }
-}
-
-impl SchedulerConfig {
-    pub fn validate(&self) -> Result<(), ServeError> {
-        if self.max_live_sequences == 0
-            || self.max_queued_requests == 0
-            || self.max_queued_prompt_tokens == 0
-            || self.step_token_budget == 0
-            || self.prefill_chunk_tokens == 0
-        {
-            return Err(ServeError::Config(
-                "scheduler limits must be positive".into(),
-            ));
-        }
-        if self.prefill_chunk_tokens > self.step_token_budget {
-            return Err(ServeError::Config(
-                "prefill_chunk_tokens cannot exceed step_token_budget".into(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -614,6 +541,16 @@ fn validate_atomic_spans(
         previous_end = span.end;
     }
     Ok(())
+}
+
+impl DecodeProfile {
+    pub const fn decode_share(self) -> f32 {
+        match self {
+            Self::Balanced | Self::Throughput => 0.50,
+            Self::Ttft => 0.25,
+            Self::Tpot => 0.75,
+        }
+    }
 }
 
 #[cfg(test)]

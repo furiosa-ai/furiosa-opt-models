@@ -414,13 +414,6 @@ impl EmbeddingInput {
     }
 }
 
-/// Checkpoint prompt template used to turn a query/document pair into score-head tokens.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RerankPairTemplate {
-    Qwen3,
-}
-
 /// One text query and its candidate documents for a model's reranking profile.
 #[derive(Debug)]
 pub struct RerankInput {

@@ -1,5 +1,7 @@
 //! Dispatch validated service requests to their model task executors.
 
+use crate::metrics::record_task_input_tokens;
+
 use std::{
     collections::BTreeMap,
     sync::{
@@ -572,11 +574,6 @@ fn record_task_outcome<T>(task: &'static str, started: Instant, result: &Result<
         "outcome" => outcome,
     )
     .record(started.elapsed().as_secs_f64());
-}
-
-pub(crate) fn record_task_input_tokens(task: &'static str, prompt_tokens: usize) {
-    metrics::counter!("opt_serve_task_input_tokens_total", "task" => task)
-        .increment(prompt_tokens as u64);
 }
 
 /// Merge child generations, remap local choice indexes, and count each prompt once.

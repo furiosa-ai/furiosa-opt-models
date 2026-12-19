@@ -58,7 +58,7 @@ impl VideoPipelineBackend for H3PipelineBackend {
     ) -> PipelineFuture<'a, minimax_h3::HostOutput> {
         Box::pin(async move {
             let input = tokio::task::spawn_blocking(move || {
-                crate::media::h3::layout::H3LatentLayout::text_to_video_audio(
+                crate::execution::model::h3_layout::H3LatentLayout::text_to_video_audio(
                     prompt.to_vec(),
                     video.to_vec(),
                     audio.to_vec(),
@@ -83,7 +83,7 @@ impl VideoPipelineBackend for H3PipelineBackend {
         audio: &'a [f32],
     ) -> PipelineFuture<'a, (minimax_h3::Decoded<5>, minimax_h3::Decoded<3>)> {
         Box::pin(async move {
-            use crate::media::h3::layout::H3LatentLayout;
+            use crate::execution::model::h3_layout::H3LatentLayout;
 
             let video = H3LatentLayout::unpack_t2va_video_rows(video)?;
             let audio = H3LatentLayout::unpack_t2va_audio_rows(audio)?;

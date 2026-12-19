@@ -1,4 +1,4 @@
-//! Run pooled embedding and scoring tasks on the owning execution group.
+//! Run scoring tasks on the owning execution group.
 
 use std::time::Instant;
 
@@ -12,23 +12,9 @@ use crate::{
         model::{DecoderBatch, DecoderCall, DecoderOutput, DecoderStepError},
     },
     lifecycle::check_lifecycle,
-    request::EmbeddingResponse,
 };
 
 use super::{ScoreOutput, WorkerState, decoder_step_error};
-
-pub(super) async fn execute_embeddings(
-    state: &mut WorkerState,
-    inputs: Vec<Vec<u32>>,
-    dimensions: Option<usize>,
-    cancel: CancellationToken,
-    deadline: Option<Instant>,
-) -> Result<EmbeddingResponse, ServeError> {
-    let _ = (state, inputs, dimensions, cancel, deadline);
-    Err(ServeError::Unsupported(
-        "pooled embedding serving is unavailable".into(),
-    ))
-}
 
 pub(super) async fn execute_scores(
     state: &mut WorkerState,

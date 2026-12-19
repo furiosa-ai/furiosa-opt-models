@@ -8,7 +8,7 @@ use furiosa_opt_std::prelude::Device;
 
 use crate::{
     ServeError,
-    media::processor::{PreparedMediaSegment, ProcessedMedia},
+    preprocessing::{PreparedMediaSegment, ProcessedMedia},
     request::{EncodedMedia, Modality},
 };
 

@@ -31,19 +31,15 @@ use crate::{
         model::{CacheBudget, DecoderGroupLoadPlan, DecoderOutput},
     },
     lifecycle::{check_lifecycle, join_shutdowns, wait_with_lifecycle},
-    media::processor::{PreparedMediaSegment, Processor},
+    ports::{ClassificationExecutor, GenerationExecutor, GenerationStream, RerankExecutor},
+    preprocessing::{PreparedMediaSegment, Processor},
     request::{
-        ClassificationInput, ClassificationResponse, EmbeddingInput, EmbeddingResponse,
-        GenerateInput, GenerationEvent, MediaDigest, Modality, RequestContext, RerankInput,
-        RerankResponse, SamplingConfig,
+        ClassificationInput, ClassificationResponse, GenerateInput, GenerationEvent, MediaDigest,
+        Modality, RequestContext, RerankInput, RerankResponse, SamplingConfig,
     },
     scheduling::{
         router::{DpRouter, GroupRouteState, RouteLease, workers_ready},
         scheduler::SchedulerConfig,
-    },
-    service::{
-        ClassificationExecutor, EmbeddingExecutor, GenerationExecutor, GenerationStream,
-        RerankExecutor,
     },
 };
 use scoring::{finalize_classification_scores, finalize_rerank_scores};
@@ -52,9 +48,9 @@ mod group;
 mod scoring;
 mod stop;
 
+use crate::profiles::ScoringTaskProfile;
 pub use model::EngineModelInfo;
 pub(crate) use model::{CheckpointSnapshot, inspect_checkpoint, inspect_checkpoint_async};
-pub use scoring::{ClassificationActivation, ScoringTaskProfile};
 pub(crate) use stop::{GenerationStopMatcher, StopConditions, StopReason};
 
 use group::{WorkerInfo, run_group_thread};
@@ -133,13 +129,6 @@ enum WorkerMessage {
         namespace: CacheNamespace,
         tokens: Arc<[u32]>,
         reply: tokio::sync::oneshot::Sender<PrefixProbe>,
-    },
-    Embed {
-        inputs: Vec<Vec<u32>>,
-        dimensions: Option<usize>,
-        cancel: CancellationToken,
-        deadline: Option<Instant>,
-        reply: tokio::sync::oneshot::Sender<Result<EmbeddingResponse, ServeError>>,
     },
     Score {
         inputs: Vec<Vec<u32>>,
@@ -595,50 +584,6 @@ impl EngineExecutor {
 }
 
 impl EngineExecutor {
-    async fn embed(
-        &self,
-        request: EmbeddingInput,
-        context: RequestContext,
-        cancel: CancellationToken,
-    ) -> Result<EmbeddingResponse, ServeError> {
-        check_lifecycle(&cancel, context.deadline())?;
-        if self.output != DecoderOutput::Hidden {
-            return Err(ServeError::Unsupported(
-                "configured decoder does not return embedding hidden rows".into(),
-            ));
-        }
-        let mut inputs = Vec::with_capacity(request.inputs().len());
-        let limits = self.limits.input.clone();
-        for input in request.inputs() {
-            check_lifecycle(&cancel, context.deadline())?;
-            let tokens = self.processor.prepare_text(input, &limits)?;
-            if tokens.len() > self.context_window {
-                return Err(ServeError::InvalidRequest(
-                    "embedding input exceeds the engine context window".into(),
-                ));
-            }
-            inputs.push(tokens);
-        }
-        let prompt_tokens = inputs
-            .iter()
-            .try_fold(0usize, |total, input| total.checked_add(input.len()))
-            .ok_or_else(|| ServeError::InvalidRequest("embedding token count overflows".into()))?;
-        check_lifecycle(&cancel, context.deadline())?;
-        let empty_prefix_matches = BTreeMap::new();
-        let route = self.reserve_route(prompt_tokens, &empty_prefix_matches)?;
-        let group = route.group();
-        let worker = self
-            .workers
-            .get(group.get() as usize)
-            .ok_or_else(|| ServeError::Internal("router selected an unknown DP group".into()))?;
-        let response = worker
-            .embed(inputs, request.dimensions(), cancel, context.deadline())
-            .await?;
-        Ok(response)
-    }
-}
-
-impl EngineExecutor {
     async fn rerank(
         &self,
         request: RerankInput,
@@ -766,30 +711,6 @@ impl GenerationExecutor for EngineExecutor {
 }
 
 #[async_trait]
-impl EmbeddingExecutor for EngineExecutor {
-    fn capability(&self) -> TaskCapabilities {
-        self.task_capability()
-    }
-
-    fn is_ready(&self) -> bool {
-        EngineExecutor::is_ready(self)
-    }
-
-    async fn shutdown(&self) -> Result<(), ServeError> {
-        EngineExecutor::shutdown(self).await
-    }
-
-    async fn embed(
-        &self,
-        request: EmbeddingInput,
-        context: RequestContext,
-        cancel: CancellationToken,
-    ) -> Result<EmbeddingResponse, ServeError> {
-        EngineExecutor::embed(self, request, context, cancel).await
-    }
-}
-
-#[async_trait]
 impl RerankExecutor for EngineExecutor {
     fn capability(&self) -> TaskCapabilities {
         self.task_capability()
@@ -880,4 +801,18 @@ fn prefix_before_atomic_span(prefix_tokens: usize, atomic_spans: &[Range<usize>]
         .iter()
         .find(|span| span.start < prefix_tokens && prefix_tokens < span.end)
         .map_or(prefix_tokens, |span| span.start)
+}
+
+impl crate::config::DecoderOutputMode {
+    /// Convert an explicit config choice to execution output; `auto` delegates to the registry.
+    pub(crate) const fn execution_output(self) -> Option<crate::execution::model::DecoderOutput> {
+        use crate::execution::model::DecoderOutput;
+
+        match self {
+            Self::Auto => None,
+            Self::Tokens => Some(DecoderOutput::Tokens),
+            Self::Hidden => Some(DecoderOutput::Hidden),
+            Self::Scores => Some(DecoderOutput::Scores),
+        }
+    }
 }

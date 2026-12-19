@@ -26,10 +26,10 @@ use crate::{
     lifecycle::{
         check_lifecycle, join_shutdowns, shutdown_workers, wait_with_lifecycle, worker_runtime,
     },
-    media::processor::Processor,
+    ports::VideoGenerationExecutor,
+    preprocessing::Processor,
     request::{Modality, RequestContext, VideoGenerationInput, VideoGenerationResponse},
     scheduling::router::{round_robin_healthy, workers_ready},
-    service::VideoGenerationExecutor,
 };
 
 const PIPELINE_QUEUE_CAP: usize = 1;
@@ -415,7 +415,7 @@ async fn run_video_request(
         .await
         .map_err(|error| ServeError::Internal(format!("H3 MP4 packaging task: {error}")))??;
     check_lifecycle(&command.cancel, command.context.deadline())?;
-    crate::service::record_task_input_tokens("video_generation", command.tokens.len());
+    crate::metrics::record_task_input_tokens("video_generation", command.tokens.len());
     Ok(VideoGenerationResponse { mp4 })
 }
 

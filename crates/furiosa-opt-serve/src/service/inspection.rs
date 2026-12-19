@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::{
-    catalog::{Catalog, EngineRegistryInfo, ModelManifest, engine_registry},
+    catalog::{EngineRegistryInfo, ModelManifest, engine_registry},
     config::{ModelConfig, ServeConfig},
     error::ServeError,
     execution::{EngineModelInfo, inspect_checkpoint},
@@ -46,7 +46,7 @@ impl ServeEngine {
         {
             return Err(ServeError::ModelUnavailable(alias.to_owned()));
         }
-        let catalog = Catalog::from_config(&config.models)?;
+        let catalog = super::builder::catalog_from_config(&config.models)?;
         let models = catalog
             .manifests()
             .filter(|manifest| alias.is_none_or(|selected| manifest.alias == selected))

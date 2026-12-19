@@ -1,6 +1,6 @@
 use crate::{
-    ServeError,
-    media::{encoding::EncodedPromptMediaRows, processor::PreparedMediaSegment},
+    ServeError, execution::model::media_encoding::EncodedPromptMediaRows,
+    preprocessing::PreparedMediaSegment,
 };
 
 use super::instance::DecoderGroupInstance;

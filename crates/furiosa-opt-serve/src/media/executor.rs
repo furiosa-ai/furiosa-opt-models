@@ -19,15 +19,13 @@ use crate::{
     catalog::{TaskCapabilities, TaskCapabilitySpec, TaskKind},
     config::{ModelConfig, RequestLimits},
     error::ServeError,
+    execution::model::media_encoding::encode_processed_media_with_check,
     execution::{CheckpointSnapshot, model::MediaEncoderLoadPlan},
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
-    media::{
-        encoding::encode_processed_media_with_check,
-        processor::{Gemma4MediaProcessor, ProcessedMedia},
-    },
+    ports::EncodeExecutor,
+    preprocessing::{Gemma4MediaProcessor, ProcessedMedia},
     request::{EncodeInput, EncodeResponse, Modality, RequestContext},
     scheduling::router::{round_robin_healthy, workers_ready},
-    service::EncodeExecutor,
 };
 
 const ENCODE_QUEUE_CAP: usize = 16;

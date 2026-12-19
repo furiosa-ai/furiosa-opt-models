@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
+    checkpoint::CheckpointSnapshot,
     config::InputLimits,
-    execution::CheckpointSnapshot,
     request::{
         ChatMessage, ContentPart, GenerateInput, Prompt, RerankPairTemplate, SamplingConfig,
     },
@@ -17,11 +17,11 @@ use serde::Deserialize;
 
 use super::{ProcessedMedia, Processor};
 
-#[path = "../../../tests/common/gemma4.rs"]
+#[path = "../../tests/common/gemma4.rs"]
 mod gemma4;
 
-const PROCESSOR_FIXTURES: &str = include_str!("../../../tests/serving_processor_fixtures.json");
-const INVENTORY: &str = include_str!("../../../../../docs/models/inventory.json");
+const PROCESSOR_FIXTURES: &str = include_str!("../../tests/serving_processor_fixtures.json");
+const INVENTORY: &str = include_str!("../../../../docs/models/inventory.json");
 
 struct Published {
     repository: String,

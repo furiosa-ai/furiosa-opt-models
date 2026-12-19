@@ -2,14 +2,11 @@ use std::{collections::HashSet, net::SocketAddr, path::Path};
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::service::ChatToolParser;
+pub use crate::profiles::ChatToolParser;
 use crate::topology::ModelTopology;
-use crate::{
-    error::ServeError, media::fetch::validate_origins, placement::ModelPlacement,
-    scheduling::scheduler::SchedulerConfig,
-};
+use crate::{error::ServeError, origins::validate_origins, placement::ModelPlacement};
 
-use crate::execution::ScoringTaskProfile;
+use crate::profiles::ScoringTaskProfile;
 
 /// DP replica scoring profile used for new request placement.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -176,20 +173,6 @@ pub enum DecoderOutputMode {
     Tokens,
     Hidden,
     Scores,
-}
-
-impl DecoderOutputMode {
-    /// Convert an explicit config choice to execution output; `auto` delegates to the registry.
-    pub(crate) const fn execution_output(self) -> Option<crate::execution::model::DecoderOutput> {
-        use crate::execution::model::DecoderOutput;
-
-        match self {
-            Self::Auto => None,
-            Self::Tokens => Some(DecoderOutput::Tokens),
-            Self::Hidden => Some(DecoderOutput::Hidden),
-            Self::Scores => Some(DecoderOutput::Scores),
-        }
-    }
 }
 
 impl ModelConfig {
@@ -477,6 +460,69 @@ const fn default_kv_cache_blocks() -> usize {
 
 const fn default_kv_cache_bytes() -> usize {
     8 * 1024 * 1024 * 1024
+}
+
+const DEFAULT_MAX_QUEUED_PROMPT_TOKENS: usize = 1_048_576;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecodeProfile {
+    Balanced,
+    Ttft,
+    Tpot,
+    Throughput,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchedulerConfig {
+    pub profile: DecodeProfile,
+    pub max_live_sequences: usize,
+    /// Waiting generation sequence count allowed in each model group.
+    pub max_queued_requests: usize,
+    /// Prompt-token IDs retained by waiting sequences in each model group.
+    #[serde(default = "default_max_queued_prompt_tokens")]
+    pub max_queued_prompt_tokens: usize,
+    pub step_token_budget: usize,
+    pub prefill_chunk_tokens: usize,
+}
+
+const fn default_max_queued_prompt_tokens() -> usize {
+    DEFAULT_MAX_QUEUED_PROMPT_TOKENS
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            profile: DecodeProfile::Balanced,
+            max_live_sequences: 128,
+            max_queued_requests: 1024,
+            max_queued_prompt_tokens: DEFAULT_MAX_QUEUED_PROMPT_TOKENS,
+            step_token_budget: 2048,
+            prefill_chunk_tokens: 512,
+        }
+    }
+}
+
+impl SchedulerConfig {
+    pub fn validate(&self) -> Result<(), ServeError> {
+        if self.max_live_sequences == 0
+            || self.max_queued_requests == 0
+            || self.max_queued_prompt_tokens == 0
+            || self.step_token_budget == 0
+            || self.prefill_chunk_tokens == 0
+        {
+            return Err(ServeError::Config(
+                "scheduler limits must be positive".into(),
+            ));
+        }
+        if self.prefill_chunk_tokens > self.step_token_budget {
+            return Err(ServeError::Config(
+                "prefill_chunk_tokens cannot exceed step_token_budget".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

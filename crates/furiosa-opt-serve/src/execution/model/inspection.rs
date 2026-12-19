@@ -8,7 +8,7 @@ use crate::{
     config::{DecoderOutputMode, ModelConfig, ModelExecution},
     error::ServeError,
     execution::model::{CheckpointRevision, CheckpointSnapshot},
-    media::processor::Processor,
+    preprocessing::Processor,
 };
 use furiosa_opt_engine::Checkpoint;
 
@@ -164,7 +164,7 @@ fn model_info(
         task: model
             .task_profile
             .as_ref()
-            .map(crate::execution::ScoringTaskProfile::task)
+            .map(crate::profiles::ScoringTaskProfile::task)
             .or(task),
         required_chips_per_group: chips,
         topologies: if task == Some(TaskKind::Pipeline) {

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::ServeError;
 use crate::topology::ModelTopology;
-use crate::{config::ModelConfig, error::ServeError};
 
 mod capability;
 
@@ -135,18 +135,6 @@ impl Catalog {
             }
         }
         Ok(Self { by_alias })
-    }
-
-    pub fn from_config(configs: &[ModelConfig]) -> Result<Self, ServeError> {
-        let manifests = configs.iter().map(|config| ModelManifest {
-            alias: config.alias.clone(),
-            checkpoint: config.checkpoint.clone(),
-            checkpoint_digest: config.revision.clone(),
-            // Runtime-discovered capabilities replace this bootstrap placeholder as each model
-            // loads. Never infer modalities or topology support from an alias.
-            tasks: Vec::new(),
-        });
-        Self::from_manifests(manifests)
     }
 
     pub fn get(&self, alias: &str) -> Option<&ModelManifest> {

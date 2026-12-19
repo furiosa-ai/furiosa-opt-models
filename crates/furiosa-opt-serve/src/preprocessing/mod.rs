@@ -16,7 +16,7 @@ use gemma4::MediaTokenIds;
 use crate::config::InputLimits;
 use crate::{
     ServeError,
-    execution::CheckpointSnapshot,
+    checkpoint::CheckpointSnapshot,
     request::{
         ChatConversationMessage, ChatMessage, ChatToolDefinition, ContentPart, EncodeInput,
         EncodeItem, GenerateInput, ImageDetail, MediaDigest, MediaInput, Modality, Prompt,
@@ -811,11 +811,11 @@ mod gemma4_reference_tests {
     #[test]
     fn gemma4_bicubic_resize_matches_transformers_5_13_cpu_reference() {
         let source =
-            image::load_from_memory(include_bytes!("../../../../../docs/assets/favicon-64.png"))
+            image::load_from_memory(include_bytes!("../../../../docs/assets/favicon-64.png"))
                 .expect("decode source image")
                 .into_rgb8();
         let expected = image::load_from_memory(include_bytes!(
-            "../../../tests/fixtures/gemma4/favicon-resized-transformers-5.13.0.png"
+            "../../tests/fixtures/gemma4/favicon-resized-transformers-5.13.0.png"
         ))
         .expect("decode pinned Transformers output")
         .into_rgb8();
@@ -839,8 +839,8 @@ mod gemma4_reference_tests {
     #[test]
     fn gemma4_audio_frames_match_transformers_5_13_16khz_pcm_reference() {
         let (actual, expected) = process_gemma4_audio_fixture(
-            include_bytes!("../../../tests/fixtures/gemma4/mono-16khz-pcm16-657-samples.wav"),
-            include_bytes!("../../../tests/fixtures/gemma4/mono-16khz-transformers-5.13.0.f32le"),
+            include_bytes!("../../tests/fixtures/gemma4/mono-16khz-pcm16-657-samples.wav"),
+            include_bytes!("../../tests/fixtures/gemma4/mono-16khz-transformers-5.13.0.f32le"),
         );
         assert_eq!(actual, expected);
     }
@@ -848,8 +848,8 @@ mod gemma4_reference_tests {
     #[test]
     fn gemma4_audio_downmix_and_resampling_match_transformers_5_13_reference() {
         let (actual, expected) = process_gemma4_audio_fixture(
-            include_bytes!("../../../tests/fixtures/gemma4/stereo-48khz-pcm16-1973-samples.wav"),
-            include_bytes!("../../../tests/fixtures/gemma4/stereo-48khz-transformers-5.13.0.f32le"),
+            include_bytes!("../../tests/fixtures/gemma4/stereo-48khz-pcm16-1973-samples.wav"),
+            include_bytes!("../../tests/fixtures/gemma4/stereo-48khz-transformers-5.13.0.f32le"),
         );
         assert_audio_matches_within(&actual, &expected, 1e-6);
     }
@@ -857,10 +857,8 @@ mod gemma4_reference_tests {
     #[test]
     fn gemma4_audio_44100hz_downmix_and_resampling_match_transformers_5_13_reference() {
         let (actual, expected) = process_gemma4_audio_fixture(
-            include_bytes!("../../../tests/fixtures/gemma4/stereo-44100hz-pcm16-1816-samples.wav"),
-            include_bytes!(
-                "../../../tests/fixtures/gemma4/stereo-44100hz-transformers-5.13.0.f32le"
-            ),
+            include_bytes!("../../tests/fixtures/gemma4/stereo-44100hz-pcm16-1816-samples.wav"),
+            include_bytes!("../../tests/fixtures/gemma4/stereo-44100hz-transformers-5.13.0.f32le"),
         );
         assert_audio_matches_within(&actual, &expected, 2e-6);
     }

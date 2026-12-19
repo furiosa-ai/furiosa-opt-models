@@ -26,9 +26,9 @@ use crate::{
         model::{CacheBudget, DecoderGroupInstance, DecoderOutput, DecoderStepError},
     },
     lifecycle::worker_runtime,
-    media::processor::{PreparedMediaSegment, Processor},
     placement::ModelGroupPlacement,
-    request::{EmbeddingResponse, GenerationEvent, RequestContext},
+    preprocessing::{PreparedMediaSegment, Processor},
+    request::{GenerationEvent, RequestContext},
     scheduling::ids::SequenceId,
     scheduling::scheduler::{Scheduler, SchedulerConfig, SequenceReadiness},
 };
@@ -42,7 +42,7 @@ mod generation;
 mod tasks;
 
 use generation::{admit, cancel_finished, execute_step};
-use tasks::{execute_embeddings, execute_scores};
+use tasks::execute_scores;
 
 struct RuntimeSequence {
     choice_index: usize,
@@ -151,43 +151,6 @@ impl DecoderGroupHandle {
                 self.id.get()
             ))),
         }
-    }
-
-    /// Run one embedding batch through the execution group and await its typed result.
-    pub(super) async fn embed(
-        &self,
-        inputs: Vec<Vec<u32>>,
-        dimensions: Option<usize>,
-        cancel: CancellationToken,
-        deadline: Option<Instant>,
-    ) -> Result<EmbeddingResponse, ServeError> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(ServeError::ModelUnavailable(format!(
-                "model DP group {} is shutting down",
-                self.id.get()
-            )));
-        }
-        let (reply, receiver) = tokio::sync::oneshot::channel();
-        self.commands
-            .try_send(WorkerMessage::Embed {
-                inputs,
-                dimensions,
-                cancel,
-                deadline,
-                reply,
-            })
-            .map_err(|_| {
-                ServeError::Capacity(format!(
-                    "model DP group {} command queue is full or closed",
-                    self.id.get()
-                ))
-            })?;
-        receiver.await.map_err(|_| {
-            ServeError::ModelUnavailable(format!(
-                "model DP group {} stopped during embedding",
-                self.id.get()
-            ))
-        })?
     }
 
     /// Run host-prepared score rows through the execution group and await its typed result.
@@ -477,26 +440,6 @@ async fn handle_message(
                 cached_prefix_tokens,
             });
             false
-        }
-        WorkerMessage::Embed {
-            inputs,
-            dimensions,
-            cancel,
-            deadline,
-            reply,
-        } => {
-            let result = execute_embeddings(state, inputs, dimensions, cancel, deadline).await;
-            let failure = match &result {
-                Err(ServeError::Device(message)) => Some(message.clone()),
-                _ => None,
-            };
-            let _ = reply.send(result);
-            if let Some(message) = failure {
-                fail_worker(state, healthy, message).await;
-                true
-            } else {
-                false
-            }
         }
         WorkerMessage::Score {
             inputs,

@@ -35,7 +35,7 @@ chips = [0]
 
 ## Request path
 
-An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The OpenAI module owns protocol DTOs and task handlers; native HTTP owns generation/encoding wire formats and operational routes. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata.
+An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The OpenAI module owns protocol DTOs and task handlers; native HTTP owns generation/encoding wire formats and operational routes. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata. `config` and `profiles` own declarative limits and model profiles; `ports` defines executor contracts independently of their implementations. Preprocessing consumes resolved checkpoint files, and media orchestration depends on execution for model loading and readback.
 
 ## Scheduling and cache
 
@@ -47,7 +47,7 @@ Data-parallel routing selects a healthy group using the configured policy and re
 
 ## Tasks and media
 
-The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. Gemma4 preprocessing is owned by `media::processor::gemma4`. The `media::h3` module owns H3's worker, schedule, and fixed latent profile; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected.
+The execution adapter validates each request against the selected model profile before allocating device operands. Text generation uses device-selected tokens; standalone media encoding and the MiniMax H3 pipeline use opt-engine's existing media APIs. Gemma4 preprocessing is owned by `preprocessing::gemma4`. The `media::h3` module owns H3's worker and schedule, while `execution::model` owns its engine load/readback and latent geometry; `media::video` packages model-independent video and stereo audio as MP4. Decoder prompts requiring image, audio, or video feature overrides are rejected.
 
 ## Interfaces and deployment
 

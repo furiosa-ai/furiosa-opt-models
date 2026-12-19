@@ -8,14 +8,7 @@ use crate::{
     request::{ChatToolDefinition, JsonSchemaConstraint},
 };
 
-/// Model-output parser declared by a chat-serving profile.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatToolParser {
-    /// Parse `{"tool_calls":[{"name":"...","arguments":{...}}]}` output.
-    #[serde(rename = "openai_json")]
-    OpenAiJson,
-}
+use crate::profiles::ChatToolParser;
 
 /// One parsed model function call before frontend IDs and wire fields are attached.
 #[derive(Clone, Debug, PartialEq)]

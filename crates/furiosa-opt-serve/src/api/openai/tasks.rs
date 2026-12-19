@@ -1,8 +1,6 @@
 //! OpenAI task DTOs and handlers, including scoring and media extensions.
 
 use crate::api::http::parse_json;
-#[cfg(test)]
-use crate::request::EmbeddingResponse;
 use crate::{
     RequestId, ServeError,
     request::{
@@ -18,8 +16,6 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-#[cfg(test)]
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{num::NonZeroUsize, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -115,38 +111,6 @@ pub(crate) struct OpenAiVideoGenerationRequest {
     user: Option<String>,
 }
 
-#[cfg(test)]
-#[derive(Serialize)]
-pub(crate) struct OpenAiEmbeddingResponse {
-    object: &'static str,
-    data: Vec<OpenAiEmbeddingItem>,
-    model: String,
-    usage: OpenAiEmbeddingUsage,
-}
-
-#[cfg(test)]
-#[derive(Serialize)]
-struct OpenAiEmbeddingItem {
-    object: &'static str,
-    index: usize,
-    embedding: OpenAiEmbeddingValue,
-}
-
-#[cfg(test)]
-#[derive(Serialize)]
-#[serde(untagged)]
-enum OpenAiEmbeddingValue {
-    Float(Vec<f32>),
-    Base64(String),
-}
-
-#[cfg(test)]
-#[derive(Serialize)]
-struct OpenAiEmbeddingUsage {
-    prompt_tokens: usize,
-    total_tokens: usize,
-}
-
 #[derive(Serialize)]
 struct OpenAiUsage {
     prompt_tokens: usize,
@@ -229,42 +193,6 @@ pub(crate) async fn embeddings(
     Err(ServeError::Unsupported(
         "pooled embedding execution is unsupported".into(),
     ))
-}
-
-#[cfg(test)]
-fn openai_embedding_response(
-    model: String,
-    result: EmbeddingResponse,
-    encoding_format: &str,
-) -> OpenAiEmbeddingResponse {
-    let usage = OpenAiEmbeddingUsage {
-        prompt_tokens: result.prompt_tokens,
-        total_tokens: result.prompt_tokens,
-    };
-    OpenAiEmbeddingResponse {
-        object: "list",
-        data: result
-            .embeddings
-            .into_iter()
-            .enumerate()
-            .map(|(index, embedding)| OpenAiEmbeddingItem {
-                object: "embedding",
-                index,
-                embedding: if encoding_format == "float" {
-                    OpenAiEmbeddingValue::Float(embedding)
-                } else {
-                    let mut bytes =
-                        Vec::with_capacity(embedding.len() * std::mem::size_of::<f32>());
-                    for value in embedding {
-                        bytes.extend_from_slice(&value.to_le_bytes());
-                    }
-                    OpenAiEmbeddingValue::Base64(BASE64_STANDARD.encode(bytes))
-                },
-            })
-            .collect(),
-        model,
-        usage,
-    }
 }
 
 pub(crate) async fn rerank(
@@ -468,8 +396,6 @@ mod wire_conformance_fixtures {
     use serde_json::Value;
 
     const EMBEDDING_REQUEST: &str = include_str!("../../../fixtures/http/embeddings.request.json");
-    const EMBEDDING_RESPONSE: &str =
-        include_str!("../../../fixtures/http/embeddings.response.json");
     const RERANK_REQUEST: &str = include_str!("../../../fixtures/http/rerank.request.json");
     const RERANK_RESPONSE: &str = include_str!("../../../fixtures/http/rerank.response.json");
     const CLASSIFY_REQUEST: &str = include_str!("../../../fixtures/http/classify.request.json");
@@ -503,21 +429,6 @@ mod wire_conformance_fixtures {
         assert_eq!(input.dimensions(), Some(2));
         assert_eq!(request.encoding_format.as_deref(), Some("base64"));
         assert_eq!(request.user.as_deref(), Some("tenant-a"));
-    }
-
-    #[test]
-    fn pinned_embedding_response_matches_base64_float_encoding() {
-        let fixture: Value = serde_json::from_str(EMBEDDING_RESPONSE).unwrap();
-        let response = openai_embedding_response(
-            "fixture-embedder".into(),
-            EmbeddingResponse {
-                embeddings: vec![vec![1.0, 0.5], vec![-1.0, 2.0]],
-                prompt_tokens: 5,
-            },
-            "base64",
-        );
-
-        assert_eq!(serde_json::to_value(response).unwrap(), fixture["response"]);
     }
 
     #[test]
