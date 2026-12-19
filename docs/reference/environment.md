@@ -22,4 +22,3 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 
 Pytest options select test coverage (`--all-models`, `--h3`), the local H3 checkpoint (`--h3-checkpoint <path>`), and [reference output location](../develop/testing.md#reference-outputs) (`--references`, defaulting to `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`).
 The stub generator's `--ruff` option formats generated stubs.
-
