@@ -33,7 +33,9 @@ paths = ["MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3"]
 for name in ("models--MiniMaxAI--MiniMax-H3/snapshots/test/FL2VA", "MiniMax-H3/FL2VA"):
     checkpoint = root / name
     checkpoint.mkdir(parents=True)
-    (checkpoint / "model_index.json").write_text(json.dumps({"_class_name": "MiniMaxH3Pipeline"}))
+    (checkpoint / "model_index.json").write_text(json.dumps({
+        "_class_name": "MiniMaxH3Pipeline", "_diffusers_version": "0.32.2"
+    }))
     paths.append(str(checkpoint))
 for path in paths:
     info = get_model_info(path, backend="sglang")
