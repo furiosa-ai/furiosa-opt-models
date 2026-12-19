@@ -109,6 +109,9 @@ def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
 
     video_component = _Component(np.zeros((1, 3, 2, 2, 2), dtype=np.float32))
     video = _VideoDecoderModule(video_component, processor=object())
+    assert video.prepare_decoder_autocast_weights(torch.bfloat16) == 0
+    with pytest.raises(ValueError, match="fp16 or bf16"):
+        video.prepare_decoder_autocast_weights(torch.float32)
     _ = video.decode_base(ids, frame_num=2, process_image=True)
     _ = video.decode_base(ids, on_frames=None)
     assert video_component.calls == [((ids, 2, True), {}), ((ids, None, False), {})]
