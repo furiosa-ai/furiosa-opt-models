@@ -267,7 +267,7 @@ where
     for chunk in &features.chunks {
         check()?;
         values.extend(
-            crate::execution::model::readback::read_f32_values(chunk, device, 0)
+            crate::execution::model::read_f32_values(chunk, device, 0)
                 .await
                 .map_err(|error| ServeError::Device(format!("read media features: {error}")))?,
         );

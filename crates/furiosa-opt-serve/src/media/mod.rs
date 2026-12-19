@@ -1,10 +1,11 @@
-//! Bounded standalone media encoding and remote-input services.
+//! Standalone media workers, remote input fetching, and output packaging.
 
-pub(crate) mod executor;
-pub(crate) mod fetch;
+mod executor;
+mod fetch;
+mod h3;
+mod video;
 
 pub(crate) use executor::MediaEncoderExecutor;
 pub(crate) use fetch::MediaUrlFetcher;
-
-pub(crate) mod h3;
-pub(crate) mod video;
+pub(crate) use h3::H3VideoExecutor;
+pub(crate) use video::{VideoProfile, encode as encode_video};

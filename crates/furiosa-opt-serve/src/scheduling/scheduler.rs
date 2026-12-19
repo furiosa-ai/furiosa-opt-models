@@ -14,7 +14,7 @@ use std::{
 pub use crate::config::{DecodeProfile, SchedulerConfig};
 
 use crate::error::ServeError;
-use crate::scheduling::ids::SequenceId;
+use crate::scheduling::SequenceId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct QueuedSequence {
@@ -514,6 +514,16 @@ impl Scheduler {
     }
 }
 
+impl DecodeProfile {
+    pub const fn decode_share(self) -> f32 {
+        match self {
+            Self::Balanced | Self::Throughput => 0.50,
+            Self::Ttft => 0.25,
+            Self::Tpot => 0.75,
+        }
+    }
+}
+
 fn validate_atomic_spans(
     prompt_start: usize,
     prompt_end: usize,
@@ -543,14 +553,50 @@ fn validate_atomic_spans(
     Ok(())
 }
 
-impl DecodeProfile {
-    pub const fn decode_share(self) -> f32 {
-        match self {
-            Self::Balanced | Self::Throughput => 0.50,
-            Self::Ttft => 0.25,
-            Self::Tpot => 0.75,
+/// Select a prefill prefix without ending inside a model-declared atomic span.
+fn prefill_count(
+    prompt_start: usize,
+    prompt_rows_remaining: usize,
+    preferred_capacity: usize,
+    total_capacity: usize,
+    chunk_capacity: usize,
+    atomic_spans: &[Range<usize>],
+    allow_atomic_overflow: bool,
+) -> usize {
+    let mut count = prompt_rows_remaining
+        .min(preferred_capacity)
+        .min(total_capacity)
+        .min(chunk_capacity);
+    for span in atomic_spans {
+        if span.end <= prompt_start {
+            continue;
+        }
+        if span.start < prompt_start {
+            return 0;
+        }
+        if span.start == prompt_start {
+            let width = span.end - span.start;
+            if width > count {
+                if !allow_atomic_overflow || width > prompt_rows_remaining || width > total_capacity
+                {
+                    return 0;
+                }
+                count = width;
+            }
+            continue;
+        }
+        let Some(candidate_end) = prompt_start.checked_add(count) else {
+            return 0;
+        };
+        if span.start >= candidate_end {
+            break;
+        }
+        if candidate_end < span.end {
+            count = span.start - prompt_start;
+            break;
         }
     }
+    count
 }
 
 #[cfg(test)]
@@ -621,50 +667,4 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total, 4);
     }
-}
-
-/// Select a prefill prefix without ending inside a model-declared atomic span.
-fn prefill_count(
-    prompt_start: usize,
-    prompt_rows_remaining: usize,
-    preferred_capacity: usize,
-    total_capacity: usize,
-    chunk_capacity: usize,
-    atomic_spans: &[Range<usize>],
-    allow_atomic_overflow: bool,
-) -> usize {
-    let mut count = prompt_rows_remaining
-        .min(preferred_capacity)
-        .min(total_capacity)
-        .min(chunk_capacity);
-    for span in atomic_spans {
-        if span.end <= prompt_start {
-            continue;
-        }
-        if span.start < prompt_start {
-            return 0;
-        }
-        if span.start == prompt_start {
-            let width = span.end - span.start;
-            if width > count {
-                if !allow_atomic_overflow || width > prompt_rows_remaining || width > total_capacity
-                {
-                    return 0;
-                }
-                count = width;
-            }
-            continue;
-        }
-        let Some(candidate_end) = prompt_start.checked_add(count) else {
-            return 0;
-        };
-        if span.start >= candidate_end {
-            break;
-        }
-        if candidate_end < span.end {
-            count = span.start - prompt_start;
-            break;
-        }
-    }
-    count
 }

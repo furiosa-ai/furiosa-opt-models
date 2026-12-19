@@ -35,7 +35,7 @@ chips = [0]
 
 ## Request path
 
-An HTTP handler or Rust caller creates a typed input, then the service validates the model and task, checks request limits, admits and schedules work, routes it to an execution group, and formats the completed result. The OpenAI module owns protocol DTOs and task handlers; native HTTP owns generation/encoding wire formats and operational routes. The HTTP layer translates wire formats; the CLI parses arguments and formats the same Rust API results. The `request` module owns task payloads and routing metadata. `config` and `profiles` own declarative limits and model profiles; `ports` defines executor contracts independently of their implementations. Preprocessing consumes resolved checkpoint files, and media orchestration depends on execution for model loading and readback.
+An HTTP handler or Rust caller submits a typed request to `ServeEngine`. The service validates the model, task and limits, admits and schedules work, routes it to an execution group, and formats the completed response.
 
 The source boundaries follow the request's transformation and resource ownership:
 

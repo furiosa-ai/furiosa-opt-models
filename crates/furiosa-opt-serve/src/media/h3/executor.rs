@@ -29,7 +29,7 @@ use crate::{
     ports::VideoGenerationExecutor,
     preprocessing::Processor,
     request::{Modality, RequestContext, VideoGenerationInput, VideoGenerationResponse},
-    scheduling::router::{round_robin_healthy, workers_ready},
+    scheduling::{round_robin_healthy, workers_ready},
 };
 
 const PIPELINE_QUEUE_CAP: usize = 1;

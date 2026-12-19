@@ -16,8 +16,8 @@ use crate::{
     },
     lifecycle::check_lifecycle,
     request::{FinishReason, GenerationEvent},
-    scheduling::ids::SequenceId,
-    scheduling::scheduler::{StepPlan, WorkKind},
+    scheduling::SequenceId,
+    scheduling::{StepPlan, WorkKind},
 };
 
 use super::{Command, PendingDelta, PreparedGeneration, RuntimeSequence, WorkerState};

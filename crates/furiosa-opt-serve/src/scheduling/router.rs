@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use crate::scheduling::ids::GroupId;
+use crate::scheduling::GroupId;
 use crate::{config::DpRoutingProfile, error::ServeError};
 
 pub(crate) fn workers_ready<'a>(

@@ -31,7 +31,7 @@ use crate::{
         RerankResponse, ServiceRequest, ServiceResponse, VideoGenerationInput,
         VideoGenerationResponse,
     },
-    scheduling::admission::{
+    scheduling::{
         preflight_classification, preflight_embedding, preflight_encode, preflight_generation,
         preflight_rerank, preflight_video_generation,
     },

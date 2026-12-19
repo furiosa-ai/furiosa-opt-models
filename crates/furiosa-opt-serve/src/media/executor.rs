@@ -8,7 +8,7 @@ use std::{
     time::Instant,
 };
 
-use crate::execution::model::media_encoding::LoadedEncoder as Encoder;
+use crate::execution::model::LoadedEncoder as Encoder;
 use crate::topology::ModelTopology;
 use async_trait::async_trait;
 use furiosa_opt_std::prelude::{Device, Placement};
@@ -20,12 +20,12 @@ use crate::{
     config::{ModelConfig, RequestLimits},
     error::ServeError,
     execution::CheckpointSnapshot,
-    execution::model::media_encoding::{MediaEncoderLoadPlan, encode_processed_media_with_check},
+    execution::model::{MediaEncoderLoadPlan, encode_processed_media_with_check},
     lifecycle::{check_lifecycle, shutdown_workers, wait_with_lifecycle, worker_runtime},
     ports::EncodeExecutor,
     preprocessing::{Gemma4MediaProcessor, ProcessedMedia},
     request::{EncodeInput, EncodeResponse, Modality, RequestContext},
-    scheduling::router::{round_robin_healthy, workers_ready},
+    scheduling::{round_robin_healthy, workers_ready},
 };
 
 const ENCODE_QUEUE_CAP: usize = 16;

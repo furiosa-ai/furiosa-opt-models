@@ -4,11 +4,18 @@ use super::{
     ChatConversationMessage, ChatMessage, ContentPart, Gemma4MediaProcessor, GenerateInput,
     ImageDetail, InputLimits, MediaInput, MediaTokenIds, Modality, PendingMediaMarker,
     PreparedMediaSegment, PreparedPrompt, ProcessedMedia, Processor, Prompt, ServeError,
-    audio_processing::{process_audio, process_audio_bytes},
-    check_prompt_length, decode_h264_mp4,
-    image_processing::{process_image, process_image_rgb},
-    preflight_generate,
+    check_prompt_length, decode_h264_mp4, preflight_generate, process_audio, process_audio_bytes,
+    process_image, process_image_rgb,
 };
+
+struct MediaPromptBuilder<'a> {
+    processor: &'a Gemma4MediaProcessor,
+    token_ids: MediaTokenIds,
+    limits: &'a InputLimits,
+    step_row_budget: usize,
+    video_frames: usize,
+    markers: Vec<PendingMediaMarker>,
+}
 
 pub(crate) fn prepare_generation(
     processor: &Processor,
@@ -93,15 +100,6 @@ pub(crate) fn prepare_generation(
         media,
         media_digest,
     })
-}
-
-struct MediaPromptBuilder<'a> {
-    processor: &'a Gemma4MediaProcessor,
-    token_ids: MediaTokenIds,
-    limits: &'a InputLimits,
-    step_row_budget: usize,
-    video_frames: usize,
-    markers: Vec<PendingMediaMarker>,
 }
 
 impl<'a> MediaPromptBuilder<'a> {
@@ -471,44 +469,6 @@ fn materialize_markers<'a>(
     Ok(rendered)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn materializes_media_markers_once_in_order() {
-        let rendered = materialize_markers(
-            "user: <first> then <second>".into(),
-            [("<first>", "[image]"), ("<second>", "[audio]")],
-        )
-        .unwrap();
-
-        assert_eq!(rendered, "user: [image] then [audio]");
-    }
-
-    #[test]
-    fn rejects_duplicated_media_markers() {
-        let error = materialize_markers(
-            "user: <first> and again <first>".into(),
-            [("<first>", "[image]")],
-        )
-        .unwrap_err();
-
-        assert!(matches!(error, ServeError::InvalidRequest(_)));
-    }
-
-    #[test]
-    fn rejects_reordered_media_markers() {
-        let error = materialize_markers(
-            "user: <second> then <first>".into(),
-            [("<first>", "[image]"), ("<second>", "[audio]")],
-        )
-        .unwrap_err();
-
-        assert!(matches!(error, ServeError::InvalidRequest(_)));
-    }
-}
-
 fn prompt_has_media(prompt: &Prompt) -> bool {
     let has_media = |parts: &[ContentPart]| {
         parts
@@ -579,4 +539,42 @@ fn align_media_markers(
         cursor = feature_end + 1;
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn materializes_media_markers_once_in_order() {
+        let rendered = materialize_markers(
+            "user: <first> then <second>".into(),
+            [("<first>", "[image]"), ("<second>", "[audio]")],
+        )
+        .unwrap();
+
+        assert_eq!(rendered, "user: [image] then [audio]");
+    }
+
+    #[test]
+    fn rejects_duplicated_media_markers() {
+        let error = materialize_markers(
+            "user: <first> and again <first>".into(),
+            [("<first>", "[image]")],
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, ServeError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn rejects_reordered_media_markers() {
+        let error = materialize_markers(
+            "user: <second> then <first>".into(),
+            [("<first>", "[image]"), ("<second>", "[audio]")],
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, ServeError::InvalidRequest(_)));
+    }
 }

@@ -2,8 +2,8 @@ use crate::{
     ServeError,
     config::DecoderOutputMode,
     execution::cache::{PagedCache, SequenceCacheLease},
-    execution::model::media_encoding::EncodedPromptMediaRows,
-    scheduling::ids::SequenceId,
+    execution::model::EncodedPromptMediaRows,
+    scheduling::SequenceId,
 };
 use furiosa_opt_engine::decoder;
 use std::collections::BTreeSet;

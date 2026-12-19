@@ -22,7 +22,7 @@ use crate::{
         EncodeItem, GenerateInput, ImageDetail, MediaDigest, MediaInput, Modality, Prompt,
         RerankPairTemplate,
     },
-    scheduling::admission::{preflight_encode_input, preflight_generate, preflight_texts},
+    scheduling::{preflight_encode_input, preflight_generate, preflight_texts},
 };
 use video::decode_h264_mp4;
 
@@ -762,8 +762,8 @@ fn special_token(config: &Value, name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod gemma4_reference_tests {
-    use super::gemma4::audio_processing::process_audio_bytes;
-    use super::gemma4::image_processing::resize_gemma4_rgb_bicubic;
+    use super::gemma4::process_audio_bytes;
+    use super::gemma4::resize_gemma4_rgb_bicubic;
     use super::{Gemma4MediaProfile, InputLimits};
 
     fn gemma4_audio_profile() -> Gemma4MediaProfile {

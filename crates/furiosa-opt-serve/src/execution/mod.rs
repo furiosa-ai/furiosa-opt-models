@@ -21,7 +21,7 @@ use futures_util::{StreamExt, future::join_all};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::scheduling::ids::GroupId;
+use crate::scheduling::GroupId;
 use crate::{
     catalog::{SamplerFeature, TaskCapabilities, TaskCapabilitySpec, TaskKind},
     config::{DpRoutingProfile, ModelConfig, RequestLimits},
@@ -37,10 +37,7 @@ use crate::{
         ClassificationInput, ClassificationResponse, GenerateInput, GenerationEvent, MediaDigest,
         Modality, RequestContext, RerankInput, RerankResponse, SamplingConfig,
     },
-    scheduling::{
-        router::{DpRouter, GroupRouteState, RouteLease, workers_ready},
-        scheduler::SchedulerConfig,
-    },
+    scheduling::{DpRouter, GroupRouteState, RouteLease, SchedulerConfig, workers_ready},
 };
 use scoring::{finalize_classification_scores, finalize_rerank_scores};
 

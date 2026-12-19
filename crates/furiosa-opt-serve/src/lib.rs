@@ -44,7 +44,7 @@ pub use request::{
     SamplingOptions, ScoringTaskProfile, ServiceRequest, ServiceResponse, VideoFrame,
     VideoGenerationInput, VideoGenerationResponse,
 };
-pub use scheduling::scheduler::{DecodeProfile, SchedulerConfig};
+pub use scheduling::{DecodeProfile, SchedulerConfig};
 pub use service::{
     BenchmarkCacheTier, BenchmarkEngineTimings, BenchmarkMetricSummary, BenchmarkMetricsScope,
     BenchmarkModel, BenchmarkPlan, BenchmarkPromptReport, BenchmarkReport, BenchmarkSampling,

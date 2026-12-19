@@ -2,7 +2,7 @@
 
 use crate::{
     ServeError,
-    media::video::{self, VideoProfile},
+    media::{VideoProfile, encode_video},
 };
 use furiosa_opt_engine::diffusion::minimax_h3::Decoded;
 
@@ -15,7 +15,7 @@ pub(super) fn encode(video: Decoded<5>, audio: Decoded<3>) -> Result<Vec<u8>, Se
             "MiniMax H3 returned an unexpected video or audio profile".into(),
         ));
     }
-    video::encode(
+    encode_video(
         &video.values,
         &audio.values,
         VideoProfile {

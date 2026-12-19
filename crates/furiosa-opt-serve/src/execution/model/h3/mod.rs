@@ -1,6 +1,7 @@
-pub(crate) mod layout;
+mod layout;
 
-use crate::execution::model::h3::layout::H3LatentLayout;
+pub(crate) use layout::H3LatentLayout;
+
 use crate::{ServeError, execution::CheckpointSnapshot};
 use furiosa_opt_engine::diffusion::minimax_h3;
 use furiosa_opt_models::models::{Family, diffusion::minimax_h3::Config};
@@ -62,7 +63,7 @@ impl VideoPipelineBackend for H3PipelineBackend {
     ) -> PipelineFuture<'a, minimax_h3::HostOutput> {
         Box::pin(async move {
             let input = tokio::task::spawn_blocking(move || {
-                crate::execution::model::h3::layout::H3LatentLayout::text_to_video_audio(
+                H3LatentLayout::text_to_video_audio(
                     prompt.to_vec(),
                     video.to_vec(),
                     audio.to_vec(),

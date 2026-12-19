@@ -10,11 +10,14 @@ use super::{
 use serde_json::Value;
 use std::{fs, path::Path};
 
-pub(super) mod audio_processing;
-pub(super) mod image_processing;
+mod audio_processing;
+mod image_processing;
 mod media_prompt;
 use audio_processing::process_audio;
-use image_processing::process_image;
+pub(super) use audio_processing::process_audio_bytes;
+#[cfg(test)]
+pub(super) use image_processing::resize_gemma4_rgb_bicubic;
+use image_processing::{process_image, process_image_rgb};
 pub(super) use media_prompt::prepare_generation;
 
 pub(crate) struct Gemma4MediaProcessor {

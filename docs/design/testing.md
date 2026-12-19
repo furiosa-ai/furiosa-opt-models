@@ -73,7 +73,7 @@ Use real hardware and the pinned frontend version, because a mock shares the cod
 ### Layout
 
 A Rust unit test sits inline, in a `#[cfg(test)] mod tests { ... }` of the file that owns the behavior.
-Do not add a `tests.rs`, a `tests/` directory or a `#[path]` module for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
+Do not add a `tests.rs`, a `tests/` directory or a path-override module attribute for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
 
 Every frontend integration suite splits its tests into two mutually exclusive, collectively exhaustive directories:
 

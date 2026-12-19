@@ -29,8 +29,8 @@ use crate::{
     placement::ModelGroupPlacement,
     preprocessing::{PreparedMediaSegment, Processor},
     request::{GenerationEvent, RequestContext},
-    scheduling::ids::SequenceId,
-    scheduling::scheduler::{Scheduler, SchedulerConfig, SequenceReadiness},
+    scheduling::SequenceId,
+    scheduling::{Scheduler, SchedulerConfig, SequenceReadiness},
 };
 
 use super::{
