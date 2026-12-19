@@ -4,18 +4,14 @@ use furiosa_opt_serve::{ClassificationInput, RerankInput, ServeConfig, ServiceRe
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-#[path = "common/placement.rs"]
-mod placement;
-
-#[path = "common/device.rs"]
-mod device;
+mod common;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn qwen3_serves_reranking_and_single_label_classification() {
     let fixtures: Value =
         serde_json::from_str(include_str!("serving_processor_fixtures.json")).unwrap();
     let fixture = &fixtures["qwen3_rerank"];
-    let chips = placement::selected_chips(2);
+    let chips = common::placement::selected_chips(2);
     let model = |alias: &str, chip: usize, profile: Value| {
         serde_json::json!({
             "alias": alias,
@@ -37,7 +33,7 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
             })),
         ],
     })).unwrap();
-    let engine = device::build(config).await.unwrap();
+    let engine = common::device::build(config).await.unwrap();
     let document = fixture["document"].as_str().unwrap().to_owned();
     let reranked = engine
         .rerank(

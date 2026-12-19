@@ -1,6 +1,7 @@
 //! Shared integration-test inputs scoped to the checkpoint fixtures that consume them.
 
-use furiosa_opt_serve as serve;
+// Each integration binary uses a subset of these fixture and device helpers.
+#![allow(dead_code)]
 
 pub(crate) mod device;
 pub(crate) mod gemma4;

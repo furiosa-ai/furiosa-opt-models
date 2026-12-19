@@ -7,11 +7,7 @@ use furiosa_opt_serve::{
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-#[path = "common/placement.rs"]
-mod placement;
-
-#[path = "common/device.rs"]
-mod device;
+mod common;
 
 const CHECKPOINT: &str = "Qwen/Qwen3-0.6B";
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
@@ -32,7 +28,7 @@ fn config() -> ServeConfig {
             "data_parallel": 2,
             "tensor_parallel": 1,
             "pipeline_parallel": 1,
-            "chips": placement::selected_chips(2),
+            "chips": common::placement::selected_chips(2),
             "kv_cache_blocks": 8,
             "max_kv_cache_bytes_per_group": 1073741824
         }]
@@ -65,7 +61,7 @@ async fn tokens(mut stream: GenerationStream) -> Vec<u32> {
 /// Two pinned one-chip Qwen3 replicas load and serve concurrent requests through opt-serve.
 #[tokio::test(flavor = "multi_thread")]
 async fn qwen3_serves_concurrent_generation_with_dp2() {
-    let engine = device::build(config())
+    let engine = common::device::build(config())
         .await
         .expect("both pinned Qwen3 decoder replicas load");
 

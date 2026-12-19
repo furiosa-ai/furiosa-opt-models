@@ -16,10 +16,10 @@ use crate::{
 use serde::Deserialize;
 
 use super::{ProcessedMedia, Processor};
-use crate as serve;
 
-#[path = "../../tests/common/gemma4.rs"]
-mod gemma4;
+mod media_fixture;
+
+const GEMMA4_REPOSITORY: &str = "unsloth/gemma-4-12b-it-NVFP4";
 
 const PROCESSOR_FIXTURES: &str = include_str!("../../tests/serving_processor_fixtures.json");
 const INVENTORY: &str = include_str!("../../../../docs/models/inventory.json");
@@ -78,7 +78,7 @@ impl Published {
                 fs::write(path, bytes).unwrap();
             }
         }
-        if self.repository == gemma4::GEMMA4_REPOSITORY {
+        if self.repository == GEMMA4_REPOSITORY {
             // This CPU contract exercises Gemma4 preprocessing, not decoder media execution.
             // Load its real processor geometry and model identity from the pinned revision.
             for file in ["config.json", "processor_config.json"] {
@@ -303,11 +303,18 @@ fn qwen3_rerank_pair_matches_transformers() {
 fn gemma4_media_spans_preserve_modality_and_frame_order() {
     use crate::request::Modality;
 
+    let inventory: serde_json::Value = serde_json::from_str(INVENTORY).unwrap();
+    let checkpoint = inventory["fixtures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == GEMMA4_REPOSITORY)
+        .expect("the inventory pins the Gemma4 preprocessing checkpoint");
     let processor = processor(
-        gemma4::GEMMA4_REPOSITORY.to_owned(),
-        gemma4::GEMMA4_REVISION.to_owned(),
+        GEMMA4_REPOSITORY.to_owned(),
+        checkpoint["revision"].as_str().unwrap().to_owned(),
     );
-    let input = gemma4::generation_input();
+    let input = media_fixture::generation_input();
     let prepared = processor
         .prepare_generation(&input, &InputLimits::default(), 256)
         .expect("native processor accepts all pinned media parts");
