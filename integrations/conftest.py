@@ -420,7 +420,8 @@ def h3_checkpoint_path(config: pytest.Config) -> Path:
     selected: Path | None = config.getoption("--h3-checkpoint")
     if selected is None:
         pytest.fail("--h3 requires --h3-checkpoint PATH", pytrace=False)
-    checkpoint = selected.resolve()
+    # Keep cache overlays in the caller's namespace instead of following shared-cache links.
+    checkpoint = Path(os.path.abspath(selected))
     if checkpoint.name != "FL2VA":
         checkpoint /= "FL2VA"
     if not checkpoint.is_dir():

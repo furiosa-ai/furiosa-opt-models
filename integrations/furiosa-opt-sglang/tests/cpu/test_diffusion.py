@@ -30,11 +30,26 @@ from furiosa_opt_sglang.minimax_h3 import FuriosaMiniMaxH3Pipeline, FuriosaMiniM
 
 root = Path(os.environ["H3_TEST_ROOT"])
 paths = ["MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3"]
+components = {
+    "text_encoder": ["transformers", "MiniMaxH3Qwen3VLHFEncoder"],
+    "tokenizer": ["transformers", "Qwen2TokenizerFast"],
+    "video_vae": ["diffusers", "MiniMaxH3VideoVAE"],
+    "audio_vae": ["diffusers", "MiniMaxH3AudioVAE"],
+    "transformer": ["diffusers", "MiniMaxH3DiTModel"],
+    "processor": ["transformers", "Qwen3VLProcessor"],
+}
 for name in ("models--MiniMaxAI--MiniMax-H3/snapshots/test/FL2VA", "MiniMax-H3/FL2VA"):
     checkpoint = root / name
     checkpoint.mkdir(parents=True)
+    for component in components:
+        (checkpoint / component).mkdir()
     (checkpoint / "model_index.json").write_text(json.dumps({
-        "_class_name": "MiniMaxH3Pipeline", "_diffusers_version": "0.32.2"
+        "_class_name": "MiniMaxH3Pipeline", "_diffusers_version": "0.32.2",
+        **components,
+        "_minimax_h3": {
+            "schema_version": 1, "partition": "fl2va", "tasks": ["t2va", "fl2va"],
+            "task_aliases": {}, "sigma_shift_scales": {"video": 12.0, "audio": 3.0},
+        },
     }))
     paths.append(str(checkpoint))
 for path in paths:

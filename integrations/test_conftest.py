@@ -19,15 +19,21 @@ pytestmark = pytest.mark.cpu
 
 
 def test_h3_checkpoint_option_selects_local_fl2va(tmp_path: Path) -> None:
-    """The common pytest option accepts a repository root or its FL2VA partition."""
+    """The option accepts roots/partitions and preserves the caller's cache-overlay namespace."""
     partition = tmp_path / "FL2VA"
     partition.mkdir()
-    for selected in (tmp_path, partition):
+    alias = tmp_path / "checkpoint-link"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    for selected, expected in (
+        (tmp_path, partition),
+        (partition, partition),
+        (alias, alias / "FL2VA"),
+    ):
         config = pytest.Config.fromdictargs(
             {}, [str(tmp_path), "-p", "integrations.conftest", "--h3-checkpoint", str(selected)]
         )
         assert config.getoption("--h3-checkpoint") == selected
-        assert conftest.h3_checkpoint_path(config) == partition.resolve()
+        assert conftest.h3_checkpoint_path(config) == expected.absolute()
     missing = pytest.Config.fromdictargs({}, [str(tmp_path), "-p", "integrations.conftest"])
     with pytest.raises(pytest.fail.Exception, match="--h3-checkpoint PATH"):
         conftest.h3_checkpoint_path(missing)
