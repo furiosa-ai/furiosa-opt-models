@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 
 use furiosa_opt_engine::diffusion::minimax_h3::Pipeline as H3Pipeline;
-use furiosa_opt_models::models::Implements;
 use furiosa_opt_serve::{ModelExecution, ServeConfig, ServeEngine, ServeError};
 use furiosa_opt_std::prelude::Topology;
 
