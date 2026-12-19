@@ -30,6 +30,8 @@ Each argument has one role:
 
 ## Four kinds of module
 
+Modules range from leaf operations to model definitions, with each kind choosing a different part of the computation.
+
 | Kind | Location | Examples |
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |

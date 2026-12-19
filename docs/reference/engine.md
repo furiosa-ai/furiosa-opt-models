@@ -1,10 +1,23 @@
-# Python reference
+# Engine API
 
-The engine is the `furiosa_opt_engine` package, which both plugins install as a dependency.
+furiosa-opt-engine exposes Rust APIs for direct frontend composition and Python bindings for frontend adapters. This page is the Rust and Python reference for signatures and task contracts. [Using the engine](../engine/python.md) is a separate step-by-step Python walkthrough of loading a checkpoint and running cached calls.
+
+## Rust API
+
+furiosa-opt-engine's Rust API documentation is built from `main`, together with the numerical operations and model definitions in furiosa-opt-models.
+
+- [`furiosa_opt_models`]({{ config.site_url }}api/rust/furiosa_opt_models/index.html): numerical operations, modules, model definitions and how weights load.
+- [`furiosa_opt_engine`]({{ config.site_url }}api/rust/furiosa_opt_engine/index.html): the model registry, load options, launches and decoder calls.
+
+[furiosa-opt-serve](serve.md) calls furiosa-opt-engine's Rust API directly; vLLM and SGLang use [furiosa-opt-engine's Python API](#python-api). The generated Rust API documentation includes internal items for developers adding a model.
+
+## Python API
+
+The `furiosa_opt_engine` package exposes this API, and both frontend plugins install it as a dependency.
 This page is generated from its type stubs and grouped by task.
 For a walkthrough, see [Using the engine](../engine/python.md).
 
-## Load a checkpoint
+### Load a checkpoint
 
 `Checkpoint` maps a directory's config and tensors without reading weights. `Decoder` and `Encoder` check their keyword choices against a `Checkpoint` without a device, then load caller-owned `Weights` onto a `Device`.
 
@@ -12,7 +25,9 @@ For a walkthrough, see [Using the engine](../engine/python.md).
 
 ::: furiosa_opt_engine.Weights
 
-## Device memory
+### Device memory
+
+A `Device` owns chip access; buffers and tensors retain their allocations and expose host/device transfers.
 
 ::: furiosa_opt_engine.Placement
 
@@ -28,7 +43,7 @@ For a walkthrough, see [Using the engine](../engine/python.md).
 
 ::: furiosa_opt_engine.HbmTensor
 
-## Loaded models
+### Loaded models
 
 Constructing `Decoder(checkpoint, ...)` selects a stateless text model executable without opening a device, and `load(checkpoint, device)` returns caller-owned `Weights`.
 Each decoder's `forward(weights, cache, requests, adapters=None)` returns its device outputs once the device accepted the call; a copy of pinned `HostBuffer` memory may return before it ends, and only `Transfer.wait`, every other copy, `HbmTensor.wait` and `Device.synchronize` wait for the device ([asynchronous calls](../engine/python.md#run-calls-asynchronously)).
@@ -43,7 +58,7 @@ Each decoder's `forward(weights, cache, requests, adapters=None)` returns its de
 
 ::: furiosa_opt_engine.encoder.Audio
 
-## Diffusion pipelines
+### Diffusion pipelines
 
 `Pipeline.check(checkpoint)` validates a MiniMax H3 checkpoint without reading weights or opening a device, and `Pipeline.load(checkpoint, device)` returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
 A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
@@ -84,7 +99,7 @@ See the [H3 profile](../serving/minimax-h3.md) for supported inputs and serving.
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
-## Requests and cache
+### Requests and cache
 
 A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.
 

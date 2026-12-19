@@ -1,9 +1,11 @@
 # Environment variables
 
 Variables that furiosa-opt-models, its build and its runtime read.
-Framework variables, such as vLLM's, keep their framework's meaning.
+Frontend variables, such as vLLM's, keep their frontend's meaning.
 
 ## Build
+
+Build variables select Cargo, compiler flags, and the kernel artifact directory.
 
 | Variable | Effect |
 | --- | --- |
@@ -12,6 +14,8 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 | `RUSTFLAGS` | Compiler flags for the build. |
 
 ## Runtime
+
+Runtime variables select visible chips and device profiling.
 
 | Variable | Effect |
 | --- | --- |

@@ -1,0 +1,16 @@
+{
+  "request": {
+    "model": "fixture-reranker",
+    "query": "which answer?",
+    "documents": ["first answer", "best answer"],
+    "top_n": 1,
+    "user": "tenant-a"
+  },
+  "expected": {
+    "model": "fixture-reranker",
+    "query": "which answer?",
+    "documents": ["first answer", "best answer"],
+    "top_n": 1,
+    "tenant": "tenant-a"
+  }
+}

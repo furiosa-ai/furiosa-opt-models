@@ -60,6 +60,6 @@ Benchmarks:
 <iframe title="{{ shown.id }} performance history" src="{{ url }}" width="100%" height="{{ 200 + (dashboard.widgets | length) * 80 + (dashboard.widgets | map(attribute="panels") | map("length") | sum) * 440 }}" style="border: 0"></iframe>
 {% endif %}
 {% else %}
-Benchmarks: none; CI runs the framework tests only.
+Benchmarks: none; CI runs the frontend tests only.
 {% endif %}
 {% endfor %}

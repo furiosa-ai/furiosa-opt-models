@@ -2,7 +2,7 @@
 {%- set served = inventory.models | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
-Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
+Test a model and run the frontend tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
 
 ## Test a model
 
@@ -21,7 +21,7 @@ The engine's tests of a published checkpoint's config and strict load fetch no w
 Later runs read the cache and need no network.
 A gated checkpoint needs the token that `hf auth login` stores there.
 
-## Run the framework tests
+## Run the frontend tests
 
 Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
 Each plugin splits chip-free unit tests (`tests/cpu`) from device tests (`tests/npu`); see [what the tests check](../design/testing.md).
@@ -79,8 +79,8 @@ Keep reference files and test logs in private storage.
 
 ## Reference outputs
 
-A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
-A test compares with it when that framework cannot run beside the test, as vLLM-Omni's GPU pipeline cannot run beside an RNGD test.
+A reference output is what the upstream frontend returns for one fixed request, recorded on the hardware it runs on.
+A test compares with it when that frontend cannot run beside the test, as vLLM-Omni's GPU pipeline cannot run beside an RNGD test.
 It is never our own output, which would only pin today's behavior ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
 The [H3 reference tests](#h3-reference-tests) use the same tag layout with private files supplied locally.
@@ -99,7 +99,7 @@ gh release download "$tag" --repo furiosa-ai/furiosa-opt-models --dir "$refs/$ta
 
 Publish a reference with a newly served checkpoint, and a new one for a new checkpoint revision or upstream version:
 
-1. Record the request with the upstream framework at the checkpoint revision the row pins.
+1. Record the request with the upstream frontend at the checkpoint revision the row pins.
    Hooks that read values must not change the computation: a second request without them gives the same outputs.
 2. Keep only what the test reads and asserts, in the smallest dtype that holds it, such as sampled video frames as `uint8`.
 3. Write `manifest.json` with the capture command, the software versions, the checkpoint revision, the workload and the `sha256` of every other file.
@@ -145,15 +145,15 @@ The [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ gi
 
 ## Measurement implementation
 
-How CI records the three levels defined in [Models](../models/index.md#what-is-measured):
+CI records model execution and serving measurements through three distinct surfaces.
 
-| Level | Span | Recorded by |
+| Surface | Span | Recorded by |
 | --- | --- | --- |
 | Kernel | `NPU` span in a `forward` span | Chrome trace |
 | Forward | `forward` span | Chrome trace |
 | Serving | Client-observed request | `vllm bench serve` |
 
 - Kernel time is `begin_cycle` to `end_cycle`, aggregated per kernel. Forward time is recorded in microseconds and published in milliseconds.
-- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and serving summaries and turns them into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
-- The [`metrics/publish` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/publish/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
+- The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and vLLM serving summaries and turns them into records. Serving summaries contain medians across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
+- The [`metrics/publish` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/publish/action.yml) publishes them and compares like-tagged measurements with a pull request's baseline. It applies only budgets declared in the [model inventory](../models/inventory.json).
 - Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using vLLM's sweep tool in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).

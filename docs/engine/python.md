@@ -1,9 +1,11 @@
 # Using the engine
 
-This page loads a checkpoint onto one RNGD chip, runs a three-token prompt and then appends the next token in the same KV cache, without a serving frontend.
-Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_engine` package, and the [Python reference](../reference/python.md) lists every signature.
+This walkthrough shows how to use the Python engine API: load a checkpoint onto one RNGD chip, run a three-token prompt, and append the next token in the same KV cache without a serving frontend. [Engine API](../reference/engine.md) is the separate Rust and Python reference for signatures and task contracts.
+Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_engine` package, and the [furiosa-opt-engine's Python API](../reference/engine.md#python-api) lists every signature.
 
 ## Load a model
+
+Select the decoder from checkpoint metadata, then load its weights onto one RNGD chip.
 
 ```python
 from huggingface_hub import snapshot_download
@@ -26,6 +28,8 @@ Dropping `weights` frees its device memory while keeping `decoder` reusable for 
 
 ## Run a prompt
 
+Allocate one cache block and append a three-token prompt to it.
+
 ```python
 cache = engine.decoder.Cache(decoder.cache, device, 1)  # (1)!
 prompt = engine.HostTensor([642, 643, 644]).to_hbm(device)  # (2)!
@@ -40,6 +44,8 @@ token = decoder.forward(weights, cache, [engine.decoder.Request([[0]], 0, prompt
     The engine never reads an ID on the host, and an ID outside the model's vocabulary reads other device memory.
 
 ## Append the next token
+
+Append the returned token to the same cache without copying it to the host.
 
 ```python
 following = decoder.forward(weights, cache, [engine.decoder.Request([[0]], 3, token)])

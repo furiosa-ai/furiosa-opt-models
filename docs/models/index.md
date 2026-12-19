@@ -13,10 +13,14 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 
 ## Available models
 
+The inventory groups checkpoints by task and model architecture, with precision and CI coverage for each one.
+
 {% for dashboard in dashboards.values() %}
 {%- set rows = inventory.models | selectattr("task", "in", dashboard.tasks) | list %}
 {%- set tasks = rows | map(attribute="task") | unique | list %}
 ### {{ dashboard.title }}
+
+These checkpoints serve {{ dashboard.title | lower }}; each architecture has its own table.
 
 {%- set ns_types = namespace(seen=[]) %}
 {%- for model in rows %}{% set t = model_types["models/" ~ model.doc ~ ".md"] %}{% if t not in ns_types.seen %}{% set ns_types.seen = ns_types.seen + [t] %}{% endif %}{% endfor %}
@@ -30,6 +34,8 @@ A model is listed only while it runs in CI, so a listed model runs at its measur
 
 {% endif %}
 #### {{ model_type }}
+
+These `{{ model_type }}` checkpoints share an architecture; the table records each checkpoint's precision and CI coverage.
 
 | Checkpoint |{% if tasks | length > 1 %} Task |{% endif %} Weights | KV cache | Kernel and forward | Serving |
 |---|{% if tasks | length > 1 %}---|{% endif %}---|---|:-:|:-:|
@@ -65,6 +71,8 @@ From the [nightly run]({{ nightly_run.run }}) of {{ nightly_run.date }} at [`{{ 
 
 ## How availability is kept
 
+PR and nightly runs use the inventory to select checkpoints and record support at their measured speed.
+
 - <span class="scope">PR</span> runs select affected build, test, and benchmark surfaces and checkpoints from the diff via static Rust module reverse-dependency analysis and the inventory's ownership metadata. Add the `bench` label to measure affected forward tests and a serving smoke test of {{ sweep(inventory.tasks.text.serving.pr[0]) }}.
 - <span class="scope">Nightly</span> runs test and measure the whole inventory on main, including the long text workloads.
 - Each family's dashboard keeps the history of its checkpoints: {% for d in dashboards.values() %}[{{ d.title }}]({{ d.share }}){{ ", " if not loop.last }}{% endfor %}. A model page embeds its checkpoint's.
@@ -81,14 +89,14 @@ The performance comparison fails when a measurement rises above the same measure
 
 A kernel slowdown of more than {{ inventory.budgets.kernel }}% fails the comparison even when the forward time stays within its {{ inventory.budgets.forward }}% budget.
 A measurement that neither the base commit nor a nightly run recorded has nothing to compare against; the comment names what each run was compared with.
-Serving measurements are recorded without a budget: each cell is one run compared with one run of the base commit, and a saturated cell's time to first token moves by about 15% between runs that leave the engine unchanged.
+Serving measurements are recorded without a failure budget and compared with matching base measurements when available. A saturated vLLM serving cell's time to first token moves by about 15% between runs that leave the engine unchanged.
 The pull request's comment lists each measurement over its budget.
 
 ## What is measured
 
-Three levels cover three layers of the stack, and a regression is attributed to the lowest level that shows it:
+Three measurement surfaces cover model execution and client/server behavior, and a regression is attributed to the lowest model-execution surface that shows it:
 
-| Level | Measures | Unit |
+| Surface | Measures | Unit |
 | --- | --- | --- |
 | Kernel | NPU kernel execution, by the profile counter at {{ inventory.cycles_per_ms // 1000000 }} GHz | Device cycles, shown in milliseconds |
 | Forward | Wall-clock time of one model call, the runtime between kernels included | Milliseconds |
@@ -104,9 +112,11 @@ Three levels cover three layers of the stack, and a regression is attributed to 
 
 ### Reading the dashboards
 
+Dashboard axes show throughput, latency, and device phase timing according to the serving task.
+
 | Family | Serving | Phase |
 | --- | --- | --- |
-| Text generation | Throughput against interactivity; TTFT and TPOT | Prefill and decode calls, by total time and device time |
+| Text generation | vLLM HTTP throughput against interactivity, TTFT and TPOT | Prefill and decode calls, by total time and device time |
 | Embedding & reranking | Throughput against request latency; request latency | — |
 
 - **Trend charts** plot each measurement as its change from the commit measured before it, so one commit's effect reads the same at every scale. A level's budget is a dashed line. Hover a point for both values in milliseconds and the CI run; select it to open the commit. A commit on main shows its pull request's measurement of the same tree, so a pull request merged while behind main leaves no point; the nightly run adds points of main itself.

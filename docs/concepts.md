@@ -2,7 +2,8 @@
 
 A checkpoint runs as model functions that were compiled for RNGD when the plugin was built.
 Compilation fixes their shapes ahead of time, so a server accepts only what the compiled functions can run and says so when it starts.
-The frontend keeps everything else: it schedules requests, assigns cache blocks and samples tokens.
+The serving frontend selects requests, assigns cache blocks, and applies token-selection policy.
+Opt-engine's Rust sampler executes common sampling transforms for eligible requests, while frontend-specific policies stay in each frontend.
 
 ## Compiled ahead of time
 
@@ -17,7 +18,7 @@ Four limits come from compilation:
 | Limit | Bounds | Where you meet it |
 | --- | --- | --- |
 | Context window | Prompt and output tokens of one request | Startup names the window when the context length exceeds it |
-| Rows per call | Tokens one device call processes, prompt chunks and decode rows together | The plugin splits a larger scheduler step into several calls |
+| Rows per call | Tokens one device call processes, prompt chunks and decode rows together | Rust partitions a larger scheduler step into ordered calls |
 | Cache block | Tokens per KV cache block | vLLM's `--block-size` must equal it, and the SGLang plugin sets the page size to it |
 | Chips | Chips the model is compiled to split over | A refused tensor-parallel degree names the accepted ones |
 
@@ -25,9 +26,9 @@ A step split into several calls runs them one after another, so its time grows w
 
 ## The frontend and the engine
 
-The frontend decides which requests run in each step; the plugin turns that step into engine calls, and the engine runs them on the device.
-A step of greedy requests takes its tokens from the device; the plugins refuse a request that needs token scores or changes the token distribution, since a decoder's calls return no scores yet.
-[Integrating serving frontends](engine/frontends.md) describes their shared engine contract; the [vLLM](serving/vllm.md#engine-integration) and [SGLang](serving/sglang.md#engine-integration) pages give their own rules. [Architecture](design/architecture.md#boundaries) states what each part owns.
+The frontend decides which requests run in each step; its adapter turns that step into engine calls, and the engine runs them on the device.
+A greedy step takes token IDs directly from the device. The serving frontend rejects sampling, logprob and constrained-generation requests that require vocabulary scores; [Sampling](serving/index.md#sampling) lists its supported request fields.
+[Integrating serving frontends](engine/frontends.md) describes their shared Rust APIs, and [Architecture](design/architecture.md#boundaries) lists each part's responsibilities.
 
 ## Calls are asynchronous
 

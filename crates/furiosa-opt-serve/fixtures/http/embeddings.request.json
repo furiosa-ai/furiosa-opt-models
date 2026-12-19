@@ -1,0 +1,16 @@
+{
+  "request": {
+    "model": "fixture-embedder",
+    "input": ["first", "second"],
+    "dimensions": 2,
+    "encoding_format": "base64",
+    "user": "tenant-a"
+  },
+  "expected": {
+    "model": "fixture-embedder",
+    "inputs": ["first", "second"],
+    "dimensions": 2,
+    "encoding_format": "base64",
+    "tenant": "tenant-a"
+  }
+}

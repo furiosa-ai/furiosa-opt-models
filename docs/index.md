@@ -9,7 +9,7 @@ hide: [navigation, toc]
 # Serve models on FuriosaAI RNGD
 
 One model stack on the RNGD accelerator, for any serving frontend.
-vLLM and SGLang serve it today through their own Python and HTTP APIs, and FuriosaAI's own engine, Furiosa LLM, is next.
+`furiosa-opt-serve` calls the Rust engine directly, while vLLM and SGLang use thin Python adapters.
 
 [Get started](getting-started/installation.md){ .md-button .md-button--primary }
 [Supported models](models/index.md){ .md-button }
@@ -62,7 +62,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
     Load a checkpoint and run it from Python without a serving frontend.
 
-    [Using the engine :octicons-arrow-right-24:](engine/python.md)
+    [furiosa-opt-engine's Python API :octicons-arrow-right-24:](reference/engine.md)
 
 -   :octicons-plus-circle-24:{ .lg .middle } __Add a model__
 
@@ -78,7 +78,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="features" markdown>
 
-- **Frontend agnostic.** The models and the engine know no serving frontend; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling.
+- **Frontend agnostic.** Rust opt-engine shares model execution and cache storage across frontends; each frontend keeps its request API, scheduling, and sampling policy.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](models/index.md) lists the ones that do.
 - **One engine underneath.** The same compiled functions are callable from Python without a frontend.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request ([Models](models/index.md#how-availability-is-kept)).
@@ -89,8 +89,8 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="fit" markdown>
 
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-light.svg#only-light)
-![Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator.](assets/stack-dark.svg#only-dark)
+![furiosa-opt-serve, vLLM, and SGLang frontends share Rust opt-engine and opt-models APIs on RNGD. furiosa-opt-serve calls opt-engine directly; the vLLM and SGLang plugins use the Python binding.](assets/stack-light.svg#only-light)
+![furiosa-opt-serve, vLLM, and SGLang frontends share Rust opt-engine and opt-models APIs on RNGD. furiosa-opt-serve calls opt-engine directly; the vLLM and SGLang plugins use the Python binding.](assets/stack-dark.svg#only-dark)
 
 <div markdown>
 

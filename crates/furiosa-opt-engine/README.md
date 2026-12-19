@@ -1,11 +1,16 @@
 # furiosa-opt-engine
 
-[![Rust reference](https://img.shields.io/badge/reference-Rust-orange)](https://developer.furiosa.ai/furiosa-opt-models/reference/rust/) [![Python reference](https://img.shields.io/badge/reference-Python-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/python/)
+[![furiosa-opt-engine's Rust API](https://img.shields.io/badge/furiosa--opt--engine-Rust_API-orange)](https://developer.furiosa.ai/furiosa-opt-models/reference/engine/#rust-api) [![furiosa-opt-engine's Python API](https://img.shields.io/badge/furiosa--opt--engine-Python_API-blue)](https://developer.furiosa.ai/furiosa-opt-models/reference/engine/#python-api)
 
-Load furiosa-opt-models checkpoints onto RNGD and run them for a serving frontend: the engine chooses the model a checkpoint loads as, loads its weights into device memory and submits its calls, while the frontend schedules requests and assigns cache blocks.
-Frontends call it through the `furiosa_opt_engine` Python package, which the binding crate `furiosa-opt-python` builds.
+Load furiosa-opt-models checkpoints onto RNGD and execute model calls while the frontend chooses requests and assigns cache blocks.
+The Rust engine provides model execution and cache storage.
+`furiosa-opt-serve` calls those Rust APIs directly; vLLM and SGLang use the Python decoder bridge.
+The [frontend guide](../../docs/engine/frontends.md) documents the scheduled-batch call
+units, planning rules, result type, and call contract. The lower-level `Decoder.forward` accepts
+`decoder.Request` records, a `decoder.Cache`, and optional adapters for callers that already have
+their requests planned.
 
-- [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/): each frontend plugin installs the engine, the `furiosa_opt_engine` Python package, as a dependency.
+- [Installation](https://developer.furiosa.ai/furiosa-opt-models/getting-started/installation/): each frontend plugin installs the `furiosa_opt_engine` Python package as a dependency.
 - [Using the engine](https://developer.furiosa.ai/furiosa-opt-models/engine/python/)
 - [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#4-engine-host-composition): why the engine is shaped this way.
 

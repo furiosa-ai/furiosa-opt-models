@@ -134,7 +134,6 @@ nav:
   - User guide:
       - serving/index.md
       - serving/minimax-h3.md
-      - engine/python.md
       - concepts.md
       - reference/troubleshooting.md
   - Models:
@@ -159,13 +158,14 @@ nav:
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
+      - engine/python.md
       - engine/frontends.md
       - develop/testing.md
       - design/testing.md
       - design/ci.md
-  - Reference:
-      - reference/python.md
-      - reference/rust.md
-      - serving/vllm.md
-      - serving/sglang.md
+  - APIs and options:
+      - reference/engine.md
+      - reference/serve.md
+      - reference/vllm.md
+      - reference/sglang.md
       - reference/environment.md

@@ -40,7 +40,8 @@ pub mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use furiosa_opt_std::prelude::{Device, DeviceError, Error, Topology};
+    use furiosa_opt_std::prelude::{Device, DeviceError, Error};
+    use furiosa_opt_std::runtime::{CurrentBackend, ToPlacements};
 
     #[cfg(test)]
     use crate::Module;
@@ -59,8 +60,8 @@ pub mod tests {
     const POLL: Duration = Duration::from_millis(50);
     const TIMEOUT: Duration = Duration::from_secs(600);
 
-    /// Opens a device of `topology`, queueing behind a host lock until enough chips are free.
-    pub fn open(topology: Topology) -> Device {
+    /// Opens a topology or exact placement, queueing behind a host lock until its chips are free.
+    pub fn open(topology: impl ToPlacements<CurrentBackend> + Clone + std::fmt::Debug) -> Device {
         let gate = OpenOptions::new()
             .read(true)
             .write(true)
@@ -72,7 +73,7 @@ pub mod tests {
             .unwrap_or_else(|error| panic!("locking {GATE}: {error}"));
         let start = Instant::now();
         loop {
-            match Device::new(topology) {
+            match Device::new(topology.clone()) {
                 Ok(device) => return device,
                 Err(Error::Device(DeviceError::Reserved(_))) => {
                     if start.elapsed() >= TIMEOUT {

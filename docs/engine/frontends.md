@@ -1,6 +1,6 @@
 # Integrating serving frontends
 
-A serving frontend owns its request API, scheduling, and token-selection policy. A plugin turns each scheduled step into engine calls and returns the rows the frontend needs. This page describes that shared contract; [vLLM](../serving/vllm.md#engine-integration) and [SGLang](../serving/sglang.md#engine-integration) describe their own adapters. [Using the engine](python.md) introduces requests and the cache.
+A serving frontend owns its request API, scheduling, and token-selection policy. A plugin turns each scheduled step into engine calls and returns the rows the frontend needs. This page describes that shared contract; [vLLM](../reference/vllm.md#options) and [SGLang](../reference/sglang.md#requests) describe their own adapters. [Using the engine](python.md) introduces requests and the cache.
 
 ## Map a scheduled chunk to a request
 
@@ -18,8 +18,12 @@ The `keep` setting chooses which rows a call returns:
 | The last chunk of a prompt, or a decode step | `Keep.LAST`: the row used to select the next token |
 | Pooling over all positions | `Keep.ALL`: every appended row |
 
-A decoder call returns greedy tokens on the device, which the next call can use without a host copy. Requests that need vocabulary scores or change the token distribution are refused because the served decoders do not return those scores. The frontend retains scheduling and completion handling; each plugin page describes its own greedy eligibility rules.
+A token-output decoder returns greedy tokens on the device, which the next call can use without a host copy. The frontend retains scheduling and completion handling; [Sampling](../serving/index.md#sampling) lists each frontend's request limits.
 
 ## Keep the cache allocation alive
 
 The frontend owns request lifetimes and block assignments; the engine owns the cache's device storage. Evicting a request releases its block assignments, while the cache allocation stays alive for other requests.
+
+## Choose request policy
+
+`furiosa-opt-serve` consumes opt-engine's device-selected greedy tokens. It rejects non-default sampling controls, structured constraints, and logprob requests before execution. The vLLM and SGLang plugins retain their own frontend policies; this serving frontend adds no shared sampler or framework rollout.

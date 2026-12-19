@@ -30,7 +30,7 @@ Listed by how much each removes.
 
 ## Level 2: checked construction
 
-Bytes, configs, framework arguments, driver answers and request fields are untrusted.
+Bytes, configs, frontend arguments, driver answers and request fields are untrusted.
 Parse each once into a refined type with `TryFrom` or a validating `new`, and name what was refused and why.
 
 - Past the boundary, take the refined type and do not check again.
@@ -46,7 +46,7 @@ When no type can hold a value, check it where it enters:
 A test covers only:
 
 - A parser's accepted and refused inputs.
-- A contract with an outside party: hardware, compiler, framework, checkpoint format.
+- A contract with an outside party: hardware, compiler, frontend, checkpoint format.
 - Numerical agreement with a reference.
 
 ### Scope
@@ -56,8 +56,8 @@ Test each property at the lowest surface where a caller observes it, named for t
 | Layer | Scaling | Scope |
 | --- | --- | --- |
 | Engine forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
-| Framework adapter smoke | Signatures on PR, `O(M)` on nightly | One representative per unique `(architecture, quantization, serve-flags)` signature by default; every inventory checkpoint with `--all-models` |
-| Framework feature contracts | `O(F)` | One witness checkpoint per feature by default, expanding to distinct kernel precision paths (BF16, FP8, NVFP4) under `--all-models` |
+| Frontend adapter smoke | Signatures on PR, `O(M)` on nightly | One representative per unique `(architecture, quantization, serve-flags)` signature by default; every inventory checkpoint with `--all-models` |
+| Frontend feature contracts | `O(F)` | One witness checkpoint per feature by default, expanding to distinct kernel precision paths (BF16, FP8, NVFP4) under `--all-models` |
 
 | Contract | Surface |
 | --- | --- |
@@ -68,14 +68,14 @@ Test each property at the lowest surface where a caller observes it, named for t
 | Cache transfers | Copy hooks, in [`test_cache.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-sglang/tests/npu/test_cache.py) |
 
 Write one generic parameterized contract over a data table rather than duplicating per-model or per-option test functions: adding a checkpoint to `docs/models/inventory.json` (served `models` or ancillary `fixtures`) or a refusal case to a table extends coverage without boilerplate test code.
-Use real hardware and the pinned framework version, because a mock shares the code's wrong assumptions.
+Use real hardware and the pinned frontend version, because a mock shares the code's wrong assumptions.
 
 ### Layout
 
 A Rust unit test sits inline, in a `#[cfg(test)] mod tests { ... }` of the file that owns the behavior.
-Do not add a `tests.rs`, a `tests/` directory or a `#[path]` module for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
+Do not add a `tests.rs`, a `tests/` directory or a path-override module attribute for it; a test file of its own is for an integration test that exercises a public boundary across modules or crates.
 
-Every framework integration suite splits its tests into two mutually exclusive, collectively exhaustive directories:
+Every frontend integration suite splits its tests into two mutually exclusive, collectively exhaustive directories:
 
 - `tests/cpu/`: host-only contracts (admission, config refusals, batching, scheduling, host sampling) that never open an RNGD device and run on zero-chip CPU runners.
 - `tests/npu/`: hardware contracts that open RNGD devices and run on accelerator runners.
@@ -96,7 +96,7 @@ Leased chips are bound through `FURIOSA_VISIBLE_CHIPS` for the launch and releas
 Never compare with a recording of our own output, or re-implement the code under test.
 `adds_elementwise` computes the expected sum on the host in `f32`.
 
-Oracles are Transformers on the same checkpoint, the same request through another path (batched vs single, cache hit vs miss), framework semantics, and the upstream framework's [reference outputs](../develop/testing.md#reference-outputs) when it cannot run beside the test.
+Oracles are Transformers on the same checkpoint, the same request through another path (batched vs single, cache hit vs miss), frontend semantics, and the upstream frontend's [reference outputs](../develop/testing.md#reference-outputs) when it cannot run beside the test.
 Expensive CPU Transformers greedy checks cache top-token probability ratios atomically on disk keyed by checkpoint, revision, config overrides, prompt hash, and reference code hash so vLLM and SGLang share one evaluation without weakening the oracle.
 
 Tolerances are chosen for each comparison, not fitted to past runs:

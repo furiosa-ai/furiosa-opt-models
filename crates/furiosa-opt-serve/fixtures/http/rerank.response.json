@@ -1,0 +1,14 @@
+{
+  "response": {
+    "id": "request-rerank",
+    "model": "fixture-reranker",
+    "usage": {"prompt_tokens": 9, "total_tokens": 9},
+    "results": [
+      {
+        "index": 1,
+        "document": {"text": "best answer"},
+        "relevance_score": 0.91
+      }
+    ]
+  }
+}

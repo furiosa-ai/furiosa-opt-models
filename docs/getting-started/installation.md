@@ -5,6 +5,8 @@ Installing a plugin also builds the engine and compiles every model function.
 
 ## Prerequisites
 
+Building and running a plugin requires a Linux host, RNGD access, and the development tools below.
+
 - Linux on x86_64.
 - One or more RNGD devices with the RNGD driver of Furiosa SDK 2026.4 or later, installed as described in [Installing Prerequisites](https://developer.furiosa.ai/latest/en/get_started/prerequisites.html); `ls /dev/rngd` then lists the device nodes. The SDK documentation lists driver and firmware versions.
 - Access to `/dev/dma_heap/system` for the serving user, which only root has by default; a udev rule such as `SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="<group>", MODE="0660"` grants it.
@@ -14,6 +16,8 @@ Installing a plugin also builds the engine and compiles every model function.
 - [uv](https://docs.astral.sh/uv/), [rustup](https://rustup.rs/), and the aarch64 toolchain the compiler links the NPU programs with, which it does not ship: `sudo apt install gcc-aarch64-linux-gnu libc6-dev-arm64-cross`.
 
 ## Compatibility
+
+The plugins use the component versions below.
 
 | Component | Version |
 | --- | --- |
@@ -36,7 +40,7 @@ A compiler of another snapshot refuses the kernels with `this kernel was expande
 
 ## Install a plugin
 
-Clone the repository and create a Python environment for one framework, separate from other serving frameworks:
+Clone the repository and create a Python environment for one frontend, separate from other serving frontends:
 
 ```bash
 git clone https://github.com/furiosa-ai/furiosa-opt-models && cd furiosa-opt-models
@@ -66,7 +70,7 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu ./
 <!-- --8<-- [end:sglang] -->
 
 Installation registers the platform and worker through SGLang's plugin entry points.
-The plugin requires CPU torch for framework operations; the engine owns RNGD execution and memory.
+The plugin requires CPU torch for frontend operations; the engine owns RNGD execution and memory.
 
 `--prerelease=allow` is needed because SGLang pins a pre-release dependency (`cuda-tile`), which uv does not resolve by default.
 
@@ -83,6 +87,8 @@ python -c "import furiosa_opt_engine as engine; print(engine.Decoder, engine.Enc
 
 ## Build time
 
+A cold installation compiles the model kernels before building the engine and plugin.
+
 !!! note
     The first build compiles every model function, including H3 even when you intend to serve another model.
     Build time depends on the kernel cache and available parallelism; H3's share of build time has not been measured.
@@ -92,5 +98,7 @@ uv builds each install in a fresh Python environment, so reinstalling recompiles
 To reuse the previous build, install `maturin` into your environment and add `--no-build-isolation`.
 
 ## Next steps
+
+Start a server and send its first request with Quickstart.
 
 - [Quickstart](quickstart.md)

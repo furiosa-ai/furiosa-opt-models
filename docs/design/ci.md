@@ -136,6 +136,6 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
 | Pipeline | `lint` | `build` | `test` | `bench` | `record` | `release` |
 | --- | --- | --- | --- | --- | --- | --- |
 | `pr` | ✅ | ✅ | ✅ | PR with `bench` | | |
-| `push` | | ✅ Rust reference | | | ✅ Landed tree | `docs` |
+| `push` | | ✅ furiosa-opt-engine's Rust API | | | ✅ Landed tree | `docs` |
 | `schedule` | | ✅ | ✅ | ✅ | ✅ Measurements | `docs` (scheduled only) |
 | `tag` | | ✅ Wheels | | | | `wheel` |
