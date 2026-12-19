@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -17,7 +17,7 @@ from sglang.multimodal_gen.registry import register_pipeline
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
     MiniMaxH3Pipeline,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
     resolved_plan,
 )
@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 _H3_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
-_ENGINE_COMPONENTS = frozenset(("text_encoder", "transformer", "video_vae", "audio_vae"))
 
 
 class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
@@ -40,17 +39,17 @@ class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
         del server_args
         return False
 
-    def resolve_transformer_attention_backend(self, server_args: ServerArgs):
+    def resolve_transformer_attention_backend(self, server_args: ServerArgs) -> None:
         from sglang.multimodal_gen.runtime.layers.attention.selector import (
             get_global_forced_attn_backend,
         )
 
         selected = get_global_forced_attn_backend() or server_args.attention_backend
-        component = server_args.component_attention_backends or {}
-        if isinstance(component, str):
-            component = {}
+        component, component_roles = ServerArgs._split_component_attention_backends(
+            server_args.component_attention_backends,
+            server_args.component_attention_backend_roles,
+        )
         selected_component = component.get("transformer")
-        component_roles = server_args.component_attention_backend_roles or {}
         selected_roles = component_roles.get("transformer", {})
 
         def name(value: object) -> str | None:
@@ -115,69 +114,88 @@ class _T2VAProfileStage(PipelineStage):
 
 
 class _EngineModule(nn.Module):
-    """Map SGLang's architecture calls onto one opt-engine component view."""
+    """Retain one native component and convert its owned results to framework tensors."""
 
-    def __init__(
-        self,
-        component: object,
-        role: Literal["text_encoder", "transformer", "video_vae", "audio_vae"],
-        *,
-        processor: object | None = None,
-        sample_rate: int | None = None,
-    ) -> None:
+    def __init__(self, component: object) -> None:
         super().__init__()
         self.component = component
-        self.role = role
-        if processor is not None:
-            self.processor = processor
-        if sample_rate is not None:
-            self.sample_rate = sample_rate
-        self._resolved_attention_backend = None
 
+    @staticmethod
+    def _host(host: object) -> object:
+        def tensor(value: np.ndarray[Any, Any]) -> torch.Tensor:
+            result = torch.from_numpy(value)
+            return result.view(torch.bfloat16) if value.dtype == np.uint16 else result
+
+        if isinstance(host, tuple):
+            return tensor(host[0]), tensor(host[1])
+        return tensor(cast(np.ndarray[Any, Any], host))
+
+
+class _TextEncoderModule(_EngineModule):
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
-        if self.role == "transformer":
-            if args:
-                raise TypeError("transformer requires keyword arguments")
-            return self._transformer(**kwargs)
-        if self.role == "text_encoder":
-            if len(args) != 1:
-                raise TypeError("text encoder requires one input_ids argument")
-            if kwargs:
-                raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
-            prepared = self.component.prepare(args[0])
-        elif self.role == "video_vae":
-            if len(args) != 1:
-                raise TypeError("video decoder requires one latents argument")
-            on_frames = kwargs.pop("on_frames", None)
-            if on_frames is not None:
-                raise NotImplementedError("Furiosa H3 video decoding does not stream frames")
-            unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
-            if unsupported:
-                raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
-            prepared = self.component.prepare(
-                args[0], kwargs.get("frame_num"), kwargs.get("process_image", False)
-            )
-        elif self.role == "audio_vae":
-            if len(args) != 1:
-                raise TypeError("audio decoder requires one latents argument")
-            if kwargs:
-                raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-            prepared = self.component.prepare(args[0])
-        else:
-            raise AssertionError(f"unknown engine adapter role {self.role!r}")
-        return self._host(prepared.forward().to_host())
+        if len(args) != 1:
+            raise TypeError("text encoder requires one input_ids argument")
+        if kwargs:
+            raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
+        return self._host(self.component.prepare(args[0]).forward().to_host())
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
+
+
+class _VideoDecoderModule(_EngineModule):
+    def __init__(self, component: object, *, processor: object) -> None:
+        super().__init__(component)
+        self.processor = processor
+
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
+        if len(args) != 1:
+            raise TypeError("video decoder requires one latents argument")
+        if kwargs.pop("on_frames", None) is not None:
+            raise NotImplementedError("Furiosa H3 video decoding does not stream frames")
+        unsupported = sorted(set(kwargs) - {"frame_num", "process_image"})
+        if unsupported:
+            raise NotImplementedError(f"Furiosa H3 video decoder options {unsupported}")
+        prepared = self.component.prepare(
+            args[0], kwargs.get("frame_num"), kwargs.get("process_image", False)
+        )
+        return self._host(prepared.forward().to_host())
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
     ) -> object:
         return self.forward(z, frame_num=frame_num, process_image=process_image, **kwargs)
 
+
+class _AudioDecoderModule(_EngineModule):
+    def __init__(self, component: object, *, sample_rate: int) -> None:
+        super().__init__(component)
+        self.sample_rate = sample_rate
+
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
+        if len(args) != 1:
+            raise TypeError("audio decoder requires one latents argument")
+        if kwargs:
+            raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
+        return self._host(self.component.prepare(args[0]).forward().to_host())
+
     def decode(self, z: object) -> object:
         return self.forward(z)
+
+
+class _TransformerModule(_EngineModule):
+    def __init__(self, component: object) -> None:
+        super().__init__(component)
+        self._resolved_attention_backend = None
+
+    @override
+    def forward(self, *args: object, **kwargs: object) -> object:
+        if args:
+            raise TypeError("transformer requires keyword arguments")
+        return self._transformer(**kwargs)
 
     def _transformer(self, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
         from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
@@ -232,16 +250,6 @@ class _EngineModule(nn.Module):
         )
         return cast(tuple[torch.Tensor, torch.Tensor], self._host(prepared.forward().to_host()))
 
-    @staticmethod
-    def _host(host: object) -> object:
-        def tensor(value: np.ndarray[Any, Any]) -> torch.Tensor:
-            result = torch.from_numpy(value)
-            return result.view(torch.bfloat16) if value.dtype == np.uint16 else result
-
-        if isinstance(host, tuple):
-            return tensor(host[0]), tensor(host[1])
-        return tensor(cast(np.ndarray[Any, Any], host))
-
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""
         self._resolved_attention_backend = None
@@ -286,7 +294,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 "Furiosa MiniMax H3 loads only the FL2VA partition; "
                 f"checkpoint declares {metadata.partition!r}"
             )
-        video_config = update_vae_configs(self, server_args)
+        processor = configure_vaes(self, server_args)
         if (
             server_args.pipeline_config.output_audio_sample_rate != 32_000
             or server_args.pipeline_config.output_audio_channels != 2
@@ -304,16 +312,14 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         modules = dict(loaded_modules or {})
         modules.update(
             {
-                "text_encoder": _EngineModule(owner.text_encoder, "text_encoder"),
-                "transformer": _EngineModule(owner.transformer, "transformer"),
-                "video_vae": _EngineModule(
+                "text_encoder": _TextEncoderModule(owner.text_encoder),
+                "transformer": _TransformerModule(owner.transformer),
+                "video_vae": _VideoDecoderModule(
                     owner.video_vae,
-                    "video_vae",
-                    processor=video_processor(server_args, video_config),
+                    processor=processor,
                 ),
-                "audio_vae": _EngineModule(
+                "audio_vae": _AudioDecoderModule(
                     owner.audio_vae,
-                    "audio_vae",
                     sample_rate=32_000,
                 ),
             }
@@ -323,17 +329,20 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         return super().load_modules(server_args, modules)
 
     @override
-    def create_pipeline_stages(self, server_args: ServerArgs) -> None:
-        super().create_pipeline_stages(server_args)
-        self.add_stage(_T2VAProfileStage())
-        self._stages.insert(1, self._stages.pop())
-        stages = list(self._stage_name_mapping.items())
-        stages.insert(1, stages.pop())
-        self._stage_name_mapping = dict(stages)
+    def add_stage(
+        self, stage: PipelineStage, stage_name: str | None = None
+    ) -> FuriosaMiniMaxH3Pipeline:
+        super().add_stage(stage, stage_name)
+        if isinstance(stage, InputValidationStage):
+            super().add_stage(_T2VAProfileStage())
+        return self
 
 
 def validate_options(server_args: ServerArgs) -> None:
     """Refuse settings that would move compute or admit unsupported H3 requests."""
+    import furiosa_opt_engine as engine
+
+    engine_components = frozenset(engine.minimax_h3.Pipeline.names)
     if not current_platform.is_cpu():
         raise ValueError("Furiosa MiniMax H3 requires one SGLang CPU control worker")
     if server_args.num_gpus != 1 or server_args.dp_size != 1 or server_args.nnodes != 1:
@@ -353,30 +362,38 @@ def validate_options(server_args: ServerArgs) -> None:
     variant = (server_args.model_variant or "").strip().lower()
     if variant not in ("", "fl2va"):
         raise NotImplementedError("Furiosa MiniMax H3 supports only model_variant=fl2va")
+    server_args.model_variant = variant or None
     subfolder = (server_args.model_subfolder or "").strip().lower()
     if subfolder not in ("", "fl2va"):
         raise NotImplementedError("Furiosa MiniMax H3 supports only the FL2VA model subfolder")
-    if server_args.model_subfolder is not None:
-        server_args.model_subfolder = "FL2VA"
+    server_args.model_subfolder = "FL2VA" if subfolder else None
     if server_args.revision not in (None, _H3_REVISION):
         raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={_H3_REVISION}")
     server_args.revision = _H3_REVISION
 
-    overridden = (
-        set(server_args.component_paths)
-        | set(server_args.component_weights_paths)
-        | set(server_args.component_quantizations)
-        | set(server_args.component_precisions)
-        | {
-            name
-            for name, enabled in server_args.component_direct_gpu_weight_loading.items()
-            if enabled
-        }
-    ) & _ENGINE_COMPONENTS
-    if overridden or server_args.transformer_weights_path or server_args.quantization:
+    overridden = [
+        f"{option}.{component}"
+        for option in (
+            "component_paths",
+            "component_weights_paths",
+            "component_quantizations",
+            "component_precisions",
+        )
+        for component, value in getattr(server_args, option).items()
+        if component in engine_components and value is not None and value != ""
+    ]
+    overridden.extend(
+        f"component_direct_gpu_weight_loading.{component}"
+        for component, enabled in server_args.component_direct_gpu_weight_loading.items()
+        if component in engine_components and enabled
+    )
+    for option in ("transformer_weights_path", "quantization"):
+        if getattr(server_args, option):
+            overridden.append(option)
+    if overridden:
         raise NotImplementedError(
             "Furiosa MiniMax H3 loads its pinned FL2VA weights through opt-engine; "
-            f"unsupported SGLang weight overrides: {sorted(overridden)}"
+            f"unsupported SGLang weight overrides: {', '.join(sorted(overridden))}"
         )
     if server_args.lora_path:
         raise NotImplementedError("Furiosa MiniMax H3 does not support LoRA")
@@ -387,7 +404,7 @@ def validate_options(server_args: ServerArgs) -> None:
         or server_args.is_explicit_layerwise_offload_component(name)
         or server_args.should_cpu_offload_component(name)
         or server_args.should_start_component_on_cpu(name)
-        for name in _ENGINE_COMPONENTS
+        for name in engine_components
     ):
         raise NotImplementedError("Furiosa MiniMax H3 does not support SGLang component offloading")
     if (
@@ -432,10 +449,8 @@ def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) ->
     )
 
 
-def update_vae_configs(
-    pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs
-) -> dict[str, Any]:
-    """Read only VAE config JSON for native postprocessing; engine loads their weights."""
+def configure_vaes(pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs) -> object:
+    """Configure native VAE metadata and return its video postprocessor without loading weights."""
     from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
         get_diffusers_component_config,
     )
@@ -456,7 +471,7 @@ def update_vae_configs(
         component_config.post_init()
         if module_name == "video_vae":
             video_config = model_config
-    return video_config
+    return video_processor(server_args, video_config)
 
 
 def _is_minimax_h3(model_path: str) -> bool:

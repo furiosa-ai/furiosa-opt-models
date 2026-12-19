@@ -5,16 +5,20 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
 
 import numpy as np
 import pytest
 import torch
 
-from furiosa_opt_sglang.minimax_h3 import _EngineModule, validate_options
+from furiosa_opt_sglang.minimax_h3 import (
+    _AudioDecoderModule,
+    _TextEncoderModule,
+    _TransformerModule,
+    _VideoDecoderModule,
+    validate_options,
+)
 
 
 def test_external_model_package_routes_h3_ids_and_local_checkpoints(tmp_path: Path) -> None:
@@ -71,13 +75,13 @@ class _Component:
 def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
     ids = torch.tensor([1, 2], dtype=torch.int64)
     text_component = _Component(np.zeros((2, 4), dtype=np.uint16))
-    text = _EngineModule(text_component, "text_encoder")
+    text = _TextEncoderModule(text_component)
     encoded = text.encode_ids(ids)
     assert isinstance(encoded, torch.Tensor) and encoded.dtype == torch.bfloat16
     assert text_component.calls == [((ids,), {})]
 
     video_component = _Component(np.zeros((1, 3, 2, 2, 2), dtype=np.float32))
-    video = _EngineModule(video_component, "video_vae")
+    video = _VideoDecoderModule(video_component, processor=object())
     _ = video.decode_base(ids, frame_num=2, process_image=True)
     _ = video.decode_base(ids, on_frames=None)
     assert video_component.calls == [((ids, 2, True), {}), ((ids, None, False), {})]
@@ -87,7 +91,7 @@ def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
         video.decode_base(ids, unsupported=True)
 
     audio_component = _Component(np.zeros((1, 2, 4), dtype=np.float32))
-    audio = _EngineModule(audio_component, "audio_vae", sample_rate=32_000)
+    audio = _AudioDecoderModule(audio_component, sample_rate=32_000)
     decoded = audio.decode(ids)
     assert isinstance(decoded, torch.Tensor) and decoded.shape == (1, 2, 4)
     assert audio.sample_rate == 32_000
@@ -108,7 +112,7 @@ def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
         return _Prepared((np.zeros((1,), dtype=np.float32), np.zeros((1,), dtype=np.float32)))
 
     monkeypatch.setattr(inputs, "prepare_transformer", prepare)
-    transformer = _EngineModule(_Component(None), "transformer")
+    transformer = _TransformerModule(_Component(None))
     tags = torch.tensor([1], dtype=torch.int64)
     positions = torch.zeros((1, 1, 3), dtype=torch.float32)
     output = transformer(
@@ -127,103 +131,6 @@ def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
 
     with pytest.raises(NotImplementedError, match="subblock_sparse_query_block_mask"):
         transformer(subblock_sparse_query_block_mask=object())
-
-
-def _engine_transformer_inputs() -> dict[str, object]:
-    return {
-        "x": torch.zeros((1, 4, 96), dtype=torch.float32),
-        "audio_x": torch.zeros((1, 4, 32), dtype=torch.float32),
-        "img_position_ids": torch.zeros((1, 4, 3), dtype=torch.float64),
-        "unique_timesteps": torch.tensor([1.0, 2.0], dtype=torch.float32),
-        "inverse_indices": torch.tensor([0, 0, 1, 1], dtype=torch.int64),
-        "update_mask": torch.ones((1,), dtype=torch.bool),
-        "token_tags": torch.tensor([1, 0, 2, 0], dtype=torch.int64),
-        "prompt_embeds": torch.zeros((1, 5120), dtype=torch.bfloat16),
-        "img_pos_info": {"position_ids": torch.tensor([1], dtype=torch.int64)},
-        "audio_pos_info": {"position_ids": torch.tensor([2], dtype=torch.int64)},
-        "text_pos_info": {"position_ids": torch.tensor([0], dtype=torch.int64)},
-        "img_pos_for_infer_output_info": {"position_ids": torch.tensor([1], dtype=torch.int64)},
-        "packed_seq_params": {
-            "num_requests": 1,
-            "cu_seqlens_q": torch.tensor([0, 3, 4], dtype=torch.int32),
-            "max_seqlen_q": 3,
-        },
-        "refiner_packed_seq_params": {
-            "cu_seqlens_q": torch.tensor([0, 1, 1], dtype=torch.int32),
-            "max_seqlen_q": 1,
-        },
-        "video_token_layout": {
-            "video_spans": [],
-            "latent_grid": (37, 24, 42),
-            "prefix_len": 1,
-        },
-    }
-
-
-def test_engine_transformer_normalizer_owns_shared_h3_semantics() -> None:
-    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
-
-    inputs = transformer_inputs(**_engine_transformer_inputs())
-    assert inputs["times"] == (1.0, 2.0)
-    assert inputs["text_rows"] == [0]
-    assert inputs["audio_rows"] == [2]
-    assert inputs["video_rows"] == [1]
-    assert inputs["selected_video"] == [1]
-    assert inputs["video_mask"] == [True]
-    assert inputs["audio_mask"] == [True]
-
-    without_request_count = _engine_transformer_inputs()
-    packed = cast(dict[str, object], without_request_count["packed_seq_params"])
-    packed.pop("num_requests")
-    assert transformer_inputs(**without_request_count)["bounds"] == [0, 3, 4]
-
-    invalid = _engine_transformer_inputs()
-    invalid["token_tags"] = torch.tensor([1, 0, 0, 0], dtype=torch.int64)
-    with pytest.raises(ValueError, match="video/audio tags 0/2"):
-        _ = transformer_inputs(**invalid)
-
-
-@pytest.mark.parametrize(
-    ("mutate", "message"),
-    [
-        (lambda params: params.update(num_requests=2), "one request per call"),
-        (
-            lambda params: params.update(cu_seqlens_q=torch.tensor([0, 3], dtype=torch.int32)),
-            "packed bounds",
-        ),
-        (
-            lambda params: params.update(cu_seqlens_q=torch.tensor([0, 2, 4], dtype=torch.int32)),
-            "packed bounds",
-        ),
-        (lambda params: params.update(max_seqlen_q=4), "max_seqlen_q"),
-    ],
-)
-def test_engine_transformer_normalizer_checks_packed_request_metadata(
-    mutate: Callable[[dict[str, object]], None], message: str
-) -> None:
-    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
-
-    invalid = _engine_transformer_inputs()
-    packed = cast(dict[str, object], invalid["packed_seq_params"])
-    invalid["packed_seq_params"] = packed
-    mutate(packed)
-    with pytest.raises(ValueError, match=message):
-        transformer_inputs(**invalid)
-
-
-def test_engine_transformer_normalizer_checks_mask_cardinality_before_override() -> None:
-    from furiosa_opt_engine.minimax_h3_inputs import transformer_inputs
-
-    invalid = _engine_transformer_inputs()
-    invalid["update_mask"] = torch.ones((2,), dtype=torch.bool)
-    invalid["skip_mask_out_condition"] = True
-    with pytest.raises(ValueError, match="update mask must cover selected rows"):
-        transformer_inputs(**invalid)
-
-    invalid = _engine_transformer_inputs()
-    invalid["update_audio_mask"] = torch.ones((2,), dtype=torch.bool)
-    with pytest.raises(ValueError, match="update mask must cover selected rows"):
-        transformer_inputs(**invalid)
 
 
 def test_t2va_profile_rejects_other_h3_tasks() -> None:
@@ -279,6 +186,9 @@ def _server_args(**updates: object) -> SimpleNamespace:
         "ring_degree": None,
         "ulysses_degree": None,
         "pipeline_config": SimpleNamespace(resolve_transformer_attention_backend=lambda _: None),
+        "attention_backend": None,
+        "component_attention_backends": None,
+        "component_attention_backend_roles": None,
     }
     options.update(updates)
     return SimpleNamespace(**options)
@@ -298,9 +208,19 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
     validate_options(options)
     assert options.model_subfolder == "FL2VA"
 
+    options = _server_args(model_variant="", model_subfolder="")
+    validate_options(options)
+    assert options.model_variant is None and options.model_subfolder is None
+
+    validate_options(_server_args(component_quantizations={"transformer": None}))
+
     options = _server_args(component_weights_paths={"transformer": "/tmp/override.safetensors"})
     with pytest.raises(NotImplementedError, match="weight overrides"):
         validate_options(options)
+    with pytest.raises(NotImplementedError, match="transformer_weights_path"):
+        validate_options(_server_args(transformer_weights_path="/tmp/override.safetensors"))
+    with pytest.raises(NotImplementedError, match="quantization"):
+        validate_options(_server_args(quantization="int8"))
 
     with pytest.raises(NotImplementedError, match="requires revision"):
         validate_options(_server_args(revision="main"))
@@ -316,13 +236,32 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
     with pytest.raises(NotImplementedError, match="ComfyUI"):
         validate_options(_server_args(comfyui_mode=True))
 
+    from sglang.multimodal_gen.runtime.layers.attention import selector
+
+    monkeypatch.setattr(selector, "get_global_forced_attn_backend", lambda: None)
+    config = minimax_h3.FuriosaMiniMaxH3PipelineConfig()
+    assert (
+        config.resolve_transformer_attention_backend(
+            _server_args(component_attention_backends="transformer=fa")
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="transformer component attention backend"):
+        config.resolve_transformer_attention_backend(
+            _server_args(component_attention_backends="transformer=torch_sdpa")
+        )
+    with pytest.raises(ValueError, match="component=backend"):
+        config.resolve_transformer_attention_backend(
+            _server_args(component_attention_backends="invalid")
+        )
+
 
 def test_pipeline_reads_native_vae_config_without_loading_its_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 
-    from furiosa_opt_sglang.minimax_h3 import update_vae_configs
+    from furiosa_opt_sglang.minimax_h3 import configure_vaes
 
     loaded_paths: list[str] = []
 
@@ -340,6 +279,12 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
         def __init__(self) -> None:
             self.updated: dict[str, object] | None = None
             self.initialized = False
+            self.arch_config = SimpleNamespace(
+                temporal_compression_ratio=4,
+                spatial_compression_ratio=16,
+                vae_clip_length=17,
+                vae_token_drop=3,
+            )
 
         def update_model_arch(self, model_config: dict[str, object]) -> None:
             self.updated = model_config
@@ -359,7 +304,7 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
         _resolve_component_path=lambda _args, _module, _load: f"/checkpoint/{_module}"
     )
 
-    config = update_vae_configs(pipeline, server_args)
+    processor = configure_vaes(pipeline, server_args)
 
     assert loaded_paths == [
         "/checkpoint/video_vae",
@@ -374,7 +319,8 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
     }
     assert video_config.updated == expected_video and video_config.initialized
     assert audio_config.updated == {"component": "audio_vae"} and audio_config.initialized
-    assert config == expected_video
+    assert processor.use_3d_conv is True
+    assert processor.transform.mean == (0.5, 0.5, 0.5)
 
 
 @pytest.mark.parametrize(
