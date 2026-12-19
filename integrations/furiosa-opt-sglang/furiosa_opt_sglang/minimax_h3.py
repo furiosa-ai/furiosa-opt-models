@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    release_metadata,
     resolved_plan,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
@@ -281,7 +282,30 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     @override
     def _load_config(self) -> dict[str, Any]:
         if self._model_index is None:
-            model_index = super()._load_config()
+            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+                maybe_download_model,
+                verify_model_config_and_directory,
+            )
+
+            subfolder = self.server_args.model_subfolder
+            if self.server_args.model_variant is not None:
+                subfolder = self.model_subfolder_for_variant(self.server_args.model_variant)
+                self.server_args.model_subfolder = subfolder
+            if subfolder is None and not (Path(self.model_path) / "model_index.json").is_file():
+                subfolder = self.default_model_subfolder
+            # H3's video VAE weights live under source_path. The engine validates that
+            # weight tree; SGLang's flat component-weight glob is not this profile's layout.
+            model_root = maybe_download_model(
+                self.model_path,
+                allow_patterns=[f"{subfolder}/**"] if subfolder else None,
+                revision=self.server_args.revision,
+                force_diffusers_model=False,
+            )
+            self.model_path = str(Path(model_root) / subfolder) if subfolder else model_root
+            model_index = verify_model_config_and_directory(self.model_path)
+            self.release_metadata = release_metadata.MiniMaxH3ReleaseMetadata.from_model_index(
+                model_index
+            )
             self._model_index = model_index.copy()
         return self._model_index.copy()
 

@@ -25,6 +25,7 @@ def test_external_model_package_routes_h3_ids_and_local_checkpoints(tmp_path: Pa
     script = """
 import json, os
 from pathlib import Path
+from types import SimpleNamespace
 from sglang.multimodal_gen.registry import get_model_info
 from furiosa_opt_sglang.minimax_h3 import FuriosaMiniMaxH3Pipeline, FuriosaMiniMaxH3PipelineConfig
 
@@ -57,6 +58,13 @@ for path in paths:
     assert info is not None, path
     assert info.pipeline_cls is FuriosaMiniMaxH3Pipeline, path
     assert info.pipeline_config_cls is FuriosaMiniMaxH3PipelineConfig, path
+    if Path(path).is_dir():
+        pipeline = object.__new__(FuriosaMiniMaxH3Pipeline)
+        pipeline.model_path = path
+        pipeline.server_args = SimpleNamespace(model_variant=None, model_subfolder=None, revision=None)
+        pipeline._model_index = None
+        assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
+        assert pipeline.model_path == path
 """
     environment = os.environ | {
         "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3",
