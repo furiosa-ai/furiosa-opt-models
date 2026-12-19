@@ -330,7 +330,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
         profile = engine.minimax_h3.Pipeline
-        owner = engine.LoadOptions().load(
+        owner = profile.load(
             engine.Checkpoint(self.model_path), engine.Device(self._placement)
         )
         if not isinstance(owner, profile):
