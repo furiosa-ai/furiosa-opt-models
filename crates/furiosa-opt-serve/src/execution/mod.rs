@@ -802,17 +802,3 @@ fn prefix_before_atomic_span(prefix_tokens: usize, atomic_spans: &[Range<usize>]
         .find(|span| span.start < prefix_tokens && prefix_tokens < span.end)
         .map_or(prefix_tokens, |span| span.start)
 }
-
-impl crate::config::DecoderOutputMode {
-    /// Convert an explicit config choice to execution output; `auto` delegates to the registry.
-    pub(crate) const fn execution_output(self) -> Option<crate::execution::model::DecoderOutput> {
-        use crate::execution::model::DecoderOutput;
-
-        match self {
-            Self::Auto => None,
-            Self::Tokens => Some(DecoderOutput::Tokens),
-            Self::Hidden => Some(DecoderOutput::Hidden),
-            Self::Scores => Some(DecoderOutput::Scores),
-        }
-    }
-}

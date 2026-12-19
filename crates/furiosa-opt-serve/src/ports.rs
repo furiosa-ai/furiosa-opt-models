@@ -1,6 +1,6 @@
 //! Task executor contracts independent of service composition and implementations.
 
-use std::{pin::Pin, sync::Arc};
+use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures_util::Stream;

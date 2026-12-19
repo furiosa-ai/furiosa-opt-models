@@ -10,6 +10,7 @@ mod group;
 mod h3;
 mod inspection;
 pub(crate) mod readback;
+mod upload;
 
 pub(crate) use crate::checkpoint::{CheckpointRevision, CheckpointSnapshot};
 pub(crate) use batch::{

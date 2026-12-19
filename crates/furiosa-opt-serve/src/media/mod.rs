@@ -2,7 +2,6 @@
 
 pub(crate) mod executor;
 pub(crate) mod fetch;
-mod upload;
 
 pub(crate) use executor::MediaEncoderExecutor;
 pub(crate) use fetch::MediaUrlFetcher;

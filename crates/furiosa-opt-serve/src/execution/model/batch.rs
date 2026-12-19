@@ -1,5 +1,6 @@
 use crate::{
     ServeError,
+    config::DecoderOutputMode,
     execution::cache::{PagedCache, SequenceCacheLease},
     execution::model::media_encoding::EncodedPromptMediaRows,
     scheduling::ids::SequenceId,
@@ -34,6 +35,18 @@ impl From<DecoderOutput> for decoder::Output {
             DecoderOutput::Tokens => Self::Tokens,
             DecoderOutput::Hidden => Self::Hidden,
             DecoderOutput::Scores => Self::Scores,
+        }
+    }
+}
+
+impl DecoderOutputMode {
+    /// Convert an explicit config choice to execution output; `auto` delegates to the registry.
+    pub(crate) const fn execution_output(self) -> Option<DecoderOutput> {
+        match self {
+            Self::Auto => None,
+            Self::Tokens => Some(DecoderOutput::Tokens),
+            Self::Hidden => Some(DecoderOutput::Hidden),
+            Self::Scores => Some(DecoderOutput::Scores),
         }
     }
 }
