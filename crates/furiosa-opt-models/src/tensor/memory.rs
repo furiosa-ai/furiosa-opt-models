@@ -2,19 +2,20 @@
 //!
 //! - A tree is generic over its memory `X: Memory`; its leaves are `X::Tensor<D, C, S>` (scalar
 //!   `D`, chip mapping `C`, element mapping `S`).
-//! - [`Hbm`] keeps every leaf in device memory; `&X` borrows the leaves of a tree in `X`. Kernels
-//!   run on `T<&Hbm>`. Ordinary eager loading stages each tensor on the host until upload,
-//!   then keeps the weight in HBM without retaining that staging storage.
+//! - [`Storage`] holds no tensor bytes; [`Host`] keeps shared, kernel-laid-out host tensors
+//!   (`Arc<HostTensor<..>>`); [`Hbm`] keeps every leaf in device memory; `&X` borrows the leaves
+//!   of a tree in `X`. Kernels run on `T<&Hbm>`.
 //! - [`residency`] maps and visits trees over other memory backends. An optional residency
 //!   backend can retain prepared host sources alongside device copies that may be evicted and
 //!   reloaded. That backend owns the retention and lifecycle policy; [`Memory`] itself supplies
 //!   neither and does not change ordinary eager loading.
 
-use furiosa_opt_std::prelude::{HbmTensor, M, MaterializableScalar, Scalar};
+use furiosa_opt_std::prelude::{HbmTensor, HostTensor, M, MaterializableScalar, Pair, Scalar, m};
 use furiosa_opt_std::runtime::HbmBuffer as Buffer;
 pub use safetensors::Dtype;
 use std::io;
 use std::ops::RangeBounds;
+use std::sync::Arc;
 
 pub mod residency;
 
@@ -23,7 +24,25 @@ pub trait Memory {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static>;
 }
 
+/// Unloaded checkpoint tier: a tree holds no tensor bytes in host or device memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Storage;
+
+impl Memory for Storage {
+    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = ();
+}
+
+/// Host memory: each leaf is a shared, kernel-laid-out host tensor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Host;
+
+impl Memory for Host {
+    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> =
+        Arc<HostTensor<D, m![{ C }, { S }]>>;
+}
+
 /// Device memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hbm;
 
 impl Memory for Hbm {

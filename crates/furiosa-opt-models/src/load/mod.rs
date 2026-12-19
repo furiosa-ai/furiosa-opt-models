@@ -29,7 +29,7 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, StorageTensor};
 pub use context::Context;
 pub use furiosa_opt_models_macros::Load;
 pub use named::Named;
