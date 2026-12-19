@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-import os
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import torch
@@ -17,6 +17,9 @@ from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
     MiniMaxH3Pipeline,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
+    minimax_h3_plan_from_batch,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
@@ -97,6 +100,16 @@ class _T2VAProfileStage(PipelineStage):
             raise NotImplementedError(
                 "Furiosa MiniMax H3 task=t2va does not accept conditioning media"
             )
+        plan = minimax_h3_plan_from_batch(batch)
+        if plan is None:
+            raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
+        shape = plan.shape
+        actual = tuple(shape.get(name) for name in ("width", "height", "frame_count", "fps"))
+        if actual != (1344, 768, 124, 24):
+            raise ValueError(
+                "Furiosa MiniMax H3 requires 1344x768, 124 frames at 24 FPS; "
+                f"got width, height, frames, FPS={actual}"
+            )
         return batch
 
 
@@ -106,7 +119,7 @@ class _EngineModule(nn.Module):
     def __init__(
         self,
         component: object,
-        role: str,
+        role: Literal["text_encoder", "transformer", "video_vae", "audio_vae"],
         *,
         processor: object | None = None,
         sample_rate: int | None = None,
@@ -176,8 +189,8 @@ class _EngineModule(nn.Module):
             kwargs["token_tags"] = kwargs.pop("block_token_tags")
         else:
             kwargs.pop("block_token_tags", None)
-        # SGLang's native path pre-casts positions for GPU kernels. The engine boundary restores
-        # the FP64 host representation used by the model's positional contract.
+        # Native SGLang supplies FP32 positions; widening supplies the engine's FP64 operand
+        # without recovering precision lost by the upstream cast.
         positions = kwargs.get("img_position_ids")
         if isinstance(positions, torch.Tensor) and positions.dtype == torch.float32:
             kwargs["img_position_ids"] = positions.to(torch.float64)
@@ -242,9 +255,14 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     _engine_pipeline: engine.minimax_h3.Pipeline | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
+        import furiosa_opt_engine as engine
+
         self._model_index = None
         self._engine_pipeline = None
         validate_options(server_args)
+        self._placement = engine.Placement.visible(
+            range(engine.minimax_h3.Pipeline.chips), range(8)
+        )
         super().__init__(model_path, server_args)
 
     @override
@@ -267,7 +285,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 "Furiosa MiniMax H3 loads only the FL2VA partition; "
                 f"checkpoint declares {metadata.partition!r}"
             )
-        update_vae_configs(self, server_args)
+        video_config = update_vae_configs(self, server_args)
         if (
             server_args.pipeline_config.output_audio_sample_rate != 32_000
             or server_args.pipeline_config.output_audio_channels != 2
@@ -275,23 +293,8 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
         profile = engine.minimax_h3.Pipeline
-        visible = os.environ.get("FURIOSA_VISIBLE_CHIPS", "")
-        try:
-            selected = [int(chip.strip()) for chip in visible.split(",") if chip.strip()]
-        except ValueError as error:
-            raise ValueError("FURIOSA_VISIBLE_CHIPS must list four RNGD chip IDs") from error
-        if (
-            len(selected) != profile.chips
-            or len(set(selected)) != profile.chips
-            or min(selected, default=-1) < 0
-        ):
-            raise ValueError(
-                f"Furiosa MiniMax H3 requires exactly {profile.chips} distinct "
-                "FURIOSA_VISIBLE_CHIPS"
-            )
-        placement = engine.Placement.visible(range(profile.chips), range(8))
         owner = engine.LoadOptions().load(
-            engine.Checkpoint(self.model_path), engine.Device(placement)
+            engine.Checkpoint(self.model_path), engine.Device(self._placement)
         )
         if not isinstance(owner, profile):
             raise TypeError(f"engine loaded {type(owner).__name__}, expected MiniMax H3 pipeline")
@@ -305,7 +308,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 "video_vae": _EngineModule(
                     owner.video_vae,
                     "video_vae",
-                    processor=video_processor(server_args),
+                    processor=video_processor(server_args, video_config),
                 ),
                 "audio_vae": _EngineModule(
                     owner.audio_vae,
@@ -323,6 +326,9 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         super().create_pipeline_stages(server_args)
         self.add_stage(_T2VAProfileStage())
         self._stages.insert(1, self._stages.pop())
+        stages = list(self._stage_name_mapping.items())
+        stages.insert(1, stages.pop())
+        self._stage_name_mapping = dict(stages)
 
 
 def validate_options(server_args: ServerArgs) -> None:
@@ -333,10 +339,16 @@ def validate_options(server_args: ServerArgs) -> None:
         raise ValueError("Furiosa MiniMax H3 requires one SGLang control worker")
     if server_args.batching_max_size != 1:
         raise ValueError("Furiosa MiniMax H3 supports one active request")
-    if server_args.enable_torch_compile or server_args.cache_dit_config is not None:
+    if (
+        server_args.enable_torch_compile
+        or server_args.regional_compile
+        or server_args.cache_dit_config is not None
+    ):
         raise NotImplementedError(
             "Furiosa MiniMax H3 does not support SGLang compilation or Cache-DiT"
         )
+    if server_args.comfyui_mode:
+        raise NotImplementedError("Furiosa MiniMax H3 does not support ComfyUI execution")
     variant = (server_args.model_variant or "").strip().lower()
     if variant not in ("", "fl2va"):
         raise NotImplementedError("Furiosa MiniMax H3 supports only model_variant=fl2va")
@@ -391,7 +403,7 @@ def validate_options(server_args: ServerArgs) -> None:
     _ = server_args.pipeline_config.resolve_transformer_attention_backend(server_args)
 
 
-def video_processor(server_args: ServerArgs) -> object:
+def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) -> object:
     """Build SGLang's tensor postprocessor from H3 config without loading VAE weights."""
     from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.processor import (
         VAEProcessor,
@@ -411,20 +423,23 @@ def video_processor(server_args: ServerArgs) -> object:
         frame_overlap=frame_overlap,
         token_overlap=token_overlap,
         tokens_chunk_size=tokens_chunk_size,
-        isolated_last_frame=False,
-        latent_patch_size=1,
-        crop_mode="top_left",
-        pixel_norm_type="imagenet",
-        use_3d_conv=True,
+        isolated_last_frame=model_config.get("isolated_last_frame", False),
+        latent_patch_size=model_config.get("latent_patch_size", 1),
+        crop_mode=model_config.get("crop_mode", "top_left"),
+        pixel_norm_type=model_config.get("pixel_norm_type", "imagenet"),
+        use_3d_conv=model_config.get("use_3d_conv", False),
     )
 
 
-def update_vae_configs(pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs) -> None:
+def update_vae_configs(
+    pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerArgs
+) -> dict[str, Any]:
     """Read only VAE config JSON for native postprocessing; engine loads their weights."""
     from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
         get_diffusers_component_config,
     )
 
+    video_config: dict[str, Any] = {}
     for module_name, config_name in (
         ("video_vae", "vae_config"),
         ("audio_vae", "audio_vae_config"),
@@ -434,6 +449,14 @@ def update_vae_configs(pipeline: FuriosaMiniMaxH3Pipeline, server_args: ServerAr
         component_config = getattr(server_args.pipeline_config, config_name)
         component_config.update_model_arch(model_config)
         component_config.post_init()
+        if module_name == "video_vae":
+            video_config = model_config
+    return video_config
+
+
+def _is_minimax_h3(model_path: str) -> bool:
+    normalized = model_path.lower().replace("-", "").replace("_", "")
+    return "minimaxh3" in normalized and "vdn" not in normalized
 
 
 def register() -> None:
@@ -442,9 +465,11 @@ def register() -> None:
         FuriosaMiniMaxH3Pipeline,
         sampling_param_cls=MiniMaxH3SamplingParams,
         pipeline_config_cls=FuriosaMiniMaxH3PipelineConfig,
-        hf_model_paths=["MiniMaxAI/MiniMax-H3"],
+        hf_model_paths=["MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3"],
+        model_detectors=[_is_minimax_h3],
         overwrite=True,
     )
 
 
+# SGLang imports external pipeline packages for their registration side effect.
 register()

@@ -6,9 +6,8 @@ from collections.abc import Iterable
 from operator import index
 from typing import TYPE_CHECKING, SupportsIndex, TypedDict, cast
 
-from ._inputs import field as _field
-from ._inputs import indices as _indices
-from ._inputs import tensor as _tensor
+import numpy as np
+from numpy.typing import NDArray
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -51,8 +50,6 @@ def transformer_inputs(
     rope_table: object | None = None,
 ) -> TransformerInputs:
     """Normalize H3 denoising metadata shared by serving frameworks."""
-    import numpy as np
-
     import furiosa_opt_engine as engine
 
     video = _tensor(x, "float32", "x")
@@ -170,11 +167,20 @@ def transformer_inputs(
                 "video layout must describe 1344x768, 124 frames with no reference spans"
             )
 
+    def host(value: NDArray[np.generic]) -> engine.HostTensor:
+        try:
+            return engine.HostTensor.from_dlpack(cast("object", value))
+        except BufferError:
+            # NumPy before versioned DLPack cannot export its read-only borrowed views.
+            if value.flags.writeable:
+                raise
+            return engine.HostTensor.from_dlpack(cast("object", value.copy()))
+
     return TransformerInputs(
         prompt=prompt,
-        video=engine.HostTensor.from_dlpack(cast("object", video[0])),
-        audio=engine.HostTensor.from_dlpack(cast("object", audio[0])),
-        positions=engine.HostTensor.from_dlpack(cast("object", positions[0])),
+        video=host(video[0]),
+        audio=host(audio[0]),
+        positions=host(positions[0]),
         times=times,
         text_rows=text_rows,
         audio_rows=audio_rows,
@@ -193,3 +199,31 @@ def prepare_transformer(
     if args:
         raise TypeError("transformer takes forward keyword arguments")
     return component.prepare(**transformer_inputs(**kwargs))
+
+
+def _field(value: object, name: str) -> object:
+    if isinstance(value, dict):
+        if name not in value:
+            raise TypeError(f"missing {name}")
+        return cast("object", value[name])
+    return cast("object", getattr(value, name))
+
+
+def _tensor(value: object, dtype: str, name: str) -> NDArray[np.generic]:
+    try:
+        array = cast(
+            "NDArray[np.generic]",
+            np.from_dlpack(value),  # type: ignore[arg-type]  # pyright: ignore[reportArgumentType]
+        )
+    except (BufferError, TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be a host {dtype} tensor") from error
+    if array.dtype.name != dtype:
+        raise ValueError(f"{name} must be a host {dtype} tensor")
+    return array
+
+
+def _indices(value: object, dtype: str, name: str) -> list[int]:
+    data = cast(list[int], _tensor(value, dtype, name).reshape(-1).tolist())
+    if any(row < 0 for row in data):
+        raise ValueError(f"{name} row indices must be nonnegative")
+    return data

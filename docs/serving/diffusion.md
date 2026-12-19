@@ -20,7 +20,7 @@ TeaCache reuses transformer residuals on selected denoising steps. vLLM-Omni sel
 
 ## Example: MiniMax H3 FL2VA
 
-MiniMax H3 FL2VA is the currently validated diffusion profile. It specifies the supported checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
+MiniMax H3 FL2VA is the supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
 See [Testing and benchmarking](../develop/testing.md) for the general test workflow.
 
 ### Selected profile
@@ -28,7 +28,7 @@ See [Testing and benchmarking](../develop/testing.md) for the general test workf
 | Setting | Profile |
 | --- | --- |
 | Checkpoint | `MiniMaxAI/MiniMax-H3`, revision `42ed227ee7df40d41602854ae760620d6eb651fe`, FL2VA |
-| Placement | Four explicitly selected RNGD chips; one framework worker |
+| Placement | Four RNGD chips; one framework worker |
 | Requests | One active request; batch size one |
 | Video | 1344 × 768, 124 frames at 24 FPS |
 | Requested duration | Five seconds |
@@ -118,12 +118,21 @@ Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower
 Only FL2VA text-to-video-and-audio requests without conditioning media are supported. Ref2VA, other H3 tasks, additional resolutions or media shapes, batching or concurrent requests, LoRA, and FastH3 adapter fusion are outside this profile.
 Extra encoder chips and separate resident text stages are also outside scope.
 
-SGLang refuses multiple workers, request batching, framework compilation, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
+SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
 vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
 ### Tests
+
+H3 device tests run explicitly with `--h3` because they require four free chips and locally supplied inputs.
+Download the pinned checkpoint once and reuse its Hugging Face cache:
+
+```bash
+hf download MiniMaxAI/MiniMax-H3 \
+  --revision 42ed227ee7df40d41602854ae760620d6eb651fe --include 'FL2VA/**'
+export FURIOSA_H3_CHECKPOINT=/path/to/the/downloaded/snapshot/FL2VA
+```
 
 #### Engine tests
 
@@ -145,28 +154,27 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 
 #### vLLM-Omni
 
-Install the `omni` extra and enable the opt-in `h3` inventory entry with `--model h3` (or comment `/test --model h3` on a pull request in CI).
-The checkpoint downloads from Hugging Face into the standard Hub cache; pass `--references <dir>` with private capture files under `MiniMaxAI--MiniMax-H3@42ed227/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`) to also run `test_raw_reference`:
+Install the `omni` extra and supply the pinned private GPU capture under `MiniMaxAI--MiniMax-H3@42ed227/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`):
 
 ```bash
-python -m pytest --model h3 \
+python -m pytest --h3 \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference (skipped when the private capture is absent).
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
 It enters after text encoding and calls the Omni components directly.
-The remaining tests in the file cover pipeline loading, callback failure, cache recovery, and queued reset without requiring the private reference.
+The same capture supports the callback failure, cache recovery, and queued reset cases.
 Keep reference files and test logs in private storage.
 
 #### SGLang Diffusion
 
-Install the `diffusion` extra and run the opt-in device test with `--model h3`:
+Install the `diffusion` extra and run the end-to-end device case:
 
 ```bash
-python -m pytest --model h3 integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+python -m pytest --h3 integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
 ```
 
-Both suites run automatically in nightly CI and on pull requests when a collaborator comments `/test --model h3`.
+The SGLang case checks native request orchestration, frame and audio shapes, and finite nonempty output. These checks do not compare media against an independent numerical reference.
 
 ### Checkpoint access
 

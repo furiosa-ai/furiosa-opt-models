@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -16,15 +17,30 @@ import torch
 from furiosa_opt_sglang.minimax_h3 import _EngineModule, validate_options
 
 
-def test_external_model_package_routes_original_model_id() -> None:
+def test_external_model_package_routes_h3_ids_and_local_checkpoints(tmp_path: Path) -> None:
     script = """
-from sglang.multimodal_gen.registry import get_non_diffusers_pipeline_name, get_pipeline_class
-pipeline = get_pipeline_class("MiniMaxH3Pipeline")
-assert pipeline.__module__ == "furiosa_opt_sglang.minimax_h3", pipeline
-n = get_non_diffusers_pipeline_name("MiniMaxAI/MiniMax-H3")
-assert n == "MiniMaxH3Pipeline", n
+import json, os
+from pathlib import Path
+from sglang.multimodal_gen.registry import get_model_info
+from furiosa_opt_sglang.minimax_h3 import FuriosaMiniMaxH3Pipeline, FuriosaMiniMaxH3PipelineConfig
+
+root = Path(os.environ["H3_TEST_ROOT"])
+paths = ["MiniMaxAI/MiniMax-H3", "MiniMax/MiniMax-H3"]
+for name in ("models--MiniMaxAI--MiniMax-H3/snapshots/test/FL2VA", "MiniMax-H3/FL2VA"):
+    checkpoint = root / name
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "model_index.json").write_text(json.dumps({"_class_name": "MiniMaxH3Pipeline"}))
+    paths.append(str(checkpoint))
+for path in paths:
+    info = get_model_info(path, backend="sglang")
+    assert info is not None, path
+    assert info.pipeline_cls is FuriosaMiniMaxH3Pipeline, path
+    assert info.pipeline_config_cls is FuriosaMiniMaxH3PipelineConfig, path
 """
-    environment = os.environ | {"SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3"}
+    environment = os.environ | {
+        "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3",
+        "H3_TEST_ROOT": str(tmp_path),
+    }
     result = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, env=environment
     )
@@ -234,6 +250,8 @@ def _server_args(**updates: object) -> SimpleNamespace:
         "nnodes": 1,
         "batching_max_size": 1,
         "enable_torch_compile": False,
+        "regional_compile": False,
+        "comfyui_mode": False,
         "cache_dit_config": None,
         "model_variant": "FL2VA",
         "model_subfolder": None,
@@ -293,6 +311,11 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
     with pytest.raises(NotImplementedError, match="component offloading"):
         validate_options(options)
 
+    with pytest.raises(NotImplementedError, match="compilation"):
+        validate_options(_server_args(regional_compile=True))
+    with pytest.raises(NotImplementedError, match="ComfyUI"):
+        validate_options(_server_args(comfyui_mode=True))
+
 
 def test_pipeline_reads_native_vae_config_without_loading_its_weights(
     monkeypatch: pytest.MonkeyPatch,
@@ -332,8 +355,88 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
         _resolve_component_path=lambda _args, _module, _load: f"/checkpoint/{_module}"
     )
 
-    update_vae_configs(pipeline, server_args)
+    config = update_vae_configs(pipeline, server_args)
 
     assert loaded_paths == ["/checkpoint/video_vae", "/checkpoint/audio_vae"]
     assert video_config.updated == {"component": "video_vae"} and video_config.initialized
     assert audio_config.updated == {"component": "audio_vae"} and audio_config.initialized
+    assert config == {"component": "video_vae"}
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [(1024, 768, 124, 24), (1344, 768, 121, 24), (1344, 768, 124, 30)],
+)
+def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
+    shape: tuple[int, int, int, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import furiosa_opt_sglang.minimax_h3 as minimax_h3
+
+    params = SimpleNamespace(
+        task="t2va",
+        num_outputs_per_prompt=1,
+        quality="lossless",
+        enable_cache_dit=False,
+        enable_spectrum=False,
+        conditions=[],
+    )
+    plan = SimpleNamespace(shape=dict(zip(("width", "height", "frame_count", "fps"), shape)))
+    monkeypatch.setattr(minimax_h3, "minimax_h3_plan_from_batch", lambda _: plan)
+    stage = object.__new__(minimax_h3._T2VAProfileStage)
+    with pytest.raises(ValueError, match="1344x768, 124 frames at 24 FPS"):
+        stage.forward(SimpleNamespace(sampling_params=params), _server_args())
+    plan.shape.update(width=1344, height=768, frame_count=124, fps=24)
+    batch = SimpleNamespace(sampling_params=params)
+    assert stage.forward(batch, _server_args()) is batch
+
+
+def test_video_postprocessor_preserves_checkpoint_settings() -> None:
+    from furiosa_opt_sglang.minimax_h3 import video_processor
+
+    options = SimpleNamespace(
+        pipeline_config=SimpleNamespace(
+            vae_config=SimpleNamespace(
+                arch_config=SimpleNamespace(
+                    temporal_compression_ratio=4,
+                    spatial_compression_ratio=16,
+                    vae_clip_length=17,
+                    vae_token_drop=3,
+                )
+            )
+        )
+    )
+    processor = video_processor(
+        options,
+        {
+            "isolated_last_frame": True,
+            "latent_patch_size": 2,
+            "crop_mode": "center",
+            "pixel_norm_type": "simple",
+            "use_3d_conv": True,
+        },
+    )
+    assert processor.isolated_last_frame is True
+    assert processor.latent_patch_size == 2
+    assert processor.crop_mode == "center"
+    assert processor.transform.mean == (0.5, 0.5, 0.5)
+    assert processor.use_3d_conv is True
+
+
+def test_pipeline_rejects_unavailable_chip_placement_before_loading_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import furiosa_opt_engine as engine
+    import furiosa_opt_sglang.minimax_h3 as minimax_h3
+
+    monkeypatch.setattr(minimax_h3.current_platform, "is_cpu", lambda: True)
+
+    def unavailable(*_args: object) -> object:
+        raise IndexError("not enough visible chips")
+
+    def checkpoint_must_not_load(*_args: object) -> None:
+        pytest.fail("checkpoint loading started before chip placement was validated")
+
+    monkeypatch.setattr(engine, "Placement", SimpleNamespace(visible=unavailable))
+    monkeypatch.setattr(minimax_h3.MiniMaxH3Pipeline, "__init__", checkpoint_must_not_load)
+    with pytest.raises(IndexError, match="not enough visible chips"):
+        minimax_h3.FuriosaMiniMaxH3Pipeline("/unavailable/checkpoint", _server_args())

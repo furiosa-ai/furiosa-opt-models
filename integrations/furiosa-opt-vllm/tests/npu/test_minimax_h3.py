@@ -1,8 +1,8 @@
 """Opt-in H3 external-reference and native callback contracts.
 
-Run this module with --model h3 (or --all-models). The FL2VA checkpoint comes from the pinned
-inventory entry; pass --references with the private capture directory to also run
-`test_raw_reference`. All comparisons stay in memory.
+Run this module with --h3, FURIOSA_H3_CHECKPOINT (local FL2VA directory or repository root),
+--references (the parent of the private reference tag directory, defaulting to the XDG cache), and
+four explicitly selected FURIOSA_VISIBLE_CHIPS. All inputs are local and comparisons stay in memory.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import faulthandler
 import gc
 import hashlib
 import json
+import os
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from copy import deepcopy
@@ -24,7 +25,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from integrations.conftest import INVENTORY, Device, Session
+from integrations.conftest import Device
 from torch import nn
 
 from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
@@ -39,9 +40,8 @@ pytestmark = pytest.mark.filterwarnings(
     "ignore:`torch.jit.script` is deprecated:DeprecationWarning"
 )
 
-MODEL_ID = "MiniMaxAI/MiniMax-H3"
-REVISION = INVENTORY.revisions[MODEL_ID]
-CHECKPOINT = f"{MODEL_ID}@{REVISION} (FL2VA/)"
+REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
+CHECKPOINT = f"MiniMaxAI/MiniMax-H3@{REVISION} (FL2VA/)"
 REFERENCE_TAG = f"MiniMaxAI--MiniMax-H3@{REVISION[:7]}"
 REFERENCE_HASHES = {
     "inputs.safetensors": "ddefe6201e29e3e6a23bbaa214d125573f68efd21eadb6a65a4f355e86cc8ca3",
@@ -96,20 +96,24 @@ def tensor(value: object, shape: tuple[int, ...], dtype: torch.dtype, name: str)
 
 
 @pytest.fixture(scope="module")
-def h3_checkpoint(pytestconfig: pytest.Config) -> Path:
-    checkpoint = Session.of(pytestconfig).checkpoint(MODEL_ID) / "FL2VA"
-    if not checkpoint.is_dir():
-        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
-    return checkpoint
+def reference_tag() -> str:
+    """Use the private capture's fixed tag independently of the public inventory."""
+    return REFERENCE_TAG
 
 
 @pytest.fixture(scope="module")
-def h3_reference(h3_checkpoint: Path, pytestconfig: pytest.Config) -> H3Reference | None:
-    path = Session.of(pytestconfig).references / REFERENCE_TAG
-    if not path.is_dir():
-        return None
-    inputs, outputs = read_reference(path)
-    return H3Reference(h3_checkpoint, inputs, outputs)
+def h3_reference(reference: Path) -> H3Reference:
+    value = os.environ.get("FURIOSA_H3_CHECKPOINT")
+    if not value or not Path(value).is_dir():
+        pytest.fail("--h3 requires FURIOSA_H3_CHECKPOINT to name a local directory", pytrace=False)
+    checkpoint = Path(value).resolve()
+    # Check an available Hub snapshot identity; copied local directories still undergo the
+    # engine's full component-schema and strict weight validation when loaded below.
+    for parent in (checkpoint, *checkpoint.parents):
+        if parent.parent.name == "snapshots" and parent.name != REVISION:
+            pytest.fail("local H3 snapshot revision differs from the reference", pytrace=False)
+    inputs, outputs = read_reference(reference)
+    return H3Reference(checkpoint, inputs, outputs)
 
 
 def read_reference(reference: Path) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -167,7 +171,9 @@ def test_rejects_replaced_reference_with_matching_manifest(tmp_path: Path) -> No
 
 
 @pytest.fixture(scope="module")
-def h3_distributed(h3_checkpoint: Path, tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+def h3_distributed(
+    h3_reference: H3Reference, tmp_path_factory: pytest.TempPathFactory
+) -> Iterator[None]:
     import huggingface_hub.constants
     import vllm.platforms
     import vllm_omni.platforms
@@ -182,12 +188,22 @@ def h3_distributed(h3_checkpoint: Path, tmp_path_factory: pytest.TempPathFactory
 
     from furiosa_opt_vllm.omni.platform import Platform
 
-    del h3_checkpoint  # Validate local checkpoint before any model/device setup.
+    del h3_reference  # Validate local inputs before any model/device setup.
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
     with ExitStack() as stack:
         environment = stack.enter_context(pytest.MonkeyPatch.context())
-        device = stack.enter_context(Device.open(4))
-        stack.enter_context(device.bind())
+        if "FURIOSA_VISIBLE_CHIPS" in os.environ:
+            try:
+                selected = [int(chip) for chip in os.environ["FURIOSA_VISIBLE_CHIPS"].split(",")]
+            except ValueError:
+                pytest.fail("H3 requires four explicit FURIOSA_VISIBLE_CHIPS", pytrace=False)
+            if len(selected) != 4 or len(set(selected)) != 4 or min(selected) < 0:
+                pytest.fail(
+                    "H3 requires four distinct nonnegative FURIOSA_VISIBLE_CHIPS", pytrace=False
+                )
+        else:
+            device = stack.enter_context(Device.open(4))
+            environment.setenv("FURIOSA_VISIBLE_CHIPS", device.visible)
         stack.enter_context(patch.object(vllm.platforms, "_current_platform", CpuPlatform()))
         stack.enter_context(patch.object(vllm_omni.platforms, "_current_omni_platform", Platform()))
         stack.enter_context(patch.object(mem_utils, "current_platform", Platform()))
@@ -215,7 +231,7 @@ def h3_distributed(h3_checkpoint: Path, tmp_path_factory: pytest.TempPathFactory
 
 
 @pytest.fixture(scope="module")
-def h3_pipeline(h3_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded]:
+def h3_pipeline(h3_reference: H3Reference, h3_distributed: None) -> Iterator[Loaded]:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
@@ -226,7 +242,7 @@ def h3_pipeline(h3_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded]:
 
     del h3_distributed
     configuration = OmniDiffusionConfig(
-        model=str(h3_checkpoint),
+        model=str(h3_reference.checkpoint),
         model_class_name="MiniMaxH3Pipeline",
         trust_remote_code=True,
         enforce_eager=True,
@@ -264,7 +280,7 @@ def h3_pipeline(h3_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded]:
     # Preserve recorded()'s external-conditioning path while retaining the same owner's
     # text view for callback tests. This constructs a framework wrapper, not another engine.
     external = OmniDiffusionConfig(
-        model=str(h3_checkpoint),
+        model=str(h3_reference.checkpoint),
         model_class_name="MiniMaxH3Pipeline",
         trust_remote_code=True,
         enforce_eager=True,
@@ -288,15 +304,15 @@ def h3_pipeline(h3_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded]:
         device.synchronize()
 
 
-def conditioning_request(inputs: dict[str, torch.Tensor]) -> StepRequestState:
-    """Build an external-conditioning request with Omni scheduling and noise."""
+def recorded(reference: H3Reference) -> StepRequestState:
+    """Use recorded reference conditioning with Omni scheduling and noise."""
     from vllm_omni.diffusion.worker.utils import StepRequestState
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
 
     conditioning = MiniMaxH3EncoderConditioning(
-        hidden_states=inputs["text_embeddings"],
-        token_tags=inputs["text_tags"],
+        hidden_states=reference.inputs["text_embeddings"],
+        token_tags=reference.inputs["text_tags"],
         task="t2va",
         height=768,
         width=1344,
@@ -323,13 +339,12 @@ def compare(
         pytest.fail(f"{name}: cosine={cosine:.9f}, relative L2={relative:.9f}", pytrace=False)
 
 
-def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference | None) -> None:
-    if h3_reference is None:
-        pytest.skip(f"private H3 reference `{REFERENCE_TAG}` not found under --references")
+@pytest.mark.h3
+def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
     h3_pipeline.transformer.reset_cache()
-    request = conditioning_request(h3_reference.inputs)
+    request = recorded(h3_reference)
     with torch.inference_mode():
         _ = h3_pipeline.model.prepare_encode(request)
         for _ in range(50):
@@ -349,17 +364,9 @@ def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference | None) ->
 
 
 @pytest.fixture(scope="module")
-def h3_forward(h3_pipeline: Loaded, h3_reference: H3Reference | None) -> Forward:
+def h3_forward(h3_pipeline: Loaded, h3_reference: H3Reference) -> Forward:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
-    inputs = (
-        h3_reference.inputs
-        if h3_reference is not None
-        else {
-            "text_embeddings": torch.zeros((77, 5120), dtype=torch.bfloat16),
-            "text_tags": torch.ones((77,), dtype=torch.int64),
-        }
-    )
     captured = Forward({})
 
     def capture(module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
@@ -367,12 +374,12 @@ def h3_forward(h3_pipeline: Loaded, h3_reference: H3Reference | None) -> Forward
         if args:
             pytest.fail("H3 transformer no longer receives keyword arguments", pytrace=False)
         prompt = tensor(kwargs.get("prompt_embeds"), (77, 5120), torch.bfloat16, "forward prompt")
-        if not torch.equal(prompt, inputs["text_embeddings"]):
-            pytest.fail("Omni did not preserve the supplied conditioning", pytrace=False)
+        if not torch.equal(prompt, h3_reference.inputs["text_embeddings"]):
+            pytest.fail("Omni did not preserve the supplied reference conditioning", pytrace=False)
         captured.kwargs = deepcopy(kwargs)
 
     h3_pipeline.transformer.reset_cache()
-    request = conditioning_request(inputs)
+    request = recorded(h3_reference)
     with torch.inference_mode():
         _ = h3_pipeline.model.prepare_encode(request)
         handle = h3_pipeline.model.transformer.register_forward_pre_hook(capture, with_kwargs=True)
@@ -405,6 +412,7 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
 def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
@@ -426,6 +434,7 @@ def test_refuses_same_thread_calls_while_handle_is_live(
 
 
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     ids = torch.tensor([1], dtype=torch.int64)
@@ -469,6 +478,7 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
 
 @pytest.mark.parametrize("failure_kind", ["python", "reentry"])
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
 def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
@@ -506,6 +516,7 @@ def test_callback_exception_invalidates_cache(
 
 
 @pytest.mark.usefixtures("callback_deadline")
+@pytest.mark.h3
 def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:

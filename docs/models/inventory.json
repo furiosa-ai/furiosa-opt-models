@@ -174,12 +174,6 @@
       "type": "dataset",
       "revision": "4cba700bd771f44d72b549253da025c32e944d42",
       "download": ["sample_demo_1.mp4"]
-    },
-    {
-      "id": "MiniMaxAI/MiniMax-H3",
-      "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
-      "download": ["FL2VA/**"],
-      "opt_in": "h3"
     }
   ]
 }
