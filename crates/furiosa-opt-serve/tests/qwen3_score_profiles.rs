@@ -11,14 +11,12 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
     let fixtures: Value =
         serde_json::from_str(include_str!("serving_processor_fixtures.json")).unwrap();
     let fixture = &fixtures["qwen3_rerank"];
-    let chips = common::placement::selected_chips(2);
-    let model = |alias: &str, chip: usize, profile: Value| {
+    let model = |alias: &str, profile: Value| {
         serde_json::json!({
             "alias": alias,
             "checkpoint": fixture["id"],
             "revision": fixture["revision"],
             "decoder_output": "scores",
-            "chips": [chip],
             "kv_cache_blocks": 8,
             "max_kv_cache_bytes_per_group": 1073741824_u64,
             "task_profile": profile,
@@ -27,12 +25,13 @@ async fn qwen3_serves_reranking_and_single_label_classification() {
     let config: ServeConfig = serde_json::from_value(serde_json::json!({
         "bind": "127.0.0.1:0",
         "models": [
-            model("reranker", chips[0], serde_json::json!({"task": "rerank", "pair_template": "qwen3"})),
-            model("classifier", chips[1], serde_json::json!({
+            model("reranker", serde_json::json!({"task": "rerank", "pair_template": "qwen3"})),
+            model("classifier", serde_json::json!({
                 "task": "classification", "labels": ["relevant"], "activation": "sigmoid",
             })),
         ],
-    })).unwrap();
+    }))
+    .unwrap();
     let engine = common::device::build(config).await.unwrap();
     let document = fixture["document"].as_str().unwrap().to_owned();
     let reranked = engine

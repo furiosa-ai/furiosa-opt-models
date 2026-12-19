@@ -100,7 +100,7 @@ The frontend follows established scheduling, prefix-cache, and media conventions
 
 The model inventory owns checkpoint metadata; the processor, score-task, and H3 integration tests cover their concrete serving contracts. Use `ServeEngine::inspect_config` or `inspect` to inspect configured checkpoints.
 
-NPU integration tests join opt-models' shared reservation queue for their configured chip placements. The queue returns open devices, which `ServeEngineBuilder::with_devices` transfers to the execution loaders without reopening them; serving tests need no exclusive nextest override. Production device opening retains its fail-fast behavior.
+NPU integration tests lease available chips through opt-models' shared reservation queue and configure replicas from the devices' actual placements. H3 leases one four-chip pipeline topology. The queue returns open devices, which `ServeEngineBuilder::with_devices` transfers to the execution loaders without reopening them; serving tests need no exclusive nextest override. Production device opening retains its fail-fast behavior.
 
 - [Model inventory](../../docs/models/inventory.json)
 - [Processor fixtures](tests/serving_processor_fixtures.json)

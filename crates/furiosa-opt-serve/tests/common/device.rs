@@ -1,43 +1,66 @@
-//! Build serving test engines through the shared NPU reservation queue.
+//! Lease visible NPU devices and build serving test engines with their actual placements.
 
-/// Open configured devices through the same reservation queue as other NPU tests.
-pub(crate) async fn build(
-    config: furiosa_opt_serve::ServeConfig,
-) -> Result<furiosa_opt_serve::ServeEngine, furiosa_opt_serve::ServeError> {
-    use furiosa_opt_serve::ModelExecution;
-    use furiosa_opt_std::prelude::Placement;
+use std::collections::HashSet;
 
-    let placements = config
-        .models
-        .iter()
-        .flat_map(|model| {
-            let chips = model
-                .chips
-                .iter()
-                .map(|chip| u8::try_from(*chip).expect("configured chip IDs fit in u8"))
-                .collect::<Vec<_>>();
+use furiosa_opt_engine::diffusion::minimax_h3::Pipeline as H3Pipeline;
+use furiosa_opt_models::models::Implements;
+use furiosa_opt_serve::{ModelExecution, ServeConfig, ServeEngine, ServeError};
+use furiosa_opt_std::prelude::Topology;
+
+/// Lease the required topology from available chips and configure its actual placement.
+pub(crate) async fn build(mut config: ServeConfig) -> Result<ServeEngine, ServeError> {
+    let (config, devices) = tokio::task::spawn_blocking(move || {
+        let mut devices = Vec::new();
+        for model in &mut config.models {
             if model.execution == ModelExecution::Pipeline {
-                vec![Placement { chips, pes: 0..8 }]
+                let device = furiosa_opt_models::tests::open(Topology {
+                    chips: u8::try_from(H3Pipeline::CHIPS).expect("H3 chip count fits in u8"),
+                    pes: 8,
+                });
+                assert_eq!(
+                    device.placement().chips.len(),
+                    H3Pipeline::CHIPS,
+                    "H3 requires exactly four chips"
+                );
+                assert_eq!(
+                    device
+                        .placement()
+                        .chips
+                        .iter()
+                        .collect::<HashSet<_>>()
+                        .len(),
+                    H3Pipeline::CHIPS,
+                    "H3 chip IDs must be distinct"
+                );
+                model.chips = device
+                    .placement()
+                    .chips
+                    .iter()
+                    .copied()
+                    .map(usize::from)
+                    .collect();
+                devices.push(device);
             } else {
-                chips
-                    .into_iter()
-                    .map(|chip| Placement {
-                        chips: vec![chip],
-                        pes: 0..8,
-                    })
-                    .collect()
+                assert_eq!(model.tensor_parallel, 1, "test replicas use one chip each");
+                assert_eq!(
+                    model.pipeline_parallel, 1,
+                    "test replicas use one stage each"
+                );
+                model.chips.clear();
+                for _ in 0..model.data_parallel {
+                    let device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+                    model
+                        .chips
+                        .extend(device.placement().chips.iter().copied().map(usize::from));
+                    devices.push(device);
+                }
             }
-        })
-        .collect::<Vec<_>>();
-    let devices = tokio::task::spawn_blocking(move || {
-        placements
-            .into_iter()
-            .map(furiosa_opt_models::tests::open)
-            .collect()
+        }
+        (config, devices)
     })
     .await
     .expect("the shared device reservation queue completes");
-    furiosa_opt_serve::ServeEngine::builder(config)
+    ServeEngine::builder(config)
         .with_devices(devices)
         .build()
         .await

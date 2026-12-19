@@ -14,22 +14,6 @@ mod common;
 
 const REVISION: &str = "42ed227ee7df40d41602854ae760620d6eb651fe";
 
-fn selected_chips() -> Vec<usize> {
-    let value = env::var("FURIOSA_VISIBLE_CHIPS")
-        .expect("set FURIOSA_VISIBLE_CHIPS to four selected NPU chip IDs");
-    let chips = value
-        .split(',')
-        .map(|chip| chip.parse().expect("chip IDs are unsigned integers"))
-        .collect::<Vec<_>>();
-    assert_eq!(chips.len(), 4, "H3 requires exactly four selected chips");
-    assert_eq!(
-        chips.iter().collect::<std::collections::HashSet<_>>().len(),
-        4,
-        "H3 chip IDs must be distinct"
-    );
-    chips
-}
-
 fn checkpoint_path() -> PathBuf {
     let checkpoint = env::var("FURIOSA_H3_CHECKPOINT")
         .expect("set FURIOSA_H3_CHECKPOINT to the pinned local FL2VA checkpoint");
@@ -58,8 +42,7 @@ fn config() -> ServeConfig {
             "execution": "pipeline",
             "data_parallel": 1,
             "tensor_parallel": 1,
-            "pipeline_parallel": 1,
-            "chips": selected_chips()
+            "pipeline_parallel": 1
         }]
     }))
     .expect("the pinned H3 service profile is valid")
@@ -67,7 +50,7 @@ fn config() -> ServeConfig {
 
 /// The opt-serve H3 worker returns one fixed-profile MP4 with video and audio tracks.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires FURIOSA_H3_CHECKPOINT and four selected NPU chips"]
+#[ignore = "requires FURIOSA_H3_CHECKPOINT and four available NPU chips"]
 async fn minimax_h3_serves_fixed_mp4_video_audio() {
     let engine = common::device::build(config())
         .await

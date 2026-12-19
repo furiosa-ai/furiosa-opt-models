@@ -17,8 +17,7 @@ fn config() -> ServeConfig {
             "alias": "gemma4-encoder",
             "checkpoint": GEMMA4_REPOSITORY,
             "revision": GEMMA4_REVISION,
-            "execution": "media_encoder",
-            "chips": common::placement::selected_chips(1)
+            "execution": "media_encoder"
         }]
     }))
     .expect("the pinned Gemma4 standalone encoder profile is valid")
