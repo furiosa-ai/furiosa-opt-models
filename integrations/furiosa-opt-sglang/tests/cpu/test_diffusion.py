@@ -394,8 +394,10 @@ def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
         enable_spectrum=False,
         conditions=[],
     )
-    plan = SimpleNamespace(shape=dict(zip(("width", "height", "frame_count", "fps"), shape)))
-    monkeypatch.setattr(minimax_h3, "minimax_h3_plan_from_batch", lambda _: plan)
+    plan = SimpleNamespace(
+        shape=dict(zip(("width", "height", "frame_count", "fps"), shape, strict=True))
+    )
+    monkeypatch.setattr(minimax_h3.resolved_plan, "minimax_h3_plan_from_batch", lambda _: plan)
     stage = object.__new__(minimax_h3._T2VAProfileStage)
     with pytest.raises(ValueError, match="1344x768, 124 frames at 24 FPS"):
         stage.forward(SimpleNamespace(sampling_params=params), _server_args())

@@ -18,8 +18,8 @@ from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
     MiniMaxH3Pipeline,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages import PipelineStage
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.resolved_plan import (
-    minimax_h3_plan_from_batch,
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    resolved_plan,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -101,7 +101,7 @@ class _T2VAProfileStage(PipelineStage):
             raise NotImplementedError(
                 "Furiosa MiniMax H3 task=t2va does not accept conditioning media"
             )
-        plan = minimax_h3_plan_from_batch(batch)
+        plan = resolved_plan.minimax_h3_plan_from_batch(batch)
         if plan is None:
             raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
         shape = plan.shape
