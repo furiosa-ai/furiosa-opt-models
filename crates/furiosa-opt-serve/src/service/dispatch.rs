@@ -1,6 +1,6 @@
 //! Dispatch validated service requests to their model task executors.
 
-use crate::metrics::record_task_input_tokens;
+use crate::metrics::{record_task_input_tokens, record_task_outcome};
 
 use std::{
     collections::BTreeMap,
@@ -551,29 +551,6 @@ impl ServeEngine {
                     .is_some_and(TaskExecutors::is_ready)
             })
     }
-}
-
-fn record_task_outcome<T>(task: &'static str, started: Instant, result: &Result<T, ServeError>) {
-    let outcome = match result {
-        Ok(_) => "success",
-        Err(ServeError::InvalidRequest(_)) => "invalid_request",
-        Err(ServeError::Unsupported(_)) => "unsupported",
-        Err(ServeError::RequestTooLarge(_)) => "request_too_large",
-        Err(ServeError::Capacity(_)) => "capacity",
-        Err(ServeError::Timeout) => "timeout",
-        Err(ServeError::Cancelled) => "cancelled",
-        Err(ServeError::NotFound(_)) => "not_found",
-        Err(ServeError::ModelUnavailable(_)) => "unavailable",
-        Err(_) => "failed",
-    };
-    metrics::counter!("opt_serve_task_outcomes_total", "task" => task, "outcome" => outcome)
-        .increment(1);
-    metrics::histogram!(
-        "opt_serve_non_stream_task_duration_seconds",
-        "task" => task,
-        "outcome" => outcome,
-    )
-    .record(started.elapsed().as_secs_f64());
 }
 
 /// Merge child generations, remap local choice indexes, and count each prompt once.

@@ -2,7 +2,6 @@
 
 use std::{
     net::SocketAddr,
-    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -17,14 +16,16 @@ use axum::{
 };
 use cfg_if::cfg_if;
 use futures_util::StreamExt;
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::PrometheusHandle;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
-use crate::{config::read_api_key, error::ServeError, service::ServeEngine};
+use crate::{
+    config::read_api_key, error::ServeError, metrics::prometheus_handle, service::ServeEngine,
+};
 
 use super::{encode_media, health, native_generate, ready};
 use crate::api::openai::{classify, embeddings, generate_video, models, rerank};
@@ -51,8 +52,6 @@ impl Drop for HttpResponseTiming {
             .record(self.started.elapsed().as_secs_f64());
     }
 }
-
-static PROMETHEUS_HANDLE: OnceLock<Result<PrometheusHandle, String>> = OnceLock::new();
 
 pub(crate) async fn serve(engine: ServeEngine, config: HttpServerConfig) -> Result<(), ServeError> {
     let auth = auth_state(&config)?;
@@ -192,26 +191,6 @@ pub(super) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub(super) fn token_matches(token: &str, expected_hash: &[u8; 32]) -> bool {
     let actual_hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     bool::from(expected_hash.ct_eq(&actual_hash))
-}
-
-fn prometheus_handle() -> Result<PrometheusHandle, ServeError> {
-    PROMETHEUS_HANDLE
-        .get_or_init(|| {
-            PrometheusBuilder::new()
-                .install_recorder()
-                .map_err(|error| error.to_string())
-        })
-        .as_ref()
-        .map(Clone::clone)
-        .map_err(|error| {
-            ServeError::Internal(format!("failed to install Prometheus recorder: {error}"))
-        })
-}
-
-pub(crate) fn try_prometheus_snapshot() -> Option<String> {
-    let handle = prometheus_handle().ok()?;
-    handle.run_upkeep();
-    Some(handle.render())
 }
 
 fn spawn_prometheus_upkeep(

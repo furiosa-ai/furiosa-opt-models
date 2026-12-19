@@ -233,11 +233,11 @@ impl ServeEngine {
         let engine_model = self.inner.engine_models.get(plan.model.as_str());
         let model = benchmark_model(model_config, engine_model);
 
-        let _ = crate::api::http::try_prometheus_snapshot();
+        let _ = crate::metrics::try_prometheus_snapshot();
         for index in 0..plan.workload.warmup_requests {
             run_request(self, plan.model.as_str(), plan.input(index)?).await?;
         }
-        let metrics_before = crate::api::http::try_prometheus_snapshot();
+        let metrics_before = crate::metrics::try_prometheus_snapshot();
 
         let started = Instant::now();
         let requests = futures_util::stream::iter(0..plan.workload.requests.get())
@@ -260,7 +260,7 @@ impl ServeEngine {
             .try_collect::<Vec<_>>()
             .await?;
         let elapsed = started.elapsed();
-        let metrics_after = crate::api::http::try_prometheus_snapshot();
+        let metrics_after = crate::metrics::try_prometheus_snapshot();
         let engine_timings =
             BenchmarkEngineTimings::between(metrics_before.as_deref(), metrics_after.as_deref());
         let elapsed_seconds = elapsed.as_secs_f64();

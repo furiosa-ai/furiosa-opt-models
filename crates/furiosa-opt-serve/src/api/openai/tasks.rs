@@ -282,7 +282,7 @@ pub(crate) async fn classify(
     Ok(Json(openai_classification_response(
         id,
         model.as_str().to_owned(),
-        unix_timestamp(),
+        super::unix_seconds(),
         response,
     )?))
 }
@@ -382,12 +382,6 @@ pub(crate) async fn generate_video(
 
 const fn default_classification_activation() -> bool {
     true
-}
-
-fn unix_timestamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]
