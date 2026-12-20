@@ -53,11 +53,16 @@ class _T2VAProfileStage(PipelineStage):
         plan = resolved_plan.minimax_h3_plan_from_batch(batch)
         if plan is None:
             raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
+        import furiosa_opt_engine as engine
+
+        profile = cast(engine.diffusion.H3Profile, engine.diffusion.Model.H3.profile)
+        _, _, frames, height, width = profile.output_shape
+        fps = profile.rates[0]
         shape = plan.shape
         actual = tuple(shape.get(name) for name in ("width", "height", "frame_count", "fps"))
-        if actual != (1344, 768, 124, 24):
+        if actual != (width, height, frames, fps):
             raise NotImplementedError(
-                "Furiosa MiniMax H3 requires 1344x768, 124 frames at 24 FPS; "
+                f"Furiosa MiniMax H3 requires {width}x{height}, {frames} frames at {fps} FPS; "
                 f"got width, height, frames, FPS={actual}"
             )
         return batch

@@ -17,6 +17,7 @@ pub(crate) mod text;
 mod video;
 mod weights;
 
+pub(super) use generation::canonical;
 pub use generation::{
     External, ExternalInput, GenerationInput, GenerationOutput, GenerationRequest, Latents,
     Prediction, Sampling, SchedulePolicy, Solver, StepInput, TeaCache, TextInput,

@@ -1,4 +1,4 @@
-"""Compare adapter noise with the pre-refactor native H3 input contract."""
+"""Native H3 request/noise/output contracts, without loading a checkpoint."""
 
 from types import SimpleNamespace
 

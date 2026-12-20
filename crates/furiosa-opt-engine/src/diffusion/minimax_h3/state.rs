@@ -104,7 +104,7 @@ impl State {
                 .await?;
             state.memo = Some(Memo {
                 key,
-                request: request.retain(),
+                request,
                 cache: None,
             });
         }
@@ -113,8 +113,7 @@ impl State {
             .as_ref()
             .expect("completed memo above")
             .request
-            .resume()
-            .await;
+            .clone();
         state
             .video
             .split::<VideoRows>(&layout, &input.video, Modality::Video, Patch::SIZE)?;
@@ -190,7 +189,7 @@ impl Drop for StateLease {
 
 struct Memo {
     key: Key,
-    request: Retained,
+    request: PreparedDenoiser,
     cache: Option<Arc<cache::Retained<JointRows>>>,
 }
 
@@ -236,9 +235,9 @@ pub struct PreparedStep {
     audio: denoiser::Audio<AudioRows>,
 }
 
-// Retire core admission before unlocking staging, on every success/error/cancellation path.
+// Retire transport handles before unlocking staging. The outer Session still owns admission.
 struct StepLease {
-    request: Request,
+    request: PreparedDenoiser,
     state: StateLease,
     owner: Arc<State>,
     layout: Layout,
@@ -372,10 +371,14 @@ type TextRows = Rows<512>;
 type AudioRows = Rows<128>;
 type VideoRows = Rows<9344>;
 type Core = core::Core<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-type Request =
-    core::Request<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
-type Retained =
-    core::Retained<{ DEFAULT_MAX_TEXT }, JointRows, KeySpans, TextRows, AudioRows, VideoRows>;
+type PreparedDenoiser = core::PreparedDenoiser<
+    { DEFAULT_MAX_TEXT },
+    JointRows,
+    KeySpans,
+    TextRows,
+    AudioRows,
+    VideoRows,
+>;
 
 /// All host contracts are checked before preparation can upload even the prompt. The core
 /// checks FP32 rotary phases with the checkpoint's theta before its first transfer as well.

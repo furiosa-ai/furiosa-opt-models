@@ -295,48 +295,6 @@ impl Pipeline {
     }
 }
 
-pub(super) fn canonical_h3(output: minimax_h3::GenerationOutput) -> GenerationOutput {
-    let shape = if output.trajectory.is_empty() {
-        None
-    } else {
-        let [b, c, t, h, w] = minimax_h3::State::VIDEO_NOISE_SHAPE;
-        Some([output.trajectory.len(), b, c, t, h, w])
-    };
-    GenerationOutput {
-        video: output.video,
-        video_shape: output.video_shape,
-        audio: Some(AudioOutput {
-            samples: output.audio,
-            shape: output.audio_shape,
-            sample_rate: output.audio_sample_rate,
-        }),
-        fps: Some(output.fps),
-        trajectory: shape.map(|shape| Trajectory {
-            latents: output.trajectory,
-            shape,
-            timesteps: output.trajectory_timesteps,
-        }),
-    }
-}
-
-pub(super) fn canonical_wan(output: wan::GenerationOutput) -> GenerationOutput {
-    let [frames, height, width, channels] = output.shape;
-    let plane = frames * height * width;
-    let mut video = vec![0.0; output.video.len()];
-    for (pixel, row) in output.video.chunks_exact(channels).enumerate() {
-        for (channel, &value) in row.iter().enumerate() {
-            video[channel * plane + pixel] = (f32::from(value) + 1.0) / 2.0;
-        }
-    }
-    GenerationOutput {
-        video,
-        video_shape: [1, channels, frames, height, width],
-        audio: None,
-        fps: None,
-        trajectory: None,
-    }
-}
-
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -344,7 +302,6 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_std::prelude::bf16;
 
     #[test]
     fn request_tags_match_only_their_model_family_before_preparation() {
@@ -367,24 +324,5 @@ mod tests {
             assert!(model.accepts(&wan));
             assert!(!model.accepts(&h3));
         }
-    }
-
-    #[test]
-    fn shared_output_preserves_wan_pixel_order_and_normalizes_once() {
-        let raw = [
-            -1.0, 0.0, 1.0, 0.5, -0.5, 0.25, -0.25, 0.75, -0.75, 0.125, -0.125, 0.0,
-        ];
-        let output = canonical_wan(wan::GenerationOutput {
-            video: raw.into_iter().map(bf16::from_f32).collect(),
-            shape: [2, 1, 2, 3],
-        });
-        assert_eq!(output.video_shape, [1, 3, 2, 1, 2]);
-        assert_eq!(
-            output.video,
-            [
-                0.0, 0.75, 0.375, 0.5625, 0.5, 0.25, 0.875, 0.4375, 1.0, 0.625, 0.125, 0.5
-            ]
-        );
-        assert!(output.audio.is_none() && output.fps.is_none());
     }
 }

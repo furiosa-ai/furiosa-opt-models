@@ -5,8 +5,134 @@ use crate::Error;
 use crate::tensor::HostTensor;
 use furiosa_opt_engine::diffusion as engine;
 use furiosa_opt_models::tensor::memory::Dtype;
-use pyo3::exceptions::PyValueError;
-use std::io;
+use numpy::{IntoPyArray, PyReadonlyArray2, PyUntypedArrayMethods};
+use pyo3::{exceptions::PyValueError, prelude::*};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use std::{
+    io,
+    sync::{Mutex, PoisonError},
+};
+
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.diffusion")]
+pub(super) struct H3StepInput {
+    pub(super) input: Mutex<Option<engine::H3StepInput>>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl H3StepInput {
+    #[new]
+    fn new(
+        video_rows: &HostTensor,
+        audio_rows: &HostTensor,
+        times: (f32, f32),
+    ) -> Result<Self, Error> {
+        if !times.0.is_finite() || !times.1.is_finite() {
+            return Err(PyValueError::new_err("H3 step times must be finite FP32 values").into());
+        }
+        let rows = host_rows(video_rows, audio_rows)?;
+        Ok(Self {
+            input: Mutex::new(Some(engine::H3StepInput {
+                video_rows: rows.video_rows,
+                audio_rows: rows.audio_rows,
+                times: [times.0, times.1],
+            })),
+        })
+    }
+}
+
+#[gen_stub_pyclass]
+#[pyclass(frozen, get_all, module = "engine.diffusion")]
+pub(super) struct H3Prediction {
+    pub(super) video_velocity: Py<PyAny>,
+    pub(super) audio_velocity: Py<PyAny>,
+}
+
+#[gen_stub_pyclass]
+#[pyclass(frozen, get_all, module = "engine.diffusion")]
+pub(super) struct H3Latents {
+    video_rows: Py<PyAny>,
+    audio_rows: Py<PyAny>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl H3Latents {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        video_rows: &HostTensor,
+        audio_rows: &HostTensor,
+    ) -> Result<Self, Error> {
+        Self::from_engine(py, host_rows(video_rows, audio_rows)?)
+    }
+}
+
+impl H3Latents {
+    pub(super) fn from_engine(py: Python<'_>, rows: engine::H3Latents) -> Result<Self, Error> {
+        let (video_rows, audio_rows) = arrays(py, rows.video_rows, rows.audio_rows)?;
+        Ok(Self {
+            video_rows,
+            audio_rows,
+        })
+    }
+    pub(super) fn input(&self, py: Python<'_>) -> Result<engine::H3Latents, Error> {
+        let video = self
+            .video_rows
+            .bind(py)
+            .extract::<PyReadonlyArray2<'_, f32>>()
+            .map_err(PyErr::from)?;
+        let audio = self
+            .audio_rows
+            .bind(py)
+            .extract::<PyReadonlyArray2<'_, f32>>()
+            .map_err(PyErr::from)?;
+        let shapes = row_shapes();
+        if video.shape() != shapes.0 || audio.shape() != shapes.1 {
+            return Err(PyValueError::new_err("H3 final latents have invalid row shapes").into());
+        }
+        Ok(engine::H3Latents {
+            video_rows: video.as_slice()?.to_vec(),
+            audio_rows: audio.as_slice()?.to_vec(),
+        })
+    }
+}
+
+pub(super) fn row_shapes() -> ([usize; 2], [usize; 2]) {
+    engine::H3Profile::default().row_shapes
+}
+fn host_rows(video: &HostTensor, audio: &HostTensor) -> Result<engine::H3Latents, Error> {
+    let shapes = row_shapes();
+    if tensor_shape::<2>(video, Dtype::F32, "video_rows")? != shapes.0
+        || tensor_shape::<2>(audio, Dtype::F32, "audio_rows")? != shapes.1
+    {
+        return Err(
+            PyValueError::new_err("H3 requires complete FP32 video/audio row shapes").into(),
+        );
+    }
+    Ok(engine::H3Latents {
+        video_rows: floats(video)?,
+        audio_rows: floats(audio)?,
+    })
+}
+pub(super) fn arrays(
+    py: Python<'_>,
+    video: Vec<f32>,
+    audio: Vec<f32>,
+) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+    let shapes = row_shapes();
+    Ok((
+        video
+            .into_pyarray(py)
+            .call_method1("reshape", (shapes.0,))?
+            .unbind(),
+        audio
+            .into_pyarray(py)
+            .call_method1("reshape", (shapes.1,))?
+            .unbind(),
+    ))
+}
 
 pub(in crate::model::diffusion) fn input(
     video_noise: &HostTensor,

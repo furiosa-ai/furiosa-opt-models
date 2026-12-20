@@ -1,8 +1,6 @@
 //! One accepted request: common ownership/control with private model numerical state.
 
-use super::{
-    GenerationOutput, H3Latents, H3Prediction, H3StepInput, execution, minimax_h3, runtime, wan,
-};
+use super::{GenerationOutput, H3Latents, H3Prediction, H3StepInput, execution, minimax_h3, wan};
 use crate::residency::RequestLease;
 use execution::{Control, Progress, Request};
 use std::io;
@@ -158,11 +156,11 @@ impl Session {
 
     async fn decode_inner(&mut self, latents: Option<H3Latents>) -> io::Result<GenerationOutput> {
         Ok(match (self.state.take().ok_or_else(closed)?, latents) {
-            (State::H3(request), None) => runtime::canonical_h3(request.decode().await?),
+            (State::H3(request), None) => minimax_h3::canonical(request.decode().await?),
             (State::H3External(request), Some(latents)) => {
-                runtime::canonical_h3(request.decode(latents).await?)
+                minimax_h3::canonical(request.decode(latents).await?)
             }
-            (State::Wan(request), None) => runtime::canonical_wan(Request::decode(request).await?),
+            (State::Wan(request), None) => wan::canonical(Request::decode(request).await?),
             _ => {
                 return Err(invalid(
                     "final latent input does not match the session mode",

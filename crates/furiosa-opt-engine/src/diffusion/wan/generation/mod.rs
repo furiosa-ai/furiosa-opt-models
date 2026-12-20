@@ -244,3 +244,46 @@ impl<const F: usize> RequestLifecycle for Request<F> {
         })
     }
 }
+
+pub(in crate::diffusion) fn canonical(
+    output: GenerationOutput,
+) -> crate::diffusion::GenerationOutput {
+    let [frames, height, width, channels] = output.shape;
+    let plane = frames * height * width;
+    let mut video = vec![0.0; output.video.len()];
+    for (pixel, row) in output.video.chunks_exact(channels).enumerate() {
+        for (channel, &value) in row.iter().enumerate() {
+            video[channel * plane + pixel] = (f32::from(value) + 1.0) / 2.0;
+        }
+    }
+    crate::diffusion::GenerationOutput {
+        video,
+        video_shape: [1, channels, frames, height, width],
+        audio: None,
+        fps: None,
+        trajectory: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_output_preserves_wan_pixel_order_and_normalizes_once() {
+        let raw = [
+            -1.0, 0.0, 1.0, 0.5, -0.5, 0.25, -0.25, 0.75, -0.75, 0.125, -0.125, 0.0,
+        ];
+        let output = canonical(GenerationOutput {
+            video: raw.into_iter().map(bf16::from_f32).collect(),
+            shape: [2, 1, 2, 3],
+        });
+        assert_eq!(output.video_shape, [1, 3, 2, 1, 2]);
+        assert_eq!(
+            output.video,
+            [
+                0.0, 0.75, 0.375, 0.5625, 0.5, 0.25, 0.875, 0.4375, 1.0, 0.625, 0.125, 0.5
+            ]
+        );
+        assert!(output.audio.is_none() && output.fps.is_none());
+    }
+}

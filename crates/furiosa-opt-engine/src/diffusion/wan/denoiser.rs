@@ -112,7 +112,7 @@ impl<R: AxisName> Denoiser<R> {
         let phase = self
             .phase
             .as_ref()
-            .expect("a prepared denoising step has an expert");
+            .ok_or_else(|| io::Error::other("Wan denoising step has no prepared expert"))?;
         let (stages, _) = phase.weights.parts();
         let patches = device
             .launch(forward_four, (&stages.patch, (), &mut (), latent))

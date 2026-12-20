@@ -20,12 +20,12 @@ pub(super) struct Computation {
 }
 
 impl Computation {
-    pub(super) fn reset_cache(&mut self) {
-        // Preparation and every completed prediction retain this lease; failed work retires the session.
+    pub(super) fn reset_cache(&mut self) -> io::Result<()> {
         self.state
             .as_mut()
-            .expect("active H3 computation retains its admitted workspace")
+            .ok_or_else(|| invalid("H3 request no longer owns its state"))?
             .reset_cache();
+        Ok(())
     }
 
     pub(super) async fn prepare(owner: Arc<State>, text: TextInput) -> io::Result<Self> {
@@ -40,10 +40,9 @@ impl Computation {
         state.reset_generation();
         let prompt = match text {
             TextInput::Tokens(tokens) => {
-                let (prepared, lease) = owner.core.prepare_text(&tokens).await?;
+                let prepared = owner.core.prepare_text(&tokens)?;
                 let encoded = owner.core.encode(prepared).await?;
                 let prompt = owner.core.download_encoded(encoded.finish().await?)?;
-                drop(lease);
                 prompt
             }
             TextInput::Encoded { hidden_states, .. } => hidden_states,
@@ -118,7 +117,7 @@ impl Computation {
         let inputs = self.owner.core.inputs();
         let video = denormalize_video(video_rows, inputs.video().statistics());
         let audio = denormalize_audio(audio_rows, inputs.audio().statistics());
-        let (prepared, lease) = self
+        let prepared = self
             .owner
             .core
             .prepare_audio(audio::Latents::new(&[2, 32, 207], &audio)?)
@@ -130,8 +129,7 @@ impl Computation {
             .await?
             .to_host(self.owner.device())
             .await?;
-        drop(lease);
-        let (prepared, lease) = self
+        let prepared = self
             .owner
             .core
             .prepare_video(video::Input::new(
@@ -143,9 +141,8 @@ impl Computation {
             .await?;
         let stream = self.owner.core.decode_video(prepared).await?;
         let mut pixels = self.owner.core.finish_video(stream).await?;
-        drop(lease);
         normalize_pixels(&mut pixels);
-        self.reset_cache();
+        self.reset_cache()?;
         Ok(GenerationOutput {
             video: pixels,
             video_shape: OUTPUT_SHAPE,

@@ -194,7 +194,7 @@ impl GenerationRequest {
                 ] {
                     renoise(values, noise, sigma);
                 }
-                self.computation.reset_cache();
+                self.computation.reset_cache()?;
                 self.accumulated = 0.0;
             }
         }
@@ -332,6 +332,32 @@ impl External {
         self.computation
             .decode(&input.video_rows, &input.audio_rows)
             .await
+    }
+}
+
+pub(in crate::diffusion) fn canonical(
+    output: GenerationOutput,
+) -> crate::diffusion::GenerationOutput {
+    let shape = if output.trajectory.is_empty() {
+        None
+    } else {
+        let [b, c, t, h, w] = State::VIDEO_NOISE_SHAPE;
+        Some([output.trajectory.len(), b, c, t, h, w])
+    };
+    crate::diffusion::GenerationOutput {
+        video: output.video,
+        video_shape: output.video_shape,
+        audio: Some(crate::diffusion::AudioOutput {
+            samples: output.audio,
+            shape: output.audio_shape,
+            sample_rate: output.audio_sample_rate,
+        }),
+        fps: Some(output.fps),
+        trajectory: shape.map(|shape| crate::diffusion::Trajectory {
+            latents: output.trajectory,
+            shape,
+            timesteps: output.trajectory_timesteps,
+        }),
     }
 }
 

@@ -1,4 +1,4 @@
-"""Compare adapter noise with the pre-refactor native H3 input contract."""
+"""Native H3 request/noise/output and step-protocol contracts, without a checkpoint."""
 
 import pytest
 import torch

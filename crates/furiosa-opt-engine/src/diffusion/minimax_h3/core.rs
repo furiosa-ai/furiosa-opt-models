@@ -23,7 +23,6 @@ pub(super) struct Core<const N: usize, R, K, T: AxisName, A, V> {
     denoiser: denoiser::Denoiser<R, K, T, A, V>,
     video: video::Decoder,
     audio: audio::Decoder,
-    active: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl<
@@ -100,7 +99,7 @@ impl<
             ..limits
         };
         // This real allocation set subtracts the memo's cost while the encoder chooses its
-        // prefix. It is retired before returning; later framework calls retain the real memo.
+        // prefix. It is retired before returning; later model calls retain the real memo.
         let encoder = Arc::new(text::Encoder::from_prepared(text, device.clone(), limits).await?);
         drop(reserved);
         Ok(Arc::new(Self {
@@ -112,7 +111,6 @@ impl<
             denoiser,
             video,
             audio,
-            active: Arc::new(tokio::sync::Mutex::new(())),
         }))
     }
 
@@ -124,13 +122,9 @@ impl<
         &self.device
     }
 
-    /// Claim admission before the checked prompt metadata upload.
-    pub(super) async fn prepare_text(
-        &self,
-        tokens: &[i32],
-    ) -> io::Result<(text::Prepared, tokio::sync::OwnedMutexGuard<()>)> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
-        Ok((self.encoder.prepare(tokens)?, lease))
+    /// Prepare prompt metadata within the enclosing Session request lease.
+    pub(super) fn prepare_text(&self, tokens: &[i32]) -> io::Result<text::Prepared> {
+        self.encoder.prepare(tokens)
     }
 
     pub(super) async fn encode(&self, prepared: text::Prepared) -> io::Result<text::Output> {
@@ -157,7 +151,7 @@ impl<
             .collect())
     }
 
-    /// The framework boundary supplies one checked plan and contiguous BF16 prompt rows.
+    /// The model request supplies one checked plan and contiguous BF16 prompt rows.
     /// Preserve that boundary without running the encoder again. One replicated upload supplies
     /// row views to the same conditioner used by token-ID preparation.
     pub(super) async fn prepare_encoded(
@@ -165,8 +159,7 @@ impl<
         plan: Plan,
         positions: &[[f64; 3]],
         encoded: &[bf16],
-    ) -> io::Result<Request<N, R, K, T, A, V>> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
+    ) -> io::Result<PreparedDenoiser<N, R, K, T, A, V>> {
         let prepared = request::Prepared::<R, K, T, A, V>::new(
             &self.envelope,
             plan,
@@ -186,15 +179,14 @@ impl<
                 })
                 .collect::<io::Result<Vec<_>>>()
         })?;
-        self.finish_preparation(lease, prepared, encoded).await
+        self.finish_preparation(prepared, encoded).await
     }
 
     async fn finish_preparation(
         self: &Arc<Self>,
-        lease: tokio::sync::OwnedMutexGuard<()>,
         prepared: request::Prepared<R, K, T, A, V>,
         encoded: Vec<HbmBuffer>,
-    ) -> io::Result<Request<N, R, K, T, A, V>> {
+    ) -> io::Result<PreparedDenoiser<N, R, K, T, A, V>> {
         let plan = prepared.plan();
         // Encoder caches and streamed copies have retired. Only its completed output rows
         // coexist with conditioning metadata; joint transports never burden the encoder probe.
@@ -203,20 +195,15 @@ impl<
             .with_device(|device| block_on(request::Request::upload(prepared, device)))?;
         let text = self.conditioner.prepare(plan, encoded).await?;
         let state = Arc::new(denoiser::State::new(request, text)?);
-        Ok(Request {
+        Ok(PreparedDenoiser {
             owner: Arc::clone(self),
             state,
-            _lease: lease,
         })
     }
 
-    /// Standalone component preparation holds the same admission through explicit conversion.
-    pub(super) async fn prepare_video(
-        &self,
-        input: video::Input,
-    ) -> io::Result<(video::Prepared, tokio::sync::OwnedMutexGuard<()>)> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
-        Ok((self.video.prepare(input).await?, lease))
+    /// Prepare media while the Session retains admission through completed host conversion.
+    pub(super) async fn prepare_video(&self, input: video::Input) -> io::Result<video::Prepared> {
+        self.video.prepare(input).await
     }
 
     pub(super) async fn decode_video(&self, input: video::Prepared) -> io::Result<video::Decoding> {
@@ -230,9 +217,8 @@ impl<
     pub(super) async fn prepare_audio(
         &self,
         input: audio::Latents<'_>,
-    ) -> io::Result<(audio::Prepared, tokio::sync::OwnedMutexGuard<()>)> {
-        let lease = Arc::clone(&self.active).lock_owned().await;
-        Ok((self.audio.prepare(input).await?, lease))
+    ) -> io::Result<audio::Prepared> {
+        self.audio.prepare(input).await
     }
 
     pub(super) async fn decode_audio(&self, input: audio::Prepared) -> io::Result<audio::Output> {
@@ -240,38 +226,20 @@ impl<
     }
 }
 
-/// One request's text and immutable transport, with exclusive pipeline admission. Taking `&mut`
-/// for a step prevents concurrent solver steps from using the same request through this API.
-pub(super) struct Request<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
-    owner: Arc<Core<N, R, K, T, A, V>>,
-    state: Arc<denoiser::State<R, K, T, A, V>>,
-    _lease: tokio::sync::OwnedMutexGuard<()>,
-}
-
-/// Completed preparation retained by the framework's prompt/position memo between calls.
-/// It keeps the whole pipeline alive, but holds no admission while another component runs.
-/// The serving adapter retains only its current memo and retires it before preparing another.
-pub(super) struct Retained<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
+/// Immutable prepared denoiser state retained by the model memo and every in-flight call.
+/// Session owns admission; these Arc handles retain weights and transports through completion.
+pub(super) struct PreparedDenoiser<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
     owner: Arc<Core<N, R, K, T, A, V>>,
     state: Arc<denoiser::State<R, K, T, A, V>>,
 }
 
-impl<
-    const N: usize,
-    R: AxisName + Send + Sync,
-    K: AxisName + Send + Sync,
-    T: AxisName + Send + Sync,
-    A: AxisName + Send + Sync,
-    V: AxisName + Send + Sync,
-> Retained<N, R, K, T, A, V>
+impl<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> Clone
+    for PreparedDenoiser<N, R, K, T, A, V>
 {
-    /// Reacquire exclusive admission for this same owner's already completed preparation.
-    pub(super) async fn resume(&self) -> Request<N, R, K, T, A, V> {
-        let lease = Arc::clone(&self.owner.active).lock_owned().await;
-        Request {
+    fn clone(&self) -> Self {
+        Self {
             owner: Arc::clone(&self.owner),
             state: Arc::clone(&self.state),
-            _lease: lease,
         }
     }
 }
@@ -283,20 +251,8 @@ impl<
     T: AxisName + Send + Sync,
     A: AxisName + Send + Sync,
     V: AxisName + Send + Sync,
-> Request<N, R, K, T, A, V>
+> PreparedDenoiser<N, R, K, T, A, V>
 {
-    /// Keep completed preparation across framework calls without blocking sibling components.
-    /// Preparation has completed before this conversion; pending step results retain the request.
-    pub(super) fn retain(self) -> Retained<N, R, K, T, A, V> {
-        let Self {
-            owner,
-            state,
-            _lease,
-        } = self;
-        drop(_lease);
-        Retained { owner, state }
-    }
-
     pub(super) async fn forward(
         &mut self,
         times: denoiser::Times,
