@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 use super::live::{Projection, Slab};
 use super::{
     B, Blocked, Bs, Cluster, Hr, InDm, Ks, Lines, Np, Offset, Parts, Passes, Register, Result,
-    Rounding, RowBlock, Rows, Sink, Source,
+    Rounding, RowBlock, RowPlan, Rows, Sink, Source,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use furiosa_opt_std::prelude::*;
@@ -268,13 +268,13 @@ where
 
 /// A result a trips stores once its first contraction is issued: nothing, or the last result of
 /// the trips before it and its block of the rows, so the tensor unit runs on from one to the next.
-pub(super) trait Pending<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> {
+pub(super) trait Pending<D: Scalar, I: AxisName, O: AxisName, R: RowPlan, Chips: M, E: M> {
     fn store<Store>(self, device: &mut Device, store: &mut Store)
     where
         Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, E>, usize);
 }
 
-impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
+impl<D: Scalar, I: AxisName, O: AxisName, R: RowPlan, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
     for ()
 {
     fn store<Store>(self, _: &mut Device, _: &mut Store)
@@ -284,7 +284,7 @@ impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D
     }
 }
 
-impl<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
+impl<D: Scalar, I: AxisName, O: AxisName, R: RowPlan, Chips: M, E: M> Pending<D, I, O, R, Chips, E>
     for (Result<D, I, O, R, Chips, E>, usize)
 {
     fn store<Store>(self, device: &mut Device, store: &mut Store)
@@ -317,7 +317,7 @@ where
     Blocks: M,
     I: AxisName,
     O: AxisName,
-    R: AxisName,
+    R: RowPlan,
     Chips: M,
     D: Scalar,
     LE: M,

@@ -12,6 +12,7 @@ use crate::ops::linear::{Affine, rows::grouped::Output};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::rotary::{Rotation, row_norm};
 use crate::specialize::attention::{Flash, Strategy};
+use crate::specialize::normalization::RowNorm;
 use crate::tensor::axis::Single;
 use crate::tensor::form::{
     Weight,
@@ -173,6 +174,21 @@ pub struct Video<R: AxisName> {
     pub(super) pack: PackInputs<Joined<R>, Spans<R>, Chips, 1, { flash::MULTI_SPAN_MIN_KEYS }>,
 }
 
+impl<R: AxisName> Video<R> {
+    /// Whole Flash spans per chip allow blockwise transfers on both sides of attention.
+    const WHOLE_SPANS: bool = R::SIZE.is_multiple_of(flash::Span::SIZE);
+
+    /// Apply the reordered Q or K gain and rotate the heads at their video positions.
+    fn rotate<const TILING: RowNorm>(
+        &self,
+        device: &mut Device,
+        norm: &Norm<true, Gain>,
+        input: &Rows<R>,
+    ) -> Rows<R> {
+        row_norm::forward::<TILING, _, _, _, _, _>(device, &norm.0, input, &self.rotation)
+    }
+}
+
 /// The contiguous range of cross-attention key rows projected before a step.
 pub type PromptPack = PackInputs<Joined<PromptRows>, Single, Chips, 1>;
 
@@ -199,27 +215,31 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Video<R>, &mut ()> for VideoWeights {
         input: &Rows<R>,
     ) -> Self::Output {
         let query = Op::forward(&self.query, device, input);
-        let (query, key, value) = if const { R::SIZE.is_multiple_of(flash::Span::SIZE) } {
-            let query = row_norm::forward(device, &self.query_norm.0, &query, &video.rotation);
+        let plan = video.pack.read();
+        let (query, mut key, value) = if const { Video::<R>::WHOLE_SPANS } {
+            const TILING: RowNorm = RowNorm::Wide;
+            let query = video.rotate::<TILING>(device, &self.query_norm, &query);
             let mut joined = HbmTensor::new();
             let key = self.key.project_with(device, input, |device, block| {
                 send_queries(device, &query, &mut joined, block);
             });
-            let key = row_norm::forward(device, &self.key_norm.0, &key, &video.rotation);
+            let key = video.rotate::<TILING>(device, &self.key_norm, &key);
             let mut landed = HbmTensor::new();
             let value = self.value.project_with(device, input, |device, block| {
                 send_keys(device, &key, &mut landed, block);
             });
-            let keys = video.pack.read().key_count();
-            clear_padding::<R>(device, &mut landed, keys);
-            (joined, landed, packed_head_shards(device, &value, keys))
+            (
+                joined,
+                landed,
+                packed_head_shards(device, &value, plan.key_count()),
+            )
         } else {
+            const TILING: RowNorm = RowNorm::Standard;
             let key = Op::forward(&self.key, device, input);
-            let query = row_norm::forward(device, &self.query_norm.0, &query, &video.rotation);
-            let key = row_norm::forward(device, &self.key_norm.0, &key, &video.rotation);
+            let query = video.rotate::<TILING>(device, &self.query_norm, &query);
+            let key = video.rotate::<TILING>(device, &self.key_norm, &key);
             let query = query_heads(device, &query);
             let value = Op::forward(&self.value, device, input);
-            let plan = video.pack.read();
             let work = plan.source_work();
             let pack = PackKeys::<Spans<R>>::default();
             let key = head_shards(device, &key);
@@ -228,6 +248,7 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Video<R>, &mut ()> for VideoWeights {
             let value = Op::forward(&pack, device, (work.with(&value), &plan));
             (query, key, value)
         };
+        pad_tail::<true, _, _, _>(device, &mut key, plan.key_count());
         let attention = Attention::<
             PhantomData<LocalHeads>,
             F32<{ SCALE.to_bits() as usize }>,
@@ -291,8 +312,10 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Prompt, &mut ()> for Weights<false> {
         let query: flash::Queries<R, PromptPairs, Chips> = unsafe { query.reshape() };
         let (key, value) = prompt;
         // All projected positions participate, including the projections of zero-padded UMT5 rows.
-        const { assert!(Joined::<PromptRows>::SIZE == flash::span::KEY_ROWS) };
-        let attended = flash::span::attend(device, &query, key, value, SCALE);
+        const KEYS: usize = Joined::<PromptRows>::SIZE;
+        let attended = flash::span::attend::<KEYS, { flash::span::keys_per_slice(KEYS) }, _, _, _>(
+            device, &query, key, value, SCALE,
+        );
         // SAFETY: attention preserves each row's pair and feature order.
         let rows: Rows<R> = unsafe { attended.reshape() };
         // The normalization consumed the projected query. Reuse its storage for the output.
@@ -300,7 +323,7 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Prompt, &mut ()> for Weights<false> {
         let mut result = unsafe { raw_query.reshape() };
         self.output
             .0
-            .project::<R>(device, &rows, &mut Output(&mut result));
+            .project(device, &rows, &mut Output(&mut result));
         // SAFETY: restore the original row and feature axes.
         unsafe { result.reshape() }
     }
@@ -312,7 +335,7 @@ impl<const ROTATED: bool, Kv> Weights<ROTATED, Kv> {
         device: &mut Device,
         attended: &flash::Queries<Joined<R>, Pairs, Chips>,
     ) -> Rows<R> {
-        if const { R::SIZE.is_multiple_of(flash::Span::SIZE) } {
+        if const { Video::<R>::WHOLE_SPANS } {
             let output = self
                 .output
                 .0
@@ -417,7 +440,7 @@ fn send_keys<R: AxisName>(
     block: usize,
 ) {
     use flash::Duo;
-    const { assert!(R::SIZE.is_multiple_of(flash::Span::SIZE)) };
+    const { assert!(Video::<R>::WHOLE_SPANS) };
     // SAFETY: each source owns whole spans. Within a head the full stride
     // between sources is R rows, including blocks written by other transfers.
     let source = unsafe {
@@ -469,7 +492,7 @@ fn packed_head_shards<R: AxisName>(
     keys: usize,
 ) -> KeyValues<Spans<R>> {
     use flash::{Duo, Span};
-    const { assert!(R::SIZE.is_multiple_of(Span::SIZE)) };
+    const { assert!(Video::<R>::WHOLE_SPANS) };
     // SAFETY: each chip owns whole spans, and consecutive groups of heads are
     // moved to their destination chip without changing their feature order.
     let rows = unsafe {
@@ -480,30 +503,144 @@ fn packed_head_shards<R: AxisName>(
     rows.to_hbm_view(&mut device.tdma, packed.view_mut());
     // SAFETY: the source chips' spans are consecutive, in global row order.
     let mut packed: KeyValues<Spans<R>> = unsafe { packed.reshape() };
-    clear_padding::<R>(device, &mut packed, keys);
+    pad_tail::<false, _, _, _>(device, &mut packed, keys);
     packed
 }
 
-fn clear_padding<R: AxisName>(device: &mut Device, packed: &mut KeyValues<Spans<R>>, keys: usize) {
-    use flash::Duo;
-    // Flash computes the maximum before masking. Clear the inactive rows even
-    // though no live query can attend to them. Each head row is one 256-byte write.
-    type All<R> = Symbol<Joined<R>>;
-    let mut zero = DmTensor::<bf16, Chips, m![Duo], m![Pairs # 256], m![Head]>::new();
-    zero.view_mut()
-        .memset(const { bf16::from_f32(0.) }, &mut device.sub);
-    for offset in 0..Joined::<R>::SIZE - keys {
-        // SAFETY: the packed span and row axes cover exactly the joined row axis.
-        let rows = unsafe {
-            packed
-                .view_mut()
-                .reshape::<Chips, m![Pairs, Duo, { All<R> }, Head]>()
-        };
-        zero.view().to_hbm_view(
-            &mut device.tdma,
-            rows.tile::<m![{ All<R> }], 1, m![Pairs, Duo, { All<R> } = 1 #{!} ({ All<R> }), Head]>(
-                keys + offset,
-            ),
-        );
+/// Flash takes the maximum before it masks out absent values and their mass.
+/// Repeat a visible key from the same head so padding cannot raise the maximum
+/// and underflow all live weights. Values in the same suffix stay zero.
+fn pad_tail<const KEY: bool, S: AxisName, P: AxisName, C: M>(
+    device: &mut Device,
+    packed: &mut flash::Tokens<S, P, C>,
+    keys: usize,
+) {
+    use flash::{Duo, Head, Span};
+    type HeadRow<P, C> = DmTensor<bf16, C, m![Duo], m![P # 256], m![Head]>;
+
+    let last = (keys - 1) / Span::SIZE;
+    let live = keys - last * Span::SIZE;
+    let row: HeadRow<P, C> = if KEY {
+        packed
+            .view()
+            .tile::<m![S], 1, m![P, Duo, S = 1 # S, Span, Head]>(last)
+            .tile::<m![Span], 1, m![P, Duo, S = 1 # S, Span = 1 # Span, Head]>(0)
+            .to_dm(&mut device.tdma)
+    } else {
+        let mut zero = DmTensor::new();
+        zero.view_mut()
+            .memset(const { bf16::from_f32(0.) }, &mut device.sub);
+        zero
+    };
+    // Flash reads either the first half of the last span or the entire span.
+    let half = Span::SIZE / 2;
+    let padding = (half - keys % half) % half;
+    // Align the remaining suffix so one transfer fills eight consecutive keys.
+    let single = padding % 8;
+    for offset in 0..single {
+        let target = packed
+            .view_mut()
+            .tile::<m![S], 1, m![P, Duo, S = 1 #{!} S, Span, Head]>(last)
+            .tile::<m![Span], 1, m![P, Duo, S = 1 #{!} S, Span = 1 #{!} Span, Head]>(live + offset);
+        row.view().to_hbm_view(&mut device.tdma, target);
+    }
+    for block in 0..padding / 8 {
+        let target = packed
+            .view_mut()
+            .tile::<m![S], 1, m![P, Duo, S = 1 #{!} S, Span, Head]>(last)
+            .tile::<m![Span], 8, m![P, Duo, S = 1 #{!} S, Span = 8 #{!} Span, Head]>(
+                live + single + block * 8,
+            );
+        row.view().to_hbm_view(&mut device.tdma, target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::axis::Rows;
+    use crate::tests::DEVICE;
+    use flash::{Duo, Head, KeyCount, Queries, Rows as QueryRows, Span, Tokens, Visible};
+    use furiosa_opt_std::runtime::launch;
+
+    type Three = Rows<3>;
+    type Query = Queries<QueryRows, Single>;
+    type Packed = Tokens<Three, Single>;
+
+    #[device(chip = 1)]
+    fn attend(
+        device: &mut Device,
+        query: &Query,
+        key: &mut Packed,
+        value: &Packed,
+        visible: &Visible<Three>,
+        count: &KeyCount<Three>,
+    ) -> Query {
+        let keys = count.as_value().extent::<m![Three, Span]>();
+        pad_tail::<true, _, _, _>(device, key, keys);
+        Attention::<
+            PhantomData<Duo>,
+            F32<{ SCALE.to_bits() as usize }>,
+            { Strategy::Items },
+            { Flash::SinglePass },
+        >::default()
+        .forward(device, (query, &*key, value, (visible, count)))
+    }
+
+    /// All visible values are one. A zero key would score zero against a
+    /// live score of about -362, underflowing every visible softmax weight.
+    #[tokio::test(flavor = "current_thread")]
+    async fn invisible_keys_cannot_raise_the_softmax_maximum() {
+        type Q = m![QueryRows, Single, Duo, Head];
+        type Kv = m![Single, Duo, Three, Span, Head];
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(attend.topology());
+        let capacity = Three::SIZE * Span::SIZE;
+        // Opposite signs ensure each head must use its own key.
+        let query: Query = HostTensor::<bf16, Q>::from_vec((0..Q::SIZE).map(|i| {
+            bf16::from_f32(if (i / Head::SIZE).is_multiple_of(2) {
+                8.
+            } else {
+                -8.
+            })
+        }))
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        // A half-span ending, a full-span ending, and a partial transfer.
+        for live in [4680, capacity - 8, capacity - 1] {
+            let seen = |i: usize| (i / Head::SIZE) % capacity < live;
+            let mut key: Packed = HostTensor::<bf16, Kv>::from_vec((0..Kv::SIZE).map(|i| {
+                let k = if i < capacity * Head::SIZE { -4. } else { 4. };
+                bf16::from_f32(if seen(i) { k } else { 0. })
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let value: Packed = HostTensor::<bf16, Kv>::from_vec(
+                (0..Kv::SIZE).map(|i| bf16::from_f32(u8::from(seen(i)) as f32)),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let visible = HostTensor::<bf16, m![Three, Span]>::from_vec(
+                (0..capacity).map(|i| bf16::from_f32(u8::from(i < live) as f32)),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let count = KeyCount::upload(&mut device, live).await.unwrap();
+            let output = launch(
+                attend,
+                (&mut device, &query, &mut key, &value, &visible, &count),
+            )
+            .await
+            .unwrap()
+            .to_host::<Q>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+            assert!(output.iter().all(|x| x.to_f32() == 1.), "{live} keys");
+        }
     }
 }

@@ -1,7 +1,7 @@
 use super::super::attention::{PromptRows, Rows};
 use super::super::modulation::{FeaturePart, Table};
 use super::super::residual::{ShiftScale, Shifts};
-use super::super::sampling::Steps;
+use super::super::sampling::{Steps, TRAINING_COUNT};
 use super::super::{Chips, FREQUENCY, Hidden, TEXT};
 use super::Bf16Projection;
 use crate::load::{Context, Load, LoadError, Named};
@@ -179,7 +179,7 @@ impl Op<&StepInput> for Conditioning {
     type Output = Schedule;
 
     fn forward(&self, device: &mut Device, timestep: &StepInput) -> Self::Output {
-        // Wan passes raw training timesteps up to 1000, so reduce the angles before sin/cos.
+        // Wan passes raw training timesteps, so reduce the angles before sin/cos.
         let features = Op::forward(&timestep.0, device, ());
         let embedding = self
             .time_embedder
@@ -225,7 +225,7 @@ impl Timestep {
 
 /// Compute the full schedule at once. The network uses raw training timesteps.
 pub async fn step_input(device: &mut Device, timesteps: &[f32]) -> io::Result<StepInput> {
-    split::timestep::Timesteps::upload(device, timesteps)
+    split::timestep::Timesteps::upload(device, timesteps, TRAINING_COUNT)
         .await
         .map(StepInput)
 }

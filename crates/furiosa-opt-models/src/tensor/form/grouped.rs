@@ -4,12 +4,11 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use crate::load::{Checkpoint, Context, Load, LoadError};
+use crate::specialize::contraction::{OUTPUT_BLOCK, PACKED_ROWS, RowConfig};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
-
-const OUTPUT_BLOCK: usize = 32;
 
 /// Coefficients grouped as 32 outputs by one K group of the 256-row tile.
 pub type Layout<In, Out> = m![
@@ -25,8 +24,7 @@ pub struct Chunk<In, Out>(PhantomData<(In, Out)>);
 
 impl<In: AxisName, Out: AxisName> AxisName for Chunk<In, Out> {
     const NAME: Ident = Ident::new("RowChunk");
-    const SIZE: usize =
-        In::SIZE / crate::specialize::contraction::RowConfig::new(In::SIZE, Out::SIZE, 256).parts;
+    const SIZE: usize = In::SIZE / RowConfig::new(In::SIZE, Out::SIZE, PACKED_ROWS).parts;
 }
 
 /// BF16 coefficients packed by output block and K group, held as `T`, owned or borrowed.

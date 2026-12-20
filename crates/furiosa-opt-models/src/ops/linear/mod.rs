@@ -893,6 +893,62 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// An ordinary projection with the same widths as a grouped down projection
+    /// must still write whole heads. The identity selects input columns directly.
+    #[tokio::test(flavor = "current_thread")]
+    async fn per_head_preserves_head_order_at_grouped_widths() {
+        type In = geometry::Hidden<13824>;
+        type Out = geometry::ProjectionWidth<5120>;
+        type Head = axis::SixtyFour;
+        type R = axis::Rows<1280>;
+
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let mut identity = vec![bf16::from_f32(0.); Out::SIZE * In::SIZE];
+        for col in 0..Out::SIZE {
+            identity[col * In::SIZE + col] = bf16::from_f32(1.);
+        }
+        let weight = HostTensor::<bf16, m![Out, In]>::from_vec(identity)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let bias = HostTensor::<f32, m![Out]>::zero()
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let projection =
+            linear::PerHead::<In, Out, Head>(linear::Affine::new(weight, bias), PhantomData);
+        let rows = HostTensor::<bf16, m![R, In]>::from_vec(values(
+            R::SIZE * In::SIZE,
+            0x2545_f491_4f6c_dd1d,
+        ));
+        let input = rows
+            .to_hbm::<Chip, m![R, In]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let output = launch(
+            crate::tests::forward,
+            (&mut device, &projection, (), &mut (), &input),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![Out / Head, R, Out % Head]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        let rows = rows.into_vec();
+        for (index, got) in output.chunks_exact(Head::SIZE).enumerate() {
+            let row = index % R::SIZE;
+            let head = index / R::SIZE;
+            let start = row * In::SIZE + head * Head::SIZE;
+            assert_eq!(
+                got,
+                &rows[start..start + Head::SIZE],
+                "head {head}, row {row}"
+            );
+        }
+    }
+
     #[device(chip = 1)]
     fn project_biased<In: AxisName, Out: AxisName, R: AxisName>(
         device: &mut Device,

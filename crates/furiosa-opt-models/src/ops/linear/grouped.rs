@@ -2,6 +2,7 @@
 
 use core::borrow::Borrow;
 
+use super::rows::grouped::{Destination, PackedRows};
 use super::{Affine, Linear, rows};
 use crate::Op;
 use crate::tensor::form::grouped::{Grouped, Layout};
@@ -21,7 +22,7 @@ impl<I: AxisName, O: AxisName, Chips: M> GroupedBiased<I, O, Chips> {
         send: impl FnMut(&mut Device, usize),
     ) -> HbmTensor<bf16, Chips, m![R, O]> {
         let weight = rows::grouped::Packed(self.weight.tensor());
-        rows::LiveProjection::<I, O, R, Chips, _, bf16, _>::new(&weight, &self.bias)
+        rows::LiveProjection::<I, O, PackedRows<R>, Chips, _, bf16, _>::new(&weight, &self.bias)
             .interleaved(device, input, send)
     }
 
@@ -32,21 +33,23 @@ impl<I: AxisName, O: AxisName, Chips: M> GroupedBiased<I, O, Chips> {
         receive: impl FnMut(&mut Device, usize) -> rows::grouped::ColumnBlock<I, R, H, Chips>,
     ) -> HbmTensor<bf16, Chips, m![R, O]> {
         let weight = rows::grouped::Packed(self.weight.tensor());
-        rows::LiveProjection::<I, O, R, Chips, _, bf16, _>::new(&weight, &self.bias)
+        rows::LiveProjection::<I, O, PackedRows<R>, Chips, _, bf16, _>::new(&weight, &self.bias)
             .project_blocks::<H>(device, receive)
     }
 
     /// Contract rows with grouped weights and an FP32 bias, preserving the caller's row layouts.
-    pub(crate) fn project<R: AxisName>(
+    pub(crate) fn project<T>(
         &self,
         device: &mut Device,
-        input: &impl rows::Source<I, O, R, Chips>,
-        output: &mut impl rows::Sink<bf16, I, O, R, Chips>,
-    ) {
+        input: &impl rows::Source<I, O, T::Plan, Chips>,
+        output: &mut T,
+    ) where
+        T: Destination + rows::Sink<bf16, I, O, T::Plan, Chips>,
+    {
         let weight = rows::grouped::Packed(self.weight.tensor());
         let projection =
-            rows::LiveProjection::<I, O, R, Chips, _, bf16, _>::new(&weight, &self.bias);
-        if const { rows::RowBlocks::<R>::SIZE.is_multiple_of(2) } {
+            rows::LiveProjection::<I, O, T::Plan, Chips, _, bf16, _>::new(&weight, &self.bias);
+        if const { rows::RowBlocks::<T::Plan>::SIZE.is_multiple_of(2) } {
             projection.carried(device, input, output);
         } else {
             projection.forward(device, (input, output));
@@ -65,7 +68,7 @@ impl<'x, I: AxisName, O: AxisName, R: AxisName, Chips: M> Op<&'x HbmTensor<bf16,
         input: &'x HbmTensor<bf16, Chips, m![R, I]>,
     ) -> Self::Output {
         let mut output = HbmTensor::new();
-        self.project::<R>(device, input, &mut rows::grouped::Output(&mut output));
+        self.project(device, input, &mut rows::grouped::Output(&mut output));
         output
     }
 }

@@ -37,10 +37,10 @@ impl<R: AxisName, C: M + 'static> Module<&HbmTensor<bf16, C, m![R, Hidden]>, (),
         input: &HbmTensor<bf16, C, m![R, Hidden]>,
     ) -> Self::Output {
         let mut activated = GeluChunks::new();
-        self.up.project::<R>(device, input, &mut activated);
+        self.up.project(device, input, &mut activated);
         let mut output = HbmTensor::new();
         self.down
-            .project::<R>(device, &activated, &mut Output(&mut output));
+            .project(device, &activated, &mut Output(&mut output));
         output
     }
 }

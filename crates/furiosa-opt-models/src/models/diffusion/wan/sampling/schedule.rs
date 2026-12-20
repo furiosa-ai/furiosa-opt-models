@@ -1,11 +1,10 @@
 //! Host-only scalar specialization of Diffusers' flow UniPC bh2 schedule.
 
-use super::Steps;
+use super::{Steps, TRAINING_COUNT};
 use crate::models::config::{self, Absent, Constant, Disabled, Enabled, Literal};
 use serde::Deserialize;
 use std::io;
 
-const TRAINING_COUNT: usize = 1000;
 const TRAINING_STEPS: f64 = TRAINING_COUNT as f64;
 const SNAPSHOT_SHIFT: f64 = 3.0;
 

@@ -115,17 +115,30 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
     }
 }
 
+/// A plain axis uses the ordinary row tile. A biased grouped projection also
+/// specifies the storage that must fit beside the packed coefficients.
+pub(crate) trait RowPlan: Clone + core::fmt::Debug + 'static {
+    type Axis: AxisName;
+    const ROWS: usize = Self::Axis::SIZE;
+    const STORE: Option<contraction::Store>;
+}
+
+impl<R: AxisName> RowPlan for R {
+    type Axis = R;
+    const STORE: Option<contraction::Store> = None;
+}
+
 /// Features of one K group.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunked<I, O, R>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Chunked<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> AxisName for Chunked<I, O, R> {
     const NAME: Ident = Ident::new("RowChunk");
-    const SIZE: usize = I::SIZE / Config::new(I::SIZE, O::SIZE, R::SIZE).parts;
+    const SIZE: usize = I::SIZE / config::<I, O, R>().parts;
 }
 
 /// Each slice keeps its output group's outputs over one K group; tile `at` is pass `at`.
-impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> Tiling<I, O> for Chunked<I, O, R> {
     type Cluster = Cluster<R>;
     type Slices = Slices<I, O, R>;
     type Rows = m![O % ({ Ns<I, O, R> })];
@@ -149,20 +162,20 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
 #[derive(Clone, Debug)]
 pub(crate) struct SliceOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for SliceOutputs<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> AxisName for SliceOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowSliceOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).outputs(R::SIZE);
+    const SIZE: usize = config::<I, O, R>().outputs(R::ROWS);
 }
 
 /// Outputs a pass computes.
 #[derive(Clone, Debug)]
 pub(crate) struct PassOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> AxisName for PassOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowPassOutputs");
     const SIZE: usize = {
-        let tiling = Config::new(I::SIZE, O::SIZE, R::SIZE);
-        256 / tiling.parts * tiling.outputs(R::SIZE)
+        let tiling = config::<I, O, R>();
+        256 / tiling.parts * tiling.outputs(R::ROWS)
     };
 }
 
@@ -170,34 +183,34 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PassOutputs<I, O, R> {
 #[derive(Clone, Debug)]
 pub(crate) struct KeptOutputs<I, O, R>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KeptOutputs<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> AxisName for KeptOutputs<I, O, R> {
     const NAME: Ident = Ident::new("RowKeptOutputs");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).kept;
+    const SIZE: usize = config::<I, O, R>().kept;
 }
 
 /// Weight passes.
 #[derive(Clone, Debug)]
 pub(crate) struct Passes<I, O, R>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Passes<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> AxisName for Passes<I, O, R> {
     const NAME: Ident = Ident::new("RowPasses");
-    const SIZE: usize = Config::new(I::SIZE, O::SIZE, R::SIZE).passes;
+    const SIZE: usize = config::<I, O, R>().passes;
 }
 
 /// Rows a cluster holds of a block.
 #[derive(Clone, Debug)]
 pub(crate) struct Half<R>(PhantomData<(R,)>);
 
-impl<R: AxisName> AxisName for Half<R> {
+impl<R: RowPlan> AxisName for Half<R> {
     const NAME: Ident = Ident::new("RowHalf");
-    const SIZE: usize = contraction::half(R::SIZE);
+    const SIZE: usize = contraction::half(R::ROWS);
 }
 
 /// The rows of one block, both clusters'.
 #[derive(Clone, Debug)]
 pub(crate) struct RowBlock<R>(PhantomData<(R,)>);
 
-impl<R: AxisName> AxisName for RowBlock<R> {
+impl<R: RowPlan> AxisName for RowBlock<R> {
     const NAME: Ident = Ident::new("RowBlock");
     const SIZE: usize = 2 * Half::<R>::SIZE;
 }
@@ -206,9 +219,9 @@ impl<R: AxisName> AxisName for RowBlock<R> {
 #[derive(Clone, Debug)]
 pub(crate) struct RowBlocks<R>(PhantomData<(R,)>);
 
-impl<R: AxisName> AxisName for RowBlocks<R> {
+impl<R: RowPlan> AxisName for RowBlocks<R> {
     const NAME: Ident = Ident::new("RowBlocks");
-    const SIZE: usize = R::SIZE / (2 * Half::<R>::SIZE);
+    const SIZE: usize = R::ROWS / (2 * Half::<R>::SIZE);
 }
 
 type Ks<I, O, R> = Symbol<Chunked<I, O, R>>;
@@ -262,6 +275,7 @@ type Register<I, O, R, Chips> = TrfTensor<
 pub(crate) type Result<D, I, O, R, Chips, E> = DmTensor<D, Chips, Cluster<R>, Kept<I, O, R>, E>;
 /// Eight rows of a slice, each with its kept outputs in order.
 pub(crate) type Rows<I, O, R> = m![{ B<R> } % 8, O % ({ Nr<I, O, R> })];
+
 /// The kept outputs of eight rows head by head, each head's rows in order.
 type Heads<I, O, R, H> = m![
     O % ({ Nr<I, O, R> }) / ({ Symbol<H> }),
@@ -470,7 +484,7 @@ where
 }
 
 /// Rows a projection reads: row-major, or head-major as heads of `H` features.
-pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+pub(crate) trait Source<I: AxisName, O: AxisName, R: RowPlan, Chips: M> {
     /// Capacity in rows of the backing storage.
     type Envelope: AxisName;
 
@@ -486,10 +500,10 @@ pub(crate) trait Source<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     );
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<I, O, R, Chips>
-    for HbmTensor<bf16, Chips, m![R, I]>
+impl<I: AxisName, O: AxisName, R: RowPlan, Chips: M> Source<I, O, R, Chips>
+    for HbmTensor<bf16, Chips, m![{ Symbol<R::Axis> }, I]>
 {
-    type Envelope = R;
+    type Envelope = R::Axis;
     type Order = Lines<I, O, R>;
 
     fn to_dm(
@@ -538,7 +552,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, H: AxisName> Source<I, O, 
 }
 
 /// What a pass adds to its FP32 sums before they round: nothing, or every output's bias.
-pub(crate) trait Offset<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+pub(crate) trait Offset<I: AxisName, O: AxisName, R: RowPlan, Chips: M> {
     /// The operand a pass reads.
     type Pass;
 
@@ -568,14 +582,14 @@ type Reduced<'l, I, O, R, C> = VectorFinalTensor<
 
 /// How a block's FP32 sums are stored: rounded once to BF16, or as they are.
 pub(crate) trait Rounding: MaterializableScalar {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    fn to_dm<I: AxisName, O: AxisName, R: RowPlan, Chips: M, E: M>(
         sums: Reduced<'_, I, O, R, Chips>,
         kept: &mut Result<Self, I, O, R, Chips, E>,
     );
 }
 
 impl Rounding for bf16 {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    fn to_dm<I: AxisName, O: AxisName, R: RowPlan, Chips: M, E: M>(
         sums: Reduced<'_, I, O, R, Chips>,
         kept: &mut Result<bf16, I, O, R, Chips, E>,
     ) {
@@ -594,7 +608,7 @@ impl Rounding for bf16 {
 }
 
 impl Rounding for f32 {
-    fn to_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    fn to_dm<I: AxisName, O: AxisName, R: RowPlan, Chips: M, E: M>(
         sums: Reduced<'_, I, O, R, Chips>,
         kept: &mut Result<f32, I, O, R, Chips, E>,
     ) {
@@ -614,7 +628,7 @@ type Folded<I, O, R> = m![
     O % 8
 ];
 
-impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
+impl<I: AxisName, O: AxisName, R: RowPlan> Chunked<I, O, R> {
     /// A pass's weight against one block's register: every output of each slice for the
     /// cluster's rows, eight outputs by four features a packet, before the K groups meet.
     fn packets<'l, Chips: M>(
@@ -649,7 +663,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Chunked<I, O, R> {
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips> for () {
+impl<I: AxisName, O: AxisName, R: RowPlan, Chips: M> Offset<I, O, R, Chips> for () {
     type Pass = ();
 
     fn pass(&self, _: &mut Device, _: usize) {}
@@ -680,7 +694,7 @@ type Offsets<I, O, R, Chips> = VrfTensor<
     m![O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }), O % ({ Nr<I, O, R> }) / 8, O % 8],
 >;
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
+impl<I: AxisName, O: AxisName, R: RowPlan, Chips: M> Offset<I, O, R, Chips>
     for HbmTensor<f32, Chips, m![O]>
 {
     type Pass = Offsets<I, O, R, Chips>;
@@ -702,7 +716,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
             .vector_narrow_split::<m![{ Group<I, O, R> }, O % 8 / 4 % 2], m![O % 4]>()
             .vector_fp_binary(
                 FpBinaryOp::MulF(FpMulAlu::Mul0),
-                const { 1.0 / Config::new(I::SIZE, O::SIZE, R::SIZE).parts as f32 },
+                const { 1.0 / config::<I, O, R>().parts as f32 },
             )
             .vector_widen_concat::<Group<I, O, R>, m![O % 8]>()
             .vector_final()
@@ -728,7 +742,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Offset<I, O, R, Chips>
 }
 
 /// Rows a projection writes: row-major, or head-major as heads of `H` features.
-pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+pub(crate) trait Sink<D: MaterializableScalar, I: AxisName, O: AxisName, R: RowPlan, Chips: M> {
     /// Capacity in rows of the backing storage.
     type Envelope: AxisName;
 
@@ -816,5 +830,12 @@ where
                 O % ({ Symbol<H> })
             ]>(block);
         kept.view().to_hbm_view(&mut device.tdma, tile);
+    }
+}
+
+const fn config<I: AxisName, O: AxisName, R: RowPlan>() -> Config {
+    match R::STORE {
+        Some(store) => store.tile(I::SIZE, O::SIZE, R::ROWS),
+        None => Config::new(I::SIZE, O::SIZE, R::ROWS),
     }
 }

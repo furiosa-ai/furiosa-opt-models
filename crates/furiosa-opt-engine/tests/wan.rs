@@ -78,6 +78,12 @@ fn rejects_an_unpaired_expert_or_incompatible_component_config() {
         ),
         (&WAN21, "transformer/config.json", "in_channels", json!(36)),
         (&WAN21, "text_encoder/config.json", "d_model", json!(2048)),
+        (
+            &WAN21,
+            "text_encoder/config.json",
+            "is_decoder",
+            json!(true),
+        ),
         (&WAN21, "vae/config.json", "z_dim", json!(48)),
         (
             &WAN21,

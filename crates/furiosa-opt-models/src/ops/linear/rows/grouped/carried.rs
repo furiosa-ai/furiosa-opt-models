@@ -3,23 +3,24 @@
 
 use super::super::live::{Projection, Slab};
 use super::super::{
-    B, Bs, Cluster, Hr, InDm, Ks, Np, Ns, Offset, Register, Result, Sink, Slices, Source, Weight,
+    B, Bs, Cluster, Hr, InDm, Ks, Np, Ns, Offset, Register, Result, RowPlan, Sink, Slices, Source,
+    Weight,
 };
 use super::{Packed, Tile};
 use crate::ops::pointwise::Flat;
-use crate::specialize::contraction::grouped_prefetch;
+use crate::specialize::contraction::Prefetch;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 #[derive(Debug, Clone)]
 struct Columns<I, O, R, const TRANSFER: bool>(PhantomData<(I, O, R)>);
 
-impl<I: AxisName, O: AxisName, R: AxisName, const TRANSFER: bool> AxisName
+impl<I: AxisName, O: AxisName, R: RowPlan, const TRANSFER: bool> AxisName
     for Columns<I, O, R, TRANSFER>
 {
     const NAME: Ident = Ident::new("PrefetchColumns");
     const SIZE: usize = {
-        let plan = grouped_prefetch(I::SIZE, O::SIZE, R::SIZE).unwrap();
+        let plan = prefetch::<I, O, R>().unwrap();
         if TRANSFER {
             plan.transfer
         } else {
@@ -35,7 +36,7 @@ type BandBuffer<I, O, R, C, W> = DmTensor<bf16, C, Cluster<R>, Slices<I, O, R>, 
 type Words<I, O, R> = Symbol<Flat<Band<I, O, R, Prefix<I, O, R>>>>;
 type Tail<I, O, R, C, E> = (Result<bf16, I, O, R, C, E>, Result<bf16, I, O, R, C, E>);
 
-impl<I: AxisName, O: AxisName, R: AxisName, C: M, Bias: Offset<I, O, R, C>>
+impl<I: AxisName, O: AxisName, R: RowPlan, C: M, Bias: Offset<I, O, R, C>>
     Projection<'_, I, O, R, C, Bias, bf16, Packed<'_, I, O, C>>
 {
     /// Run the same row loop for each slab. Stage the first part of the next
@@ -49,7 +50,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, C: M, Bias: Offset<I, O, R, C>>
         const {
             assert!(Bs::<R>::SIZE >= 2 && Bs::<R>::SIZE.is_multiple_of(2));
         }
-        if const { C::SIZE == 4 && grouped_prefetch(I::SIZE, O::SIZE, R::SIZE).is_some() } {
+        if const { prefetch::<I, O, R>().is_some() } {
             let mut first = DmTensor::new();
             rows.to_dm(device, 0, &mut first);
             let mut slab = self.weight.slab(device, 0);
@@ -153,7 +154,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, C: M, Bias: Offset<I, O, R, C>>
             let pairs = Bs::<R>::SIZE / 2 - 1;
             let staged = const {
                 if PREFETCH {
-                    let plan = grouped_prefetch(I::SIZE, O::SIZE, R::SIZE).unwrap();
+                    let plan = prefetch::<I, O, R>().unwrap();
                     let pieces = plan.columns / plan.transfer;
                     assert!(pieces + 2 <= Bs::<R>::SIZE / 2);
                     pieces
@@ -181,7 +182,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, C: M, Bias: Offset<I, O, R, C>>
 impl<I: AxisName, O: AxisName, C: M> Packed<'_, I, O, C> {
     /// Transfer one band of the second slab from packed HBM storage to the
     /// same column offset in either the prefix buffer or the full slab.
-    fn load_next<R: AxisName, W: Count, Capacity: Count>(
+    fn load_next<R: RowPlan, W: Count, Capacity: Count>(
         &self,
         device: &mut Device,
         index: usize,
@@ -211,8 +212,15 @@ impl<I: AxisName, O: AxisName, C: M> Packed<'_, I, O, C> {
     }
 }
 
+const fn prefetch<I: AxisName, O: AxisName, R: RowPlan>() -> Option<Prefetch> {
+    match R::STORE {
+        Some(store) => store.prefetch(I::SIZE, O::SIZE, R::ROWS),
+        None => None,
+    }
+}
+
 /// Write the final pair after the slab has been released for reuse.
-fn store_tail<I: AxisName, O: AxisName, R: AxisName, C: M, RE: M>(
+fn store_tail<I: AxisName, O: AxisName, R: RowPlan, C: M, RE: M>(
     device: &mut Device,
     output: &mut impl Sink<bf16, I, O, R, C, Order = RE>,
     (kept, held): Tail<I, O, R, C, RE>,
@@ -225,7 +233,7 @@ fn store_tail<I: AxisName, O: AxisName, R: AxisName, C: M, RE: M>(
 
 /// Copy complete 32-byte packets locally, including where a packet spans
 /// adjacent 108-element down-projection chunks.
-fn install<I: AxisName, O: AxisName, R: AxisName, C: M>(
+fn install<I: AxisName, O: AxisName, R: RowPlan, C: M>(
     device: &mut Device,
     prefix: &BandBuffer<I, O, R, C, Prefix<I, O, R>>,
     slab: &mut Weight<I, O, R, C>,

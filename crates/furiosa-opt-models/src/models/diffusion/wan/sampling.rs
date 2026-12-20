@@ -15,6 +15,9 @@ pub use schedule::{Profile, Step, validate_scheduler, wan21};
 mod kernel;
 mod schedule;
 
+/// Training timesteps in the Wan scheduler configuration.
+pub(super) const TRAINING_COUNT: usize = 1000;
+
 /// Number of denoising steps when a Wan 2.1 request omits the count.
 pub const DEFAULT_STEPS: usize = Profile::Wan21.default_steps();
 

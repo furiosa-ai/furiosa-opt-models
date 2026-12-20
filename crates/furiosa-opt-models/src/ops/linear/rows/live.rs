@@ -3,7 +3,7 @@
 use super::tiled::{Pending, Strided};
 use super::{
     B, Bs, Chunked, Hr, InDm, Ks, Lines, Matrix, Offset, Passes, Register, Result, Rounding,
-    RowBlock, Sink, Source, Weight,
+    RowBlock, RowPlan, Sink, Source, Weight,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use crate::tensor::live::{BlockPrefix, Live};
@@ -15,7 +15,7 @@ pub(crate) struct Projection<
     'a,
     I: AxisName,
     O: AxisName,
-    R: AxisName,
+    R: RowPlan,
     Chips: M,
     Bias,
     Out = bf16,
@@ -26,7 +26,7 @@ pub(crate) struct Projection<
     rows: PhantomData<(I, O, R, Chips, Out)>,
 }
 
-impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
+impl<'a, I: AxisName, O: AxisName, R: RowPlan, Chips: M, Bias, Out, W>
     Projection<'a, I, O, R, Chips, Bias, Out, W>
 {
     pub(crate) const fn new(weight: &'a W, bias: &'a Bias) -> Self {
@@ -39,7 +39,7 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 }
 
 /// The storage layout determines how a row projection lands one weight slab.
-pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+pub(crate) trait Slab<I: AxisName, O: AxisName, R: RowPlan, Chips: M> {
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
 }
 
