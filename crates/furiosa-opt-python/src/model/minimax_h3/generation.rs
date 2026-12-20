@@ -48,7 +48,7 @@ impl Control for Callback {
 }
 
 pub(super) fn generate(
-    slf: PyRef<'_, Self>,
+    slf: PyRef<'_, Pipeline>,
     video_noise: &HostTensor,
     audio_noise: &HostTensor,
     tokens: Option<Vec<i32>>,
@@ -108,7 +108,11 @@ pub(super) fn generate(
         let hidden_states = prompt
             .buffer
             .chunks_exact(2)
-            .map(|bytes| half::bf16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())))
+            .map(|bytes| {
+                furiosa_opt_std::prelude::bf16::from_bits(u16::from_le_bytes(
+                    bytes.try_into().unwrap(),
+                ))
+            })
             .collect();
         engine::TextInput::Encoded {
             hidden_states,
