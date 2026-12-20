@@ -326,6 +326,7 @@ def compare(
 
 
 @pytest.mark.h3
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
@@ -399,6 +400,7 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
@@ -421,6 +423,7 @@ def test_refuses_same_thread_calls_while_handle_is_live(
 
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     ids = torch.tensor([1], dtype=torch.int64)
@@ -465,6 +468,7 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
 @pytest.mark.parametrize("failure_kind", ["python", "reentry"])
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
@@ -503,6 +507,7 @@ def test_callback_exception_invalidates_cache(
 
 @pytest.mark.usefixtures("callback_deadline")
 @pytest.mark.h3
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:

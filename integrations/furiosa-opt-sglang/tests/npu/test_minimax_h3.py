@@ -11,6 +11,7 @@ REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 
 @pytest.mark.h3
+@pytest.mark.model("MiniMaxAI/MiniMax-H3")
 def test_sglang_generates_t2va_on_four_rngd_chips(
     h3_checkpoint: Path,
     monkeypatch: pytest.MonkeyPatch,
