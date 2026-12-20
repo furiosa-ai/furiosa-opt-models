@@ -115,13 +115,15 @@ fn main() -> pyo3_stub_gen::Result<()> {
         "\nfrom .host import host_to_tensor as host_to_tensor\n",
         "from .inputs import prepare_transformer as prepare_transformer\n",
         "from .inputs import transformer_inputs as transformer_inputs\n",
-        "from .. import GenerationOutput as GenerationOutput\n",
     );
     let mut text = patch(text, "\n__all__ = [", &format!("{helpers}\n__all__ = ["));
     let end = text
         .find("\n]\n")
         .ok_or_else(|| io::Error::other("missing private adapter exports"))?;
-    text.insert_str(end, "\n    \"GenerationOutput\",\n    \"host_to_tensor\",\n    \"prepare_transformer\",\n    \"transformer_inputs\",");
+    text.insert_str(
+        end,
+        "\n    \"host_to_tensor\",\n    \"prepare_transformer\",\n    \"transformer_inputs\",",
+    );
     fs::write(&path, text)?;
     for entry in fs::read_dir(&directory)? {
         let path = entry?.path();

@@ -11,7 +11,6 @@ import typing_extensions
 
 import furiosa_opt_engine as engine
 
-from .. import GenerationOutput as GenerationOutput
 from .host import host_to_tensor as host_to_tensor
 from .inputs import prepare_transformer as prepare_transformer
 from .inputs import transformer_inputs as transformer_inputs
@@ -32,7 +31,6 @@ __all__ = [
     "VideoDecoder",
     "VideoDecoding",
     "normalize_metadata",
-    "GenerationOutput",
     "host_to_tensor",
     "prepare_transformer",
     "transformer_inputs",

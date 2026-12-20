@@ -1,4 +1,4 @@
-"""MiniMax H3 pipeline and its model-specific component API."""
+"""Private MiniMax H3 component bridge for serving adapters."""
 
 from ..._native.diffusion._h3 import (
     AudioDecoder,
@@ -17,14 +17,12 @@ from ..._native.diffusion._h3 import (
     VideoDecoding,
     normalize_metadata,
 )
-from .. import GenerationOutput
 from .host import host_to_tensor
 from .inputs import prepare_transformer, transformer_inputs
 
 __all__ = [
     "ComponentViews",
     "Component",
-    "GenerationOutput",
     "Transformer",
     "TextEncoder",
     "VideoDecoder",
