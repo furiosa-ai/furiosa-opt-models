@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_torch, prepare_transformer
+from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
+
+
+host_to_torch = partial(
+    host_to_tensor,
+    from_numpy=torch.from_numpy,
+    from_bf16_bits=lambda value: value.view(torch.bfloat16),
+)
 
 
 class _EngineModule(nn.Module):

@@ -9,7 +9,7 @@ from contextlib import ExitStack, suppress
 from copy import copy
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Protocol, TypeAlias, cast, final
+from typing import TYPE_CHECKING, ClassVar, Protocol, TypeAlias, cast
 from unittest.mock import patch
 
 import numpy as np
@@ -27,12 +27,19 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_torch, prepare_transformer
+from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 Array: TypeAlias = npt.NDArray[np.float32] | npt.NDArray[np.uint16]
+
+
+host_to_torch = partial(
+    host_to_tensor,
+    from_numpy=torch.from_numpy,
+    from_bf16_bits=lambda value: value.view(torch.bfloat16),
+)
 
 
 class DeviceResult(Protocol):
