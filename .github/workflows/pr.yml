@@ -57,17 +57,15 @@ jobs:
             sglang:
               - 'integrations/furiosa-opt-sglang/**'
             shared:
-              - 'crates/furiosa-opt-python/python/**'
-              - 'crates/furiosa-opt-python/pyproject.toml'
-              - 'crates/furiosa-opt-python/README.md'
+              - 'crates/furiosa-opt-engine/python/**'
+              - 'crates/furiosa-opt-engine/pyproject.toml'
               - 'integrations/*.py'
               - 'pyproject.toml'
               - 'uv.lock'
               - 'docs/models/inventory.json'
               - 'docs/serving/index.md'
             python:
-              - 'crates/furiosa-opt-python/Cargo.toml'
-              - 'crates/furiosa-opt-python/src/**'
+              - 'crates/furiosa-opt-python/**'
             engine:
               - 'crates/furiosa-opt-engine/Cargo.toml'
               - 'crates/furiosa-opt-engine/src/**'
@@ -101,6 +99,8 @@ jobs:
               - '!uv.lock'
               - '!crates/furiosa-opt-engine/Cargo.toml'
               - '!crates/furiosa-opt-engine/README.md'
+              - '!crates/furiosa-opt-engine/pyproject.toml'
+              - '!crates/furiosa-opt-engine/python/**'
               - '!crates/furiosa-opt-engine/src/**'
               - '!crates/furiosa-opt-engine/tests/**'
               - '!crates/furiosa-opt-python/**'

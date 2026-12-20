@@ -181,7 +181,7 @@ The engine-owned Python NPU suite preserves the recorded GPU conditioning, raw f
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  --references /private/references crates/furiosa-opt-python/python/tests/npu/test_minimax_h3.py
+  --references /private/references crates/furiosa-opt-engine/python/tests/npu/test_minimax_h3.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The same captured conditioning supports the callback failure, cache recovery, and queued reset cases.

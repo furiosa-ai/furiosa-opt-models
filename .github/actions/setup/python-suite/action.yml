@@ -58,7 +58,7 @@ runs:
               uv pip install --python "$venv/bin/python" products/furiosa_opt_engine-*.whl "${wheel}[test]"
               packages=(furiosa_opt_engine furiosa_opt_vllm)
             fi
-            target="crates/furiosa-opt-python/python/tests/$SUITE"
+            target="crates/furiosa-opt-engine/python/tests/$SUITE"
           else
             local wheel
             wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
