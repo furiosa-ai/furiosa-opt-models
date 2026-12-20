@@ -17,6 +17,12 @@ const KEYS_PER_SLICE: usize = KEY_ROWS / 32;
 /// Exactly the 512 keys consumed by this kernel, with no unused 1,536-row suffix.
 pub(crate) type Tokens<Pairs, Chips> = FullTokens<Single, Pairs, Chips, Keys>;
 
+type Inputs<'a, R, Pairs, Chips> = (
+    &'a Queries<R, Pairs, Chips>,
+    &'a Tokens<Pairs, Chips>,
+    &'a Tokens<Pairs, Chips>,
+);
+
 /// Retain only the prefix each head consumes, preserving head-major row order.
 pub(crate) fn compact<Pairs: AxisName, Chips: M>(
     device: &mut Device,
@@ -34,11 +40,7 @@ pub(crate) fn compact<Pairs: AxisName, Chips: M>(
     compact
 }
 
-type Inputs<'a, R, Pairs, Chips> = (
-    &'a Queries<R, Pairs, Chips>,
-    &'a Tokens<Pairs, Chips>,
-    &'a Tokens<Pairs, Chips>,
-);
+
 
 /// Attend each query to exactly the first KEY_ROWS packed keys. Every key participates.
 /// The FP32 scores round to BF16 before scaling, and the softmax statistics
