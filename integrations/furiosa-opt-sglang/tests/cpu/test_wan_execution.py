@@ -9,7 +9,7 @@ import torch
 from integrations.diffusion import canonical_video, capture_requests
 from transformers import T5Tokenizer
 
-from furiosa_opt_sglang.wan.pipeline import _GenerateStage
+from furiosa_opt_sglang.wan.pipeline import _GenerateStage, validate_request
 
 
 @pytest.fixture(autouse=True)
@@ -58,7 +58,7 @@ def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) 
         height=480,
         num_inference_steps=None,
         guidance_scale=5.0 if boundary_ratio is None else 4.0,
-        guidance_scale_2=None,
+        guidance_scale_2=5.0 if boundary_ratio is None else 3.0,
         guidance_rescale=0.0,
         flow_shift=None,
         enable_teacache=False,
@@ -106,6 +106,12 @@ def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) 
     checkpoint(steps, steps)
     assert progress.total == steps
     progress.update.assert_called_once_with(steps)
+    params.guidance_scale_2 = None
+    assert validate_request(batch, stage.sampling)[1] == steps
+    params.guidance_scale_2 = 4.0 if boundary_ratio is None else 2.0
+    with pytest.raises(NotImplementedError, match="guidance_scale_2"):
+        stage.forward(batch, server)
+    params.guidance_scale_2 = None
     batch.negative_prompt_embeds = [torch.zeros(1)]
     with pytest.raises(NotImplementedError, match="text and a noise seed"):
         stage.forward(batch, server)

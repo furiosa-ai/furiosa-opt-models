@@ -169,8 +169,10 @@ def validate_request(batch: Req, defaults: WanProfile) -> tuple[int, int, str, s
         raise ValueError("Furiosa Wan num_inference_steps must be between 1 and 128")
     if params.guidance_scale != defaults.guidance or params.guidance_rescale != 0.0:
         raise NotImplementedError(f"Furiosa Wan requires guidance_scale={defaults.guidance}")
-    if params.guidance_scale_2 not in (None, defaults.guidance_2):
-        raise NotImplementedError(f"Furiosa Wan requires guidance_scale_2={defaults.guidance_2}")
+    # Req.validate fills absent second guidance with the primary value for a single expert.
+    guidance_2 = defaults.guidance if defaults.guidance_2 is None else defaults.guidance_2
+    if params.guidance_scale_2 not in (None, guidance_2):
+        raise NotImplementedError(f"Furiosa Wan requires guidance_scale_2={guidance_2}")
     if batch.max_sequence_length not in (None, 512):
         raise NotImplementedError("Furiosa Wan requires max_sequence_length=512")
     if params.flow_shift not in (None, defaults.flow_shift):
