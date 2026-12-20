@@ -3,6 +3,8 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
+use std::marker::ConstParamTy;
+
 use super::VRF;
 use furiosa_opt_std::prelude::M;
 
@@ -14,6 +16,15 @@ const OPERAND: usize = 32;
 
 /// VRF bytes a pass with register operands keeps for its register cache.
 const CACHE: usize = 1024;
+
+/// How a fused RMS normalization and rotary embedding stages rows in SRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ConstParamTy)]
+pub(crate) enum RowNorm {
+    /// Rotate each ordinary RMS tile as soon as it is normalized.
+    Standard,
+    /// Alternate two strips of eight rows per slice to overlap transfers with computation.
+    Wide,
+}
 
 /// Rows per tile when tiles alternate, so two inverses fit beside the gain of `E` features and
 /// the operand.

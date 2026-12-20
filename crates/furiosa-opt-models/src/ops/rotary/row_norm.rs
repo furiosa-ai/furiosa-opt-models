@@ -2,6 +2,7 @@
 
 use crate::Op;
 use crate::ops::normalization::{Lines, RmsNorm, Tile, TilePart, TileParts, TileRows};
+use crate::specialize::normalization::RowNorm;
 use crate::tensor::form::Weight;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -70,7 +71,7 @@ mod wide {
         let mean: DmTensor<f32, C, Clusters<R>, Slices<R, W>, Statistics<R>> =
             unsafe { mean.reshape() };
         // Land the gain in DM once. Sub can refill its FP32 operand while
-        // Main reduces the rows, then release the 5 KiB before rotation.
+        // Main reduces the rows, then release the registers before rotation.
         let weight = device
             .sub
             .begin(gain.view())
@@ -84,8 +85,7 @@ mod wide {
             .commit_view(normalized.view_mut());
     }
 
-    /// Four positions' two coefficient tables occupy 4 KiB per slice.
-    /// Each position reuses its own two halves over ten consecutive heads.
+    /// Each position reuses its coefficient tables across all heads in the slice.
     fn rotate<R: AxisName, W: AxisName, H: AxisName, C: M>(
         device: &mut Device,
         normalized: &Strip<R, W, C>,
@@ -145,8 +145,9 @@ mod wide {
         let count = const {
             assert!(R::SIZE >= 2048 && R::SIZE.is_multiple_of(2048));
             assert!(TileParts::<W, FEATURES>::SIZE == 4);
-            assert!(<Features<W> as M>::SIZE == 10 * H::SIZE);
             assert!(Band::SIZE * Position::SIZE == 8);
+            // Both FP32 coefficient tables for one band are live during rotation.
+            assert!(2 * Position::SIZE * H::SIZE * size_of::<f32>() <= crate::specialize::VRF);
             R::SIZE / 1024
         };
         let gain: Gain<R, W, C> = norm.weight().tensor().view().to_dm(&mut device.tdma);
@@ -206,16 +207,25 @@ mod wide {
     }
 }
 
-pub(crate) fn forward<W: AxisName, H: AxisName, R: AxisName, C: M, const EPSILON: usize>(
+/// Normalize each row, round to BF16, then rotate its heads with FP32 arithmetic.
+pub(crate) fn forward<
+    const TILING: RowNorm,
+    W: AxisName,
+    H: AxisName,
+    R: AxisName,
+    C: M,
+    const EPSILON: usize,
+>(
     device: &mut Device,
     norm: &RmsNorm<W, EPSILON, C, Weight<m![W], C>>,
     input: &HbmTensor<bf16, C, m![R, W]>,
     rotation: &Rotation<H, C, R>,
 ) -> HbmTensor<bf16, C, m![R, W]> {
     const {
+        assert!(H::SIZE.is_multiple_of(Half::SIZE * 16));
         assert!(<TilePart<W, FEATURES> as M>::SIZE.is_multiple_of(H::SIZE));
     }
-    if const { R::SIZE == 8192 && W::SIZE == 5120 && H::SIZE == 128 && C::SIZE == 4 } {
+    if const { matches!(TILING, RowNorm::Wide) } {
         return wide::forward(device, norm, input, rotation);
     }
     let mut output = HbmTensor::new();
@@ -261,17 +271,20 @@ mod tests {
     axes![Count = 256, Width = 1024, VideoRows = 8192, Hidden = 5120];
     type Data<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 
+    #[derive(DeviceSend)]
+    struct TiledNorm<const TILING: RowNorm, W: AxisName, C: M>(RmsNorm<W, EPSILON, C>);
+
     #[device(chip = C::SIZE)]
-    fn rotated<R: AxisName, W: AxisName, C: M>(
+    fn rotated<const TILING: RowNorm, R: AxisName, W: AxisName, C: M>(
         device: &mut Device,
-        norm: &RmsNorm<W, EPSILON, C>,
+        norm: &TiledNorm<TILING, W, C>,
         input: &Data<R, W, C>,
         rotation: &Rotation<Head, C, R>,
     ) -> Data<R, W, C> {
-        forward(device, norm, input, rotation)
+        forward::<TILING, _, _, _, _, _>(device, &norm.0, input, rotation)
     }
 
-    async fn check<R: AxisName, W: AxisName, C: M>() {
+    async fn check<const TILING: RowNorm, R: AxisName, W: AxisName, C: M>() {
         const STRIP: usize = 1024;
 
         let _lease = DEVICE.lock().await;
@@ -284,7 +297,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let norm = RmsNorm::<W, EPSILON, C>::new(Weight::new(weight));
+        let norm = TiledNorm::<TILING, W, C>(RmsNorm::new(Weight::new(weight)));
 
         // Alternate small rows that exercise epsilon with full-scale rows.
         let scale = |row: usize| [1.0, 1.0 / 4096.0][row % 2];
@@ -365,7 +378,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn rotates_heads_after_full_row_rms_normalization() {
-        check::<Count, Width, Chip>().await;
-        check::<VideoRows, Hidden, m![{ Symbol<Shard<4>> }]>().await;
+        check::<{ RowNorm::Standard }, Count, Width, Chip>().await;
+        check::<{ RowNorm::Wide }, VideoRows, Hidden, m![{ Symbol<Shard<4>> }]>().await;
     }
 }

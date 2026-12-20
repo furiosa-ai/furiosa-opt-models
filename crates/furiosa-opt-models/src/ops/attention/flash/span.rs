@@ -2,27 +2,43 @@
 
 use super::{
     Attended, Calculate, Channel, ChannelMajor, Groups, Head, Key, Last, LoadScore, OnlineSoftmax,
-    Queries, Register, Rows, Tail, TailRows, Tokens, Transpose, Unit, Whole,
+    Queries, Register, Rows, SpanStep, Tail, TailRows, Tokens, Transpose, Unit, Whole,
 };
 use crate::Op;
 use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
-axes![Keys = 512];
-/// This operation consumes exactly the first quarter of one packed key span.
-pub(crate) const KEY_ROWS: usize = Keys::SIZE;
-const KEYS_PER_SLICE: usize = KEY_ROWS / 32;
+// Query and key rows have independent extents in the score tile.
+#[derive(Clone, Debug)]
+struct KeyRows<const N: usize>;
+
+impl<const N: usize> AxisName for KeyRows<N> {
+    const NAME: Ident = Ident::new("Keys");
+    const SIZE: usize = N;
+}
+
 type Inputs<'a, R, Pairs, Chips> = (
     &'a Queries<R, Pairs, Chips>,
     &'a Tokens<Single, Pairs, Chips>,
     &'a Tokens<Single, Pairs, Chips>,
 );
 
-/// Attend each query to exactly the first KEY_ROWS packed keys. Every key participates.
+/// Keys held by one slice when a query group attends to the given prefix.
+pub(crate) const fn keys_per_slice(rows: usize) -> usize {
+    rows / SpanStep::<Head>::KEY_SLICES
+}
+
+/// Attend each query to the first `WIDTH` packed keys. Every key in the prefix participates.
 /// The FP32 scores round to BF16 before scaling, and the softmax statistics
 /// and value products accumulate in FP32.
-pub(crate) fn attend<R: AxisName, Pairs: AxisName, Chips: M>(
+pub(crate) fn attend<
+    const WIDTH: usize,
+    const KEYS: usize,
+    R: AxisName,
+    Pairs: AxisName,
+    Chips: M,
+>(
     device: &mut Device,
     query: &Queries<R, Pairs, Chips>,
     key: &Tokens<Single, Pairs, Chips>,
@@ -30,6 +46,8 @@ pub(crate) fn attend<R: AxisName, Pairs: AxisName, Chips: M>(
     scale: f32,
 ) -> Queries<R, Pairs, Chips> {
     const {
+        // The key and value registers hold whole groups of 16 keys per slice.
+        assert!(KEYS > 0 && KEYS.is_multiple_of(16));
         assert!(R::SIZE >= TailRows::SIZE && Pairs::SIZE > 0);
         assert!(R::SIZE >= Rows::SIZE || Pairs::SIZE >= <Tail as Unit<Pairs>>::PAIRS);
     }
@@ -39,7 +57,12 @@ pub(crate) fn attend<R: AxisName, Pairs: AxisName, Chips: M>(
         // last overlapping tile writes identical values for repeated queries.
         for tile in 0..R::SIZE.div_ceil(TailRows::SIZE) {
             let from = (tile * TailRows::SIZE).min(R::SIZE - TailRows::SIZE);
-            attend_tile::<Tail, _, _, _>(device, (query, key, value), scale, (&mut output, from));
+            attend_tile::<Tail, KeyRows<WIDTH>, WIDTH, KEYS, _, _, _>(
+                device,
+                (query, key, value),
+                scale,
+                (&mut output, from),
+            );
         }
     } else {
         let tail = const {
@@ -52,10 +75,15 @@ pub(crate) fn attend<R: AxisName, Pairs: AxisName, Chips: M>(
         };
         for tile in 0..tiles {
             let from = (tile * Rows::SIZE).min(R::SIZE - Rows::SIZE);
-            attend_tile::<Whole, _, _, _>(device, (query, key, value), scale, (&mut output, from));
+            attend_tile::<Whole, KeyRows<WIDTH>, WIDTH, KEYS, _, _, _>(
+                device,
+                (query, key, value),
+                scale,
+                (&mut output, from),
+            );
         }
         if tail {
-            attend_tile::<Tail, _, _, _>(
+            attend_tile::<Tail, KeyRows<WIDTH>, WIDTH, KEYS, _, _, _>(
                 device,
                 (query, key, value),
                 scale,
@@ -66,7 +94,15 @@ pub(crate) fn attend<R: AxisName, Pairs: AxisName, Chips: M>(
     output
 }
 
-fn attend_tile<U: Unit<Pairs>, R: AxisName, Pairs: AxisName, Chips: M>(
+fn attend_tile<
+    U: Unit<Pairs>,
+    K: AxisName,
+    const WIDTH: usize,
+    const KEYS: usize,
+    R: AxisName,
+    Pairs: AxisName,
+    Chips: M,
+>(
     device: &mut Device,
     (query, key, value): Inputs<'_, R, Pairs, Chips>,
     scale: f32,
@@ -74,21 +110,16 @@ fn attend_tile<U: Unit<Pairs>, R: AxisName, Pairs: AxisName, Chips: M>(
 ) {
     for unit in 0..Pairs::SIZE.div_ceil(U::PAIRS) {
         let query = U::queries(device, query, from, unit);
-        let key =
-            U::tokens::<Single, Chips, Keys, KEYS_PER_SLICE, { Keys::SIZE }>(device, key, unit, 0);
-        let value = U::tokens::<Single, Chips, Keys, KEYS_PER_SLICE, { Keys::SIZE }>(
-            device, value, unit, 0,
-        );
+        let key = U::tokens::<Single, Chips, K, KEYS, WIDTH>(device, key, unit, 0);
+        let value = U::tokens::<Single, Chips, K, KEYS, WIDTH>(device, value, unit, 0);
         let score = LoadScore.forward(device, key);
         let scored = Calculate.forward(device, (score, &query));
         drop(query);
         // A complete span needs only a transpose and unit mass channels.
-        let mut value_layout = ChannelMajor::<Chips, Groups, Channel, Keys, KEYS_PER_SLICE>::new();
+        let mut value_layout = ChannelMajor::<Chips, Groups, Channel, K, KEYS>::new();
         value_layout
             .view_mut()
-            .tile::<m![Channel], 16, m![Channel = 16 #{!} Channel, Keys % { KEYS_PER_SLICE }]>(
-                Head::SIZE,
-            )
+            .tile::<m![Channel], 16, m![Channel = 16 #{!} Channel, K % { KEYS }]>(Head::SIZE)
             .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
         Transpose::<{ Head::SIZE }>.forward(device, (&value, &mut value_layout));
         let mut transposed = ChannelMajor::<Chips>::new();
@@ -122,6 +153,7 @@ mod tests {
 
     axes![Local = 128, Width = 1024, VideoRows = 1280];
     type Chips = m![{ Symbol<Shard<4>> }];
+    const KEY_ROWS: usize = Local::SIZE * Chips::SIZE;
     type Pairs = HeadPairs<Width>;
     type Prompt = HbmTensor<bf16, Chips, m![Local, Width]>;
     type Packing = PackInputs<Pieces<Local, 4>, Single, Chips, 1>;
@@ -144,7 +176,9 @@ mod tests {
         let pack = PackKeys::<Single>::default();
         let key = pack.forward(device, (work.with(&key), &plan));
         let value = pack.forward(device, (work.with(&value), &plan));
-        attend(device, query, &key, &value, SCALE)
+        attend::<KEY_ROWS, { keys_per_slice(KEY_ROWS) }, _, _, _>(
+            device, query, &key, &value, SCALE,
+        )
     }
 
     /// Only the last key of each gathered part has a nonzero score and value.
@@ -154,7 +188,7 @@ mod tests {
         type PromptShape = m![{ Chips }, Local, Width];
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(attend_prompt.topology());
-        let plan = PackPlan::try_from_runs(0..512, [(0..512, 0..512)]).unwrap();
+        let plan = PackPlan::try_from_runs(0..KEY_ROWS, [(0..KEY_ROWS, 0..KEY_ROWS)]).unwrap();
         let inputs = Packing::upload(&mut device, &plan).await.unwrap();
         let amplitude = |at: usize| (3 + at % 7) as f32;
         let feature = |column: usize| (1 + column % 127) as f32 / 128.0;

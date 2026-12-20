@@ -12,6 +12,7 @@ use crate::ops::linear::{Affine, rows::grouped::Output};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::rotary::{Rotation, row_norm};
 use crate::specialize::attention::{Flash, Strategy};
+use crate::specialize::normalization::RowNorm;
 use crate::tensor::axis::Single;
 use crate::tensor::form::{
     Weight,
@@ -173,6 +174,21 @@ pub struct Video<R: AxisName> {
     pub(super) pack: PackInputs<Joined<R>, Spans<R>, Chips, 1, { flash::MULTI_SPAN_MIN_KEYS }>,
 }
 
+impl<R: AxisName> Video<R> {
+    /// Whole Flash spans per chip allow blockwise transfers on both sides of attention.
+    const WHOLE_SPANS: bool = R::SIZE.is_multiple_of(flash::Span::SIZE);
+
+    /// Apply the reordered Q or K gain and rotate the heads at their video positions.
+    fn rotate<const TILING: RowNorm>(
+        &self,
+        device: &mut Device,
+        norm: &Norm<true, Gain>,
+        input: &Rows<R>,
+    ) -> Rows<R> {
+        row_norm::forward::<TILING, _, _, _, _, _>(device, &norm.0, input, &self.rotation)
+    }
+}
+
 /// The contiguous range of cross-attention key rows projected before a step.
 pub type PromptPack = PackInputs<Joined<PromptRows>, Single, Chips, 1>;
 
@@ -200,13 +216,14 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Video<R>, &mut ()> for VideoWeights {
     ) -> Self::Output {
         let query = Op::forward(&self.query, device, input);
         let plan = video.pack.read();
-        let (query, mut key, value) = if const { R::SIZE.is_multiple_of(flash::Span::SIZE) } {
-            let query = row_norm::forward(device, &self.query_norm.0, &query, &video.rotation);
+        let (query, mut key, value) = if const { Video::<R>::WHOLE_SPANS } {
+            const TILING: RowNorm = RowNorm::Wide;
+            let query = video.rotate::<TILING>(device, &self.query_norm, &query);
             let mut joined = HbmTensor::new();
             let key = self.key.project_with(device, input, |device, block| {
                 send_queries(device, &query, &mut joined, block);
             });
-            let key = row_norm::forward(device, &self.key_norm.0, &key, &video.rotation);
+            let key = video.rotate::<TILING>(device, &self.key_norm, &key);
             let mut landed = HbmTensor::new();
             let value = self.value.project_with(device, input, |device, block| {
                 send_keys(device, &key, &mut landed, block);
@@ -217,9 +234,10 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Video<R>, &mut ()> for VideoWeights {
                 packed_head_shards(device, &value, plan.key_count()),
             )
         } else {
+            const TILING: RowNorm = RowNorm::Standard;
             let key = Op::forward(&self.key, device, input);
-            let query = row_norm::forward(device, &self.query_norm.0, &query, &video.rotation);
-            let key = row_norm::forward(device, &self.key_norm.0, &key, &video.rotation);
+            let query = video.rotate::<TILING>(device, &self.query_norm, &query);
+            let key = video.rotate::<TILING>(device, &self.key_norm, &key);
             let query = query_heads(device, &query);
             let value = Op::forward(&self.value, device, input);
             let work = plan.source_work();
@@ -294,8 +312,10 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Prompt, &mut ()> for Weights<false> {
         let query: flash::Queries<R, PromptPairs, Chips> = unsafe { query.reshape() };
         let (key, value) = prompt;
         // All projected positions participate, including the projections of zero-padded UMT5 rows.
-        const { assert!(Joined::<PromptRows>::SIZE == flash::span::KEY_ROWS) };
-        let attended = flash::span::attend(device, &query, key, value, SCALE);
+        const KEYS: usize = Joined::<PromptRows>::SIZE;
+        let attended = flash::span::attend::<KEYS, { flash::span::keys_per_slice(KEYS) }, _, _, _>(
+            device, &query, key, value, SCALE,
+        );
         // SAFETY: attention preserves each row's pair and feature order.
         let rows: Rows<R> = unsafe { attended.reshape() };
         // The normalization consumed the projected query. Reuse its storage for the output.
@@ -315,7 +335,7 @@ impl<const ROTATED: bool, Kv> Weights<ROTATED, Kv> {
         device: &mut Device,
         attended: &flash::Queries<Joined<R>, Pairs, Chips>,
     ) -> Rows<R> {
-        if const { R::SIZE.is_multiple_of(flash::Span::SIZE) } {
+        if const { Video::<R>::WHOLE_SPANS } {
             let output = self
                 .output
                 .0
@@ -420,7 +440,7 @@ fn send_keys<R: AxisName>(
     block: usize,
 ) {
     use flash::Duo;
-    const { assert!(R::SIZE.is_multiple_of(flash::Span::SIZE)) };
+    const { assert!(Video::<R>::WHOLE_SPANS) };
     // SAFETY: each source owns whole spans. Within a head the full stride
     // between sources is R rows, including blocks written by other transfers.
     let source = unsafe {
@@ -472,7 +492,7 @@ fn packed_head_shards<R: AxisName>(
     keys: usize,
 ) -> KeyValues<Spans<R>> {
     use flash::{Duo, Span};
-    const { assert!(R::SIZE.is_multiple_of(Span::SIZE)) };
+    const { assert!(Video::<R>::WHOLE_SPANS) };
     // SAFETY: each chip owns whole spans, and consecutive groups of heads are
     // moved to their destination chip without changing their feature order.
     let rows = unsafe {
