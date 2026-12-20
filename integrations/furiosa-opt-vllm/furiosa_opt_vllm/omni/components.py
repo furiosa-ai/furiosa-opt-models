@@ -121,6 +121,20 @@ class VideoDecoderAdapter(Adapter):
         return self.forward(z, frame_num=frame_num, process_image=process_image)
 
 
+class ChunkedVideoDecoderAdapter(Adapter):
+    """Publish engine-decoded frames through the framework's normalized chunk contract."""
+
+    def decode_with_chunks(
+        self, z: torch.Tensor, *, on_chunk: Callable[[torch.Tensor], None]
+    ) -> None:
+        # The wrapper's full path denormalizes latents, calls the inner engine adapter,
+        # then reverts the checkpoint's pixel normalization to [B,C,T,H,W] in [0,1].
+        # Engine to_host currently completes stitching, so publish one completed chunk.
+        frames = self.skeleton.decode_latent(z)
+        if frames.numel():
+            on_chunk(frames)
+
+
 class AudioDecoderAdapter(Adapter):
     """Expose the audio decoder entry point supported by its framework module."""
 
@@ -214,6 +228,18 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
         for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
             if child is architecture:
                 pipeline.set_submodule(alias, adapter)
+        wrapper = modules[name]
+        if (
+            name == "video_vae"
+            and wrapper is not architecture
+            and hasattr(wrapper, "decode_with_chunks")
+        ):
+            # The upstream chunk loop calls private decoder primitives, bypassing decode_base.
+            # Intercept that outer protocol while retaining the engine-backed inner model.
+            chunked = ChunkedVideoDecoderAdapter(component, wrapper)
+            for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
+                if child is wrapper:
+                    pipeline.set_submodule(alias, chunked)
     sources.clear()
     return pipeline
 
