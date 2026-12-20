@@ -1,4 +1,4 @@
-"""Set FURIOSA_WAN_CHECKPOINT to a local Wan 2.1 or Wan 2.2 T2V snapshot."""
+"""Opt-in generation from a local Wan 2.1 or 2.2 T2V checkpoint."""
 
 import json
 import os
@@ -12,13 +12,29 @@ from integrations.conftest import Device
 
 
 @pytest.mark.filterwarnings("ignore:`torch.jit.script` is deprecated:DeprecationWarning")
-def test_wan_omni_reuses_worker_across_video_lengths(monkeypatch: pytest.MonkeyPatch) -> None:
-    checkpoint = os.environ.get("FURIOSA_WAN_CHECKPOINT")
-    if not checkpoint:
-        pytest.skip("set FURIOSA_WAN_CHECKPOINT to run Wan on four chips")
-    if not (Path(checkpoint) / "model_index.json").is_file():
-        pytest.fail("FURIOSA_WAN_CHECKPOINT must name a local Diffusers snapshot")
+@pytest.mark.local_checkpoint
+@pytest.mark.parametrize(
+    "tag",
+    [
+        pytest.param(
+            "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+            marks=pytest.mark.model(name="Wan-AI/Wan2.1-T2V-14B-Diffusers"),
+        ),
+        pytest.param(
+            "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+            marks=pytest.mark.model(name="Wan-AI/Wan2.2-T2V-A14B-Diffusers"),
+        ),
+    ],
+)
+def test_wan_omni_reuses_worker_across_video_lengths(
+    local_checkpoint: Path, tag: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkpoint = local_checkpoint
+    if not (checkpoint / "model_index.json").is_file():
+        pytest.fail("--checkpoint must name a local Wan Diffusers snapshot")
     index = json.loads((Path(checkpoint) / "model_index.json").read_bytes())
+    if bool(index.get("transformer_2")) != ("Wan2.2" in tag):
+        pytest.skip("local checkpoint belongs to the other Wan profile")
     # At shift 12 two steps stop above the switch. Three exercise both experts.
     steps = 3 if index.get("transformer_2") else 2
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")

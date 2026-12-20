@@ -11,18 +11,18 @@ use furiosa_opt_models::tensor::form::fp8::Granularity;
 use furiosa_opt_std::Placement;
 use safetensors::Dtype;
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, sync::LazyLock};
 use tempfile::TempDir;
 
-const WAN21: Published = Published::new(
-    "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-    "38ec498cb3208fb688890f8cc7e94ede2cbd7f68",
-);
+static WAN21: LazyLock<Published> = LazyLock::new(|| {
+    let tag = "Wan-AI/Wan2.1-T2V-14B-Diffusers";
+    Published::new(tag, furiosa_opt_engine::inventory::revision(tag).unwrap())
+});
 
-const WAN22: Published = Published::new(
-    "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-    "5be7df9619b54f4e2667b2755bc6a756675b5cd7",
-);
+static WAN22: LazyLock<Published> = LazyLock::new(|| {
+    let tag = "Wan-AI/Wan2.2-T2V-A14B-Diffusers";
+    Published::new(tag, furiosa_opt_engine::inventory::revision(tag).unwrap())
+});
 
 /// Open the published metadata through the normal pipeline reader without any weights.
 fn snapshot(published: &Published, edit: impl Fn(&str, &mut Value)) -> TempDir {

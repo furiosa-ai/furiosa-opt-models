@@ -33,18 +33,43 @@ impl Profile {
         }
     }
 
+    /// Flow shift for the compiled 480p request shape.
+    pub const fn flow_shift(self) -> f64 {
+        match self {
+            Self::Wan21 => SNAPSHOT_SHIFT,
+            Self::Wan22 => 12.0,
+        }
+    }
+
+    /// Guidance for the high-noise expert, or the single transformer.
+    pub const fn guidance(self) -> f32 {
+        match self {
+            Self::Wan21 => 5.0,
+            Self::Wan22 => 4.0,
+        }
+    }
+
+    /// Guidance for the optional low-noise expert.
+    pub const fn guidance_2(self) -> Option<f32> {
+        match self {
+            Self::Wan21 => None,
+            Self::Wan22 => Some(3.0),
+        }
+    }
+
     /// Build one UniPC schedule spanning all experts.
     pub fn schedule(self, count: Steps) -> Vec<Step> {
         let count = count.count();
-        let (start, end, shift) = match self {
-            Self::Wan21 => (1.0, 1.0 / TRAINING_STEPS, SNAPSHOT_SHIFT),
+        let (start, end) = match self {
+            Self::Wan21 => (1.0, 1.0 / TRAINING_STEPS),
             // A14B at 832 × 480 overrides the stored shift. Its unshifted
             // maximum is rounded to FP32 before the FP64 linspace to zero.
             Self::Wan22 => {
                 let maximum = (1.0 - 1.0 / TRAINING_STEPS) as f32;
-                (f64::from(maximum), 0.0, 12.0)
+                (f64::from(maximum), 0.0)
             }
         };
+        let shift = self.flow_shift();
         let interval = (end - start) / count as f64;
         let grid = (0..count).map(|i| {
             let sigma = start + i as f64 * interval;
@@ -112,10 +137,10 @@ impl Step {
     }
 
     pub(super) fn guidance(&self) -> f32 {
-        match self.profile {
-            Profile::Wan21 => 5.0,
-            Profile::Wan22 if self.is_low_noise() => 3.0,
-            Profile::Wan22 => 4.0,
+        if self.is_low_noise() {
+            self.profile.guidance_2().unwrap_or(self.profile.guidance())
+        } else {
+            self.profile.guidance()
         }
     }
 }

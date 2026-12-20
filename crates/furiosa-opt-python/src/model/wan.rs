@@ -5,7 +5,7 @@ use crate::tensor::Device;
 use crate::{Context, Error, Shared};
 use furiosa_opt_engine::diffusion::wan as engine;
 use furiosa_opt_models::models::diffusion::wan::{
-    sampling::Steps,
+    sampling::{Profile, Steps},
     video::{
         HEIGHT, LATENT_CHANNELS, LATENT_HEIGHT, LATENT_WIDTH, LocalPatches, RGB_CHANNELS, WIDTH,
     },
@@ -30,6 +30,25 @@ impl Pipeline {
     #[classattr]
     fn chips() -> usize {
         engine::Pipeline::CHIPS
+    }
+
+    /// Return the compiled steps, flow shift and high/low guidance for an expert boundary.
+    #[staticmethod]
+    #[pyo3(signature = (boundary_ratio))]
+    fn sampling(boundary_ratio: Option<f64>) -> PyResult<(usize, f64, f32, Option<f32>)> {
+        let profile = match boundary_ratio {
+            None => Profile::Wan21,
+            Some(ratio) if Some(ratio) == Profile::Wan22.boundary_ratio() => Profile::Wan22,
+            Some(_) => {
+                return Err(PyValueError::new_err("Wan 2.2 requires boundary_ratio=0.875"));
+            }
+        };
+        Ok((
+            profile.default_steps(),
+            profile.flow_shift(),
+            profile.guidance(),
+            profile.guidance_2(),
+        ))
     }
 
     /// Validate the registry entry and component documents without opening a device.

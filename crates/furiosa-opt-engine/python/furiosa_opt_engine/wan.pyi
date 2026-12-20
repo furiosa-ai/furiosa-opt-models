@@ -31,6 +31,11 @@ class Pipeline:
     @property
     def device(self) -> engine.Device: ...
     @staticmethod
+    def sampling(boundary_ratio: builtins.float | None) -> tuple[builtins.int, builtins.float, builtins.float, builtins.float | None]:
+        r"""
+        Return the compiled steps, flow shift and high/low guidance for an expert boundary.
+        """
+    @staticmethod
     def check(checkpoint: engine.Checkpoint) -> None:
         r"""
         Validate the registry entry and component documents without opening a device.

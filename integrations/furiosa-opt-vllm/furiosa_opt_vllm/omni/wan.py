@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, final
 
 import torch
+from furiosa_opt_engine.diffusion.wan import Sampling, sampling
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from typing_extensions import override
@@ -32,31 +32,6 @@ if TYPE_CHECKING:
     from transformers import T5Tokenizer
 
     import furiosa_opt_engine as engine
-
-
-@dataclass(frozen=True)
-class Sampling:
-    """The native UniPC and guidance settings accepted by Omni for one checkpoint."""
-
-    steps: int
-    flow_shift: int
-    guidance: int
-    guidance_2: int | None = None
-    boundary_ratio: float | None = None
-
-
-def sampling(boundary_ratio: float | None) -> Sampling:
-    if boundary_ratio is None:
-        return Sampling(steps=50, flow_shift=3, guidance=5)
-    # At 480p A14B uses shift 12 even though its stored scheduler declares 3.
-    # Omni's Wan denoising loop applies the first scale at and above the boundary.
-    return Sampling(
-        steps=40,
-        flow_shift=12,
-        guidance=4,
-        guidance_2=3,
-        boundary_ratio=boundary_ratio,
-    )
 
 
 def validate_config(config: OmniDiffusionConfig, boundary_ratio: float | None) -> None:

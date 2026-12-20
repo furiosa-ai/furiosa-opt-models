@@ -142,6 +142,16 @@
   ],
   "fixtures": [
     {
+      "id": "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+      "revision": "38ec498cb3208fb688890f8cc7e94ede2cbd7f68",
+      "download": ["*.json"]
+    },
+    {
+      "id": "Wan-AI/Wan2.2-T2V-A14B-Diffusers",
+      "revision": "5be7df9619b54f4e2667b2755bc6a756675b5cd7",
+      "download": ["*.json"]
+    },
+    {
       "id": "MiniMaxAI/MiniMax-H3",
       "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
       "download": ["FL2VA/*.json"]

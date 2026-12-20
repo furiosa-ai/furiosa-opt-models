@@ -68,3 +68,22 @@ Both encoder-only loaders use one chip. SGLang rejects `tp_size != 1` during pla
 ### Framework boundary checks
 
 The frameworks own scheduling, cache lifetime, and EPD token accounting. vLLM's plugin checks output rows against placeholders because it calls the engine outside vLLM's multimodal model callback. SGLang's EPD path owns request cardinality and returned token counts. Adapters validate only processor-specific tensor axes, padding masks, and video grouping needed to build typed engine inputs; nearby comments identify those boundaries. Recheck these hook contracts when updating the pinned [vLLM 0.31.0](https://github.com/vllm-project/vllm/blob/v0.31.0/vllm/v1/worker/utils.py) and [SGLang 0.5.22](https://github.com/sgl-project/sglang/blob/v0.5.22/python/sglang/srt/disaggregation/encoder/server.py) versions.
+
+## Diffusion pipeline ownership
+
+H3 and Wan share an engine pipeline owner and native framework adapters.
+The Rust pipeline registry selects the model family; each family's `Pipeline.check(checkpoint)` validates its checkpoint and `Pipeline.load(checkpoint, device)` retains its weights and original device placement.
+The [model inventory](../models/inventory.json) records reference revisions, and each model implementation owns its supported profile and sampling policy.
+
+| Owner | Responsibility |
+| --- | --- |
+| Model family | Checkpoint documents, tensor layouts, model computation and supported sampling policy |
+| Engine pipeline | Loaded weights, chip placement, device lifetime and serialized execution |
+| vLLM-Omni adapter | Omni configuration, request admission, component composition or whole-request adaptation, and media transport |
+| SGLang adapter | Native model registration, CLI selection, worker lifecycle, seeded request generators and output processing |
+
+H3 exposes component views retaining the same engine owner because its native framework pipelines orchestrate H3 denoising.
+Wan exposes complete generation because its expert switching, UniPC history and causal decoder share one request's device state.
+Both Wan adapters read steps, flow shift and guidance through `wan.Pipeline.sampling`, which delegates to the Rust model profile.
+The framework registries map their native pipeline names to adapters; they do not reproduce checkpoint validation or model computation.
+See [Diffusion serving](../serving/diffusion.md) for supported model and framework combinations.

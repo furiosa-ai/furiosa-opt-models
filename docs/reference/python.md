@@ -84,6 +84,9 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
+`wan.Pipeline.sampling(boundary_ratio)` returns the engine's compiled steps, flow shift and high/low guidance without opening a device.
+Both framework adapters consume these settings.
+
 For [Wan 2.1 and 2.2](../serving/wan.md), `wan.Pipeline.check(checkpoint)` validates component configurations before reading weights or opening a device.
 `wan.Pipeline.load(checkpoint, device)` returns a four-chip pipeline.
 Its `generate` call takes two sequences of UMT5 token IDs and initial noise and returns a complete RGB video as a NumPy array.

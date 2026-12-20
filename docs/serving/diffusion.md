@@ -1,7 +1,7 @@
 # Diffusion serving
 
 Diffusion support uses each framework's native API, and the engine runs supported model computation on RNGD.
-The plugin adapts component calls; the serving framework keeps its Python and HTTP request/response APIs.
+The plugin adapts component or complete-pipeline calls; the serving framework keeps its Python and HTTP request/response APIs.
 
 ## Framework integrations
 
@@ -14,13 +14,21 @@ Each integration has an optional package extra. Install it from the linked guide
 
 The profile defines the supported checkpoint, task, input shape, and resource limits. Support for one profile does not imply support for every diffusion model or task that a framework can load.
 
+| Model profile | vLLM-Omni | SGLang Diffusion |
+| --- | --- | --- |
+| [MiniMax H3 FL2VA](#example-minimax-h3-fl2va) | Video with stereo audio | Video with stereo audio |
+| [Wan 2.1 T2V 14B and Wan 2.2 T2V A14B](wan.md) | Silent video | Silent video |
+
+SGLang can register both families with `SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.diffusion`.
+The model-specific H3 package remains available with the same selector semantics.
+
 ## TeaCache
 
 TeaCache reuses transformer residuals on selected denoising steps. vLLM-Omni selects it with its native `--cache-backend tea_cache` and `--cache-config` options; availability and thresholds depend on the supported model profile.
 
 ## Example: MiniMax H3 FL2VA
 
-MiniMax H3 FL2VA is the supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
+MiniMax H3 FL2VA is a supported diffusion profile. It specifies the checkpoint revision, request shape, serving commands, model-specific tests, and framework limits.
 See [Testing and benchmarking](../develop/testing.md) for the general test workflow.
 
 ### Selected profile

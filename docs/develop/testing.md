@@ -47,17 +47,17 @@ Shared engine input contracts are tested in the engine Python CPU suite. The opt
 
 ### Wan pipeline test
 
-Set `FURIOSA_WAN_CHECKPOINT` to a local [Wan 2.1 or 2.2](../serving/wan.md#checkpoint-and-settings) snapshot to run the vLLM-Omni integration test.
-It serves 9, 81 and 9 frames in the same worker.
-The test uses two steps for Wan 2.1 and three for Wan 2.2 so that it exercises both experts.
-It checks the output range and shape and verifies that replaying the short request with the same seed reproduces the same frames.
-Without the checkpoint variable, this test is skipped.
+The [Wan profiles](../serving/wan.md) use the shared `--checkpoint PATH` option and model marker.
+Select the matching checkpoint ID to exercise both short and long requests through vLLM-Omni:
 
 ```bash
-FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-FURIOSA_WAN_CHECKPOINT=/path/to/Wan2.1-T2V-14B-Diffusers \
-python -m pytest integrations/furiosa-opt-vllm/tests/npu/test_wan.py
+python -m pytest -m 'model(name="Wan-AI/Wan2.2-T2V-A14B-Diffusers")' \
+    --checkpoint /path/to/Wan2.2-T2V-A14B-Diffusers \
+    integrations/furiosa-opt-vllm/tests/npu/test_wan.py
 ```
+
+The test uses two steps for Wan 2.1 and three for Wan 2.2 to exercise both experts.
+It repeats the short request after the long one to check seeded noise and causal decoder state.
 
 ## Reference outputs
 

@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from transformers import T5Tokenizer
 from integrations.conftest import Inventory
+from transformers import T5Tokenizer
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch

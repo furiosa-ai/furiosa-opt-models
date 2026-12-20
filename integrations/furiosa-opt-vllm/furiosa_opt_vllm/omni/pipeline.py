@@ -31,7 +31,10 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         normalize_and_validate_options(od_config, None)
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
-    pipelines = ("MiniMaxH3Pipeline", "WanPipeline")
+    pipelines = {
+        "MiniMaxH3Pipeline": engine.minimax_h3.Pipeline,
+        "WanPipeline": engine.wan.Pipeline,
+    }
     supported = od_config.model_class_name in pipelines
     # Check Omni's choice against the checkpoint before fetching shards or opening a device.
     index = path / "model_index.json"
@@ -51,7 +54,8 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         normalize_and_validate_options(od_config, boundary_ratio)
     wan = od_config.model_class_name == "WanPipeline"
     # Preserve the registry's refusal for other architectures before fetching weights.
-    check = engine.wan.Pipeline.check if wan else engine.minimax_h3.Pipeline.check
+    profile = pipelines.get(od_config.model_class_name or "", engine.minimax_h3.Pipeline)
+    check = profile.check
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
         check(checkpoint)
@@ -71,14 +75,15 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         tokenizer = T5Tokenizer.from_pretrained(
             path / "tokenizer", local_files_only=True, truncation_side="right"
         )
-        pipeline = engine.wan.Pipeline.load(checkpoint, engine.Device(engine.Placement.visible(range(engine.wan.Pipeline.chips), range(8))))
+        device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
+        pipeline = profile.load(checkpoint, device)
         od_config.max_num_seqs = pipeline.max_num_seqs
         return WanPipeline(pipeline, tokenizer)
 
-    profile = engine.minimax_h3.Pipeline
     served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
-    pipeline = profile.load(checkpoint, engine.Device(engine.Placement.visible(range(profile.chips), range(8))))
+    device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
+    pipeline = profile.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 
