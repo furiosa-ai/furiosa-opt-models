@@ -6,8 +6,8 @@ import urllib.request
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import post, serve
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import post, serve
 from pydantic import TypeAdapter
 from test_sleep import CHECKPOINT, PROMPTS
 

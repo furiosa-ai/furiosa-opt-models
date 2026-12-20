@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm
 from huggingface_hub import snapshot_download
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import leased_llm
 from pydantic import JsonValue, TypeAdapter
 from safetensors.torch import load, save
 from typing_extensions import TypedDict

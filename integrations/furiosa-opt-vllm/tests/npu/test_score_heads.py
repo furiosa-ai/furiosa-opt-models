@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import Reference, leased_llm
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import Reference, leased_llm
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:

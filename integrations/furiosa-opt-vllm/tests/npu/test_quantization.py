@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import leased_llm
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 

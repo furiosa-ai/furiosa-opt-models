@@ -125,7 +125,8 @@ Lifecycle support in other models does not establish H3 support.
 
 ### Tests
 
-H3 device tests run explicitly with `--h3` because they require four free chips and locally supplied inputs.
+H3 device tests use the `model(name="MiniMaxAI/MiniMax-H3")` marker for selection and the generic `local_checkpoint` marker for local inputs.
+They run only when `--checkpoint PATH` is supplied and require four free chips. The checkpoint option is registered by the selected NPU suite; include its test path in the command.
 Download the pinned checkpoint once and reuse its Hugging Face cache:
 
 ```bash
@@ -157,7 +158,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 Install the `omni` extra and supply the pinned private GPU capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`):
 
 ```bash
-python -m pytest --h3 --h3-checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
 ```
 
@@ -171,11 +172,12 @@ Keep reference files and test logs in private storage.
 Install the `diffusion` extra and run the end-to-end device case:
 
 ```bash
-python -m pytest --h3 --h3-checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
 ```
 
 The SGLang case checks native request orchestration, profile size, and the saved media file. SGLang validates finalized media before returning its file path. These checks do not compare media against an independent numerical reference.
+The vLLM capture begins with recorded text embeddings and compares raw frames and waveform samples; the SGLang case starts with a text prompt and returns an encoded media file. Reusing that capture requires matching the conditioning and comparing raw outputs before media encoding.
 
 ### Checkpoint access
 

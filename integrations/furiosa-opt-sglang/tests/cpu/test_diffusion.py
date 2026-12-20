@@ -13,12 +13,15 @@ import pytest
 import torch
 from integrations.conftest import Inventory
 
-from furiosa_opt_sglang.minimax_h3 import (
+from furiosa_opt_sglang.minimax_h3 import config as h3_config
+from furiosa_opt_sglang.minimax_h3 import modules as h3_modules
+from furiosa_opt_sglang.minimax_h3 import pipeline as h3_pipeline
+from furiosa_opt_sglang.minimax_h3.config import normalize_and_validate_options
+from furiosa_opt_sglang.minimax_h3.modules import (
     _AudioDecoderModule,
     _TextEncoderModule,
     _TransformerModule,
     _VideoDecoderModule,
-    normalize_and_validate_options,
 )
 
 
@@ -134,15 +137,13 @@ def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
 def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import furiosa_opt_engine.diffusion.minimax_h3.inputs as inputs
-
     observed: dict[str, object] = {}
 
     def prepare(component: object, *args: object, **kwargs: object) -> _Prepared:
         observed.update(kwargs)
         return _Prepared((np.zeros((1,), dtype=np.float32), np.zeros((1,), dtype=np.float32)))
 
-    monkeypatch.setattr(inputs, "prepare_transformer", prepare)
+    monkeypatch.setattr(h3_modules, "prepare_transformer", prepare)
     transformer = _TransformerModule(_Component(None))
     assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
     tags = torch.tensor([1], dtype=torch.int64)
@@ -168,7 +169,7 @@ def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
 
 
 def test_t2va_profile_rejects_other_h3_tasks() -> None:
-    from furiosa_opt_sglang.minimax_h3 import _T2VAProfileStage
+    from furiosa_opt_sglang.minimax_h3.pipeline import _T2VAProfileStage
 
     batch = SimpleNamespace(
         sampling_params=SimpleNamespace(
@@ -231,9 +232,7 @@ def _server_args(**updates: object) -> SimpleNamespace:
 def test_profile_pins_revision_and_rejects_engine_weight_offload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import furiosa_opt_sglang.minimax_h3 as minimax_h3
-
-    monkeypatch.setattr(minimax_h3.current_platform, "is_cpu", lambda: True)
+    monkeypatch.setattr(h3_config.current_platform, "is_cpu", lambda: True)
     options = _server_args()
     normalize_and_validate_options(options)
     assert options.revision == Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
@@ -278,7 +277,7 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
     from sglang.multimodal_gen.runtime.layers.attention import selector
 
     monkeypatch.setattr(selector, "get_global_forced_attn_backend", lambda: None)
-    config = minimax_h3.FuriosaMiniMaxH3PipelineConfig()
+    config = h3_config.FuriosaMiniMaxH3PipelineConfig()
     assert (
         config.resolve_transformer_attention_backend(
             _server_args(component_attention_backends="transformer=fa")
@@ -300,7 +299,7 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
 ) -> None:
     from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
 
-    from furiosa_opt_sglang.minimax_h3 import configure_vaes
+    from furiosa_opt_sglang.minimax_h3.config import configure_vaes
 
     loaded_paths: list[str] = []
 
@@ -369,8 +368,6 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
 def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
     shape: tuple[int, int, int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import furiosa_opt_sglang.minimax_h3 as minimax_h3
-
     params = SimpleNamespace(
         task="t2va",
         num_outputs_per_prompt=1,
@@ -382,8 +379,8 @@ def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
     plan = SimpleNamespace(
         shape=dict(zip(("width", "height", "frame_count", "fps"), shape, strict=True))
     )
-    monkeypatch.setattr(minimax_h3.resolved_plan, "minimax_h3_plan_from_batch", lambda _: plan)
-    stage = object.__new__(minimax_h3._T2VAProfileStage)
+    monkeypatch.setattr(h3_pipeline.resolved_plan, "minimax_h3_plan_from_batch", lambda _: plan)
+    stage = object.__new__(h3_pipeline._T2VAProfileStage)
     with pytest.raises(ValueError, match="1344x768, 124 frames at 24 FPS"):
         stage.forward(SimpleNamespace(sampling_params=params), _server_args())
     plan.shape.update(width=1344, height=768, frame_count=124, fps=24)
@@ -392,7 +389,7 @@ def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
 
 
 def test_video_postprocessor_preserves_checkpoint_settings() -> None:
-    from furiosa_opt_sglang.minimax_h3 import video_processor
+    from furiosa_opt_sglang.minimax_h3.config import video_processor
 
     options = SimpleNamespace(
         pipeline_config=SimpleNamespace(
@@ -430,9 +427,8 @@ def test_pipeline_rejects_unavailable_chip_placement_before_loading_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import furiosa_opt_engine as engine
-    import furiosa_opt_sglang.minimax_h3 as minimax_h3
 
-    monkeypatch.setattr(minimax_h3.current_platform, "is_cpu", lambda: True)
+    monkeypatch.setattr(h3_config.current_platform, "is_cpu", lambda: True)
 
     def unavailable(*_args: object) -> object:
         raise IndexError("not enough visible chips")
@@ -441,6 +437,6 @@ def test_pipeline_rejects_unavailable_chip_placement_before_loading_checkpoint(
         pytest.fail("checkpoint loading started before chip placement was validated")
 
     monkeypatch.setattr(engine, "Placement", SimpleNamespace(visible=unavailable))
-    monkeypatch.setattr(minimax_h3.MiniMaxH3Pipeline, "__init__", checkpoint_must_not_load)
+    monkeypatch.setattr(h3_pipeline.MiniMaxH3Pipeline, "__init__", checkpoint_must_not_load)
     with pytest.raises(IndexError, match="not enough visible chips"):
-        minimax_h3.FuriosaMiniMaxH3Pipeline("/unavailable/checkpoint", _server_args())
+        h3_pipeline.FuriosaMiniMaxH3Pipeline("/unavailable/checkpoint", _server_args())

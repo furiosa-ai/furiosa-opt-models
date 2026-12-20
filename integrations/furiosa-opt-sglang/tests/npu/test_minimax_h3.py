@@ -10,13 +10,17 @@ from integrations.conftest import Device, Inventory
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 
-@pytest.mark.h3
-@pytest.mark.model("MiniMaxAI/MiniMax-H3")
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_sglang_generates_t2va_on_four_rngd_chips(
-    h3_checkpoint: Path,
+    local_checkpoint: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    checkpoint = h3_checkpoint
+    checkpoint = local_checkpoint
+    if not (checkpoint / "model_index.json").is_file():
+        checkpoint /= "FL2VA"
+    if not checkpoint.is_dir():
+        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
     for parent in (checkpoint, *checkpoint.parents):
         if parent.parent.name == "snapshots" and parent.name != REVISION:
             pytest.fail("local H3 snapshot revision differs from the pinned profile", pytrace=False)

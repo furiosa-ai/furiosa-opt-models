@@ -4,9 +4,9 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Row, Session
 from integrations.reference import GreedyCache, Reference
+from integrations.vllm_test_support import leased_llm
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig, PreTrainedModel, PreTrainedTokenizerBase

@@ -389,19 +389,6 @@ class GroupOrder:
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("furiosa")
     group.addoption(
-        "--h3-checkpoint",
-        type=Path,
-        default=None,
-        metavar="PATH",
-        help="pinned local H3 checkpoint root or FL2VA directory",
-    )
-    group.addoption(
-        "--h3",
-        action="store_true",
-        default=False,
-        help="run four-chip H3 tests with a pinned local checkpoint and reference assets",
-    )
-    group.addoption(
         "--all-models",
         action="store_true",
         default=False,
@@ -415,30 +402,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
-def h3_checkpoint_path(config: pytest.Config) -> Path:
-    """Resolve the explicitly selected local H3 partition before acquiring chips."""
-    selected: Path | None = config.getoption("--h3-checkpoint")
-    if selected is None:
-        pytest.fail("--h3 requires --h3-checkpoint PATH", pytrace=False)
-    # Keep cache overlays in the caller's namespace instead of following shared-cache links.
-    checkpoint = Path(os.path.abspath(selected))
-    if checkpoint.name != "FL2VA":
-        checkpoint /= "FL2VA"
-    if not checkpoint.is_dir():
-        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
-    return checkpoint
-
-
-@pytest.fixture(scope="module")
-def h3_checkpoint(pytestconfig: pytest.Config) -> Path:
-    return h3_checkpoint_path(pytestconfig)
-
-
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
-    config.addinivalue_line(
-        "markers", "h3: requires --h3, four chips, and the pinned local H3 checkpoint"
-    )
     if not config.pluginmanager.hasplugin("xdist"):
         config.addinivalue_line(
             "markers", "xdist_group(name): run marked tests on one xdist worker"
@@ -449,8 +414,4 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    disabled = pytest.mark.skip(reason="H3 requires explicit --h3 and local inputs")
-    for item in items:
-        if item.get_closest_marker("h3") is not None and not item.config.getoption("--h3"):
-            item.add_marker(disabled)
     GroupOrder.assign(items)

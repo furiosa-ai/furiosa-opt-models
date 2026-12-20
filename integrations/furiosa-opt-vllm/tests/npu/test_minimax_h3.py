@@ -1,6 +1,6 @@
 """Opt-in H3 external-reference and native callback contracts.
 
-Run this module with --h3, --h3-checkpoint PATH (local FL2VA directory or repository root),
+Run this module with --checkpoint PATH (local FL2VA directory or repository root),
 --references (the parent of the private reference tag directory, defaulting to the XDG cache), and
 four explicitly selected FURIOSA_VISIBLE_CHIPS. All inputs are local and comparisons stay in memory.
 """
@@ -101,8 +101,12 @@ def reference_tag() -> str:
 
 
 @pytest.fixture(scope="module")
-def h3_reference(reference: Path, h3_checkpoint: Path) -> H3Reference:
-    checkpoint = h3_checkpoint
+def h3_reference(reference: Path, local_checkpoint: Path) -> H3Reference:
+    checkpoint = local_checkpoint
+    if not (checkpoint / "model_index.json").is_file():
+        checkpoint /= "FL2VA"
+    if not checkpoint.is_dir():
+        pytest.fail(f"FL2VA checkpoint directory missing at {checkpoint}", pytrace=False)
     # Check an available Hub snapshot identity; copied local directories still undergo the
     # engine's full component-schema and strict weight validation when loaded below.
     for parent in (checkpoint, *checkpoint.parents):
@@ -325,8 +329,8 @@ def compare(
         pytest.fail(f"{name}: cosine={cosine:.9f}, relative L2={relative:.9f}", pytrace=False)
 
 
-@pytest.mark.h3
-@pytest.mark.model("MiniMaxAI/MiniMax-H3")
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
@@ -399,8 +403,8 @@ def callback_deadline(h3_forward: Forward) -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("callback_deadline")
-@pytest.mark.h3
-@pytest.mark.model("MiniMaxAI/MiniMax-H3")
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
@@ -422,8 +426,8 @@ def test_refuses_same_thread_calls_while_handle_is_live(
 
 
 @pytest.mark.usefixtures("callback_deadline")
-@pytest.mark.h3
-@pytest.mark.model("MiniMaxAI/MiniMax-H3")
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward: Forward) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
     ids = torch.tensor([1], dtype=torch.int64)
@@ -467,8 +471,8 @@ def test_callback_refuses_same_pipeline_reentry(h3_pipeline: Loaded, h3_forward:
 
 @pytest.mark.parametrize("failure_kind", ["python", "reentry"])
 @pytest.mark.usefixtures("callback_deadline")
-@pytest.mark.h3
-@pytest.mark.model("MiniMaxAI/MiniMax-H3")
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_callback_exception_invalidates_cache(
     h3_pipeline: Loaded, h3_forward: Forward, failure_kind: str
 ) -> None:
@@ -506,8 +510,8 @@ def test_callback_exception_invalidates_cache(
 
 
 @pytest.mark.usefixtures("callback_deadline")
-@pytest.mark.h3
-@pytest.mark.model("MiniMaxAI/MiniMax-H3")
+@pytest.mark.local_checkpoint
+@pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_callback_allows_queued_other_thread_reset(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
