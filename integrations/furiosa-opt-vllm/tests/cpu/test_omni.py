@@ -4,10 +4,13 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
+from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 from furiosa_opt_vllm.omni.components import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
+
+REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 
 @pytest.fixture
@@ -21,7 +24,7 @@ def remote_checkpoint(
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
 
     repository = tmp_path / "repository"
-    snapshot = tmp_path / "hub" / "snapshots" / "test-revision"
+    snapshot = tmp_path / "hub" / "snapshots" / REVISION
     files = {
         "model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "FL2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
@@ -46,7 +49,7 @@ def remote_checkpoint(
         **_: object,
     ) -> str:
         assert repo_id == "test-org/checkpoint"
-        assert revision == "test-revision"
+        assert revision == REVISION
         allowed = [allow_patterns] if isinstance(allow_patterns, str) else allow_patterns
         ignored = [ignore_patterns] if isinstance(ignore_patterns, str) else ignore_patterns or []
         snapshot.mkdir(parents=True, exist_ok=True)
@@ -106,7 +109,7 @@ def test_refuses_remote_options_before_weights(
         **{
             "model": "test-org/checkpoint",
             "model_class_name": "MiniMaxH3Pipeline",
-            "revision": "test-revision",
+            "revision": REVISION,
             "enforce_eager": True,
             **overrides,
         }
@@ -115,7 +118,7 @@ def test_refuses_remote_options_before_weights(
         build(od_config=config)
     assert str(refused.value) == reason
     _, _, transferred = remote_checkpoint
-    assert transferred  # Resolution may fetch metadata, but must never fetch weights.
+    assert not transferred  # Startup refusals must precede even metadata downloads.
 
 
 @pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline"])
@@ -135,7 +138,7 @@ def test_preserves_remote_architecture_refusal(
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
         model_class_name=model_class,
-        revision="test-revision",
+        revision=REVISION,
         enforce_eager=True,
     )
     with pytest.raises(NotImplementedError) as refused:
