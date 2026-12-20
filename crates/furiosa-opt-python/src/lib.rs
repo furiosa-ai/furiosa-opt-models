@@ -59,25 +59,25 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Calls
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
-    diffusion_submodule(module)?;
+    native_submodule(module, "diffusion", model::diffusion::register)?;
     Ok(())
 }
 
-/// Registers diffusion bindings under the Python package that groups their public APIs.
-fn diffusion_submodule(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let parent = module.name()?;
-    let parent = parent.to_str()?;
-    let package = parent
-        .rsplit_once('.')
-        .map_or(parent, |(package, _)| package);
-    let qualified = format!("{package}.diffusion._native");
+/// Register an ordinary nested extension module without occupying its public Python package.
+pub(crate) fn native_submodule(
+    module: &Bound<'_, PyModule>,
+    name: &str,
+    classes: impl FnOnce(&Bound<'_, PyModule>) -> PyResult<()>,
+) -> PyResult<()> {
+    let qualified = format!("{}.{name}", module.name()?);
     let child = PyModule::new(module.py(), &qualified)?;
-    model::diffusion::register(&child)?;
+    classes(&child)?;
+    module.add(name, &child)?;
     module
         .py()
         .import("sys")?
         .getattr("modules")?
-        .set_item(&qualified, child)
+        .set_item(qualified, child)
 }
 
 /// Adds the submodule `name`, whose classes `classes` adds, to `module`.

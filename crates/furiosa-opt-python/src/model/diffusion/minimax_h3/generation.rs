@@ -1,6 +1,6 @@
 //! Mechanical Python conversion for the native H3 generation lifecycle.
 
-use super::super::diffusion::{Callback, GenerationOutput};
+use super::super::{Callback, GenerationOutput};
 use super::{Pipeline, floats, tensor_shape};
 use crate::Error;
 use crate::tensor::HostTensor;
@@ -99,7 +99,6 @@ pub(super) fn generate(
         },
     };
     let component = slf.into_super();
-    let _admission = component.admit()?;
     let owner = Arc::clone(&component.pipeline);
     let result = py.detach(|| block_on(owner.generate(input, &mut control)));
     if let Some(error) = control.take_error() {
@@ -119,9 +118,17 @@ pub(super) fn generate(
     } else {
         let count = output.trajectory.len();
         let values: Vec<f32> = output.trajectory.into_iter().flatten().collect();
-        let trajectory = values
-            .into_pyarray(py)
-            .call_method1("reshape", ((count, 1, 24, 37, 48, 84),))?;
+        let trajectory = values.into_pyarray(py).call_method1(
+            "reshape",
+            ((
+                count,
+                engine::Pipeline::VIDEO_NOISE_SHAPE[0],
+                engine::Pipeline::VIDEO_NOISE_SHAPE[1],
+                engine::Pipeline::VIDEO_NOISE_SHAPE[2],
+                engine::Pipeline::VIDEO_NOISE_SHAPE[3],
+                engine::Pipeline::VIDEO_NOISE_SHAPE[4],
+            ),),
+        )?;
         let times = output.trajectory_timesteps.into_pyarray(py);
         (Some(trajectory.unbind()), Some(times.into_any().unbind()))
     };

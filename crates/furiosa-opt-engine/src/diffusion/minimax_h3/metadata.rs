@@ -126,17 +126,13 @@ impl FrameworkMetadata {
                     || self.unique_timesteps[self.inverse_indices[row]] != time
             }) {
                 return Err(invalid(
-                    "compiled transformer requires video/audio tags 0/2, encoder text tags 0 or 1, and one timestep per media modality",
+                    "compiled transformer requires video/audio tags 0/2, encoder text tag 1 (video-role text tag 0 is unsupported), and one timestep per media modality",
                 ));
             }
         }
-        if self
-            .text_rows
-            .iter()
-            .any(|&row| !matches!(self.token_tags[row], 0 | 1))
-        {
+        if self.text_rows.iter().any(|&row| self.token_tags[row] != 1) {
             return Err(invalid(
-                "compiled transformer requires video/audio tags 0/2, encoder text tags 0 or 1, and one timestep per media modality",
+                "compiled transformer requires video/audio tags 0/2, encoder text tag 1 (video-role text tag 0 is unsupported), and one timestep per media modality",
             ));
         }
         if let Some(layout) = self.video_layout {

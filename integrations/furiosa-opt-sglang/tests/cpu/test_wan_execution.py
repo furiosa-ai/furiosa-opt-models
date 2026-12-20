@@ -1,0 +1,87 @@
+"""Paired Wan request/noise/output contract, without loading a checkpoint."""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+
+import numpy as np
+import pytest
+import torch
+from transformers import T5Tokenizer
+
+from furiosa_opt_sglang.wan.pipeline import _GenerateStage
+
+
+@pytest.mark.parametrize("boundary_ratio", [None, 0.875])
+def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) -> None:
+    tokenizer = T5Tokenizer(
+        vocab=[("<pad>", 0.0), ("</s>", 0.0), ("<unk>", 0.0), ("▁red", 0.0), ("▁blue", 0.0)],
+        extra_ids=0,
+    )
+    rgb = np.linspace(-1, 1, 9 * 2 * 4 * 3, dtype=np.float32).reshape(9, 2, 4, 3)
+    generate = Mock(return_value=SimpleNamespace(video=rgb))
+    owner = SimpleNamespace(
+        boundary_ratio=boundary_ratio,
+        noise_shape=lambda _frames: (16, 3, 60, 104),
+        generate=generate,
+    )
+    stage = _GenerateStage(owner, tokenizer)
+    stage.progress_bar = MagicMock()
+    params = SimpleNamespace(
+        prompt="red blue " * 300,
+        negative_prompt="blue red " * 300,
+        num_outputs_per_prompt=1,
+        task_type="t2v",
+        image_path=None,
+        video_path=None,
+        condition_inputs=None,
+        num_frames=9,
+        width=832,
+        height=480,
+        num_inference_steps=None,
+        guidance_scale=5.0 if boundary_ratio is None else 4.0,
+        guidance_scale_2=None,
+        guidance_rescale=0.0,
+        flow_shift=None,
+        enable_teacache=False,
+        enable_cache_dit=False,
+        enable_spectrum=False,
+        quality=None,
+        true_cfg_scale=None,
+        diffusers_kwargs={},
+        return_trajectory_latents=False,
+        return_trajectory_decoded=False,
+    )
+    batch = SimpleNamespace(
+        sampling_params=params,
+        generator=torch.Generator().manual_seed(0),
+        prompt_embeds=[],
+        negative_prompt_embeds=None,
+        latents=None,
+        max_sequence_length=None,
+        metrics=None,
+        usage=None,
+    )
+    server = SimpleNamespace(
+        pipeline_config=SimpleNamespace(post_decoding=lambda value, _args: value)
+    )
+    output = stage.forward(batch, server)
+    positive, negative, noise = generate.call_args.args
+    assert positive == [3, 4] * 255 + [3, 1]
+    assert negative == [4, 3] * 255 + [4, 1]
+    kwargs = generate.call_args.kwargs.copy()
+    checkpoint = kwargs.pop("checkpoint")
+    assert callable(checkpoint)
+    steps = 50 if boundary_ratio is None else 40
+    assert kwargs == {"num_frames": 9, "num_inference_steps": steps}
+    expected = torch.randn(
+        (1, 16, 3, 60, 104), generator=torch.Generator().manual_seed(0), dtype=torch.float32
+    )
+    assert np.array_equal(noise, expected[0].numpy())
+    assert np.array_equal(
+        output.output.numpy(), (np.moveaxis(rgb, -1, 0)[None] + np.float32(1)) / np.float32(2)
+    )
+    progress = stage.progress_bar.return_value.__enter__.return_value
+    progress.n = 0
+    checkpoint(steps, steps)
+    assert progress.total == steps
+    progress.update.assert_called_once_with(steps)

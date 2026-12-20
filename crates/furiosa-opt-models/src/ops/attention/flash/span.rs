@@ -2,7 +2,7 @@
 
 use super::{
     Attended, Calculate, Channel, ChannelMajor, Groups, Head, Key, Last, LoadScore, OnlineSoftmax,
-    Queries, Register, Rows, Tail, TailRows, Tokens, Transpose, Unit, Whole,
+    Queries, Register, Rows, Tail, TailRows, Tokens as FullTokens, Transpose, Unit, Whole,
 };
 use crate::Op;
 use crate::tensor::axis::Single;
@@ -13,10 +13,26 @@ axes![Keys = 512];
 /// This operation consumes exactly the first quarter of one packed key span.
 pub(crate) const KEY_ROWS: usize = Keys::SIZE;
 const KEYS_PER_SLICE: usize = KEY_ROWS / 32;
+/// Exactly the 512 keys consumed by this kernel, with no unused 1,536-row suffix.
+pub(crate) type Tokens<Pairs, Chips> = FullTokens<Single, Pairs, Chips, Keys>;
+
+/// Retain only the prefix each head consumes, preserving head-major row order.
+pub(crate) fn compact<Pairs: AxisName, Chips: M>(
+    device: &mut Device,
+    source: &FullTokens<Single, Pairs, Chips>,
+) -> Tokens<Pairs, Chips> {
+    let prefix = source.view().tile::<m![super::Span], { KEY_ROWS }, m![Pairs, super::Duo, Single, super::Span = { KEY_ROWS } # super::Span, super::Head]>(0);
+    // SAFETY: only the 512-row storage axis is renamed; every head keeps its first 512 rows.
+    let prefix = unsafe {
+        prefix.reshape::<Chips, m![Pairs, super::Duo, Single, Keys # super::Span, super::Head]>()
+    };
+    prefix.to_hbm(&mut device.tdma)
+}
+
 type Inputs<'a, R, Pairs, Chips> = (
     &'a Queries<R, Pairs, Chips>,
-    &'a Tokens<Single, Pairs, Chips>,
-    &'a Tokens<Single, Pairs, Chips>,
+    &'a Tokens<Pairs, Chips>,
+    &'a Tokens<Pairs, Chips>,
 );
 
 /// Attend each query to exactly the first KEY_ROWS packed keys. Every key participates.
@@ -25,8 +41,8 @@ type Inputs<'a, R, Pairs, Chips> = (
 pub(crate) fn attend<R: AxisName, Pairs: AxisName, Chips: M>(
     device: &mut Device,
     query: &Queries<R, Pairs, Chips>,
-    key: &Tokens<Single, Pairs, Chips>,
-    value: &Tokens<Single, Pairs, Chips>,
+    key: &Tokens<Pairs, Chips>,
+    value: &Tokens<Pairs, Chips>,
     scale: f32,
 ) -> Queries<R, Pairs, Chips> {
     const {
@@ -74,9 +90,10 @@ fn attend_tile<U: Unit<Pairs>, R: AxisName, Pairs: AxisName, Chips: M>(
 ) {
     for unit in 0..Pairs::SIZE.div_ceil(U::PAIRS) {
         let query = U::queries(device, query, from, unit);
-        let key =
-            U::tokens::<Single, Chips, Keys, KEYS_PER_SLICE, { Keys::SIZE }>(device, key, unit, 0);
-        let value = U::tokens::<Single, Chips, Keys, KEYS_PER_SLICE, { Keys::SIZE }>(
+        let key = U::tokens::<Single, Chips, Keys, KEYS_PER_SLICE, { Keys::SIZE }, _>(
+            device, key, unit, 0,
+        );
+        let value = U::tokens::<Single, Chips, Keys, KEYS_PER_SLICE, { Keys::SIZE }, _>(
             device, value, unit, 0,
         );
         let score = LoadScore.forward(device, key);
@@ -128,6 +145,28 @@ mod tests {
     type Video = Queries<VideoRows, Pairs, Chips>;
     const SCALE: f32 = std::f32::consts::FRAC_1_SQRT_2 / 8.0;
 
+    #[test]
+    fn retained_prompt_storage_has_exactly_the_attended_prefix_per_head() {
+        type Full = m![Pairs, Duo, Single, super::super::Span, Head];
+        type Compact = m![Pairs, Duo, Single, Keys, Head];
+        assert_eq!(Compact::SIZE * 4, Full::SIZE);
+        assert_eq!(Keys::SIZE, 512);
+        // Each head keeps its own 512-row prefix, not the first 512 rows of a flattened buffer.
+        let source: Vec<usize> = (0..Full::SIZE).collect();
+        let retained: Vec<usize> = source
+            .chunks_exact(super::super::Span::SIZE * Head::SIZE)
+            .flat_map(|head| head[..KEY_ROWS * Head::SIZE].iter().copied())
+            .collect();
+        assert_eq!(retained.len(), Compact::SIZE);
+        for (head, values) in retained.chunks_exact(KEY_ROWS * Head::SIZE).enumerate() {
+            assert_eq!(values[0], head * super::super::Span::SIZE * Head::SIZE);
+            assert_eq!(
+                values[values.len() - 1],
+                head * super::super::Span::SIZE * Head::SIZE + KEY_ROWS * Head::SIZE - 1
+            );
+        }
+    }
+
     #[device(chip = 4)]
     fn attend_prompt(
         device: &mut Device,
@@ -144,6 +183,8 @@ mod tests {
         let pack = PackKeys::<Single>::default();
         let key = pack.forward(device, (work.with(&key), &plan));
         let value = pack.forward(device, (work.with(&value), &plan));
+        let key = compact(device, &key);
+        let value = compact(device, &value);
         attend(device, query, &key, &value, SCALE)
     }
 

@@ -1,7 +1,6 @@
 //! Register the Wan text-to-video family on the caller's placement.
 
-use super::{Pipeline, experts::Model};
-use crate::load;
+use super::{Pipeline, experts, runtime::Model};
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use furiosa_opt_models::load::{Checkpoint, Context, LoadError};
 use furiosa_opt_models::models::diffusion::wan::{Chips, Inputs};
@@ -21,22 +20,7 @@ impl Pipeline {
     }
 
     fn check_entry(checkpoint: &Checkpoint) -> Result<&'static Implementation, LoadError> {
-        let (name, implementations) = load::resolve_architecture(checkpoint, None)?;
-        Implementation::choose_pipeline::<Self>(name, implementations, checkpoint)
-    }
-
-    /// Check the four-chip placement before reading the component documents or weights.
-    pub fn load(source: &Checkpoint, device: &mut Device) -> Result<Self, LoadError> {
-        Self::check_entry(source)?;
-        Self::check_placement(device.placement())?;
-        let prepared = <Self as RegistryPipeline>::prepare(source, Self::inputs(source)?)?;
-        let weights = prepared.load(&mut Context::new(&mut *device))?;
-        Ok(Self {
-            experts: Model::new(weights.experts)?,
-            text: weights.text,
-            decoder: weights.decoder,
-            placement: device.placement().clone(),
-        })
+        crate::diffusion::check_entry::<Self>(checkpoint)
     }
 }
 
@@ -86,5 +70,21 @@ fn unsupported(name: &str, reason: &str) -> LoadError {
     LoadError::Unsupported {
         name: name.into(),
         reason: reason.into(),
+    }
+}
+
+impl Model {
+    /// Check the four-chip placement before reading the component documents or weights.
+    pub fn load(source: &Checkpoint, device: &mut Device) -> Result<Self, LoadError> {
+        Pipeline::check_entry(source)?;
+        Pipeline::check_placement(device.placement())?;
+        let prepared = <Pipeline as RegistryPipeline>::prepare(source, Pipeline::inputs(source)?)?;
+        let weights = prepared.load(&mut Context::new(&mut *device))?;
+        Ok(Self {
+            experts: experts::Model::new(weights.experts)?,
+            text: weights.text,
+            decoder: weights.decoder,
+            placement: device.placement().clone(),
+        })
     }
 }

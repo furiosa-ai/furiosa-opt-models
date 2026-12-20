@@ -1,47 +1,22 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
-mod generation;
-use super::diffusion::GenerationOutput;
+use super::super::Admission;
 
-use super::Checkpoint;
 use crate::tensor::{Device, HostTensor};
 use crate::{Error, Shared};
 use furiosa_opt_engine::diffusion::minimax_h3 as engine;
-use furiosa_opt_engine::residency::{SharedDevice, block_on};
+use furiosa_opt_engine::residency::block_on;
 use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
-use std::{
-    collections::HashSet,
-    sync::{Arc, Mutex, PoisonError},
-    thread::{self, ThreadId},
-};
+use std::sync::{Arc, Mutex, PoisonError};
 
-pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(normalize_metadata, module)?)?;
-    module.add_class::<Component>()?;
-    module.add_class::<Pipeline>()?;
-    module.add_class::<Transformer>()?;
-    module.add_class::<TextEncoder>()?;
-    module.add_class::<VideoDecoder>()?;
-    module.add_class::<AudioDecoder>()?;
-    module.add_class::<PreparedStep>()?;
-    module.add_class::<Output>()?;
-    module.add_class::<PreparedText>()?;
-    module.add_class::<Encoded>()?;
-    module.add_class::<PreparedAudio>()?;
-    module.add_class::<AudioOutput>()?;
-    module.add_class::<PreparedVideo>()?;
-    module.add_class::<VideoDecoding>()?;
-    Ok(())
-}
-
-#[gen_stub_pyfunction(module = "engine.diffusion._native")]
+#[gen_stub_pyfunction(module = "engine.diffusion.minimax_h3")]
 #[pyfunction]
-fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
+pub(super) fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
     macro_rules! field {
         ($name:literal, $type:ty) => {
             data.get_item($name)?
@@ -85,76 +60,21 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
     Ok(result.unbind())
 }
 
-fn object(
-    py: Python<'_>,
-    pipeline: Arc<engine::Pipeline>,
-    context: Shared,
-) -> PyResult<Py<Pipeline>> {
-    Py::new(
-        py,
-        (
-            Pipeline,
-            Component {
-                pipeline,
-                context,
-                callers: Arc::default(),
-            },
-        ),
-    )
-}
-
 /// Shared ownership and placement of a pipeline or any of its component views.
 #[gen_stub_pyclass]
-#[pyclass(frozen, subclass, module = "engine.diffusion._native")]
+#[pyclass(frozen, subclass, module = "engine.diffusion.minimax_h3")]
 #[derive(Clone)]
-pub(super) struct Component {
-    pipeline: Arc<engine::Pipeline>,
-    context: Shared,
-    callers: Arc<Mutex<HashSet<ThreadId>>>,
+pub(in crate::model::diffusion) struct Component {
+    pub(super) pipeline: Arc<engine::Pipeline>,
+    pub(super) context: Shared,
 }
 
 impl Component {
-    fn admit(&self) -> PyResult<Admission> {
-        let thread = thread::current().id();
-        let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
-        if !callers.insert(thread) {
-            return Err(reentry());
-        }
-        Ok(Admission {
-            callers: Arc::clone(&self.callers),
-            thread,
-        })
-    }
-}
-
-// A synchronous Python call cannot wait for a handle that the same caller still owns.
-// Each thread enters independently. The engine continues to serialize the actual device work.
-struct Admission {
-    callers: Arc<Mutex<HashSet<ThreadId>>>,
-    thread: ThreadId,
-}
-
-impl Admission {
-    fn transfer(&mut self) -> PyResult<()> {
-        let thread = thread::current().id();
-        if thread != self.thread {
-            let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
-            if !callers.insert(thread) {
-                return Err(reentry());
-            }
-            callers.remove(&self.thread);
-            self.thread = thread;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Admission {
-    fn drop(&mut self) {
-        self.callers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.thread);
+    pub(super) fn admit(&self) -> PyResult<Admission> {
+        self.pipeline
+            .device()
+            .admit_request()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 }
 
@@ -171,7 +91,9 @@ impl<T> Admitted<T> {
         mut self,
         forward: impl FnOnce(T) -> Result<U, Error>,
     ) -> Result<Admitted<U>, Error> {
-        self.admission.transfer()?;
+        self.admission
+            .transfer()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
         let Self { work, admission } = self;
         Ok(Admitted {
             work: forward(work)?,
@@ -216,169 +138,10 @@ impl Component {
     }
 }
 
-/// The complete four-chip H3 pipeline, with one serialized request memo and streamed encoder.
-#[gen_stub_pyclass]
-#[pyclass(
-    frozen,
-    extends = Component,
-    name = "H3Pipeline",
-    module = "engine.diffusion._native"
-)]
-pub(super) struct Pipeline;
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl Pipeline {
-    #[classattr]
-    fn chips() -> usize {
-        engine::Pipeline::CHIPS
-    }
-
-    #[classattr]
-    fn noise_shapes() -> ((usize, usize, usize, usize, usize), (usize, usize, usize)) {
-        let [b, c, t, h, w] = engine::Pipeline::VIDEO_NOISE_SHAPE;
-        let [a, n, d] = engine::Pipeline::AUDIO_NOISE_SHAPE;
-        ((b, c, t, h, w), (a, n, d))
-    }
-
-    #[classattr]
-    fn output_shape() -> (usize, usize, usize, usize, usize) {
-        let [b, c, t, h, w] = engine::Pipeline::OUTPUT_SHAPE;
-        (b, c, t, h, w)
-    }
-
-    #[classattr]
-    fn rates() -> (usize, usize) {
-        (engine::Pipeline::FPS, engine::Pipeline::AUDIO_SAMPLE_RATE)
-    }
-
-    #[classattr]
-    fn default_steps() -> usize {
-        engine::Sampling::default().steps
-    }
-
-    #[classattr]
-    fn max_text_tokens() -> usize {
-        engine::Pipeline::MAX_TEXT_TOKENS
-    }
-
-    #[classattr]
-    fn revision() -> &'static str {
-        furiosa_opt_engine::inventory::revision("MiniMaxAI/MiniMax-H3")
-            .expect("the model inventory pins MiniMaxAI/MiniMax-H3")
-    }
-
-    #[classattr]
-    fn names() -> (&'static str, &'static str, &'static str, &'static str) {
-        ("transformer", "text_encoder", "video_vae", "audio_vae")
-    }
-
-    /// Check registry selection and component documents without reading weights or opening a
-    /// device.
-    ///
-    /// Raises:
-    ///     ValueError: The checkpoint names no H3 pipeline or a component document is malformed.
-    ///     NotImplementedError: The selected implementation is not this pipeline.
-    #[staticmethod]
-    fn check(checkpoint: &Checkpoint) -> Result<(), Error> {
-        engine::Pipeline::check(&checkpoint.0)?;
-        Ok(())
-    }
-
-    /// Prepare checked host weights and place the pipeline on `device`.
-    ///
-    /// Raises:
-    ///     ValueError: As `check` does, or a tensor is missing, unexpected or malformed.
-    ///     NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
-    ///     RuntimeError: The device fails.
-    #[staticmethod]
-    fn load(
-        py: Python<'_>,
-        checkpoint: &Checkpoint,
-        device: &Device,
-    ) -> Result<Py<Pipeline>, Error> {
-        let shared = py.detach(|| SharedDevice::bind(device.0.clone()));
-        let prepared = py.detach(|| engine::Prepared::load(&checkpoint.0, shared.placement()))?;
-        let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
-        Ok(object(py, pipeline, device.0.clone())?)
-    }
-
-    /// Execute the native model request; Python only converts its inputs and completed arrays.
-    #[pyo3(signature = (video_noise, audio_noise, *, tokens=None, num_inference_steps=50, video_shift=None, audio_shift=None, solver="euler", schedule_policy="strict", cache_threshold=None, cache_coefficients=None, checkpoint=None, refine=None, retain_trajectory=false, cache_enabled=false, encoded_prompt=None, token_tags=None))]
-    fn generate(
-        slf: PyRef<'_, Self>,
-        video_noise: &HostTensor,
-        audio_noise: &HostTensor,
-        tokens: Option<Vec<i32>>,
-        num_inference_steps: usize,
-        video_shift: Option<f64>,
-        audio_shift: Option<f64>,
-        solver: &str,
-        schedule_policy: &str,
-        cache_threshold: Option<f64>,
-        cache_coefficients: Option<Vec<f64>>,
-        checkpoint: Option<Py<PyAny>>,
-        refine: Option<f64>,
-        retain_trajectory: bool,
-        cache_enabled: bool,
-        encoded_prompt: Option<&HostTensor>,
-        token_tags: Option<Vec<i64>>,
-    ) -> Result<GenerationOutput, Error> {
-        generation::generate(
-            slf,
-            video_noise,
-            audio_noise,
-            tokens,
-            num_inference_steps,
-            video_shift,
-            audio_shift,
-            solver,
-            schedule_policy,
-            cache_threshold,
-            cache_coefficients,
-            checkpoint,
-            refine,
-            retain_trajectory,
-            cache_enabled,
-            encoded_prompt,
-            token_tags,
-        )
-    }
-
-    #[getter]
-    fn max_num_seqs(&self) -> usize {
-        1
-    }
-
-    #[getter]
-    fn transformer(slf: PyRef<'_, Self>) -> PyResult<Py<Transformer>> {
-        let py = slf.py();
-        Py::new(py, (Transformer, slf.into_super().clone()))
-    }
-
-    #[getter]
-    fn text_encoder(slf: PyRef<'_, Self>) -> PyResult<Py<TextEncoder>> {
-        let py = slf.py();
-        Py::new(py, (TextEncoder, slf.into_super().clone()))
-    }
-
-    #[getter]
-    fn video_vae(slf: PyRef<'_, Self>) -> PyResult<Py<VideoDecoder>> {
-        let py = slf.py();
-        Py::new(py, (VideoDecoder, slf.into_super().clone()))
-    }
-
-    #[getter]
-    fn audio_vae(slf: PyRef<'_, Self>) -> PyResult<Py<AudioDecoder>> {
-        let py = slf.py();
-        Py::new(py, (AudioDecoder, slf.into_super().clone()))
-    }
-}
-
 /// Transformer evaluations and optional retained rows, with solver updates in the framework.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion._native")]
-pub(super) struct Transformer;
+#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct Transformer;
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -472,8 +235,8 @@ impl Transformer {
 
 /// Uploaded transformer operands. Each prepared call can be consumed exactly once.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct PreparedStep {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct PreparedStep {
     call: Mutex<Option<AdmittedStep<engine::PreparedStep>>>,
 }
 
@@ -524,8 +287,8 @@ impl PreparedStep {
 
 /// Accepted device velocities; waiting retains both staging admission and unpublished cache.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct Output {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct Output {
     result: Mutex<Option<AdmittedStep<engine::Output>>>,
 }
 
@@ -562,8 +325,8 @@ impl Output {
 
 /// The first 50 text layers before final normalization, on the pipeline's same four chips.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion._native")]
-pub(super) struct TextEncoder;
+#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct TextEncoder;
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -625,8 +388,8 @@ fn prepare_text(
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct PreparedText {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct PreparedText {
     call: Mutex<Option<Admitted<engine::PreparedText>>>,
     tokens: usize,
 }
@@ -646,8 +409,8 @@ impl PreparedText {
 
 /// Device encoder rows, before final normalization.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct Encoded {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct Encoded {
     rows: Mutex<Option<Admitted<engine::Encoded>>>,
     tokens: usize,
 }
@@ -680,8 +443,8 @@ impl Encoded {
 
 /// The original video decoder, tile order and stitching, with optional last-frame trimming.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion._native")]
-pub(super) struct VideoDecoder;
+#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct VideoDecoder;
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -713,8 +476,8 @@ impl VideoDecoder {
 
 /// The original stereo audio decoder, returning channel-major FP32 waveform samples.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion._native")]
-pub(super) struct AudioDecoder;
+#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct AudioDecoder;
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -737,8 +500,8 @@ impl AudioDecoder {
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct PreparedAudio {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct PreparedAudio {
     call: Mutex<Option<Admitted<engine::PreparedAudio>>>,
 }
 
@@ -756,8 +519,8 @@ impl PreparedAudio {
 
 /// Accepted device waveform; host conversion removes only the original per-channel padding.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct AudioOutput {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct AudioOutput {
     waveform: Mutex<Option<Admitted<engine::AudioOutput>>>,
 }
 
@@ -783,8 +546,8 @@ impl AudioOutput {
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct PreparedVideo {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct PreparedVideo {
     call: Mutex<Option<Admitted<engine::PreparedVideo>>>,
 }
 
@@ -802,8 +565,8 @@ impl PreparedVideo {
 
 /// Ongoing two-slot video decoding. Final frames require ordered CPU download and stitching.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion._native")]
-pub(super) struct VideoDecoding {
+#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+pub(in crate::model::diffusion) struct VideoDecoding {
     stream: Mutex<Option<Admitted<engine::VideoDecoding>>>,
 }
 
@@ -831,12 +594,6 @@ impl VideoDecoding {
 
 fn consumed() -> PyErr {
     PyRuntimeError::new_err("H3 prepared call or device result has already been consumed")
-}
-
-fn reentry() -> PyErr {
-    PyRuntimeError::new_err(
-        "cannot reenter an H3 pipeline while this thread holds a prepared call or device result",
-    )
 }
 
 fn take<T>(slot: &Mutex<Option<T>>) -> PyResult<T> {
@@ -868,7 +625,7 @@ fn host(value: &Bound<'_, PyAny>) -> PyResult<HostTensor> {
     Ok(host)
 }
 
-fn tensor_shape<const N: usize>(
+pub(super) fn tensor_shape<const N: usize>(
     tensor: &HostTensor,
     dtype: Dtype,
     name: &str,
@@ -889,7 +646,7 @@ fn tensor_shape<const N: usize>(
         .map_err(|_| PyValueError::new_err(format!("{name} must have {N} dimensions")))
 }
 
-fn floats(host: &HostTensor) -> PyResult<Vec<f32>> {
+pub(super) fn floats(host: &HostTensor) -> PyResult<Vec<f32>> {
     if host.dtype != Dtype::F32 {
         return Err(PyValueError::new_err(
             "decoder latents must be host float32",

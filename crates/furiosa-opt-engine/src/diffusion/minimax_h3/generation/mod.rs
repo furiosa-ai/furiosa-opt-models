@@ -15,7 +15,7 @@ use sampling::Schedule;
 pub use sampling::{Sampling, SchedulePolicy, Solver, TeaCache};
 mod sampling;
 
-/// Text conditioning accepted by the fixed profile, with the same 0/1 tag contract.
+/// Text conditioning for the compiled text modulation stream (role tag 1 only).
 pub enum TextInput {
     Tokens(Vec<i32>),
     Encoded {
@@ -36,10 +36,10 @@ impl TextInput {
             } => {
                 if *shape != [token_tags.len(), Condition::SIZE]
                     || token_tags.len().checked_mul(Condition::SIZE) != Some(hidden_states.len())
-                    || token_tags.iter().any(|&tag| !matches!(tag, 0 | 1))
+                    || token_tags.iter().any(|&tag| tag != 1)
                 {
                     return Err(invalid(
-                        "H3 encoded text requires BF16 [tokens,5120] rows with matching 0/1 token tags",
+                        "H3 encoded text requires BF16 [tokens,5120] rows with matching text-role token tags (all 1); video-role tag 0 is unsupported",
                     ));
                 }
                 Ok(token_tags.len())
@@ -73,9 +73,10 @@ pub struct GenerationOutput {
 /// One model owner, an exclusive state lease and the complete numerical request state.
 pub struct GenerationRequest {
     owner: Arc<Pipeline>,
+    admission: Option<crate::residency::RequestAdmission>,
     state: Option<runtime::StateLease>,
     prompt: Vec<bf16>,
-    text_tags: Vec<i64>,
+    tokens: usize,
     positions: Vec<[f64; 3]>,
     video: Vec<f32>,
     audio: Vec<f32>,
@@ -107,7 +108,10 @@ impl Pipeline {
         self: &Arc<Self>,
         input: GenerationInput,
     ) -> io::Result<GenerationRequest> {
-        self.prepare_generation_with_control(input, &mut ()).await
+        let admission = self.device().admit_request()?;
+        let mut request = self.prepare_generation_with_control(input, &mut ()).await?;
+        request.admission = Some(admission);
+        Ok(request)
     }
 
     async fn prepare_generation_with_control<C: Control>(
@@ -172,25 +176,22 @@ impl Pipeline {
         })?;
         let mut state = self.state().await?;
         state.reset_generation();
-        let (prompt, text_tags) = match text {
+        let prompt = match text {
             TextInput::Tokens(tokens) => {
                 let (prepared, lease) = self.core.prepare_text(&tokens).await?;
                 let encoded = self.core.encode(prepared).await?;
                 let prompt = self.core.download_encoded(encoded.finish().await?)?;
                 drop(lease);
-                (prompt, vec![1; count])
+                prompt
             }
-            TextInput::Encoded {
-                hidden_states,
-                token_tags,
-                ..
-            } => (hidden_states, token_tags),
+            TextInput::Encoded { hidden_states, .. } => hidden_states,
         };
         Ok(GenerationRequest {
             owner: Arc::clone(self),
+            admission: None,
             state: Some(runtime::StateLease::generation(state)),
             prompt,
-            text_tags,
+            tokens: count,
             positions: positions(count),
             video_noise: video.clone(),
             audio_noise: audio_noise.clone(),
@@ -213,6 +214,24 @@ impl Pipeline {
     /// Run the same native request lifecycle used by a Rust serving frontend.
     pub async fn generate<C: Control>(
         self: &Arc<Self>,
+        input: GenerationInput,
+        control: &mut C,
+    ) -> io::Result<GenerationOutput> {
+        execution::Pipeline::generate(Arc::clone(self), input, control).await
+    }
+}
+
+impl execution::Pipeline for Arc<Pipeline> {
+    type Model = Pipeline;
+    type Input = GenerationInput;
+    type Output = GenerationOutput;
+
+    fn device(&self) -> &crate::residency::SharedDevice {
+        Pipeline::device(self)
+    }
+
+    async fn execute<C: Control>(
+        self,
         input: GenerationInput,
         control: &mut C,
     ) -> io::Result<GenerationOutput> {
@@ -261,7 +280,7 @@ impl RequestLifecycle for GenerationRequest {
                 self.accumulated = 0.0;
             }
         }
-        let audio_start = self.text_tags.len();
+        let audio_start = self.tokens;
         let video_start = audio_start + AUDIO_TOKENS;
         let sequence = video_start + VIDEO_TOKENS;
         let mut video = vec![0.0; sequence * Patch::SIZE];
@@ -276,7 +295,7 @@ impl RequestLifecycle for GenerationRequest {
             bounds: vec![0, sequence, sequence],
             sequence,
             prompt: self.prompt.clone(),
-            prompt_shape: [self.text_tags.len(), Condition::SIZE],
+            prompt_shape: [self.tokens, Condition::SIZE],
             positions: self.positions.clone(),
             times: [
                 self.video_schedule.timestep(),
@@ -358,8 +377,8 @@ impl RequestLifecycle for GenerationRequest {
             video_shape: OUTPUT_SHAPE,
             audio: waveform,
             audio_shape: [1, 2, audio::OUTPUT_SHAPE[2]],
-            audio_sample_rate: 32_000,
-            fps: 24,
+            audio_sample_rate: Pipeline::AUDIO_SAMPLE_RATE,
+            fps: Pipeline::FPS,
             trajectory: self.trajectory.take().unwrap_or_default(),
             trajectory_timesteps: std::mem::take(&mut self.trajectory_timesteps),
         })
@@ -506,13 +525,14 @@ mod tests {
         let input = TextInput::Encoded {
             hidden_states: vec![bf16::from_bits(0x3f80); 2 * Condition::SIZE],
             shape: [2, Condition::SIZE],
-            token_tags: vec![1, 0],
+            token_tags: vec![1, 1],
         };
         assert_eq!(input.count().unwrap(), 2);
         for (shape, tags) in [
             ([2, Condition::SIZE], vec![1]),
             ([2, Condition::SIZE], vec![1, 2]),
-            ([2, 1], vec![1, 0]),
+            ([2, Condition::SIZE], vec![1, 0]),
+            ([2, 1], vec![1, 1]),
         ] {
             let input = TextInput::Encoded {
                 hidden_states: vec![bf16::from_bits(0x3f80); 2 * Condition::SIZE],
@@ -521,6 +541,22 @@ mod tests {
             };
             assert!(input.count().is_err());
         }
+    }
+
+    #[test]
+    fn encoded_video_role_is_rejected_instead_of_using_text_modulation() {
+        let input = TextInput::Encoded {
+            hidden_states: vec![bf16::from_bits(0x3f80); Condition::SIZE],
+            shape: [1, Condition::SIZE],
+            token_tags: vec![0],
+        };
+        let error = input.count().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("video-role tag 0 is unsupported")
+        );
     }
 
     #[test]

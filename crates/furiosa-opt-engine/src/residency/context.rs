@@ -1,5 +1,6 @@
 //! Residency bound to the framework's already opened device and its shared context owner.
 
+use super::admission::{self, Callers, RequestAdmission};
 use super::parameter::{Destination, Owner};
 use super::resident::{Admitted, Launches, Ready, Resident};
 use super::upload;
@@ -29,6 +30,7 @@ impl DeviceContext for Device {
 pub struct SharedDevice {
     shared: Arc<Mutex<dyn DeviceContext>>,
     owner: Owner,
+    callers: Callers,
 }
 
 impl SharedDevice {
@@ -41,10 +43,18 @@ impl SharedDevice {
             .placement()
             .clone();
         let device: Arc<dyn Any + Send + Sync> = shared.clone();
+        let callers = admission::callers(Arc::as_ptr(&shared) as usize);
         Self {
             shared,
+            callers,
             owner: Owner { placement, device },
         }
+    }
+
+    /// Admit one synchronous frontend call before it can lock this context from a callback.
+    pub fn admit_request(&self) -> io::Result<RequestAdmission> {
+        RequestAdmission::enter(&self.callers)
+            .map(|admission| admission.retain_context(self.owner.device.clone()))
     }
 
     pub fn placement(&self) -> &Placement {

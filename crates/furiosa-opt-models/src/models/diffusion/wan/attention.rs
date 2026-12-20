@@ -162,7 +162,7 @@ pub type PromptRows = crate::tensor::axis::Rows<128>;
 
 /// Prompt key and value tensors kept for each block and reused across sampling steps.
 type PromptPairs = flash::HeadPairs<Hidden>;
-type PromptKeys = flash::Tokens<Single, PromptPairs, Chips>;
+type PromptKeys = flash::span::Tokens<PromptPairs, Chips>;
 pub type Prompt = (PromptKeys, PromptKeys);
 
 /// Video positions before moving from token shards to head shards, and the visible key prefix.
@@ -266,9 +266,11 @@ impl Op<(&Rows<PromptRows>, &PromptPack)> for Weights<false> {
         let plan = packed.read();
         let work = plan.source_work();
         let pack = PackKeys::<Single>::default();
+        let key = Op::forward(&pack, device, (work.with(&key), &plan));
+        let value = Op::forward(&pack, device, (work.with(&value), &plan));
         (
-            Op::forward(&pack, device, (work.with(&key), &plan)),
-            Op::forward(&pack, device, (work.with(&value), &plan)),
+            flash::span::compact(device, &key),
+            flash::span::compact(device, &value),
         )
     }
 }

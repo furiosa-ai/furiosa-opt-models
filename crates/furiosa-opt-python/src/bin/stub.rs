@@ -76,15 +76,19 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 .strip_prefix("engine.")
                 .or_else(|| name.strip_prefix(&full_prefix))
                 .ok_or_else(|| io::Error::other(format!("unexpected stub module: {name}")))?;
-            // `pyo3_stub_gen` synthesizes parent modules for the native class path. `diffusion`
-            // is a Python package, so its hand-written package stub owns that import surface.
-            if submodule == "diffusion" {
-                continue;
-            }
             {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
-                format!("{}.pyi", submodule.replace('.', "/"))
+                text = text.replace("engine.diffusion", &format!("{package}.diffusion"));
+                let relative = submodule.replace('.', "/");
+                if matches!(
+                    submodule,
+                    "diffusion" | "diffusion.minimax_h3" | "diffusion.wan"
+                ) {
+                    format!("{relative}/__init__.pyi")
+                } else {
+                    format!("{relative}.pyi")
+                }
             }
         };
         if name == "engine.decoder" {
@@ -106,77 +110,50 @@ fn main() -> pyo3_stub_gen::Result<()> {
         fs::write(&path, text)?;
         paths.push(path);
     }
-    let wrappers = [
+    // Model class declarations come from PyO3 inventory once. Python-only helpers use the
+    // small adjacent helper stub, rather than repeating the native classes as aliases.
+    for (relative, helpers, exports) in [
         (
             "diffusion/__init__.pyi",
-            concat!(
-                "from . import _native as _native\n",
-                "from . import minimax_h3, wan\n",
-                "from ._native import GenerationOutput as GenerationOutput\n\n",
-                "__all__ = [\"GenerationOutput\", \"minimax_h3\", \"wan\"]\n",
-            ),
+            "\nfrom .contracts import Pipeline as Pipeline\n",
+            &["Pipeline"][..],
         ),
         (
             "diffusion/minimax_h3/__init__.pyi",
             concat!(
-                "from .._native import (\n",
-                "    AudioDecoder as AudioDecoder,\n",
-                "    AudioOutput as AudioOutput,\n",
-                "    Component as Component,\n",
-                "    Encoded as Encoded,\n",
-                "    GenerationOutput as GenerationOutput,\n",
-                "    H3Pipeline as Pipeline,\n",
-                "    Output as Output,\n",
-                "    PreparedAudio as PreparedAudio,\n",
-                "    PreparedStep as PreparedStep,\n",
-                "    PreparedText as PreparedText,\n",
-                "    PreparedVideo as PreparedVideo,\n",
-                "    TextEncoder as TextEncoder,\n",
-                "    Transformer as Transformer,\n",
-                "    VideoDecoder as VideoDecoder,\n",
-                "    VideoDecoding as VideoDecoding,\n",
-                "    normalize_metadata as normalize_metadata,\n",
-                ")\n",
-                "from .host import host_to_tensor as host_to_tensor\n",
+                "\nfrom .host import host_to_tensor as host_to_tensor\n",
                 "from .inputs import prepare_transformer as prepare_transformer\n",
-                "from .inputs import transformer_inputs as transformer_inputs\n\n",
-                "__all__ = [\"Pipeline\", \"Component\", \"GenerationOutput\", \"Transformer\", \"TextEncoder\", \"VideoDecoder\", \"AudioDecoder\", \"PreparedStep\", \"Output\", \"PreparedText\", \"Encoded\", \"PreparedAudio\", \"AudioOutput\", \"PreparedVideo\", \"VideoDecoding\", \"normalize_metadata\", \"host_to_tensor\", \"prepare_transformer\", \"transformer_inputs\"]\n",
+                "from .inputs import transformer_inputs as transformer_inputs\n",
+                "from .. import GenerationOutput as GenerationOutput\n",
             ),
+            &[
+                "GenerationOutput",
+                "host_to_tensor",
+                "prepare_transformer",
+                "transformer_inputs",
+            ][..],
         ),
         (
             "diffusion/wan/__init__.pyi",
             concat!(
-                "from dataclasses import dataclass\n",
-                "from typing import ClassVar, final\n\n",
+                "\nfrom .sampling import WanSampling as WanSampling, wan_sampling as wan_sampling\n",
                 "from .. import GenerationOutput as GenerationOutput\n",
-                "from .._native import WanPipeline as Pipeline\n\n",
-                "__all__ = [\"Pipeline\", \"GenerationOutput\", \"WanSampling\", \"wan_sampling\"]\n\n",
-                "@final\n",
-                "@dataclass(frozen=True)\n",
-                "class WanSampling:\n",
-                "    __match_args__: ClassVar[tuple[str, ...]]\n",
-                "    steps: int\n",
-                "    flow_shift: float\n",
-                "    guidance: float\n",
-                "    guidance_2: float | None\n",
-                "    boundary_ratio: float | None\n",
-                "    def __init__(\n",
-                "        self,\n",
-                "        steps: int,\n",
-                "        flow_shift: float,\n",
-                "        guidance: float,\n",
-                "        guidance_2: float | None,\n",
-                "        boundary_ratio: float | None,\n",
-                "    ) -> None: ...\n\n",
-                "def wan_sampling(boundary_ratio: float | None) -> WanSampling: ...\n",
             ),
+            &["GenerationOutput", "WanSampling", "wan_sampling"][..],
         ),
-    ];
-    for (relative, text) in wrappers {
+    ] {
         let path = directory.join(relative);
-        fs::create_dir_all(path.parent().expect("wrapper has a parent"))?;
+        let mut text = fs::read_to_string(&path)?;
+        text = patch(text, "\n__all__ = [", &format!("{helpers}\n__all__ = ["));
+        let end = text
+            .find("\n]\n")
+            .ok_or_else(|| io::Error::other("missing stub exports"))?;
+        let added: String = exports
+            .iter()
+            .map(|name| format!("\n    \"{name}\","))
+            .collect();
+        text.insert_str(end, &added);
         fs::write(&path, text)?;
-        paths.push(path);
     }
     for entry in fs::read_dir(&directory)? {
         let path = entry?.path();

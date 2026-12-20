@@ -1,15 +1,18 @@
 //! Python bindings for model-specific APIs and the shared request callback.
 
-use super::{minimax_h3, wan};
+pub(super) mod minimax_h3;
+pub(super) mod wan;
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::io;
 
+pub(super) use furiosa_opt_engine::residency::RequestAdmission as Admission;
+
 /// Completed diffusion values shared by every model pipeline.
 #[gen_stub_pyclass]
-#[pyclass(frozen, get_all, module = "engine.diffusion._native")]
+#[pyclass(frozen, get_all, module = "engine.diffusion")]
 pub(super) struct GenerationOutput {
     pub video: Py<PyAny>,
     pub audio: Option<Py<PyAny>>,
@@ -19,8 +22,8 @@ pub(super) struct GenerationOutput {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GenerationOutput>()?;
-    minimax_h3::register(module)?;
-    wan::register(module)
+    crate::native_submodule(module, "minimax_h3", minimax_h3::register)?;
+    crate::native_submodule(module, "wan", wan::register)
 }
 
 /// Call a frontend checkpoint with the GIL while model execution runs without it.

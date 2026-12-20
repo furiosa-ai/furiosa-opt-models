@@ -416,7 +416,7 @@ def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
-    reason = "cannot reenter an H3 pipeline while this thread holds"
+    reason = "cannot reenter a diffusion device while this thread holds"
     prepared = prepare_transformer(native, **kwargs)
     with pytest.raises(RuntimeError, match=reason):
         native.reset_cache()

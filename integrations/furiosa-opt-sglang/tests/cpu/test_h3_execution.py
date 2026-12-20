@@ -45,7 +45,7 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
     from furiosa_opt_sglang.minimax_h3.pipeline import _GenerationStage
 
     hidden = torch.arange(3 * 5120, dtype=torch.float32).reshape(3, 5120).to(torch.bfloat16)
-    tags = torch.tensor([1, 0, 1], dtype=torch.int64)
+    tags = torch.tensor([1, 1, 1], dtype=torch.int64)
     generate = Mock(
         return_value=SimpleNamespace(
             video=np.zeros((1, 3, 2, 2, 2), dtype=np.float32),
@@ -85,7 +85,7 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
     ):
         stage.forward(batch, server)
     assert "tokens" not in generate.call_args.kwargs
-    assert generate.call_args.kwargs["token_tags"] == [1, 0, 1]
+    assert generate.call_args.kwargs["token_tags"] == [1, 1, 1]
     prompt = generate.call_args.kwargs["encoded_prompt"]
     assert prompt.dtype == "bfloat16" and prompt.shape == [3, 5120]
     assert np.array_equal(prompt.numpy(), hidden.float().numpy())

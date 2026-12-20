@@ -30,6 +30,39 @@ pub trait Request {
     async fn decode(self) -> io::Result<Self::Output>;
 }
 
+/// A loaded-model handle with model-typed inputs and a common owned device context.
+/// `Arc<H3>` and `&Wan` implement this contract without a runtime parameter bag.
+#[allow(async_fn_in_trait)]
+pub trait Pipeline: Sized {
+    type Model: crate::registry::Pipeline;
+    type Input;
+    type Output;
+
+    fn check(
+        checkpoint: &furiosa_opt_models::load::Checkpoint,
+    ) -> Result<(), furiosa_opt_models::load::LoadError> {
+        crate::diffusion::check_entry::<Self::Model>(checkpoint)?.check(checkpoint)
+    }
+
+    fn device(&self) -> &crate::residency::SharedDevice;
+
+    /// Model computation prepares its typed request and uses `run` for step/decode control.
+    async fn execute<C: Control>(
+        self,
+        input: Self::Input,
+        control: &mut C,
+    ) -> io::Result<Self::Output>;
+
+    async fn generate<C: Control>(
+        self,
+        input: Self::Input,
+        control: &mut C,
+    ) -> io::Result<Self::Output> {
+        let _admission = self.device().admit_request()?;
+        self.execute(input, control).await
+    }
+}
+
 /// Execute a model's checked schedule and consume its decoder through the same lifecycle.
 /// Generation entry points also checkpoint before preparation; this first checkpoint follows it.
 pub async fn run<R: Request, C: Control>(mut request: R, control: &mut C) -> io::Result<R::Output> {
@@ -76,6 +109,7 @@ mod tests {
     struct Accepted {
         _lease: OwnedMutexGuard<()>,
         dropped: Arc<AtomicUsize>,
+        decoded: Arc<AtomicUsize>,
         completed: usize,
         pending: bool,
     }
@@ -102,6 +136,7 @@ mod tests {
             Ok(())
         }
         async fn decode(self) -> io::Result<usize> {
+            self.decoded.fetch_add(1, Ordering::SeqCst);
             Ok(self.completed)
         }
     }
@@ -120,6 +155,7 @@ mod tests {
         let request = Accepted {
             _lease: owner.clone().try_lock_owned().unwrap(),
             dropped: dropped.clone(),
+            decoded: Arc::default(),
             completed: 0,
             pending: false,
         };
@@ -129,12 +165,49 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_after_the_completed_step_never_decodes_and_releases_the_owner() {
+        struct AfterStep;
+        impl Control for AfterStep {
+            fn checkpoint(&mut self, progress: Progress) -> io::Result<()> {
+                if progress.completed == 1 {
+                    Err(io::Error::other("cancelled after step"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let owner = Arc::new(Mutex::new(()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let request = Accepted {
+            _lease: owner.clone().try_lock_owned().unwrap(),
+            dropped: dropped.clone(),
+            decoded: decoded.clone(),
+            completed: 0,
+            pending: false,
+        };
+        assert!(futures_executor::block_on(run(request, &mut AfterStep)).is_err());
+        assert_eq!(decoded.load(Ordering::SeqCst), 0);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        let next = Accepted {
+            _lease: owner.clone().try_lock_owned().unwrap(),
+            dropped,
+            decoded: decoded.clone(),
+            completed: 0,
+            pending: false,
+        };
+        assert_eq!(futures_executor::block_on(run(next, &mut ())).unwrap(), 1);
+        assert_eq!(decoded.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn dropping_during_a_step_releases_the_same_owner_for_the_next_request() {
         let owner = Arc::new(Mutex::new(()));
         let dropped = Arc::new(AtomicUsize::new(0));
         let request = Accepted {
             _lease: owner.clone().try_lock_owned().unwrap(),
             dropped: dropped.clone(),
+            decoded: Arc::default(),
             completed: 0,
             pending: true,
         };
@@ -151,6 +224,7 @@ mod tests {
         let next = Accepted {
             _lease: owner.clone().try_lock_owned().unwrap(),
             dropped,
+            decoded: Arc::default(),
             completed: 0,
             pending: false,
         };

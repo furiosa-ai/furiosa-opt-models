@@ -44,17 +44,15 @@ mod tests {
                 let submodule = name
                     .strip_prefix("engine.")
                     .or_else(|| name.strip_prefix("furiosa_opt_engine."));
-                let registered = match submodule {
-                    Some("diffusion._native") => py
-                        .import("sys")?
-                        .getattr("modules")?
-                        .get_item("engine.diffusion._native")?,
-                    Some(name) => registered.getattr(name)?,
-                    None => registered.clone().into_any(),
-                };
+                let mut exported = registered.clone().into_any();
+                if let Some(path) = submodule {
+                    for part in path.split('.') {
+                        exported = exported.getattr(part)?;
+                    }
+                }
                 assert_eq!(
                     described,
-                    registered
+                    exported
                         .getattr("__all__")?
                         .extract::<Vec<String>>()?
                         .into_iter()

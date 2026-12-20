@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from . import _native, minimax_h3, wan
+from .._native import diffusion as _native
 
 GenerationOutput = _native.GenerationOutput
 
-__all__ = ["GenerationOutput", "minimax_h3", "wan"]
+from . import minimax_h3, wan  # noqa: E402
+from .contracts import Pipeline  # noqa: E402
+
+__all__ = ["GenerationOutput", "Pipeline", "minimax_h3", "wan"]

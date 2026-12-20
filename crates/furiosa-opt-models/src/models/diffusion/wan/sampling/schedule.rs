@@ -351,3 +351,51 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod answer_keys {
+    use super::*;
+
+    /// Diffusers' published Wan2.1 grid: u=1-999*i/(1000*N), sigma=3u/(1+2u).
+    /// Values were evaluated independently as rationals, then rounded once to FP32.
+    #[test]
+    fn published_wan21_timesteps_and_fp32_sigmas() {
+        let steps = Profile::Wan21.schedule(Steps::try_from(1).unwrap());
+        for (index, timestep, bits) in [(0, 999, 0x3f7fffef_u32)] {
+            assert_eq!(steps[index].timestep(), timestep);
+            assert_eq!(steps[index].sigma.to_bits(), bits);
+        }
+        let steps = Profile::Wan21.schedule(Steps::try_from(3).unwrap());
+        for (index, timestep, bits) in [
+            (0, 999, 0x3f7fffef_u32),
+            (1, 857, 0x3f5b79c0_u32),
+            (2, 600, 0x3f19c8c0_u32),
+        ] {
+            assert_eq!(steps[index].timestep(), timestep);
+            assert_eq!(steps[index].sigma.to_bits(), bits);
+        }
+        let steps = Profile::Wan21.schedule(Steps::try_from(50).unwrap());
+        for (index, timestep, bits) in [
+            (0, 999, 0x3f7fffef_u32),
+            (1, 993, 0x3f7e45a3_u32),
+            (25, 750, 0x3f401890_u32),
+            (48, 113, 0x3de89a77_u32),
+            (49, 60, 0x3d776ba4_u32),
+        ] {
+            assert_eq!(steps[index].timestep(), timestep);
+            assert_eq!(steps[index].sigma.to_bits(), bits);
+        }
+        let steps = Profile::Wan21.schedule(Steps::try_from(128).unwrap());
+        for (index, timestep, bits) in [
+            (0, 999, 0x3f7fffef_u32),
+            (1, 997, 0x3f7f549d_u32),
+            (63, 756, 0x3f4194d4_u32),
+            (64, 750, 0x3f401890_u32),
+            (126, 48, 0x3d4588bf_u32),
+            (127, 25, 0x3cd4a3ba_u32),
+        ] {
+            assert_eq!(steps[index].timestep(), timestep);
+            assert_eq!(steps[index].sigma.to_bits(), bits);
+        }
+    }
+}

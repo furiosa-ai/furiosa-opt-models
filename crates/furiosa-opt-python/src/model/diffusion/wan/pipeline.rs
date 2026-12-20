@@ -1,27 +1,27 @@
 //! One Wan text-to-video pipeline on the device opened by the framework.
 
-use super::Checkpoint;
-use super::diffusion::{Callback, GenerationOutput};
+use super::super::{Admission, Callback, Callers, GenerationOutput};
+use crate::model::Checkpoint;
 use crate::tensor::Device;
-use crate::{Context, Error, Shared};
+use crate::{Error, Shared};
 use furiosa_opt_engine::diffusion::wan as engine;
+use furiosa_opt_engine::residency::SharedDevice;
 use furiosa_opt_models::models::diffusion::wan::{
     sampling::{Profile, Steps},
     video::{
         HEIGHT, LATENT_CHANNELS, LATENT_HEIGHT, LATENT_WIDTH, LocalPatches, RGB_CHANNELS, WIDTH,
     },
 };
-use numpy::{IntoPyArray, PyReadonlyArray4, PyUntypedArrayMethods};
+use numpy::{IntoPyArray, PyReadonlyArray4};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use std::sync::PoisonError;
 
 /// A loaded Wan 2.1 T2V 14B or Wan 2.2 T2V A14B model. Calls on its four chips run one at a time.
 #[gen_stub_pyclass]
-#[pyclass(frozen, name = "WanPipeline", module = "engine.diffusion._native")]
-pub(super) struct Pipeline {
-    model: engine::Pipeline,
+#[pyclass(frozen, module = "engine.diffusion.wan")]
+pub(in crate::model::diffusion) struct Pipeline {
+    pub(super) model: engine::Pipeline,
     context: Shared,
 }
 
@@ -89,10 +89,9 @@ impl Pipeline {
     /// Load the complete Wan pipeline on four chips with all eight PEs per chip.
     #[staticmethod]
     fn load(py: Python<'_>, checkpoint: &Checkpoint, device: &Device) -> Result<Self, Error> {
-        let model = py.detach(|| {
-            let mut shared = device.0.lock().unwrap_or_else(PoisonError::into_inner);
-            engine::Pipeline::load(&checkpoint.0, &mut shared.device)
-        })?;
+        engine::Pipeline::check(&checkpoint.0)?;
+        let shared = py.detach(|| SharedDevice::bind(device.0.clone()));
+        let model = py.detach(|| engine::Pipeline::load(&checkpoint.0, shared))?;
         Ok(Self {
             model,
             context: device.0.clone(),
@@ -157,44 +156,6 @@ impl Pipeline {
             audio: None,
             trajectory_latents: None,
             trajectory_timesteps: None,
-        })
-    }
-}
-
-impl Pipeline {
-    fn run<const F: usize>(
-        &self,
-        py: Python<'_>,
-        prompt: &[u32],
-        negative: &[u32],
-        noise: PyReadonlyArray4<'_, f32>,
-        steps: Steps,
-        control: &mut Callback,
-    ) -> Result<Vec<f32>, Error> {
-        let expected = [
-            LATENT_CHANNELS,
-            LocalPatches::<F>::DEPTH,
-            LATENT_HEIGHT,
-            LATENT_WIDTH,
-        ];
-        if noise.shape() != expected || !noise.is_c_contiguous() {
-            return Err(PyValueError::new_err(format!(
-                "Wan expects C-contiguous noise with shape {expected:?}"
-            ))
-            .into());
-        }
-        // Own the input before releasing the GIL for the complete request.
-        let input = noise.as_slice()?.to_vec();
-        py.detach(|| {
-            let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
-            let Context { device, runtime } = &mut *shared;
-            let data = runtime.block_on(async {
-                self.model
-                    .generate::<F, _>(device, prompt, negative, &input, steps, control)
-                    .await
-            })?;
-            drop(shared);
-            Ok(data.video.into_iter().map(f32::from).collect())
         })
     }
 }
