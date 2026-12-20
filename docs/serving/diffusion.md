@@ -177,11 +177,11 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
 
 #### Native binding reference and lifecycle
 
-The engine-owned Python NPU suite preserves the recorded GPU conditioning, raw frame/waveform oracle, and admission/callback/cache checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
+A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and admission/callback/cache checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  --references /private/references crates/furiosa-opt-engine/python/tests/npu/test_minimax_h3.py
+  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The same captured conditioning supports the callback failure, cache recovery, and queued reset cases.

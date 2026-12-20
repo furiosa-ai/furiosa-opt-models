@@ -1,8 +1,8 @@
-"""Engine-owned H3 external-reference and native callback contracts.
+"""Opt-in H3 external-reference and native callback contracts.
 
 Run this module with --checkpoint PATH (local FL2VA directory or repository root),
 --references (the parent of the private reference tag directory, defaulting to the XDG cache), and
-four leased RNGD chips. vLLM is the capture-conditioning test harness, not the contract owner.
+four leased RNGD chips. This suite uses vLLM to construct captured conditioning for the bindings.
 All inputs are local and comparisons stay in memory.
 """
 

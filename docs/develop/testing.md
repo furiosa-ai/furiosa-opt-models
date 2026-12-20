@@ -43,7 +43,7 @@ A test that compares with [reference outputs](#reference-outputs) reads them fro
 
 Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
 `integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
-Shared engine input contracts are tested in the engine Python CPU suite; native binding reference and lifecycle contracts live in its opt-in NPU suite. Each frontend suite checks its adapter and request orchestration.
+Shared engine input contracts are tested in the engine Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs
 

@@ -24,6 +24,7 @@
 #![register_tool(furiosa_opt)]
 
 mod function;
+mod inventory;
 mod weights;
 
 pub mod decoder;
