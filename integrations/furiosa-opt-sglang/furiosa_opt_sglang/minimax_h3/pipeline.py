@@ -62,7 +62,7 @@ class _T2VAProfileStage(PipelineStage):
 class _GenerationStage(PipelineStage):
     """Map the native presentation and independent RNG streams to Rust execution."""
 
-    def __init__(self, owner: engine.diffusion.H3Pipeline, tokenizer: object) -> None:
+    def __init__(self, owner: engine.diffusion.minimax_h3.Pipeline, tokenizer: object) -> None:
         super().__init__()
         self.owner = owner
         self.tokenizer = tokenizer
@@ -118,6 +118,8 @@ class _GenerationStage(PipelineStage):
         video = server_args.pipeline_config.post_decoding(video, server_args)
         trajectory = output.trajectory_latents
         times = output.trajectory_timesteps
+        if output.audio is None:
+            raise RuntimeError("MiniMax H3 engine result did not include audio")
         return OutputBatch(
             output=video,
             audio=torch.from_numpy(output.audio),
@@ -137,7 +139,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
     _required_config_modules = ["tokenizer", "processor"]
     _model_index: dict[str, Any] | None = None
-    _engine_pipeline: engine.diffusion.H3Pipeline | None = None
+    _engine_pipeline: engine.diffusion.minimax_h3.Pipeline | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
         import furiosa_opt_engine as engine
@@ -146,7 +148,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         self._engine_pipeline = None
         normalize_and_validate_options(server_args)
         self._placement = engine.Placement.visible(
-            range(engine.diffusion.H3Pipeline.chips), range(8)
+            range(engine.diffusion.minimax_h3.Pipeline.chips), range(8)
         )
         super().__init__(model_path, server_args)
 
@@ -200,7 +202,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
             or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
-        profile = engine.diffusion.H3Pipeline
+        profile = engine.diffusion.minimax_h3.Pipeline
         owner = profile.load(engine.Checkpoint(self.model_path), engine.Device(self._placement))
         if not isinstance(owner, profile):
             raise TypeError(f"engine loaded {type(owner).__name__}, expected MiniMax H3 pipeline")

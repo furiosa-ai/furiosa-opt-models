@@ -41,7 +41,15 @@ mod tests {
                     .map(str::to_string)
                     .chain(module.submodules.iter().cloned())
                     .collect::<BTreeSet<_>>();
-                let registered = match name.strip_prefix("engine.") {
+                let submodule = name
+                    .strip_prefix("engine.")
+                    .or_else(|| name.strip_prefix("furiosa_opt_engine."));
+                let registered = match submodule {
+                    Some("diffusion._native") => py
+                        .import("sys")?
+                        .getattr("modules")?
+                        .get_item("engine.diffusion._native")?
+                        .expect("registered diffusion binding"),
                     Some(name) => registered.getattr(name)?,
                     None => registered.clone().into_any(),
                 };

@@ -1,7 +1,7 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
 mod generation;
-use generation::GenerationOutput;
+use super::super::diffusion::GenerationOutput;
 
 use super::Checkpoint;
 use crate::tensor::{Device, HostTensor};
@@ -24,7 +24,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(normalize_metadata, module)?)?;
     module.add_class::<Component>()?;
     module.add_class::<Pipeline>()?;
-    module.add_class::<GenerationOutput>()?;
     module.add_class::<Transformer>()?;
     module.add_class::<TextEncoder>()?;
     module.add_class::<VideoDecoder>()?;
@@ -40,7 +39,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[gen_stub_pyfunction(module = "engine._diffusion")]
+#[gen_stub_pyfunction(module = "furiosa_opt_engine.diffusion._native")]
 #[pyfunction]
 fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
     macro_rules! field {
@@ -106,7 +105,7 @@ fn object(
 
 /// Shared ownership and placement of a pipeline or any of its component views.
 #[gen_stub_pyclass]
-#[pyclass(frozen, subclass, module = "engine._diffusion")]
+#[pyclass(frozen, subclass, module = "furiosa_opt_engine.diffusion._native")]
 #[derive(Clone)]
 pub(super) struct Component {
     pipeline: Arc<engine::Pipeline>,
@@ -219,7 +218,12 @@ impl Component {
 
 /// The complete four-chip H3 pipeline, with one serialized request memo and streamed encoder.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, name = "H3Pipeline", module = "engine._diffusion")]
+#[pyclass(
+    frozen,
+    extends = Component,
+    name = "H3Pipeline",
+    module = "furiosa_opt_engine.diffusion._native"
+)]
 pub(super) struct Pipeline;
 
 #[gen_stub_pymethods]
@@ -373,7 +377,7 @@ impl Pipeline {
 
 /// Transformer evaluations and optional retained rows, with solver updates in the framework.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine._diffusion")]
+#[pyclass(frozen, extends = Component, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct Transformer;
 
 #[gen_stub_pymethods]
@@ -468,7 +472,7 @@ impl Transformer {
 
 /// Uploaded transformer operands. Each prepared call can be consumed exactly once.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct PreparedStep {
     call: Mutex<Option<AdmittedStep<engine::PreparedStep>>>,
 }
@@ -520,7 +524,7 @@ impl PreparedStep {
 
 /// Accepted device velocities; waiting retains both staging admission and unpublished cache.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct Output {
     result: Mutex<Option<AdmittedStep<engine::Output>>>,
 }
@@ -558,7 +562,7 @@ impl Output {
 
 /// The first 50 text layers before final normalization, on the pipeline's same four chips.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine._diffusion")]
+#[pyclass(frozen, extends = Component, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct TextEncoder;
 
 #[gen_stub_pymethods]
@@ -621,7 +625,7 @@ fn prepare_text(
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct PreparedText {
     call: Mutex<Option<Admitted<engine::PreparedText>>>,
     tokens: usize,
@@ -642,7 +646,7 @@ impl PreparedText {
 
 /// Device encoder rows, before final normalization.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct Encoded {
     rows: Mutex<Option<Admitted<engine::Encoded>>>,
     tokens: usize,
@@ -676,7 +680,7 @@ impl Encoded {
 
 /// The original video decoder, tile order and stitching, with optional last-frame trimming.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine._diffusion")]
+#[pyclass(frozen, extends = Component, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct VideoDecoder;
 
 #[gen_stub_pymethods]
@@ -709,7 +713,7 @@ impl VideoDecoder {
 
 /// The original stereo audio decoder, returning channel-major FP32 waveform samples.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine._diffusion")]
+#[pyclass(frozen, extends = Component, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct AudioDecoder;
 
 #[gen_stub_pymethods]
@@ -733,7 +737,7 @@ impl AudioDecoder {
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct PreparedAudio {
     call: Mutex<Option<Admitted<engine::PreparedAudio>>>,
 }
@@ -752,7 +756,7 @@ impl PreparedAudio {
 
 /// Accepted device waveform; host conversion removes only the original per-channel padding.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct AudioOutput {
     waveform: Mutex<Option<Admitted<engine::AudioOutput>>>,
 }
@@ -779,7 +783,7 @@ impl AudioOutput {
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct PreparedVideo {
     call: Mutex<Option<Admitted<engine::PreparedVideo>>>,
 }
@@ -798,7 +802,7 @@ impl PreparedVideo {
 
 /// Ongoing two-slot video decoding. Final frames require ordered CPU download and stitching.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine._diffusion")]
+#[pyclass(frozen, module = "furiosa_opt_engine.diffusion._native")]
 pub(super) struct VideoDecoding {
     stream: Mutex<Option<Admitted<engine::VideoDecoding>>>,
 }

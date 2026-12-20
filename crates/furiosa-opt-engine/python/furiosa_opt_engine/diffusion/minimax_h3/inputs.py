@@ -140,7 +140,7 @@ def transformer_inputs(
         "video_layout": video_layout,
         "has_rope_table": rope_table is not None,
     }
-    normalized = cast(dict[str, object], engine.diffusion.normalize_metadata(metadata))
+    normalized = cast(dict[str, object], engine.diffusion.minimax_h3.normalize_metadata(metadata))
 
     def host(value: NDArray[np.generic]) -> engine.HostTensor:
         try:
@@ -168,8 +168,8 @@ def transformer_inputs(
 
 
 def prepare_transformer(
-    component: engine.diffusion.Transformer, *args: object, **kwargs: object
-) -> engine.diffusion.PreparedStep:
+    component: engine.diffusion.minimax_h3.Transformer, *args: object, **kwargs: object
+) -> engine.diffusion.minimax_h3.PreparedStep:
     """Normalize a framework's native H3 call and prepare the engine-owned step."""
     if args:
         raise TypeError("transformer takes forward keyword arguments")

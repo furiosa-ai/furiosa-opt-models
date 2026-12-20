@@ -1,15 +1,24 @@
-//! Shared Python boundary for engine-owned diffusion requests.
-//!
-//! H3 also keeps direct component views for existing callers; Wan exposes its
-//! complete text-to-video pipeline. Both use this callback and registration.
+//! Python bindings for model-specific APIs and the shared request callback.
 
 use super::{minimax_h3, wan};
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::io;
 
+/// Completed diffusion values shared by every model pipeline.
+#[gen_stub_pyclass]
+#[pyclass(frozen, get_all, module = "furiosa_opt_engine.diffusion._native")]
+pub(super) struct GenerationOutput {
+    pub video: Py<PyAny>,
+    pub audio: Option<Py<PyAny>>,
+    pub trajectory_latents: Option<Py<PyAny>>,
+    pub trajectory_timesteps: Option<Py<PyAny>>,
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<GenerationOutput>()?;
     minimax_h3::register(module)?;
     wan::register(module)
 }

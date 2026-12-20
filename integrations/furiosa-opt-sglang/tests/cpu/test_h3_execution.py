@@ -60,7 +60,9 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         generate=generate,
     )
     # No tokenizer is available: the supplied native embedding must be retained.
-    stage = _GenerationStage(owner, object())
+    stage = object.__new__(_GenerationStage)
+    stage.owner = owner
+    stage.tokenizer = object()
     stage.progress_bar = MagicMock()
     batch = SimpleNamespace(
         extra={

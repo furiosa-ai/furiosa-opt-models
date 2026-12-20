@@ -13,8 +13,7 @@ from sglang.multimodal_gen.configs.sample.wan import (
 )
 from sglang.multimodal_gen.registry import register_pipeline
 
-from furiosa_opt_engine.diffusion import WanPipeline as Pipeline
-from furiosa_opt_engine.diffusion import wan_sampling
+from furiosa_opt_engine.diffusion.wan import Pipeline, wan_sampling
 
 from .config import FuriosaWanPipelineConfig
 from .pipeline import FuriosaWanPipeline

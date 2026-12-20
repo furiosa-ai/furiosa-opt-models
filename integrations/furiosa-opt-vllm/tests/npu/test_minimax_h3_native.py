@@ -81,10 +81,10 @@ class H3Reference:
 @dataclass(repr=False)
 class Loaded:
     model: H3Pipeline
-    transformer: engine.diffusion.Transformer
-    text: engine.diffusion.TextEncoder
-    video: engine.diffusion.VideoDecoder
-    audio: engine.diffusion.AudioDecoder
+    transformer: engine.diffusion.minimax_h3.Transformer
+    text: engine.diffusion.minimax_h3.TextEncoder
+    video: engine.diffusion.minimax_h3.VideoDecoder
+    audio: engine.diffusion.minimax_h3.AudioDecoder
     legacy: MiniMaxH3Pipeline | None = None
 
 

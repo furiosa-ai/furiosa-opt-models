@@ -63,54 +63,33 @@ fn main() -> pyo3_stub_gen::Result<()> {
             let replacement = format!("\n@typing_extensions.disjoint_base{anchor}");
             text = patch(text, &anchor, &replacement);
         }
-        let file = match name.strip_prefix("engine.") {
-            None => {
-                text = patch(
-                    text,
-                    "def __getitem__(self, rows: slice)",
-                    "def __getitem__(self, rows: slice, /)",
-                );
-                // The native diffusion module is private; the Python package exposes its
-                // model pipelines and component views together.
-                text = text.replace("_diffusion", "diffusion");
-                text = patch(
-                    text,
-                    "    \"decoder\",\n",
-                    "    \"decoder\",\n    \"diffusion\",\n",
-                );
-                "__init__.pyi".to_string()
-            }
-            Some(submodule) => {
+        let file = if name == "engine" {
+            text = patch(
+                text,
+                "def __getitem__(self, rows: slice)",
+                "def __getitem__(self, rows: slice, /)",
+            );
+            text = patch(
+                text,
+                "from . import decoder, encoder\n",
+                "from . import decoder, diffusion, encoder\n",
+            );
+            text = patch(
+                text,
+                "    \"decoder\",\n",
+                "    \"decoder\",\n    \"diffusion\",\n",
+            );
+            "__init__.pyi".to_string()
+        } else {
+            let full_prefix = format!("{package}.");
+            let submodule = name
+                .strip_prefix("engine.")
+                .or_else(|| name.strip_prefix(&full_prefix))
+                .ok_or_else(|| io::Error::other(format!("unexpected stub module: {name}")))?;
+            {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
-                if submodule == "_diffusion" {
-                    text = patch(
-                        text,
-                        "    \"WanPipeline\",\n",
-                        "    \"WanPipeline\",\n    \"WanSampling\",\n    \"wan_sampling\",\n",
-                    );
-                    text.push_str(concat!(
-                        "\n@typing.final\nclass WanSampling:\n",
-                        "    __match_args__: typing.ClassVar[tuple[builtins.str, ...]]\n",
-                        "    steps: builtins.int\n",
-                        "    flow_shift: builtins.float\n",
-                        "    guidance: builtins.float\n",
-                        "    guidance_2: builtins.float | None\n",
-                        "    boundary_ratio: builtins.float | None\n",
-                        "    def __init__(\n",
-                        "        self,\n",
-                        "        steps: builtins.int,\n",
-                        "        flow_shift: builtins.float,\n",
-                        "        guidance: builtins.float,\n",
-                        "        guidance_2: builtins.float | None,\n",
-                        "        boundary_ratio: builtins.float | None,\n",
-                        "    ) -> None: ...\n",
-                        "\ndef wan_sampling(boundary_ratio: builtins.float | None) -> WanSampling: ...\n",
-                    ));
-                    "diffusion/__init__.pyi".to_string()
-                } else {
-                    format!("{submodule}.pyi")
-                }
+                format!("{}.pyi", submodule.replace('.', "/"))
             }
         };
         if name == "engine.decoder" {
@@ -126,6 +105,71 @@ fn main() -> pyo3_stub_gen::Result<()> {
             );
         }
         let path = directory.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, text)?;
+        paths.push(path);
+    }
+    let wrappers = [
+        (
+            "diffusion/__init__.pyi",
+            concat!(
+                "from . import minimax_h3, wan\n",
+                "from ._native import GenerationOutput as GenerationOutput\n\n",
+                "__all__ = [\"GenerationOutput\", \"minimax_h3\", \"wan\"]\n",
+            ),
+        ),
+        (
+            "diffusion/minimax_h3/__init__.pyi",
+            concat!(
+                "from .._native import (\n",
+                "    AudioDecoder as AudioDecoder,\n",
+                "    AudioOutput as AudioOutput,\n",
+                "    Component as Component,\n",
+                "    Encoded as Encoded,\n",
+                "    GenerationOutput as GenerationOutput,\n",
+                "    H3Pipeline as Pipeline,\n",
+                "    Output as Output,\n",
+                "    PreparedAudio as PreparedAudio,\n",
+                "    PreparedStep as PreparedStep,\n",
+                "    PreparedText as PreparedText,\n",
+                "    PreparedVideo as PreparedVideo,\n",
+                "    TextEncoder as TextEncoder,\n",
+                "    Transformer as Transformer,\n",
+                "    VideoDecoder as VideoDecoder,\n",
+                "    VideoDecoding as VideoDecoding,\n",
+                "    normalize_metadata as normalize_metadata,\n",
+                ")\n",
+                "from .host import host_to_tensor as host_to_tensor\n",
+                "from .inputs import prepare_transformer as prepare_transformer\n",
+                "from .inputs import transformer_inputs as transformer_inputs\n\n",
+                "__all__ = [\"Pipeline\", \"Component\", \"GenerationOutput\", \"Transformer\", \"TextEncoder\", \"VideoDecoder\", \"AudioDecoder\", \"PreparedStep\", \"Output\", \"PreparedText\", \"Encoded\", \"PreparedAudio\", \"AudioOutput\", \"PreparedVideo\", \"VideoDecoding\", \"normalize_metadata\", \"host_to_tensor\", \"prepare_transformer\", \"transformer_inputs\"]\n",
+            ),
+        ),
+        (
+            "diffusion/wan/__init__.pyi",
+            concat!(
+                "from dataclasses import dataclass\n",
+                "from typing import final\n\n",
+                "from .. import GenerationOutput as GenerationOutput\n",
+                "from .._native import WanPipeline as Pipeline\n\n",
+                "__all__ = [\"Pipeline\", \"GenerationOutput\", \"WanSampling\", \"wan_sampling\"]\n\n",
+                "@final\n",
+                "@dataclass(frozen=True)\n",
+                "class WanSampling:\n",
+                "    steps: int\n",
+                "    flow_shift: float\n",
+                "    guidance: float\n",
+                "    guidance_2: float | None\n",
+                "    boundary_ratio: float | None\n\n",
+                "def wan_sampling(boundary_ratio: float | None) -> WanSampling: ...\n",
+            ),
+        ),
+    ];
+    for (relative, text) in wrappers {
+        let path = directory.join(relative);
+        fs::create_dir_all(path.parent().expect("wrapper has a parent"))?;
         fs::write(&path, text)?;
         paths.push(path);
     }

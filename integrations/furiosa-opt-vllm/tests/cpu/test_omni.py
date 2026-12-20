@@ -2,6 +2,7 @@ import json
 from fnmatch import fnmatchcase
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
@@ -401,8 +402,14 @@ def wan(boundary_ratio: float | None = None) -> tuple[WanPipeline, Mock]:
         ],
         extra_ids=0,
     )
-    owner = Mock(spec=engine.diffusion.WanPipeline, boundary_ratio=boundary_ratio)
-    return WanPipeline(cast(engine.diffusion.WanPipeline, owner), tokenizer), owner.generate
+    owner = Mock(spec=engine.diffusion.wan.Pipeline, boundary_ratio=boundary_ratio)
+    owner.noise_shape.side_effect = lambda frames: (
+        16,
+        3 if frames == 9 else 21,
+        60,
+        104,
+    )
+    return WanPipeline(cast(engine.diffusion.wan.Pipeline, owner), tokenizer), owner.generate
 
 
 def test_wan_prompt_pair_noise_and_video() -> None:
@@ -430,7 +437,7 @@ def test_wan_prompt_pair_noise_and_video() -> None:
     request = OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="short")
     # A small RGB crop makes channel order and double denormalization observable.
     rgb = np.linspace(-1, 1, 9 * 2 * 4 * 3, dtype=np.float32).reshape(9, 2, 4, 3)
-    generate.return_value = rgb
+    generate.return_value = SimpleNamespace(video=rgb)
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     positive, negative, noise = generate.call_args.args
     assert positive == [3, 5, 3, 1] and negative == [4, 4, 1]
@@ -501,7 +508,7 @@ def test_wan_sampling_and_prompt_limits(
         negative_prompt="blue red " * 255 + "blue " + "red red blue " * 30,
     )
     request = OmniDiffusionRequest(prompt, params, request_id)
-    generate.return_value = np.zeros((frames, 1, 1, 3), dtype=np.float32)
+    generate.return_value = SimpleNamespace(video=np.zeros((frames, 1, 1, 3), dtype=np.float32))
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error is None
     positive, negative, noise = generate.call_args.args
@@ -525,7 +532,7 @@ def test_wan_startup_warmup(boundary_ratio: float | None) -> None:
     )
     prompt = OmniTextPrompt(prompt="dummy run")
     request = OmniDiffusionRequest(prompt, params, DUMMY_DIFFUSION_REQUEST_ID)
-    generate.return_value = np.zeros((9, 1, 1, 3), dtype=np.float32)
+    generate.return_value = SimpleNamespace(video=np.zeros((9, 1, 1, 3), dtype=np.float32))
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error is None
     assert generate.call_args.kwargs == {"num_frames": 9, "num_inference_steps": 2}

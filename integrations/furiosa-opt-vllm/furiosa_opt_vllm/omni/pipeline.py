@@ -32,8 +32,8 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
     pipelines = {
-        "MiniMaxH3Pipeline": engine.diffusion.H3Pipeline,
-        "WanPipeline": engine.diffusion.WanPipeline,
+        "MiniMaxH3Pipeline": engine.diffusion.minimax_h3.Pipeline,
+        "WanPipeline": engine.diffusion.wan.Pipeline,
     }
     supported = od_config.model_class_name in pipelines
     # Check Omni's choice against the checkpoint before fetching shards or opening a device.
@@ -54,7 +54,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         normalize_and_validate_options(od_config, boundary_ratio)
     wan = od_config.model_class_name == "WanPipeline"
     # Preserve the registry's refusal for other architectures before fetching weights.
-    profile = pipelines.get(od_config.model_class_name or "", engine.diffusion.H3Pipeline)
+    profile = pipelines.get(od_config.model_class_name or "", engine.diffusion.minimax_h3.Pipeline)
     check = profile.check
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
@@ -103,7 +103,7 @@ def normalize_and_validate_options(
             raise NotImplementedError(
                 "H3 serves whole requests without step execution or streaming output"
             )
-        revision = engine.diffusion.H3Pipeline.revision
+        revision = engine.diffusion.minimax_h3.Pipeline.revision
         if od_config.revision not in (None, revision):
             raise NotImplementedError(f"H3 requires revision={revision}")
         od_config.revision = revision

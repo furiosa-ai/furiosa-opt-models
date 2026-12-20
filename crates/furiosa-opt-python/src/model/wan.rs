@@ -1,7 +1,7 @@
 //! One Wan text-to-video pipeline on the device opened by the framework.
 
 use super::Checkpoint;
-use super::diffusion::Callback;
+use super::diffusion::{Callback, GenerationOutput};
 use crate::tensor::Device;
 use crate::{Context, Error, Shared};
 use furiosa_opt_engine::diffusion::wan as engine;
@@ -19,7 +19,11 @@ use std::sync::PoisonError;
 
 /// A loaded Wan 2.1 T2V 14B or Wan 2.2 T2V A14B model. Calls on its four chips run one at a time.
 #[gen_stub_pyclass]
-#[pyclass(frozen, name = "WanPipeline", module = "engine._diffusion")]
+#[pyclass(
+    frozen,
+    name = "WanPipeline",
+    module = "furiosa_opt_engine.diffusion._native"
+)]
 pub(super) struct Pipeline {
     model: engine::Pipeline,
     context: Shared,
@@ -122,7 +126,7 @@ impl Pipeline {
     /// shape (16, 3 or 21, 60, 104). Wan 2.1 uses 50 UniPC steps, shift 3 and guidance 5 by default.
     /// Wan 2.2 uses 40 steps, shift 12 and high/low guidance 4 and 3.
     /// The result is a completed FP32 array of shape (frames, 480, 832, 3) with values in [-1, 1].
-    #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
+    #[gen_stub(override_return_type(type_repr = "GenerationOutput"))]
     #[pyo3(signature = (prompt, negative_prompt, noise, *, num_frames, num_inference_steps=None, checkpoint=None))]
     fn generate(
         &self,
@@ -134,7 +138,7 @@ impl Pipeline {
         num_frames: usize,
         num_inference_steps: Option<usize>,
         checkpoint: Option<Py<PyAny>>,
-    ) -> Result<Py<PyAny>, Error> {
+    ) -> Result<GenerationOutput, Error> {
         let mut control = Callback::new(checkpoint, py)?;
         let steps = Steps::try_from(
             num_inference_steps.unwrap_or_else(|| self.model.profile().default_steps()),
@@ -148,10 +152,16 @@ impl Pipeline {
             return Err(error.into());
         }
         let rgb = rgb?;
-        Ok(rgb
+        let video = rgb
             .into_pyarray(py)
             .call_method1("reshape", (num_frames, HEIGHT, WIDTH, RGB_CHANNELS))?
-            .unbind())
+            .unbind();
+        Ok(GenerationOutput {
+            video,
+            audio: None,
+            trajectory_latents: None,
+            trajectory_timesteps: None,
+        })
     }
 }
 

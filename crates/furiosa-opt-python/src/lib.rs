@@ -11,6 +11,7 @@
 //!   each call borrows those weights.
 //! - The submodule `decoder` holds the requests and cache a decoder's calls take, and what they
 //!   return; `encoder` holds the image and audio inputs an `Encoder` takes.
+//! - The Python package `diffusion` groups model pipelines and their shared native output type.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
 //!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
 //!   cannot be read.
@@ -58,8 +59,25 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // Calls
     submodule(module, "decoder", decoder::register)?;
     submodule(module, "encoder", encoder::register)?;
-    submodule(module, "_diffusion", model::diffusion::register)?;
+    diffusion_submodule(module)?;
     Ok(())
+}
+
+/// Registers diffusion bindings under the Python package that groups their public APIs.
+fn diffusion_submodule(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    let parent = module.name()?;
+    let parent = parent.to_str()?;
+    let package = parent
+        .rsplit_once('.')
+        .map_or(parent, |(package, _)| package);
+    let qualified = format!("{package}.diffusion._native");
+    let child = PyModule::new(module.py(), &qualified)?;
+    model::diffusion::register(&child)?;
+    module
+        .py()
+        .import("sys")?
+        .getattr("modules")?
+        .set_item(&qualified, child)
 }
 
 /// Adds the submodule `name`, whose classes `classes` adds, to `module`.

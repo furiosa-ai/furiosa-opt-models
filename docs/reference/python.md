@@ -45,59 +45,56 @@ Each decoder's `forward(weights, cache, requests, adapters=None)` returns its de
 
 ## Diffusion pipelines
 
-`H3Pipeline.check(checkpoint)` validates a MiniMax H3 checkpoint without reading weights or opening a device, and `H3Pipeline.load(checkpoint, device)` returns one four-chip `H3Pipeline` whose component views retain the same pipeline and device.
-A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
-`Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
-Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
-The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching.
-On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
+Each diffusion model has its own namespace and the same pipeline lifecycle: `Pipeline.check(checkpoint)`, `Pipeline.load(checkpoint, device)`, and `Pipeline.generate(...)`. Model-specific inputs and outputs stay inside that namespace.
+
+::: furiosa_opt_engine.diffusion.GenerationOutput
+
+`GenerationOutput.video` is the generated NumPy array. `audio` and trajectory fields are optional: H3 returns audio, while Wan returns video only.
+
+For MiniMax H3, `diffusion.minimax_h3.Pipeline.check(checkpoint)` validates a checkpoint without reading weights or opening a device. `Pipeline.load(checkpoint, device)` returns one four-chip pipeline. H3 also exposes component calls for framework adapters that need direct access to them.
+
+::: furiosa_opt_engine.diffusion.minimax_h3.Pipeline
+
+::: furiosa_opt_engine.diffusion.minimax_h3.Component
+
+::: furiosa_opt_engine.diffusion.minimax_h3.Transformer
+
+::: furiosa_opt_engine.diffusion.minimax_h3.TextEncoder
+
+::: furiosa_opt_engine.diffusion.minimax_h3.VideoDecoder
+
+::: furiosa_opt_engine.diffusion.minimax_h3.AudioDecoder
+
+::: furiosa_opt_engine.diffusion.minimax_h3.PreparedStep
+
+::: furiosa_opt_engine.diffusion.minimax_h3.Output
+
+::: furiosa_opt_engine.diffusion.minimax_h3.PreparedText
+
+::: furiosa_opt_engine.diffusion.minimax_h3.Encoded
+
+::: furiosa_opt_engine.diffusion.minimax_h3.PreparedVideo
+
+::: furiosa_opt_engine.diffusion.minimax_h3.VideoDecoding
+
+::: furiosa_opt_engine.diffusion.minimax_h3.PreparedAudio
+
+::: furiosa_opt_engine.diffusion.minimax_h3.AudioOutput
+
+A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result. `Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks. Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
+The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching. On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
 
 The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
 
-See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
+`diffusion.minimax_h3.Pipeline.generate(video_noise, audio_noise, tokens=..., ...)` runs the complete Rust request and returns `GenerationOutput` with channel-first RGB and stereo audio arrays. Its optional trajectory data belongs to that request. `noise_shapes`, `output_shape`, `rates` and `default_steps` describe the supported profile. The `checkpoint(completed, total)` callback is a frontend progress/cancellation seam; solver, schedule, cache and decoder work remain in Rust.
+Native precomputed text maps to `encoded_prompt` and `token_tags`; both fields are required together. Exactly one of `tokens` or `encoded_prompt` is required; passing both or neither is refused.
 
-::: furiosa_opt_engine.diffusion.Component
+For [Wan 2.1 and 2.2](../serving/diffusion.md#wan-21-and-22), `diffusion.wan.Pipeline.check(checkpoint)` validates component configurations before reading weights or opening a device. `Pipeline.load(checkpoint, device)` returns a four-chip pipeline.
 
-::: furiosa_opt_engine.diffusion.H3Pipeline
+::: furiosa_opt_engine.diffusion.wan.Pipeline
 
-::: furiosa_opt_engine.diffusion.Transformer
-
-::: furiosa_opt_engine.diffusion.TextEncoder
-
-::: furiosa_opt_engine.diffusion.VideoDecoder
-
-::: furiosa_opt_engine.diffusion.AudioDecoder
-
-::: furiosa_opt_engine.diffusion.PreparedStep
-
-::: furiosa_opt_engine.diffusion.Output
-
-::: furiosa_opt_engine.diffusion.PreparedText
-
-::: furiosa_opt_engine.diffusion.Encoded
-
-::: furiosa_opt_engine.diffusion.PreparedVideo
-
-::: furiosa_opt_engine.diffusion.VideoDecoding
-
-::: furiosa_opt_engine.diffusion.PreparedAudio
-
-::: furiosa_opt_engine.diffusion.AudioOutput
-
-`diffusion.H3Pipeline.generate(video_noise, audio_noise, tokens=..., ...)` runs the complete Rust request and returns a `GenerationOutput` with channel-first RGB and stereo audio arrays. Its optional trajectory data belongs to that request. `noise_shapes`, `output_shape`, `rates` and `default_steps` describe the supported profile.
-The `checkpoint(completed, total)` callback is a frontend progress/cancellation seam; solver, schedule, cache and decoder work remain in Rust.
-Native precomputed text maps to `encoded_prompt` and `token_tags`; both fields are required together. Exactly one of `tokens` or `encoded_prompt` is required; passing both or neither is refused. The Rust request preserves their typed conditioning contract.
-Existing component preparation methods retain their direct-call contracts.
-
-`diffusion.WanPipeline.sampling(boundary_ratio)` returns the engine's compiled steps, flow shift and high/low guidance without opening a device.
-Both framework adapters need these fixed Wan profile defaults before loading a device. H3 reads its shifts from the checked checkpoint and selects its solver per request, so it has no equivalent static sampling value.
-
-For [Wan 2.1 and 2.2](../serving/diffusion.md#wan-21-and-22), `diffusion.WanPipeline.check(checkpoint)` validates component configurations before reading weights or opening a device.
-`diffusion.WanPipeline.load(checkpoint, device)` returns a four-chip pipeline.
-Its `generate` call takes two sequences of UMT5 token IDs and initial noise and returns a complete RGB video as a NumPy array.
-Its optional `checkpoint(completed, total)` callback runs before preparation, between denoising steps, and after decoding. A callback failure preserves its Python exception and releases the engine request.
-
-::: furiosa_opt_engine.diffusion.WanPipeline
+`diffusion.wan.Pipeline.sampling(boundary_ratio)` returns the engine's compiled steps, flow shift and high/low guidance without opening a device. Both framework adapters need these fixed Wan profile defaults before loading a device. H3 reads its shifts from the checked checkpoint and selects its solver per request, so it has no equivalent static sampling value.
+Wan `generate` takes two sequences of UMT5 token IDs and initial noise and returns the shared `GenerationOutput` with the complete RGB video in `video` and no `audio`. Its optional `checkpoint(completed, total)` callback runs before preparation, between denoising steps, and after decoding. A callback failure preserves its Python exception and releases the engine request.
 
 ## Requests and cache
 

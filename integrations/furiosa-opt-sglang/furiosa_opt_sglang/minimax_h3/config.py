@@ -68,7 +68,7 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
     """Normalize H3 startup options, pin their revision, and reject unsupported execution."""
     import furiosa_opt_engine as engine
 
-    engine_components = frozenset(engine.diffusion.H3Pipeline.names)
+    engine_components = frozenset(engine.diffusion.minimax_h3.Pipeline.names)
     if not current_platform.is_cpu():
         raise ValueError("Furiosa MiniMax H3 requires one SGLang CPU control worker")
     if server_args.num_gpus != 1 or server_args.dp_size != 1 or server_args.nnodes != 1:
@@ -95,7 +95,7 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
             "Furiosa MiniMax H3 selects its fixed FL2VA profile through model_path; "
             f"omit redundant selectors: {', '.join(selectors)}"
         )
-    revision = engine.diffusion.H3Pipeline.revision
+    revision = engine.diffusion.minimax_h3.Pipeline.revision
     if server_args.revision not in (None, revision):
         raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={revision}")
     server_args.revision = revision

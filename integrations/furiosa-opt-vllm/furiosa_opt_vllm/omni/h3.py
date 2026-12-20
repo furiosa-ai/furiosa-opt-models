@@ -35,7 +35,10 @@ class H3Pipeline(nn.Module):
     device = torch.device("cpu")
 
     def __init__(
-        self, owner: engine.diffusion.H3Pipeline, native: nn.Module, config: OmniDiffusionConfig
+        self,
+        owner: engine.diffusion.minimax_h3.Pipeline,
+        native: nn.Module,
+        config: OmniDiffusionConfig,
     ) -> None:
         super().__init__()
         self.owner = owner
@@ -210,6 +213,8 @@ class H3Pipeline(nn.Module):
             **text_input,
         )
         video = torch.from_numpy(output.video)
+        if output.audio is None:
+            raise OmniClientError("MiniMax H3 engine result did not include audio")
         audio = torch.from_numpy(output.audio)
         if extra.get("preencode_mp4"):
             from vllm_omni.diffusion.utils.chunked_video import decode_to_mp4

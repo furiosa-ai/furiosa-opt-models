@@ -15,7 +15,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion import WanSampling, wan_sampling
+from furiosa_opt_engine.diffusion.wan import WanSampling, wan_sampling
 
 from .config import FuriosaWanPipelineConfig, validate_options
 
@@ -42,7 +42,7 @@ class _InputStage(InputValidationStage):
 class _GenerateStage(PipelineStage):
     """Adapt the validated SGLang prompt and generator to a complete engine request."""
 
-    def __init__(self, owner: engine.diffusion.WanPipeline, tokenizer: T5Tokenizer) -> None:
+    def __init__(self, owner: engine.diffusion.wan.Pipeline, tokenizer: T5Tokenizer) -> None:
         super().__init__()
         self.owner = owner
         self.tokenizer = tokenizer
@@ -74,7 +74,7 @@ class _GenerateStage(PipelineStage):
                 num_frames=frames,
                 num_inference_steps=steps,
                 checkpoint=checkpoint,
-            )
+            ).video
         # SGLang's output path consumes BCTHW tensors in [0, 1].
         video = torch.from_numpy(rgb).movedim(-1, 0).unsqueeze(0).add(1).div(2)
         video = server_args.pipeline_config.post_decoding(video, server_args)
@@ -110,7 +110,7 @@ class FuriosaWanPipeline(ComposedPipelineBase):
             raise ValueError("Furiosa Wan loads one complete engine pipeline")
         self._load_config()
         checkpoint = engine.Checkpoint(self.model_path)
-        profile = engine.diffusion.WanPipeline
+        profile = engine.diffusion.wan.Pipeline
         profile.check(checkpoint)
         # Read the validated expert boundary before opening a device.
         boundary = json.loads((Path(self.model_path) / "model_index.json").read_bytes()).get(
@@ -168,12 +168,12 @@ def validate_request(batch: Req, defaults: WanSampling) -> tuple[int, int, str, 
     ):
         raise NotImplementedError("Furiosa Wan accepts text and a noise seed")
     frames = params.num_frames
-    if type(frames) is not int or frames not in engine.diffusion.WanPipeline.frames:
+    if type(frames) is not int or frames not in engine.diffusion.wan.Pipeline.frames:
         raise ValueError("Furiosa Wan requires 9 or 81 frames")
-    if (params.width, params.height) != engine.diffusion.WanPipeline.output_size:
+    if (params.width, params.height) != engine.diffusion.wan.Pipeline.output_size:
         raise ValueError("Furiosa Wan requires 832x480")
     steps = defaults.steps if params.num_inference_steps is None else params.num_inference_steps
-    if type(steps) is not int or not 1 <= steps <= engine.diffusion.WanPipeline.max_steps:
+    if type(steps) is not int or not 1 <= steps <= engine.diffusion.wan.Pipeline.max_steps:
         raise ValueError("Furiosa Wan num_inference_steps must be between 1 and 128")
     if params.guidance_scale != defaults.guidance or params.guidance_rescale != 0.0:
         raise NotImplementedError(f"Furiosa Wan requires guidance_scale={defaults.guidance}")
