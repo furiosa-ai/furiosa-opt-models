@@ -25,6 +25,11 @@ impl Control for () {
 pub trait Request {
     type Output;
 
+    /// Validate/transfer an accepted handle before frontend callbacks observe its state.
+    fn validate(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     fn progress(&self) -> Progress;
     async fn step(&mut self) -> io::Result<()>;
     async fn decode(self) -> io::Result<Self::Output>;
@@ -34,6 +39,7 @@ pub trait Request {
 /// Generation entry points also checkpoint before preparation; this first checkpoint follows it.
 pub async fn run<R: Request, C: Control>(mut request: R, control: &mut C) -> io::Result<R::Output> {
     loop {
+        request.validate()?;
         let progress = request.progress();
         if progress.completed > progress.total {
             return Err(io::Error::new(
@@ -113,6 +119,30 @@ mod tests {
         fn checkpoint(&mut self, _: Progress) -> io::Result<()> {
             Err(io::Error::other("cancelled"))
         }
+    }
+
+    #[test]
+    fn one_shot_and_explicit_step_decode_drain_the_same_lifecycle() {
+        fn request(owner: &Arc<Mutex<()>>, decoded: &Arc<AtomicUsize>) -> Accepted {
+            Accepted {
+                _lease: owner.clone().try_lock_owned().unwrap(),
+                dropped: Arc::default(),
+                decoded: decoded.clone(),
+                completed: 0,
+                pending: false,
+            }
+        }
+        let owner = Arc::new(Mutex::new(()));
+        let decoded = Arc::new(AtomicUsize::new(0));
+        let one_shot = futures_executor::block_on(run(request(&owner, &decoded), &mut ())).unwrap();
+        let mut stepped = request(&owner, &decoded);
+        while stepped.progress().completed < stepped.progress().total {
+            futures_executor::block_on(stepped.step()).unwrap();
+        }
+        let explicit = futures_executor::block_on(stepped.decode()).unwrap();
+        assert_eq!(one_shot, explicit);
+        assert_eq!(decoded.load(Ordering::SeqCst), 2);
+        assert!(owner.try_lock().is_ok());
     }
 
     #[test]

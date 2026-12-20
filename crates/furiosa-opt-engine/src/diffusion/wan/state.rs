@@ -9,6 +9,7 @@ use super::{
     experts, sampling, text, video,
 };
 use crate::diffusion::execution::{Progress, Request as RequestLifecycle};
+use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::wan::{
     attention::Video,
     positions,
@@ -18,7 +19,7 @@ use furiosa_opt_models::models::diffusion::wan::{
     video as vae,
 };
 use furiosa_opt_std::prelude::*;
-use std::io;
+use std::{io, sync::Arc};
 
 /// Retain the loaded text encoder, transformer and decoder across requests.
 pub(crate) struct State {
@@ -42,14 +43,15 @@ pub enum Frames {
 }
 
 /// A request borrows the original device exclusively through its last VAE launch.
-pub struct Request<'a, const FRAMES: usize> {
-    pub(super) pipeline: &'a State,
-    pub(super) device: &'a mut Device,
-    pub(super) denoiser: Denoiser<'a, vae::LocalPatches<FRAMES>>,
+pub struct Request<const FRAMES: usize> {
+    pub(super) pipeline: Arc<State>,
+    pub(super) device: SharedDevice,
+    pub(super) denoiser: Denoiser<vae::LocalPatches<FRAMES>>,
     pub(super) steps: sampling::Schedule,
     pub(super) history: Option<sampling::History<vae::LocalPatches<FRAMES>>>,
     pub(super) latent: Latent<vae::LocalPatches<FRAMES>>,
     pub(super) total: usize,
+    pub(super) timesteps: Vec<f32>,
 }
 
 impl State {
@@ -63,14 +65,15 @@ impl State {
 
     /// Encode both prompts once, project the timetable with each participating
     /// expert and cache the first expert's prompt keys and values.
-    pub async fn prepare<'a, const F: usize>(
-        &'a self,
-        device: &'a mut Device,
+    pub async fn prepare<const F: usize>(
+        self: &Arc<Self>,
+        shared: SharedDevice,
+        device: &mut Device,
         prompt: &[u32],
         negative: &[u32],
         noise: &[f32],
         steps: Steps,
-    ) -> io::Result<Request<'a, F>> {
+    ) -> io::Result<Request<F>> {
         if !Self::FRAMES.contains(&F) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -99,11 +102,16 @@ impl State {
         let pack = positions::prompt(device).await?;
         let first = self.experts.start(device)?;
         let low = self.experts.low();
+        let timetable = self.profile().schedule(steps);
+        let timesteps = timetable
+            .iter()
+            .map(|step| step.timestep() as f32)
+            .collect();
         let steps = sampling::prepare(
             device,
-            self.profile().schedule(steps),
+            timetable,
             &first.stages().conditioning,
-            low,
+            low.as_deref(),
         )
         .await?;
         let prompts = Prompts {
@@ -114,18 +122,23 @@ impl State {
         let denoiser = Denoiser::new(device, video, prompts, first, low).await?;
         let total = steps.as_slice().len();
         Ok(Request {
-            pipeline: self,
-            device,
+            pipeline: Arc::clone(self),
+            device: shared,
             denoiser,
             steps,
             history: None,
             latent,
             total,
+            timesteps,
         })
     }
 }
 
-impl<const F: usize> Request<'_, F> {
+impl<const F: usize> Request<F> {
+    pub(crate) fn timesteps(&self) -> &[f32] {
+        &self.timesteps
+    }
+
     /// Consume the completed request and return clamped RGB in frame, height,
     /// width, channel order. Release the transformer workspace before decoding.
     pub async fn decode(self) -> io::Result<Vec<bf16>> {
@@ -142,11 +155,11 @@ impl<const F: usize> Request<'_, F> {
             ..
         } = self;
         drop(self.denoiser);
-        video::decode(device, &pipeline.decoder, &latent).await
+        device.with_device(|device| block_on(video::decode(device, &pipeline.decoder, &latent)))
     }
 }
 
-impl<const F: usize> RequestLifecycle for Request<'_, F> {
+impl<const F: usize> RequestLifecycle for Request<F> {
     type Output = GenerationOutput;
 
     fn progress(&self) -> Progress {
@@ -157,7 +170,8 @@ impl<const F: usize> RequestLifecycle for Request<'_, F> {
     }
 
     async fn step(&mut self) -> io::Result<()> {
-        Request::step(self).await
+        let device = self.device.clone();
+        device.with_device(|device| block_on(Request::step(self, device)))
     }
 
     async fn decode(self) -> io::Result<GenerationOutput> {

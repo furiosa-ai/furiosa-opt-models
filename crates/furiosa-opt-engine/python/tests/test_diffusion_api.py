@@ -12,7 +12,7 @@ def test_one_native_pipeline_and_no_public_model_pipeline_aliases() -> None:
     api = engine.diffusion
     assert all(
         callable(getattr(api.Pipeline, method))
-        for method in ("check", "inspect", "load", "generate")
+        for method in ("check", "inspect", "load", "begin", "generate")
     )
     assert "Pipeline" in api.__all__ and "GenerationRequest" in api.__all__
     assert all(not hasattr(api, name) for name in ("minimax_h3", "wan", "_h3"))
@@ -77,3 +77,27 @@ def test_h3_tagged_constructor_accepts_tokens_and_rejects_invalid_text_choices()
         api.GenerationRequest.h3(video, audio, tokens=[1], encoded_prompt=encoded, token_tags=[1])
     with pytest.raises(ValueError, match="video-role tag 0"):
         api.GenerationRequest.h3(video, audio, encoded_prompt=encoded, token_tags=[0])
+
+
+def test_external_h3_request_and_distinct_step_latent_carriers() -> None:
+    api = engine.diffusion
+    assert api.GenerationRequest.h3_external(tokens=[1], steps=1).kind == "h3"
+    with pytest.raises(ValueError, match="at least one prediction"):
+        api.GenerationRequest.h3_external(tokens=[1], steps=0)
+    profile = api.Model.H3.profile
+    assert isinstance(profile, api.H3Profile)
+    video = engine.HostTensor.from_dlpack(np.zeros(profile.row_shapes[0], dtype=np.float32))
+    audio = engine.HostTensor.from_dlpack(np.zeros(profile.row_shapes[1], dtype=np.float32))
+    step = api.H3StepInput(video, audio, (0.0, 0.0))
+    latents = api.H3Latents(video, audio)
+    assert isinstance(step, api.H3StepInput) and isinstance(latents, api.H3Latents)
+    assert not isinstance(latents, api.H3Prediction)
+    assert latents.video_rows.shape == profile.row_shapes[0]
+    with pytest.raises(ValueError, match="finite"):
+        api.H3StepInput(video, audio, (float("nan"), 0.0))
+    with pytest.raises(ValueError, match="row shapes"):
+        api.H3Latents(audio, video)
+    assert all(
+        callable(getattr(api.Session, method))
+        for method in ("step", "predict", "advance", "decode", "cancel")
+    )

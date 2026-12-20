@@ -9,7 +9,18 @@ import numpy.typing
 
 import furiosa_opt_engine as engine
 
-__all__ = ["Pipeline", "GenerationRequest", "GenerationOutput", "Model", "H3Profile", "WanProfile"]
+__all__ = [
+    "Pipeline",
+    "GenerationRequest",
+    "GenerationOutput",
+    "Model",
+    "H3Profile",
+    "WanProfile",
+    "Session",
+    "H3StepInput",
+    "H3Prediction",
+    "H3Latents",
+]
 
 @typing.final
 class GenerationOutput:
@@ -48,6 +59,14 @@ class GenerationRequest:
         token_tags: typing.Sequence[int] | None = None,
     ) -> GenerationRequest: ...
     @staticmethod
+    def h3_external(
+        *,
+        steps: int,
+        tokens: list[int] | None = None,
+        encoded_prompt: engine.HostTensor | None = None,
+        token_tags: list[int] | None = None,
+    ) -> GenerationRequest: ...
+    @staticmethod
     def wan(
         prompt: typing.Sequence[int],
         negative_prompt: typing.Sequence[int],
@@ -61,6 +80,8 @@ class GenerationRequest:
 
 @typing.final
 class H3Profile:
+    @property
+    def row_shapes(self) -> tuple[tuple[int, int], tuple[int, int]]: ...
     @property
     def chips(self) -> int: ...
     @property
@@ -116,6 +137,9 @@ class Pipeline:
     def device(self) -> engine.Device: ...
     @property
     def max_num_seqs(self) -> int: ...
+    def begin(
+        self, request: GenerationRequest, *, checkpoint: typing.Any | None = None
+    ) -> Session: ...
     def generate(
         self, request: GenerationRequest, *, checkpoint: typing.Any | None = None
     ) -> GenerationOutput: ...
@@ -129,3 +153,54 @@ class Model(enum.Enum):
     def wan(boundary_ratio: float | None) -> Model: ...
     @property
     def profile(self) -> H3Profile | WanProfile: ...
+
+@typing.final
+class H3StepInput:
+    def __init__(
+        self,
+        video_rows: engine.HostTensor,
+        audio_rows: engine.HostTensor,
+        times: tuple[float, float],
+    ) -> None: ...
+
+@typing.final
+class H3Prediction:
+    @property
+    def video_velocity(self) -> typing.Any: ...
+    @property
+    def audio_velocity(self) -> typing.Any: ...
+
+@typing.final
+class H3Latents:
+    def __init__(self, video_rows: engine.HostTensor, audio_rows: engine.HostTensor) -> None: ...
+    @property
+    def video_rows(self) -> typing.Any: ...
+    @property
+    def audio_rows(self) -> typing.Any: ...
+
+@typing.final
+class Session:
+    @property
+    def progress(self) -> tuple[int, int]: ...
+    @property
+    def timesteps(self) -> list[float]: ...
+    @property
+    def latents(self) -> H3Latents: ...
+    def step(self, *, checkpoint: typing.Any | None = None) -> tuple[int, int]: ...
+    def predict(
+        self,
+        input: H3StepInput | None = None,
+        *,
+        decide: typing.Any | None = None,
+        checkpoint: typing.Any | None = None,
+    ) -> H3Prediction: ...
+    def advance(
+        self,
+        video_velocity: numpy.typing.NDArray[numpy.float32] | None = None,
+        *,
+        checkpoint: typing.Any | None = None,
+    ) -> tuple[int, int]: ...
+    def decode(
+        self, latents: H3Latents | None = None, *, checkpoint: typing.Any | None = None
+    ) -> GenerationOutput: ...
+    def cancel(self) -> None: ...

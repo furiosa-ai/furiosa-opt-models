@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, cast, final
+from typing import TYPE_CHECKING, Any, ClassVar, cast, final
 
 import torch
 from torch import nn
@@ -16,6 +16,9 @@ from vllm_omni.errors import OmniClientError
 from .generation import PipelineAdapter
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.worker.utils import InputBatch, StepRequestState
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
     import furiosa_opt_engine as engine
 
 
@@ -34,6 +37,8 @@ class _Frames:
 class H3Pipeline(PipelineAdapter):
     """Omni owns request translation and media delivery; Rust owns model execution."""
 
+    supports_step_execution: ClassVar[bool] = True
+
     def __init__(
         self,
         owner: engine.diffusion.Pipeline,
@@ -47,6 +52,9 @@ class H3Pipeline(PipelineAdapter):
 
     @override
     def forward(self, batch: DiffusionRequestBatch) -> DiffusionOutput:
+        return self._present(self.generate(self._request(batch)), batch.sampling_params)
+
+    def _request(self, batch: DiffusionRequestBatch) -> engine.diffusion.GenerationRequest:
         from vllm_omni.diffusion.cancellation import check_request_cancellation
         from vllm_omni.diffusion.models.minimax_h3.continuation import (
             plan_continuation_windows,
@@ -57,9 +65,6 @@ class H3Pipeline(PipelineAdapter):
         )
         from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
             MiniMaxH3Pipeline as NativePipeline,
-        )
-        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
-            get_minimax_h3_post_process_func,
         )
         from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
             prepare_encoder_inputs,
@@ -123,13 +128,14 @@ class H3Pipeline(PipelineAdapter):
                 )
         shape = (media.height, media.width, media.num_frames)
         _, _, frames_count, height, width = self.profile.output_shape
-        fps, sample_rate = self.profile.rates
         if shape != (height, width, frames_count) or (media.latent_t, media.audio_t) != (
             self.profile.noise_shapes[0][2],
             self.profile.noise_shapes[1][1],
         ):
             raise OmniClientError("MiniMax H3 requires 1344x768 and 124 frames")
-        continuation = resolve_continuation(extra, task=task, step_execution=False)
+        continuation = resolve_continuation(
+            extra, task=task, step_execution=bool(self.od_config.step_execution)
+        )
         prompts = extra.get("continuation_prompts")
         if continuation is not None:
             windows = plan_continuation_windows(media.num_frames, *continuation)
@@ -203,7 +209,18 @@ class H3Pipeline(PipelineAdapter):
             **cache,
             **text_input,
         )
-        output = self.generate(accepted)
+        return accepted
+
+    def _present(
+        self, output: engine.diffusion.GenerationOutput, params: OmniDiffusionSamplingParams
+    ) -> DiffusionOutput:
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+            get_minimax_h3_post_process_func,
+        )
+
+        extra = params.extra_args or {}
+        _, _, _, height, width = self.profile.output_shape
+        fps, sample_rate = self.profile.rates
         video = torch.from_numpy(output.video)
         if output.audio is None:
             raise OmniClientError("MiniMax H3 engine result did not include audio")
@@ -241,6 +258,85 @@ class H3Pipeline(PipelineAdapter):
             video_output_index=0,
             post_process_func=get_minimax_h3_post_process_func(self.od_config),
         )
+
+    def prepare_encode(self, state: StepRequestState, **kwargs: Any) -> StepRequestState:
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+
+        del kwargs
+        extra = state.sampling.extra_args or {}
+        if getattr(state.sampling, "quality", None) == "high":
+            raise OmniClientError("MiniMax H3 step execution does not support quality=high")
+        if (
+            extra.get(
+                "latent_refine", (self.od_config.additional_config or {}).get("latent_refine")
+            )
+            is not None
+        ):
+            raise OmniClientError("MiniMax H3 step execution does not support latent_refine")
+        self.cancel_request(state)
+        batch = DiffusionRequestBatch(
+            [
+                OmniDiffusionRequest(
+                    prompt=state.prompt, sampling_params=state.sampling, request_id=state.request_id
+                )
+            ]
+        )
+        session = self.begin(self._request(batch))
+        try:
+            state.timesteps = torch.tensor(session.timesteps, dtype=torch.float32)
+            state.step_index = 0
+            state.latents = torch.from_numpy(session.latents.video_rows)
+            state.do_true_cfg = False
+            self.install_session(state, session)
+        except BaseException:
+            session.cancel()
+            raise
+        return state
+
+    def denoise_step(
+        self,
+        input_batch: InputBatch,
+        *,
+        states: list[StepRequestState] | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        del kwargs
+        batch = list(states if states is not None else input_batch.states)
+        if len(batch) != 1:
+            raise OmniClientError("MiniMax H3 step execution requires one request")
+        state = batch[0]
+        try:
+            prediction = self.session(state).predict(checkpoint=self.checkpoint)
+            return torch.from_numpy(prediction.video_velocity)
+        except BaseException:
+            self.cancel_request(state)
+            raise
+
+    def step_scheduler(
+        self, state: StepRequestState, noise_pred: torch.Tensor, **kwargs: Any
+    ) -> None:
+        del kwargs
+        session = self.session(state)
+        try:
+            if noise_pred.ndim != 2:
+                raise OmniClientError("MiniMax H3 step scheduler requires one video velocity")
+            completed, _ = session.advance(
+                noise_pred.detach().float().cpu().contiguous().numpy(),
+                checkpoint=self.checkpoint,
+            )
+            state.latents = torch.from_numpy(session.latents.video_rows)
+            state.step_index = completed
+        except BaseException:
+            self.cancel_request(state)
+            raise
+
+    def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput:
+        del kwargs
+        session = self.session(state)
+        try:
+            return self._present(session.decode(checkpoint=self.checkpoint), state.sampling)
+        finally:
+            self.cancel_request(state)
 
 
 def seeded_noise(

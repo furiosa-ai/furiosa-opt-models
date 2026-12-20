@@ -1,6 +1,6 @@
 //! One loaded diffusion runtime: typed model state behind shared device and request ownership.
 
-use super::{H3Input, execution, minimax_h3, wan};
+use super::{H3ExternalInput, H3Input, Session, execution, minimax_h3, wan};
 use crate::registry::Pipeline as RegistryPipeline;
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
@@ -8,6 +8,7 @@ use furiosa_opt_models::models::diffusion::wan::{
     sampling::{Profile as WanPolicy, Steps},
     video as wan_video,
 };
+use furiosa_opt_std::prelude::AxisName;
 use std::{io, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub struct H3Profile {
     pub revision: &'static str,
     pub names: [&'static str; 4],
     pub noise_shapes: ([usize; 5], [usize; 3]),
+    pub row_shapes: ([usize; 2], [usize; 2]),
     pub output_shape: [usize; 5],
     pub rates: [usize; 2],
     pub steps: usize,
@@ -58,9 +60,9 @@ pub struct WanInput {
 }
 
 /// Exactly one model's valid inputs. Request state is created only after matching the loaded model.
-#[derive(Clone)]
 pub enum GenerationRequest {
     H3(H3Input),
+    H3External(H3ExternalInput),
     Wan(WanInput),
 }
 
@@ -89,7 +91,7 @@ pub struct GenerationOutput {
 
 enum State {
     H3(Arc<minimax_h3::State>),
-    Wan(wan::State),
+    Wan(Arc<wan::State>),
 }
 
 /// The sole public loaded pipeline. Device, admission and execution policy belong here.
@@ -118,6 +120,16 @@ impl Model {
                 noise_shapes: (
                     minimax_h3::State::VIDEO_NOISE_SHAPE,
                     minimax_h3::State::AUDIO_NOISE_SHAPE,
+                ),
+                row_shapes: (
+                    [
+                        furiosa_opt_models::models::diffusion::minimax_h3::packing::VIDEO_TOKENS,
+                        furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Patch::SIZE,
+                    ],
+                    [
+                        furiosa_opt_models::models::diffusion::minimax_h3::packing::AUDIO_TOKENS,
+                        furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Latent::SIZE,
+                    ],
                 ),
                 output_shape: minimax_h3::State::OUTPUT_SHAPE,
                 rates: [minimax_h3::State::FPS, minimax_h3::State::AUDIO_SAMPLE_RATE],
@@ -155,8 +167,10 @@ impl Model {
     fn accepts(self, input: &GenerationRequest) -> bool {
         matches!(
             (self, input),
-            (Self::H3, GenerationRequest::H3(_))
-                | (Self::Wan21 | Self::Wan22, GenerationRequest::Wan(_))
+            (
+                Self::H3,
+                GenerationRequest::H3(_) | GenerationRequest::H3External(_)
+            ) | (Self::Wan21 | Self::Wan22, GenerationRequest::Wan(_))
         )
     }
 
@@ -212,6 +226,7 @@ impl Pipeline {
         model
             .check_placement(device.placement())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let _placement = device.acquire_request().await?;
         let state = match model {
             Model::H3 => {
                 let prepared = minimax_h3::Prepared::load(source, device.placement())
@@ -219,7 +234,9 @@ impl Pipeline {
                 State::H3(prepared.place(device.clone()).await?)
             }
             Model::Wan21 | Model::Wan22 => State::Wan(device.with_device(|device| {
-                wan::State::load(source, device).map_err(io::Error::other)
+                wan::State::load(source, device)
+                    .map(Arc::new)
+                    .map_err(io::Error::other)
             })?),
         };
         Ok(Self {
@@ -243,41 +260,28 @@ impl Pipeline {
         &self.device
     }
 
-    pub async fn generate<C: execution::Control>(
+    /// Begin one exclusively owned request; no framework scheduler is moved into the Engine.
+    pub async fn begin<C: execution::Control>(
         &self,
         input: GenerationRequest,
         control: &mut C,
-    ) -> io::Result<GenerationOutput> {
+    ) -> io::Result<Session> {
         if !self.model.accepts(&input) {
             return Err(invalid(
                 "diffusion request model does not match the loaded checkpoint",
             ));
         }
-        let _admission = self.device.admit_request()?;
-        match (&self.state, input) {
+        let lease = self.device.acquire_request().await?;
+        let request = match (&self.state, input) {
             (State::H3(model), GenerationRequest::H3(input)) => {
-                let output = model.execute(input, control).await?;
-                let shape = if output.trajectory.is_empty() {
-                    None
-                } else {
-                    let [b, c, t, h, w] = minimax_h3::State::VIDEO_NOISE_SHAPE;
-                    Some([output.trajectory.len(), b, c, t, h, w])
-                };
-                Ok(GenerationOutput {
-                    video: output.video,
-                    video_shape: output.video_shape,
-                    audio: Some(AudioOutput {
-                        samples: output.audio,
-                        shape: output.audio_shape,
-                        sample_rate: output.audio_sample_rate,
-                    }),
-                    fps: Some(output.fps),
-                    trajectory: shape.map(|shape| Trajectory {
-                        latents: output.trajectory,
-                        shape,
-                        timesteps: output.trajectory_timesteps,
-                    }),
-                })
+                super::session::State::H3(model.prepare(input, control).await?)
+            }
+            (State::H3(model), GenerationRequest::H3External(input)) => {
+                control.checkpoint(execution::Progress {
+                    completed: 0,
+                    total: input.steps,
+                })?;
+                super::session::State::H3External(model.prepare_external(input).await?)
             }
             (State::Wan(model), GenerationRequest::Wan(input)) => {
                 let steps = Steps::try_from(
@@ -289,50 +293,82 @@ impl Pipeline {
                     completed: 0,
                     total: model.profile().schedule(steps).len(),
                 })?;
-                let output = self.device.with_device(|device| {
+                self.device.with_device(|device| {
                     block_on(async {
-                        match input.frames {
-                            wan::Frames::Short => {
-                                execute_wan_frames::<9, _>(model, device, &input, steps, control)
-                                    .await
-                            }
-                            wan::Frames::Full => {
-                                execute_wan_frames::<81, _>(model, device, &input, steps, control)
-                                    .await
-                            }
-                        }
+                        Ok(match input.frames {
+                            wan::Frames::Short => super::session::State::Wan9(
+                                model
+                                    .prepare::<9>(
+                                        self.device.clone(),
+                                        device,
+                                        &input.prompt,
+                                        &input.negative_prompt,
+                                        &input.noise,
+                                        steps,
+                                    )
+                                    .await?,
+                            ),
+                            wan::Frames::Full => super::session::State::Wan81(
+                                model
+                                    .prepare::<81>(
+                                        self.device.clone(),
+                                        device,
+                                        &input.prompt,
+                                        &input.negative_prompt,
+                                        &input.noise,
+                                        steps,
+                                    )
+                                    .await?,
+                            ),
+                        })
                     })
-                })?;
-                Ok(canonical_wan(output))
+                })?
             }
-            _ => unreachable!("matched request above"),
+            _ => unreachable!("request family checked above"),
+        };
+        Ok(Session::new(request, lease))
+    }
+
+    /// One-shot execution drains the same public managed session to completion.
+    pub async fn generate<C: execution::Control>(
+        &self,
+        input: GenerationRequest,
+        control: &mut C,
+    ) -> io::Result<GenerationOutput> {
+        if matches!(input, GenerationRequest::H3External(_)) {
+            return Err(invalid(
+                "external execution requires a caller-driven session",
+            ));
         }
+        execution::run(self.begin(input, control).await?, control).await
     }
 }
 
-async fn execute_wan_frames<const F: usize, C: execution::Control>(
-    model: &wan::State,
-    device: &mut furiosa_opt_std::prelude::Device,
-    input: &WanInput,
-    steps: Steps,
-    control: &mut C,
-) -> io::Result<wan::GenerationOutput> {
-    execution::run(
-        model
-            .prepare::<F>(
-                device,
-                &input.prompt,
-                &input.negative_prompt,
-                &input.noise,
-                steps,
-            )
-            .await?,
-        control,
-    )
-    .await
+pub(super) fn canonical_h3(output: minimax_h3::GenerationOutput) -> GenerationOutput {
+    let shape = if output.trajectory.is_empty() {
+        None
+    } else {
+        let [b, c, t, h, w] = minimax_h3::State::VIDEO_NOISE_SHAPE;
+        Some([output.trajectory.len(), b, c, t, h, w])
+    };
+    GenerationOutput {
+        video: output.video,
+        video_shape: output.video_shape,
+        audio: Some(AudioOutput {
+            samples: output.audio,
+            shape: output.audio_shape,
+            sample_rate: output.audio_sample_rate,
+        }),
+        fps: Some(output.fps),
+        trajectory: shape.map(|shape| Trajectory {
+            latents: output.trajectory,
+            shape,
+            timesteps: output.trajectory_timesteps,
+        }),
+    }
 }
 
-fn canonical_wan(output: wan::GenerationOutput) -> GenerationOutput {
+pub(super) fn canonical_wan(output: wan::GenerationOutput) -> GenerationOutput {
     let [frames, height, width, channels] = output.shape;
     let plane = frames * height * width;
     let mut video = vec![0.0; output.video.len()];

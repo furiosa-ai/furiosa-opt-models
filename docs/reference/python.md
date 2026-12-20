@@ -70,6 +70,24 @@ All models return `GenerationOutput.video` as BCTHW RGB in [0,1]. Audio, model-f
 `Model.H3.profile`, `Model.WAN21.profile` and `Model.WAN22.profile` provide compiled metadata before a serving adapter opens a device. Wan profile data includes its steps, flow shift, guidance, expert boundary and supported noise shapes; no separate sampling wrapper is needed.
 
 
+### Diffusion sessions
+
+`diffusion.Pipeline.begin(request) -> diffusion.Session` consumes the same tagged request as `generate`. Managed H3/Wan clients may call `session.step()` until `session.progress` reports completion, then `session.decode()`. `generate` drains that same Rust lifecycle. A request is consumed once; cancellation and execution/callback errors retire the accepted session. `session.cancel()` is idempotent.
+
+H3 additionally exposes `predict()` and `advance(video_velocity=None)` for native staged serving. `timesteps` and typed `latents` provide the real H3 schedule and row state required by the vLLM runner. `GenerationRequest.h3_external(steps=..., tokens=...)` instead expects `predict(H3StepInput(...), decide=...)` with caller-owned normalized video/audio rows and times, then `decode(H3Latents(...))`. `H3Prediction.video_velocity/audio_velocity` are NumPy FP32 arrays. A final latent value is a distinct type from a prediction. Both text input forms retain the existing exclusive tokens versus encoded_prompt/token_tags contract.
+
+The tagged request determines which operations are valid:
+
+| Request | Step boundary | Final decode input |
+| --- | --- | --- |
+| Managed H3 | `step()` or `predict()` then `advance(video_velocity)` | None |
+| Managed Wan | `step()` | None |
+| External H3 | `predict(H3StepInput, decide=...)`; caller applies its scheduler | `H3Latents` |
+
+The runtime rejects crossed workflows before model computation; `progress` and `cancel` are shared. H3 schedule/latent snapshots serve the native vLLM request state, and no component views or model-specific Pipeline aliases are exposed.
+
+See [external schedulers](../serving/diffusion.md#stepped-sessions-and-external-schedulers) for the Difflet migration and native framework restrictions.
+
 ## Requests and cache
 
 A call takes one `Request` per sequence and the `Cache` they append to; `Cache(spec, device, blocks)` allocates on `device` the `CacheSpec` that a `Decoder` describes.

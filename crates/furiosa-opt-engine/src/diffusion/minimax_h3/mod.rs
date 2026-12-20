@@ -18,7 +18,7 @@ mod video;
 mod weights;
 
 pub use generation::{
-    GenerationInput, GenerationOutput, GenerationRequest, Sampling, SchedulePolicy, Solver,
-    TeaCache, TextInput,
+    External, ExternalInput, GenerationInput, GenerationOutput, GenerationRequest, Latents,
+    Prediction, Sampling, SchedulePolicy, Solver, StepInput, TeaCache, TextInput,
 };
 pub use state::{Prepared, State};

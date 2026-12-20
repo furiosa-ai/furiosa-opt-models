@@ -6,6 +6,7 @@ pub use admission::RequestAdmission;
 pub use context::{DeviceContext, SharedDevice};
 pub use work::{Completion, block_on};
 
+pub(crate) use admission::RequestLease;
 pub(crate) use cell::Cells;
 pub(crate) use resident::{Launches, Pending, Resident};
 

@@ -26,8 +26,7 @@ def test_independent_native_modality_noise_is_preserved(seed: int) -> None:
     assert torch.equal(audio.reshape(-1, 32), previous_audio)
 
 
-@pytest.mark.parametrize("choice", ["step_execution", "streaming_output"])
-def test_whole_request_startup_refuses_native_step_modes(choice: str) -> None:
+def test_native_streaming_output_remains_refused() -> None:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
     from furiosa_opt_vllm.omni.pipeline import build
@@ -36,10 +35,24 @@ def test_whole_request_startup_refuses_native_step_modes(choice: str) -> None:
         model="not-downloaded/checkpoint",
         model_class_name="MiniMaxH3Pipeline",
         enforce_eager=True,
-        **{choice: True},
+        streaming_output=True,
     )
-    with pytest.raises(NotImplementedError, match="whole requests"):
+    with pytest.raises(NotImplementedError, match="streaming output"):
         build(od_config=config)
+
+
+def test_native_step_configuration_preserves_runner_cache_restriction() -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    from furiosa_opt_vllm.omni.pipeline import normalize_and_validate_options
+
+    config = OmniDiffusionConfig.from_kwargs(
+        model_class_name="MiniMaxH3Pipeline", enforce_eager=True, step_execution=True
+    )
+    normalize_and_validate_options(config, None)
+    config.cache_backend = "tea_cache"
+    with pytest.raises(NotImplementedError, match="step execution does not support cache_backend"):
+        normalize_and_validate_options(config, None)
 
 
 @pytest.mark.parametrize("cache", [False, True], ids=["uncached", "tea-cache"])
@@ -142,3 +155,62 @@ def test_source_media_is_refused_before_engine_execution() -> None:
     with pytest.raises(OmniClientError, match="source media"):
         pipeline.forward(DiffusionRequestBatch([request]))
     generate.assert_not_called()
+
+
+def test_native_step_protocol_keeps_velocity_rows_and_session_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import numpy as np
+    from torch import nn
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.interface import supports_step_execution
+    from vllm_omni.diffusion.worker.utils import StepRequestState
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+
+    rows = np.zeros((3, 96), dtype=np.float32)
+    velocity = np.full_like(rows, 2.0)
+    output = SimpleNamespace(
+        video=np.zeros((1, 3, 2, 2, 2), dtype=np.float32),
+        audio=np.zeros((1, 2, 8), dtype=np.float32),
+    )
+    session = Mock(timesteps=[0.0, 0.5], latents=SimpleNamespace(video_rows=rows))
+    session.predict.return_value = SimpleNamespace(
+        video_velocity=velocity, audio_velocity=np.ones((2, 32), dtype=np.float32)
+    )
+    session.advance.return_value = (1, 2)
+    session.decode.return_value = output
+    owner = SimpleNamespace(
+        profile=SimpleNamespace(output_shape=(1, 3, 124, 768, 1344), rates=(24, 32000)),
+        begin=Mock(return_value=session),
+    )
+    pipeline = H3Pipeline(
+        owner,
+        nn.Module(),
+        OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline", step_execution=True),
+    )
+    accepted = object()
+    monkeypatch.setattr(pipeline, "_request", lambda _: accepted)
+    state = StepRequestState(
+        request_id="first", sampling=OmniDiffusionSamplingParams(seed=17), prompt="lake"
+    )
+    assert supports_step_execution(pipeline)
+    assert pipeline.prepare_encode(state) is state
+    assert tuple(state.latents.shape) == (3, 96)
+    predicted = pipeline.denoise_step(SimpleNamespace(states=[state]))
+    assert tuple(predicted.shape) == (3, 96) and torch.equal(predicted, torch.from_numpy(velocity))
+    pipeline.step_scheduler(state, predicted)
+    assert state.step_index == 1
+    assert np.array_equal(session.advance.call_args.args[0], velocity)
+    second = StepRequestState(request_id="second", sampling=state.sampling)
+    second.extra.update(state.extra)
+    with pytest.raises(ValueError, match="matching Engine session"):
+        pipeline.session(second)
+    assert pipeline.post_decode(state).output is not None
+    session.cancel.assert_called_once()
+    with pytest.raises(ValueError, match="matching Engine session"):
+        pipeline.session(state)

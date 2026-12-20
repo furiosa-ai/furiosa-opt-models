@@ -1,6 +1,6 @@
 //! Residency bound to the framework's already opened device and its shared context owner.
 
-use super::admission::{self, Callers, RequestAdmission};
+use super::admission::{self, Callers, RequestAdmission, RequestLease};
 use super::parameter::{Destination, Owner};
 use super::resident::{Admitted, Launches, Ready, Resident};
 use super::upload;
@@ -55,6 +55,13 @@ impl SharedDevice {
     pub fn admit_request(&self) -> io::Result<RequestAdmission> {
         RequestAdmission::enter(&self.callers)
             .map(|admission| admission.retain_context(self.owner.device.clone()))
+    }
+
+    /// Serialize one accepted request through all of its idle, compute and decode boundaries.
+    pub(crate) async fn acquire_request(&self) -> io::Result<RequestLease> {
+        let admission = self.admit_request()?;
+        let exclusive = self.callers.requests.clone().lock_owned().await;
+        Ok(RequestLease::new(admission, exclusive))
     }
 
     pub fn placement(&self) -> &Placement {

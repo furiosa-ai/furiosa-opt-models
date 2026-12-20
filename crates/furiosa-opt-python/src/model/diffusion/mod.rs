@@ -4,6 +4,7 @@ mod h3;
 mod input;
 mod profile;
 mod runtime;
+mod session;
 mod wan;
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};
 use pyo3::exceptions::PyTypeError;
@@ -25,6 +26,10 @@ pub(super) struct GenerationOutput {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GenerationOutput>()?;
+    module.add_class::<session::Session>()?;
+    module.add_class::<session::H3StepInput>()?;
+    module.add_class::<session::H3Prediction>()?;
+    module.add_class::<session::H3Latents>()?;
     module.add_class::<runtime::Pipeline>()?;
     module.add_class::<runtime::GenerationRequest>()?;
     module.add_class::<profile::Model>()?;

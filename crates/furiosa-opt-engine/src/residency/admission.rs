@@ -8,11 +8,38 @@ use std::{
     thread::{self, ThreadId},
 };
 
-pub(super) type Callers = Arc<Mutex<HashSet<ThreadId>>>;
+#[derive(Default)]
+pub(super) struct Ownership {
+    threads: Mutex<HashSet<ThreadId>>,
+    pub(super) requests: Arc<tokio::sync::Mutex<()>>,
+}
+
+pub(super) type Callers = Arc<Ownership>;
+
+/// One accepted session keeps exclusive request ownership across idle step boundaries.
+pub(crate) struct RequestLease {
+    admission: RequestAdmission,
+    _exclusive: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl RequestLease {
+    pub(super) fn new(
+        admission: RequestAdmission,
+        exclusive: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Self {
+        Self {
+            admission,
+            _exclusive: exclusive,
+        }
+    }
+
+    pub(crate) fn transfer(&mut self) -> io::Result<()> {
+        self.admission.transfer()
+    }
+}
 
 pub(super) fn callers(identity: usize) -> Callers {
-    static CONTEXTS: OnceLock<Mutex<HashMap<usize, Weak<Mutex<HashSet<ThreadId>>>>>> =
-        OnceLock::new();
+    static CONTEXTS: OnceLock<Mutex<HashMap<usize, Weak<Ownership>>>> = OnceLock::new();
     let mut contexts = CONTEXTS
         .get_or_init(Mutex::default)
         .lock()
@@ -37,6 +64,7 @@ impl RequestAdmission {
     pub(super) fn enter(callers: &Callers) -> io::Result<Self> {
         let thread = thread::current().id();
         if !callers
+            .threads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(thread)
@@ -58,7 +86,11 @@ impl RequestAdmission {
     pub fn transfer(&mut self) -> io::Result<()> {
         let thread = thread::current().id();
         if thread != self.thread {
-            let mut callers = self.callers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut callers = self
+                .callers
+                .threads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !callers.insert(thread) {
                 return Err(reentry());
             }
@@ -72,6 +104,7 @@ impl RequestAdmission {
 impl Drop for RequestAdmission {
     fn drop(&mut self) {
         self.callers
+            .threads
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.thread);
@@ -87,6 +120,28 @@ fn reentry() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_retains_exclusive_ownership_and_transfers_callback_admission() {
+        let calls = callers(2);
+        let exclusive = calls.requests.clone().try_lock_owned().unwrap();
+        let lease = RequestLease::new(RequestAdmission::enter(&calls).unwrap(), exclusive);
+        assert!(RequestAdmission::enter(&calls).is_err());
+        assert!(calls.requests.try_lock().is_err());
+        let other = calls.clone();
+        let lease = std::thread::spawn(move || {
+            let mut lease = lease;
+            lease.transfer().unwrap();
+            assert!(RequestAdmission::enter(&other).is_err());
+            assert!(other.requests.try_lock().is_err());
+            lease
+        })
+        .join()
+        .unwrap();
+        drop(lease);
+        assert!(calls.requests.try_lock().is_ok());
+        assert!(RequestAdmission::enter(&calls).is_ok());
+    }
 
     #[test]
     fn callbacks_reject_same_context_reentry_and_other_threads_can_serialize() {

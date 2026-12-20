@@ -5,9 +5,13 @@
 
 pub mod execution;
 mod runtime;
+mod session;
+pub use session::Session;
 
 pub use minimax_h3::{
-    GenerationInput as H3Input, Sampling as H3Sampling, SchedulePolicy, Solver, TeaCache, TextInput,
+    ExternalInput as H3ExternalInput, GenerationInput as H3Input, Latents as H3Latents,
+    Prediction as H3Prediction, Sampling as H3Sampling, SchedulePolicy, Solver,
+    StepInput as H3StepInput, TeaCache, TextInput,
 };
 pub use runtime::{
     AudioOutput, GenerationOutput, GenerationRequest, H3Profile, Model, Pipeline, Profile,

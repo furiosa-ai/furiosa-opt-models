@@ -62,6 +62,7 @@ pub(super) struct H3Profile {
     pub revision: String,
     pub names: (String, String, String, String),
     pub noise_shapes: ((usize, usize, usize, usize, usize), (usize, usize, usize)),
+    pub row_shapes: ((usize, usize), (usize, usize)),
     pub output_shape: (usize, usize, usize, usize, usize),
     pub rates: (usize, usize),
     pub steps: usize,
@@ -116,6 +117,10 @@ pub(super) fn profile(py: Python<'_>, value: engine::Profile) -> PyResult<Py<PyA
                     revision: value.revision.into(),
                     names: (transformer.into(), text.into(), video.into(), audio.into()),
                     noise_shapes: ((b, c, t, h, w), (a, n, d)),
+                    row_shapes: (
+                        (value.row_shapes.0[0], value.row_shapes.0[1]),
+                        (value.row_shapes.1[0], value.row_shapes.1[1]),
+                    ),
                     output_shape: (ob, oc, ot, oh, ow),
                     rates: (fps, sample_rate),
                     steps: value.steps,

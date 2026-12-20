@@ -63,7 +63,7 @@ async fn project(
     Ok(())
 }
 
-impl<const F: usize> Request<'_, F> {
+impl<const F: usize> Request<F> {
     /// Raw diffusion timestep that the next call to step will consume.
     pub fn timestep(&self) -> Option<i64> {
         self.steps
@@ -74,11 +74,10 @@ impl<const F: usize> Request<'_, F> {
 
     /// Run both guidance branches, BF16 guidance and one FP32 UniPC update.
     /// Advance the schedule and history only after the last launch succeeds.
-    pub async fn step(&mut self) -> io::Result<()> {
+    pub async fn step(&mut self, device: &mut Device) -> io::Result<()> {
         let ((step, time), remaining) = self.steps.as_slice().split_first().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Wan schedule is exhausted")
         })?;
-        let device = &mut *self.device;
         let (positive, negative) = self
             .denoiser
             .predict(device, step.is_low_noise(), time, &self.latent)

@@ -72,13 +72,49 @@ pub struct GenerationOutput {
     pub trajectory_timesteps: Vec<f32>,
 }
 
-/// One model owner, an exclusive state lease and the complete numerical request state.
-pub struct GenerationRequest {
+/// Caller-owned numerical step on the fixed T2VA modality rows.
+pub struct ExternalInput {
+    pub text: TextInput,
+    pub steps: usize,
+}
+
+pub struct StepInput {
+    pub video_rows: Vec<f32>,
+    pub audio_rows: Vec<f32>,
+    /// Video time, then audio time; values use the native H3 FP32 convention.
+    pub times: [f32; 2],
+}
+
+pub struct Prediction {
+    pub video_velocity: Vec<f32>,
+    pub audio_velocity: Vec<f32>,
+}
+
+/// Normalized final latent rows; the Engine applies checkpoint statistics and decoding.
+pub struct Latents {
+    pub video_rows: Vec<f32>,
+    pub audio_rows: Vec<f32>,
+}
+
+struct Computation {
     owner: Arc<State>,
     state: Option<state::StateLease>,
     prompt: Vec<bf16>,
     tokens: usize,
     positions: Vec<[f64; 3]>,
+}
+
+pub struct External {
+    computation: Computation,
+    completed: usize,
+    total: usize,
+    failed: bool,
+}
+
+/// One model owner, an exclusive state lease and the complete numerical request state.
+pub struct GenerationRequest {
+    computation: Computation,
+    pending: Option<Prediction>,
     video: Vec<f32>,
     audio: Vec<f32>,
     video_schedule: Schedule,
@@ -121,9 +157,10 @@ impl State {
             || video_noise.len() != LATENT_SHAPE.into_iter().product::<usize>()
             || audio_noise.len() != AUDIO_TOKENS * Latent::SIZE
         {
-            return Err(invalid(
-                "H3 requires 1..=2048 tokens and the compiled video/audio noise shapes",
-            ));
+            return Err(invalid(&format!(
+                "H3 requires 1..={} tokens and the compiled video/audio noise shapes",
+                Self::MAX_TEXT_TOKENS
+            )));
         }
         if let Some(cache) = &sampling.cache {
             cache.validate()?;
@@ -164,24 +201,10 @@ impl State {
             completed: 0,
             total,
         })?;
-        let mut state = self.state().await?;
-        state.reset_generation();
-        let prompt = match text {
-            TextInput::Tokens(tokens) => {
-                let (prepared, lease) = self.core.prepare_text(&tokens).await?;
-                let encoded = self.core.encode(prepared).await?;
-                let prompt = self.core.download_encoded(encoded.finish().await?)?;
-                drop(lease);
-                prompt
-            }
-            TextInput::Encoded { hidden_states, .. } => hidden_states,
-        };
+        let computation = Computation::prepare(Arc::clone(self), text).await?;
         Ok(GenerationRequest {
-            owner: Arc::clone(self),
-            state: Some(state::StateLease::generation(state)),
-            prompt,
-            tokens: count,
-            positions: positions(count),
+            computation,
+            pending: None,
             video_noise: video.clone(),
             audio_noise: audio_noise.clone(),
             video,
@@ -200,32 +223,42 @@ impl State {
         })
     }
 
-    /// The shared runtime has admitted this request; model policy prepares its numerical state.
-    pub(crate) async fn execute<C: Control>(
+    pub(crate) async fn prepare<C: Control>(
         self: &Arc<Self>,
         input: GenerationInput,
         control: &mut C,
-    ) -> io::Result<GenerationOutput> {
-        execution::run(
-            self.prepare_generation_with_control(input, control).await?,
-            control,
-        )
-        .await
+    ) -> io::Result<GenerationRequest> {
+        self.prepare_generation_with_control(input, control).await
+    }
+
+    pub(crate) async fn prepare_external(
+        self: &Arc<Self>,
+        input: ExternalInput,
+    ) -> io::Result<External> {
+        if input.steps == 0 {
+            return Err(invalid(
+                "H3 external execution needs at least one prediction",
+            ));
+        }
+        Ok(External {
+            computation: Computation::prepare(Arc::clone(self), input.text).await?,
+            completed: 0,
+            total: input.steps,
+            failed: false,
+        })
     }
 }
 
-impl RequestLifecycle for GenerationRequest {
-    type Output = GenerationOutput;
-
-    fn progress(&self) -> Progress {
+impl GenerationRequest {
+    pub(crate) fn progress(&self) -> Progress {
         Progress {
             completed: self.completed,
             total: self.total,
         }
     }
 
-    async fn step(&mut self) -> io::Result<()> {
-        if self.failed || self.completed == self.progress().total {
+    pub(crate) async fn predict(&mut self) -> io::Result<()> {
+        if self.failed || self.pending.is_some() || self.completed == self.progress().total {
             return Err(invalid("H3 request is failed or its schedule is exhausted"));
         }
         self.failed = true;
@@ -247,17 +280,164 @@ impl RequestLifecycle for GenerationRequest {
                 ] {
                     renoise(values, noise, sigma);
                 }
-                self.state.as_mut().expect("admitted request").reset_cache();
+                self.computation
+                    .state
+                    .as_mut()
+                    .expect("admitted request")
+                    .reset_cache();
                 self.accumulated = 0.0;
             }
         }
+        let times = [
+            self.video_schedule.timestep(),
+            self.audio_schedule.timestep(),
+        ];
+        let cache = self.cache.as_ref();
+        let accumulated = &mut self.accumulated;
+        self.pending = Some(
+            self.computation
+                .predict(&self.video, &self.audio, times, cache.is_some(), |means| {
+                    Ok(cache.is_some_and(|cache| cache.decide(accumulated, means)))
+                })
+                .await?,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn timesteps(&self) -> Vec<f32> {
+        let first = &self.video_schedule.sigmas[..self.first_pass_steps];
+        first
+            .iter()
+            .chain(
+                self.refine_start
+                    .into_iter()
+                    .flat_map(|at| first[at..].iter()),
+            )
+            .map(|sigma| 1.0 - sigma)
+            .collect()
+    }
+
+    pub(crate) fn latents(&self) -> Latents {
+        Latents {
+            video_rows: self.video.clone(),
+            audio_rows: self.audio.clone(),
+        }
+    }
+
+    pub(crate) fn prediction(&self) -> io::Result<Prediction> {
+        let prediction = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| invalid("H3 has no pending prediction"))?;
+        Ok(Prediction {
+            video_velocity: prediction.video_velocity.clone(),
+            audio_velocity: prediction.audio_velocity.clone(),
+        })
+    }
+
+    pub(crate) fn advance(&mut self, video_velocity: Option<Vec<f32>>) -> io::Result<()> {
+        let mut velocities = self
+            .pending
+            .take()
+            .ok_or_else(|| invalid("H3 advance requires a prediction"))?;
+        if let Some(video) = video_velocity {
+            if video.len() != self.video.len() {
+                return Err(invalid("H3 video prediction has invalid row shape"));
+            }
+            velocities.video_velocity = video;
+        }
+        self.trajectory_timesteps
+            .push(self.video_schedule.timestep());
+        self.video_schedule
+            .update(&mut self.video, &velocities.video_velocity)?;
+        self.audio_schedule
+            .update(&mut self.audio, &velocities.audio_velocity)?;
+        if let Some(trajectory) = &mut self.trajectory {
+            trajectory.push(unpatchify(&self.video));
+        }
+        self.completed += 1;
+        self.failed = false;
+        Ok(())
+    }
+
+    pub(crate) async fn decode(mut self) -> io::Result<GenerationOutput> {
+        if self.failed || self.pending.is_some() || self.completed != self.progress().total {
+            return Err(invalid("H3 sampling is incomplete"));
+        }
+        let (pixels, waveform) = self.computation.decode(&self.video, &self.audio).await?;
+        Ok(GenerationOutput {
+            video: pixels,
+            video_shape: OUTPUT_SHAPE,
+            audio: waveform,
+            audio_shape: [1, 2, audio::OUTPUT_SHAPE[2]],
+            audio_sample_rate: State::AUDIO_SAMPLE_RATE,
+            fps: State::FPS,
+            trajectory: self.trajectory.take().unwrap_or_default(),
+            trajectory_timesteps: std::mem::take(&mut self.trajectory_timesteps),
+        })
+    }
+}
+
+impl RequestLifecycle for GenerationRequest {
+    type Output = GenerationOutput;
+    fn progress(&self) -> Progress {
+        GenerationRequest::progress(self)
+    }
+    async fn step(&mut self) -> io::Result<()> {
+        self.predict().await?;
+        self.advance(None)
+    }
+    async fn decode(self) -> io::Result<GenerationOutput> {
+        GenerationRequest::decode(self).await
+    }
+}
+
+impl Computation {
+    async fn prepare(owner: Arc<State>, text: TextInput) -> io::Result<Self> {
+        let count = text.count()?;
+        if count == 0 || count > State::MAX_TEXT_TOKENS {
+            return Err(invalid(&format!(
+                "H3 text must contain 1..={} tokens",
+                State::MAX_TEXT_TOKENS
+            )));
+        }
+        let mut state = owner.state().await?;
+        state.reset_generation();
+        let prompt = match text {
+            TextInput::Tokens(tokens) => {
+                let (prepared, lease) = owner.core.prepare_text(&tokens).await?;
+                let encoded = owner.core.encode(prepared).await?;
+                let prompt = owner.core.download_encoded(encoded.finish().await?)?;
+                drop(lease);
+                prompt
+            }
+            TextInput::Encoded { hidden_states, .. } => hidden_states,
+        };
+        Ok(Self {
+            owner,
+            state: Some(state::StateLease::generation(state)),
+            prompt,
+            tokens: count,
+            positions: positions(count),
+        })
+    }
+
+    async fn predict(
+        &mut self,
+        video_rows: &[f32],
+        audio_rows: &[f32],
+        times: [f32; 2],
+        cached: bool,
+        decide: impl FnMut(Option<(f32, f32)>) -> io::Result<bool> + Send,
+    ) -> io::Result<Prediction> {
+        validate_rows(video_rows, audio_rows)?;
         let audio_start = self.tokens;
         let video_start = audio_start + AUDIO_TOKENS;
         let sequence = video_start + VIDEO_TOKENS;
         let mut video = vec![0.0; sequence * Patch::SIZE];
-        video[video_start * Patch::SIZE..].copy_from_slice(&self.video);
+        video[video_start * Patch::SIZE..].copy_from_slice(video_rows);
         let mut audio = vec![0.0; sequence * Latent::SIZE];
-        audio[audio_start * Latent::SIZE..video_start * Latent::SIZE].copy_from_slice(&self.audio);
+        audio[audio_start * Latent::SIZE..video_start * Latent::SIZE].copy_from_slice(audio_rows);
         let input = state::Input {
             text_rows: (0..audio_start).collect(),
             audio_rows: (audio_start..video_start).collect(),
@@ -268,10 +448,7 @@ impl RequestLifecycle for GenerationRequest {
             prompt: self.prompt.clone(),
             prompt_shape: [self.tokens, Condition::SIZE],
             positions: self.positions.clone(),
-            times: [
-                self.video_schedule.timestep(),
-                self.audio_schedule.timestep(),
-            ],
+            times,
             video,
             video_shape: [sequence, Patch::SIZE],
             audio,
@@ -284,37 +461,28 @@ impl RequestLifecycle for GenerationRequest {
             .take()
             .ok_or_else(|| invalid("H3 request no longer owns its state"))?;
         let prepared = self.owner.prepare_owned(input, state).await?;
-        let output = if let Some(cache) = &self.cache {
-            let accumulated = &mut self.accumulated;
-            prepared
-                .forward_cached(|means| Ok(cache.decide(accumulated, means)))
-                .await?
+        let output = if cached {
+            prepared.forward_cached(decide).await?
         } else {
             prepared.forward().await?
         };
         let (velocities, state) = output.to_host_with_state().await?;
         self.state = Some(state);
-        self.trajectory_timesteps
-            .push(self.video_schedule.timestep());
-        self.video_schedule
-            .update(&mut self.video, &velocities.video)?;
-        self.audio_schedule
-            .update(&mut self.audio, &velocities.audio)?;
-        if let Some(trajectory) = &mut self.trajectory {
-            trajectory.push(unpatchify(&self.video));
-        }
-        self.completed += 1;
-        self.failed = false;
-        Ok(())
+        Ok(Prediction {
+            video_velocity: velocities.video,
+            audio_velocity: velocities.audio,
+        })
     }
 
-    async fn decode(mut self) -> io::Result<GenerationOutput> {
-        if self.failed || self.completed != self.progress().total {
-            return Err(invalid("H3 sampling is incomplete"));
-        }
+    async fn decode(
+        &mut self,
+        video_rows: &[f32],
+        audio_rows: &[f32],
+    ) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        validate_rows(video_rows, audio_rows)?;
         let inputs = self.owner.core.inputs();
-        let video = denormalize_video(&self.video, inputs.video().statistics());
-        let audio = denormalize_audio(&self.audio, inputs.audio().statistics());
+        let video = denormalize_video(video_rows, inputs.video().statistics());
+        let audio = denormalize_audio(audio_rows, inputs.audio().statistics());
         let (prepared, lease) = self
             .owner
             .core
@@ -343,25 +511,66 @@ impl RequestLifecycle for GenerationRequest {
         drop(lease);
         normalize_pixels(&mut pixels);
         self.state.as_mut().expect("admitted request").reset_cache();
+        Ok((pixels, waveform))
+    }
+}
+
+impl External {
+    pub(crate) fn progress(&self) -> Progress {
+        Progress {
+            completed: self.completed,
+            total: self.total,
+        }
+    }
+    pub(crate) async fn predict(
+        &mut self,
+        input: StepInput,
+        mut decide: Option<&mut (dyn FnMut(Option<(f32, f32)>) -> io::Result<bool> + Send)>,
+    ) -> io::Result<Prediction> {
+        if self.failed || self.completed == self.total {
+            return Err(invalid("H3 external schedule is exhausted or failed"));
+        }
+        self.failed = true;
+        let result = self
+            .computation
+            .predict(
+                &input.video_rows,
+                &input.audio_rows,
+                input.times,
+                decide.is_some(),
+                |means| decide.as_mut().map_or(Ok(true), |decide| decide(means)),
+            )
+            .await?;
+        self.completed += 1;
+        self.failed = false;
+        Ok(result)
+    }
+    pub(crate) async fn decode(mut self, input: Latents) -> io::Result<GenerationOutput> {
+        if self.failed || self.completed != self.total {
+            return Err(invalid("H3 external sampling is incomplete"));
+        }
+        let (video, audio) = self
+            .computation
+            .decode(&input.video_rows, &input.audio_rows)
+            .await?;
         Ok(GenerationOutput {
-            video: pixels,
+            video,
             video_shape: OUTPUT_SHAPE,
-            audio: waveform,
+            audio,
             audio_shape: [1, 2, audio::OUTPUT_SHAPE[2]],
             audio_sample_rate: State::AUDIO_SAMPLE_RATE,
             fps: State::FPS,
-            trajectory: self.trajectory.take().unwrap_or_default(),
-            trajectory_timesteps: std::mem::take(&mut self.trajectory_timesteps),
+            trajectory: vec![],
+            trajectory_timesteps: vec![],
         })
     }
 }
 
-impl Drop for GenerationRequest {
-    fn drop(&mut self) {
-        if let Some(state) = &mut self.state {
-            state.reset_cache();
-        }
+fn validate_rows(video: &[f32], audio: &[f32]) -> io::Result<()> {
+    if video.len() != VIDEO_TOKENS * Patch::SIZE || audio.len() != AUDIO_TOKENS * Latent::SIZE {
+        return Err(invalid("H3 step requires complete video/audio latent rows"));
     }
+    Ok(())
 }
 
 fn renoise(values: &mut [f32], noise: &[f32], sigma: f32) {

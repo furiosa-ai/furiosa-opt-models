@@ -28,12 +28,6 @@ pub(in crate::model::diffusion) fn input(
     let engine::Profile::H3(profile) = engine::Model::H3.profile() else {
         unreachable!()
     };
-    validate_text_choice(
-        tokens.is_some(),
-        encoded_prompt.is_some(),
-        token_tags.is_some(),
-    )
-    .map_err(|error| PyValueError::new_err(error.to_string()))?;
     if tensor_shape::<5>(video_noise, Dtype::F32, "video_noise")? != profile.noise_shapes.0
         || tensor_shape::<3>(audio_noise, Dtype::F32, "audio_noise")? != profile.noise_shapes.1
     {
@@ -56,6 +50,39 @@ pub(in crate::model::diffusion) fn input(
     } else {
         None
     };
+    let text = text(tokens, encoded_prompt, token_tags)?;
+    let input = engine::H3Input {
+        text,
+        video_noise: floats(video_noise)?,
+        audio_noise: floats(audio_noise)?,
+        sampling: engine::H3Sampling {
+            steps: num_inference_steps.unwrap_or(profile.steps),
+            video_shift,
+            audio_shift,
+            solver: solver.map(str::parse).transpose()?.unwrap_or_default(),
+            schedule_policy: schedule_policy
+                .map(str::parse)
+                .transpose()?
+                .unwrap_or_default(),
+            cache,
+            refine,
+            retain_trajectory,
+        },
+    };
+    Ok(input)
+}
+
+pub(super) fn text(
+    tokens: Option<Vec<i32>>,
+    encoded_prompt: Option<&HostTensor>,
+    token_tags: Option<Vec<i64>>,
+) -> Result<engine::TextInput, Error> {
+    validate_text_choice(
+        tokens.is_some(),
+        encoded_prompt.is_some(),
+        token_tags.is_some(),
+    )
+    .map_err(|error| PyValueError::new_err(error.to_string()))?;
     let text = if let Some(prompt) = encoded_prompt {
         let shape = tensor_shape::<2>(prompt, Dtype::BF16, "encoded_prompt")?;
         let hidden_states = prompt
@@ -76,29 +103,18 @@ pub(in crate::model::diffusion) fn input(
     } else {
         engine::TextInput::Tokens(tokens.unwrap())
     };
+    let engine::Profile::H3(profile) = engine::Model::H3.profile() else {
+        unreachable!()
+    };
     let count = text.count()?;
     if count == 0 || count > profile.max_text_tokens {
-        return Err(PyValueError::new_err("H3 text must contain 1..=2048 tokens").into());
+        return Err(PyValueError::new_err(format!(
+            "H3 text must contain 1..={} tokens",
+            profile.max_text_tokens
+        ))
+        .into());
     }
-    let input = engine::H3Input {
-        text,
-        video_noise: floats(video_noise)?,
-        audio_noise: floats(audio_noise)?,
-        sampling: engine::H3Sampling {
-            steps: num_inference_steps.unwrap_or(profile.steps),
-            video_shift,
-            audio_shift,
-            solver: solver.map(str::parse).transpose()?.unwrap_or_default(),
-            schedule_policy: schedule_policy
-                .map(str::parse)
-                .transpose()?
-                .unwrap_or_default(),
-            cache,
-            refine,
-            retain_trajectory,
-        },
-    };
-    Ok(input)
+    Ok(text)
 }
 
 fn validate_text_choice(tokens: bool, encoded_prompt: bool, token_tags: bool) -> io::Result<()> {

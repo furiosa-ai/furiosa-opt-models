@@ -11,7 +11,7 @@ use furiosa_opt_models::models::diffusion::wan::{
 };
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_std::{prelude::*, runtime::launch};
-use std::io;
+use std::{io, sync::Arc};
 
 /// The UMT5 outputs remain valid across experts. Their projections do not.
 pub(super) struct Prompts {
@@ -20,18 +20,14 @@ pub(super) struct Prompts {
     pub pack: PromptPack,
 }
 
-struct Phase<'a> {
-    weights: Active<'a>,
+struct Phase {
+    weights: Active,
     positive: Vec<Prompt>,
     negative: Vec<Prompt>,
 }
 
-impl<'a> Phase<'a> {
-    async fn prepare(
-        device: &mut Device,
-        weights: Loading<'a>,
-        prompts: &Prompts,
-    ) -> io::Result<Self> {
+impl Phase {
+    async fn prepare(device: &mut Device, weights: Loading, prompts: &Prompts) -> io::Result<Self> {
         let weights = weights.ready().await?;
         let positive = Self::project(device, &weights, &prompts.pack, &prompts.positive).await?;
         let negative = Self::project(device, &weights, &prompts.pack, &prompts.negative).await?;
@@ -44,7 +40,7 @@ impl<'a> Phase<'a> {
 
     async fn project(
         device: &mut Device,
-        weights: &Active<'_>,
+        weights: &Active,
         pack: &PromptPack,
         encoded: &PromptInput,
     ) -> io::Result<Vec<Prompt>> {
@@ -67,20 +63,20 @@ impl<'a> Phase<'a> {
 
 /// Both CFG branches share the video geometry and two rotating hidden buffers.
 /// Only the compact first prediction survives the second branch.
-pub(super) struct Denoiser<'a, R: AxisName> {
+pub(super) struct Denoiser<R: AxisName> {
     video: Video<R>,
-    phase: Option<Phase<'a>>,
-    next: Option<(&'a Expert, Prompts)>,
+    phase: Option<Phase>,
+    next: Option<(Arc<Expert>, Prompts)>,
     hidden: [HbmBuffer; 2],
 }
 
-impl<'a, R: AxisName> Denoiser<'a, R> {
+impl<R: AxisName> Denoiser<R> {
     pub(super) async fn new(
         device: &mut Device,
         video: Video<R>,
         prompts: Prompts,
-        first: Loading<'a>,
-        low: Option<&'a Expert>,
+        first: Loading,
+        low: Option<Arc<Expert>>,
     ) -> io::Result<Self> {
         let phase = Phase::prepare(device, first, &prompts).await?;
         let reserve = || {
@@ -132,7 +128,7 @@ impl<'a, R: AxisName> Denoiser<'a, R> {
     async fn branch(
         &self,
         device: &mut Device,
-        weights: &Active<'_>,
+        weights: &Active,
         timestep: &Timestep,
         prompt: &[Prompt],
         patches: &Rows<R>,

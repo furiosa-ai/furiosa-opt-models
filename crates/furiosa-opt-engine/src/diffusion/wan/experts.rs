@@ -7,13 +7,13 @@ use furiosa_opt_models::models::diffusion::wan::{
     Experts, LAYERS, Transformer, block::Block, sampling::Profile, stages::Stages,
 };
 use furiosa_opt_std::prelude::Device;
-use std::io;
+use std::{io, sync::Arc};
 
 type Blocks = [Block; LAYERS];
 
 pub(super) enum Model {
-    Single(Box<Transformer>),
-    Pair { high: Box<Expert>, low: Box<Expert> },
+    Single(Arc<Transformer>),
+    Pair { high: Arc<Expert>, low: Arc<Expert> },
 }
 
 pub(super) struct Expert {
@@ -22,30 +22,30 @@ pub(super) struct Expert {
 }
 
 /// Transfer ahead of first use. The single-transformer path borrows its original blocks.
-pub(super) enum Loading<'a> {
-    Single(&'a Transformer),
-    Switching(&'a Stages, Pending<Blocks>),
+pub(super) enum Loading {
+    Single(Arc<Transformer>),
+    Switching(Arc<Expert>, Pending<Blocks>),
 }
 
-pub(super) enum Active<'a> {
-    Single(&'a Transformer),
-    Switched(&'a Stages, Box<Blocks>),
+pub(super) enum Active {
+    Single(Arc<Transformer>),
+    Switched(Arc<Expert>, Box<Blocks>),
 }
 
 impl Expert {
-    fn new(weights: Box<Transformer<Cells>>, name: &str) -> Result<Box<Self>, LoadError> {
+    fn new(weights: Box<Transformer<Cells>>, name: &str) -> Result<Arc<Self>, LoadError> {
         let Transformer { stages, blocks } = *weights;
         let blocks = Resident::new(blocks);
         blocks.pin().map_err(|error| LoadError::Unsupported {
             name: name.into(),
             reason: format!("cannot pin the packed Wan blocks: {error}"),
         })?;
-        Ok(Box::new(Self { stages, blocks }))
+        Ok(Arc::new(Self { stages, blocks }))
     }
 
-    pub(super) fn prefetch(&self, device: &mut Device) -> io::Result<Loading<'_>> {
+    pub(super) fn prefetch(self: &Arc<Self>, device: &mut Device) -> io::Result<Loading> {
         Ok(Loading::Switching(
-            &self.stages,
+            Arc::clone(self),
             self.blocks.prefetch(device)?,
         ))
     }
@@ -54,7 +54,7 @@ impl Expert {
 impl Model {
     pub(super) fn new(experts: Experts<Cells>) -> Result<Self, LoadError> {
         Ok(match experts {
-            Experts::Single(weights) => Self::Single(weights),
+            Experts::Single(weights) => Self::Single(Arc::from(weights)),
             Experts::Pair { high, low } => Self::Pair {
                 high: Expert::new(high, "transformer.blocks")?,
                 low: Expert::new(low, "transformer_2.blocks")?,
@@ -69,42 +69,42 @@ impl Model {
         }
     }
 
-    pub(super) fn start(&self, device: &mut Device) -> io::Result<Loading<'_>> {
+    pub(super) fn start(&self, device: &mut Device) -> io::Result<Loading> {
         match self {
-            Self::Single(weights) => Ok(Loading::Single(weights)),
+            Self::Single(weights) => Ok(Loading::Single(Arc::clone(weights))),
             Self::Pair { high, .. } => high.prefetch(device),
         }
     }
 
-    pub(super) fn low(&self) -> Option<&Expert> {
+    pub(super) fn low(&self) -> Option<Arc<Expert>> {
         match self {
             Self::Single(_) => None,
-            Self::Pair { low, .. } => Some(low),
+            Self::Pair { low, .. } => Some(Arc::clone(low)),
         }
     }
 }
 
-impl<'a> Loading<'a> {
-    pub(super) fn stages(&self) -> &'a Stages {
+impl Loading {
+    pub(super) fn stages(&self) -> &Stages {
         match self {
             Self::Single(weights) => &weights.stages,
-            Self::Switching(stages, _) => stages,
+            Self::Switching(expert, _) => &expert.stages,
         }
     }
 
-    pub(super) async fn ready(self) -> io::Result<Active<'a>> {
+    pub(super) async fn ready(self) -> io::Result<Active> {
         Ok(match self {
             Self::Single(weights) => Active::Single(weights),
-            Self::Switching(stages, blocks) => Active::Switched(stages, blocks.ready().await?),
+            Self::Switching(expert, blocks) => Active::Switched(expert, blocks.ready().await?),
         })
     }
 }
 
-impl Active<'_> {
+impl Active {
     pub(super) fn parts(&self) -> (&Stages, &Blocks) {
         match self {
             Self::Single(weights) => (&weights.stages, &weights.blocks),
-            Self::Switched(stages, blocks) => (stages, blocks),
+            Self::Switched(expert, blocks) => (&expert.stages, blocks),
         }
     }
 }

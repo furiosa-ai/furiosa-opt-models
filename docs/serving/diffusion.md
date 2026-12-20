@@ -126,7 +126,7 @@ Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower
 
 ### Sampling and execution
 
-The common `diffusion.Pipeline` selects H3 from the checkpoint and executes a tagged H3 request. vLLM refuses `step_execution=True` and `streaming_output=True` at startup; use its whole-request API. Euler is available through both native adapters; vLLM also exposes its native `res_multistep` sampler and same-canvas `latent_refine` option. SGLang retains its native minimum-step admission and Euler-only interface. These native option differences are separate from checkpoint/profile selection.
+The common `diffusion.Pipeline` selects H3 from the checkpoint and executes a tagged H3 request. vLLM supports its native `step_execution=True` protocol for one request. Progressive `streaming_output=True` remains unsupported. The pinned Omni step runner refuses cache backends, so step execution with `tea_cache` is rejected at startup; whole-request TeaCache remains supported. Euler is available through both native adapters; vLLM also exposes its native `res_multistep` sampler and same-canvas `latent_refine` option. SGLang retains its native minimum-step admission and Euler-only interface, and executes the same Rust session to completion inside one native stage. These native option differences are separate from checkpoint/profile selection.
 
 The existing native vLLM `additional_information.encoder_output` handoff remains supported. The engine accepts its BF16 hidden states and matching text-role token tags (all 1) as one typed conditioning value, without requiring or re-tokenizing a prompt. Upstream tag 0 selects video modulation, which the compiled text stream does not implement; it is rejected before device submission instead of silently executing as text. Source media and latent-editing inputs remain outside the fixed T2VA profile and are explicitly refused.
 
@@ -135,6 +135,45 @@ Both adapters map their native options into `GenerationRequest.h3` and preserve 
 vLLM uses strict sigma-grid admission; SGLang uses unique-consecutive sigmas. Their default grids agree. For an extreme shift such as `1e12`, SGLang may execute fewer steps after collapsing FP32 duplicates, while vLLM rejects the grid. The framework boundary is described in [Integrating frameworks](../engine/frameworks.md#diffusion-pipeline-ownership).
 
 The engine checkpoints a generation before text encoding, after preparation, at each completed step, and after decoding. A callback failure keeps its original Python exception; failed or cancelled generation releases the H3 state lease and its retained cache.
+
+### Stepped sessions and external schedulers
+
+`Pipeline.begin(request)` owns one accepted request through prediction, update and decode. A managed H3/Wan session supports `step()` and final `decode()`; `Pipeline.generate(request)` drains that identical lifecycle in Rust. The native vLLM H3 adapter maps `prepare_encode`, `denoise_step`, `step_scheduler` and `post_decode` to begin, predict, advance and decode. Its request state holds the Session and real two-dimensional video rows. Audio velocity remains in Rust until advance applies both solver updates. Step mode rejects multiple outputs, `quality=high`, latent refinement, distributed offloading and progressive streaming.
+
+An external scheduler such as [Difflet's pinned H3 backend](https://github.com/ai-decentralized/Difflet/blob/c50e8804bc6afc5d1c476c6e5619417420052be0/difflet/backends/furiosa/minimax_h3/resident.py) uses an explicit H3 external request. Its tokenized or precomputed text is encoded once during begin; each `H3StepInput` contains normalized FP32 video/audio rows and the caller's timestep pair. `H3Prediction` contains velocities. The caller applies its scheduler and eventually passes normalized `H3Latents` to decode. Checkpoint statistics, canonical positions/packing and both decoders remain in the Engine; no standalone component views are exposed.
+
+```python
+import torch
+from furiosa_opt_engine import HostTensor
+from furiosa_opt_engine.diffusion import GenerationRequest, H3Latents, H3StepInput
+
+session = pipeline.begin(GenerationRequest.h3_external(
+    tokens=token_ids, steps=len(video_scheduler.timesteps),
+))
+try:
+    for video_t, audio_t in zip(video_scheduler.timesteps, audio_scheduler.timesteps, strict=True):
+        prediction = session.predict(H3StepInput(
+            HostTensor.from_dlpack(video_rows[0].contiguous()),
+            HostTensor.from_dlpack(audio_rows[0].contiguous()),
+            (float(video_t), float(audio_t)),
+        ), decide=cache_decision)
+        video_rows = video_scheduler.step(
+            torch.from_numpy(prediction.video_velocity).unsqueeze(0), video_t, video_rows, return_dict=False,
+        )[0]
+        audio_rows = audio_scheduler.step(
+            torch.from_numpy(prediction.audio_velocity).unsqueeze(0), audio_t, audio_rows, return_dict=False,
+        )[0]
+    output = session.decode(H3Latents(
+        HostTensor.from_dlpack(video_rows[0].contiguous()),
+        HostTensor.from_dlpack(audio_rows[0].contiguous()),
+    ))
+finally:
+    session.cancel()
+```
+
+The example preserves the pinned Difflet scheduler’s batched FP32 latent rows, removing the singleton batch only at the typed Engine row boundary. The external request count is the number of actual prediction calls: Difflet uses N grid points and N-1 timesteps, with at least two grid points. A `decide(means)` callback enables external TeaCache and returns whether to run the full transformer; `means` is `None` before a reusable cache exists, otherwise the FP32 delta/norm pair. The first call always computes without a reusable cache. Omitting it disables external caching. Managed requests use their stored Rust cache policy and accept no external decision override.
+
+A Session holds context-wide exclusive admission even while idle. Each public operation transfers same-thread reentry tracking if a frontend changes threads. Cancel, execution errors, callback errors and drop release numerical state/cache and the lease; no incomplete request decodes. vLLM explicitly cancels a Session when its scheduler retires the request, even if the native cached input batch still holds that state. SGLang retains its existing progress hook and whole-stage lifecycle.
 
 ### Unsupported scope
 

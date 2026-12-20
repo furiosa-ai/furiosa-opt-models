@@ -91,6 +91,31 @@ impl GenerationRequest {
         })
     }
 
+    #[staticmethod]
+    #[pyo3(signature=(*, steps, tokens=None, encoded_prompt=None, token_tags=None))]
+    fn h3_external(
+        steps: usize,
+        tokens: Option<Vec<i32>>,
+        encoded_prompt: Option<&HostTensor>,
+        token_tags: Option<Vec<i64>>,
+    ) -> Result<Self, Error> {
+        if steps == 0 {
+            return Err(PyValueError::new_err(
+                "H3 external execution needs at least one prediction",
+            )
+            .into());
+        }
+        Ok(Self {
+            input: Mutex::new(Some(engine::GenerationRequest::H3External(
+                engine::H3ExternalInput {
+                    text: h3::text(tokens, encoded_prompt, token_tags)?,
+                    steps,
+                },
+            ))),
+            kind: "h3",
+        })
+    }
+
     #[getter]
     fn kind(&self) -> &'static str {
         self.kind
@@ -188,6 +213,31 @@ impl Pipeline {
             return Err(error.into());
         }
         let output = result?;
+        GenerationOutput::from_engine(py, output)
+    }
+
+    #[pyo3(signature=(request, *, checkpoint=None))]
+    fn begin(
+        &self,
+        py: Python<'_>,
+        request: &GenerationRequest,
+        checkpoint: Option<Py<PyAny>>,
+    ) -> Result<super::session::Session, Error> {
+        let mut control = Callback::new(checkpoint, py)?;
+        let input = request.take_for(|input| self.model.accepts(input))?;
+        let result = py.detach(|| block_on(self.model.begin(input, &mut control)));
+        if let Some(error) = control.take_error() {
+            return Err(error.into());
+        }
+        Ok(super::session::Session::new(result?))
+    }
+}
+
+impl GenerationOutput {
+    pub(super) fn from_engine(
+        py: Python<'_>,
+        output: engine::GenerationOutput,
+    ) -> Result<Self, Error> {
         let video = output
             .video
             .into_pyarray(py)

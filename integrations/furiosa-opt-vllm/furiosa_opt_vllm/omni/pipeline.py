@@ -8,7 +8,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from shutil import copyfile
-from typing import TYPE_CHECKING, cast, final
+from typing import TYPE_CHECKING, Any, cast, final
 
 from torch import nn
 from typing_extensions import override
@@ -17,6 +17,7 @@ from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offloa
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 from .components import construct
+from .generation import PipelineAdapter
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -102,10 +103,17 @@ def normalize_and_validate_options(
     wan = od_config.model_class_name == "WanPipeline"
     name = "Wan" if wan else "H3"
     if not wan:
-        if od_config.step_execution or od_config.streaming_output:
+        if od_config.streaming_output:
             raise NotImplementedError(
-                "H3 serves whole requests without step execution or streaming output"
+                "H3 step execution does not support progressive streaming output"
             )
+        if od_config.step_execution:
+            if od_config.max_num_seqs != 1:
+                raise NotImplementedError("H3 step execution requires max_num_seqs=1")
+            if od_config.cache_backend not in (None, "none"):
+                raise NotImplementedError(
+                    "native Omni step execution does not support cache_backend"
+                )
         revision = cast(engine.diffusion.H3Profile, engine.diffusion.Model.H3.profile).revision
         if od_config.revision not in (None, revision):
             raise NotImplementedError(f"H3 requires revision={revision}")
@@ -230,6 +238,15 @@ def configured(path: Path) -> Generator[engine.Checkpoint, None, None]:
 @final
 class Runner(DiffusionModelRunner):
     """The diffusion runner that loads its pipeline through `build`."""
+
+    @override
+    def _cleanup_finished_step_requests(self, scheduler_output: Any) -> None:
+        # The native InputBatch can still retain a cancelled state after state_cache removal.
+        for request_id in scheduler_output.finished_req_ids:
+            state = self.state_cache.get(request_id)
+            if state is not None and isinstance(self.pipeline, PipelineAdapter):
+                self.pipeline.cancel_request(state)
+        super()._cleanup_finished_step_requests(scheduler_output)
 
     @override
     def load_model(
