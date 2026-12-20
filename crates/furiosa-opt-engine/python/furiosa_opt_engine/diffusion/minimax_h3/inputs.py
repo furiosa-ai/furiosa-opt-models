@@ -84,10 +84,11 @@ def transformer_inputs(
     audio_rows = rows(audio_pos_info, "audio_pos_info")
     video_rows = rows(img_pos_info, "img_pos_info")
     selected_video = rows(img_pos_for_infer_output_info, "img_pos_for_infer_output_info")
-    try:
-        requests = _field(packed_seq_params, "num_requests")
-    except (AttributeError, TypeError):
-        requests = 1
+    requests = (
+        packed_seq_params.get("num_requests", 1)
+        if isinstance(packed_seq_params, dict)
+        else getattr(packed_seq_params, "num_requests", 1)
+    )
     bounds = _indices(_field(packed_seq_params, "cu_seqlens_q"), "int32", "packed bounds")
     refiner = refiner_packed_seq_params
     inverse = _indices(inverse_indices, "int64", "inverse_indices")

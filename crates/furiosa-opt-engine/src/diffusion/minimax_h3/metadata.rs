@@ -53,10 +53,12 @@ impl FrameworkMetadata {
             return Err(invalid("video and audio row lists must be nonempty"));
         }
         let live_rows = self.text_rows.len() + self.audio_rows.len() + self.video_rows.len();
-        if self.bounds != [0, live_rows, self.sequence] {
-            return Err(invalid(
-                "packed bounds must be [0, live rows, upstream sequence] for one request",
-            ));
+        let expected_bounds = [0, live_rows, self.sequence];
+        if self.bounds != expected_bounds {
+            return Err(invalid(format!(
+                "packed bounds: actual {:?}, expected {:?} for one request",
+                self.bounds, expected_bounds
+            )));
         }
         if self.max_seqlen_q != live_rows {
             return Err(invalid("packed max_seqlen_q must equal the live row count"));
@@ -179,7 +181,7 @@ mod tests {
     use std::io::ErrorKind;
 
     #[test]
-    fn selected_outputs_must_be_video_rows() {
+    fn validates_bounds_and_selected_video_rows() {
         let metadata = |selected_video: Vec<usize>| FrameworkMetadata {
             sequence: 4,
             text_rows: vec![0],
@@ -200,6 +202,14 @@ mod tests {
             video_layout: None,
             has_rope_table: false,
         };
+        let mut invalid_bounds = metadata(vec![2]);
+        invalid_bounds.bounds = vec![0, 3, 4];
+        let error = invalid_bounds.normalize().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request"
+        );
         // Reject a row outside S and a valid sequence row belonging to another modality.
         for selected in [vec![4], vec![0]] {
             let error = metadata(selected).normalize().err().unwrap();

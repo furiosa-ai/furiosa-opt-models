@@ -151,6 +151,16 @@ def test_engine_transformer_normalizer_owns_shared_h3_semantics() -> None:
     packed.pop("num_requests")
     assert transformer_inputs(**without_request_count)["bounds"] == [0, 3, 4]
 
+    class CorruptRequestCount:
+        @property
+        def num_requests(self) -> int:
+            raise TypeError("corrupt metadata")
+
+    corrupt = _engine_transformer_inputs()
+    corrupt["packed_seq_params"] = CorruptRequestCount()
+    with pytest.raises(TypeError, match="corrupt metadata"):
+        transformer_inputs(**corrupt)
+
     invalid = _engine_transformer_inputs()
     invalid["token_tags"] = np.array([1, 0, 0, 0], dtype=np.int64)
     with pytest.raises(ValueError, match="video/audio tags 0/2"):

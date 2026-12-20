@@ -39,7 +39,9 @@ class _T2VAProfileStage(PipelineStage):
             )
         if params.num_outputs_per_prompt != 1:
             raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
-        if params.quality == "high" or params.enable_cache_dit or params.enable_spectrum:
+        if params.quality == "high":
+            raise NotImplementedError("Furiosa MiniMax H3 does not support quality='high'")
+        if params.enable_cache_dit or params.enable_spectrum:
             raise NotImplementedError(
                 "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
             )

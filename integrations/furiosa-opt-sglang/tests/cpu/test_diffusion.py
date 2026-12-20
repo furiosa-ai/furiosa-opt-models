@@ -184,6 +184,11 @@ def test_t2va_task_refusal() -> None:
         stage = object.__new__(_T2VAProfileStage)
         _ = stage.forward(batch, SimpleNamespace())
 
+    batch.sampling_params.task = "t2va"
+    batch.sampling_params.quality = "high"
+    with pytest.raises(NotImplementedError, match="quality='high'"):
+        _ = stage.forward(batch, SimpleNamespace())
+
 
 def _server_args(**updates: object) -> SimpleNamespace:
     options: dict[str, object] = {
