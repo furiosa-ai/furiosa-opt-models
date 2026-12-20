@@ -121,6 +121,8 @@ def test_transformer_converts_omni_metadata_to_typed_operands(
 
 def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
     for change, message in [
+        ({"x": np.zeros((1, 4, 95), dtype=np.float32)}, "x and audio_x must be"),
+        ({"audio_x": np.zeros((1, 4, 31), dtype=np.float32)}, "x and audio_x must be"),
         ({"inverse_indices": np.array([2, 0, 0, 1])}, "inverse_indices must select finite"),
         ({"token_tags": np.array([2, 2, 1, 0])}, "requires video/audio tags"),
         ({"update_mask": np.zeros(2, dtype=np.bool_)}, "update mask must cover selected rows"),

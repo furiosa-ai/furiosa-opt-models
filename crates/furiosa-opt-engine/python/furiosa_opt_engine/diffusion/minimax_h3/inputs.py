@@ -65,6 +65,8 @@ def transformer_inputs(
         or audio.ndim != 3
         or video.shape[0] != 1
         or audio.shape[:2] != video.shape[:2]
+        or video.shape[2] != 96
+        or audio.shape[2] != 32
     ):
         raise ValueError("x and audio_x must be [1, S, 96] and [1, S, 32] FP32")
     sequence = index(cast(SupportsIndex, video.shape[1]))

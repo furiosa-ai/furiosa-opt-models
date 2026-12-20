@@ -31,7 +31,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
 
     assert od_config.model is not None
     if od_config.model_class_name == "MiniMaxH3Pipeline":
-        validate(od_config)
+        normalize_and_validate_options(od_config)
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
     profile = engine.minimax_h3.Pipeline
@@ -53,8 +53,8 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 
 
-def validate(od_config: OmniDiffusionConfig) -> None:
-    """Refuse unsupported H3 framework choices before fetching checkpoint weights."""
+def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
+    """Pin the H3 revision and reject unsupported choices before fetching checkpoint weights."""
     import furiosa_opt_engine as engine
 
     revision = engine.minimax_h3.Pipeline.revision
