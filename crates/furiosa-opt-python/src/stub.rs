@@ -48,8 +48,7 @@ mod tests {
                     Some("diffusion._native") => py
                         .import("sys")?
                         .getattr("modules")?
-                        .get_item("engine.diffusion._native")?
-                        .expect("registered diffusion binding"),
+                        .get_item("engine.diffusion._native")?,
                     Some(name) => registered.getattr(name)?,
                     None => registered.clone().into_any(),
                 };

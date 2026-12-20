@@ -1,7 +1,7 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
 mod generation;
-use super::super::diffusion::GenerationOutput;
+use super::diffusion::GenerationOutput;
 
 use super::Checkpoint;
 use crate::tensor::{Device, HostTensor};
