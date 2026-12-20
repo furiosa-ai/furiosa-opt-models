@@ -31,7 +31,7 @@ impl Session {
 
     pub fn progress(&mut self) -> io::Result<Progress> {
         self.transfer()?;
-        Ok(self.current()?)
+        self.current()
     }
 
     pub fn timesteps(&mut self) -> io::Result<Vec<f32>> {
