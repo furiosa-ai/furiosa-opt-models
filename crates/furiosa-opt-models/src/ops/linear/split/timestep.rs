@@ -2,6 +2,7 @@
 
 use super::{Frequency, Part, Sinusoid};
 use crate::Op;
+use crate::specialize::SLICES;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -14,9 +15,16 @@ pub(crate) struct Timesteps<R: AxisName, C: M> {
 }
 
 impl<R: AxisName, C: M + 'static> Timesteps<R, C> {
-    pub(crate) async fn upload(device: &mut Device, timesteps: &[f32]) -> io::Result<Self> {
+    /// Upload a nonempty schedule within the model's inclusive timestep range.
+    pub(crate) async fn upload(
+        device: &mut Device,
+        timesteps: &[f32],
+        max_timestep: usize,
+    ) -> io::Result<Self> {
         if !(1..=R::SIZE).contains(&timesteps.len())
-            || !timesteps.iter().all(|t| (0.0..=1000.).contains(t))
+            || !timesteps
+                .iter()
+                .all(|t| (0.0..=max_timestep as f32).contains(t))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -42,8 +50,9 @@ impl<R: AxisName, C: M + 'static> Timesteps<R, C> {
     }
 }
 
-type Clusters<R> = m![R / 64];
-type Slices<R> = m![R % 64 # 256];
+// Each cluster takes half the schedule, one timestep per slice.
+type Clusters<R> = m![R / (R / 2)];
+type Slices<R> = m![R % (R / 2) # { SLICES }];
 type Tile<D, C, R, E = m![Frequency]> = DmTensor<D, C, Clusters<R>, Slices<R>, E>;
 type Waves = m![Part, Frequency];
 type Pack = m![Frequency % 8];
@@ -56,7 +65,8 @@ impl<R: AxisName, C: M> Op<()> for Timesteps<R, C> {
 
     fn forward(&self, device: &mut Device, (): ()) -> Self::Output {
         const {
-            assert!(R::SIZE == 128);
+            // TDMA must split the padded row axis evenly across the two clusters' slices.
+            assert!(R::SIZE >= 2 && (2 * SLICES).is_multiple_of(R::SIZE));
         }
         let time: Tile<f32, C, R, m![1 # 8]> = self.time.view().to_dm(&mut device.tdma);
         let time = device
@@ -169,7 +179,7 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(forward.topology());
         let times: Vec<_> = (0..=999).rev().step_by(8).map(|t| t as f32).collect();
-        let input = Timesteps::<Steps, Chip>::upload(&mut device, &times)
+        let input = Timesteps::<Steps, Chip>::upload(&mut device, &times, 1000)
             .await
             .unwrap();
         let output = launch(forward, (&mut device, &input, (), &mut (), ()))
