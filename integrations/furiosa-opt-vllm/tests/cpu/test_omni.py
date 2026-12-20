@@ -4,7 +4,7 @@ from pathlib import Path
 from shutil import copyfile
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import numpy as np
 import pytest
@@ -412,12 +412,15 @@ def wan(boundary_ratio: float | None = None) -> tuple[WanPipeline, Mock]:
     return WanPipeline(cast(engine.diffusion.wan.Pipeline, owner), tokenizer), owner.generate
 
 
-def test_wan_prompt_pair_noise_and_video() -> None:
+def test_wan_prompt_pair_noise_and_video(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion import cancellation
     from vllm_omni.diffusion.postprocess.device_reduction import (
         prepare_diffusion_media_for_transport,
     )
     from vllm_omni.diffusion.postprocess.media import finalize_diffusion_media
 
+    check_cancellation = Mock()
+    monkeypatch.setattr(cancellation, "check_request_cancellation", check_cancellation)
     pipeline, generate = wan()
     params = OmniDiffusionSamplingParams(
         width=832,
@@ -441,7 +444,20 @@ def test_wan_prompt_pair_noise_and_video() -> None:
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     positive, negative, noise = generate.call_args.args
     assert positive == [3, 5, 3, 1] and negative == [4, 4, 1]
-    assert generate.call_args.kwargs == {"num_frames": 9, "num_inference_steps": 20}
+    assert generate.call_args.kwargs == {
+        "num_frames": 9,
+        "num_inference_steps": 20,
+        "checkpoint": ANY,
+    }
+    checkpoint = generate.call_args.kwargs["checkpoint"]
+    assert callable(checkpoint)
+    check_cancellation.assert_called_once_with()
+    cancelled = LookupError("request cancelled")
+    check_cancellation.side_effect = cancelled
+    with pytest.raises(LookupError) as caught:
+        checkpoint(1, 20)
+    assert caught.value is cancelled
+    assert check_cancellation.call_count == 2
     expected = torch.randn(
         (1, 16, 3, 60, 104), generator=torch.Generator().manual_seed(0), dtype=torch.float32
     )
@@ -515,7 +531,12 @@ def test_wan_sampling_and_prompt_limits(
     assert positive == [3, 4] * 255 + [3, 1]
     assert negative == [4, 3] * 255 + [4, 1]
     assert noise.shape == (16, depth, 60, 104)
-    assert generate.call_args.kwargs == {"num_frames": frames, "num_inference_steps": steps}
+    assert generate.call_args.kwargs == {
+        "num_frames": frames,
+        "num_inference_steps": steps,
+        "checkpoint": ANY,
+    }
+    assert callable(generate.call_args.kwargs["checkpoint"])
 
 
 @pytest.mark.parametrize("boundary_ratio", [None, 0.875])
@@ -535,7 +556,12 @@ def test_wan_startup_warmup(boundary_ratio: float | None) -> None:
     generate.return_value = SimpleNamespace(video=np.zeros((9, 1, 1, 3), dtype=np.float32))
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error is None
-    assert generate.call_args.kwargs == {"num_frames": 9, "num_inference_steps": 2}
+    assert generate.call_args.kwargs == {
+        "num_frames": 9,
+        "num_inference_steps": 2,
+        "checkpoint": ANY,
+    }
+    assert callable(generate.call_args.kwargs["checkpoint"])
     assert generate.call_args.args[2].shape == (16, 3, 60, 104)
 
 
