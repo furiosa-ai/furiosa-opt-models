@@ -71,8 +71,8 @@ fn main() -> pyo3_stub_gen::Result<()> {
             );
             text = patch(
                 text,
-                "from . import decoder\n",
-                "from . import decoder\nfrom . import diffusion\n",
+                "__all__ = [",
+                "from . import diffusion\n\n__all__ = [",
             );
             text = patch(
                 text,
