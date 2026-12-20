@@ -40,8 +40,6 @@ pub(crate) fn compact<Pairs: AxisName, Chips: M>(
     compact
 }
 
-
-
 /// Attend each query to exactly the first KEY_ROWS packed keys. Every key participates.
 /// The FP32 scores round to BF16 before scaling, and the softmax statistics
 /// and value products accumulate in FP32.
