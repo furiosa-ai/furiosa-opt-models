@@ -87,11 +87,13 @@ impl H3Latents {
         let video = self
             .video_rows
             .bind(py)
-            .extract::<PyReadonlyArray2<'_, f32>>()?;
+            .extract::<PyReadonlyArray2<'_, f32>>()
+            .map_err(PyErr::from)?;
         let audio = self
             .audio_rows
             .bind(py)
-            .extract::<PyReadonlyArray2<'_, f32>>()?;
+            .extract::<PyReadonlyArray2<'_, f32>>()
+            .map_err(PyErr::from)?;
         let shapes = row_shapes();
         if video.shape() != shapes.0 || audio.shape() != shapes.1 {
             return Err(PyValueError::new_err("H3 final latents have invalid row shapes").into());
