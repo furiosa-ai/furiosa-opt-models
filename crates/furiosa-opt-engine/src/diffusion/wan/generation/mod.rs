@@ -7,7 +7,7 @@ use super::{
     denoiser::{Denoiser, Prompts},
     text, video,
 };
-use crate::diffusion::execution::{Progress, Request as RequestLifecycle};
+use crate::diffusion::execution::{Control, Progress, Request as RequestLifecycle};
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::wan::{
     denoiser::{attention::Video, positions, stages::PatchGrid},
@@ -21,8 +21,18 @@ use std::{io, sync::Arc};
 mod sampling;
 mod types;
 
-/// A request borrows the original device exclusively through its last VAE launch.
-pub struct Request<const FRAMES: usize> {
+/// One Wan execution; compiled frame specialization stays inside the model implementation.
+pub(in crate::diffusion) struct Execution {
+    request: FrameRequest,
+}
+
+enum FrameRequest {
+    Short(Request<{ Frames::SHORT }>),
+    Full(Request<{ Frames::FULL }>),
+}
+
+/// A request borrows the bound device exclusively through its last VAE launch.
+struct Request<const FRAMES: usize> {
     pub(super) pipeline: Arc<State>,
     pub(super) device: SharedDevice,
     pub(super) denoiser: Denoiser<vae::LocalPatches<FRAMES>>,
@@ -33,10 +43,92 @@ pub struct Request<const FRAMES: usize> {
     pub(super) timesteps: Vec<f32>,
 }
 
+impl Execution {
+    pub(in crate::diffusion) fn prepare<C: Control>(
+        model: &Arc<State>,
+        shared: SharedDevice,
+        input: GenerationInput,
+        control: &mut C,
+    ) -> io::Result<Self> {
+        let steps = Steps::try_from(
+            input
+                .steps
+                .unwrap_or_else(|| model.profile().default_steps()),
+        )?;
+        control.checkpoint(Progress {
+            completed: 0,
+            total: model.profile().schedule(steps).len(),
+        })?;
+        let request = shared.with_device(|device| {
+            block_on(async {
+                Ok(match input.frames {
+                    Frames::Short => FrameRequest::Short(
+                        model
+                            .prepare::<{ Frames::SHORT }>(
+                                shared.clone(),
+                                device,
+                                &input.prompt,
+                                &input.negative_prompt,
+                                &input.noise,
+                                steps,
+                            )
+                            .await?,
+                    ),
+                    Frames::Full => FrameRequest::Full(
+                        model
+                            .prepare::<{ Frames::FULL }>(
+                                shared.clone(),
+                                device,
+                                &input.prompt,
+                                &input.negative_prompt,
+                                &input.noise,
+                                steps,
+                            )
+                            .await?,
+                    ),
+                })
+            })
+        })?;
+        Ok(Self { request })
+    }
+
+    pub(in crate::diffusion) fn timesteps(&self) -> &[f32] {
+        match &self.request {
+            FrameRequest::Short(request) => request.timesteps(),
+            FrameRequest::Full(request) => request.timesteps(),
+        }
+    }
+}
+
+impl RequestLifecycle for Execution {
+    type Output = GenerationOutput;
+
+    fn progress(&self) -> Progress {
+        match &self.request {
+            FrameRequest::Short(request) => request.progress(),
+            FrameRequest::Full(request) => request.progress(),
+        }
+    }
+
+    async fn step(&mut self) -> io::Result<()> {
+        match &mut self.request {
+            FrameRequest::Short(request) => RequestLifecycle::step(request).await,
+            FrameRequest::Full(request) => RequestLifecycle::step(request).await,
+        }
+    }
+
+    async fn decode(self) -> io::Result<GenerationOutput> {
+        match self.request {
+            FrameRequest::Short(request) => RequestLifecycle::decode(request).await,
+            FrameRequest::Full(request) => RequestLifecycle::decode(request).await,
+        }
+    }
+}
+
 impl State {
     /// Encode both prompts once, project the timetable with each participating
     /// expert and cache the first expert's prompt keys and values.
-    pub async fn prepare<const F: usize>(
+    async fn prepare<const F: usize>(
         self: &Arc<Self>,
         shared: SharedDevice,
         device: &mut Device,

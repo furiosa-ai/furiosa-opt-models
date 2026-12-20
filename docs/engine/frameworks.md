@@ -83,6 +83,8 @@ See [Diffusion serving](../serving/diffusion.md) for supported profiles and nati
 
 H3 supports a typed external scheduler mode under the same Pipeline/Session boundary. The [request-mode table](../reference/python.md#diffusion-sessions) lists the valid managed and external operations. H3 step inputs carry modality rows/times, predictions carry velocities, and final latents are a separate decode input. Managed H3 predict/advance retains audio prediction and solver history in Rust; external H3 leaves the solver between predictions to its caller. Wan uses the common managed step/decode lifecycle with owned expert and device handles. Its UniPC device history is model-specific; no empty external Wan component interface is added.
 
+Wan's private `generation::Execution` selects the default schedule and compiled 9/81-frame request, then exposes one progress/step/decode lifecycle. The common runtime and Session have one Wan branch; they do not select frame-specialized kernels. Wan preparation and decoding remain beside that execution state in `generation/mod.rs`.
+
 ### Diffusion responsibility paths
 
 Equivalent concerns use matching paths; module size reflects each model's actual computation.

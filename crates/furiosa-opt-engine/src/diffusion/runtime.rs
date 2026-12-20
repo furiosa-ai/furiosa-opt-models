@@ -2,7 +2,7 @@
 
 use super::{H3ExternalInput, H3Input, Session, WanInput, execution, minimax_h3, wan};
 use crate::registry::Pipeline as RegistryPipeline;
-use crate::residency::{SharedDevice, block_on};
+use crate::residency::SharedDevice;
 use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_models::models::diffusion::wan::sampling::{Profile as WanPolicy, Steps};
 use furiosa_opt_std::prelude::AxisName;
@@ -268,47 +268,9 @@ impl Pipeline {
                 })?;
                 super::session::State::H3External(model.prepare_external(input).await?)
             }
-            (State::Wan(model), GenerationRequest::Wan(input)) => {
-                let steps = Steps::try_from(
-                    input
-                        .steps
-                        .unwrap_or_else(|| model.profile().default_steps()),
-                )?;
-                control.checkpoint(execution::Progress {
-                    completed: 0,
-                    total: model.profile().schedule(steps).len(),
-                })?;
-                self.device.with_device(|device| {
-                    block_on(async {
-                        Ok(match input.frames {
-                            wan::Frames::Short => super::session::State::Wan9(
-                                model
-                                    .prepare::<9>(
-                                        self.device.clone(),
-                                        device,
-                                        &input.prompt,
-                                        &input.negative_prompt,
-                                        &input.noise,
-                                        steps,
-                                    )
-                                    .await?,
-                            ),
-                            wan::Frames::Full => super::session::State::Wan81(
-                                model
-                                    .prepare::<81>(
-                                        self.device.clone(),
-                                        device,
-                                        &input.prompt,
-                                        &input.negative_prompt,
-                                        &input.noise,
-                                        steps,
-                                    )
-                                    .await?,
-                            ),
-                        })
-                    })
-                })?
-            }
+            (State::Wan(model), GenerationRequest::Wan(input)) => super::session::State::Wan(
+                wan::Execution::prepare(model, self.device.clone(), input, control)?,
+            ),
             _ => {
                 return Err(invalid(
                     "loaded diffusion state does not match the request family",

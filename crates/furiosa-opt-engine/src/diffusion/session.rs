@@ -10,8 +10,7 @@ use std::io;
 pub(super) enum State {
     H3(minimax_h3::GenerationRequest),
     H3External(minimax_h3::External),
-    Wan9(wan::Request<9>),
-    Wan81(wan::Request<81>),
+    Wan(wan::Execution),
 }
 
 /// Owns model state and the context-wide request lease between every frontend call.
@@ -38,8 +37,7 @@ impl Session {
         self.transfer()?;
         Ok(match self.state.as_ref().ok_or_else(closed)? {
             State::H3(request) => request.timesteps(),
-            State::Wan9(request) => request.timesteps().to_vec(),
-            State::Wan81(request) => request.timesteps().to_vec(),
+            State::Wan(request) => request.timesteps().to_vec(),
             State::H3External(_) => {
                 return Err(invalid("external sessions use caller-supplied timesteps"));
             }
@@ -146,16 +144,14 @@ impl Session {
         Ok(match self.state.as_ref().ok_or_else(closed)? {
             State::H3(request) => request.progress(),
             State::H3External(request) => request.progress(),
-            State::Wan9(request) => request.progress(),
-            State::Wan81(request) => request.progress(),
+            State::Wan(request) => request.progress(),
         })
     }
 
     async fn step_inner(&mut self) -> io::Result<()> {
         match self.state.as_mut().ok_or_else(closed)? {
             State::H3(request) => Request::step(request).await,
-            State::Wan9(request) => Request::step(request).await,
-            State::Wan81(request) => Request::step(request).await,
+            State::Wan(request) => Request::step(request).await,
             State::H3External(_) => Err(invalid("external H3 requires a typed prediction input")),
         }
     }
@@ -166,10 +162,7 @@ impl Session {
             (State::H3External(request), Some(latents)) => {
                 runtime::canonical_h3(request.decode(latents).await?)
             }
-            (State::Wan9(request), None) => runtime::canonical_wan(Request::decode(request).await?),
-            (State::Wan81(request), None) => {
-                runtime::canonical_wan(Request::decode(request).await?)
-            }
+            (State::Wan(request), None) => runtime::canonical_wan(Request::decode(request).await?),
             _ => {
                 return Err(invalid(
                     "final latent input does not match the session mode",

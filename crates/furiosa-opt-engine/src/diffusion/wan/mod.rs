@@ -8,6 +8,6 @@ mod state;
 mod text;
 mod video;
 
-pub(super) use generation::Request;
+pub(super) use generation::Execution;
 pub use generation::{Frames, GenerationInput, GenerationOutput};
 pub(crate) use state::State;

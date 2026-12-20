@@ -27,8 +27,8 @@ pub enum Frames {
 }
 
 impl Frames {
-    const SHORT: usize = 9;
-    const FULL: usize = 81;
+    pub(super) const SHORT: usize = 9;
+    pub(super) const FULL: usize = 81;
     pub(crate) const SUPPORTED: [usize; 2] = [Self::SHORT, Self::FULL];
 
     pub fn noise_shape(self) -> [usize; 4] {
