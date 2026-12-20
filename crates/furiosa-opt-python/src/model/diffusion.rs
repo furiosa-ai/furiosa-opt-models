@@ -9,7 +9,7 @@ use std::io;
 
 /// Completed diffusion values shared by every model pipeline.
 #[gen_stub_pyclass]
-#[pyclass(frozen, get_all, module = "furiosa_opt_engine.diffusion._native")]
+#[pyclass(frozen, get_all, module = "engine.diffusion._native")]
 pub(super) struct GenerationOutput {
     pub video: Py<PyAny>,
     pub audio: Option<Py<PyAny>>,

@@ -19,11 +19,7 @@ use std::sync::PoisonError;
 
 /// A loaded Wan 2.1 T2V 14B or Wan 2.2 T2V A14B model. Calls on its four chips run one at a time.
 #[gen_stub_pyclass]
-#[pyclass(
-    frozen,
-    name = "WanPipeline",
-    module = "furiosa_opt_engine.diffusion._native"
-)]
+#[pyclass(frozen, name = "WanPipeline", module = "engine.diffusion._native")]
 pub(super) struct Pipeline {
     model: engine::Pipeline,
     context: Shared,
