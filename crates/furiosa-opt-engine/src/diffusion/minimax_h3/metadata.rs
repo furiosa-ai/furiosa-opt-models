@@ -89,6 +89,13 @@ impl FrameworkMetadata {
                 "modality position_ids must index the upstream sequence",
             ));
         }
+        if self
+            .selected_video
+            .iter()
+            .any(|row| !self.video_rows.contains(row))
+        {
+            return Err(invalid("selected video output must index valid video rows"));
+        }
         if self.has_rope_table {
             return Err(invalid(
                 "prepared rope_table is unsupported; supply img_position_ids",
@@ -164,4 +171,48 @@ impl FrameworkMetadata {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameworkMetadata;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn selected_outputs_must_be_video_rows() {
+        let metadata = |selected_video: Vec<usize>| FrameworkMetadata {
+            sequence: 4,
+            text_rows: vec![0],
+            audio_rows: vec![1],
+            video_rows: vec![2, 3],
+            video_update_mask: vec![true; selected_video.len()],
+            selected_video,
+            bounds: vec![0, 4, 4],
+            max_seqlen_q: 4,
+            requests: 1,
+            refiner_bounds: vec![0, 1, 1],
+            refiner_max_seqlen_q: 1,
+            unique_timesteps: vec![0.25, 0.75],
+            inverse_indices: vec![0, 1, 0, 0],
+            token_tags: vec![1, 2, 0, 0],
+            audio_update_mask: None,
+            skip_mask_out_condition: false,
+            video_layout: None,
+            has_rope_table: false,
+        };
+        // Reject a row outside S and a valid sequence row belonging to another modality.
+        for selected in [vec![4], vec![0]] {
+            let error = metadata(selected).normalize().err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "selected video output must index valid video rows"
+            );
+        }
+        // Layout permits arbitrary selection order and repeated video rows.
+        let selected = vec![3, 2, 3];
+        let normalized = metadata(selected.clone()).normalize().unwrap();
+        assert_eq!(normalized.selected_video, selected);
+        assert_eq!(normalized.video_mask, [true, true, true]);
+    }
 }
