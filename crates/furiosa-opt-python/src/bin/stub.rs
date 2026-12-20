@@ -71,8 +71,8 @@ fn main() -> pyo3_stub_gen::Result<()> {
             );
             text = patch(
                 text,
-                "from . import decoder, encoder\n",
-                "from . import decoder, diffusion, encoder\n",
+                "from . import decoder\n",
+                "from . import decoder\nfrom . import diffusion\n",
             );
             text = patch(
                 text,
@@ -115,6 +115,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
         (
             "diffusion/__init__.pyi",
             concat!(
+                "from . import _native as _native\n",
                 "from . import minimax_h3, wan\n",
                 "from ._native import GenerationOutput as GenerationOutput\n\n",
                 "__all__ = [\"GenerationOutput\", \"minimax_h3\", \"wan\"]\n",
@@ -151,18 +152,27 @@ fn main() -> pyo3_stub_gen::Result<()> {
             "diffusion/wan/__init__.pyi",
             concat!(
                 "from dataclasses import dataclass\n",
-                "from typing import final\n\n",
+                "from typing import ClassVar, final\n\n",
                 "from .. import GenerationOutput as GenerationOutput\n",
                 "from .._native import WanPipeline as Pipeline\n\n",
                 "__all__ = [\"Pipeline\", \"GenerationOutput\", \"WanSampling\", \"wan_sampling\"]\n\n",
                 "@final\n",
                 "@dataclass(frozen=True)\n",
                 "class WanSampling:\n",
+                "    __match_args__: ClassVar[tuple[str, ...]]\n",
                 "    steps: int\n",
                 "    flow_shift: float\n",
                 "    guidance: float\n",
                 "    guidance_2: float | None\n",
-                "    boundary_ratio: float | None\n\n",
+                "    boundary_ratio: float | None\n",
+                "    def __init__(\n",
+                "        self,\n",
+                "        steps: int,\n",
+                "        flow_shift: float,\n",
+                "        guidance: float,\n",
+                "        guidance_2: float | None,\n",
+                "        boundary_ratio: float | None,\n",
+                "    ) -> None: ...\n\n",
                 "def wan_sampling(boundary_ratio: float | None) -> WanSampling: ...\n",
             ),
         ),
