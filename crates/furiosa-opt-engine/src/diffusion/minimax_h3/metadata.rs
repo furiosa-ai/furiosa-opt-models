@@ -1,6 +1,9 @@
 //! Validate framework denoising metadata and normalize it to the engine's input contract.
 
-use std::io::{self, ErrorKind};
+use std::{
+    collections::HashSet,
+    io::{self, ErrorKind},
+};
 
 /// Framework-independent metadata needed to form one H3 denoising request.
 pub struct FrameworkMetadata {
@@ -53,6 +56,12 @@ impl FrameworkMetadata {
             return Err(invalid("video and audio row lists must be nonempty"));
         }
         let live_rows = self.text_rows.len() + self.audio_rows.len() + self.video_rows.len();
+        if live_rows > self.sequence {
+            return Err(invalid(format!(
+                "packed bounds: live rows {live_rows} exceed upstream sequence {}",
+                self.sequence
+            )));
+        }
         let expected_bounds = [0, live_rows, self.sequence];
         if self.bounds != expected_bounds {
             return Err(invalid(format!(
@@ -91,10 +100,11 @@ impl FrameworkMetadata {
                 "modality position_ids must index the upstream sequence",
             ));
         }
+        let video_rows = self.video_rows.iter().copied().collect::<HashSet<_>>();
         if self
             .selected_video
             .iter()
-            .any(|row| !self.video_rows.contains(row))
+            .any(|row| !video_rows.contains(row))
         {
             return Err(invalid("selected video output must index valid video rows"));
         }
@@ -209,6 +219,19 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "packed bounds: actual [0, 3, 4], expected [0, 4, 4] for one request"
+        );
+        let mut descending = metadata(vec![0]);
+        descending.sequence = 2;
+        descending.video_rows = vec![0];
+        descending.bounds = vec![0, 3, 2];
+        descending.max_seqlen_q = 3;
+        descending.inverse_indices = vec![0, 1];
+        descending.token_tags = vec![0, 2];
+        let error = descending.normalize().err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "packed bounds: live rows 3 exceed upstream sequence 2"
         );
         // Reject a row outside S and a valid sequence row belonging to another modality.
         for selected in [vec![4], vec![0]] {

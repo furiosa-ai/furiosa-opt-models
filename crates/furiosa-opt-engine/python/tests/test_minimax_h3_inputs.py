@@ -37,8 +37,8 @@ def transformer_kwargs() -> dict[str, object]:
         return {"position_ids": np.array(values, dtype=np.int64)}
 
     return {
-        "x": np.zeros((1, 4, 96), dtype=np.float32),
-        "audio_x": np.zeros((1, 4, 32), dtype=np.float32),
+        "x": np.arange(1, 385, dtype=np.float32).reshape(1, 4, 96),
+        "audio_x": -np.arange(1, 129, dtype=np.float32).reshape(1, 4, 32),
         "img_position_ids": np.arange(12, dtype=np.float64).reshape(1, 3, 4).transpose(0, 2, 1),
         "prompt_embeds": _prompt(1.0),
         "unique_timesteps": np.array([0.25, 0.75], dtype=np.float32),
@@ -106,6 +106,12 @@ def test_transformer_converts_omni_metadata_to_typed_operands(
     assert inputs["prompt"].dtype == "bfloat16"
     assert inputs["video"].shape == [4, 96]
     assert inputs["audio"].shape == [4, 32]
+    np.testing.assert_array_equal(
+        inputs["video"].numpy(), cast(np.ndarray, transformer_kwargs["x"])[0]
+    )
+    np.testing.assert_array_equal(
+        inputs["audio"].numpy(), cast(np.ndarray, transformer_kwargs["audio_x"])[0]
+    )
     assert inputs["positions"].numpy().tolist() == [
         [0.0, 4.0, 8.0],
         [1.0, 5.0, 9.0],

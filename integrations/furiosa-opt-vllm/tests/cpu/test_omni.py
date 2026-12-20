@@ -267,7 +267,7 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
             return self
 
         def to_host(self) -> np.ndarray:
-            return np.full((1, 3, 2, 2, 2), 0.5, dtype=np.float32)
+            return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
 
     class Wrapper(nn.Module):
         chunk_value_range = (0.0, 1.0)
@@ -302,8 +302,9 @@ def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.Monkey
     pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=chunks.append)
     assert pipeline.video_vae.model.component is component
     assert pipeline.video_vae.chunk_value_range == (0.0, 1.0)
-    assert len(chunks) == 1 and chunks[0].shape == (1, 3, 2, 2, 2)
-    torch.testing.assert_close(chunks[0], torch.full_like(chunks[0], 0.5))
+    assert [chunk.shape for chunk in chunks] == [(1, 3, 17, 2, 2), (1, 3, 3, 2, 2)]
+    frames = torch.cat(chunks, dim=2)
+    torch.testing.assert_close(frames, torch.full_like(frames, 0.5))
 
     def fail(_chunk: torch.Tensor) -> None:
         raise LookupError("consumer failed")

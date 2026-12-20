@@ -52,3 +52,5 @@ def assert_generated_media(path: Path) -> None:
         assert video.average_rate == FPS
         audio = media.streams.audio[0]
         assert audio.sample_rate == 32_000 and audio.channels == 2
+        assert audio.duration is not None and audio.time_base is not None
+        assert audio.duration * audio.time_base * audio.sample_rate == 165600

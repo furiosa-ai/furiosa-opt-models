@@ -105,10 +105,12 @@ class _Component:
 
 def test_component_ownership() -> None:
     ids = torch.tensor([1, 2], dtype=torch.int64)
-    text_component = _Component(np.zeros((2, 4), dtype=np.uint16))
+    bits = np.array([[0x3F80, 0xBF80, 0, 0], [0xBF80, 0x3F80, 0, 0]], dtype=np.uint16)
+    text_component = _Component(bits)
     text = _TextEncoderModule(text_component)
     encoded = text.encode_ids(ids)
     assert isinstance(encoded, torch.Tensor) and encoded.dtype == torch.bfloat16
+    assert encoded.tolist() == [[1.0, -1.0, 0.0, 0.0], [-1.0, 1.0, 0.0, 0.0]]
     assert text_component.calls == [((ids,), {})]
 
     video_component = _Component(np.zeros((1, 3, 2, 2, 2), dtype=np.float32))
@@ -445,3 +447,27 @@ def test_placement_precedes_checkpoint_load(
     monkeypatch.setattr(h3_pipeline.MiniMaxH3Pipeline, "__init__", checkpoint_must_not_load)
     with pytest.raises(IndexError, match="not enough visible chips"):
         h3_pipeline.FuriosaMiniMaxH3Pipeline("/unavailable/checkpoint", _server_args())
+
+
+def test_profile_stage_follows_input_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages import base
+
+    monkeypatch.setattr(base, "get_global_server_args", lambda: SimpleNamespace())
+
+    class FollowingStage(h3_pipeline.PipelineStage):
+        def forward(self, batch: object, server_args: object) -> object:
+            return batch
+
+    owner = object.__new__(h3_pipeline.FuriosaMiniMaxH3Pipeline)
+    owner.modules = {}
+    owner._stages = []
+    owner._stage_name_mapping = {}
+    owner._should_add_stage_for_role = lambda *_: True
+    validation = h3_pipeline.InputValidationStage()
+    following = FollowingStage()
+    owner.add_stage(validation, "validation")
+    owner.add_stage(following, "following")
+    assert owner._stages[0] is validation
+    assert isinstance(owner._stages[1], h3_pipeline._T2VAProfileStage)
+    assert owner._stages[2] is following
+    assert list(owner._stage_name_mapping.values()) == owner._stages

@@ -124,15 +124,19 @@ class VideoDecoderAdapter(Adapter):
 class ChunkedVideoDecoderAdapter(Adapter):
     """Publish engine-decoded frames through the framework's normalized chunk contract."""
 
+    # Match the usual H3 mux batch while bounding each encoder-facing transfer.
+    _CHUNK_FRAMES = 17
+
     def decode_with_chunks(
         self, z: torch.Tensor, *, on_chunk: Callable[[torch.Tensor], None]
     ) -> None:
         # The wrapper's full path denormalizes latents, calls the inner engine adapter,
         # then reverts the checkpoint's pixel normalization to [B,C,T,H,W] in [0,1].
-        # Engine to_host currently completes stitching, so publish one completed chunk.
+        # Engine to_host completes stitching; views bound encoder work without copying pixels.
         frames = self.skeleton.decode_latent(z)
         if frames.numel():
-            on_chunk(frames)
+            for chunk in frames.split(self._CHUNK_FRAMES, dim=2):
+                on_chunk(chunk)
 
 
 class AudioDecoderAdapter(Adapter):
