@@ -5,7 +5,7 @@ use super::attention::PromptRows;
 use super::stages::{PromptInput, TextWidth as Hidden};
 use crate::load::{Checkpoint, Context, Load, LoadError, Named};
 use crate::models::Family;
-use crate::models::config::{self, Absent, Constant, Enabled, Literal, Size};
+use crate::models::config::{self, Absent, Constant, Disabled, Enabled, Literal, Size};
 use crate::modules::attention::{Context as AttentionContext, Full, Positioned, Projection};
 use crate::modules::residual::Sum;
 use crate::ops::index::gather::Gather;
@@ -389,6 +389,8 @@ pub struct Config(());
 pub struct Hf {
     architectures: [Literal<"UMT5EncoderModel">; 1],
     model_type: Literal<"umt5">,
+    #[serde(default)]
+    is_decoder: Disabled,
     d_model: Size<Hidden>,
     d_ff: Size<Intermediate>,
     d_kv: Size<Head>,
@@ -414,6 +416,7 @@ impl TryFrom<Hf> for Config {
         let Hf {
             architectures: [Literal],
             model_type: Literal,
+            is_decoder: Disabled,
             d_model: Size { .. },
             d_ff: Size { .. },
             d_kv: Size { .. },
