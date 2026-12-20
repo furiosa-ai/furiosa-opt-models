@@ -86,7 +86,7 @@ def test_raw_text_request_uses_the_native_t2va_presentation() -> None:
             width=1344,
             num_frames=124,
             seed=17,
-            extra_args={"task": "t2va"},
+            extra_args={"task": "t2va", "target": {"aspect_ratio": "16:9"}},
         ),
         request_id="text",
     )
