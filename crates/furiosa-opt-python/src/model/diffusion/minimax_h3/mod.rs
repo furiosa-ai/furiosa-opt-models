@@ -2,6 +2,7 @@
 
 mod components;
 mod generation;
+pub(super) use generation::input;
 mod pipeline;
 
 pub(super) use components::{
@@ -9,13 +10,13 @@ pub(super) use components::{
     PreparedText, PreparedVideo, TextEncoder, Transformer, VideoDecoder, VideoDecoding,
 };
 use components::{floats, tensor_shape};
-pub(super) use pipeline::Pipeline;
+pub(super) use pipeline::{ComponentViews, views};
 use pyo3::prelude::*;
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(components::normalize_metadata, module)?)?;
     module.add_class::<Component>()?;
-    module.add_class::<Pipeline>()?;
+    module.add_class::<ComponentViews>()?;
     module.add_class::<Transformer>()?;
     module.add_class::<TextEncoder>()?;
     module.add_class::<VideoDecoder>()?;

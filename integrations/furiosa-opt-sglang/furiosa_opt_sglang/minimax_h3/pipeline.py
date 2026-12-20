@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import MiniMaxH3Pipeline
@@ -62,9 +62,10 @@ class _T2VAProfileStage(PipelineStage):
 class _GenerationStage(PipelineStage):
     """Map the native presentation and independent RNG streams to Rust execution."""
 
-    def __init__(self, owner: engine.diffusion.minimax_h3.Pipeline, tokenizer: object) -> None:
+    def __init__(self, owner: engine.diffusion.Pipeline, tokenizer: object) -> None:
         super().__init__()
         self.owner = owner
+        self.profile = cast("engine.diffusion.H3Profile", owner.profile)
         self.tokenizer = tokenizer
 
     def forward(self, batch: Any, server_args: ServerArgs) -> Any:
@@ -96,14 +97,14 @@ class _GenerationStage(PipelineStage):
         else:
             ids = presentation.minimax_h3_text_only_ids(self.tokenizer, plan.prompt)
             text_input = {"tokens": ids.tolist()}
-        video_noise, audio_noise = seeded_noise(self.owner.noise_shapes, seed)
+        video_noise, audio_noise = seeded_noise(self.profile.noise_shapes, seed)
         with self.progress_bar(total=batch.num_inference_steps, batch=batch) as progress:
 
             def checkpoint(completed: int, total: int) -> None:
                 progress.total = total
                 progress.update(completed - progress.n)
 
-            output = self.owner.generate(
+            accepted = engine.diffusion.GenerationRequest.h3(
                 engine.HostTensor.from_dlpack(video_noise),
                 engine.HostTensor.from_dlpack(audio_noise),
                 num_inference_steps=batch.num_inference_steps,
@@ -111,9 +112,9 @@ class _GenerationStage(PipelineStage):
                 audio_shift=plan.audio_flow_shift,
                 schedule_policy="unique_consecutive",
                 retain_trajectory=batch.return_trajectory_latents,
-                checkpoint=checkpoint,
                 **text_input,
             )
+            output = self.owner.generate(accepted, checkpoint=checkpoint)
         video = torch.from_numpy(output.video)
         video = server_args.pipeline_config.post_decoding(video, server_args)
         trajectory = output.trajectory_latents
@@ -123,7 +124,7 @@ class _GenerationStage(PipelineStage):
         return OutputBatch(
             output=video,
             audio=torch.from_numpy(output.audio),
-            audio_sample_rate=self.owner.rates[1],
+            audio_sample_rate=self.profile.rates[1],
             trajectory_latents=None
             if trajectory is None
             else torch.from_numpy(trajectory).swapaxes(0, 1),
@@ -139,7 +140,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
     _required_config_modules = ["tokenizer", "processor"]
     _model_index: dict[str, Any] | None = None
-    _engine_pipeline: engine.diffusion.minimax_h3.Pipeline | None = None
+    _engine_pipeline: engine.diffusion.Pipeline | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
         import furiosa_opt_engine as engine
@@ -148,7 +149,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         self._engine_pipeline = None
         normalize_and_validate_options(server_args)
         self._placement = engine.Placement.visible(
-            range(engine.diffusion.minimax_h3.Pipeline.chips), range(8)
+            range(engine.diffusion.Model.H3.profile.chips), range(8)
         )
         super().__init__(model_path, server_args)
 
@@ -202,9 +203,9 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
             or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
-        profile = engine.diffusion.minimax_h3.Pipeline
+        profile = engine.diffusion.Pipeline
         owner = profile.load(engine.Checkpoint(self.model_path), engine.Device(self._placement))
-        if not isinstance(owner, profile):
+        if not isinstance(owner.profile, engine.diffusion.H3Profile):
             raise TypeError(f"engine loaded {type(owner).__name__}, expected MiniMax H3 pipeline")
         self._engine_pipeline = owner
 

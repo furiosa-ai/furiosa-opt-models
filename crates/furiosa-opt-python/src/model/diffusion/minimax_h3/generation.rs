@@ -1,54 +1,48 @@
 //! Mechanical Python conversion for the native H3 generation lifecycle.
 
-use super::super::{Callback, GenerationOutput};
-use super::{Pipeline, floats, tensor_shape};
+use super::{floats, tensor_shape};
 use crate::Error;
 use crate::tensor::HostTensor;
-use furiosa_opt_engine::diffusion::minimax_h3 as engine;
-use furiosa_opt_engine::residency::block_on;
+use furiosa_opt_engine::diffusion as engine;
 use furiosa_opt_models::tensor::memory::Dtype;
-use numpy::IntoPyArray;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use std::{io, sync::Arc};
+use std::io;
 
-pub(super) fn generate(
-    slf: PyRef<'_, Pipeline>,
+pub(in crate::model::diffusion) fn input(
     video_noise: &HostTensor,
     audio_noise: &HostTensor,
     tokens: Option<Vec<i32>>,
-    num_inference_steps: usize,
+    num_inference_steps: Option<usize>,
     video_shift: Option<f64>,
     audio_shift: Option<f64>,
-    solver: &str,
-    schedule_policy: &str,
+    solver: Option<&str>,
+    schedule_policy: Option<&str>,
     cache_threshold: Option<f64>,
     cache_coefficients: Option<Vec<f64>>,
-    checkpoint: Option<Py<PyAny>>,
     refine: Option<f64>,
     retain_trajectory: bool,
     cache_enabled: bool,
     encoded_prompt: Option<&HostTensor>,
     token_tags: Option<Vec<i64>>,
-) -> Result<GenerationOutput, Error> {
+) -> Result<engine::H3Input, Error> {
+    let engine::Profile::H3(profile) = engine::Model::H3.profile() else {
+        unreachable!()
+    };
     validate_text_choice(
         tokens.is_some(),
         encoded_prompt.is_some(),
         token_tags.is_some(),
     )
     .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    if tensor_shape::<5>(video_noise, Dtype::F32, "video_noise")?
-        != engine::Pipeline::VIDEO_NOISE_SHAPE
-        || tensor_shape::<3>(audio_noise, Dtype::F32, "audio_noise")?
-            != engine::Pipeline::AUDIO_NOISE_SHAPE
+    if tensor_shape::<5>(video_noise, Dtype::F32, "video_noise")? != profile.noise_shapes.0
+        || tensor_shape::<3>(audio_noise, Dtype::F32, "audio_noise")? != profile.noise_shapes.1
     {
         return Err(PyValueError::new_err(
             "H3 requires FP32 video [1,24,37,48,84] and audio [2,207,32] noise",
         )
         .into());
     }
-    let py = slf.py();
-    let mut control = Callback::new(checkpoint, py)?;
     let cache = if cache_enabled || cache_threshold.is_some() || cache_coefficients.is_some() {
         let mut cache = engine::TeaCache::default();
         if let Some(threshold) = cache_threshold {
@@ -83,61 +77,29 @@ pub(super) fn generate(
     } else {
         engine::TextInput::Tokens(tokens.unwrap())
     };
-    let input = engine::GenerationInput {
+    let count = text.count()?;
+    if count == 0 || count > profile.max_text_tokens {
+        return Err(PyValueError::new_err("H3 text must contain 1..=2048 tokens").into());
+    }
+    let input = engine::H3Input {
         text,
         video_noise: floats(video_noise)?,
         audio_noise: floats(audio_noise)?,
-        sampling: engine::Sampling {
-            steps: num_inference_steps,
+        sampling: engine::H3Sampling {
+            steps: num_inference_steps.unwrap_or(profile.steps),
             video_shift,
             audio_shift,
-            solver: solver.parse()?,
-            schedule_policy: schedule_policy.parse()?,
+            solver: solver.map(str::parse).transpose()?.unwrap_or_default(),
+            schedule_policy: schedule_policy
+                .map(str::parse)
+                .transpose()?
+                .unwrap_or_default(),
             cache,
             refine,
             retain_trajectory,
         },
     };
-    let component = slf.into_super();
-    let owner = Arc::clone(&component.pipeline);
-    let result = py.detach(|| block_on(owner.generate(input, &mut control)));
-    if let Some(error) = control.take_error() {
-        return Err(error.into());
-    }
-    let output = result?;
-    let video = output
-        .video
-        .into_pyarray(py)
-        .call_method1("reshape", (output.video_shape,))?;
-    let audio = output
-        .audio
-        .into_pyarray(py)
-        .call_method1("reshape", (output.audio_shape,))?;
-    let (trajectory_latents, trajectory_timesteps) = if output.trajectory.is_empty() {
-        (None, None)
-    } else {
-        let count = output.trajectory.len();
-        let values: Vec<f32> = output.trajectory.into_iter().flatten().collect();
-        let trajectory = values.into_pyarray(py).call_method1(
-            "reshape",
-            ((
-                count,
-                engine::Pipeline::VIDEO_NOISE_SHAPE[0],
-                engine::Pipeline::VIDEO_NOISE_SHAPE[1],
-                engine::Pipeline::VIDEO_NOISE_SHAPE[2],
-                engine::Pipeline::VIDEO_NOISE_SHAPE[3],
-                engine::Pipeline::VIDEO_NOISE_SHAPE[4],
-            ),),
-        )?;
-        let times = output.trajectory_timesteps.into_pyarray(py);
-        (Some(trajectory.unbind()), Some(times.into_any().unbind()))
-    };
-    Ok(GenerationOutput {
-        video: video.unbind(),
-        audio: Some(audio.unbind()),
-        trajectory_latents,
-        trajectory_timesteps,
-    })
+    Ok(input)
 }
 
 fn validate_text_choice(tokens: bool, encoded_prompt: bool, token_tags: bool) -> io::Result<()> {

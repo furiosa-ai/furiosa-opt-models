@@ -1,4 +1,4 @@
-//! Wan T2V, batch one at 832 × 480 on a single four-chip placement.
+//! Private Wan compute and solver state; diffusion::runtime owns device and request control.
 //!
 //! Token IDs include EOS. Initial noise is FP32 in channel, frame, height,
 //! width order. The pipeline keeps the prompt, sampler and decoded features
@@ -21,7 +21,7 @@ use furiosa_opt_std::prelude::*;
 use std::io;
 
 /// Retain the loaded text encoder, transformer and decoder across requests.
-pub(super) struct Model {
+pub(crate) struct Pipeline {
     pub(super) experts: experts::Model,
     pub(super) text: UMT5EncoderModel,
     pub(super) decoder: vae::Decoder,
@@ -41,18 +41,9 @@ pub enum Frames {
     Full,
 }
 
-/// Wan-specific accepted inputs; prompt IDs and FP32 noise remain borrowed during preparation.
-pub struct GenerationInput<'a> {
-    pub prompt: &'a [u32],
-    pub negative_prompt: &'a [u32],
-    pub noise: &'a [f32],
-    pub steps: Steps,
-    pub frames: Frames,
-}
-
 /// A request borrows the original device exclusively through its last VAE launch.
 pub struct Request<'a, const FRAMES: usize> {
-    pub(super) pipeline: &'a Model,
+    pub(super) pipeline: &'a Pipeline,
     pub(super) device: &'a mut Device,
     pub(super) denoiser: Denoiser<'a, vae::LocalPatches<FRAMES>>,
     pub(super) steps: sampling::Schedule,
@@ -61,7 +52,7 @@ pub struct Request<'a, const FRAMES: usize> {
     pub(super) total: usize,
 }
 
-impl Model {
+impl Pipeline {
     pub const FRAMES: [usize; 2] = [9, 81];
     pub const OUTPUT_SIZE: [usize; 2] = [vae::WIDTH, vae::HEIGHT];
 

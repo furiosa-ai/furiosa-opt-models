@@ -1,6 +1,6 @@
 //! Complete H3 execution with model-owned schedules, request state and media conversion.
 
-use super::{Pipeline, audio, runtime, video};
+use super::{Pipeline, audio, state, video};
 use crate::diffusion::execution::{self, Control, Progress, Request as RequestLifecycle};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     config::Statistics,
@@ -16,6 +16,7 @@ pub use sampling::{Sampling, SchedulePolicy, Solver, TeaCache};
 mod sampling;
 
 /// Text conditioning for the compiled text modulation stream (role tag 1 only).
+#[derive(Clone)]
 pub enum TextInput {
     Tokens(Vec<i32>),
     Encoded {
@@ -26,7 +27,7 @@ pub enum TextInput {
 }
 
 impl TextInput {
-    fn count(&self) -> io::Result<usize> {
+    pub fn count(&self) -> io::Result<usize> {
         match self {
             Self::Tokens(tokens) => Ok(tokens.len()),
             Self::Encoded {
@@ -49,6 +50,7 @@ impl TextInput {
 }
 
 /// Native formatted or precomputed text and independently seeded FP32 video/audio noise.
+#[derive(Clone)]
 pub struct GenerationInput {
     pub text: TextInput,
     /// Channel-first noise with the compiled video latent shape.
@@ -74,7 +76,7 @@ pub struct GenerationOutput {
 pub struct GenerationRequest {
     owner: Arc<Pipeline>,
     admission: Option<crate::residency::RequestAdmission>,
-    state: Option<runtime::StateLease>,
+    state: Option<state::StateLease>,
     prompt: Vec<bf16>,
     tokens: usize,
     positions: Vec<[f64; 3]>,
@@ -189,7 +191,7 @@ impl Pipeline {
         Ok(GenerationRequest {
             owner: Arc::clone(self),
             admission: None,
-            state: Some(runtime::StateLease::generation(state)),
+            state: Some(state::StateLease::generation(state)),
             prompt,
             tokens: count,
             positions: positions(count),
@@ -287,7 +289,7 @@ impl RequestLifecycle for GenerationRequest {
         video[video_start * Patch::SIZE..].copy_from_slice(&self.video);
         let mut audio = vec![0.0; sequence * Latent::SIZE];
         audio[audio_start * Latent::SIZE..video_start * Latent::SIZE].copy_from_slice(&self.audio);
-        let input = runtime::Input {
+        let input = state::Input {
             text_rows: (0..audio_start).collect(),
             audio_rows: (audio_start..video_start).collect(),
             video_rows: (video_start..sequence).collect(),

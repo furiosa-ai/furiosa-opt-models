@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
+from furiosa_opt_engine.diffusion._h3 import host_to_tensor, prepare_transformer
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -156,7 +156,7 @@ class _TransformerModule(_EngineModule):
             )
         call = {name: value for name, value in kwargs.items() if name in supported}
         prepared = prepare_transformer(
-            cast("engine.diffusion.minimax_h3.Transformer", self.component), **call
+            cast("engine.diffusion._h3.Transformer", self.component), **call
         )
         return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(prepared.forward().to_host()))
 

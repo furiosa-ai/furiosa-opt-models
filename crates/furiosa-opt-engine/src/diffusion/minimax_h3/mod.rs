@@ -13,7 +13,7 @@ mod memory;
 pub mod metadata;
 mod pipeline;
 mod request;
-mod runtime;
+mod state;
 pub(crate) mod text;
 mod video;
 mod weights;
@@ -23,7 +23,7 @@ pub use generation::{
     TeaCache, TextInput,
 };
 pub use metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
-pub use runtime::{
+pub use state::{
     AudioOutput, Decoded, Encoded, HostOutput, Input, Output, Pipeline, Prepared, PreparedAudio,
     PreparedStep, PreparedText, PreparedVideo, VideoDecoding,
 };

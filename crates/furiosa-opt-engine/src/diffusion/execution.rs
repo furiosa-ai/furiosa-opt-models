@@ -33,7 +33,7 @@ pub trait Request {
 /// A loaded-model handle with model-typed inputs and a common owned device context.
 /// `Arc<H3>` and `&Wan` implement this contract without a runtime parameter bag.
 #[allow(async_fn_in_trait)]
-pub trait Pipeline: Sized {
+pub(crate) trait Pipeline: Sized {
     type Model: crate::registry::Pipeline;
     type Input;
     type Output;

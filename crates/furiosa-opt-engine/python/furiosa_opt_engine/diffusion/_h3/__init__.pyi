@@ -21,7 +21,7 @@ __all__ = [
     "AudioOutput",
     "Component",
     "Encoded",
-    "Pipeline",
+    "ComponentViews",
     "Output",
     "PreparedAudio",
     "PreparedStep",
@@ -88,24 +88,7 @@ class Encoded:
         """
 
 @typing.final
-class Pipeline(Component):
-    r"""
-    The complete four-chip H3 pipeline, with one serialized request memo and streamed encoder.
-    """
-
-    chips: builtins.int
-    noise_shapes: tuple[
-        tuple[builtins.int, builtins.int, builtins.int, builtins.int, builtins.int],
-        tuple[builtins.int, builtins.int, builtins.int],
-    ]
-    output_shape: tuple[builtins.int, builtins.int, builtins.int, builtins.int, builtins.int]
-    rates: tuple[builtins.int, builtins.int]
-    default_steps: builtins.int
-    max_text_tokens: builtins.int
-    revision: builtins.str
-    names: tuple[builtins.str, builtins.str, builtins.str, builtins.str]
-    @property
-    def max_num_seqs(self) -> builtins.int: ...
+class ComponentViews(Component):
     @property
     def transformer(self) -> Transformer: ...
     @property
@@ -114,49 +97,6 @@ class Pipeline(Component):
     def video_vae(self) -> VideoDecoder: ...
     @property
     def audio_vae(self) -> AudioDecoder: ...
-    @staticmethod
-    def check(checkpoint: engine.Checkpoint) -> None:
-        r"""
-        Check registry selection and component documents without reading weights or opening a
-        device.
-
-        Raises:
-            ValueError: The checkpoint names no H3 pipeline or a component document is malformed.
-            NotImplementedError: The selected implementation is not this pipeline.
-        """
-    @staticmethod
-    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> Pipeline:
-        r"""
-        Prepare checked host weights and place the pipeline on `device`.
-
-        Raises:
-            ValueError: As `check` does, or a tensor is missing, unexpected or malformed.
-            NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
-            RuntimeError: The device fails.
-        """
-    def generate(
-        self,
-        video_noise: engine.HostTensor,
-        audio_noise: engine.HostTensor,
-        *,
-        tokens: typing.Sequence[builtins.int] | None = None,
-        num_inference_steps: builtins.int = 50,
-        video_shift: builtins.float | None = None,
-        audio_shift: builtins.float | None = None,
-        solver: builtins.str = "euler",
-        schedule_policy: builtins.str = "strict",
-        cache_threshold: builtins.float | None = None,
-        cache_coefficients: typing.Sequence[builtins.float] | None = None,
-        checkpoint: typing.Any | None = None,
-        refine: builtins.float | None = None,
-        retain_trajectory: builtins.bool = False,
-        cache_enabled: builtins.bool = False,
-        encoded_prompt: engine.HostTensor | None = None,
-        token_tags: typing.Sequence[builtins.int] | None = None,
-    ) -> GenerationOutput:
-        r"""
-        Execute the native model request; Python only converts its inputs and completed arrays.
-        """
 
 @typing.final
 class Output:

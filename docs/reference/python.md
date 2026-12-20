@@ -45,56 +45,30 @@ Each decoder's `forward(weights, cache, requests, adapters=None)` returns its de
 
 ## Diffusion pipelines
 
-Each diffusion model has its own namespace and the same pipeline lifecycle: `Pipeline.check(checkpoint)`, `Pipeline.load(checkpoint, device)`, and `Pipeline.generate(...)`. Model-specific inputs and outputs stay inside that namespace.
+All diffusion models use one checkpoint-dispatched Pipeline and the same pipeline lifecycle: `Pipeline.check(checkpoint)`, `Pipeline.load(checkpoint, device)`, and `Pipeline.generate(...)`. Request variants keep model-specific inputs typed, while output layout is shared.
 
 ::: furiosa_opt_engine.diffusion.GenerationOutput
 
 `GenerationOutput.video` is the generated NumPy array. `audio` and trajectory fields are optional: H3 returns audio, while Wan returns video only.
 
-For MiniMax H3, `diffusion.minimax_h3.Pipeline.check(checkpoint)` validates a checkpoint without reading weights or opening a device. `Pipeline.load(checkpoint, device)` returns one four-chip pipeline. H3 also exposes component calls for framework adapters that need direct access to them.
+`diffusion.Pipeline.check(checkpoint)` validates the selected diffusion model without opening a device or reading weights. `inspect(checkpoint)` returns its typed H3 or Wan profile; `load(checkpoint, device)` constructs the same public Pipeline for either family. The checkpoint is the selector, and a mismatched request tag is refused before device work.
 
-::: furiosa_opt_engine.diffusion.minimax_h3.Pipeline
+::: furiosa_opt_engine.diffusion.Pipeline
 
-::: furiosa_opt_engine.diffusion.minimax_h3.Component
+::: furiosa_opt_engine.diffusion.GenerationRequest
 
-::: furiosa_opt_engine.diffusion.minimax_h3.Transformer
+::: furiosa_opt_engine.diffusion.Model
 
-::: furiosa_opt_engine.diffusion.minimax_h3.TextEncoder
+::: furiosa_opt_engine.diffusion.H3Profile
 
-::: furiosa_opt_engine.diffusion.minimax_h3.VideoDecoder
+::: furiosa_opt_engine.diffusion.WanProfile
 
-::: furiosa_opt_engine.diffusion.minimax_h3.AudioDecoder
+Construct `GenerationRequest.h3(video_noise, audio_noise, tokens=..., ...)` or `GenerationRequest.wan(prompt_ids, negative_ids, noise, num_frames=..., ...)`, then call `pipeline.generate(request, checkpoint=callback)`. The request constructors have model-specific signatures; no field bag accepts unused options for another model. H3 precomputed conditioning pairs `encoded_prompt` with text-role `token_tags`; supply exactly one text input. Unsupported tag 0 is refused before device execution.
 
-::: furiosa_opt_engine.diffusion.minimax_h3.PreparedStep
+All models return `GenerationOutput.video` as BCTHW RGB in [0,1]. Audio, model-fixed FPS and trajectory fields are optional. The checkpoint callback receives `(completed, total)` before preparation, between completed steps and after decoding; an exception cancels the request and preserves its Python identity.
 
-::: furiosa_opt_engine.diffusion.minimax_h3.Output
+`Model.H3.profile`, `Model.WAN21.profile` and `Model.WAN22.profile` provide compiled metadata before a serving adapter opens a device. Wan profile data includes its steps, flow shift, guidance, expert boundary and supported noise shapes; no separate sampling wrapper is needed.
 
-::: furiosa_opt_engine.diffusion.minimax_h3.PreparedText
-
-::: furiosa_opt_engine.diffusion.minimax_h3.Encoded
-
-::: furiosa_opt_engine.diffusion.minimax_h3.PreparedVideo
-
-::: furiosa_opt_engine.diffusion.minimax_h3.VideoDecoding
-
-::: furiosa_opt_engine.diffusion.minimax_h3.PreparedAudio
-
-::: furiosa_opt_engine.diffusion.minimax_h3.AudioOutput
-
-A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result. `Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks. Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
-The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching. On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same device context. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
-
-The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into either diffusion model on the same device context from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
-
-`diffusion.minimax_h3.Pipeline.generate(video_noise, audio_noise, tokens=..., ...)` runs the complete Rust request and returns `GenerationOutput` with channel-first RGB and stereo audio arrays. Its optional trajectory data belongs to that request. `noise_shapes`, `output_shape`, `rates` and `default_steps` describe the supported profile. The `checkpoint(completed, total)` callback is a frontend progress/cancellation seam; solver, schedule, cache and decoder work remain in Rust.
-Native precomputed text maps to `encoded_prompt` and `token_tags`; both fields are required together. Exactly one of `tokens` or `encoded_prompt` is required; passing both or neither is refused. This compiled text stream accepts role tag 1; tag 0 selects a different upstream modulation stream and is refused before device work.
-
-For [Wan 2.1 and 2.2](../serving/diffusion.md#wan-21-and-22), `diffusion.wan.Pipeline.check(checkpoint)` validates component configurations before reading weights or opening a device. `Pipeline.load(checkpoint, device)` returns a four-chip pipeline.
-
-::: furiosa_opt_engine.diffusion.wan.Pipeline
-
-`diffusion.wan.Pipeline.sampling(boundary_ratio)` returns the engine's compiled steps, flow shift and high/low guidance without opening a device. Both framework adapters need these fixed Wan profile defaults before loading a device. H3 reads its shifts from the checked checkpoint and selects its solver per request, so it has no equivalent static sampling value.
-Wan `generate` takes two sequences of UMT5 token IDs and initial noise and returns the shared `GenerationOutput` with the complete RGB video in `video` and no `audio`. Its optional `checkpoint(completed, total)` callback runs before preparation, between denoising steps, and after decoding. A callback failure preserves its Python exception and releases the engine request.
 
 ## Requests and cache
 
@@ -115,6 +89,3 @@ A call takes one `Request` per sequence and the `Cache` they append to; `Cache(s
 ::: furiosa_opt_engine.decoder.Group
 
 ::: furiosa_opt_engine.decoder.Kind
-
-
-The shared `diffusion.Pipeline` protocol describes `check`, `load`, and a model-typed `generate` call. Each concrete model keeps its own input signature and output layout; callers do not pass a bag containing unused fields for other models. Rust uses the equivalent `diffusion::execution::Pipeline` trait with associated input and output types, and a common `SharedDevice` owner. Loading can prepare streamed host weights or place resident weights, so its concrete prepared type remains in the model registry rather than becoming an untyped common constructor.

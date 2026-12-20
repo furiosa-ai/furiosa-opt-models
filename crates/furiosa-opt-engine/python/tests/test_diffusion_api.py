@@ -1,19 +1,54 @@
+"""Common diffusion facade and model-typed request metadata, without a device."""
+
+import numpy as np
+import pytest
+
 import furiosa_opt_engine as engine
 
 
-def test_model_namespaces_expose_native_pipelines_and_shared_output() -> None:
-    models = (engine.diffusion.minimax_h3, engine.diffusion.wan)
-    assert all(callable(model.Pipeline.check) for model in models)
-    assert all(callable(model.Pipeline.load) for model in models)
-    assert all(callable(model.Pipeline.generate) for model in models)
-    assert engine.diffusion.minimax_h3.Pipeline is engine.diffusion._native.H3Pipeline
-    assert engine.diffusion.wan.Pipeline is engine.diffusion._native.WanPipeline
-    assert engine.diffusion.GenerationOutput is engine.diffusion._native.GenerationOutput
-    assert engine.diffusion.minimax_h3.GenerationOutput is engine.diffusion.GenerationOutput
-    assert engine.diffusion.wan.GenerationOutput is engine.diffusion.GenerationOutput
+def test_one_native_pipeline_and_no_public_model_pipeline_aliases() -> None:
+    api = engine.diffusion
+    assert all(
+        callable(getattr(api.Pipeline, method))
+        for method in ("check", "inspect", "load", "generate")
+    )
+    assert "Pipeline" in api.__all__ and "GenerationRequest" in api.__all__
+    assert not hasattr(api, "minimax_h3") and not hasattr(api, "wan")
+    assert api.Pipeline.__name__ == "Pipeline"
+
+
+def test_model_profiles_supply_shape_and_sampling_without_device() -> None:
+    api = engine.diffusion
+    h3 = api.Model.H3.profile
+    assert isinstance(h3, api.H3Profile)
+    assert h3.noise_shapes == ((1, 24, 37, 48, 84), (2, 207, 32))
+    assert h3.rates == (24, 32000) and h3.steps == 50
+    for model, steps, shift, guidance, low in [
+        (api.Model.WAN21, 50, 3.0, 5.0, None),
+        (api.Model.WAN22, 40, 12.0, 4.0, 3.0),
+    ]:
+        profile = model.profile
+        assert isinstance(profile, api.WanProfile)
+        assert profile.frames == (9, 81) and profile.output_size == (832, 480)
+        assert (profile.steps, profile.flow_shift, profile.guidance, profile.guidance_2) == (
+            steps,
+            shift,
+            guidance,
+            low,
+        )
+        assert profile.noise_shape(9) == (16, 3, 60, 104)
+
+
+def test_wan_tagged_request_constructor_checks_noise_shape() -> None:
+    api = engine.diffusion
+    request = api.GenerationRequest.wan(
+        [1], [1], np.zeros((16, 3, 60, 104), dtype=np.float32), num_frames=9, num_inference_steps=2
+    )
+    assert request.kind == "wan"
+    with pytest.raises(ValueError, match="shape"):
+        api.GenerationRequest.wan([1], [1], np.zeros((1, 1, 1, 1), dtype=np.float32), num_frames=9)
 
 
 def test_diffusion_public_package_is_exported_from_engine() -> None:
     assert engine.diffusion.__name__ == "furiosa_opt_engine.diffusion"
     assert "diffusion" in engine.__all__
-    assert "_diffusion" not in engine.__all__

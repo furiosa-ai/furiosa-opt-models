@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.diffusion.minimax_h3 import transformer_inputs
+from furiosa_opt_engine.diffusion._h3 import transformer_inputs
 
 _NATIVE_HOST_TENSOR = engine.HostTensor
 

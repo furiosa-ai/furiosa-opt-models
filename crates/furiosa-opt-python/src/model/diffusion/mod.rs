@@ -1,6 +1,8 @@
 //! Python bindings for model-specific APIs and the shared request callback.
 
 pub(super) mod minimax_h3;
+mod profile;
+mod runtime;
 pub(super) mod wan;
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};
 use pyo3::exceptions::PyTypeError;
@@ -18,12 +20,18 @@ pub(super) struct GenerationOutput {
     pub audio: Option<Py<PyAny>>,
     pub trajectory_latents: Option<Py<PyAny>>,
     pub trajectory_timesteps: Option<Py<PyAny>>,
+    pub audio_sample_rate: Option<usize>,
+    pub fps: Option<usize>,
 }
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<GenerationOutput>()?;
-    crate::native_submodule(module, "minimax_h3", minimax_h3::register)?;
-    crate::native_submodule(module, "wan", wan::register)
+    module.add_class::<runtime::Pipeline>()?;
+    module.add_class::<runtime::GenerationRequest>()?;
+    module.add_class::<profile::Model>()?;
+    module.add_class::<profile::H3Profile>()?;
+    module.add_class::<profile::WanProfile>()?;
+    crate::native_submodule(module, "_h3", minimax_h3::register)
 }
 
 /// Call a frontend checkpoint with the GIL while model execution runs without it.

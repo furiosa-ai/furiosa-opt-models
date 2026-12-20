@@ -2,10 +2,16 @@
 
 import pytest
 import torch
+from integrations.diffusion import capture_requests
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_patchify_video_latent
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
 from furiosa_opt_vllm.omni.h3 import seeded_noise
+
+
+@pytest.fixture(autouse=True)
+def _typed_request_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    capture_requests(monkeypatch)
 
 
 @pytest.mark.parametrize("seed", [0, 424242424251])
@@ -69,10 +75,12 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         )
     )
     owner = SimpleNamespace(
-        output_shape=(1, 3, 124, 768, 1344),
-        rates=(24, 32000),
-        default_steps=50,
-        noise_shapes=((1, 24, 37, 2, 2), (2, 207, 32)),
+        profile=SimpleNamespace(
+            output_shape=(1, 3, 124, 768, 1344),
+            rates=(24, 32000),
+            steps=50,
+            noise_shapes=((1, 24, 37, 2, 2), (2, 207, 32)),
+        ),
         generate=generate,
     )
     # No tokenizer or textual prompt exists on this native handoff.
@@ -85,9 +93,11 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         request_id="encoded",
     )
     pipeline.forward(DiffusionRequestBatch([request]))
-    assert "tokens" not in generate.call_args.kwargs
-    assert generate.call_args.kwargs["token_tags"] == [1, 1, 1]
-    prompt = generate.call_args.kwargs["encoded_prompt"]
+    accepted = generate.call_args.args[0]
+    assert accepted.kind == "h3"
+    assert "tokens" not in accepted.kwargs
+    assert accepted.kwargs["token_tags"] == [1, 1, 1]
+    prompt = accepted.kwargs["encoded_prompt"]
     assert prompt.dtype == "bfloat16" and prompt.shape == [3, 5120]
     assert np.array_equal(prompt.numpy(), hidden.float().numpy())
 
@@ -106,7 +116,11 @@ def test_source_media_is_refused_before_engine_execution() -> None:
     from furiosa_opt_vllm.omni.h3 import H3Pipeline
 
     generate = Mock()
-    pipeline = H3Pipeline(SimpleNamespace(generate=generate), nn.Module(), OmniDiffusionConfig())
+    pipeline = H3Pipeline(
+        SimpleNamespace(generate=generate, profile=SimpleNamespace()),
+        nn.Module(),
+        OmniDiffusionConfig(),
+    )
     request = OmniDiffusionRequest(
         prompt={"prompt": "a lake", "multi_modal_data": {"source_video": "unused.mp4"}},
         sampling_params=OmniDiffusionSamplingParams(),

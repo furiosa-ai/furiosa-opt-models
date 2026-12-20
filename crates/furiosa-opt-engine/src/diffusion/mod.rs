@@ -4,8 +4,24 @@
 //! `execution` drives their admitted requests through the same step/decode contract.
 
 pub mod execution;
-pub mod minimax_h3;
-pub mod wan;
+mod runtime;
+
+pub use minimax_h3::{
+    GenerationInput as H3Input, Sampling as H3Sampling, SchedulePolicy, Solver, TeaCache, TextInput,
+};
+pub use runtime::{
+    GenerationOutput, GenerationRequest, H3Profile, Model, Pipeline, Profile, WanInput, WanProfile,
+};
+pub use wan::Frames as WanFrames;
+
+#[cfg(feature = "python-bindings")]
+#[doc(hidden)]
+pub mod bindings {
+    pub use super::minimax_h3::*;
+}
+
+pub(crate) mod minimax_h3;
+pub(crate) mod wan;
 
 /// All diffusion families use the same architecture/implementation registry selection.
 pub(crate) fn check_entry<P: crate::registry::Pipeline>(

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import torch
 from integrations.conftest import Inventory
+from integrations.diffusion import canonical_video, capture_requests
 from transformers import T5Tokenizer
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
@@ -19,6 +20,12 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from furiosa_opt_vllm.omni.components import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
 from furiosa_opt_vllm.omni.wan import WanPipeline
+
+
+@pytest.fixture(autouse=True)
+def _typed_request_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    capture_requests(monkeypatch)
+
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
@@ -402,14 +409,10 @@ def wan(boundary_ratio: float | None = None) -> tuple[WanPipeline, Mock]:
         ],
         extra_ids=0,
     )
-    owner = Mock(spec=engine.diffusion.wan.Pipeline, boundary_ratio=boundary_ratio)
-    owner.noise_shape.side_effect = lambda frames: (
-        16,
-        3 if frames == 9 else 21,
-        60,
-        104,
+    owner = Mock(
+        spec=engine.diffusion.Pipeline, profile=engine.diffusion.Model.wan(boundary_ratio).profile
     )
-    return WanPipeline(cast(engine.diffusion.wan.Pipeline, owner), tokenizer), owner.generate
+    return WanPipeline(cast(engine.diffusion.Pipeline, owner), tokenizer), owner.generate
 
 
 def test_wan_prompt_pair_noise_and_video(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -440,15 +443,14 @@ def test_wan_prompt_pair_noise_and_video(monkeypatch: pytest.MonkeyPatch) -> Non
     request = OmniDiffusionRequest(prompt=prompt, sampling_params=params, request_id="short")
     # A small RGB crop makes channel order and double denormalization observable.
     rgb = np.linspace(-1, 1, 9 * 2 * 4 * 3, dtype=np.float32).reshape(9, 2, 4, 3)
-    generate.return_value = SimpleNamespace(video=rgb)
+    generate.return_value = SimpleNamespace(video=canonical_video(rgb))
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
-    positive, negative, noise = generate.call_args.args
+    accepted = generate.call_args.args[0]
+    assert accepted.kind == "wan"
+    positive, negative, noise = accepted.args
     assert positive == [3, 5, 3, 1] and negative == [4, 4, 1]
-    assert generate.call_args.kwargs == {
-        "num_frames": 9,
-        "num_inference_steps": 20,
-        "checkpoint": ANY,
-    }
+    assert accepted.kwargs == {"num_frames": 9, "num_inference_steps": 20}
+    assert generate.call_args.kwargs == {"checkpoint": ANY}
     checkpoint = generate.call_args.kwargs["checkpoint"]
     assert callable(checkpoint)
     check_cancellation.assert_called_once_with()
@@ -524,18 +526,19 @@ def test_wan_sampling_and_prompt_limits(
         negative_prompt="blue red " * 255 + "blue " + "red red blue " * 30,
     )
     request = OmniDiffusionRequest(prompt, params, request_id)
-    generate.return_value = SimpleNamespace(video=np.zeros((frames, 1, 1, 3), dtype=np.float32))
+    generate.return_value = SimpleNamespace(
+        video=canonical_video(np.zeros((frames, 1, 1, 3), dtype=np.float32))
+    )
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error is None
-    positive, negative, noise = generate.call_args.args
+    accepted = generate.call_args.args[0]
+    assert accepted.kind == "wan"
+    positive, negative, noise = accepted.args
     assert positive == [3, 4] * 255 + [3, 1]
     assert negative == [4, 3] * 255 + [4, 1]
     assert noise.shape == (16, depth, 60, 104)
-    assert generate.call_args.kwargs == {
-        "num_frames": frames,
-        "num_inference_steps": steps,
-        "checkpoint": ANY,
-    }
+    assert accepted.kwargs == {"num_frames": frames, "num_inference_steps": steps}
+    assert generate.call_args.kwargs == {"checkpoint": ANY}
     assert callable(generate.call_args.kwargs["checkpoint"])
 
 
@@ -553,16 +556,17 @@ def test_wan_startup_warmup(boundary_ratio: float | None) -> None:
     )
     prompt = OmniTextPrompt(prompt="dummy run")
     request = OmniDiffusionRequest(prompt, params, DUMMY_DIFFUSION_REQUEST_ID)
-    generate.return_value = SimpleNamespace(video=np.zeros((9, 1, 1, 3), dtype=np.float32))
+    generate.return_value = SimpleNamespace(
+        video=canonical_video(np.zeros((9, 1, 1, 3), dtype=np.float32))
+    )
     [output] = pipeline.forward(DiffusionRequestBatch([request]))
     assert output.error is None
-    assert generate.call_args.kwargs == {
-        "num_frames": 9,
-        "num_inference_steps": 2,
-        "checkpoint": ANY,
-    }
+    accepted = generate.call_args.args[0]
+    assert accepted.kind == "wan"
+    assert accepted.kwargs == {"num_frames": 9, "num_inference_steps": 2}
+    assert generate.call_args.kwargs == {"checkpoint": ANY}
     assert callable(generate.call_args.kwargs["checkpoint"])
-    assert generate.call_args.args[2].shape == (16, 3, 60, 104)
+    assert accepted.args[2].shape == (16, 3, 60, 104)
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,4 @@
-//! Wan binding: pipeline conversion over the shared diffusion output and control.
+//! Wan-specific input conversion for the shared diffusion binding.
 
 mod generation;
-mod pipeline;
-
-pub(super) use pipeline::{Pipeline, register};
+pub(super) use generation::input;

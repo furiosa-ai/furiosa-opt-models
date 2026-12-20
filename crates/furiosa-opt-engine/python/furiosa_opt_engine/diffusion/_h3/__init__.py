@@ -1,12 +1,12 @@
 """MiniMax H3 pipeline and its model-specific component API."""
 
-from ..._native.diffusion.minimax_h3 import (
+from ..._native.diffusion._h3 import (
     AudioDecoder,
     AudioOutput,
     Component,
+    ComponentViews,
     Encoded,
     Output,
-    Pipeline,
     PreparedAudio,
     PreparedStep,
     PreparedText,
@@ -22,7 +22,7 @@ from .host import host_to_tensor
 from .inputs import prepare_transformer, transformer_inputs
 
 __all__ = [
-    "Pipeline",
+    "ComponentViews",
     "Component",
     "GenerationOutput",
     "Transformer",

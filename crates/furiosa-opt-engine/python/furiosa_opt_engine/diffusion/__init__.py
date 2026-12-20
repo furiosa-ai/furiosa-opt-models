@@ -1,12 +1,12 @@
-"""Framework-neutral APIs grouped by diffusion model."""
+"""One checkpoint-dispatched diffusion runtime with typed model requests."""
 
-from __future__ import annotations
+from .._native.diffusion import (
+    GenerationOutput,
+    GenerationRequest,
+    H3Profile,
+    Model,
+    Pipeline,
+    WanProfile,
+)
 
-from .._native import diffusion as _native
-
-GenerationOutput = _native.GenerationOutput
-
-from . import minimax_h3, wan  # noqa: E402
-from .contracts import Pipeline  # noqa: E402
-
-__all__ = ["GenerationOutput", "Pipeline", "minimax_h3", "wan"]
+__all__ = ["Pipeline", "GenerationRequest", "GenerationOutput", "Model", "H3Profile", "WanProfile"]

@@ -3,8 +3,7 @@
 mod common;
 
 use common::Published;
-use furiosa_opt_engine::diffusion::wan::Pipeline;
-use furiosa_opt_engine::registry::Pipeline as RegistryPipeline;
+use furiosa_opt_engine::diffusion::{Model, Pipeline};
 use furiosa_opt_engine::{Checkpoint, Decoder, Encoder, LoadError, decoder, encoder};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::tensor::form::fp8::Granularity;
@@ -121,11 +120,12 @@ fn reports_malformed_layer_counts_as_invalid_data() {
 
 #[test]
 fn requires_four_chips_with_all_eight_pes_per_chip() {
-    Pipeline::check_placement(&Placement {
-        chips: vec![0, 1, 2, 3],
-        pes: 0..8,
-    })
-    .unwrap();
+    Model::Wan21
+        .check_placement(&Placement {
+            chips: vec![0, 1, 2, 3],
+            pes: 0..8,
+        })
+        .unwrap();
     for placement in [
         Placement {
             chips: vec![4, 5],
@@ -136,7 +136,7 @@ fn requires_four_chips_with_all_eight_pes_per_chip() {
             pes: 0..4,
         },
     ] {
-        match Pipeline::check_placement(&placement) {
+        match Model::Wan21.check_placement(&placement) {
             Err(LoadError::Unsupported { name, reason }) => {
                 assert_eq!(name, "placement");
                 assert_eq!(
@@ -190,8 +190,7 @@ fn refuses_missing_or_wrongly_shaped_patch_weights_without_upload() {
     let directory = snapshot(&WAN21, |_, _| {});
     let mut source = Checkpoint::new(directory.path(), None).unwrap();
     let refused = |source: &Checkpoint| {
-        let inputs = Pipeline::inputs(source).unwrap();
-        <Pipeline as RegistryPipeline>::prepare(source, inputs)
+        furiosa_opt_models::models::diffusion::wan::Inputs::read(source)
             .unwrap()
             .load::<furiosa_opt_models::tensor::memory::Hbm>(&mut Context::new(None))
             .err()

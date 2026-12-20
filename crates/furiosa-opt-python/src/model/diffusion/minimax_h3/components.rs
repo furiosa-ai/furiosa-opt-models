@@ -4,7 +4,7 @@ use super::super::Admission;
 
 use crate::tensor::{Device, HostTensor};
 use crate::{Error, Shared};
-use furiosa_opt_engine::diffusion::minimax_h3 as engine;
+use furiosa_opt_engine::diffusion::bindings as engine;
 use furiosa_opt_engine::residency::block_on;
 use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::IntoPyArray;
@@ -14,7 +14,7 @@ use pyo3::types::PyDict;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 use std::sync::{Arc, Mutex, PoisonError};
 
-#[gen_stub_pyfunction(module = "engine.diffusion.minimax_h3")]
+#[gen_stub_pyfunction(module = "engine.diffusion._h3")]
 #[pyfunction]
 pub(super) fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
     macro_rules! field {
@@ -62,7 +62,7 @@ pub(super) fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> Py
 
 /// Shared ownership and placement of a pipeline or any of its component views.
 #[gen_stub_pyclass]
-#[pyclass(frozen, subclass, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, subclass, module = "engine.diffusion._h3")]
 #[derive(Clone)]
 pub(in crate::model::diffusion) struct Component {
     pub(super) pipeline: Arc<engine::Pipeline>,
@@ -140,7 +140,7 @@ impl Component {
 
 /// Transformer evaluations and optional retained rows, with solver updates in the framework.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, extends = Component, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct Transformer;
 
 #[gen_stub_pymethods]
@@ -235,7 +235,7 @@ impl Transformer {
 
 /// Uploaded transformer operands. Each prepared call can be consumed exactly once.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct PreparedStep {
     call: Mutex<Option<AdmittedStep<engine::PreparedStep>>>,
 }
@@ -287,7 +287,7 @@ impl PreparedStep {
 
 /// Accepted device velocities; waiting retains both staging admission and unpublished cache.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct Output {
     result: Mutex<Option<AdmittedStep<engine::Output>>>,
 }
@@ -325,7 +325,7 @@ impl Output {
 
 /// The first 50 text layers before final normalization, on the pipeline's same four chips.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, extends = Component, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct TextEncoder;
 
 #[gen_stub_pymethods]
@@ -388,7 +388,7 @@ fn prepare_text(
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct PreparedText {
     call: Mutex<Option<Admitted<engine::PreparedText>>>,
     tokens: usize,
@@ -409,7 +409,7 @@ impl PreparedText {
 
 /// Device encoder rows, before final normalization.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct Encoded {
     rows: Mutex<Option<Admitted<engine::Encoded>>>,
     tokens: usize,
@@ -443,7 +443,7 @@ impl Encoded {
 
 /// The original video decoder, tile order and stitching, with optional last-frame trimming.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, extends = Component, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct VideoDecoder;
 
 #[gen_stub_pymethods]
@@ -476,7 +476,7 @@ impl VideoDecoder {
 
 /// The original stereo audio decoder, returning channel-major FP32 waveform samples.
 #[gen_stub_pyclass]
-#[pyclass(frozen, extends = Component, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, extends = Component, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct AudioDecoder;
 
 #[gen_stub_pymethods]
@@ -500,7 +500,7 @@ impl AudioDecoder {
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct PreparedAudio {
     call: Mutex<Option<Admitted<engine::PreparedAudio>>>,
 }
@@ -519,7 +519,7 @@ impl PreparedAudio {
 
 /// Accepted device waveform; host conversion removes only the original per-channel padding.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct AudioOutput {
     waveform: Mutex<Option<Admitted<engine::AudioOutput>>>,
 }
@@ -546,7 +546,7 @@ impl AudioOutput {
 }
 
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct PreparedVideo {
     call: Mutex<Option<Admitted<engine::PreparedVideo>>>,
 }
@@ -565,7 +565,7 @@ impl PreparedVideo {
 
 /// Ongoing two-slot video decoding. Final frames require ordered CPU download and stitching.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.diffusion.minimax_h3")]
+#[pyclass(frozen, module = "engine.diffusion._h3")]
 pub(in crate::model::diffusion) struct VideoDecoding {
     stream: Mutex<Option<Admitted<engine::VideoDecoding>>>,
 }

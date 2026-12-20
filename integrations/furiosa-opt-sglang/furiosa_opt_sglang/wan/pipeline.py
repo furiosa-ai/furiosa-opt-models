@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from diffusers.utils.torch_utils import randn_tensor
@@ -15,7 +15,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.wan import WanSampling, wan_sampling
+from furiosa_opt_engine.diffusion import Model, WanProfile
 
 from .config import FuriosaWanPipelineConfig, validate_options
 
@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 class _InputStage(InputValidationStage):
     """Admit the compiled shape before SGLang processes seeds or media."""
 
-    def __init__(self, defaults: WanSampling) -> None:
+    def __init__(self, defaults: WanProfile) -> None:
         super().__init__()
         self.defaults = defaults
 
@@ -42,11 +42,11 @@ class _InputStage(InputValidationStage):
 class _GenerateStage(PipelineStage):
     """Adapt the validated SGLang prompt and generator to a complete engine request."""
 
-    def __init__(self, owner: engine.diffusion.wan.Pipeline, tokenizer: T5Tokenizer) -> None:
+    def __init__(self, owner: engine.diffusion.Pipeline, tokenizer: T5Tokenizer) -> None:
         super().__init__()
         self.owner = owner
         self.tokenizer = tokenizer
-        self.sampling = wan_sampling(owner.boundary_ratio)
+        self.sampling = cast(WanProfile, owner.profile)
 
     def forward(self, batch: Req, server_args: ServerArgs) -> OutputBatch:
         frames, steps, prompt, negative = validate_request(batch, self.sampling)
@@ -56,7 +56,7 @@ class _GenerateStage(PipelineStage):
         if not isinstance(generator, torch.Generator) or generator.device.type != "cpu":
             raise ValueError("Furiosa Wan requires one SGLang CPU generator")
         noise = randn_tensor(
-            (1, *self.owner.noise_shape(frames)),
+            (1, *self.sampling.noise_shape(frames)),
             generator=generator,
             device=torch.device("cpu"),
             dtype=torch.float32,
@@ -67,16 +67,17 @@ class _GenerateStage(PipelineStage):
                 progress.total = total
                 progress.update(completed - progress.n)
 
-            rgb = self.owner.generate(
+            import furiosa_opt_engine as engine
+
+            accepted = engine.diffusion.GenerationRequest.wan(
                 self._encode(prompt),
                 self._encode(negative),
                 noise[0].numpy(),
                 num_frames=frames,
                 num_inference_steps=steps,
-                checkpoint=checkpoint,
-            ).video
-        # SGLang's output path consumes BCTHW tensors in [0, 1].
-        video = torch.from_numpy(rgb).movedim(-1, 0).unsqueeze(0).add(1).div(2)
+            )
+            rgb = self.owner.generate(accepted, checkpoint=checkpoint).video
+        video = torch.from_numpy(rgb)
         video = server_args.pipeline_config.post_decoding(video, server_args)
         return OutputBatch(output=video, metrics=batch.metrics, usage=batch.usage)
 
@@ -110,13 +111,13 @@ class FuriosaWanPipeline(ComposedPipelineBase):
             raise ValueError("Furiosa Wan loads one complete engine pipeline")
         self._load_config()
         checkpoint = engine.Checkpoint(self.model_path)
-        profile = engine.diffusion.wan.Pipeline
+        profile = engine.diffusion.Pipeline
         profile.check(checkpoint)
         # Read the validated expert boundary before opening a device.
         boundary = json.loads((Path(self.model_path) / "model_index.json").read_bytes()).get(
             "boundary_ratio"
         )
-        defaults = wan_sampling(boundary)
+        defaults = cast(WanProfile, Model.wan(boundary).profile)
         if server_args.boundary_ratio not in (None, boundary):
             raise NotImplementedError(f"Furiosa Wan requires boundary_ratio={boundary}")
         if boundary is not None and not server_args.model_loaded.get("transformer_2", True):
@@ -129,20 +130,19 @@ class FuriosaWanPipeline(ComposedPipelineBase):
             local_files_only=True,
             truncation_side="right",
         )
-        device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
+        device = engine.Device(engine.Placement.visible(range(defaults.chips), range(8)))
         owner = profile.load(checkpoint, device)
         return {"pipeline": owner, "tokenizer": tokenizer}
 
     @override
     def create_pipeline_stages(self, server_args: ServerArgs) -> None:
         del server_args
-        self.add_stage(_InputStage(wan_sampling(self.modules["pipeline"].boundary_ratio)))
+        self.add_stage(_InputStage(self.modules["pipeline"].profile))
         self.add_stage(_GenerateStage(self.modules["pipeline"], self.modules["tokenizer"]))
 
 
-def validate_request(batch: Req, defaults: WanSampling) -> tuple[int, int, str, str]:
+def validate_request(batch: Req, defaults: WanProfile) -> tuple[int, int, str, str]:
     """Reject unsupported request controls before tokenizing or drawing noise."""
-    import furiosa_opt_engine as engine
 
     params = batch.sampling_params
     if type(params.num_outputs_per_prompt) is not int or params.num_outputs_per_prompt != 1:
@@ -168,12 +168,12 @@ def validate_request(batch: Req, defaults: WanSampling) -> tuple[int, int, str, 
     ):
         raise NotImplementedError("Furiosa Wan accepts text and a noise seed")
     frames = params.num_frames
-    if type(frames) is not int or frames not in engine.diffusion.wan.Pipeline.frames:
+    if type(frames) is not int or frames not in defaults.frames:
         raise ValueError("Furiosa Wan requires 9 or 81 frames")
-    if (params.width, params.height) != engine.diffusion.wan.Pipeline.output_size:
+    if (params.width, params.height) != defaults.output_size:
         raise ValueError("Furiosa Wan requires 832x480")
     steps = defaults.steps if params.num_inference_steps is None else params.num_inference_steps
-    if type(steps) is not int or not 1 <= steps <= engine.diffusion.wan.Pipeline.max_steps:
+    if type(steps) is not int or not 1 <= steps <= defaults.max_steps:
         raise ValueError("Furiosa Wan num_inference_steps must be between 1 and 128")
     if params.guidance_scale != defaults.guidance or params.guidance_rescale != 0.0:
         raise NotImplementedError(f"Furiosa Wan requires guidance_scale={defaults.guidance}")

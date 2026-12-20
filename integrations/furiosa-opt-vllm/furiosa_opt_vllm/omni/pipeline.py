@@ -8,7 +8,7 @@ from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from shutil import copyfile
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, cast, final
 
 from torch import nn
 from typing_extensions import override
@@ -31,10 +31,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         normalize_and_validate_options(od_config, None)
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
-    pipelines = {
-        "MiniMaxH3Pipeline": engine.diffusion.minimax_h3.Pipeline,
-        "WanPipeline": engine.diffusion.wan.Pipeline,
-    }
+    pipelines = {"MiniMaxH3Pipeline", "WanPipeline"}
     supported = od_config.model_class_name in pipelines
     # Check Omni's choice against the checkpoint before fetching shards or opening a device.
     index = path / "model_index.json"
@@ -54,8 +51,10 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         normalize_and_validate_options(od_config, boundary_ratio)
     wan = od_config.model_class_name == "WanPipeline"
     # Preserve the registry's refusal for other architectures before fetching weights.
-    profile = pipelines.get(od_config.model_class_name or "", engine.diffusion.minimax_h3.Pipeline)
-    check = profile.check
+    profile = (
+        engine.diffusion.Model.wan(boundary_ratio) if wan else engine.diffusion.Model.H3
+    ).profile
+    check = engine.diffusion.Pipeline.check
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
         check(checkpoint)
@@ -76,14 +75,18 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
             path / "tokenizer", local_files_only=True, truncation_side="right"
         )
         device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
-        pipeline = profile.load(checkpoint, device)
+        pipeline = engine.diffusion.Pipeline.load(checkpoint, device)
         od_config.max_num_seqs = pipeline.max_num_seqs
         return WanPipeline(pipeline, tokenizer)
 
-    served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
+    served = [
+        name
+        for name in cast(engine.diffusion.H3Profile, profile).names
+        if od_config.model_loaded.get(name, True)
+    ]
     registered = construct(od_config, path, served)
     device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
-    pipeline = profile.load(checkpoint, device)
+    pipeline = engine.diffusion.Pipeline.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
     from .h3 import H3Pipeline
 
@@ -103,7 +106,7 @@ def normalize_and_validate_options(
             raise NotImplementedError(
                 "H3 serves whole requests without step execution or streaming output"
             )
-        revision = engine.diffusion.minimax_h3.Pipeline.revision
+        revision = cast(engine.diffusion.H3Profile, engine.diffusion.Model.H3.profile).revision
         if od_config.revision not in (None, revision):
             raise NotImplementedError(f"H3 requires revision={revision}")
         od_config.revision = revision

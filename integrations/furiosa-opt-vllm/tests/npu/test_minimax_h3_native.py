@@ -31,7 +31,7 @@ from integrations.h3 import JIT_SCRIPT_DEPRECATION
 from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
-from furiosa_opt_engine.diffusion.minimax_h3 import prepare_transformer
+from furiosa_opt_engine.diffusion._h3 import prepare_transformer
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -81,10 +81,10 @@ class H3Reference:
 @dataclass(repr=False)
 class Loaded:
     model: H3Pipeline
-    transformer: engine.diffusion.minimax_h3.Transformer
-    text: engine.diffusion.minimax_h3.TextEncoder
-    video: engine.diffusion.minimax_h3.VideoDecoder
-    audio: engine.diffusion.minimax_h3.AudioDecoder
+    transformer: engine.diffusion._h3.Transformer
+    text: engine.diffusion._h3.TextEncoder
+    video: engine.diffusion._h3.VideoDecoder
+    audio: engine.diffusion._h3.AudioDecoder
     legacy: MiniMaxH3Pipeline | None = None
 
 
@@ -256,7 +256,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     model = runner.pipeline
     if not isinstance(model, H3Pipeline):
         pytest.fail("Runner did not load the Rust H3 generation adapter", pytrace=False)
-    owner = model.owner
+    owner = model.owner._h3()
     loaded = Loaded(model, owner.transformer, owner.text_encoder, owner.video_vae, owner.audio_vae)
     device = loaded.transformer.device
     for component in (loaded.text, loaded.video, loaded.audio):

@@ -3,12 +3,11 @@
 mod denoiser;
 mod experts;
 mod load;
-mod pipeline;
-mod runtime;
 mod sampling;
+mod state;
 mod text;
 mod video;
 
-pub use pipeline::Pipeline;
-pub(super) use runtime::Request;
-pub use runtime::{Frames, GenerationInput, GenerationOutput};
+pub(crate) use state::Pipeline;
+pub(super) use state::Request;
+pub use state::{Frames, GenerationOutput};

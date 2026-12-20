@@ -81,10 +81,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 text = text.replace("from engine import ", &format!("from {package} import "));
                 text = text.replace("engine.diffusion", &format!("{package}.diffusion"));
                 let relative = submodule.replace('.', "/");
-                if matches!(
-                    submodule,
-                    "diffusion" | "diffusion.minimax_h3" | "diffusion.wan"
-                ) {
+                if matches!(submodule, "diffusion" | "diffusion._h3") {
                     format!("{relative}/__init__.pyi")
                 } else {
                     format!("{relative}.pyi")
@@ -110,51 +107,22 @@ fn main() -> pyo3_stub_gen::Result<()> {
         fs::write(&path, text)?;
         paths.push(path);
     }
-    // Model class declarations come from PyO3 inventory once. Python-only helpers use the
-    // small adjacent helper stub, rather than repeating the native classes as aliases.
-    for (relative, helpers, exports) in [
-        (
-            "diffusion/__init__.pyi",
-            "\nfrom .contracts import Pipeline as Pipeline\n",
-            &["Pipeline"][..],
-        ),
-        (
-            "diffusion/minimax_h3/__init__.pyi",
-            concat!(
-                "\nfrom .host import host_to_tensor as host_to_tensor\n",
-                "from .inputs import prepare_transformer as prepare_transformer\n",
-                "from .inputs import transformer_inputs as transformer_inputs\n",
-                "from .. import GenerationOutput as GenerationOutput\n",
-            ),
-            &[
-                "GenerationOutput",
-                "host_to_tensor",
-                "prepare_transformer",
-                "transformer_inputs",
-            ][..],
-        ),
-        (
-            "diffusion/wan/__init__.pyi",
-            concat!(
-                "\nfrom .sampling import WanSampling as WanSampling, wan_sampling as wan_sampling\n",
-                "from .. import GenerationOutput as GenerationOutput\n",
-            ),
-            &["GenerationOutput", "WanSampling", "wan_sampling"][..],
-        ),
-    ] {
-        let path = directory.join(relative);
-        let mut text = fs::read_to_string(&path)?;
-        text = patch(text, "\n__all__ = [", &format!("{helpers}\n__all__ = ["));
-        let end = text
-            .find("\n]\n")
-            .ok_or_else(|| io::Error::other("missing stub exports"))?;
-        let added: String = exports
-            .iter()
-            .map(|name| format!("\n    \"{name}\","))
-            .collect();
-        text.insert_str(end, &added);
-        fs::write(&path, text)?;
-    }
+    // Public classes are generated once by the shared binding. The private adapter seam
+    // adds only its Python conditioning helpers.
+    let path = directory.join("diffusion/_h3/__init__.pyi");
+    let text = fs::read_to_string(&path)?;
+    let helpers = concat!(
+        "\nfrom .host import host_to_tensor as host_to_tensor\n",
+        "from .inputs import prepare_transformer as prepare_transformer\n",
+        "from .inputs import transformer_inputs as transformer_inputs\n",
+        "from .. import GenerationOutput as GenerationOutput\n",
+    );
+    let mut text = patch(text, "\n__all__ = [", &format!("{helpers}\n__all__ = ["));
+    let end = text
+        .find("\n]\n")
+        .ok_or_else(|| io::Error::other("missing private adapter exports"))?;
+    text.insert_str(end, "\n    \"GenerationOutput\",\n    \"host_to_tensor\",\n    \"prepare_transformer\",\n    \"transformer_inputs\",");
+    fs::write(&path, text)?;
     for entry in fs::read_dir(&directory)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "pyi") && !paths.contains(&path) {

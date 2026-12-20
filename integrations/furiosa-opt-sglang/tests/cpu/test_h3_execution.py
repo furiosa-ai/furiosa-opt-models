@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from integrations.diffusion import capture_requests
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
     constants,
     packed_tokens,
@@ -13,6 +14,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 
 from furiosa_opt_sglang.minimax_h3.pipeline import seeded_noise
+
+
+@pytest.fixture(autouse=True)
+def _typed_request_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    capture_requests(monkeypatch)
 
 
 @pytest.mark.parametrize("seed", [0, 424242424251])
@@ -55,13 +61,13 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         )
     )
     owner = SimpleNamespace(
-        rates=(24, 32000),
-        noise_shapes=((1, 24, 2, 2, 2), (2, 3, 32)),
+        profile=SimpleNamespace(rates=(24, 32000), noise_shapes=((1, 24, 2, 2, 2), (2, 3, 32))),
         generate=generate,
     )
     # No tokenizer is available: the supplied native embedding must be retained.
     stage = object.__new__(_GenerationStage)
     stage.owner = owner
+    stage.profile = owner.profile
     stage.tokenizer = object()
     stage.progress_bar = MagicMock()
     batch = SimpleNamespace(
@@ -84,8 +90,10 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         return_value=plan,
     ):
         stage.forward(batch, server)
-    assert "tokens" not in generate.call_args.kwargs
-    assert generate.call_args.kwargs["token_tags"] == [1, 1, 1]
-    prompt = generate.call_args.kwargs["encoded_prompt"]
+    accepted = generate.call_args.args[0]
+    assert accepted.kind == "h3"
+    assert "tokens" not in accepted.kwargs
+    assert accepted.kwargs["token_tags"] == [1, 1, 1]
+    prompt = accepted.kwargs["encoded_prompt"]
     assert prompt.dtype == "bfloat16" and prompt.shape == [3, 5120]
     assert np.array_equal(prompt.numpy(), hidden.float().numpy())

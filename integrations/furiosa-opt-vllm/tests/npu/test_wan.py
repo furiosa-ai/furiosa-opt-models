@@ -45,7 +45,7 @@ def test_wan_omni_reuses_worker_across_video_lengths(
     import furiosa_opt_engine as engine
 
     with ExitStack() as stack:
-        count = engine.diffusion.wan.Pipeline.chips
+        count = engine.diffusion.Model.WAN21.profile.chips
         if "FURIOSA_VISIBLE_CHIPS" in os.environ:
             try:
                 selected = [int(chip) for chip in os.environ["FURIOSA_VISIBLE_CHIPS"].split(",")]

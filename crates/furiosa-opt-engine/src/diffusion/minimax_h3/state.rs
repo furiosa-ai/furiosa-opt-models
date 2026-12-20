@@ -1,4 +1,5 @@
-//! Framework component calls sharing one H3 pipeline, prompt memo and pinned media staging.
+//! Private H3 computation state, prompt memo and media staging.
+//! diffusion::runtime owns frontend device admission and generation control.
 //!
 //! Native request generation owns schedules and solver steps. Legacy component calls delegate
 //! encoding, denoising and decoding to the same core. Component views must retain

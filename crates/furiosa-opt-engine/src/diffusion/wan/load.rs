@@ -1,6 +1,6 @@
 //! Register the Wan text-to-video family on the caller's placement.
 
-use super::{Pipeline, experts, runtime::Model};
+use super::{Pipeline, experts};
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use furiosa_opt_models::load::{Checkpoint, Context, LoadError};
 use furiosa_opt_models::models::diffusion::wan::{Chips, Inputs};
@@ -73,7 +73,7 @@ fn unsupported(name: &str, reason: &str) -> LoadError {
     }
 }
 
-impl Model {
+impl Pipeline {
     /// Check the four-chip placement before reading the component documents or weights.
     pub fn load(source: &Checkpoint, device: &mut Device) -> Result<Self, LoadError> {
         Pipeline::check_entry(source)?;

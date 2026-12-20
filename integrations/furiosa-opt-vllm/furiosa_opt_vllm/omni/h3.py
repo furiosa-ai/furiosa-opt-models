@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, final
+from typing import TYPE_CHECKING, Any, cast, final
 
 import torch
 from torch import nn
@@ -36,12 +36,13 @@ class H3Pipeline(nn.Module):
 
     def __init__(
         self,
-        owner: engine.diffusion.minimax_h3.Pipeline,
+        owner: engine.diffusion.Pipeline,
         native: nn.Module,
         config: OmniDiffusionConfig,
     ) -> None:
         super().__init__()
         self.owner = owner
+        self.profile = cast("engine.diffusion.H3Profile", owner.profile)
         object.__setattr__(self, "native", native)
         self.od_config = config
 
@@ -127,11 +128,11 @@ class H3Pipeline(nn.Module):
                     "MiniMax H3 fixed T2VA does not accept source media or editing inputs"
                 )
         shape = (media.height, media.width, media.num_frames)
-        _, _, frames_count, height, width = self.owner.output_shape
-        fps, sample_rate = self.owner.rates
+        _, _, frames_count, height, width = self.profile.output_shape
+        fps, sample_rate = self.profile.rates
         if shape != (height, width, frames_count) or (media.latent_t, media.audio_t) != (
-            self.owner.noise_shapes[0][2],
-            self.owner.noise_shapes[1][1],
+            self.profile.noise_shapes[0][2],
+            self.profile.noise_shapes[1][1],
         ):
             raise OmniClientError("MiniMax H3 requires 1344x768 and 124 frames")
         continuation = resolve_continuation(extra, task=task, step_execution=False)
@@ -176,7 +177,7 @@ class H3Pipeline(nn.Module):
             )
             text_input = {"tokens": ids.tolist()}
         seed = int(params.seed if params.seed is not None else 42)
-        video_noise, audio_noise = seeded_noise(self.owner.noise_shapes, seed)
+        video_noise, audio_noise = seeded_noise(self.profile.noise_shapes, seed)
         refine = parse_minimax_h3_latent_refine_request(
             extra.get("latent_refine", additional.get("latent_refine"))
         )
@@ -197,21 +198,21 @@ class H3Pipeline(nn.Module):
         def checkpoint(_completed: int, _total: int) -> None:
             check_request_cancellation()
 
-        output = self.owner.generate(
+        accepted = engine.diffusion.GenerationRequest.h3(
             engine.HostTensor.from_dlpack(video_noise),
             engine.HostTensor.from_dlpack(audio_noise),
             num_inference_steps=params.num_inference_steps
             if params.num_inference_steps is not None
-            else self.owner.default_steps,
+            else self.profile.steps,
             video_shift=extra.get("flow_shift"),
             audio_shift=extra.get("audio_flow_shift"),
             solver=extra.get("sampler", "euler"),
-            checkpoint=checkpoint,
             refine=refine.strength if refine is not None else None,
             retain_trajectory=params.return_trajectory_latents,
             **cache,
             **text_input,
         )
+        output = self.owner.generate(accepted, checkpoint=checkpoint)
         video = torch.from_numpy(output.video)
         if output.audio is None:
             raise OmniClientError("MiniMax H3 engine result did not include audio")

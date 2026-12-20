@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sglang.multimodal_gen.configs.sample.wan import (
     Wan2_2_T2V_A14B_SamplingParam,
@@ -13,17 +13,17 @@ from sglang.multimodal_gen.configs.sample.wan import (
 )
 from sglang.multimodal_gen.registry import register_pipeline
 
-from furiosa_opt_engine.diffusion.wan import Pipeline, wan_sampling
+from furiosa_opt_engine.diffusion import Model, WanProfile
 
 from .config import FuriosaWanPipelineConfig
 from .pipeline import FuriosaWanPipeline
 
 __all__ = ["FuriosaWanPipeline", "FuriosaWanPipelineConfig", "register"]
 
-_SIZE = Pipeline.output_size
-_FRAMES = Pipeline.frames
-_WAN21 = wan_sampling(None)
-_WAN22 = wan_sampling(0.875)
+_WAN21 = cast(WanProfile, Model.WAN21.profile)
+_WAN22 = cast(WanProfile, Model.WAN22.profile)
+_SIZE = _WAN21.output_size
+_FRAMES = _WAN21.frames
 
 
 class _Warmup:

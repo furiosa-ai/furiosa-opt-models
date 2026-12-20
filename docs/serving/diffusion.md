@@ -126,11 +126,11 @@ Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower
 
 ### Sampling and execution
 
-The engine owns the complete H3 request. vLLM refuses `step_execution=True` and `streaming_output=True` at startup; use its whole-request API. Euler is available through both native adapters; vLLM also exposes its native `res_multistep` sampler and same-canvas `latent_refine` option. SGLang retains its native minimum-step admission and Euler-only interface. These native option differences are separate from checkpoint/profile selection.
+The common `diffusion.Pipeline` selects H3 from the checkpoint and executes a tagged H3 request. vLLM refuses `step_execution=True` and `streaming_output=True` at startup; use its whole-request API. Euler is available through both native adapters; vLLM also exposes its native `res_multistep` sampler and same-canvas `latent_refine` option. SGLang retains its native minimum-step admission and Euler-only interface. These native option differences are separate from checkpoint/profile selection.
 
 The existing native vLLM `additional_information.encoder_output` handoff remains supported. The engine accepts its BF16 hidden states and matching text-role token tags (all 1) as one typed conditioning value, without requiring or re-tokenizing a prompt. Upstream tag 0 selects video modulation, which the compiled text stream does not implement; it is rejected before device submission instead of silently executing as text. Source media and latent-editing inputs remain outside the fixed T2VA profile and are explicitly refused.
 
-Both adapters preserve the native H3 noise recipe: two CPU generators are independently reset to the same seed, one for raw video and one for channel-major audio. Latent statistics, solver history and decoded pixel normalization stay in Rust.
+Both adapters map their native options into `GenerationRequest.h3` and preserve the native H3 noise recipe: two CPU generators are independently reset to the same seed, one for raw video and one for channel-major audio. Latent statistics, solver history and decoded pixel normalization stay in Rust.
 
 vLLM uses strict sigma-grid admission; SGLang uses unique-consecutive sigmas. Their default grids agree. For an extreme shift such as `1e12`, SGLang may execute fewer steps after collapsing FP32 duplicates, while vLLM rejects the grid. The framework boundary is described in [Integrating frameworks](../engine/frameworks.md#diffusion-pipeline-ownership).
 
