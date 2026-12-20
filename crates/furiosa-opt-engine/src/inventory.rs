@@ -19,3 +19,23 @@ pub(crate) fn revision(tag: &str) -> Option<&'static str> {
         .find(|entry| entry["id"].as_str() == Some(tag))
         .and_then(|entry| entry["revision"].as_str())
 }
+
+#[cfg(test)]
+mod tests {
+    /// Both inventory sections resolve their pinned revisions; unknown tags remain absent.
+    #[test]
+    fn resolves_model_fixture_and_unknown_tags() {
+        let inventory: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/models/inventory.json"
+        )))
+        .unwrap();
+        for section in ["models", "fixtures"] {
+            let entry = &inventory[section][0];
+            let tag = entry["id"].as_str().unwrap();
+            let revision = entry["revision"].as_str().unwrap();
+            assert_eq!(super::revision(tag), Some(revision));
+        }
+        assert_eq!(super::revision("unknown/model"), None);
+    }
+}
