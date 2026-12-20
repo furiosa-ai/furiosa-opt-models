@@ -35,6 +35,7 @@ def test_t2va_generation(local_checkpoint: Path, tmp_path: Path) -> None:
         output_type="np",
         extra_args={
             "task": request["task"],
+            "target": request["target"],
             "flow_shift": request["flow_shift"],
             "audio_flow_shift": request["audio_flow_shift"],
             "preencode_mp4": True,
