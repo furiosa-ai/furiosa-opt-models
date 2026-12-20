@@ -47,13 +47,6 @@ impl Input {
                 .map_err(|_| invalid())?,
         })
     }
-
-    /// The returned channel-first shape with the checked tail-frame count.
-    pub(super) fn output_shape(&self) -> [usize; 5] {
-        let mut shape = video::tiling::OUTPUT_SHAPE;
-        shape[2] = self.frames.get();
-        shape
-    }
 }
 
 type DecoderState = ((((), ()), [video::LayerState; video::DEPTH]), ((), ()));
@@ -247,16 +240,6 @@ pub(super) struct Decoding {
 }
 
 impl Decoding {
-    /// Wait for the currently submitted group without advancing or consuming the stream.
-    pub(super) async fn wait(&self) -> io::Result<()> {
-        self.previous
-            .as_ref()
-            .expect("submitted group")
-            .1
-            .wait()
-            .await
-    }
-
     pub(super) async fn to_host(mut self, decoder: &Decoder) -> io::Result<Vec<f32>> {
         for index in 1..video::tiling::GROUPS {
             let group = video::tiling::GroupIndex::try_from(index)?;
@@ -322,8 +305,8 @@ mod tests {
         for frames in [None, Some(1), Some(124)] {
             let input = Input::new(&shape, values.clone(), frames, false).unwrap();
             assert_eq!(
-                input.output_shape(),
-                [1, 3, frames.unwrap_or(124), 768, 1344]
+                input.frames.get(),
+                frames.unwrap_or(video::tiling::OUTPUT_SHAPE[2])
             );
         }
         for (shape, values, frames, process_image) in [

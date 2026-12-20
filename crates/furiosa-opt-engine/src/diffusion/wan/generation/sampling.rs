@@ -65,14 +65,6 @@ async fn project(
 }
 
 impl<const F: usize> Request<F> {
-    /// Raw diffusion timestep that the next call to step will consume.
-    pub fn timestep(&self) -> Option<i64> {
-        self.steps
-            .as_slice()
-            .first()
-            .map(|(step, _)| step.timestep())
-    }
-
     /// Run both guidance branches, BF16 guidance and one FP32 UniPC update.
     /// Advance the schedule and history only after the last launch succeeds.
     pub async fn step(&mut self, device: &mut Device) -> io::Result<()> {

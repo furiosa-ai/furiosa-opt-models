@@ -201,10 +201,6 @@ pub(crate) struct Output {
 }
 
 impl Output {
-    pub(crate) async fn wait(&self) -> io::Result<()> {
-        self.flight.wait().await
-    }
-
     pub(crate) async fn finish(self) -> io::Result<Vec<HbmBuffer>> {
         let Self {
             flight,

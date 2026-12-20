@@ -112,10 +112,6 @@ pub(super) struct Prepared(Workspace);
 pub(super) struct Output(Flight<Workspace>);
 
 impl Output {
-    pub(super) async fn wait(&self) -> io::Result<()> {
-        self.0.wait().await
-    }
-
     pub(super) async fn to_host(self, device: &SharedDevice) -> io::Result<Vec<f32>> {
         let [waveform]: [HbmBuffer; 1] =
             self.0.finish().await?.try_into().map_err(|_| {

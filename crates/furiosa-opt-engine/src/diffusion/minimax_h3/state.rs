@@ -343,24 +343,17 @@ impl Output {
             Latent::SIZE,
             &call.audio_mask,
         )?;
-        let output = HostOutput {
-            video,
-            video_shape: [call.layout.selected_video().len(), Patch::SIZE],
-            audio,
-            audio_shape: [call.layout.rows(Modality::Audio).len(), Latent::SIZE],
-        };
+        let output = HostOutput { video, audio };
         drop(call.request);
         call.state.memo.as_mut().expect("completed memo").cache = next_cache;
         Ok((output, call.state))
     }
 }
 
-/// Completed FP32 velocities in exactly the framework's selected order and shapes.
+/// Completed FP32 velocities in exactly the model request's selected order.
 pub struct HostOutput {
     pub video: Vec<f32>,
-    pub video_shape: [usize; 2],
     pub audio: Vec<f32>,
-    pub audio_shape: [usize; 2],
 }
 
 // One compiled profile; runtime valid counts and geometry still belong to the generic core.

@@ -19,7 +19,7 @@ mod weights;
 
 pub(super) use generation::canonical;
 pub use generation::{
-    External, ExternalInput, GenerationInput, GenerationOutput, GenerationRequest, Latents,
-    Prediction, Sampling, SchedulePolicy, Solver, StepInput, TeaCache, TextInput,
+    External, ExternalInput, GenerationInput, GenerationRequest, Latents, Prediction, Sampling,
+    SchedulePolicy, Solver, StepInput, TeaCache, TextInput,
 };
 pub use state::{Prepared, State};
