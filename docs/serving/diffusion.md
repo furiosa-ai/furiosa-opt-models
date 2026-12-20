@@ -257,7 +257,7 @@ A focused vLLM NPU module supplies recorded GPU conditioning through the shared 
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
+  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_reference.py
 ```
 
 `test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It submits precomputed text conditioning through the native request adapter. Shared Rust lifecycle tests cover cancellation and lease recovery; a CPU adapter contract test checks the H3 TeaCache option mapping. The raw-reference case requires private capture assets.

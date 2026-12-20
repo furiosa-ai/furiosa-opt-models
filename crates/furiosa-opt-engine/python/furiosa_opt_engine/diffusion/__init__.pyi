@@ -156,12 +156,12 @@ class Model(enum.Enum):
 
 @typing.final
 class H3StepInput:
-    def __init__(
-        self,
+    def __new__(
+        cls,
         video_rows: engine.HostTensor,
         audio_rows: engine.HostTensor,
         times: tuple[float, float],
-    ) -> None: ...
+    ) -> H3StepInput: ...
 
 @typing.final
 class H3Prediction:
@@ -172,7 +172,7 @@ class H3Prediction:
 
 @typing.final
 class H3Latents:
-    def __init__(self, video_rows: engine.HostTensor, audio_rows: engine.HostTensor) -> None: ...
+    def __new__(cls, video_rows: engine.HostTensor, audio_rows: engine.HostTensor) -> H3Latents: ...
     @property
     def video_rows(self) -> typing.Any: ...
     @property
