@@ -26,7 +26,7 @@ mod weights;
 
 pub use generation::{
     GenerationInput, GenerationOutput, GenerationRequest, Sampling, SchedulePolicy, Solver,
-    TeaCache,
+    TeaCache, TextInput,
 };
 pub use metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
 pub use runtime::{

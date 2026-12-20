@@ -49,9 +49,9 @@ impl Control for Callback {
 
 pub(super) fn generate(
     slf: PyRef<'_, Self>,
-    tokens: Vec<i32>,
     video_noise: &HostTensor,
     audio_noise: &HostTensor,
+    tokens: Option<Vec<i32>>,
     num_inference_steps: usize,
     video_shift: Option<f64>,
     audio_shift: Option<f64>,
@@ -63,7 +63,15 @@ pub(super) fn generate(
     refine: Option<f64>,
     retain_trajectory: bool,
     cache_enabled: bool,
+    encoded_prompt: Option<&HostTensor>,
+    token_tags: Option<Vec<i64>>,
 ) -> Result<GenerationOutput, Error> {
+    validate_text_choice(
+        tokens.is_some(),
+        encoded_prompt.is_some(),
+        token_tags.is_some(),
+    )
+    .map_err(|error| PyValueError::new_err(error.to_string()))?;
     if tensor_shape::<5>(video_noise, Dtype::F32, "video_noise")?
         != engine::Pipeline::VIDEO_NOISE_SHAPE
         || tensor_shape::<3>(audio_noise, Dtype::F32, "audio_noise")?
@@ -95,8 +103,24 @@ pub(super) fn generate(
     } else {
         None
     };
+    let text = if let Some(prompt) = encoded_prompt {
+        let shape = tensor_shape::<2>(prompt, Dtype::BF16, "encoded_prompt")?;
+        let hidden_states = prompt
+            .buffer
+            .chunks_exact(2)
+            .map(|bytes| half::bf16::from_bits(u16::from_le_bytes(bytes.try_into().unwrap())))
+            .collect();
+        engine::TextInput::Encoded {
+            hidden_states,
+            shape,
+            token_tags: token_tags
+                .ok_or_else(|| PyValueError::new_err("encoded_prompt requires token_tags"))?,
+        }
+    } else {
+        engine::TextInput::Tokens(tokens.unwrap())
+    };
     let input = engine::GenerationInput {
-        tokens,
+        text,
         video_noise: floats(video_noise)?,
         audio_noise: floats(audio_noise)?,
         sampling: engine::Sampling {
@@ -147,4 +171,45 @@ pub(super) fn generate(
         trajectory_latents,
         trajectory_timesteps,
     })
+}
+
+fn validate_text_choice(tokens: bool, encoded_prompt: bool, token_tags: bool) -> io::Result<()> {
+    if tokens == encoded_prompt {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "provide exactly one of tokens or encoded_prompt with token_tags",
+        ));
+    }
+    if encoded_prompt != token_tags {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "encoded_prompt and token_tags are required together",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_text_choice;
+
+    #[test]
+    fn text_inputs_are_exclusive_and_encoded_tags_are_required() {
+        for (tokens, encoded, tags) in [(true, false, false), (false, true, true)] {
+            assert!(validate_text_choice(tokens, encoded, tags).is_ok());
+        }
+        for (tokens, encoded, tags) in [
+            (false, false, false),
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                validate_text_choice(tokens, encoded, tags)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
 }

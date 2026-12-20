@@ -35,3 +35,55 @@ def test_independent_native_modality_noise_is_preserved(seed: int) -> None:
     packed = packed_tokens.minimax_h3_patchify_video_latent(video, patch_size=(1, 2, 2))
     assert torch.equal(packed, previous["initial_video_rows"])
     assert torch.equal(audio.reshape(-1, 32), previous["initial_audio_rows"])
+
+
+def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() -> None:
+    from unittest.mock import MagicMock, Mock, patch
+
+    import numpy as np
+
+    from furiosa_opt_sglang.minimax_h3.pipeline import _GenerationStage
+
+    hidden = torch.arange(3 * 5120, dtype=torch.float32).reshape(3, 5120).to(torch.bfloat16)
+    tags = torch.tensor([1, 0, 1], dtype=torch.int64)
+    generate = Mock(
+        return_value=SimpleNamespace(
+            video=np.zeros((1, 3, 2, 2, 2), dtype=np.float32),
+            audio=np.zeros((1, 2, 8), dtype=np.float32),
+            trajectory_latents=None,
+            trajectory_timesteps=None,
+        )
+    )
+    owner = SimpleNamespace(
+        rates=(24, 32000),
+        noise_shapes=((1, 24, 2, 2, 2), (2, 3, 32)),
+        generate=generate,
+    )
+    # No tokenizer is available: the supplied native embedding must be retained.
+    stage = _GenerationStage(owner, object())
+    stage.progress_bar = MagicMock()
+    batch = SimpleNamespace(
+        extra={
+            constants.MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY: {
+                "positive": {"hidden_states": hidden, "text_token_tags": tags}
+            }
+        },
+        seed=17,
+        num_inference_steps=50,
+        return_trajectory_latents=False,
+        metrics=None,
+    )
+    plan = SimpleNamespace(seed=17, flow_shift=12.0, audio_flow_shift=3.0)
+    server = SimpleNamespace(
+        pipeline_config=SimpleNamespace(post_decoding=lambda video, _args: video)
+    )
+    with patch(
+        "furiosa_opt_sglang.minimax_h3.pipeline.resolved_plan.minimax_h3_plan_from_batch",
+        return_value=plan,
+    ):
+        stage.forward(batch, server)
+    assert "tokens" not in generate.call_args.kwargs
+    assert generate.call_args.kwargs["token_tags"] == [1, 0, 1]
+    prompt = generate.call_args.kwargs["encoded_prompt"]
+    assert prompt.dtype == "bfloat16" and prompt.shape == [3, 5120]
+    assert np.array_equal(prompt.numpy(), hidden.float().numpy())

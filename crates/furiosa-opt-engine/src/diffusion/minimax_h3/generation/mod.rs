@@ -15,9 +15,42 @@ use sampling::Schedule;
 pub use sampling::{Sampling, SchedulePolicy, Solver, TeaCache};
 mod sampling;
 
-/// Native formatted tokens and independently seeded FP32 video/audio noise.
+/// Text conditioning accepted by the fixed profile, with the same 0/1 tag contract.
+pub enum TextInput {
+    Tokens(Vec<i32>),
+    Encoded {
+        hidden_states: Vec<bf16>,
+        shape: [usize; 2],
+        token_tags: Vec<i64>,
+    },
+}
+
+impl TextInput {
+    fn count(&self) -> io::Result<usize> {
+        match self {
+            Self::Tokens(tokens) => Ok(tokens.len()),
+            Self::Encoded {
+                hidden_states,
+                shape,
+                token_tags,
+            } => {
+                if *shape != [token_tags.len(), Condition::SIZE]
+                    || token_tags.len().checked_mul(Condition::SIZE) != Some(hidden_states.len())
+                    || token_tags.iter().any(|&tag| !matches!(tag, 0 | 1))
+                {
+                    return Err(invalid(
+                        "H3 encoded text requires BF16 [tokens,5120] rows with matching 0/1 token tags",
+                    ));
+                }
+                Ok(token_tags.len())
+            }
+        }
+    }
+}
+
+/// Native formatted or precomputed text and independently seeded FP32 video/audio noise.
 pub struct GenerationInput {
-    pub tokens: Vec<i32>,
+    pub text: TextInput,
     /// Channel-first noise with the compiled video latent shape.
     pub video_noise: Vec<f32>,
     /// Channel-major audio token noise, [2,207,32].
@@ -42,7 +75,7 @@ pub struct GenerationRequest {
     owner: Arc<Pipeline>,
     state: Option<runtime::StateLease>,
     prompt: Vec<bf16>,
-    tokens: usize,
+    text_tags: Vec<i64>,
     positions: Vec<[f64; 3]>,
     video: Vec<f32>,
     audio: Vec<f32>,
@@ -83,13 +116,14 @@ impl Pipeline {
         control: &mut C,
     ) -> io::Result<GenerationRequest> {
         let GenerationInput {
-            tokens,
+            text,
             video_noise,
             audio_noise,
             sampling,
         } = input;
-        if tokens.is_empty()
-            || tokens.len() > Self::MAX_TEXT_TOKENS
+        let count = text.count()?;
+        if count == 0
+            || count > Self::MAX_TEXT_TOKENS
             || video_noise.len() != LATENT_SHAPE.into_iter().product::<usize>()
             || audio_noise.len() != AUDIO_TOKENS * Latent::SIZE
         {
@@ -138,16 +172,25 @@ impl Pipeline {
         })?;
         let mut state = self.state().await?;
         state.reset_generation();
-        let (prepared, lease) = self.core.prepare_text(&tokens).await?;
-        let encoded = self.core.encode(prepared).await?;
-        let prompt = self.core.download_encoded(encoded.finish().await?)?;
-        drop(lease);
-        let count = tokens.len();
+        let (prompt, text_tags) = match text {
+            TextInput::Tokens(tokens) => {
+                let (prepared, lease) = self.core.prepare_text(&tokens).await?;
+                let encoded = self.core.encode(prepared).await?;
+                let prompt = self.core.download_encoded(encoded.finish().await?)?;
+                drop(lease);
+                (prompt, vec![1; count])
+            }
+            TextInput::Encoded {
+                hidden_states,
+                token_tags,
+                ..
+            } => (hidden_states, token_tags),
+        };
         Ok(GenerationRequest {
             owner: Arc::clone(self),
             state: Some(runtime::StateLease::generation(state)),
             prompt,
-            tokens: count,
+            text_tags,
             positions: positions(count),
             video_noise: video.clone(),
             audio_noise: audio_noise.clone(),
@@ -218,7 +261,7 @@ impl RequestLifecycle for GenerationRequest {
                 self.accumulated = 0.0;
             }
         }
-        let audio_start = self.tokens;
+        let audio_start = self.text_tags.len();
         let video_start = audio_start + AUDIO_TOKENS;
         let sequence = video_start + VIDEO_TOKENS;
         let mut video = vec![0.0; sequence * Patch::SIZE];
@@ -233,7 +276,7 @@ impl RequestLifecycle for GenerationRequest {
             bounds: vec![0, sequence, sequence],
             sequence,
             prompt: self.prompt.clone(),
-            prompt_shape: [self.tokens, Condition::SIZE],
+            prompt_shape: [self.text_tags.len(), Condition::SIZE],
             positions: self.positions.clone(),
             times: [
                 self.video_schedule.timestep(),
@@ -457,6 +500,28 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoded_text_keeps_one_validated_hidden_row_and_tag_per_token() {
+        let input = TextInput::Encoded {
+            hidden_states: vec![bf16::ONE; 2 * Condition::SIZE],
+            shape: [2, Condition::SIZE],
+            token_tags: vec![1, 0],
+        };
+        assert_eq!(input.count().unwrap(), 2);
+        for (shape, tags) in [
+            ([2, Condition::SIZE], vec![1]),
+            ([2, Condition::SIZE], vec![1, 2]),
+            ([2, 1], vec![1, 0]),
+        ] {
+            let input = TextInput::Encoded {
+                hidden_states: vec![bf16::ONE; 2 * Condition::SIZE],
+                shape,
+                token_tags: tags,
+            };
+            assert!(input.count().is_err());
+        }
+    }
 
     #[test]
     fn refinement_restarts_both_modalities_at_their_own_sigmas() {

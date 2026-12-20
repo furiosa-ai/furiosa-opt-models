@@ -300,12 +300,12 @@ impl Pipeline {
     }
 
     /// Execute the native model request; Python only converts its inputs and completed arrays.
-    #[pyo3(signature = (tokens, video_noise, audio_noise, *, num_inference_steps=50, video_shift=None, audio_shift=None, solver="euler", schedule_policy="strict", cache_threshold=None, cache_coefficients=None, checkpoint=None, refine=None, retain_trajectory=false, cache_enabled=false))]
+    #[pyo3(signature = (video_noise, audio_noise, *, tokens=None, num_inference_steps=50, video_shift=None, audio_shift=None, solver="euler", schedule_policy="strict", cache_threshold=None, cache_coefficients=None, checkpoint=None, refine=None, retain_trajectory=false, cache_enabled=false, encoded_prompt=None, token_tags=None))]
     fn generate(
         slf: PyRef<'_, Self>,
-        tokens: Vec<i32>,
         video_noise: &HostTensor,
         audio_noise: &HostTensor,
+        tokens: Option<Vec<i32>>,
         num_inference_steps: usize,
         video_shift: Option<f64>,
         audio_shift: Option<f64>,
@@ -317,12 +317,14 @@ impl Pipeline {
         refine: Option<f64>,
         retain_trajectory: bool,
         cache_enabled: bool,
+        encoded_prompt: Option<&HostTensor>,
+        token_tags: Option<Vec<i64>>,
     ) -> Result<GenerationOutput, Error> {
         generation::generate(
             slf,
-            tokens,
             video_noise,
             audio_noise,
+            tokens,
             num_inference_steps,
             video_shift,
             audio_shift,
@@ -334,6 +336,8 @@ impl Pipeline {
             refine,
             retain_trajectory,
             cache_enabled,
+            encoded_prompt,
+            token_tags,
         )
     }
 

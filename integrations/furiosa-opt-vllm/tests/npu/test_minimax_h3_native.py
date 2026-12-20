@@ -2,7 +2,8 @@
 
 Run this module with --checkpoint PATH (local FL2VA directory or repository root),
 --references (the parent of the private reference tag directory, defaulting to the XDG cache), and
-four leased RNGD chips. This suite uses vLLM to construct captured conditioning for the bindings.
+four leased RNGD chips. The raw reference uses the migrated whole-request generation adapter.
+Component callback cases use vLLM to construct operands for the retained native component interface.
 All inputs are local and comparisons stay in memory.
 """
 
@@ -18,7 +19,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
-from typing import TYPE_CHECKING, TypeAlias, cast
+from typing import TYPE_CHECKING, TypeAlias
 from unittest.mock import patch
 
 import numpy as np
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import StepRequestState
 
     import furiosa_opt_engine as engine
+    from furiosa_opt_vllm.omni.h3 import H3Pipeline
 
 pytestmark = [
     pytest.mark.local_checkpoint,
@@ -78,11 +80,12 @@ class H3Reference:
 
 @dataclass(repr=False)
 class Loaded:
-    model: MiniMaxH3Pipeline
+    model: H3Pipeline
     transformer: engine.minimax_h3.Transformer
     text: engine.minimax_h3.TextEncoder
     video: engine.minimax_h3.VideoDecoder
     audio: engine.minimax_h3.AudioDecoder
+    legacy: MiniMaxH3Pipeline | None = None
 
 
 @dataclass(repr=False)
@@ -231,8 +234,8 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
-    import furiosa_opt_engine as engine
-    from furiosa_opt_vllm.omni.components import Adapter, compose, construct
+    from furiosa_opt_vllm.omni.components import compose, construct
+    from furiosa_opt_vllm.omni.h3 import H3Pipeline
     from furiosa_opt_vllm.omni.pipeline import Runner, directory
 
     del h3_distributed
@@ -251,24 +254,10 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     # Runner opens the selected four-chip/all-eight-PE context before preparing host weights.
     runner.load_model()
     model = runner.pipeline
-    if not isinstance(model, MiniMaxH3Pipeline):
-        pytest.fail("Runner did not load the H3 framework pipeline", pytrace=False)
-    # Composition replaced the modules described by the upstream pipeline's annotations.
-    views: tuple[object, ...] = (
-        model.transformer,
-        model.text_encoder,
-        model.video_vae.model,
-        model.audio_vae.model,
-    )
-    transformer, text, video, audio = (cast(Adapter, view).component for view in views)
-    if not (
-        isinstance(transformer, engine.minimax_h3.Transformer)
-        and isinstance(text, engine.minimax_h3.TextEncoder)
-        and isinstance(video, engine.minimax_h3.VideoDecoder)
-        and isinstance(audio, engine.minimax_h3.AudioDecoder)
-    ):
-        pytest.fail("Runner components are not the public H3 native bindings", pytrace=False)
-    loaded = Loaded(model, transformer, text, video, audio)
+    if not isinstance(model, H3Pipeline):
+        pytest.fail("Runner did not load the Rust H3 generation adapter", pytrace=False)
+    owner = model.owner
+    loaded = Loaded(model, owner.transformer, owner.text_encoder, owner.video_vae, owner.audio_vae)
     device = loaded.transformer.device
     for component in (loaded.text, loaded.video, loaded.audio):
         if component.to_hbm(device) is not component:
@@ -290,8 +279,9 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     wrapper = compose(construct(external, directory(external), components), components)
     if not isinstance(wrapper, MiniMaxH3Pipeline):
         pytest.fail("external-conditioning wrapper is not an H3 pipeline", pytrace=False)
-    loaded.model = wrapper
-    runner.pipeline = wrapper
+    loaded.legacy = wrapper
+    # The legacy wrapper only forms operands for direct component/callback contracts.
+    # Serving and the raw reference use the migrated whole-request adapter.
     del model
     try:
         yield loaded
@@ -338,20 +328,22 @@ def compare(
 @pytest.mark.local_checkpoint
 @pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
-    from vllm_omni.diffusion.worker.input_batch import InputBatch
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
     h3_pipeline.transformer.reset_cache()
     request = recorded(h3_reference.inputs)
-    with torch.inference_mode():
-        _ = h3_pipeline.model.prepare_encode(request)
-        for _ in range(50):
-            noise = h3_pipeline.model.denoise_step(
-                InputBatch.make_batch([request]), states=[request]
+    batch = DiffusionRequestBatch(
+        [
+            OmniDiffusionRequest(
+                prompt=request.prompt,
+                sampling_params=request.sampling,
+                request_id="reference",
             )
-            if not isinstance(noise, torch.Tensor) or not bool(torch.isfinite(noise).all()):
-                pytest.fail("H3 denoising returned no finite noise tensor", pytrace=False)
-            h3_pipeline.model.step_scheduler(request, noise)
-        output = h3_pipeline.model.post_decode(request).output
+        ]
+    )
+    with torch.inference_mode():
+        output = h3_pipeline.model.forward(batch).output
     if not isinstance(output, tuple) or len(output) != 2:
         pytest.fail("H3 raw request returned no video/audio pair", pytrace=False)
     video = tensor(output[0], (1, 124, 768, 1344, 3), torch.uint8, "generated video")
@@ -382,13 +374,15 @@ def h3_forward(h3_pipeline: Loaded) -> Forward:
             pytest.fail("Omni did not preserve the supplied conditioning", pytrace=False)
         captured.kwargs = deepcopy(kwargs)
 
+    assert h3_pipeline.legacy is not None
+    model = h3_pipeline.legacy
     h3_pipeline.transformer.reset_cache()
     request = recorded(inputs)
     with torch.inference_mode():
-        _ = h3_pipeline.model.prepare_encode(request)
-        handle = h3_pipeline.model.transformer.register_forward_pre_hook(capture, with_kwargs=True)
+        _ = model.prepare_encode(request)
+        handle = model.transformer.register_forward_pre_hook(capture, with_kwargs=True)
         try:
-            _ = h3_pipeline.model.denoise_step(InputBatch.make_batch([request]), states=[request])
+            _ = model.denoise_step(InputBatch.make_batch([request]), states=[request])
         finally:
             handle.remove()
     if not captured.kwargs:

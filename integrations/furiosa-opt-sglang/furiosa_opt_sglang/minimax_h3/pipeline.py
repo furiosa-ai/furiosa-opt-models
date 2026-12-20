@@ -9,6 +9,7 @@ import torch
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import MiniMaxH3Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    constants,
     presentation,
     release_metadata,
     resolved_plan,
@@ -74,10 +75,27 @@ class _GenerationStage(PipelineStage):
         plan = resolved_plan.minimax_h3_plan_from_batch(batch)
         if plan is None:
             raise ValueError("Furiosa H3 requires a native resolved request plan")
-        ids = presentation.minimax_h3_text_only_ids(self.tokenizer, plan.prompt)
         seed = plan.seed if plan.seed is not None else batch.seed
         if type(seed) is not int:
             raise ValueError("Furiosa H3 requires one native integer seed")
+        # Native rich conditioning is one value: preserve both hidden rows and their role tags.
+        encoded = batch.extra.get(constants.MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY)
+        positive = encoded.get("positive") if isinstance(encoded, dict) else None
+        text_input: dict[str, Any] = {}
+        if encoded is not None and not isinstance(positive, dict):
+            raise ValueError("Furiosa H3 encoded text requires positive conditioning")
+        if isinstance(positive, dict):
+            hidden = positive.get("hidden_states")
+            tags = positive.get("text_token_tags")
+            if not isinstance(hidden, torch.Tensor) or not isinstance(tags, torch.Tensor):
+                raise ValueError("Furiosa H3 encoded text requires hidden states and token tags")
+            text_input = {
+                "encoded_prompt": engine.HostTensor.from_dlpack(hidden.detach().cpu()),
+                "token_tags": tags.detach().cpu().tolist(),
+            }
+        else:
+            ids = presentation.minimax_h3_text_only_ids(self.tokenizer, plan.prompt)
+            text_input = {"tokens": ids.tolist()}
         video_noise, audio_noise = seeded_noise(self.owner.noise_shapes, seed)
         with self.progress_bar(total=batch.num_inference_steps, batch=batch) as progress:
 
@@ -86,7 +104,6 @@ class _GenerationStage(PipelineStage):
                 progress.update(completed - progress.n)
 
             output = self.owner.generate(
-                ids.tolist(),
                 engine.HostTensor.from_dlpack(video_noise),
                 engine.HostTensor.from_dlpack(audio_noise),
                 num_inference_steps=batch.num_inference_steps,
@@ -95,6 +112,7 @@ class _GenerationStage(PipelineStage):
                 schedule_policy="unique_consecutive",
                 retain_trajectory=batch.return_trajectory_latents,
                 checkpoint=checkpoint,
+                **text_input,
             )
         video = torch.from_numpy(output.video)
         video = server_args.pipeline_config.post_decoding(video, server_args)

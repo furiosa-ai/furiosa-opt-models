@@ -99,6 +99,10 @@ def normalize_and_validate_options(
     wan = od_config.model_class_name == "WanPipeline"
     name = "Wan" if wan else "H3"
     if not wan:
+        if od_config.step_execution or od_config.streaming_output:
+            raise NotImplementedError(
+                "H3 serves whole requests without step execution or streaming output"
+            )
         revision = engine.minimax_h3.Pipeline.revision
         if od_config.revision not in (None, revision):
             raise NotImplementedError(f"H3 requires revision={revision}")

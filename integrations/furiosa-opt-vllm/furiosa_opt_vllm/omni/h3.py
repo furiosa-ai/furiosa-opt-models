@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, final
 
@@ -58,6 +58,9 @@ class H3Pipeline(nn.Module):
             parse_minimax_h3_latent_refine_request,
         )
         from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+            MiniMaxH3Pipeline as NativePipeline,
+        )
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
             get_minimax_h3_post_process_func,
         )
         from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
@@ -79,15 +82,54 @@ class H3Pipeline(nn.Module):
         for name in ("latent_upscale",):
             if extra.get(name) not in (None, False, "full"):
                 raise OmniClientError(f"MiniMax H3 fixed T2VA does not support {name}")
-        task = extra.get("task", "t2va")
+        raw = batch.prompts[0]
+        media_inputs = (raw.get("multi_modal_data") or {}) if isinstance(raw, dict) else {}
+        if not isinstance(media_inputs, Mapping):
+            raise OmniClientError("MiniMax H3 source media must be a mapping")
+        if any(
+            value is not None and not (isinstance(value, (list, tuple, dict)) and not value)
+            for value in media_inputs.values()
+        ):
+            raise OmniClientError(
+                "MiniMax H3 fixed T2VA does not accept source media or editing inputs"
+            )
+        information = (raw.get("additional_information") or {}) if isinstance(raw, dict) else {}
+        if not isinstance(information, Mapping):
+            raise OmniClientError("MiniMax H3 additional information must be a mapping")
+        payload = information.get("encoder_output")
+        external = NativePipeline._extract_text_conditioning(raw)
+        prepared = None
+        if isinstance(payload, dict) and "kv_metadata" in payload:
+            media = NativePipeline._extract_encoder_conditioning(raw)
+            task = extra.get("task", media.task)
+            if task != media.task:
+                raise OmniClientError("MiniMax H3 encoder task does not match the request")
+        else:
+            task = extra.get("task", "t2va")
+            prepared = prepare_encoder_inputs(raw, params, task=task)
+            media = prepared.media
         if task != "t2va":
             raise OmniClientError("MiniMax H3 fixed profile serves task=t2va only")
-        prepared = prepare_encoder_inputs(batch.prompts[0], params, task=task)
-        media = prepared.media
+        for name in (
+            "visual_condition",
+            "audio_condition",
+            "video_edit_clean_rows",
+            "audio_edit_clean_rows",
+            "video_edit",
+            "audio_edit",
+        ):
+            value = getattr(media, name, None)
+            if value is not None and not (isinstance(value, torch.Tensor) and value.numel() == 0):
+                raise OmniClientError(
+                    "MiniMax H3 fixed T2VA does not accept source media or editing inputs"
+                )
         shape = (media.height, media.width, media.num_frames)
         _, _, frames_count, height, width = self.owner.output_shape
         fps, sample_rate = self.owner.rates
-        if shape != (height, width, frames_count):
+        if shape != (height, width, frames_count) or (media.latent_t, media.audio_t) != (
+            self.owner.noise_shapes[0][2],
+            self.owner.noise_shapes[1][1],
+        ):
             raise OmniClientError("MiniMax H3 requires 1344x768 and 124 frames")
         continuation = resolve_continuation(extra, task=task, step_execution=False)
         prompts = extra.get("continuation_prompts")
@@ -105,18 +147,31 @@ class H3Pipeline(nn.Module):
                     or not prompts[0].strip()
                 ):
                     raise OmniClientError("MiniMax H3 requires one nonempty continuation prompt")
+                if prepared is None or external is not None:
+                    raise OmniClientError("continuation_prompts requires a local text presentation")
                 prepared = replace(prepared, prompt=prompts[0])
         elif prompts is not None:
             raise OmniClientError("continuation_prompts requires continuation mode")
         if params.num_outputs_per_prompt != 1:
             raise OmniClientError("MiniMax H3 supports one output per prompt")
-        ids, _ = build_minimax_h3_presentation(
-            self.native.tokenizer,
-            prompt=prepared.prompt,
-            task=task,
-            condition_labels=prepared.condition_labels,
-            merge_size=int(self.native.processor.image_processor.merge_size),
-        )
+        text_input: dict[str, Any] = {}
+        if external is not None:
+            text_input = {
+                "encoded_prompt": engine.HostTensor.from_dlpack(
+                    external.hidden_states.detach().cpu()
+                ),
+                "token_tags": external.token_tags.detach().cpu().tolist(),
+            }
+        else:
+            assert prepared is not None
+            ids, _ = build_minimax_h3_presentation(
+                self.native.tokenizer,
+                prompt=prepared.prompt,
+                task=task,
+                condition_labels=prepared.condition_labels,
+                merge_size=int(self.native.processor.image_processor.merge_size),
+            )
+            text_input = {"tokens": ids.tolist()}
         seed = int(params.seed if params.seed is not None else 42)
         video_noise, audio_noise = seeded_noise(self.owner.noise_shapes, seed)
         refine = parse_minimax_h3_latent_refine_request(
@@ -140,7 +195,6 @@ class H3Pipeline(nn.Module):
             check_request_cancellation()
 
         output = self.owner.generate(
-            ids.tolist(),
             engine.HostTensor.from_dlpack(video_noise),
             engine.HostTensor.from_dlpack(audio_noise),
             num_inference_steps=params.num_inference_steps
@@ -153,6 +207,7 @@ class H3Pipeline(nn.Module):
             refine=refine.strength if refine is not None else None,
             retain_trajectory=params.return_trajectory_latents,
             **cache,
+            **text_input,
         )
         video = torch.from_numpy(output.video)
         audio = torch.from_numpy(output.audio)

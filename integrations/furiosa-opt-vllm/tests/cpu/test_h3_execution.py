@@ -18,3 +18,100 @@ def test_independent_native_modality_noise_is_preserved(seed: int) -> None:
     packed = minimax_h3_patchify_video_latent(video, patch_size=(1, 2, 2))
     assert torch.equal(packed, previous_video)
     assert torch.equal(audio.reshape(-1, 32), previous_audio)
+
+
+@pytest.mark.parametrize("choice", ["step_execution", "streaming_output"])
+def test_whole_request_startup_refuses_native_step_modes(choice: str) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    from furiosa_opt_vllm.omni.pipeline import build
+
+    config = OmniDiffusionConfig.from_kwargs(
+        model="not-downloaded/checkpoint",
+        model_class_name="MiniMaxH3Pipeline",
+        enforce_eager=True,
+        **{choice: True},
+    )
+    with pytest.raises(NotImplementedError, match="whole requests"):
+        build(od_config=config)
+
+
+def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import numpy as np
+    from torch import nn
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
+
+    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+
+    hidden = torch.arange(3 * 5120, dtype=torch.float32).reshape(3, 5120).to(torch.bfloat16)
+    tags = torch.tensor([1, 0, 1], dtype=torch.int64)
+    conditioning = MiniMaxH3EncoderConditioning(
+        hidden_states=hidden,
+        token_tags=tags,
+        task="t2va",
+        height=768,
+        width=1344,
+        num_frames=124,
+        latent_t=37,
+        audio_t=207,
+    )
+    generate = Mock(
+        return_value=SimpleNamespace(
+            video=np.zeros((1, 3, 2, 2, 2), dtype=np.float32),
+            audio=np.zeros((1, 2, 8), dtype=np.float32),
+        )
+    )
+    owner = SimpleNamespace(
+        output_shape=(1, 3, 124, 768, 1344),
+        rates=(24, 32000),
+        default_steps=50,
+        noise_shapes=((1, 24, 37, 2, 2), (2, 207, 32)),
+        generate=generate,
+    )
+    # No tokenizer or textual prompt exists on this native handoff.
+    pipeline = H3Pipeline(
+        owner, nn.Module(), OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline")
+    )
+    request = OmniDiffusionRequest(
+        prompt={"additional_information": {"encoder_output": conditioning.to_omni_payload()}},
+        sampling_params=OmniDiffusionSamplingParams(seed=17),
+        request_id="encoded",
+    )
+    pipeline.forward(DiffusionRequestBatch([request]))
+    assert "tokens" not in generate.call_args.kwargs
+    assert generate.call_args.kwargs["token_tags"] == [1, 0, 1]
+    prompt = generate.call_args.kwargs["encoded_prompt"]
+    assert prompt.dtype == "bfloat16" and prompt.shape == [3, 5120]
+    assert np.array_equal(prompt.numpy(), hidden.float().numpy())
+
+
+def test_source_media_is_refused_before_engine_execution() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from torch import nn
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+
+    generate = Mock()
+    pipeline = H3Pipeline(SimpleNamespace(generate=generate), nn.Module(), OmniDiffusionConfig())
+    request = OmniDiffusionRequest(
+        prompt={"prompt": "a lake", "multi_modal_data": {"source_video": "unused.mp4"}},
+        sampling_params=OmniDiffusionSamplingParams(),
+        request_id="media",
+    )
+    with pytest.raises(OmniClientError, match="source media"):
+        pipeline.forward(DiffusionRequestBatch([request]))
+    generate.assert_not_called()

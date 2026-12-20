@@ -87,11 +87,15 @@ A Rust frontend can prepare an H3 `GenerationInput` or a Wan request and call `d
 
 ### Model policy
 
+H3 accepts typed text conditioning as formatted token IDs or precomputed BF16 hidden rows with matching 0/1 role tags. Token tags are validated with their rows; the fixed layout reduces them to the canonical text prefix before numerical execution. Encoding runs only for token inputs.
+
 H3 owns sigma grids, positive-context Euler and RES multistep updates, request-local history, TeaCache decisions, same-canvas refinement, latent unpacking and decoder normalization. The checkpoint's checked shifts and latent statistics are the source of those values. Video pixel reversal preserves the checkpoint processor's subtract/divide order, distinct from latent denormalization's multiply/add order.
 
 Wan owns UMT5, both classifier-free-guidance branches, UniPC history, expert switching and causal video decoding. The Python adapters read supported frames, output size, noise shape, step limit and sampling defaults from the engine.
 
 ### Native choices and control
+
+vLLM uses complete requests and refuses its native step-execution/streaming modes at startup.
 
 vLLM exposes Euler and RES through its native H3 sampler option. SGLang's native H3 path exposes Euler. Both use the same Rust Euler arithmetic. vLLM's TeaCache options map to the Rust scalar policy and retained rows; SGLang retains its existing refusal of framework caches.
 

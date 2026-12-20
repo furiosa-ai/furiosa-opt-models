@@ -142,10 +142,10 @@ class Pipeline(Component):
 
     def generate(
         self,
-        tokens: typing.Sequence[builtins.int],
         video_noise: engine.HostTensor,
         audio_noise: engine.HostTensor,
         *,
+        tokens: typing.Sequence[builtins.int] | None = None,
         num_inference_steps: builtins.int = 50,
         video_shift: builtins.float | None = None,
         audio_shift: builtins.float | None = None,
@@ -157,6 +157,8 @@ class Pipeline(Component):
         refine: builtins.float | None = None,
         retain_trajectory: builtins.bool = False,
         cache_enabled: builtins.bool = False,
+        encoded_prompt: engine.HostTensor | None = None,
+        token_tags: typing.Sequence[builtins.int] | None = None,
     ) -> GenerationOutput:
         r"""
         Execute the native model request; Python only converts its inputs and completed arrays.
