@@ -147,26 +147,40 @@ import torch
 from furiosa_opt_engine import HostTensor
 from furiosa_opt_engine.diffusion import GenerationRequest, H3Latents, H3StepInput
 
-session = pipeline.begin(GenerationRequest.h3_external(
-    tokens=token_ids, steps=len(video_scheduler.timesteps),
-))
+session = pipeline.begin(
+    GenerationRequest.h3_external(
+        tokens=token_ids,
+        steps=len(video_scheduler.timesteps),
+    )
+)
 try:
     for video_t, audio_t in zip(video_scheduler.timesteps, audio_scheduler.timesteps, strict=True):
-        prediction = session.predict(H3StepInput(
-            HostTensor.from_dlpack(video_rows[0].contiguous()),
-            HostTensor.from_dlpack(audio_rows[0].contiguous()),
-            (float(video_t), float(audio_t)),
-        ), decide=cache_decision)
+        prediction = session.predict(
+            H3StepInput(
+                HostTensor.from_dlpack(video_rows[0].contiguous()),
+                HostTensor.from_dlpack(audio_rows[0].contiguous()),
+                (float(video_t), float(audio_t)),
+            ),
+            decide=cache_decision,
+        )
         video_rows = video_scheduler.step(
-            torch.from_numpy(prediction.video_velocity).unsqueeze(0), video_t, video_rows, return_dict=False,
+            torch.from_numpy(prediction.video_velocity).unsqueeze(0),
+            video_t,
+            video_rows,
+            return_dict=False,
         )[0]
         audio_rows = audio_scheduler.step(
-            torch.from_numpy(prediction.audio_velocity).unsqueeze(0), audio_t, audio_rows, return_dict=False,
+            torch.from_numpy(prediction.audio_velocity).unsqueeze(0),
+            audio_t,
+            audio_rows,
+            return_dict=False,
         )[0]
-    output = session.decode(H3Latents(
-        HostTensor.from_dlpack(video_rows[0].contiguous()),
-        HostTensor.from_dlpack(audio_rows[0].contiguous()),
-    ))
+    output = session.decode(
+        H3Latents(
+            HostTensor.from_dlpack(video_rows[0].contiguous()),
+            HostTensor.from_dlpack(audio_rows[0].contiguous()),
+        )
+    )
 finally:
     session.cancel()
 ```

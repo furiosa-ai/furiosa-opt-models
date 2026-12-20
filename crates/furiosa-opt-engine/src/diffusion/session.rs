@@ -219,7 +219,7 @@ mod tests {
             lease: None,
         };
         session.cancel();
-        assert!(session.progress().is_err());
+        assert!(Session::progress(&mut session).is_err());
         assert!(futures_executor::block_on(session.step(&mut ())).is_err());
         assert!(futures_executor::block_on(execution::run(session, &mut ())).is_err());
     }
