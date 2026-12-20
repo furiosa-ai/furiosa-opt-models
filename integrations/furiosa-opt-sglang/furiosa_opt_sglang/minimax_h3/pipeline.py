@@ -53,7 +53,7 @@ class _T2VAProfileStage(PipelineStage):
         shape = plan.shape
         actual = tuple(shape.get(name) for name in ("width", "height", "frame_count", "fps"))
         if actual != (1344, 768, 124, 24):
-            raise ValueError(
+            raise NotImplementedError(
                 "Furiosa MiniMax H3 requires 1344x768, 124 frames at 24 FPS; "
                 f"got width, height, frames, FPS={actual}"
             )

@@ -1,3 +1,21 @@
-"""Expose the vLLM test support hooks and fixtures to pytest."""
+"""Register vLLM hooks and fixtures only within this framework's pytest subtree.
 
-from integrations.vllm_test_support import *  # noqa: F403
+Importing a support helper in a test does not register its pytest hooks or fixtures.
+This conftest provides that scoped entry point while support stays explicitly importable.
+"""
+
+from integrations.vllm_test_support import (  # noqa: F401
+    flags,
+    options,
+    platform_env,
+    pytest_collection_modifyitems,
+    pytest_generate_tests,
+    pytest_runtest_protocol,
+    pytest_sessionstart,
+    reference,
+    reference_tag,
+    served,
+    server,
+    serving,
+    tokenizer,
+)

@@ -381,7 +381,7 @@ def test_shape_precedes_encoding(
     )
     monkeypatch.setattr(h3_pipeline.resolved_plan, "minimax_h3_plan_from_batch", lambda _: plan)
     stage = object.__new__(h3_pipeline._T2VAProfileStage)
-    with pytest.raises(ValueError, match="1344x768, 124 frames at 24 FPS"):
+    with pytest.raises(NotImplementedError, match="1344x768, 124 frames at 24 FPS"):
         stage.forward(SimpleNamespace(sampling_params=params), _server_args())
     plan.shape.update(width=1344, height=768, frame_count=124, fps=24)
     batch = SimpleNamespace(sampling_params=params)

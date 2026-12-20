@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import MiniMaxH3PipelineConfig
+from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui_mode
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
@@ -82,7 +83,7 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
         raise NotImplementedError(
             "Furiosa MiniMax H3 does not support SGLang compilation or Cache-DiT"
         )
-    if server_args.comfyui_mode:
+    if is_comfyui_mode(server_args):
         raise NotImplementedError("Furiosa MiniMax H3 does not support ComfyUI execution")
     variant = (server_args.model_variant or "").strip().lower()
     if variant not in ("", "fl2va"):
