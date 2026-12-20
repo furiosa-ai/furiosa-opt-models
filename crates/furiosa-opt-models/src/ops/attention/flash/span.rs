@@ -29,7 +29,9 @@ pub(crate) fn compact<Pairs: AxisName, Chips: M>(
         );
     // SAFETY: only the 512-row storage axis is renamed; every head keeps its first 512 rows.
     let prefix = unsafe { prefix.reshape::<Chips, m![Pairs, Duo, Single, Keys # Span, Head]>() };
-    prefix.to_hbm(&mut device.tdma)
+    let mut compact: Tokens<Pairs, Chips> = HbmTensor::new();
+    prefix.to_hbm_view(&mut device.tdma, compact.view_mut());
+    compact
 }
 
 type Inputs<'a, R, Pairs, Chips> = (
