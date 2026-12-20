@@ -1,6 +1,6 @@
 //! One Wan text-to-video pipeline on the device opened by the framework.
 
-use super::super::{Admission, Callback, Callers, GenerationOutput};
+use super::super::{Callback, GenerationOutput};
 use crate::model::Checkpoint;
 use crate::tensor::Device;
 use crate::{Error, Shared};
