@@ -8,10 +8,7 @@ use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::{IntoPyArray, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
-use std::{
-    io,
-    sync::{Mutex, PoisonError},
-};
+use std::{io, sync::Mutex};
 
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
