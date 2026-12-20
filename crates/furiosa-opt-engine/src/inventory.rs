@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::sync::OnceLock;
 
 /// The pinned revision for a model or fixture tag, or `None` for an unknown tag.
-pub(crate) fn revision(tag: &str) -> Option<&'static str> {
+pub fn revision(tag: &str) -> Option<&'static str> {
     static INVENTORY: OnceLock<Value> = OnceLock::new();
     let inventory = INVENTORY.get_or_init(|| {
         serde_json::from_str(include_str!(concat!(

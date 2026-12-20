@@ -79,12 +79,6 @@ impl Pipeline {
     pub const CHIPS: usize = Chips::SIZE;
     pub const MAX_TEXT_TOKENS: usize = DEFAULT_MAX_TEXT;
 
-    /// The H3 checkpoint revision pinned in the model inventory shipped with this build.
-    pub fn revision() -> &'static str {
-        crate::inventory::revision("MiniMaxAI/MiniMax-H3")
-            .expect("the model inventory pins MiniMaxAI/MiniMax-H3")
-    }
-
     pub const CLASS: Class = Class {
         family: "minimax_h3",
         name: "Pipeline",

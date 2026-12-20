@@ -24,12 +24,12 @@
 #![register_tool(furiosa_opt)]
 
 mod function;
-mod inventory;
 mod weights;
 
 pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
+pub mod inventory;
 pub mod load;
 pub mod registry;
 pub mod residency;

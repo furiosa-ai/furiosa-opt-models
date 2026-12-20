@@ -233,7 +233,8 @@ impl Pipeline {
 
     #[classattr]
     fn revision() -> &'static str {
-        engine::Pipeline::revision()
+        furiosa_opt_engine::inventory::revision("MiniMaxAI/MiniMax-H3")
+            .expect("the model inventory pins MiniMaxAI/MiniMax-H3")
     }
 
     #[classattr]
