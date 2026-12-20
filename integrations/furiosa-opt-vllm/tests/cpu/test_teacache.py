@@ -15,7 +15,7 @@ from vllm_omni.diffusion.cache.teacache.state import TeaCacheState
 from vllm_omni.diffusion.hooks import HookRegistry
 
 from furiosa_opt_vllm.omni import teacache
-from furiosa_opt_vllm.omni.components import Adapter
+from furiosa_opt_vllm.omni.components import TransformerAdapter
 
 
 def test_decisions_match_stock() -> None:
@@ -133,4 +133,4 @@ class MiniMaxH3Pipeline(nn.Module):
     def __init__(self, component: Component) -> None:
         super().__init__()
         self.partition = "fl2va"
-        self.transformer = Adapter(component, MiniMaxH3DiTModel())
+        self.transformer = TransformerAdapter(component, MiniMaxH3DiTModel())

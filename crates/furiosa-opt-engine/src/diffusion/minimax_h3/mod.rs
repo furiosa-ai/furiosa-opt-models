@@ -15,6 +15,7 @@ mod flight;
 mod kernel;
 mod layout;
 mod memory;
+pub mod metadata;
 mod pipeline;
 mod request;
 mod runtime;
@@ -22,6 +23,7 @@ pub(crate) mod text;
 mod video;
 mod weights;
 
+pub use metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
 pub use runtime::{
     AudioOutput, Decoded, Encoded, HostOutput, Input, Output, Pipeline, Prepared, PreparedAudio,
     PreparedStep, PreparedText, PreparedVideo, VideoDecoding,

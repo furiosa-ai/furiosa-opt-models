@@ -27,7 +27,7 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
-from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
+from furiosa_opt_engine.diffusion.minimax_h3 import host_to_torch, prepare_transformer
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -66,7 +66,6 @@ class Config(BaseModel):
     auto_map: dict[str, str] = {}
 
 
-@final
 class Adapter(nn.Module):
     """A tensor-free module that computes through an engine component in place of `skeleton`."""
 
@@ -85,45 +84,7 @@ class Adapter(nn.Module):
     @override
     def forward(self, *args: object, **kwargs: object) -> object:
         host = self._prepare(*args, **kwargs).forward().to_host()
-        return self._host(host)
-
-    def encode_ids(self, input_ids: object, **media: object) -> object:
-        return self.forward(input_ids, **media)
-
-    def decode_base(
-        self, z: object, frame_num: int | None = None, process_image: bool = False
-    ) -> object:
-        return self.forward(z, frame_num=frame_num, process_image=process_image)
-
-    def decode(self, z: object) -> object:
-        return self.forward(z)
-
-    def cached_forward(
-        self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        component = cast("engine.minimax_h3.Transformer", self.component)
-        prepared = cast("engine.minimax_h3.PreparedStep", self._prepare(**kwargs))
-        host = prepared.forward_cached(decide).to_host()
-        try:
-            return cast(tuple[torch.Tensor, torch.Tensor], self._host(host))
-        except BaseException:
-            # The framework conversion follows native cache publication. Clear those rows if
-            # conversion fails, preserving the original exception.
-            with suppress(Exception):
-                component.reset_cache()
-            raise
-
-    def reset_cache(self) -> None:
-        cast("engine.minimax_h3.Transformer", self.component).reset_cache()
-
-    def _host(self, host: Array | tuple[Array, Array]) -> object:
-        def tensor(value: Array) -> torch.Tensor:
-            output = torch.from_numpy(value)
-            return output.view(torch.bfloat16) if value.dtype == np.uint16 else output
-
-        if isinstance(host, tuple):
-            return tensor(host[0]), tensor(host[1])
-        return tensor(host)
+        return host_to_torch(host)
 
     # The engine answers architecture calls; the skeleton keeps host state such as a processor.
     @override
@@ -135,6 +96,51 @@ class Adapter(nn.Module):
                 return getattr(self.component, name)
             except AttributeError:
                 return getattr(self.skeleton, name)
+
+
+class TextEncoderAdapter(Adapter):
+    """Expose the text-encoder entry point supported by its framework module."""
+
+    def encode_ids(self, input_ids: object, **media: object) -> object:
+        return self.forward(input_ids, **media)
+
+
+class VideoDecoderAdapter(Adapter):
+    """Expose the video decoder entry point supported by its framework module."""
+
+    def decode_base(
+        self, z: object, frame_num: int | None = None, process_image: bool = False
+    ) -> object:
+        return self.forward(z, frame_num=frame_num, process_image=process_image)
+
+
+class AudioDecoderAdapter(Adapter):
+    """Expose the audio decoder entry point supported by its framework module."""
+
+    def decode(self, z: object) -> object:
+        return self.forward(z)
+
+
+class TransformerAdapter(Adapter):
+    """Expose the denoiser cache contract supported by its framework module."""
+
+    def cached_forward(
+        self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        component = cast("engine.minimax_h3.Transformer", self.component)
+        prepared = cast("engine.minimax_h3.PreparedStep", self._prepare(**kwargs))
+        host = prepared.forward_cached(decide).to_host()
+        try:
+            return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(host))
+        except BaseException:
+            # The framework conversion follows native cache publication. Clear those rows if
+            # conversion fails, preserving the original exception.
+            with suppress(Exception):
+                component.reset_cache()
+            raise
+
+    def reset_cache(self) -> None:
+        cast("engine.minimax_h3.Transformer", self.component).reset_cache()
 
 
 def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[str]) -> nn.Module:
@@ -191,7 +197,13 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
             if name == "transformer"
             else None
         )
-        adapter = Adapter(component, architecture, prepare)
+        adapter_type = {
+            "text_encoder": TextEncoderAdapter,
+            "transformer": TransformerAdapter,
+            "video_vae": VideoDecoderAdapter,
+            "audio_vae": AudioDecoderAdapter,
+        }.get(name, Adapter)
+        adapter = adapter_type(component, architecture, prepare)
         for alias, child in [*pipeline.named_modules(remove_duplicate=False)]:
             if child is architecture:
                 pipeline.set_submodule(alias, adapter)

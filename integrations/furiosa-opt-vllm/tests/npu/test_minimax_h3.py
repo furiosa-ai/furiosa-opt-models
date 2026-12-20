@@ -24,10 +24,10 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from integrations.conftest import Device
+from integrations.conftest import Device, Inventory
 from torch import nn
 
-from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
+from furiosa_opt_engine.diffusion.minimax_h3 import prepare_transformer
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
@@ -39,7 +39,7 @@ pytestmark = pytest.mark.filterwarnings(
     "ignore:`torch.jit.script` is deprecated:DeprecationWarning"
 )
 
-REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
+REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 CHECKPOINT = f"MiniMaxAI/MiniMax-H3@{REVISION} (FL2VA/)"
 REFERENCE_TAG = f"MiniMaxAI--MiniMax-H3@{REVISION[:7]}"
 REFERENCE_HASHES = {

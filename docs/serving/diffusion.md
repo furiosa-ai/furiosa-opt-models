@@ -27,7 +27,7 @@ See [Testing and benchmarking](../develop/testing.md) for the general test workf
 
 | Setting | Profile |
 | --- | --- |
-| Checkpoint | `MiniMaxAI/MiniMax-H3`, revision `42ed227ee7df40d41602854ae760620d6eb651fe`, FL2VA |
+| Checkpoint | `MiniMaxAI/MiniMax-H3`, revision pinned in the [model inventory](../models/inventory.json), FL2VA |
 | Placement | Four RNGD chips; one framework worker |
 | Requests | One active request; batch size one |
 | Video | 1344 × 768, 124 frames at 24 FPS |
@@ -46,7 +46,7 @@ Returned duration therefore extends beyond the requested five seconds.
 
 ### Serving
 
-Point the command at the `FL2VA` directory for the revision above.
+Point the command at the `FL2VA` directory for the inventory-pinned revision.
 Each framework uses one control worker to drive four selected chips; replace the example chip IDs with yours.
 
 === "vLLM-Omni"
@@ -129,8 +129,9 @@ H3 device tests run explicitly with `--h3` because they require four free chips 
 Download the pinned checkpoint once and reuse its Hugging Face cache:
 
 ```bash
+H3_REVISION="$(python -c 'import json; print(next(f["revision"] for f in json.load(open("docs/models/inventory.json"))["fixtures"] if f["id"] == "MiniMaxAI/MiniMax-H3"))')"
 hf download MiniMaxAI/MiniMax-H3 \
-  --revision 42ed227ee7df40d41602854ae760620d6eb651fe --include 'FL2VA/**'
+  --revision "$H3_REVISION" --include 'FL2VA/**'
 ```
 
 #### Engine tests
@@ -153,7 +154,7 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
 
 #### vLLM-Omni
 
-Install the `omni` extra and supply the pinned private GPU capture under `MiniMaxAI--MiniMax-H3@42ed227/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`):
+Install the `omni` extra and supply the pinned private GPU capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`):
 
 ```bash
 python -m pytest --h3 --h3-checkpoint /path/to/the/downloaded/snapshot/FL2VA \

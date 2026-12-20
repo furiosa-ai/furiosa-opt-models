@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from integrations.conftest import Device
+from integrations.conftest import Device, Inventory
+
+REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 
 @pytest.mark.h3
@@ -15,10 +17,7 @@ def test_sglang_generates_t2va_on_four_rngd_chips(
 ) -> None:
     checkpoint = h3_checkpoint
     for parent in (checkpoint, *checkpoint.parents):
-        if (
-            parent.parent.name == "snapshots"
-            and parent.name != "42ed227ee7df40d41602854ae760620d6eb651fe"
-        ):
+        if parent.parent.name == "snapshots" and parent.name != REVISION:
             pytest.fail("local H3 snapshot revision differs from the pinned profile", pytrace=False)
 
     monkeypatch.setenv("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")

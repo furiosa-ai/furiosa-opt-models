@@ -19,7 +19,7 @@ use furiosa_opt_models::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
 use std::{
     io,
-    sync::{Arc, PoisonError},
+    sync::{Arc, OnceLock, PoisonError},
     thread::{self, ThreadId},
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -78,6 +78,30 @@ pub struct Pipeline {
 impl Pipeline {
     pub const CHIPS: usize = Chips::SIZE;
     pub const MAX_TEXT_TOKENS: usize = DEFAULT_MAX_TEXT;
+
+    /// The H3 checkpoint revision pinned in the model inventory shipped with this build.
+    pub fn revision() -> &'static str {
+        static REVISION: OnceLock<String> = OnceLock::new();
+        REVISION
+            .get_or_init(|| {
+                let inventory: serde_json::Value = serde_json::from_str(include_str!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../docs/models/inventory.json"
+                )))
+                .expect("the model inventory is valid JSON");
+                inventory["fixtures"]
+                    .as_array()
+                    .and_then(|fixtures| {
+                        fixtures
+                            .iter()
+                            .find(|fixture| fixture["id"].as_str() == Some("MiniMaxAI/MiniMax-H3"))
+                    })
+                    .and_then(|fixture| fixture["revision"].as_str())
+                    .expect("the model inventory pins MiniMaxAI/MiniMax-H3")
+                    .to_owned()
+            })
+            .as_str()
+    }
 
     pub const CLASS: Class = Class {
         family: "minimax_h3",

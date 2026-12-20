@@ -1,0 +1,167 @@
+//! Validate framework denoising metadata and normalize it to the engine's input contract.
+
+use std::io::{self, ErrorKind};
+
+/// Framework-independent metadata needed to form one H3 denoising request.
+pub struct FrameworkMetadata {
+    pub sequence: usize,
+    pub text_rows: Vec<usize>,
+    pub audio_rows: Vec<usize>,
+    pub video_rows: Vec<usize>,
+    pub selected_video: Vec<usize>,
+    pub bounds: Vec<usize>,
+    pub max_seqlen_q: usize,
+    pub requests: usize,
+    pub refiner_bounds: Vec<usize>,
+    pub refiner_max_seqlen_q: usize,
+    pub unique_timesteps: Vec<f32>,
+    pub inverse_indices: Vec<usize>,
+    pub token_tags: Vec<i64>,
+    pub video_update_mask: Vec<bool>,
+    pub audio_update_mask: Option<Vec<bool>>,
+    pub skip_mask_out_condition: bool,
+    pub video_layout: Option<VideoLayout>,
+    pub has_rope_table: bool,
+}
+
+/// The framework's optional compact video layout after extracting its Python container fields.
+pub struct VideoLayout {
+    pub grid: Vec<usize>,
+    pub start: usize,
+    pub spans: usize,
+}
+
+/// Metadata checked and reduced to the fields consumed by the H3 engine input.
+pub struct NormalizedMetadata {
+    pub text_rows: Vec<usize>,
+    pub audio_rows: Vec<usize>,
+    pub video_rows: Vec<usize>,
+    pub selected_video: Vec<usize>,
+    pub bounds: Vec<usize>,
+    pub times: [f32; 2],
+    pub video_mask: Vec<bool>,
+    pub audio_mask: Vec<bool>,
+}
+
+impl FrameworkMetadata {
+    /// Validate the single-request FL2VA contract and derive effective times and output masks.
+    pub fn normalize(self) -> io::Result<NormalizedMetadata> {
+        if self.requests != 1 {
+            return Err(invalid("transformer accepts one request per call"));
+        }
+        if self.video_rows.is_empty() || self.audio_rows.is_empty() {
+            return Err(invalid("video and audio row lists must be nonempty"));
+        }
+        let live_rows = self.text_rows.len() + self.audio_rows.len() + self.video_rows.len();
+        if self.bounds != [0, live_rows, self.sequence] {
+            return Err(invalid(
+                "packed bounds must be [0, live rows, upstream sequence] for one request",
+            ));
+        }
+        if self.max_seqlen_q != live_rows {
+            return Err(invalid("packed max_seqlen_q must equal the live row count"));
+        }
+        let text = self.text_rows.len();
+        if self.refiner_bounds != [0, text, text] || self.refiner_max_seqlen_q != text {
+            return Err(invalid("refiner bounds must describe the single prompt"));
+        }
+        if self.inverse_indices.len() != self.sequence || self.token_tags.len() != self.sequence {
+            return Err(invalid("inverse_indices and token_tags must cover S rows"));
+        }
+        if self.unique_timesteps.iter().any(|time| !time.is_finite())
+            || self
+                .inverse_indices
+                .iter()
+                .any(|&index| index >= self.unique_timesteps.len())
+        {
+            return Err(invalid(
+                "inverse_indices must select finite unique_timesteps",
+            ));
+        }
+        if self
+            .text_rows
+            .iter()
+            .chain(&self.audio_rows)
+            .chain(&self.video_rows)
+            .any(|&row| row >= self.sequence)
+        {
+            return Err(invalid(
+                "modality position_ids must index the upstream sequence",
+            ));
+        }
+        if self.has_rope_table {
+            return Err(invalid(
+                "prepared rope_table is unsupported; supply img_position_ids",
+            ));
+        }
+
+        let video_start = self.video_rows[0];
+        let video_time = self.unique_timesteps[self.inverse_indices[video_start]];
+        let audio_time = self.unique_timesteps[self.inverse_indices[self.audio_rows[0]]];
+        for (rows, time, tag) in [
+            (&self.video_rows, video_time, 0_i64),
+            (&self.audio_rows, audio_time, 2_i64),
+        ] {
+            if rows.iter().any(|&row| {
+                self.token_tags[row] != tag
+                    || self.unique_timesteps[self.inverse_indices[row]] != time
+            }) {
+                return Err(invalid(
+                    "compiled transformer requires video/audio tags 0/2, encoder text tags 0 or 1, and one timestep per media modality",
+                ));
+            }
+        }
+        if self
+            .text_rows
+            .iter()
+            .any(|&row| !matches!(self.token_tags[row], 0 | 1))
+        {
+            return Err(invalid(
+                "compiled transformer requires video/audio tags 0/2, encoder text tags 0 or 1, and one timestep per media modality",
+            ));
+        }
+        if let Some(layout) = self.video_layout {
+            if layout.spans > 1 {
+                return Err(invalid("reference video spans are unsupported"));
+            }
+            if layout.grid != [37, 24, 42] || layout.start != video_start {
+                return Err(invalid(
+                    "video layout must describe 1344x768, 124 frames with no reference spans",
+                ));
+            }
+        }
+        if self.video_update_mask.len() != self.selected_video.len() {
+            return Err(invalid("update mask must cover selected rows"));
+        }
+        let audio_mask = match self.audio_update_mask {
+            Some(mask) if mask.len() != self.audio_rows.len() => {
+                return Err(invalid("update mask must cover selected rows"));
+            }
+            Some(mask) => mask,
+            None => vec![true; self.audio_rows.len()],
+        };
+
+        Ok(NormalizedMetadata {
+            text_rows: self.text_rows,
+            audio_rows: self.audio_rows,
+            video_rows: self.video_rows,
+            selected_video: self.selected_video,
+            bounds: self.bounds,
+            times: [video_time, audio_time],
+            video_mask: if self.skip_mask_out_condition {
+                vec![true; self.video_update_mask.len()]
+            } else {
+                self.video_update_mask
+            },
+            audio_mask: if self.skip_mask_out_condition {
+                vec![true; audio_mask.len()]
+            } else {
+                audio_mask
+            },
+        })
+    }
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message.into())
+}

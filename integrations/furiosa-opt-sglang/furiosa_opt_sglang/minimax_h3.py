@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
 import torch
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
@@ -30,7 +29,7 @@ from typing_extensions import override
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
-_H3_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
+from furiosa_opt_engine.diffusion.minimax_h3 import host_to_torch, prepare_transformer
 
 
 class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
@@ -121,18 +120,6 @@ class _EngineModule(nn.Module):
         super().__init__()
         self.component = component
 
-    @staticmethod
-    def _from_engine_host(host: object) -> object:
-        """Convert engine output arrays; uint16 storage contains BF16 bit patterns."""
-
-        def tensor(value: np.ndarray[Any, Any]) -> torch.Tensor:
-            result = torch.from_numpy(value)
-            return result.view(torch.bfloat16) if value.dtype == np.uint16 else result
-
-        if isinstance(host, tuple):
-            return tensor(host[0]), tensor(host[1])
-        return tensor(cast(np.ndarray[Any, Any], host))
-
 
 class _TextEncoderModule(_EngineModule):
     @override
@@ -141,7 +128,7 @@ class _TextEncoderModule(_EngineModule):
             raise TypeError("text encoder requires one input_ids argument")
         if kwargs:
             raise NotImplementedError("Furiosa H3 text-to-video does not accept media inputs")
-        return self._from_engine_host(self.component.prepare(args[0]).forward().to_host())
+        return host_to_torch(self.component.prepare(args[0]).forward().to_host())
 
     def encode_ids(self, input_ids: object, **media: object) -> object:
         return self.forward(input_ids, **media)
@@ -172,7 +159,7 @@ class _VideoDecoderModule(_EngineModule):
         prepared = self.component.prepare(
             args[0], kwargs.get("frame_num"), kwargs.get("process_image", False)
         )
-        return self._from_engine_host(prepared.forward().to_host())
+        return host_to_torch(prepared.forward().to_host())
 
     def decode_base(
         self, z: object, frame_num: int | None = None, process_image: bool = False, **kwargs: object
@@ -191,7 +178,7 @@ class _AudioDecoderModule(_EngineModule):
             raise TypeError("audio decoder requires one latents argument")
         if kwargs:
             raise NotImplementedError(f"Furiosa H3 audio decoder options {sorted(kwargs)}")
-        return self._from_engine_host(self.component.prepare(args[0]).forward().to_host())
+        return host_to_torch(self.component.prepare(args[0]).forward().to_host())
 
     def decode(self, z: object) -> object:
         return self.forward(z)
@@ -214,8 +201,6 @@ class _TransformerModule(_EngineModule):
         return None
 
     def _transformer(self, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
-        from furiosa_opt_engine.minimax_h3_inputs import prepare_transformer
-
         for name in ("subblock_sparse_query_block_mask", "adaln_cache_slot"):
             if kwargs.get(name) is not None:
                 raise NotImplementedError(f"Furiosa H3 does not accept SGLang {name}")
@@ -264,9 +249,7 @@ class _TransformerModule(_EngineModule):
         prepared = prepare_transformer(
             cast("engine.minimax_h3.Transformer", self.component), **call
         )
-        return cast(
-            tuple[torch.Tensor, torch.Tensor], self._from_engine_host(prepared.forward().to_host())
-        )
+        return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(prepared.forward().to_host()))
 
     def _resolve_attention_backend_once(self) -> None:
         """Tell native H3 metadata builders the engine owns all attention work."""
@@ -402,13 +385,17 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
     if variant not in ("", "fl2va"):
         raise NotImplementedError("Furiosa MiniMax H3 supports only model_variant=fl2va")
     server_args.model_variant = variant or None
-    subfolder = (server_args.model_subfolder or "").strip().lower()
+    configured_subfolder = server_args.model_subfolder
+    if configured_subfolder is not None and not configured_subfolder.strip():
+        raise ValueError("Furiosa MiniMax H3 model_subfolder must be FL2VA when specified")
+    subfolder = configured_subfolder.strip().lower() if configured_subfolder is not None else ""
     if subfolder not in ("", "fl2va"):
         raise NotImplementedError("Furiosa MiniMax H3 supports only the FL2VA model subfolder")
     server_args.model_subfolder = "FL2VA" if subfolder else None
-    if server_args.revision not in (None, _H3_REVISION):
-        raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={_H3_REVISION}")
-    server_args.revision = _H3_REVISION
+    revision = engine.minimax_h3.Pipeline.revision
+    if server_args.revision not in (None, revision):
+        raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={revision}")
+    server_args.revision = revision
 
     overridden = [
         f"{option}.{component}"

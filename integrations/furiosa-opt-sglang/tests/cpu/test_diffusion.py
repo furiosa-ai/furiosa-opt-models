@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from integrations.conftest import Inventory
 
 from furiosa_opt_sglang.minimax_h3 import (
     _AudioDecoderModule,
@@ -133,7 +134,7 @@ def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
 def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import furiosa_opt_engine.minimax_h3_inputs as inputs
+    import furiosa_opt_engine.diffusion.minimax_h3.inputs as inputs
 
     observed: dict[str, object] = {}
 
@@ -235,15 +236,18 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
     monkeypatch.setattr(minimax_h3.current_platform, "is_cpu", lambda: True)
     options = _server_args()
     normalize_and_validate_options(options)
-    assert options.revision == "42ed227ee7df40d41602854ae760620d6eb651fe"
+    assert options.revision == Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
     options = _server_args(model_subfolder="fl2va")
     normalize_and_validate_options(options)
     assert options.model_subfolder == "FL2VA"
 
-    options = _server_args(model_variant="", model_subfolder="")
+    options = _server_args(model_variant="", model_subfolder=None)
     normalize_and_validate_options(options)
     assert options.model_variant is None and options.model_subfolder is None
+
+    with pytest.raises(ValueError, match="model_subfolder must be FL2VA"):
+        normalize_and_validate_options(_server_args(model_subfolder=""))
 
     normalize_and_validate_options(_server_args(component_quantizations={"transformer": None}))
 
