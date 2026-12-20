@@ -1,4 +1,7 @@
 //! Shared Python boundary for engine-owned diffusion requests.
+//!
+//! H3 also keeps direct component views for existing callers; Wan exposes its
+//! complete text-to-video pipeline. Both use this callback and registration.
 
 use super::{minimax_h3, wan};
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};

@@ -90,7 +90,7 @@ Native precomputed text maps to `encoded_prompt` and `token_tags`; both fields a
 Existing component preparation methods retain their direct-call contracts.
 
 `diffusion.WanPipeline.sampling(boundary_ratio)` returns the engine's compiled steps, flow shift and high/low guidance without opening a device.
-Both framework adapters consume these settings.
+Both framework adapters need these fixed Wan profile defaults before loading a device. H3 reads its shifts from the checked checkpoint and selects its solver per request, so it has no equivalent static sampling value.
 
 For [Wan 2.1 and 2.2](../serving/diffusion.md#wan-21-and-22), `diffusion.WanPipeline.check(checkpoint)` validates component configurations before reading weights or opening a device.
 `diffusion.WanPipeline.load(checkpoint, device)` returns a four-chip pipeline.

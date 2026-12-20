@@ -51,7 +51,11 @@ __all__ = [
 @final
 @dataclass(frozen=True)
 class WanSampling:
-    """Compiled UniPC and guidance settings for one checked Wan checkpoint."""
+    """Compiled Wan defaults that native adapters need before loading a device.
+
+    H3's shifts come from its checked checkpoint and its solver is chosen per request,
+    so it has no equivalent checkpoint-independent sampling defaults.
+    """
 
     steps: int
     flow_shift: float

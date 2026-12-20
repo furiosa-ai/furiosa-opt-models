@@ -87,11 +87,14 @@ class GenerationOutput:
     r"""
     Completed model values with optional request-owned latent history.
     """
-
-    video: typing.Any
-    audio: typing.Any
-    trajectory_latents: typing.Any | None
-    trajectory_timesteps: typing.Any | None
+    @property
+    def video(self) -> typing.Any: ...
+    @property
+    def audio(self) -> typing.Any: ...
+    @property
+    def trajectory_latents(self) -> typing.Any | None: ...
+    @property
+    def trajectory_timesteps(self) -> typing.Any | None: ...
 
 @typing.final
 class H3Pipeline(Component):
@@ -140,7 +143,6 @@ class H3Pipeline(Component):
             NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
             RuntimeError: The device fails.
         """
-
     def generate(
         self,
         video_noise: engine.HostTensor,

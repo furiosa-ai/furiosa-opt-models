@@ -146,7 +146,7 @@ vLLM-Omni refuses sleep/wake, framework weight offloading, quantization override
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
 
-### Tests
+### H3 tests
 
 H3 device tests use the `model(name="MiniMaxAI/MiniMax-H3")` marker for selection and the generic `local_checkpoint` marker for local inputs.
 They run only when `--checkpoint PATH` is supplied and require four free chips. The checkpoint option is registered by the selected NPU suite; include its test path in the command.
@@ -316,3 +316,27 @@ SGLang returns its native generated-media result and writes MP4 output through i
 Wan requires one CPU control worker, native seeded CPU generators and all engine compute components.
 Compilation, framework caches, component offloading, LoRA, alternate precision, conditioning media and trajectory outputs are refused.
 The compiled engine accepts exactly 9 or 81 frames; SGLang's synthetic warmup uses 9.
+
+### Wan tests
+
+The vLLM-Omni and SGLang Diffusion NPU cases each run 9, 81, then 9 frames in one worker. They use two steps for Wan 2.1 and three for Wan 2.2, which reaches both experts. Replaying the short request checks seeded noise and causal decoder state. Select the model marker and local checkpoint path for the Wan version under test; these commands show Wan 2.2.
+
+=== "vLLM-Omni"
+
+    Install the `omni` extra, then run:
+
+    ```bash
+    python -m pytest -m 'model(name="Wan-AI/Wan2.2-T2V-A14B-Diffusers")' \
+      --checkpoint /path/to/Wan2.2-T2V-A14B-Diffusers \
+      integrations/furiosa-opt-vllm/tests/npu/test_wan.py
+    ```
+
+=== "SGLang Diffusion"
+
+    Install the `diffusion` extra, then run:
+
+    ```bash
+    python -m pytest -m 'model(name="Wan-AI/Wan2.2-T2V-A14B-Diffusers")' \
+      --checkpoint /path/to/Wan2.2-T2V-A14B-Diffusers \
+      integrations/furiosa-opt-sglang/tests/npu/test_wan.py
+    ```
