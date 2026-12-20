@@ -13,7 +13,7 @@ use furiosa_opt_std::prelude::*;
 
 pub use super::readout::{HeadRows, OutputHead, PatchValues};
 pub(super) use conditioning::BlockModulation;
-pub(super) use conditioning::StepRows;
+pub(in crate::models::diffusion::wan) use conditioning::StepRows;
 pub use conditioning::{
     Conditioning, PromptInput, Schedule, StepInput, TextWidth, Timestep, step_input,
 };
