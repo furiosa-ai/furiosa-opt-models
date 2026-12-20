@@ -69,16 +69,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 "def __getitem__(self, rows: slice)",
                 "def __getitem__(self, rows: slice, /)",
             );
-            text = patch(
-                text,
-                "__all__ = [",
-                "from . import diffusion\n\n__all__ = [",
-            );
-            text = patch(
-                text,
-                "    \"decoder\",\n",
-                "    \"decoder\",\n    \"diffusion\",\n",
-            );
             "__init__.pyi".to_string()
         } else {
             let full_prefix = format!("{package}.");
@@ -86,6 +76,11 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 .strip_prefix("engine.")
                 .or_else(|| name.strip_prefix(&full_prefix))
                 .ok_or_else(|| io::Error::other(format!("unexpected stub module: {name}")))?;
+            // `pyo3_stub_gen` synthesizes parent modules for the native class path. `diffusion`
+            // is a Python package, so its hand-written package stub owns that import surface.
+            if submodule == "diffusion" {
+                continue;
+            }
             {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
