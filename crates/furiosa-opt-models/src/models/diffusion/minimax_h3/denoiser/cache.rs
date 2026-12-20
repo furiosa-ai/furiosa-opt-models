@@ -4,8 +4,9 @@
 //! operations use only the checked initialized prefix, retaining every rounding boundary.
 //! Callers own destinations, operands and metadata through completion of their readers.
 
-use super::super::{request, transformer};
+use super::super::request;
 use super::launch::EmbeddedTime;
+use super::transformer;
 use crate::models::diffusion::minimax_h3::embeddings::{Chips, Time, Width};
 use crate::ops::{
     index::{packed::Table, scatter::Store},

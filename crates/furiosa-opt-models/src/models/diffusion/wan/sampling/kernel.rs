@@ -1,5 +1,5 @@
 use super::super::Chips;
-use super::super::readout::{HeadRows, PatchValues};
+use super::super::denoiser::readout::{HeadRows, PatchValues};
 use super::{Latent, schedule::Step};
 use crate::Op;
 use crate::tensor::scalar;

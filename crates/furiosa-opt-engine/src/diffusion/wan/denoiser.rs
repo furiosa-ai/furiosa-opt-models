@@ -3,11 +3,13 @@
 use super::experts::{Active, Expert, Loading};
 use crate::{forward_four, residency::Completion};
 use furiosa_opt_models::models::diffusion::wan::{
-    LAYERS,
-    attention::{Prompt, PromptPack, Rows, Video},
-    block::Condition,
+    denoiser::{
+        LAYERS,
+        attention::{Prompt, PromptPack, Rows, Video},
+        block::Condition,
+        stages::{HeadRows, PromptInput, Timestep},
+    },
     sampling::Latent,
-    stages::{HeadRows, PromptInput, Timestep},
 };
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_std::{prelude::*, runtime::launch};

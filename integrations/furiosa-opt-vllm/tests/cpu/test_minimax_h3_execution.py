@@ -6,7 +6,7 @@ from integrations.diffusion import capture_requests
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_patchify_video_latent
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 
-from furiosa_opt_vllm.omni.h3 import seeded_noise
+from furiosa_opt_vllm.omni.minimax_h3.pipeline import seeded_noise
 
 
 @pytest.fixture(autouse=True)
@@ -56,20 +56,25 @@ def test_native_step_configuration_preserves_runner_cache_restriction() -> None:
 
 
 @pytest.mark.parametrize("cache", [False, True], ids=["uncached", "tea-cache"])
-def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags(cache: bool) -> None:
+def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags(
+    cache: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     import numpy as np
     from torch import nn
+    from vllm_omni.diffusion import cancellation
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
 
-    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+    from furiosa_opt_vllm.omni.minimax_h3.pipeline import H3Pipeline
 
+    check_cancellation = Mock()
+    monkeypatch.setattr(cancellation, "check_request_cancellation", check_cancellation)
     hidden = torch.arange(3 * 5120, dtype=torch.float32).reshape(3, 5120).to(torch.bfloat16)
     tags = torch.tensor([1, 1, 1], dtype=torch.int64)
     conditioning = MiniMaxH3EncoderConditioning(
@@ -115,6 +120,14 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags(cach
         request_id="encoded",
     )
     pipeline.forward(DiffusionRequestBatch([request]))
+    checkpoint = generate.call_args.kwargs["checkpoint"]
+    assert callable(checkpoint)
+    check_cancellation.assert_called_once_with()
+    cancelled = LookupError("request cancelled")
+    check_cancellation.side_effect = cancelled
+    with pytest.raises(LookupError) as caught:
+        checkpoint(1, 50)
+    assert caught.value is cancelled
     accepted = generate.call_args.args[0]
     assert accepted.kind == "h3"
     assert accepted.kwargs.get("cache_enabled", False) is cache
@@ -139,7 +152,7 @@ def test_source_media_is_refused_before_engine_execution() -> None:
     from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+    from furiosa_opt_vllm.omni.minimax_h3.pipeline import H3Pipeline
 
     generate = Mock()
     pipeline = H3Pipeline(
@@ -170,7 +183,7 @@ def test_native_step_protocol_keeps_velocity_rows_and_session_identity(
     from vllm_omni.diffusion.worker.utils import StepRequestState
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+    from furiosa_opt_vllm.omni.minimax_h3.pipeline import H3Pipeline
 
     rows = np.zeros((3, 96), dtype=np.float32)
     velocity = np.full_like(rows, 2.0)

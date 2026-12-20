@@ -192,7 +192,9 @@ impl Request for Session {
         self.transfer()
     }
     fn progress(&self) -> Progress {
-        self.current().expect("active run session")
+        // Only the internal driver observes this after validate; public Session::progress is fallible.
+        self.current()
+            .expect("the driver validated this session before progress")
     }
     async fn step(&mut self) -> io::Result<()> {
         self.step_inner().await

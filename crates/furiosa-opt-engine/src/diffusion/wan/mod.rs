@@ -2,12 +2,12 @@
 
 mod denoiser;
 mod experts;
+mod generation;
 mod load;
-mod sampling;
 mod state;
 mod text;
 mod video;
 
-pub(super) use state::Request;
+pub(super) use generation::Request;
+pub use generation::{Frames, GenerationInput, GenerationOutput};
 pub(crate) use state::State;
-pub use state::{Frames, GenerationOutput};

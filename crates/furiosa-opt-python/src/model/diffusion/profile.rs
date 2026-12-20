@@ -87,17 +87,9 @@ pub(super) struct WanProfile {
 #[pymethods]
 impl WanProfile {
     fn noise_shape(&self, num_frames: usize) -> PyResult<(usize, usize, usize, usize)> {
-        let model = if self.boundary_ratio.is_some() {
-            engine::Model::Wan22
-        } else {
-            engine::Model::Wan21
-        };
-        let engine::Profile::Wan(profile) = model.profile() else {
-            unreachable!()
-        };
-        let [c, t, h, w] = profile
-            .noise_shape(num_frames)
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let [c, t, h, w] = engine::WanFrames::try_from(num_frames)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+            .noise_shape();
         Ok((c, t, h, w))
     }
 }

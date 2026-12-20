@@ -1,7 +1,10 @@
 //! Checked components of single- and dual-transformer Wan text-to-video snapshots.
 
 use super::sampling::Profile;
-use super::{Config, Transformer, located, sampling, text, video};
+use super::{
+    denoiser::{Config, Transformer},
+    located, sampling, text, video,
+};
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::models::Family;
 use crate::models::config::{self, Absent, Literal};

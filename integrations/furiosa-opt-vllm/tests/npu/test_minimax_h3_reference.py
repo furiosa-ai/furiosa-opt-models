@@ -28,7 +28,7 @@ from integrations.h3 import checkpoint as resolve_checkpoint
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import StepRequestState
 
-    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+    from furiosa_opt_vllm.omni.minimax_h3.pipeline import H3Pipeline
 
 pytestmark = [
     pytest.mark.local_checkpoint,
@@ -213,7 +213,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
-    from furiosa_opt_vllm.omni.h3 import H3Pipeline
+    from furiosa_opt_vllm.omni.minimax_h3.pipeline import H3Pipeline
     from furiosa_opt_vllm.omni.pipeline import Runner
 
     del h3_distributed

@@ -22,7 +22,7 @@ impl Control for () {
 
 /// An exclusively admitted model request. Dropping it retires its execution and cache state.
 #[allow(async_fn_in_trait)]
-pub trait Request {
+pub(crate) trait Request {
     type Output;
 
     /// Validate/transfer an accepted handle before frontend callbacks observe its state.
@@ -37,7 +37,10 @@ pub trait Request {
 
 /// Execute a model's checked schedule and consume its decoder through the same lifecycle.
 /// Generation entry points also checkpoint before preparation; this first checkpoint follows it.
-pub async fn run<R: Request, C: Control>(mut request: R, control: &mut C) -> io::Result<R::Output> {
+pub(crate) async fn run<R: Request, C: Control>(
+    mut request: R,
+    control: &mut C,
+) -> io::Result<R::Output> {
     loop {
         request.validate()?;
         let progress = request.progress();

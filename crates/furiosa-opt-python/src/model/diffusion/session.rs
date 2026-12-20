@@ -200,7 +200,9 @@ impl Session {
         checkpoint: Option<Py<PyAny>>,
     ) -> Result<H3Prediction, Error> {
         let mut control = Callback::new(checkpoint, py)?;
-        let mut decision = Decision::new(decide, py)?;
+        let mut decision = decide
+            .map(|function| Decision::new(function, py))
+            .transpose()?;
         let input = input
             .map(|input| {
                 input
@@ -215,16 +217,19 @@ impl Session {
             .transpose()?;
         let result = py.detach(|| {
             self.access(|session| {
-                let enabled = decision.function.is_some();
-                let mut policy = |means| decision.call(means);
-                Ok(block_on(session.predict(
-                    input,
-                    &mut control,
-                    if enabled { Some(&mut policy) } else { None },
-                ))?)
+                let mut policy = decision
+                    .as_mut()
+                    .map(|decision| move |means| decision.call(means));
+                let policy = policy.as_mut().map(|policy| {
+                    policy as &mut (dyn FnMut(Option<(f32, f32)>) -> io::Result<bool> + Send)
+                });
+                Ok(block_on(session.predict(input, &mut control, policy))?)
             })
         });
-        if let Some(error) = decision.error.take().or_else(|| control.take_error()) {
+        if let Some(error) = decision
+            .and_then(|decision| decision.error)
+            .or_else(|| control.take_error())
+        {
             return Err(error.into());
         }
         let result = result?;
@@ -307,15 +312,12 @@ impl Drop for Active<'_> {
 }
 
 struct Decision {
-    function: Option<Py<PyAny>>,
+    function: Py<PyAny>,
     error: Option<PyErr>,
 }
 impl Decision {
-    fn new(function: Option<Py<PyAny>>, py: Python<'_>) -> PyResult<Self> {
-        if function
-            .as_ref()
-            .is_some_and(|function| !function.bind(py).is_callable())
-        {
+    fn new(function: Py<PyAny>, py: Python<'_>) -> PyResult<Self> {
+        if !function.bind(py).is_callable() {
             return Err(PyTypeError::new_err("H3 cache decision must be callable"));
         }
         Ok(Self {
@@ -324,11 +326,12 @@ impl Decision {
         })
     }
     fn call(&mut self, means: Option<(f32, f32)>) -> io::Result<bool> {
-        let function = self.function.as_ref().expect("enabled cache decision");
-        Python::attach(|py| function.call1(py, (means,))?.extract::<bool>(py)).map_err(|error| {
-            self.error = Some(error);
-            io::Error::other("H3 cache decision failed")
-        })
+        Python::attach(|py| self.function.call1(py, (means,))?.extract::<bool>(py)).map_err(
+            |error| {
+                self.error = Some(error);
+                io::Error::other("H3 cache decision failed")
+            },
+        )
     }
 }
 
@@ -336,10 +339,7 @@ fn closed() -> PyErr {
     PyRuntimeError::new_err("diffusion session has already been consumed or cancelled")
 }
 fn row_shapes() -> ([usize; 2], [usize; 2]) {
-    let engine::Profile::H3(profile) = engine::Model::H3.profile() else {
-        unreachable!()
-    };
-    profile.row_shapes
+    engine::H3Profile::default().row_shapes
 }
 fn host_rows(video: &HostTensor, audio: &HostTensor) -> Result<engine::H3Latents, Error> {
     let shapes = row_shapes();

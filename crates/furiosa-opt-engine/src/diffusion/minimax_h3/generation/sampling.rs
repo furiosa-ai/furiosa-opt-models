@@ -271,6 +271,14 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+pub(super) fn renoise(values: &mut [f32], noise: &[f32], sigma: f32) {
+    for (value, &noise) in values.iter_mut().zip(noise) {
+        let model = (1.0_f32 - sigma) * *value;
+        let random = sigma * noise;
+        *value = model + random;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +435,15 @@ mod tests {
         assert!(!cache.decide(&mut accumulated, Some((0.25, 1.0))));
         assert!(cache.decide(&mut accumulated, Some((0.25, 1.0))));
         assert_eq!(accumulated, 0.0);
+    }
+
+    #[test]
+    fn refinement_restarts_both_modalities_at_their_own_sigmas() {
+        let mut video = [1.0, -1.0];
+        let mut audio = [4.0, 2.0];
+        renoise(&mut video, &[3.0, 1.0], 0.5);
+        renoise(&mut audio, &[2.0, 6.0], 0.25);
+        assert_eq!(video, [2.0, 0.0]);
+        assert_eq!(audio, [3.5, 3.0]);
     }
 }

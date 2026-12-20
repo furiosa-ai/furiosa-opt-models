@@ -82,3 +82,24 @@ Python centrally registers one Pipeline, tagged GenerationRequest, GenerationOut
 See [Diffusion serving](../serving/diffusion.md) for supported profiles and native framework commands.
 
 H3 supports a typed external scheduler mode under the same Pipeline/Session boundary. The [request-mode table](../reference/python.md#diffusion-sessions) lists the valid managed and external operations. H3 step inputs carry modality rows/times, predictions carry velocities, and final latents are a separate decode input. Managed H3 predict/advance retains audio prediction and solver history in Rust; external H3 leaves the solver between predictions to its caller. Wan uses the common managed step/decode lifecycle with owned expert and device handles. Its UniPC device history is model-specific; no empty external Wan component interface is added.
+
+### Diffusion responsibility paths
+
+Equivalent concerns use matching paths; module size reflects each model's actual computation.
+
+| Layer | H3 | Wan | Ownership |
+| --- | --- | --- | --- |
+| Model weights/math | `models/diffusion/minimax_h3/denoiser/` | `models/diffusion/wan/denoiser/` | Transformer weight trees, blocks and numerical leaves |
+| Component weights/math | `minimax_h3/text/`, `video/`, `audio/` | `wan/text/`, `video/` | Actual encoder and decoder architectures |
+| Engine resident state | `diffusion/minimax_h3/state.rs` | `diffusion/wan/state.rs` | Loaded weights and reusable model workspace |
+| Engine request execution | `minimax_h3/generation/{mod.rs,types.rs,sampling.rs}` | `wan/generation/{mod.rs,types.rs,sampling.rs}` | Typed inputs/results and per-request numerical state |
+| Python conversion | `model/diffusion/minimax_h3.rs` | `model/diffusion/wan.rs` | Thin conversion into typed Rust inputs |
+| vLLM adapter | `omni/minimax_h3/{pipeline.py,config.py}` | `omni/wan/{pipeline.py,config.py}` | Native request/output and option contracts |
+| SGLang adapter | `minimax_h3/{pipeline.py,config.py}` | `wan/{pipeline.py,config.py}` | Native stages and option contracts |
+| CPU model contracts | `test_minimax_h3_execution.py` | `test_wan_execution.py` | Native input/noise/output and shared callback contracts |
+
+Pipeline selection, device/session admission, execution control and canonical output remain diffusion-wide. vLLM's shared adapter and SGLang's shared generation stage own their identical lifecycle behavior; model packages own distinct native protocols. vLLM's Hub/registry checks remain in `test_omni.py`, while model execution cases live together in the paired files.
+
+H3 additionally needs joint text/audio/video packing, streamed text budgeting, TeaCache and audio decoding. Its `generation/computation.rs` owns that joint preparation and media policy, and its denoiser owns a separate refiner/transformer subtree. Wan needs resident UMT5, CFG/UniPC, causal video history and optional high/low experts. Those are model-specific state/math, not a common parameter bag. H3's checkpoint tokenizer/processor skeleton stays in `omni/minimax_h3/native.py`; SGLang's native release and VAE metadata stay in its H3 config. No empty counterpart modules are added.
+
+Public frame/input mismatches return errors. Retained panic sites enforce private checked packing/materialized tensor or compile-time kernel geometry invariants; the generic request driver is internal and validates Session ownership before observing its infallible model progress. Public `Session.progress` remains fallible.

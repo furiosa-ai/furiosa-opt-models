@@ -13,11 +13,10 @@ from typing import TYPE_CHECKING, Any, cast, final
 from torch import nn
 from typing_extensions import override
 from vllm_omni.diffusion.data import OmniDiffusionConfig
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
-from .components import construct
 from .generation import PipelineAdapter
+from .minimax_h3.native import construct
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -27,7 +26,8 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     """Place one engine pipeline for the lifetime of the Omni worker."""
     import furiosa_opt_engine as engine
 
-    assert od_config.model is not None
+    if od_config.model is None:
+        raise ValueError("a pipeline checkpoint is required")
     if od_config.model_class_name == "MiniMaxH3Pipeline":
         normalize_and_validate_options(od_config, None)
     path = directory(od_config)
@@ -89,7 +89,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
     pipeline = engine.diffusion.Pipeline.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
-    from .h3 import H3Pipeline
+    from .minimax_h3 import H3Pipeline
 
     return H3Pipeline(pipeline, registered, od_config)
 
@@ -97,50 +97,26 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
 def normalize_and_validate_options(
     od_config: OmniDiffusionConfig, boundary_ratio: float | None
 ) -> None:
-    """Pin the H3 revision and reject unsupported choices before fetching checkpoint weights."""
-    import furiosa_opt_engine as engine
+    """Validate common worker requirements and dispatch the native model configuration."""
 
     wan = od_config.model_class_name == "WanPipeline"
     name = "Wan" if wan else "H3"
-    if not wan:
-        if od_config.streaming_output:
-            raise NotImplementedError(
-                "H3 step execution does not support progressive streaming output"
-            )
-        if od_config.step_execution:
-            if od_config.max_num_seqs != 1:
-                raise NotImplementedError("H3 step execution requires max_num_seqs=1")
-            if od_config.cache_backend not in (None, "none"):
-                raise NotImplementedError(
-                    "native Omni step execution does not support cache_backend"
-                )
-        revision = cast(engine.diffusion.H3Profile, engine.diffusion.Model.H3.profile).revision
-        if od_config.revision not in (None, revision):
-            raise NotImplementedError(f"H3 requires revision={revision}")
-        od_config.revision = revision
     if od_config.parallel_config.world_size != 1:
         raise NotImplementedError(f"one Omni worker drives the {name} pipeline's four RNGD chips")
     if od_config.enable_sleep_mode:
         raise NotImplementedError(f"{name} pipeline sleep/wake is not implemented")
-    if resolve_offload(od_config).strategy is not OffloadStrategy.NONE:
-        if wan:
-            raise NotImplementedError("the Wan engine owns weight placement without offloading")
-        raise NotImplementedError(
-            "the H3 engine owns encoder streaming and resident decoder weights"
-        )
     if od_config.quantization_config is not None or od_config.lora_path:
         raise NotImplementedError(f"{name} loads its checkpoint precision without LoRA adapters")
-    caches = (None, "none") if wan else (None, "none", "tea_cache")
-    if od_config.cache_backend not in caches:
-        raise NotImplementedError(
-            f"{name} cache backend {od_config.cache_backend!r} is not implemented"
-        )
     if not od_config.enforce_eager:
         raise NotImplementedError(f"the {name} engine requires enforce_eager=True")
     if wan:
-        from .wan import validate_config
+        from .wan.config import validate_config
 
         validate_config(od_config, boundary_ratio)
+    else:
+        from .minimax_h3.config import validate_config
+
+        validate_config(od_config)
 
 
 def directory(od_config: OmniDiffusionConfig) -> Path:

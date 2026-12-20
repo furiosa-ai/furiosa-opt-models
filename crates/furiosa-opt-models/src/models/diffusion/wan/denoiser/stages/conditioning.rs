@@ -1,7 +1,7 @@
+use super::super::super::sampling::Steps;
 use super::super::attention::{PromptRows, Rows};
 use super::super::modulation::{FeaturePart, Table};
 use super::super::residual::{ShiftScale, Shifts};
-use super::super::sampling::Steps;
 use super::super::{Chips, FREQUENCY, Hidden, TEXT};
 use super::Bf16Projection;
 use crate::load::{Context, Load, LoadError, Named};

@@ -1,8 +1,8 @@
 //! Wan's UMT5-XXL prompt encoder. Each four-chip call serves one right-padded prompt.
 
 use super::Chips;
-use super::attention::PromptRows;
-use super::stages::{PromptInput, TextWidth as Hidden};
+use super::denoiser::attention::PromptRows;
+use super::denoiser::stages::{PromptInput, TextWidth as Hidden};
 use crate::load::{Checkpoint, Context, Load, LoadError, Named};
 use crate::models::Family;
 use crate::models::config::{self, Absent, Constant, Enabled, Literal, Size};

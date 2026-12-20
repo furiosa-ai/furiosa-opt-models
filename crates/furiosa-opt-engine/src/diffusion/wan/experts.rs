@@ -4,7 +4,9 @@
 use crate::residency::{Cells, Pending, Resident};
 use furiosa_opt_models::load::LoadError;
 use furiosa_opt_models::models::diffusion::wan::{
-    Experts, LAYERS, Transformer, block::Block, sampling::Profile, stages::Stages,
+    Experts,
+    denoiser::{LAYERS, Transformer, block::Block, stages::Stages},
+    sampling::Profile,
 };
 use furiosa_opt_std::prelude::Device;
 use std::{io, sync::Arc};

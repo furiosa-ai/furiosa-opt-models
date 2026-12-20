@@ -3,12 +3,12 @@
 //! Joint attention takes fourteen heads per chip, orders Q/K features for partial rotary and
 //! gathers rows in nonuniform tiles. The refiner replicates all heads on four chips and keeps
 //! checkpoint feature order. These owning trees reuse public loaders and numerical leaves.
-//! The refiner uses a finite text envelope; joint Live execution uses [`super::joint::Context`].
+//! The refiner uses a finite text envelope; joint Live execution uses [`super::super::joint::Context`].
 //! Request state supplies visibility and runtime lengths separately from these weights.
 
-use super::Placement;
-use super::embeddings::{Chips, EPSILON, Time, Width};
-use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
+use super::super::Placement;
+use super::super::embeddings::{Chips, EPSILON, Time, Width};
+use super::super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
 use crate::load::{Load, Named};
 use crate::modules::parallel::{Exchanged, Gathered};
 use crate::modules::residual::Residual;
@@ -51,8 +51,8 @@ pub type Block<W = Width, A = Attended, F = Expanded, T = Time, X = Hbm, Tiles =
     >;
 
 /// Packed joined QKV, explicit head norms, optimized attention and whole head-to-row exchange.
-/// The Live call uses [`super::joint::Context`]; the adaptive block also binds request spans
-/// through [`super::denoiser::WithSpans`]. Loading alone does not validate the numerical call.
+/// The Live call uses [`super::super::joint::Context`]; the adaptive block also binds request spans
+/// through [`super::WithSpans`]. Loading alone does not validate the numerical call.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> = attention::Full<
@@ -267,7 +267,7 @@ pub type GatherTiles = InTiles<GATHER_BODY, DEFAULT_GATHER_TILES, GATHER_HEAD>;
 
 /// Score multiplier fixed by the 128-feature heads.
 pub const SCALE: usize = geometry::scale(flash::Head::SIZE);
-pub(super) const REFINER_DEPTH: usize = 2;
+pub(in crate::models::diffusion::minimax_h3) const REFINER_DEPTH: usize = 2;
 
 axes![
     Attended = 7168,
@@ -290,7 +290,7 @@ impl<W: AxisName> AxisName for Heads<W> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::embeddings::tests::{Host, IMAGES, Image};
+    use super::super::super::embeddings::tests::{Host, IMAGES, Image};
     use super::*;
     use crate::load::{Checkpoint, Context, Load, LoadError};
     use crate::tensor::parallel::Part;
@@ -307,12 +307,12 @@ mod tests {
         use crate::load::{Checkpoint, Context, Load, Named};
         use crate::models::diffusion::minimax_h3::denoiser::WithSpans;
         use crate::models::diffusion::minimax_h3::{
+            denoiser::transformer,
             embeddings::Chips,
             joint,
             packing::Capacity,
             positions::Positions,
             request::{BlockInputs, BlockPlan},
-            transformer,
         };
         use crate::ops::attention::flash::{Head, Span, Visible};
         use crate::ops::collective::Pieces;
@@ -838,7 +838,7 @@ mod tests {
 
         use crate::Module;
         use crate::load::{Checkpoint, Context, Load, Named};
-        use crate::models::diffusion::minimax_h3::transformer;
+        use crate::models::diffusion::minimax_h3::denoiser::transformer;
         use crate::modules::attention;
         use crate::ops::attention::flash::{KeyCount, Span as KeySpan, Visible};
         use crate::ops::index::packed::Span;

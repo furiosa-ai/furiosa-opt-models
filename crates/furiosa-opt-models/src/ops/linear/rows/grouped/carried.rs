@@ -19,7 +19,8 @@ impl<I: AxisName, O: AxisName, R: AxisName, const TRANSFER: bool> AxisName
 {
     const NAME: Ident = Ident::new("PrefetchColumns");
     const SIZE: usize = {
-        let plan = grouped_prefetch(I::SIZE, O::SIZE, R::SIZE).unwrap();
+        let plan = grouped_prefetch(I::SIZE, O::SIZE, R::SIZE)
+            .expect("carried prefetch axes require a supported projection");
         if TRANSFER {
             plan.transfer
         } else {
@@ -153,7 +154,8 @@ impl<I: AxisName, O: AxisName, R: AxisName, C: M, Bias: Offset<I, O, R, C>>
             let pairs = Bs::<R>::SIZE / 2 - 1;
             let staged = const {
                 if PREFETCH {
-                    let plan = grouped_prefetch(I::SIZE, O::SIZE, R::SIZE).unwrap();
+                    let plan = grouped_prefetch(I::SIZE, O::SIZE, R::SIZE)
+                        .expect("carried prefetch axes require a supported projection");
                     let pieces = plan.columns / plan.transfer;
                     assert!(pieces + 2 <= Bs::<R>::SIZE / 2);
                     pieces

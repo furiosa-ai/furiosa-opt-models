@@ -5,7 +5,7 @@
 //! metadata, refined text and scratch remain outside this tree. The parent pipeline supplies
 //! the transformer's physical checkpoint prefix; this owner consumes its whole weight subtree.
 
-use super::{embeddings, transformer};
+use super::embeddings;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError, Named};
 use crate::modules::diffusion::{Head, PairedHead};
 use crate::tensor::memory::{Hbm, residency::Residency};
@@ -17,6 +17,7 @@ pub use spans::WithSpans;
 pub mod cache;
 pub mod launch;
 mod spans;
+pub mod transformer;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 /// The default four-chip weight tree, retaining each joint block as its own parameter owner.

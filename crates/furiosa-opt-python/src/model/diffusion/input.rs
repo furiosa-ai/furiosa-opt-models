@@ -33,7 +33,10 @@ pub(super) fn floats(host: &HostTensor) -> PyResult<Vec<f32>> {
     }
     Ok(host
         .buffer
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
         .collect())
 }

@@ -4,8 +4,8 @@
 //! layout of the denoiser readout.
 
 use super::Chips;
-use super::readout::PatchValues;
-use super::stages::StepRows;
+use super::denoiser::readout::PatchValues;
+use super::denoiser::stages::StepRows;
 use furiosa_opt_std::prelude::*;
 use std::io;
 

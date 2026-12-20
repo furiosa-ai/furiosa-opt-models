@@ -1,6 +1,10 @@
 //! Owned checkpoint schemas checked against the supported H3 execution geometry.
 
-use super::{audio, denoiser, embeddings, positions, text, transformer, video};
+use super::{
+    audio,
+    denoiser::{self, transformer},
+    embeddings, positions, text, video,
+};
 use crate::models::Family;
 use crate::models::config::{self as schema, Constant, Literal, Size};
 use crate::ops::{

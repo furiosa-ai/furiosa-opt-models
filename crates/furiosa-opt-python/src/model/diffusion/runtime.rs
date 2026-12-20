@@ -2,7 +2,7 @@
 //! Model modules only parse their distinct inputs; runtime, admission and callbacks are shared.
 
 use super::{
-    Callback, GenerationOutput, h3,
+    Callback, GenerationOutput, minimax_h3,
     profile::{self, Model},
     wan,
 };
@@ -48,7 +48,7 @@ impl GenerationRequest {
         token_tags: Option<Vec<i64>>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            input: Mutex::new(Some(engine::GenerationRequest::H3(h3::input(
+            input: Mutex::new(Some(engine::GenerationRequest::H3(minimax_h3::input(
                 video_noise,
                 audio_noise,
                 tokens,
@@ -108,7 +108,7 @@ impl GenerationRequest {
         Ok(Self {
             input: Mutex::new(Some(engine::GenerationRequest::H3External(
                 engine::H3ExternalInput {
-                    text: h3::text(tokens, encoded_prompt, token_tags)?,
+                    text: minimax_h3::text(tokens, encoded_prompt, token_tags)?,
                     steps,
                 },
             ))),

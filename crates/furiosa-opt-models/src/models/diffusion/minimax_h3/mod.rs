@@ -22,7 +22,6 @@ pub mod packing;
 pub mod positions;
 pub mod request;
 pub mod text;
-pub mod transformer;
 pub mod video;
 
 /// Placement of the served H3 pipeline.

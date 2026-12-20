@@ -1,13 +1,10 @@
 //! One loaded diffusion runtime: typed model state behind shared device and request ownership.
 
-use super::{H3ExternalInput, H3Input, Session, execution, minimax_h3, wan};
+use super::{H3ExternalInput, H3Input, Session, WanInput, execution, minimax_h3, wan};
 use crate::registry::Pipeline as RegistryPipeline;
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
-use furiosa_opt_models::models::diffusion::wan::{
-    sampling::{Profile as WanPolicy, Steps},
-    video as wan_video,
-};
+use furiosa_opt_models::models::diffusion::wan::sampling::{Profile as WanPolicy, Steps};
 use furiosa_opt_std::prelude::AxisName;
 use std::{io, sync::Arc};
 
@@ -48,15 +45,6 @@ pub struct WanProfile {
 pub enum Profile {
     H3(H3Profile),
     Wan(WanProfile),
-}
-
-#[derive(Clone)]
-pub struct WanInput {
-    pub prompt: Vec<u32>,
-    pub negative_prompt: Vec<u32>,
-    pub noise: Vec<f32>,
-    pub frames: wan::Frames,
-    pub steps: Option<usize>,
 }
 
 /// Exactly one model's valid inputs. Request state is created only after matching the loaded model.
@@ -101,6 +89,36 @@ pub struct Pipeline {
     model: Model,
 }
 
+impl Default for H3Profile {
+    fn default() -> Self {
+        Self {
+            chips: minimax_h3::State::CHIPS,
+            // Release metadata is compiled with the fixed H3 implementation, independent of input.
+            revision: crate::inventory::revision("MiniMaxAI/MiniMax-H3")
+                .expect("the compiled inventory contains the registered H3 revision"),
+            names: ["transformer", "text_encoder", "video_vae", "audio_vae"],
+            noise_shapes: (
+                minimax_h3::State::VIDEO_NOISE_SHAPE,
+                minimax_h3::State::AUDIO_NOISE_SHAPE,
+            ),
+            row_shapes: (
+                [
+                    furiosa_opt_models::models::diffusion::minimax_h3::packing::VIDEO_TOKENS,
+                    furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Patch::SIZE,
+                ],
+                [
+                    furiosa_opt_models::models::diffusion::minimax_h3::packing::AUDIO_TOKENS,
+                    furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Latent::SIZE,
+                ],
+            ),
+            output_shape: minimax_h3::State::OUTPUT_SHAPE,
+            rates: [minimax_h3::State::FPS, minimax_h3::State::AUDIO_SAMPLE_RATE],
+            steps: minimax_h3::Sampling::default().steps,
+            max_text_tokens: minimax_h3::State::MAX_TEXT_TOKENS,
+        }
+    }
+}
+
 impl Model {
     pub fn wan(boundary_ratio: Option<f64>) -> io::Result<Self> {
         match boundary_ratio {
@@ -112,30 +130,7 @@ impl Model {
 
     pub fn profile(self) -> Profile {
         match self {
-            Self::H3 => Profile::H3(H3Profile {
-                chips: minimax_h3::State::CHIPS,
-                revision: crate::inventory::revision("MiniMaxAI/MiniMax-H3")
-                    .expect("pinned H3 revision"),
-                names: ["transformer", "text_encoder", "video_vae", "audio_vae"],
-                noise_shapes: (
-                    minimax_h3::State::VIDEO_NOISE_SHAPE,
-                    minimax_h3::State::AUDIO_NOISE_SHAPE,
-                ),
-                row_shapes: (
-                    [
-                        furiosa_opt_models::models::diffusion::minimax_h3::packing::VIDEO_TOKENS,
-                        furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Patch::SIZE,
-                    ],
-                    [
-                        furiosa_opt_models::models::diffusion::minimax_h3::packing::AUDIO_TOKENS,
-                        furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Latent::SIZE,
-                    ],
-                ),
-                output_shape: minimax_h3::State::OUTPUT_SHAPE,
-                rates: [minimax_h3::State::FPS, minimax_h3::State::AUDIO_SAMPLE_RATE],
-                steps: minimax_h3::Sampling::default().steps,
-                max_text_tokens: minimax_h3::State::MAX_TEXT_TOKENS,
-            }),
+            Self::H3 => Profile::H3(H3Profile::default()),
             Self::Wan21 | Self::Wan22 => {
                 let policy = if self == Self::Wan21 {
                     WanPolicy::Wan21
@@ -198,17 +193,7 @@ impl Model {
 
 impl WanProfile {
     pub fn noise_shape(&self, frames: usize) -> io::Result<[usize; 4]> {
-        let depth = match frames {
-            9 => wan_video::LocalPatches::<9>::DEPTH,
-            81 => wan_video::LocalPatches::<81>::DEPTH,
-            _ => return Err(invalid("Wan accepts 9 or 81 frames")),
-        };
-        Ok([
-            wan_video::LATENT_CHANNELS,
-            depth,
-            wan_video::LATENT_HEIGHT,
-            wan_video::LATENT_WIDTH,
-        ])
+        Ok(wan::Frames::try_from(frames)?.noise_shape())
     }
 }
 
@@ -324,7 +309,11 @@ impl Pipeline {
                     })
                 })?
             }
-            _ => unreachable!("request family checked above"),
+            _ => {
+                return Err(invalid(
+                    "loaded diffusion state does not match the request family",
+                ));
+            }
         };
         Ok(Session::new(request, lease))
     }

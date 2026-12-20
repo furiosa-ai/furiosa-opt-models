@@ -1,7 +1,7 @@
 //! Central registration, shared output and callbacks for the diffusion facade.
 
-mod h3;
 mod input;
+mod minimax_h3;
 mod profile;
 mod runtime;
 mod session;

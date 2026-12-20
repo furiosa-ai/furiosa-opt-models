@@ -92,6 +92,13 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         return_value=plan,
     ):
         stage.forward(batch, server)
+    checkpoint = generate.call_args.kwargs["checkpoint"]
+    assert callable(checkpoint)
+    progress = stage.progress_bar.return_value.__enter__.return_value
+    progress.n = 0
+    checkpoint(50, 50)
+    assert progress.total == 50
+    progress.update.assert_called_once_with(50)
     accepted = generate.call_args.args[0]
     assert accepted.kind == "h3"
     assert "tokens" not in accepted.kwargs

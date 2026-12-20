@@ -15,9 +15,9 @@ pub use minimax_h3::{
 };
 pub use runtime::{
     AudioOutput, GenerationOutput, GenerationRequest, H3Profile, Model, Pipeline, Profile,
-    Trajectory, WanInput, WanProfile,
+    Trajectory, WanProfile,
 };
-pub use wan::Frames as WanFrames;
+pub use wan::{Frames as WanFrames, GenerationInput as WanInput};
 
 pub(crate) mod minimax_h3;
 pub(crate) mod wan;

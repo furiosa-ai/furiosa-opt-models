@@ -5,9 +5,9 @@ use super::{flight::Flight, kernel, weights::Component};
 use crate::residency::{Resident, SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
+    denoiser::transformer,
     embeddings::{self, Chips, Condition as Encoded, Width},
     packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Plan},
-    transformer,
 };
 use furiosa_opt_models::ops::{
     attention::flash,

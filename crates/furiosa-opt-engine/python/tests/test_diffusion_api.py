@@ -49,6 +49,10 @@ def test_wan_tagged_request_constructor_checks_noise_shape() -> None:
     assert request.kind == "wan"
     with pytest.raises(ValueError, match="shape"):
         api.GenerationRequest.wan([1], [1], np.zeros((1, 1, 1, 1), dtype=np.float32), num_frames=9)
+    with pytest.raises(ValueError, match="9 or 81 frames"):
+        api.GenerationRequest.wan(
+            [1], [1], np.zeros((16, 3, 60, 104), dtype=np.float32), num_frames=10
+        )
 
 
 def test_diffusion_public_package_is_exported_from_engine() -> None:

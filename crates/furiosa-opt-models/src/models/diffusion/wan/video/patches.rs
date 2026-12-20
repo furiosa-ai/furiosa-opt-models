@@ -3,7 +3,7 @@
 //! One whole TDMA gather joins the video in chip order. Each frame then uses a per-band
 //! address table to read its live pixels directly from the joined patches.
 
-use super::super::{Chips, PATCH, readout::PatchValues, sampling::Latent as PatchLatent};
+use super::super::{Chips, PATCH, denoiser::readout::PatchValues, sampling::Latent as PatchLatent};
 use super::geometry::{CHIP_COUNT, Geometry, LATENT_HEIGHT, LATENT_WIDTH, Latent};
 use super::input::Input;
 use super::{LATENT_CHANNELS, LatentChannels as Channels};
@@ -183,7 +183,7 @@ const fn local_rows(depth: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::diffusion::wan::stages::PatchGrid;
+    use crate::models::diffusion::wan::denoiser::stages::PatchGrid;
     use crate::tests::{DEVICE, four};
 
     #[tokio::test(flavor = "current_thread")]

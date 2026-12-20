@@ -13,7 +13,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 
-from .generation import PipelineAdapter
+from ..generation import PipelineAdapter
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.utils import InputBatch, StepRequestState

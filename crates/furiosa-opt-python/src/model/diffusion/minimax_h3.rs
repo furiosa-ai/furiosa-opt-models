@@ -25,9 +25,7 @@ pub(in crate::model::diffusion) fn input(
     encoded_prompt: Option<&HostTensor>,
     token_tags: Option<Vec<i64>>,
 ) -> Result<engine::H3Input, Error> {
-    let engine::Profile::H3(profile) = engine::Model::H3.profile() else {
-        unreachable!()
-    };
+    let profile = engine::H3Profile::default();
     if tensor_shape::<5>(video_noise, Dtype::F32, "video_noise")? != profile.noise_shapes.0
         || tensor_shape::<3>(audio_noise, Dtype::F32, "audio_noise")? != profile.noise_shapes.1
     {
@@ -87,12 +85,12 @@ pub(super) fn text(
         let shape = tensor_shape::<2>(prompt, Dtype::BF16, "encoded_prompt")?;
         let hidden_states = prompt
             .buffer
-            .chunks_exact(2)
-            .map(|bytes| {
-                furiosa_opt_std::prelude::bf16::from_bits(u16::from_le_bytes(
-                    bytes.try_into().unwrap(),
-                ))
-            })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .map(furiosa_opt_std::prelude::bf16::from_bits)
             .collect();
         engine::TextInput::Encoded {
             hidden_states,
@@ -101,11 +99,11 @@ pub(super) fn text(
                 .ok_or_else(|| PyValueError::new_err("encoded_prompt requires token_tags"))?,
         }
     } else {
-        engine::TextInput::Tokens(tokens.unwrap())
+        engine::TextInput::Tokens(tokens.ok_or_else(|| {
+            PyValueError::new_err("provide exactly one of tokens or encoded_prompt with token_tags")
+        })?)
     };
-    let engine::Profile::H3(profile) = engine::Model::H3.profile() else {
-        unreachable!()
-    };
+    let profile = engine::H3Profile::default();
     let count = text.count()?;
     if count == 0 || count > profile.max_text_tokens {
         return Err(PyValueError::new_err(format!(

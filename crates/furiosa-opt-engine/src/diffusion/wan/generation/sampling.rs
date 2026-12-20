@@ -1,10 +1,11 @@
 //! Request-local flow UniPC history and launch order for Wan.
 
-use super::{Request, experts::Expert};
+use super::super::experts::Expert;
+use super::Request;
 use crate::forward_four;
 use furiosa_opt_models::models::diffusion::wan::{
+    denoiser::stages::{Conditioning, Timestep, step_input},
     sampling::{self, Advance, Estimate, Latent, Scalars, Step, Steps},
-    stages::{Conditioning, Timestep, step_input},
 };
 use furiosa_opt_std::prelude::*;
 use std::io;

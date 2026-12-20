@@ -2,7 +2,7 @@
 
 use crate::forward_four;
 use furiosa_opt_models::models::diffusion::wan::{
-    stages::PromptInput,
+    denoiser::stages::PromptInput,
     text::{HiddenRows, Prompt, TokenIds, UMT5EncoderModel},
 };
 use furiosa_opt_std::prelude::*;
