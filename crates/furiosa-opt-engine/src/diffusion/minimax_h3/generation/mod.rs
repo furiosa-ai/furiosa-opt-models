@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn encoded_text_keeps_one_validated_hidden_row_and_tag_per_token() {
         let input = TextInput::Encoded {
-            hidden_states: vec![bf16::ONE; 2 * Condition::SIZE],
+            hidden_states: vec![bf16::from_bits(0x3f80); 2 * Condition::SIZE],
             shape: [2, Condition::SIZE],
             token_tags: vec![1, 0],
         };
@@ -515,7 +515,7 @@ mod tests {
             ([2, 1], vec![1, 0]),
         ] {
             let input = TextInput::Encoded {
-                hidden_states: vec![bf16::ONE; 2 * Condition::SIZE],
+                hidden_states: vec![bf16::from_bits(0x3f80); 2 * Condition::SIZE],
                 shape,
                 token_tags: tags,
             };
