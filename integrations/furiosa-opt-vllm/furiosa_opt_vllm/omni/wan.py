@@ -27,7 +27,7 @@ from vllm_omni.diffusion.request import (
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 
-from furiosa_opt_engine.diffusion.wan import Sampling, sampling
+from furiosa_opt_engine.diffusion import WanSampling, wan_sampling
 
 if TYPE_CHECKING:
     from transformers import T5Tokenizer
@@ -62,7 +62,7 @@ def validate_config(config: OmniDiffusionConfig, boundary_ratio: float | None) -
         raise NotImplementedError("Wan requires its text encoder, transformer and VAE")
     if boundary_ratio is not None and not config.model_loaded.get("transformer_2", True):
         raise NotImplementedError("Wan 2.2 requires transformer_2")
-    shift = sampling(boundary_ratio).flow_shift
+    shift = wan_sampling(boundary_ratio).flow_shift
     if config.flow_shift not in (None, shift):
         raise NotImplementedError(f"Wan requires UniPC flow_shift={shift}")
     if config.enable_prompt_embed_cache:
@@ -93,11 +93,11 @@ class WanPipeline(nn.Module):
 
     device = torch.device("cpu")
 
-    def __init__(self, owner: engine.wan.Pipeline, tokenizer: T5Tokenizer) -> None:
+    def __init__(self, owner: engine.diffusion.WanPipeline, tokenizer: T5Tokenizer) -> None:
         super().__init__()
         self.owner = owner
         self.tokenizer = tokenizer
-        self.sampling = sampling(owner.boundary_ratio)
+        self.sampling = wan_sampling(owner.boundary_ratio)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """The Omni loader calls this after the engine has loaded all components."""
@@ -107,6 +107,9 @@ class WanPipeline(nn.Module):
 
     @override
     def forward(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        from vllm_omni.diffusion.cancellation import check_request_cancellation
+
+        check_request_cancellation()
         if batch.num_reqs != 1:
             error = OmniClientError("Wan requires one request per batch")
             return [DiffusionOutput.from_exception(error) for _ in batch.requests]
@@ -131,12 +134,17 @@ class WanPipeline(nn.Module):
             device=self.device,
             dtype=torch.float32,
         )
+
+        def checkpoint(_completed: int, _total: int) -> None:
+            check_request_cancellation()
+
         rgb = self.owner.generate(
             positive_ids,
             negative_ids,
             noise[0].numpy(),
             num_frames=frames,
             num_inference_steps=steps,
+            checkpoint=checkpoint,
         )
         video = VideoMediaOutput(
             tensor=torch.from_numpy(rgb).movedim(-1, 0).unsqueeze(0),
@@ -182,13 +190,13 @@ def prompts(request: OmniDiffusionRequest) -> tuple[str, str]:
     return positive, negative or ""
 
 
-def profile(request: OmniDiffusionRequest, defaults: Sampling) -> tuple[int, int]:
+def profile(request: OmniDiffusionRequest, defaults: WanSampling) -> tuple[int, int]:
     """Resolve the frame and step counts before drawing noise or calling the engine."""
     import furiosa_opt_engine as engine
 
     params = request.sampling_params
     steps = defaults.steps if params.num_inference_steps is None else params.num_inference_steps
-    if type(steps) is not int or not 1 <= steps <= engine.wan.Pipeline.max_steps:
+    if type(steps) is not int or not 1 <= steps <= engine.diffusion.WanPipeline.max_steps:
         raise OmniClientError("Wan num_inference_steps must be between 1 and 128")
     if type(params.num_outputs_per_prompt) is not int or params.num_outputs_per_prompt != 1:
         raise OmniClientError("Wan requires one output per prompt")
@@ -209,9 +217,9 @@ def profile(request: OmniDiffusionRequest, defaults: Sampling) -> tuple[int, int
     else:
         frames = resolve_video_num_frames(frames, default_num_frames=81, is_dummy_run=False)
         if (
-            params.width not in (None, engine.wan.Pipeline.output_size[0])
-            or params.height not in (None, engine.wan.Pipeline.output_size[1])
-            or frames not in engine.wan.Pipeline.frames
+            params.width not in (None, engine.diffusion.WanPipeline.output_size[0])
+            or params.height not in (None, engine.diffusion.WanPipeline.output_size[1])
+            or frames not in engine.diffusion.WanPipeline.frames
         ):
             raise OmniClientError("Wan requires 832x480 and 9 or 81 frames")
     if params.max_sequence_length not in (None, 512):

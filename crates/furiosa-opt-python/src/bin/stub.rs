@@ -70,12 +70,30 @@ fn main() -> pyo3_stub_gen::Result<()> {
                     "def __getitem__(self, rows: slice)",
                     "def __getitem__(self, rows: slice, /)",
                 );
+                // The native diffusion module is private; the Python package exposes its
+                // model pipelines and component views together.
+                text = text.replace("_diffusion", "diffusion");
+                text = patch(
+                    text,
+                    "    \"decoder\",\n",
+                    "    \"decoder\",\n    \"diffusion\",\n",
+                );
                 "__init__.pyi".to_string()
             }
             Some(submodule) => {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
-                format!("{submodule}.pyi")
+                if submodule == "_diffusion" {
+                    text = patch(
+                        text,
+                        "    \"WanPipeline\",\n",
+                        "    \"WanPipeline\",\n    \"WanSampling\",\n    \"wan_sampling\",\n",
+                    );
+                    text.push_str("\n@typing.final\nclass WanSampling:\n    steps: builtins.int\n    flow_shift: builtins.float\n    guidance: builtins.float\n    guidance_2: builtins.float | None\n    boundary_ratio: builtins.float | None\n\ndef wan_sampling(boundary_ratio: builtins.float | None) -> WanSampling: ...\n");
+                    "diffusion/__init__.pyi".to_string()
+                } else {
+                    format!("{submodule}.pyi")
+                }
             }
         };
         if name == "engine.decoder" {

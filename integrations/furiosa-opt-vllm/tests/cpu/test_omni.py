@@ -401,8 +401,8 @@ def wan(boundary_ratio: float | None = None) -> tuple[WanPipeline, Mock]:
         ],
         extra_ids=0,
     )
-    owner = Mock(spec=engine.wan.Pipeline, boundary_ratio=boundary_ratio)
-    return WanPipeline(cast(engine.wan.Pipeline, owner), tokenizer), owner.generate
+    owner = Mock(spec=engine.diffusion.WanPipeline, boundary_ratio=boundary_ratio)
+    return WanPipeline(cast(engine.diffusion.WanPipeline, owner), tokenizer), owner.generate
 
 
 def test_wan_prompt_pair_noise_and_video() -> None:

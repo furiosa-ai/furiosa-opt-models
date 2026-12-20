@@ -13,8 +13,8 @@ from sglang.multimodal_gen.configs.sample.wan import (
 )
 from sglang.multimodal_gen.registry import register_pipeline
 
-from furiosa_opt_engine.diffusion.wan import sampling
-from furiosa_opt_engine.wan import Pipeline
+from furiosa_opt_engine.diffusion import WanPipeline as Pipeline
+from furiosa_opt_engine.diffusion import wan_sampling
 
 from .config import FuriosaWanPipelineConfig
 from .pipeline import FuriosaWanPipeline
@@ -23,8 +23,8 @@ __all__ = ["FuriosaWanPipeline", "FuriosaWanPipelineConfig", "register"]
 
 _SIZE = Pipeline.output_size
 _FRAMES = Pipeline.frames
-_WAN21 = sampling(None)
-_WAN22 = sampling(0.875)
+_WAN21 = wan_sampling(None)
+_WAN22 = wan_sampling(0.875)
 
 
 class _Warmup:

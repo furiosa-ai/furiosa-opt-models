@@ -35,7 +35,7 @@ class H3Pipeline(nn.Module):
     device = torch.device("cpu")
 
     def __init__(
-        self, owner: engine.minimax_h3.Pipeline, native: nn.Module, config: OmniDiffusionConfig
+        self, owner: engine.diffusion.H3Pipeline, native: nn.Module, config: OmniDiffusionConfig
     ) -> None:
         super().__init__()
         self.owner = owner

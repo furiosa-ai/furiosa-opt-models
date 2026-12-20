@@ -1,50 +1,26 @@
 //! Mechanical Python conversion for the native H3 generation lifecycle.
 
+use super::super::diffusion::Callback;
 use super::{Pipeline, floats, tensor_shape};
 use crate::Error;
 use crate::tensor::HostTensor;
-use furiosa_opt_engine::diffusion::{
-    execution::{Control, Progress},
-    minimax_h3 as engine,
-};
+use furiosa_opt_engine::diffusion::minimax_h3 as engine;
 use furiosa_opt_engine::residency::block_on;
 use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::IntoPyArray;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::{io, sync::Arc};
 
 /// Completed model values with optional request-owned latent history.
 #[gen_stub_pyclass]
-#[pyclass(frozen, get_all, module = "engine.minimax_h3")]
+#[pyclass(frozen, get_all, module = "engine._diffusion")]
 pub(super) struct GenerationOutput {
     pub video: Py<PyAny>,
     pub audio: Py<PyAny>,
     pub trajectory_latents: Option<Py<PyAny>>,
     pub trajectory_timesteps: Option<Py<PyAny>>,
-}
-
-struct Callback {
-    function: Option<Py<PyAny>>,
-    error: Option<PyErr>,
-}
-
-impl Control for Callback {
-    fn checkpoint(&mut self, progress: Progress) -> io::Result<()> {
-        let Some(function) = &self.function else {
-            return Ok(());
-        };
-        Python::attach(|py| {
-            function
-                .call1(py, (progress.completed, progress.total))
-                .map(|_| ())
-        })
-        .map_err(|error| {
-            self.error = Some(error);
-            io::Error::other("generation checkpoint failed")
-        })
-    }
 }
 
 pub(super) fn generate(
@@ -83,12 +59,7 @@ pub(super) fn generate(
         .into());
     }
     let py = slf.py();
-    if checkpoint
-        .as_ref()
-        .is_some_and(|function| !function.bind(py).is_callable())
-    {
-        return Err(PyTypeError::new_err("generation checkpoint must be callable").into());
-    }
+    let mut control = Callback::new(checkpoint, py)?;
     let cache = if cache_enabled || cache_threshold.is_some() || cache_coefficients.is_some() {
         let mut cache = engine::TeaCache::default();
         if let Some(threshold) = cache_threshold {
@@ -141,12 +112,8 @@ pub(super) fn generate(
     let component = slf.into_super();
     let _admission = component.admit()?;
     let owner = Arc::clone(&component.pipeline);
-    let mut control = Callback {
-        function: checkpoint,
-        error: None,
-    };
     let result = py.detach(|| block_on(owner.generate(input, &mut control)));
-    if let Some(error) = control.error {
+    if let Some(error) = control.take_error() {
         return Err(error.into());
     }
     let output = result?;

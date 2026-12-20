@@ -47,7 +47,7 @@ Shared engine input contracts are tested in the engine Python CPU suite. The opt
 
 ### Wan pipeline test
 
-The [Wan profiles](../serving/wan.md) use the shared `--checkpoint PATH` option and model marker.
+The [Wan profiles](../serving/diffusion.md#wan-21-and-22) use the shared `--checkpoint PATH` option and model marker.
 Select the matching checkpoint ID to exercise both short and long requests through either native framework:
 
 ```bash

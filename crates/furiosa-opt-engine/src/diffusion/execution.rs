@@ -35,11 +35,24 @@ pub trait Request {
 pub async fn run<R: Request, C: Control>(mut request: R, control: &mut C) -> io::Result<R::Output> {
     loop {
         let progress = request.progress();
+        if progress.completed > progress.total {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "diffusion request advanced past its schedule",
+            ));
+        }
         control.checkpoint(progress)?;
         if progress.completed == progress.total {
             break;
         }
         request.step().await?;
+        let next = request.progress();
+        if next.total != progress.total || next.completed != progress.completed + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "diffusion request did not advance exactly within its schedule",
+            ));
+        }
     }
     let progress = request.progress();
     let output = request.decode().await?;

@@ -17,6 +17,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::PoisonError;
 
+pub(super) mod diffusion;
 pub(super) mod minimax_h3;
 pub(super) mod wan;
 

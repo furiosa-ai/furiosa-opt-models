@@ -161,8 +161,18 @@ impl<'a, R: AxisName> Denoiser<'a, R> {
             )
             .output(&mut output)
             .submit()
-            .accepted()
-            .map_err(io::Error::other)?;
+            .accepted();
+            let submitted = match submitted {
+                Ok(submitted) => submitted,
+                Err(error) => {
+                    // Earlier blocks may have failed before this enqueue failed. Preserve
+                    // their completion error while Flight still waits for every accepted block.
+                    for work in &flight.0 {
+                        work.ended().await.map_err(io::Error::other)?;
+                    }
+                    return Err(io::Error::other(error));
+                }
+            };
             flight.0.push(Completion::new(submitted));
         }
         for work in &flight.0 {

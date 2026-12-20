@@ -1,6 +1,7 @@
 //! One Wan text-to-video pipeline on the device opened by the framework.
 
 use super::Checkpoint;
+use super::diffusion::Callback;
 use crate::tensor::Device;
 use crate::{Context, Error, Shared};
 use furiosa_opt_engine::diffusion::wan as engine;
@@ -18,7 +19,7 @@ use std::sync::PoisonError;
 
 /// A loaded Wan 2.1 T2V 14B or Wan 2.2 T2V A14B model. Calls on its four chips run one at a time.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine.wan")]
+#[pyclass(frozen, name = "WanPipeline", module = "engine._diffusion")]
 pub(super) struct Pipeline {
     model: engine::Pipeline,
     context: Shared,
@@ -122,7 +123,7 @@ impl Pipeline {
     /// Wan 2.2 uses 40 steps, shift 12 and high/low guidance 4 and 3.
     /// The result is a completed FP32 array of shape (frames, 480, 832, 3) with values in [-1, 1].
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.float32]", imports = ("numpy", "numpy.typing")))]
-    #[pyo3(signature = (prompt, negative_prompt, noise, *, num_frames, num_inference_steps=None))]
+    #[pyo3(signature = (prompt, negative_prompt, noise, *, num_frames, num_inference_steps=None, checkpoint=None))]
     fn generate(
         &self,
         py: Python<'_>,
@@ -132,15 +133,21 @@ impl Pipeline {
         noise: PyReadonlyArray4<'_, f32>,
         num_frames: usize,
         num_inference_steps: Option<usize>,
+        checkpoint: Option<Py<PyAny>>,
     ) -> Result<Py<PyAny>, Error> {
+        let mut control = Callback::new(checkpoint, py)?;
         let steps = Steps::try_from(
             num_inference_steps.unwrap_or_else(|| self.model.profile().default_steps()),
         )?;
         let rgb = match num_frames {
-            9 => self.run::<9>(py, &prompt, &negative_prompt, noise, steps),
-            81 => self.run::<81>(py, &prompt, &negative_prompt, noise, steps),
+            9 => self.run::<9>(py, &prompt, &negative_prompt, noise, steps, &mut control),
+            81 => self.run::<81>(py, &prompt, &negative_prompt, noise, steps, &mut control),
             _ => return Err(PyValueError::new_err("Wan accepts 9 or 81 frames").into()),
-        }?;
+        };
+        if let Some(error) = control.take_error() {
+            return Err(error.into());
+        }
+        let rgb = rgb?;
         Ok(rgb
             .into_pyarray(py)
             .call_method1("reshape", (num_frames, HEIGHT, WIDTH, RGB_CHANNELS))?
@@ -156,6 +163,7 @@ impl Pipeline {
         negative: &[u32],
         noise: PyReadonlyArray4<'_, f32>,
         steps: Steps,
+        control: &mut Callback,
     ) -> Result<Vec<f32>, Error> {
         let expected = [
             LATENT_CHANNELS,
@@ -176,7 +184,7 @@ impl Pipeline {
             let Context { device, runtime } = &mut *shared;
             let data = runtime.block_on(async {
                 self.model
-                    .generate::<F, _>(device, prompt, negative, &input, steps, &mut ())
+                    .generate::<F, _>(device, prompt, negative, &input, steps, control)
                     .await
             })?;
             drop(shared);

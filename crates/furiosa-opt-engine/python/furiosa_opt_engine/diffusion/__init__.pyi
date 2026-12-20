@@ -17,8 +17,8 @@ __all__ = [
     "Component",
     "Encoded",
     "GenerationOutput",
+    "H3Pipeline",
     "Output",
-    "Pipeline",
     "PreparedAudio",
     "PreparedStep",
     "PreparedText",
@@ -27,6 +27,9 @@ __all__ = [
     "Transformer",
     "VideoDecoder",
     "VideoDecoding",
+    "WanPipeline",
+    "WanSampling",
+    "wan_sampling",
     "normalize_metadata",
 ]
 
@@ -80,20 +83,18 @@ class Encoded:
         """
 
 @typing.final
-class Output:
+class GenerationOutput:
     r"""
-    Accepted device velocities; waiting retains both staging admission and unpublished cache.
+    Completed model values with optional request-owned latent history.
     """
-    def wait(self) -> None: ...
-    def to_host(
-        self,
-    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
-        r"""
-        Consume device results into host FP32 NumPy tensors using the Rust gather contract.
-        """
+
+    video: typing.Any
+    audio: typing.Any
+    trajectory_latents: typing.Any | None
+    trajectory_timesteps: typing.Any | None
 
 @typing.final
-class Pipeline(Component):
+class H3Pipeline(Component):
     r"""
     The complete four-chip H3 pipeline, with one serialized request memo and streamed encoder.
     """
@@ -130,7 +131,7 @@ class Pipeline(Component):
             NotImplementedError: The selected implementation is not this pipeline.
         """
     @staticmethod
-    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> Pipeline:
+    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> H3Pipeline:
         r"""
         Prepare checked host weights and place the pipeline on `device`.
 
@@ -165,15 +166,17 @@ class Pipeline(Component):
         """
 
 @typing.final
-class GenerationOutput:
+class Output:
     r"""
-    Completed model values with optional request-owned latent history.
+    Accepted device velocities; waiting retains both staging admission and unpublished cache.
     """
-
-    video: typing.Any
-    audio: typing.Any
-    trajectory_latents: typing.Any | None
-    trajectory_timesteps: typing.Any | None
+    def wait(self) -> None: ...
+    def to_host(
+        self,
+    ) -> tuple[numpy.typing.NDArray[numpy.float32], numpy.typing.NDArray[numpy.float32]]:
+        r"""
+        Consume device results into host FP32 NumPy tensors using the Rust gather contract.
+        """
 
 @typing.final
 class PreparedAudio:
@@ -263,4 +266,74 @@ class VideoDecoding:
         """
     def to_host(self) -> numpy.typing.NDArray[numpy.float32]: ...
 
+@typing.final
+class WanPipeline:
+    r"""
+    A loaded Wan 2.1 T2V 14B or Wan 2.2 T2V A14B model. Calls on its four chips run one at a time.
+    """
+
+    chips: builtins.int
+    frames: tuple[builtins.int, builtins.int]
+    output_size: tuple[builtins.int, builtins.int]
+    max_steps: builtins.int
+    @property
+    def max_num_seqs(self) -> builtins.int: ...
+    @property
+    def boundary_ratio(self) -> builtins.float | None:
+        r"""
+        The fraction of training timesteps below which the low-noise expert runs.
+        Single-transformer checkpoints return None.
+        """
+    @property
+    def device(self) -> engine.Device: ...
+    @staticmethod
+    def noise_shape(
+        num_frames: builtins.int,
+    ) -> tuple[builtins.int, builtins.int, builtins.int, builtins.int]: ...
+    @staticmethod
+    def sampling(
+        boundary_ratio: builtins.float | None,
+    ) -> tuple[builtins.int, builtins.float, builtins.float, builtins.float | None]:
+        r"""
+        Return the compiled steps, flow shift and high/low guidance for an expert boundary.
+        """
+    @staticmethod
+    def check(checkpoint: engine.Checkpoint) -> None:
+        r"""
+        Validate the registry entry and component documents without opening a device.
+        """
+    @staticmethod
+    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> WanPipeline:
+        r"""
+        Load the complete Wan pipeline on four chips with all eight PEs per chip.
+        """
+    def generate(
+        self,
+        prompt: typing.Sequence[builtins.int],
+        negative_prompt: typing.Sequence[builtins.int],
+        noise: numpy.typing.NDArray[numpy.float32],
+        *,
+        num_frames: builtins.int,
+        num_inference_steps: builtins.int | None = None,
+        checkpoint: typing.Any | None = None,
+    ) -> numpy.typing.NDArray[numpy.float32]:
+        r"""
+        Generate one RGB video from two UMT5 ID sequences and a contiguous FP32 noise array.
+
+        Each prompt includes EOS and has at most 512 IDs. For 9 or 81 frames, noise has
+        shape (16, 3 or 21, 60, 104). Wan 2.1 uses 50 UniPC steps, shift 3 and guidance 5 by default.
+        Wan 2.2 uses 40 steps, shift 12 and high/low guidance 4 and 3.
+        The result is a completed FP32 array of shape (frames, 480, 832, 3) with values in [-1, 1].
+        """
+
 def normalize_metadata(data: dict) -> dict: ...
+
+@typing.final
+class WanSampling:
+    steps: builtins.int
+    flow_shift: builtins.float
+    guidance: builtins.float
+    guidance_2: builtins.float | None
+    boundary_ratio: builtins.float | None
+
+def wan_sampling(boundary_ratio: builtins.float | None) -> WanSampling: ...
