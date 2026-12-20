@@ -173,6 +173,9 @@ class H3Pipeline(PipelineAdapter):
                 prompt=prepared.prompt,
                 task=task,
                 condition_labels=prepared.condition_labels,
+                image_grid_thw=None,
+                video_grid_thw=None,
+                video_timestamps=prepared.video_timestamps,
                 merge_size=int(self.native.processor.image_processor.merge_size),
             )
             text_input = {"tokens": ids.tolist()}

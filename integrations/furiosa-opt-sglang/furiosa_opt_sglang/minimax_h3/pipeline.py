@@ -144,11 +144,14 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 verify_model_config_and_directory,
             )
 
-            # model_path is the sole selector; a repository root resolves to the fixed profile.
+            # The repository root also has a modular index; its FL2VA child is the served profile.
+            # An explicit FL2VA path remains the sole selector without redundant CLI options.
+            root = Path(self.model_path)
             subfolder = (
-                None
-                if (Path(self.model_path) / "model_index.json").is_file()
-                else self.default_model_subfolder
+                self.default_model_subfolder
+                if (root / self.default_model_subfolder / "model_index.json").is_file()
+                or not (root / "model_index.json").is_file()
+                else None
             )
             # H3's video VAE weights live under source_path. The engine validates that
             # weight tree; SGLang's flat component-weight glob is not this profile's layout.

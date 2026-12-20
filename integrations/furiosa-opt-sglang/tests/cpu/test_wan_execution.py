@@ -74,7 +74,7 @@ def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) 
         sampling_params=params,
         generator=torch.Generator().manual_seed(0),
         prompt_embeds=[],
-        negative_prompt_embeds=None,
+        negative_prompt_embeds=[],
         latents=None,
         max_sequence_length=None,
         metrics=None,
@@ -106,6 +106,10 @@ def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) 
     checkpoint(steps, steps)
     assert progress.total == steps
     progress.update.assert_called_once_with(steps)
+    batch.negative_prompt_embeds = [torch.zeros(1)]
+    with pytest.raises(NotImplementedError, match="text and a noise seed"):
+        stage.forward(batch, server)
+    generate.assert_called_once()
 
 
 def test_wan_loader_refuses_h3_before_tokenizer_or_device(monkeypatch: pytest.MonkeyPatch) -> None:

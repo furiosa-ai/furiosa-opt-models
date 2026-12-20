@@ -150,10 +150,12 @@ def validate_request(batch: Req, defaults: WanProfile) -> tuple[int, int, str, s
         raise NotImplementedError("Furiosa Wan serves task_type=t2v only")
     if params.image_path or params.video_path or params.condition_inputs:
         raise NotImplementedError("Furiosa Wan serves text-to-video without conditioning media")
+    # Req.validate normalizes absent negative embeddings to []; both empty lists mean no input.
     if (
-        isinstance(batch.prompt_embeds, torch.Tensor)
-        or bool(batch.prompt_embeds)
-        or batch.negative_prompt_embeds is not None
+        any(
+            isinstance(embeddings, torch.Tensor) or bool(embeddings)
+            for embeddings in (batch.prompt_embeds, batch.negative_prompt_embeds)
+        )
         or batch.latents is not None
     ):
         raise NotImplementedError("Furiosa Wan accepts text and a noise seed")

@@ -47,6 +47,11 @@ for name in ("models--MiniMaxAI--MiniMax-H3/snapshots/test/FL2VA", "MiniMax-H3/F
             "task_aliases": {}, "sigma_shift_scales": {"video": 12.0, "audio": 3.0},
         },
     }))
+    (checkpoint.parent / "model_index.json").write_text(json.dumps({
+        "_class_name": "MiniMaxH3ModularPipeline", "_diffusers_version": "0.36.0.dev0",
+    }))
+    (checkpoint.parent / "transformer").mkdir()
+    (checkpoint.parent / "vae").mkdir()
     paths.append(str(checkpoint))
 for path in paths:
     info = get_model_info(path, backend="sglang")
@@ -54,14 +59,15 @@ for path in paths:
     assert info.pipeline_cls is FuriosaMiniMaxH3Pipeline, path
     assert info.pipeline_config_cls is FuriosaMiniMaxH3PipelineConfig, path
     if Path(path).is_dir():
-        pipeline = object.__new__(FuriosaMiniMaxH3Pipeline)
-        pipeline.model_path = path
-        pipeline.server_args = SimpleNamespace(
-            model_variant=None, model_subfolder=None, revision=None
-        )
-        pipeline._model_index = None
-        assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
-        assert pipeline.model_path == path
+        for selected in (path, str(Path(path).parent)):
+            pipeline = object.__new__(FuriosaMiniMaxH3Pipeline)
+            pipeline.model_path = selected
+            pipeline.server_args = SimpleNamespace(
+                model_variant=None, model_subfolder=None, revision=None
+            )
+            pipeline._model_index = None
+            assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
+            assert pipeline.model_path == path
 """
     environment = os.environ | {
         "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3",

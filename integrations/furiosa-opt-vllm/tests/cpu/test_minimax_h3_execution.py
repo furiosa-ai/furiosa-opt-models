@@ -55,6 +55,46 @@ def test_native_step_configuration_preserves_runner_cache_restriction() -> None:
         normalize_and_validate_options(config, None)
 
 
+def test_raw_text_request_uses_the_native_t2va_presentation() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from torch import nn
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    from furiosa_opt_vllm.omni.minimax_h3.pipeline import H3Pipeline
+
+    owner = SimpleNamespace(
+        profile=SimpleNamespace(
+            output_shape=(1, 3, 124, 768, 1344),
+            steps=50,
+            noise_shapes=((1, 24, 37, 2, 2), (2, 207, 32)),
+        )
+    )
+    native = nn.Module()
+    native.tokenizer = Mock(return_value={"input_ids": [17, 23]})
+    native.processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
+    pipeline = H3Pipeline(owner, native, OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline"))
+    prompt = "  A lantern above a lake.  "
+    request = OmniDiffusionRequest(
+        prompt=prompt,
+        sampling_params=OmniDiffusionSamplingParams(
+            height=768,
+            width=1344,
+            num_frames=124,
+            seed=17,
+            extra_args={"task": "t2va"},
+        ),
+        request_id="text",
+    )
+    accepted = pipeline._request(DiffusionRequestBatch([request]))
+    assert accepted.kind == "h3" and accepted.kwargs["tokens"] == [17, 23]
+    native.tokenizer.assert_called_once_with(prompt, add_special_tokens=False)
+
+
 @pytest.mark.parametrize("cache", [False, True], ids=["uncached", "tea-cache"])
 def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags(
     cache: bool, monkeypatch: pytest.MonkeyPatch
