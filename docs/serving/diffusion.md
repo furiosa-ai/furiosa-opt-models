@@ -21,6 +21,7 @@ The profile defines the supported checkpoint, task, input shape, and resource li
 
 SGLang can register both families with `SGLANG_EXTERNAL_MODEL_PACKAGE=furiosa_opt_sglang.diffusion`.
 The model-specific H3 package remains available with the same selector semantics.
+For both profiles, vLLM-Omni checks native cancellation between completed engine steps. SGLang 0.5.22 reports step progress, but its synchronous diffusion stage API supplies no request cancellation state to the model, so an in-flight generation cannot be stopped between steps through that API.
 
 ## TeaCache
 
@@ -312,7 +313,6 @@ PYTHON
 ```
 
 SGLang returns its native generated-media result and writes MP4 output through its own output path.
-Its progress bar follows the completed engine steps; this SGLang pipeline has no between-step cancellation hook.
 Wan requires one CPU control worker, native seeded CPU generators and all engine compute components.
 Compilation, framework caches, component offloading, LoRA, alternate precision, conditioning media and trajectory outputs are refused.
 The compiled engine accepts exactly 9 or 81 frames; SGLang's synthetic warmup uses 9.
