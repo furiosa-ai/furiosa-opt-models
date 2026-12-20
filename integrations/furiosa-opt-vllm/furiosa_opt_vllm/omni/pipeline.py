@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -22,61 +23,102 @@ if TYPE_CHECKING:
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
-    """Check the load, construct architecture skeletons, then place one complete engine pipeline.
-
-    One framework worker drives all four chips. The engine streams the text encoder beside
-    resident denoiser/decoders; component views keep this same pipeline and context alive.
-    """
+    """Place one engine pipeline for the lifetime of the Omni worker."""
     import furiosa_opt_engine as engine
 
     assert od_config.model is not None
     if od_config.model_class_name == "MiniMaxH3Pipeline":
-        normalize_and_validate_options(od_config)
+        normalize_and_validate_options(od_config, None)
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
-    profile = engine.minimax_h3.Pipeline
-    # Metadata suffices for registry selection and H3's component-document checks.
+    pipelines = ("MiniMaxH3Pipeline", "WanPipeline")
+    supported = od_config.model_class_name in pipelines
+    # Check Omni's choice against the checkpoint before fetching shards or opening a device.
+    index = path / "model_index.json"
+    boundary_ratio = None
+    if supported and index.is_file():
+        document = json.loads(index.read_bytes())
+        declared = document.get("_class_name") if isinstance(document, dict) else None
+        if declared in pipelines and declared != od_config.model_class_name:
+            raise ValueError(
+                f"Omni selected {od_config.model_class_name} for a {declared} checkpoint"
+            )
+        if declared == "WanPipeline":
+            # Both Wan checkpoints share a class. Only the index identifies the
+            # sampling profile before the engine checks all component documents.
+            boundary_ratio = document.get("boundary_ratio")
+    if remote and supported:
+        normalize_and_validate_options(od_config, boundary_ratio)
+    wan = od_config.model_class_name == "WanPipeline"
     # Preserve the registry's refusal for other architectures before fetching weights.
+    check = engine.wan.Pipeline.check if wan else engine.minimax_h3.Pipeline.check
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
-        profile.check(checkpoint)
-    if od_config.model_class_name != "MiniMaxH3Pipeline":
+        check(checkpoint)
+    if not supported:
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
         fetch(od_config, path)
         checkpoint = engine.Checkpoint(path)
+    else:
+        normalize_and_validate_options(od_config, boundary_ratio)
+    if wan:
+        from transformers import T5Tokenizer
+
+        from .wan import WanPipeline
+
+        # Transformers 5 exposes T5TokenizerFast as T5Tokenizer.
+        tokenizer = T5Tokenizer.from_pretrained(
+            path / "tokenizer", local_files_only=True, truncation_side="right"
+        )
+        pipeline = engine.wan.Pipeline.load(checkpoint, engine.Device(engine.Placement.visible(range(engine.wan.Pipeline.chips), range(8))))
+        od_config.max_num_seqs = pipeline.max_num_seqs
+        return WanPipeline(pipeline, tokenizer)
+
+    profile = engine.minimax_h3.Pipeline
     served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
-    device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
-    pipeline = profile.load(checkpoint, device)
+    pipeline = profile.load(checkpoint, engine.Device(engine.Placement.visible(range(profile.chips), range(8))))
     od_config.max_num_seqs = pipeline.max_num_seqs
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 
 
-def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
+def normalize_and_validate_options(
+    od_config: OmniDiffusionConfig, boundary_ratio: float | None
+) -> None:
     """Pin the H3 revision and reject unsupported choices before fetching checkpoint weights."""
     import furiosa_opt_engine as engine
 
-    revision = engine.minimax_h3.Pipeline.revision
-    if od_config.revision not in (None, revision):
-        raise NotImplementedError(f"H3 requires revision={revision}")
-    od_config.revision = revision
+    wan = od_config.model_class_name == "WanPipeline"
+    name = "Wan" if wan else "H3"
+    if not wan:
+        revision = engine.minimax_h3.Pipeline.revision
+        if od_config.revision not in (None, revision):
+            raise NotImplementedError(f"H3 requires revision={revision}")
+        od_config.revision = revision
     if od_config.parallel_config.world_size != 1:
-        raise NotImplementedError("one Omni worker drives the H3 pipeline's four RNGD chips")
+        raise NotImplementedError(f"one Omni worker drives the {name} pipeline's four RNGD chips")
     if od_config.enable_sleep_mode:
-        raise NotImplementedError("H3 pipeline sleep/wake is not implemented")
+        raise NotImplementedError(f"{name} pipeline sleep/wake is not implemented")
     if resolve_offload(od_config).strategy is not OffloadStrategy.NONE:
+        if wan:
+            raise NotImplementedError("the Wan engine owns weight placement without offloading")
         raise NotImplementedError(
             "the H3 engine owns encoder streaming and resident decoder weights"
         )
     if od_config.quantization_config is not None or od_config.lora_path:
-        raise NotImplementedError("H3 loads its checkpoint precision without LoRA adapters")
-    if od_config.cache_backend not in (None, "none", "tea_cache"):
+        raise NotImplementedError(f"{name} loads its checkpoint precision without LoRA adapters")
+    caches = (None, "none") if wan else (None, "none", "tea_cache")
+    if od_config.cache_backend not in caches:
         raise NotImplementedError(
-            f"H3 cache backend {od_config.cache_backend!r} is not implemented"
+            f"{name} cache backend {od_config.cache_backend!r} is not implemented"
         )
     if not od_config.enforce_eager:
-        raise NotImplementedError("the H3 engine requires enforce_eager=True")
+        raise NotImplementedError(f"the {name} engine requires enforce_eager=True")
+    if wan:
+        from .wan import validate_config
+
+        validate_config(od_config, boundary_ratio)
 
 
 def directory(od_config: OmniDiffusionConfig) -> Path:

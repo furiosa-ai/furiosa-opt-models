@@ -30,6 +30,7 @@ pub(crate) use normalized_heads::NormalizedHeads;
 
 mod ahead;
 mod normalized_heads;
+pub(crate) mod row_norm;
 
 // The rotation pairs each position with the one a half-head away: `Half` is the half a value is
 // read from, `OutputHalf` the half it is rotated into, `Row` its position within either.
@@ -46,8 +47,8 @@ impl<Head: AxisName> AxisName for Row<Head> {
 type Table<Slice, Count, Row, Chips = Chip> =
     DmTensor<bf16, Chips, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
 
-type Coefficient<Slice, Count, Row> =
-    VrfTensor<f32, Chip, Cluster, Slice, m![{ Count }, OutputHalf, Row]>;
+type Coefficient<Slice, Count, Row, Chips = Chip, Clusters = Cluster> =
+    VrfTensor<f32, Chips, Clusters, Slice, m![{ Count }, OutputHalf, Row]>;
 
 /// Row groups one pass rotates; each group's two coefficient tables take 1 KiB of the shared
 /// 8 KiB VRF.
@@ -258,12 +259,12 @@ impl<Slice: M, Count: M, Element: M, Row: AxisName>
 
 struct RotateRows<Count, Group, Row>(PhantomData<(Count, Group, Row)>);
 
-impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
+impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M, Chips: M, Clusters: M>
     crate::Op<(
-        DmTensorView<'_, bf16, Chip, Cluster, Slice, Input>,
-        DmTensorViewMut<'_, bf16, Chip, Cluster, Slice, Output>,
-        &Coefficient<Slice, Count, Row>,
-        &Coefficient<Slice, Count, Row>,
+        DmTensorView<'_, bf16, Chips, Clusters, Slice, Input>,
+        DmTensorViewMut<'_, bf16, Chips, Clusters, Slice, Output>,
+        &Coefficient<Slice, Count, Row, Chips, Clusters>,
+        &Coefficient<Slice, Count, Row, Chips, Clusters>,
     )> for RotateRows<Count, Group, Row>
 {
     type Output = ();
@@ -272,10 +273,10 @@ impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
         &self,
         device: &mut Device,
         (input, output, low, high): (
-            DmTensorView<'_, bf16, Chip, Cluster, Slice, Input>,
-            DmTensorViewMut<'_, bf16, Chip, Cluster, Slice, Output>,
-            &Coefficient<Slice, Count, Row>,
-            &Coefficient<Slice, Count, Row>,
+            DmTensorView<'_, bf16, Chips, Clusters, Slice, Input>,
+            DmTensorViewMut<'_, bf16, Chips, Clusters, Slice, Output>,
+            &Coefficient<Slice, Count, Row, Chips, Clusters>,
+            &Coefficient<Slice, Count, Row, Chips, Clusters>,
         ),
     ) {
         device

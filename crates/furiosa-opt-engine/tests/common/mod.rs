@@ -52,7 +52,12 @@ impl Published {
 
     /// The folder's config.
     pub fn config(&self) -> serde_json::Value {
-        let path = self.cached("config.json", || self.get("config.json", None));
+        self.document("config.json")
+    }
+
+    /// A published component index or configuration, without the tensor files.
+    pub fn document(&self, file: &str) -> Value {
+        let path = self.cached(file, || self.get(file, None));
         Checkpoint::parse_config(&std::fs::read(path).unwrap()).unwrap()
     }
 

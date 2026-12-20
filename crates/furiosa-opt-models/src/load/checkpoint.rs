@@ -26,7 +26,8 @@ use crate::tensor::form::fp8::Granularity;
 
 /// Tensors by name and the config of one model or pipeline. A tree loads from it into HBM tensor
 /// by tensor; an empty one gathers the chunks of an update.
-#[derive(Default)]
+/// Cloning shares the underlying mappings and buffers. Use [`Self::read`] for a byte copy.
+#[derive(Clone, Default)]
 pub struct Checkpoint {
     pub(super) config: serde_json::Value,
     pub(super) tensors: BTreeMap<String, Stored>,

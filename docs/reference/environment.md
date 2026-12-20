@@ -17,3 +17,9 @@ Framework variables, such as vLLM's, keep their framework's meaning.
 | --- | --- |
 | `FURIOSA_VISIBLE_CHIPS` | Comma-separated chip indices, such as `2,3`. The engine's `Placement.visible` places position `i` on the `i`-th listed chip, and a plugin opens its device index `i` there; the runtime's automatic placement (a Rust `Device::new` of a `Topology`, as the engine's tests open devices) chooses from the listed chips. Unset or empty, position `i` is the `i`-th installed chip in index order, and automatic placement chooses from every installed chip. An explicit engine `Placement` names its own chips. |
 | `FURIOSA_OPT_PROFILE` | `info`, `debug` or `trace` records device spans at that level for a tracing subscriber installed before the functions load, as the forward tests' Chrome trace does. Another value prints a warning and runs unprofiled. |
+
+## Tests
+
+| Variable | Effect |
+| --- | --- |
+| `FURIOSA_WAN_CHECKPOINT` | Local Wan 2.1 T2V 14B or Wan 2.2 T2V A14B Diffusers snapshot for the [Wan pipeline test](../develop/testing.md#wan-pipeline-test). |

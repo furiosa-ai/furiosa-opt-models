@@ -15,6 +15,15 @@ pub struct Sharded<In: AxisName, Out: AxisName, WholeIn: AxisName, WholeOut: Axi
     shape: PhantomData<fn() -> (In, Out, WholeIn, WholeOut, C)>,
 }
 
+impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M, T>
+    Sharded<In, Out, WI, WO, C, T>
+{
+    /// Borrow the chip-local storage in its loaded form, including packed layouts.
+    pub(crate) fn local(&self) -> &T {
+        &self.tensor
+    }
+}
+
 impl<'a, In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, T>
     Load<&'a Checkpoint> for Sharded<In, Out, WI, WO, C, T>
 where

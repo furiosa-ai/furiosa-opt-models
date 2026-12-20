@@ -45,6 +45,20 @@ Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `fe
 `integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
 Shared engine input contracts are tested in the engine Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
+### Wan pipeline test
+
+Set `FURIOSA_WAN_CHECKPOINT` to a local [Wan 2.1 or 2.2](../serving/wan.md#checkpoint-and-settings) snapshot to run the vLLM-Omni integration test.
+It serves 9, 81 and 9 frames in the same worker.
+The test uses two steps for Wan 2.1 and three for Wan 2.2 so that it exercises both experts.
+It checks the output range and shape and verifies that replaying the short request with the same seed reproduces the same frames.
+Without the checkpoint variable, this test is skipped.
+
+```bash
+FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
+FURIOSA_WAN_CHECKPOINT=/path/to/Wan2.1-T2V-14B-Diffusers \
+python -m pytest integrations/furiosa-opt-vllm/tests/npu/test_wan.py
+```
+
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
