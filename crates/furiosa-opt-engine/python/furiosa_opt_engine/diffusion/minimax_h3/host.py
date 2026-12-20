@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 def host_to_torch(
     host: NDArray[np.generic] | tuple[NDArray[np.generic], NDArray[np.generic]],
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Convert engine host outputs without widening their BF16 storage."""
+    """Convert engine outputs; uint16 arrays contain BF16 bit patterns, not integer values."""
     import torch
 
     def tensor(value: NDArray[np.generic]) -> torch.Tensor:

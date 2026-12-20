@@ -12,7 +12,7 @@ REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 @pytest.mark.local_checkpoint
 @pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
-def test_sglang_generates_t2va_on_four_rngd_chips(
+def test_t2va_generation(
     local_checkpoint: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

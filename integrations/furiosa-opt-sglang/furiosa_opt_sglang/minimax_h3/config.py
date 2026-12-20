@@ -161,6 +161,7 @@ def video_processor(server_args: ServerArgs, model_config: Mapping[str, Any]) ->
     clip_length = arch.vae_clip_length
     token_drop = arch.vae_token_drop
     tokens_chunk_size = math.ceil(clip_length / ratio_t)
+    # Complete a token chunk after dropping tokens, then subtract padded clip frames.
     token_overlap = (-token_drop) % tokens_chunk_size
     frame_overlap = max(token_overlap * ratio_t - (-clip_length) % ratio_t, 0)
     return VAEProcessor(

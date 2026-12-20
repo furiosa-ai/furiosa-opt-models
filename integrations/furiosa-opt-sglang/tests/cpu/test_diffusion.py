@@ -25,7 +25,7 @@ from furiosa_opt_sglang.minimax_h3.modules import (
 )
 
 
-def test_external_model_package_routes_h3_ids_and_local_checkpoints(tmp_path: Path) -> None:
+def test_h3_registration(tmp_path: Path) -> None:
     script = """
 import json, os
 from pathlib import Path
@@ -103,7 +103,7 @@ class _Component:
         return _Prepared(self.output)
 
 
-def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
+def test_component_ownership() -> None:
     ids = torch.tensor([1, 2], dtype=torch.int64)
     text_component = _Component(np.zeros((2, 4), dtype=np.uint16))
     text = _TextEncoderModule(text_component)
@@ -134,7 +134,7 @@ def test_component_adapters_use_the_engine_component_as_the_owner() -> None:
         audio.forward(ids, unsupported=True)
 
 
-def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
+def test_transformer_adapter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     observed: dict[str, object] = {}
@@ -168,7 +168,7 @@ def test_transformer_adapter_maps_native_kwargs_and_rejects_sglang_attention(
         transformer(adaln_cache_slot=torch.tensor(0))
 
 
-def test_t2va_profile_rejects_other_h3_tasks() -> None:
+def test_t2va_task_refusal() -> None:
     from furiosa_opt_sglang.minimax_h3.pipeline import _T2VAProfileStage
 
     batch = SimpleNamespace(
@@ -229,7 +229,7 @@ def _server_args(**updates: object) -> SimpleNamespace:
     return SimpleNamespace(**options)
 
 
-def test_profile_pins_revision_and_rejects_engine_weight_offload(
+def test_profile_revision_and_option_refusals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(h3_config.current_platform, "is_cpu", lambda: True)
@@ -294,7 +294,7 @@ def test_profile_pins_revision_and_rejects_engine_weight_offload(
         )
 
 
-def test_pipeline_reads_native_vae_config_without_loading_its_weights(
+def test_vae_config_without_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from sglang.multimodal_gen.runtime.utils import hf_diffusers_utils
@@ -365,7 +365,7 @@ def test_pipeline_reads_native_vae_config_without_loading_its_weights(
     "shape",
     [(1024, 768, 124, 24), (1344, 768, 121, 24), (1344, 768, 124, 30)],
 )
-def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
+def test_shape_precedes_encoding(
     shape: tuple[int, int, int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     params = SimpleNamespace(
@@ -388,7 +388,7 @@ def test_t2va_profile_rejects_unsupported_media_shape_before_encoding(
     assert stage.forward(batch, _server_args()) is batch
 
 
-def test_video_postprocessor_preserves_checkpoint_settings() -> None:
+def test_video_postprocessor_config() -> None:
     from furiosa_opt_sglang.minimax_h3.config import video_processor
 
     options = SimpleNamespace(
@@ -423,7 +423,7 @@ def test_video_postprocessor_preserves_checkpoint_settings() -> None:
     assert processor.frame_overlap == 5
 
 
-def test_pipeline_rejects_unavailable_chip_placement_before_loading_checkpoint(
+def test_placement_precedes_checkpoint_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import furiosa_opt_engine as engine
