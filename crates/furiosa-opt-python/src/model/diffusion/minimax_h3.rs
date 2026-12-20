@@ -19,6 +19,20 @@ pub(super) struct H3StepInput {
     pub(super) input: Mutex<Option<engine::H3StepInput>>,
 }
 
+#[gen_stub_pyclass]
+#[pyclass(frozen, get_all, module = "engine.diffusion")]
+pub(super) struct H3Prediction {
+    pub(super) video_velocity: Py<PyAny>,
+    pub(super) audio_velocity: Py<PyAny>,
+}
+
+#[gen_stub_pyclass]
+#[pyclass(frozen, get_all, module = "engine.diffusion")]
+pub(super) struct H3Latents {
+    video_rows: Py<PyAny>,
+    audio_rows: Py<PyAny>,
+}
+
 #[gen_stub_pymethods]
 #[pymethods]
 impl H3StepInput {
@@ -40,20 +54,6 @@ impl H3StepInput {
             })),
         })
     }
-}
-
-#[gen_stub_pyclass]
-#[pyclass(frozen, get_all, module = "engine.diffusion")]
-pub(super) struct H3Prediction {
-    pub(super) video_velocity: Py<PyAny>,
-    pub(super) audio_velocity: Py<PyAny>,
-}
-
-#[gen_stub_pyclass]
-#[pyclass(frozen, get_all, module = "engine.diffusion")]
-pub(super) struct H3Latents {
-    video_rows: Py<PyAny>,
-    audio_rows: Py<PyAny>,
 }
 
 #[gen_stub_pymethods]
@@ -97,41 +97,6 @@ impl H3Latents {
             audio_rows: audio.as_slice()?.to_vec(),
         })
     }
-}
-
-pub(super) fn row_shapes() -> ([usize; 2], [usize; 2]) {
-    engine::H3Profile::default().row_shapes
-}
-fn host_rows(video: &HostTensor, audio: &HostTensor) -> Result<engine::H3Latents, Error> {
-    let shapes = row_shapes();
-    if tensor_shape::<2>(video, Dtype::F32, "video_rows")? != shapes.0
-        || tensor_shape::<2>(audio, Dtype::F32, "audio_rows")? != shapes.1
-    {
-        return Err(
-            PyValueError::new_err("H3 requires complete FP32 video/audio row shapes").into(),
-        );
-    }
-    Ok(engine::H3Latents {
-        video_rows: floats(video)?,
-        audio_rows: floats(audio)?,
-    })
-}
-pub(super) fn arrays(
-    py: Python<'_>,
-    video: Vec<f32>,
-    audio: Vec<f32>,
-) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
-    let shapes = row_shapes();
-    Ok((
-        video
-            .into_pyarray(py)
-            .call_method1("reshape", (shapes.0,))?
-            .unbind(),
-        audio
-            .into_pyarray(py)
-            .call_method1("reshape", (shapes.1,))?
-            .unbind(),
-    ))
 }
 
 pub(in crate::model::diffusion) fn input(
@@ -241,6 +206,41 @@ pub(super) fn text(
     Ok(text)
 }
 
+pub(super) fn row_shapes() -> ([usize; 2], [usize; 2]) {
+    engine::H3Profile::default().row_shapes
+}
+pub(super) fn arrays(
+    py: Python<'_>,
+    video: Vec<f32>,
+    audio: Vec<f32>,
+) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+    let shapes = row_shapes();
+    Ok((
+        video
+            .into_pyarray(py)
+            .call_method1("reshape", (shapes.0,))?
+            .unbind(),
+        audio
+            .into_pyarray(py)
+            .call_method1("reshape", (shapes.1,))?
+            .unbind(),
+    ))
+}
+
+fn host_rows(video: &HostTensor, audio: &HostTensor) -> Result<engine::H3Latents, Error> {
+    let shapes = row_shapes();
+    if tensor_shape::<2>(video, Dtype::F32, "video_rows")? != shapes.0
+        || tensor_shape::<2>(audio, Dtype::F32, "audio_rows")? != shapes.1
+    {
+        return Err(
+            PyValueError::new_err("H3 requires complete FP32 video/audio row shapes").into(),
+        );
+    }
+    Ok(engine::H3Latents {
+        video_rows: floats(video)?,
+        audio_rows: floats(audio)?,
+    })
+}
 fn validate_text_choice(tokens: bool, encoded_prompt: bool, token_tags: bool) -> io::Result<()> {
     if tokens == encoded_prompt {
         return Err(io::Error::new(
