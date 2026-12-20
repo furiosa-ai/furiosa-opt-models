@@ -9,5 +9,5 @@ mod text;
 mod video;
 
 pub(super) use generation::{Execution, canonical};
-pub use generation::{Frames, GenerationInput, GenerationOutput};
+pub use generation::{Frames, GenerationInput};
 pub(crate) use state::State;
