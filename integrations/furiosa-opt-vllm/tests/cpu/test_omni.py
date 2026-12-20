@@ -276,69 +276,6 @@ def test_framework_uses_the_preflight_snapshot(
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
-def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    import numpy as np
-    import torch
-    from torch import nn
-
-    from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
-
-    class Component:
-        def prepare(self, *_args: object, **_kwargs: object) -> "Component":
-            return self
-
-        def forward(self) -> "Component":
-            return self
-
-        def to_host(self) -> np.ndarray:
-            return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
-
-    class Wrapper(nn.Module):
-        chunk_value_range = (0.0, 1.0)
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.model = nn.Module()
-
-        def decode_latent(self, z: torch.Tensor) -> torch.Tensor:
-            return self.model.decode_base(z).clamp(0, 1)
-
-        def decode_with_chunks(self, *_args: object, **_kwargs: object) -> None:
-            raise AssertionError("unweighted skeleton chunk loop executed")
-
-    pipeline = nn.Module()
-    pipeline.video_vae = wrapper = Wrapper()
-    component = Component()
-    monkeypatch.setattr(
-        ModuleDiscovery,
-        "discover",
-        lambda _: SimpleNamespace(
-            dit_names=[],
-            dits=[],
-            encoder_names=[],
-            encoders=[],
-            vae_names=["video_vae"],
-            vaes=[wrapper],
-        ),
-    )
-    compose(pipeline, {"video_vae": component})
-    chunks: list[torch.Tensor] = []
-    pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=chunks.append)
-    assert pipeline.video_vae.model.component is component
-    assert pipeline.video_vae.chunk_value_range == (0.0, 1.0)
-    assert [chunk.shape for chunk in chunks] == [(1, 3, 17, 2, 2), (1, 3, 3, 2, 2)]
-    frames = torch.cat(chunks, dim=2)
-    torch.testing.assert_close(frames, torch.full_like(frames, 0.5))
-
-    def fail(_chunk: torch.Tensor) -> None:
-        raise LookupError("consumer failed")
-
-    with pytest.raises(LookupError, match="consumer failed"):
-        pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=fail)
-
-
 @pytest.mark.parametrize(
     ("boundary_ratio", "overrides", "reason"),
     [

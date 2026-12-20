@@ -1,8 +1,9 @@
-//! H3 execution on the pipeline's original four-chip device context.
+//! Private H3 model computation on the shared diffusion device context.
 
 mod audio;
 mod cache;
 mod condition;
+mod core;
 mod denoiser;
 mod flight;
 mod generation;
@@ -10,8 +11,6 @@ mod kernel;
 mod layout;
 mod load;
 mod memory;
-pub mod metadata;
-mod pipeline;
 mod request;
 mod state;
 pub(crate) mod text;
@@ -22,8 +21,4 @@ pub use generation::{
     GenerationInput, GenerationOutput, GenerationRequest, Sampling, SchedulePolicy, Solver,
     TeaCache, TextInput,
 };
-pub use metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
-pub use state::{
-    AudioOutput, Decoded, Encoded, HostOutput, Input, Output, Pipeline, Prepared, PreparedAudio,
-    PreparedStep, PreparedText, PreparedVideo, VideoDecoding,
-};
+pub use state::{Prepared, State};

@@ -15,12 +15,6 @@ pub use runtime::{
 };
 pub use wan::Frames as WanFrames;
 
-#[cfg(feature = "python-bindings")]
-#[doc(hidden)]
-pub mod bindings {
-    pub use super::minimax_h3::*;
-}
-
 pub(crate) mod minimax_h3;
 pub(crate) mod wan;
 

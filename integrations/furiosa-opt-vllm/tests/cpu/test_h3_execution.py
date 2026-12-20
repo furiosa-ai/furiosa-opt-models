@@ -42,7 +42,8 @@ def test_whole_request_startup_refuses_native_step_modes(choice: str) -> None:
         build(od_config=config)
 
 
-def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() -> None:
+@pytest.mark.parametrize("cache", [False, True], ids=["uncached", "tea-cache"])
+def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags(cache: bool) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -85,7 +86,15 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
     )
     # No tokenizer or textual prompt exists on this native handoff.
     pipeline = H3Pipeline(
-        owner, nn.Module(), OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline")
+        owner,
+        nn.Module(),
+        OmniDiffusionConfig(
+            model_class_name="MiniMaxH3Pipeline",
+            cache_backend="tea_cache" if cache else None,
+            cache_config={"rel_l1_thresh": 0.25, "coefficients": [1.0, 2.0, 3.0, 4.0, 5.0]}
+            if cache
+            else None,
+        ),
     )
     request = OmniDiffusionRequest(
         prompt={"additional_information": {"encoder_output": conditioning.to_omni_payload()}},
@@ -95,6 +104,10 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
     pipeline.forward(DiffusionRequestBatch([request]))
     accepted = generate.call_args.args[0]
     assert accepted.kind == "h3"
+    assert accepted.kwargs.get("cache_enabled", False) is cache
+    if cache:
+        assert accepted.kwargs["cache_threshold"] == 0.25
+        assert accepted.kwargs["cache_coefficients"] == [1.0, 2.0, 3.0, 4.0, 5.0]
     assert "tokens" not in accepted.kwargs
     assert accepted.kwargs["token_tags"] == [1, 1, 1]
     prompt = accepted.kwargs["encoded_prompt"]

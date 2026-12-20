@@ -1,4 +1,4 @@
-//! One retained pipeline owner with exclusive, separately owned request state.
+//! Resident H3 compute core and retained numerical request state.
 
 use super::{
     audio, cache, condition, condition::Conditioner, denoiser, memory, request, text, video,
@@ -13,8 +13,8 @@ use std::{io, sync::Arc};
 
 /// Resident denoiser and decoder weights, the streamed encoder and their shared device context.
 /// Compiled axes bound storage; each request still supplies its actual valid text count.
-/// Public component views must retain this owner, including when the caller drops its pipeline.
-pub(super) struct Pipeline<const N: usize, R, K, T: AxisName, A, V> {
+/// In-flight model work retains these weights and submission handles.
+pub(super) struct Core<const N: usize, R, K, T: AxisName, A, V> {
     weights: Arc<weights::Weights>,
     envelope: Envelope<R, K>,
     device: SharedDevice,
@@ -33,7 +33,7 @@ impl<
     T: AxisName + Send + Sync,
     A: AxisName + Send + Sync,
     V: AxisName + Send + Sync,
-> Pipeline<N, R, K, T, A, V>
+> Core<N, R, K, T, A, V>
 {
     /// Assemble prepared weights on the shared device. Prime every component's entries before
     /// selecting the encoder prefix. Measure actual call allocations and reserve the maximum
@@ -243,7 +243,7 @@ impl<
 /// One request's text and immutable transport, with exclusive pipeline admission. Taking `&mut`
 /// for a step prevents concurrent solver steps from using the same request through this API.
 pub(super) struct Request<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
-    owner: Arc<Pipeline<N, R, K, T, A, V>>,
+    owner: Arc<Core<N, R, K, T, A, V>>,
     state: Arc<denoiser::State<R, K, T, A, V>>,
     _lease: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -252,7 +252,7 @@ pub(super) struct Request<const N: usize, R: AxisName, K: AxisName, T: AxisName,
 /// It keeps the whole pipeline alive, but holds no admission while another component runs.
 /// The serving adapter retains only its current memo and retires it before preparing another.
 pub(super) struct Retained<const N: usize, R: AxisName, K: AxisName, T: AxisName, A, V> {
-    owner: Arc<Pipeline<N, R, K, T, A, V>>,
+    owner: Arc<Core<N, R, K, T, A, V>>,
     state: Arc<denoiser::State<R, K, T, A, V>>,
 }
 

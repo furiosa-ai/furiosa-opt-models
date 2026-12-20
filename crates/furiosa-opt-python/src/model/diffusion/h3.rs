@@ -1,6 +1,6 @@
 //! Mechanical Python conversion for the native H3 generation lifecycle.
 
-use super::{floats, tensor_shape};
+use super::input::{floats, tensor_shape};
 use crate::Error;
 use crate::tensor::HostTensor;
 use furiosa_opt_engine::diffusion as engine;

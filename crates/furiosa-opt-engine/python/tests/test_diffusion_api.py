@@ -15,7 +15,7 @@ def test_one_native_pipeline_and_no_public_model_pipeline_aliases() -> None:
         for method in ("check", "inspect", "load", "generate")
     )
     assert "Pipeline" in api.__all__ and "GenerationRequest" in api.__all__
-    assert not hasattr(api, "minimax_h3") and not hasattr(api, "wan")
+    assert all(not hasattr(api, name) for name in ("minimax_h3", "wan", "_h3"))
     assert api.Pipeline.__name__ == "Pipeline"
 
 

@@ -9,8 +9,6 @@ import numpy.typing
 
 import furiosa_opt_engine as engine
 
-from . import _h3
-
 __all__ = ["Pipeline", "GenerationRequest", "GenerationOutput", "Model", "H3Profile", "WanProfile"]
 
 @typing.final
@@ -121,7 +119,6 @@ class Pipeline:
     def generate(
         self, request: GenerationRequest, *, checkpoint: typing.Any | None = None
     ) -> GenerationOutput: ...
-    def _h3(self) -> _h3.ComponentViews: ...
 
 @typing.final
 class Model(enum.Enum):

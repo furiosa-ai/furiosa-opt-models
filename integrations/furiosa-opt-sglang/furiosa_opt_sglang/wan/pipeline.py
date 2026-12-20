@@ -9,13 +9,14 @@ import torch
 from diffusers.utils.torch_utils import randn_tensor
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import ComposedPipelineBase
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
-from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
 from furiosa_opt_engine.diffusion import WanProfile
 
+from ..diffusion_stage import GenerationStage, present
 from .config import FuriosaWanPipelineConfig, validate_options
 
 if TYPE_CHECKING:
@@ -38,12 +39,11 @@ class _InputStage(InputValidationStage):
         return super().forward(batch, server_args)
 
 
-class _GenerateStage(PipelineStage):
+class _GenerateStage(GenerationStage):
     """Adapt the validated SGLang prompt and generator to a complete engine request."""
 
     def __init__(self, owner: engine.diffusion.Pipeline, tokenizer: T5Tokenizer) -> None:
-        super().__init__()
-        self.owner = owner
+        super().__init__(owner)
         self.tokenizer = tokenizer
         self.sampling = cast(WanProfile, owner.profile)
 
@@ -60,25 +60,17 @@ class _GenerateStage(PipelineStage):
             device=torch.device("cpu"),
             dtype=torch.float32,
         )
-        with self.progress_bar(total=steps, batch=batch) as progress:
+        import furiosa_opt_engine as engine
 
-            def checkpoint(completed: int, total: int) -> None:
-                progress.total = total
-                progress.update(completed - progress.n)
-
-            import furiosa_opt_engine as engine
-
-            accepted = engine.diffusion.GenerationRequest.wan(
-                self._encode(prompt),
-                self._encode(negative),
-                noise[0].numpy(),
-                num_frames=frames,
-                num_inference_steps=steps,
-            )
-            rgb = self.owner.generate(accepted, checkpoint=checkpoint).video
-        video = torch.from_numpy(rgb)
-        video = server_args.pipeline_config.post_decoding(video, server_args)
-        return OutputBatch(output=video, metrics=batch.metrics, usage=batch.usage)
+        accepted = engine.diffusion.GenerationRequest.wan(
+            self._encode(prompt),
+            self._encode(negative),
+            noise[0].numpy(),
+            num_frames=frames,
+            num_inference_steps=steps,
+        )
+        output = self.generate(accepted, batch, steps)
+        return present(output, batch, server_args)
 
     def _encode(self, prompt: str) -> list[int]:
         return self.tokenizer.encode(

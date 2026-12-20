@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, cast, final
 
 import torch
 from diffusers.utils.torch_utils import randn_tensor
-from torch import nn
 from typing_extensions import override
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -28,6 +26,8 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 
 from furiosa_opt_engine.diffusion import Model, WanProfile
+
+from .generation import PipelineAdapter
 
 if TYPE_CHECKING:
     from transformers import T5Tokenizer
@@ -85,25 +85,16 @@ def validate_config(config: OmniDiffusionConfig, boundary_ratio: float | None) -
 
 
 @final
-class WanPipeline(nn.Module):
+class WanPipeline(PipelineAdapter):
     """Omni owns tokenization, the request generator and video presentation.
 
     The engine owns UMT5, both guidance branches, UniPC and the causal decoder.
     """
 
-    device = torch.device("cpu")
-
     def __init__(self, owner: engine.diffusion.Pipeline, tokenizer: T5Tokenizer) -> None:
-        super().__init__()
-        self.owner = owner
+        super().__init__(owner)
         self.tokenizer = tokenizer
         self.sampling = cast(WanProfile, owner.profile)
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """The Omni loader calls this after the engine has loaded all components."""
-        for name, _ in weights:
-            raise ValueError(f"Wan received an unexpected framework weight {name}")
-        return set()
 
     @override
     def forward(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
@@ -135,9 +126,6 @@ class WanPipeline(nn.Module):
             dtype=torch.float32,
         )
 
-        def checkpoint(_completed: int, _total: int) -> None:
-            check_request_cancellation()
-
         import furiosa_opt_engine as engine
 
         accepted = engine.diffusion.GenerationRequest.wan(
@@ -147,7 +135,7 @@ class WanPipeline(nn.Module):
             num_frames=frames,
             num_inference_steps=steps,
         )
-        rgb = self.owner.generate(accepted, checkpoint=checkpoint).video
+        rgb = self.generate(accepted).video
         video = VideoMediaOutput(
             tensor=torch.from_numpy(rgb),
             spec=VideoTensorSpec(

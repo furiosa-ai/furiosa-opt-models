@@ -51,7 +51,7 @@ Evicting a request releases its block assignments, not the cache allocation, and
 
 ## SGLang specifics
 
-- SGLang rewrites some checkpoint geometry for its own kernels, so the plugin loads the engine from the original checkpoint config with the user's overrides.
+- SGLang rewrites some checkpoint geometry for its own kernels, so the plugin loads the engine from the pinned checkpoint config with the user's overrides.
 - With the overlap schedule, SGLang schedules the next step and processes the last one while the device runs. Recurrent state and embeddings are read back within their step, so the plugin turns overlap off for them.
 - Mixed chunks interleave prompt chunks with the running requests' decode rows in one step.
 
@@ -71,12 +71,12 @@ The frameworks own scheduling, cache lifetime, and EPD token accounting. vLLM's 
 
 ## Diffusion pipeline ownership
 
-For a complete diffusion request, the serving framework owns admission, native request formatting, initial seeded noise, media delivery, and any progress or cancellation hook it exposes. The engine validates the checkpoint and runs the model's text encoding, sampling, denoising, and decoding on the original device placement.
+For a complete diffusion request, the serving framework owns admission, native request formatting, initial seeded noise, media delivery, and any progress or cancellation hook it exposes. The engine validates the checkpoint and runs the model's text encoding, sampling, denoising, and decoding on the shared device placement.
 
-The public Rust `diffusion::Pipeline` owns one common runtime: the original `SharedDevice`, request admission, loaded model state and execution control. It selects the implementation from a checked checkpoint. `GenerationRequest` is an explicit H3/Wan input union; the runtime checks the tag before device work, then the model prepares its typed numerical state and `execution::run` drives `step` and `decode`. There is no engine scheduler or request queue.
+The public Rust `diffusion::Pipeline` owns one common runtime: the shared `SharedDevice`, request admission, loaded model state and execution control. It selects the implementation from a checked checkpoint. `GenerationRequest` is an explicit H3/Wan input union; the runtime checks the tag before device work, then the model prepares its typed numerical state and `execution::run` drives `step` and `decode`. There is no engine scheduler or request queue.
 
 `SharedDevice` serializes mutable device access and its request lease rejects synchronous callback re-entry on the same thread, including another model sharing that context. Other threads can wait normally. Model modules retain only their actual weights, solver state and compute operations; they do not implement separate frontend runtimes.
 
-Python centrally registers one Pipeline, tagged GenerationRequest, GenerationOutput and typed profile records. The bindings convert inputs and completed arrays and forward the callback. Native vLLM/SGLang adapters preserve their own request, lifecycle, CLI and media contracts while consuming this common API. An adapter-only private H3 seam exposes component views and conditioning helpers for native adapters and numerical tests; it is outside the public Pipeline API.
+Python centrally registers one Pipeline, tagged GenerationRequest, GenerationOutput and typed profile records. The bindings convert inputs and completed arrays and forward the callback. Native vLLM/SGLang adapters preserve their own request, lifecycle, CLI and media contracts while consuming this common API. The model modules contain only distinct input conversion and computation. Both integrations use the same whole-request facade, with shared worker cancellation or stage progress/output handling; H3 native tokenizer/processor construction stays in the vLLM adapter.
 
 See [Diffusion serving](../serving/diffusion.md) for supported profiles and native framework commands.

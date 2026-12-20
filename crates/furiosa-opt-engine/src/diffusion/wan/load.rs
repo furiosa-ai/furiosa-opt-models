@@ -1,13 +1,13 @@
 //! Register the Wan text-to-video family on the caller's placement.
 
-use super::{Pipeline, experts};
+use super::{State, experts};
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use furiosa_opt_models::load::{Checkpoint, Context, LoadError};
 use furiosa_opt_models::models::diffusion::wan::{Chips, Inputs};
 use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_std::prelude::{Device, M, Placement};
 
-impl Pipeline {
+impl State {
     pub const CLASS: Class = Class {
         family: "wan",
         name: "Pipeline",
@@ -24,9 +24,9 @@ impl Pipeline {
     }
 }
 
-impl Implements for Pipeline {
+impl Implements for State {
     const SIZE: &'static str = "14B";
-    const CLASS: Class = Pipeline::CLASS;
+    const CLASS: Class = State::CLASS;
 
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
         if source.config()["_class_name"].as_str() != Some("WanPipeline") {
@@ -42,8 +42,8 @@ impl Implements for Pipeline {
     }
 }
 
-impl RegistryPipeline for Pipeline {
-    const CHIPS: usize = Pipeline::CHIPS;
+impl RegistryPipeline for State {
+    const CHIPS: usize = State::CHIPS;
     type Inputs = Inputs;
     type Prepared = Inputs;
 
@@ -73,12 +73,12 @@ fn unsupported(name: &str, reason: &str) -> LoadError {
     }
 }
 
-impl Pipeline {
+impl State {
     /// Check the four-chip placement before reading the component documents or weights.
     pub fn load(source: &Checkpoint, device: &mut Device) -> Result<Self, LoadError> {
-        Pipeline::check_entry(source)?;
-        Pipeline::check_placement(device.placement())?;
-        let prepared = <Pipeline as RegistryPipeline>::prepare(source, Pipeline::inputs(source)?)?;
+        State::check_entry(source)?;
+        State::check_placement(device.placement())?;
+        let prepared = <State as RegistryPipeline>::prepare(source, State::inputs(source)?)?;
         let weights = prepared.load(&mut Context::new(&mut *device))?;
         Ok(Self {
             experts: experts::Model::new(weights.experts)?,

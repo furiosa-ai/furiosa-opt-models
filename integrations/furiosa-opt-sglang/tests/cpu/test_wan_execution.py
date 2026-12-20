@@ -24,7 +24,15 @@ def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) 
         extra_ids=0,
     )
     rgb = np.linspace(-1, 1, 9 * 2 * 4 * 3, dtype=np.float32).reshape(9, 2, 4, 3)
-    generate = Mock(return_value=SimpleNamespace(video=canonical_video(rgb)))
+    generate = Mock(
+        return_value=SimpleNamespace(
+            video=canonical_video(rgb),
+            audio=None,
+            audio_sample_rate=None,
+            trajectory_latents=None,
+            trajectory_timesteps=None,
+        )
+    )
     import furiosa_opt_engine as engine
 
     owner = SimpleNamespace(

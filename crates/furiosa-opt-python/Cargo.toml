@@ -10,7 +10,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-furiosa-opt-engine = { path = "../furiosa-opt-engine", features = ["python-bindings"] }
+furiosa-opt-engine = { path = "../furiosa-opt-engine" }
 furiosa-opt-models = { path = "../furiosa-opt-models" }
 furiosa-opt-std = { workspace = true }
 half = "2"

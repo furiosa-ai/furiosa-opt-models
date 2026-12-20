@@ -21,7 +21,7 @@ use furiosa_opt_std::prelude::*;
 use std::io;
 
 /// Retain the loaded text encoder, transformer and decoder across requests.
-pub(crate) struct Pipeline {
+pub(crate) struct State {
     pub(super) experts: experts::Model,
     pub(super) text: UMT5EncoderModel,
     pub(super) decoder: vae::Decoder,
@@ -43,7 +43,7 @@ pub enum Frames {
 
 /// A request borrows the original device exclusively through its last VAE launch.
 pub struct Request<'a, const FRAMES: usize> {
-    pub(super) pipeline: &'a Pipeline,
+    pub(super) pipeline: &'a State,
     pub(super) device: &'a mut Device,
     pub(super) denoiser: Denoiser<'a, vae::LocalPatches<FRAMES>>,
     pub(super) steps: sampling::Schedule,
@@ -52,7 +52,7 @@ pub struct Request<'a, const FRAMES: usize> {
     pub(super) total: usize,
 }
 
-impl Pipeline {
+impl State {
     pub const FRAMES: [usize; 2] = [9, 81];
     pub const OUTPUT_SIZE: [usize; 2] = [vae::WIDTH, vae::HEIGHT];
 

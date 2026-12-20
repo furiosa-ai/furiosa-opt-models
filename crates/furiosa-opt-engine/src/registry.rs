@@ -732,7 +732,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("MiniCPMO45OmniForConditionalGeneration", &[]),
     (
         "MiniMaxH3Pipeline",
-        &[Implementation::pipeline::<minimax_h3::Pipeline>()],
+        &[Implementation::pipeline::<minimax_h3::State>()],
     ),
     ("MiniMaxMusic3AcousticForConditionalGeneration", &[]),
     ("MossTTSCodecDecoder", &[]),
@@ -793,10 +793,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("WanI2VDMD2Pipeline", &[]),
     ("WanImageToVideoPipeline", &[]),
     ("WanModel", &[]),
-    (
-        "WanPipeline",
-        &[Implementation::pipeline::<wan::Pipeline>()],
-    ),
+    ("WanPipeline", &[Implementation::pipeline::<wan::State>()]),
     ("WanS2VPipeline", &[]),
     ("WanT2VDMD2Pipeline", &[]),
     ("WanTransformer3DModel", &[]),

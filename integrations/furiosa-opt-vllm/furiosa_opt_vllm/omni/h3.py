@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast, final
 
@@ -12,6 +12,8 @@ from typing_extensions import override
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+
+from .generation import PipelineAdapter
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -29,10 +31,8 @@ class _Frames:
 
 
 @final
-class H3Pipeline(nn.Module):
+class H3Pipeline(PipelineAdapter):
     """Omni owns request translation and media delivery; Rust owns model execution."""
-
-    device = torch.device("cpu")
 
     def __init__(
         self,
@@ -40,16 +40,10 @@ class H3Pipeline(nn.Module):
         native: nn.Module,
         config: OmniDiffusionConfig,
     ) -> None:
-        super().__init__()
-        self.owner = owner
+        super().__init__(owner)
         self.profile = cast("engine.diffusion.H3Profile", owner.profile)
         object.__setattr__(self, "native", native)
         self.od_config = config
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        for name, _ in weights:
-            raise ValueError(f"H3 received unexpected framework weight {name}")
-        return set()
 
     @override
     def forward(self, batch: DiffusionRequestBatch) -> DiffusionOutput:
@@ -195,9 +189,6 @@ class H3Pipeline(nn.Module):
             if get("coefficients") is not None:
                 cache["cache_coefficients"] = get("coefficients")
 
-        def checkpoint(_completed: int, _total: int) -> None:
-            check_request_cancellation()
-
         accepted = engine.diffusion.GenerationRequest.h3(
             engine.HostTensor.from_dlpack(video_noise),
             engine.HostTensor.from_dlpack(audio_noise),
@@ -212,7 +203,7 @@ class H3Pipeline(nn.Module):
             **cache,
             **text_input,
         )
-        output = self.owner.generate(accepted, checkpoint=checkpoint)
+        output = self.generate(accepted)
         video = torch.from_numpy(output.video)
         if output.audio is None:
             raise OmniClientError("MiniMax H3 engine result did not include audio")

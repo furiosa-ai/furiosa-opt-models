@@ -8,6 +8,6 @@ mod state;
 mod text;
 mod video;
 
-pub(crate) use state::Pipeline;
 pub(super) use state::Request;
+pub(crate) use state::State;
 pub use state::{Frames, GenerationOutput};

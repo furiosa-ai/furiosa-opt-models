@@ -1,7 +1,8 @@
-//! One public Pipeline binding and tagged request API over the shared Engine runtime.
+//! Diffusion-wide Pipeline, tagged requests and output conversion for both model families.
+//! Model modules only parse their distinct inputs; runtime, admission and callbacks are shared.
 
 use super::{
-    Callback, GenerationOutput, minimax_h3,
+    Callback, GenerationOutput, h3,
     profile::{self, Model},
     wan,
 };
@@ -47,7 +48,7 @@ impl GenerationRequest {
         token_tags: Option<Vec<i64>>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            input: Mutex::new(Some(engine::GenerationRequest::H3(minimax_h3::input(
+            input: Mutex::new(Some(engine::GenerationRequest::H3(h3::input(
                 video_noise,
                 audio_noise,
                 tokens,
@@ -227,14 +228,6 @@ impl Pipeline {
             audio_sample_rate,
             fps: output.fps,
         })
-    }
-
-    fn _h3(&self, py: Python<'_>) -> Result<Py<minimax_h3::ComponentViews>, Error> {
-        Ok(minimax_h3::views(
-            py,
-            self.model.h3_components()?,
-            self.context.clone(),
-        )?)
     }
 }
 

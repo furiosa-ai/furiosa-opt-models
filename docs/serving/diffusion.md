@@ -141,7 +141,7 @@ The engine checkpoints a generation before text encoding, after preparation, at 
 Only FL2VA text-to-video-and-audio requests without conditioning media are supported. Ref2VA, other H3 tasks, additional resolutions or media shapes, batching or concurrent requests, LoRA, and FastH3 adapter fusion are outside this profile.
 Extra encoder chips and separate resident text stages are also outside scope.
 
-SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
+SGLang refuses multiple workers, request batching, framework compilation, ComfyUI execution, TeaCache, Cache-DiT, Spectrum, incompatible attention metadata, and streaming frame callbacks. The engine serializes active inference on its one H3 pipeline.
 vLLM-Omni refuses sleep/wake, framework weight offloading, quantization overrides, LoRA adapters, multiple Omni workers, and execution without eager mode.
 The engine refuses KV-cache options, batch-invariant attention tiling, and partial-layer loading.
 Lifecycle support in other models does not establish H3 support.
@@ -198,16 +198,16 @@ Each frontend runs one opt-in full-generation case with the same text prompt, se
       integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
     ```
 
-#### Native binding reference and lifecycle
+#### Whole-request numerical reference and lifecycle
 
-A separate vLLM NPU module preserves the recorded GPU conditioning, raw frame/waveform oracle, and admission/callback/cache checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
+A focused vLLM NPU module supplies recorded GPU conditioning through the shared whole-request Pipeline and checks the raw frame/waveform oracle. It uses the current native request adapter and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
 ```
 
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The callback failure, cache recovery, and queued reset cases use deterministic synthetic conditioning and require only the local checkpoint; only the raw-reference case requires private capture assets.
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It submits precomputed text conditioning through the native request adapter. Shared Rust lifecycle tests cover cancellation and lease recovery; a CPU adapter contract test checks the H3 TeaCache option mapping. The raw-reference case requires private capture assets.
 Keep reference files and test logs in private storage. The reference oracle is independent of the two frontend generation contracts; neither frontend requires a separate SGLang-specific oracle.
 
 ### Checkpoint access

@@ -1,15 +1,15 @@
 //! Registry selection and host preparation for the H3 pipeline.
 
-use super::{Pipeline, Prepared};
+use super::{Prepared, State};
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_models::models::diffusion::minimax_h3::Inputs;
 use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_std::Placement;
 
-impl Implements for Pipeline {
+impl Implements for State {
     const SIZE: &'static str = "FL2VA";
-    const CLASS: Class = Pipeline::CLASS;
+    const CLASS: Class = State::CLASS;
 
     fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
         if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
@@ -22,7 +22,7 @@ impl Implements for Pipeline {
     }
 }
 
-impl Pipeline {
+impl State {
     /// Validate registry selection and component documents without reading weights or opening a
     /// device.
     pub fn check(checkpoint: &Checkpoint) -> Result<(), LoadError> {
@@ -39,15 +39,15 @@ impl Prepared {
     /// Check registry selection and `placement`, validate component documents, and load host
     /// weights for placement onto a shared four-chip device.
     pub fn load(checkpoint: &Checkpoint, placement: &Placement) -> Result<Self, LoadError> {
-        Pipeline::check_entry(checkpoint)?;
-        <Pipeline as RegistryPipeline>::check_placement(placement)?;
-        let inputs = <Pipeline as RegistryPipeline>::inputs(checkpoint)?;
-        <Pipeline as RegistryPipeline>::prepare(checkpoint, inputs)
+        State::check_entry(checkpoint)?;
+        <State as RegistryPipeline>::check_placement(placement)?;
+        let inputs = <State as RegistryPipeline>::inputs(checkpoint)?;
+        <State as RegistryPipeline>::prepare(checkpoint, inputs)
     }
 }
 
-impl RegistryPipeline for Pipeline {
-    const CHIPS: usize = Pipeline::CHIPS;
+impl RegistryPipeline for State {
+    const CHIPS: usize = State::CHIPS;
     type Inputs = Inputs;
     type Prepared = Prepared;
 
@@ -60,7 +60,7 @@ impl RegistryPipeline for Pipeline {
     }
 
     fn check_placement(placement: &Placement) -> Result<(), LoadError> {
-        if placement.chips.len() != Pipeline::CHIPS || placement.pes != (0..8) {
+        if placement.chips.len() != State::CHIPS || placement.pes != (0..8) {
             return Err(LoadError::Unsupported {
                 name: "placement".into(),
                 reason: "H3 requires four chips with all eight PEs per chip".into(),

@@ -88,8 +88,8 @@ pub struct GenerationOutput {
 }
 
 enum State {
-    H3(Arc<minimax_h3::Pipeline>),
-    Wan(wan::Pipeline),
+    H3(Arc<minimax_h3::State>),
+    Wan(wan::State),
 }
 
 /// The sole public loaded pipeline. Device, admission and execution policy belong here.
@@ -111,21 +111,18 @@ impl Model {
     pub fn profile(self) -> Profile {
         match self {
             Self::H3 => Profile::H3(H3Profile {
-                chips: minimax_h3::Pipeline::CHIPS,
+                chips: minimax_h3::State::CHIPS,
                 revision: crate::inventory::revision("MiniMaxAI/MiniMax-H3")
                     .expect("pinned H3 revision"),
                 names: ["transformer", "text_encoder", "video_vae", "audio_vae"],
                 noise_shapes: (
-                    minimax_h3::Pipeline::VIDEO_NOISE_SHAPE,
-                    minimax_h3::Pipeline::AUDIO_NOISE_SHAPE,
+                    minimax_h3::State::VIDEO_NOISE_SHAPE,
+                    minimax_h3::State::AUDIO_NOISE_SHAPE,
                 ),
-                output_shape: minimax_h3::Pipeline::OUTPUT_SHAPE,
-                rates: [
-                    minimax_h3::Pipeline::FPS,
-                    minimax_h3::Pipeline::AUDIO_SAMPLE_RATE,
-                ],
+                output_shape: minimax_h3::State::OUTPUT_SHAPE,
+                rates: [minimax_h3::State::FPS, minimax_h3::State::AUDIO_SAMPLE_RATE],
                 steps: minimax_h3::Sampling::default().steps,
-                max_text_tokens: minimax_h3::Pipeline::MAX_TEXT_TOKENS,
+                max_text_tokens: minimax_h3::State::MAX_TEXT_TOKENS,
             }),
             Self::Wan21 | Self::Wan22 => {
                 let policy = if self == Self::Wan21 {
@@ -134,9 +131,9 @@ impl Model {
                     WanPolicy::Wan22
                 };
                 Profile::Wan(WanProfile {
-                    chips: wan::Pipeline::CHIPS,
-                    frames: wan::Pipeline::FRAMES,
-                    output_size: wan::Pipeline::OUTPUT_SIZE,
+                    chips: wan::State::CHIPS,
+                    frames: wan::State::FRAMES,
+                    output_size: wan::State::OUTPUT_SIZE,
                     max_steps: Steps::MAX,
                     steps: policy.default_steps(),
                     flow_shift: policy.flow_shift(),
@@ -150,8 +147,8 @@ impl Model {
 
     pub fn check_placement(self, placement: &furiosa_opt_std::Placement) -> Result<(), LoadError> {
         match self {
-            Self::H3 => minimax_h3::Pipeline::check_placement(placement),
-            Self::Wan21 | Self::Wan22 => wan::Pipeline::check_placement(placement),
+            Self::H3 => minimax_h3::State::check_placement(placement),
+            Self::Wan21 | Self::Wan22 => wan::State::check_placement(placement),
         }
     }
 
@@ -167,12 +164,12 @@ impl Model {
         let (name, _) = crate::load::resolve_architecture(source, None)?;
         match name {
             "MiniMaxH3Pipeline" => {
-                minimax_h3::Pipeline::check(source)?;
+                minimax_h3::State::check(source)?;
                 Ok(Self::H3)
             }
             "WanPipeline" => {
-                wan::Pipeline::check(source)?;
-                Ok(match wan::Pipeline::inputs(source)?.profile() {
+                wan::State::check(source)?;
+                Ok(match wan::State::inputs(source)?.profile() {
                     WanPolicy::Wan21 => Self::Wan21,
                     WanPolicy::Wan22 => Self::Wan22,
                 })
@@ -222,7 +219,7 @@ impl Pipeline {
                 State::H3(prepared.place(device.clone()).await?)
             }
             Model::Wan21 | Model::Wan22 => State::Wan(device.with_device(|device| {
-                wan::Pipeline::load(source, device).map_err(io::Error::other)
+                wan::State::load(source, device).map_err(io::Error::other)
             })?),
         };
         Ok(Self {
@@ -259,12 +256,11 @@ impl Pipeline {
         let _admission = self.device.admit_request()?;
         match (&self.state, input) {
             (State::H3(model), GenerationRequest::H3(input)) => {
-                let output =
-                    execution::Pipeline::execute(Arc::clone(model), input, control).await?;
+                let output = model.execute(input, control).await?;
                 let shape = if output.trajectory.is_empty() {
                     None
                 } else {
-                    let [b, c, t, h, w] = minimax_h3::Pipeline::VIDEO_NOISE_SHAPE;
+                    let [b, c, t, h, w] = minimax_h3::State::VIDEO_NOISE_SHAPE;
                     Some([output.trajectory.len(), b, c, t, h, w])
                 };
                 Ok(GenerationOutput {
@@ -312,19 +308,10 @@ impl Pipeline {
             _ => unreachable!("matched request above"),
         }
     }
-
-    #[cfg(feature = "python-bindings")]
-    #[doc(hidden)]
-    pub fn h3_components(&self) -> io::Result<Arc<minimax_h3::Pipeline>> {
-        match &self.state {
-            State::H3(model) => Ok(Arc::clone(model)),
-            _ => Err(invalid("H3 component harness requires an H3 checkpoint")),
-        }
-    }
 }
 
 async fn execute_wan_frames<const F: usize, C: execution::Control>(
-    model: &wan::Pipeline,
+    model: &wan::State,
     device: &mut furiosa_opt_std::prelude::Device,
     input: &WanInput,
     steps: Steps,

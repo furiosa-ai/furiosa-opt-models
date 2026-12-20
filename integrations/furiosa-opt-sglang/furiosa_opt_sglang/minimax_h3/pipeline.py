@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
+from ..diffusion_stage import GenerationStage, present
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
 
 if TYPE_CHECKING:
@@ -38,6 +39,9 @@ class _T2VAProfileStage(PipelineStage):
             raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
         if params.quality == "high":
             raise NotImplementedError("Furiosa MiniMax H3 does not support quality='high'")
+        # Native MiniMaxH3SamplingParams rejects TeaCache for packed video/audio denoising.
+        if params.enable_teacache:
+            raise NotImplementedError("Furiosa MiniMax H3 does not support SGLang TeaCache")
         if params.enable_cache_dit or params.enable_spectrum:
             raise NotImplementedError(
                 "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
@@ -59,17 +63,15 @@ class _T2VAProfileStage(PipelineStage):
         return batch
 
 
-class _GenerationStage(PipelineStage):
+class _GenerationStage(GenerationStage):
     """Map the native presentation and independent RNG streams to Rust execution."""
 
     def __init__(self, owner: engine.diffusion.Pipeline, tokenizer: object) -> None:
-        super().__init__()
-        self.owner = owner
+        super().__init__(owner)
         self.profile = cast("engine.diffusion.H3Profile", owner.profile)
         self.tokenizer = tokenizer
 
     def forward(self, batch: Any, server_args: ServerArgs) -> Any:
-        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 
         import furiosa_opt_engine as engine
 
@@ -98,39 +100,20 @@ class _GenerationStage(PipelineStage):
             ids = presentation.minimax_h3_text_only_ids(self.tokenizer, plan.prompt)
             text_input = {"tokens": ids.tolist()}
         video_noise, audio_noise = seeded_noise(self.profile.noise_shapes, seed)
-        with self.progress_bar(total=batch.num_inference_steps, batch=batch) as progress:
-
-            def checkpoint(completed: int, total: int) -> None:
-                progress.total = total
-                progress.update(completed - progress.n)
-
-            accepted = engine.diffusion.GenerationRequest.h3(
-                engine.HostTensor.from_dlpack(video_noise),
-                engine.HostTensor.from_dlpack(audio_noise),
-                num_inference_steps=batch.num_inference_steps,
-                video_shift=plan.flow_shift,
-                audio_shift=plan.audio_flow_shift,
-                schedule_policy="unique_consecutive",
-                retain_trajectory=batch.return_trajectory_latents,
-                **text_input,
-            )
-            output = self.owner.generate(accepted, checkpoint=checkpoint)
-        video = torch.from_numpy(output.video)
-        video = server_args.pipeline_config.post_decoding(video, server_args)
-        trajectory = output.trajectory_latents
-        times = output.trajectory_timesteps
+        accepted = engine.diffusion.GenerationRequest.h3(
+            engine.HostTensor.from_dlpack(video_noise),
+            engine.HostTensor.from_dlpack(audio_noise),
+            num_inference_steps=batch.num_inference_steps,
+            video_shift=plan.flow_shift,
+            audio_shift=plan.audio_flow_shift,
+            schedule_policy="unique_consecutive",
+            retain_trajectory=batch.return_trajectory_latents,
+            **text_input,
+        )
+        output = self.generate(accepted, batch, batch.num_inference_steps)
         if output.audio is None:
             raise RuntimeError("MiniMax H3 engine result did not include audio")
-        return OutputBatch(
-            output=video,
-            audio=torch.from_numpy(output.audio),
-            audio_sample_rate=self.profile.rates[1],
-            trajectory_latents=None
-            if trajectory is None
-            else torch.from_numpy(trajectory).swapaxes(0, 1),
-            trajectory_timesteps=None if times is None else torch.from_numpy(times),
-            metrics=batch.metrics,
-        )
+        return present(output, batch, server_args)
 
 
 class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):

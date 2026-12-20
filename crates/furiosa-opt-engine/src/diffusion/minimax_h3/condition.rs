@@ -29,7 +29,7 @@ pub(super) struct Text<T: AxisName> {
     pub(super) rows: HbmTensor<bf16, Chips, m![T, Width]>,
 }
 
-/// An internal view. External component views additionally retain the complete pipeline owner.
+/// An internal compute view retained by the model request and its loaded state.
 pub(super) struct Conditioner<const N: usize, T: AxisName> {
     _owner: Component<Denoiser>,
     projection: Resident<Projection>,

@@ -1,6 +1,6 @@
 //! Complete H3 execution with model-owned schedules, request state and media conversion.
 
-use super::{Pipeline, audio, state, video};
+use super::{State, audio, state, video};
 use crate::diffusion::execution::{self, Control, Progress, Request as RequestLifecycle};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     config::Statistics,
@@ -74,8 +74,7 @@ pub struct GenerationOutput {
 
 /// One model owner, an exclusive state lease and the complete numerical request state.
 pub struct GenerationRequest {
-    owner: Arc<Pipeline>,
-    admission: Option<crate::residency::RequestAdmission>,
+    owner: Arc<State>,
     state: Option<state::StateLease>,
     prompt: Vec<bf16>,
     tokens: usize,
@@ -97,24 +96,13 @@ pub struct GenerationRequest {
     trajectory_timesteps: Vec<f32>,
 }
 
-impl Pipeline {
+impl State {
     pub const VIDEO_NOISE_SHAPE: [usize; 5] = LATENT_SHAPE;
     pub const AUDIO_NOISE_SHAPE: [usize; 3] = [2, 207, 32];
     pub const OUTPUT_SHAPE: [usize; 5] =
         furiosa_opt_models::models::diffusion::minimax_h3::video::tiling::OUTPUT_SHAPE;
     pub const FPS: usize = 24;
     pub const AUDIO_SAMPLE_RATE: usize = 32_000;
-
-    /// Validate a complete request before encoding its text, and admit it through decode.
-    pub async fn prepare_generation(
-        self: &Arc<Self>,
-        input: GenerationInput,
-    ) -> io::Result<GenerationRequest> {
-        let admission = self.device().admit_request()?;
-        let mut request = self.prepare_generation_with_control(input, &mut ()).await?;
-        request.admission = Some(admission);
-        Ok(request)
-    }
 
     async fn prepare_generation_with_control<C: Control>(
         self: &Arc<Self>,
@@ -190,7 +178,6 @@ impl Pipeline {
         };
         Ok(GenerationRequest {
             owner: Arc::clone(self),
-            admission: None,
             state: Some(state::StateLease::generation(state)),
             prompt,
             tokens: count,
@@ -213,27 +200,9 @@ impl Pipeline {
         })
     }
 
-    /// Run the same native request lifecycle used by a Rust serving frontend.
-    pub async fn generate<C: Control>(
+    /// The shared runtime has admitted this request; model policy prepares its numerical state.
+    pub(crate) async fn execute<C: Control>(
         self: &Arc<Self>,
-        input: GenerationInput,
-        control: &mut C,
-    ) -> io::Result<GenerationOutput> {
-        execution::Pipeline::generate(Arc::clone(self), input, control).await
-    }
-}
-
-impl execution::Pipeline for Arc<Pipeline> {
-    type Model = Pipeline;
-    type Input = GenerationInput;
-    type Output = GenerationOutput;
-
-    fn device(&self) -> &crate::residency::SharedDevice {
-        Pipeline::device(self)
-    }
-
-    async fn execute<C: Control>(
-        self,
         input: GenerationInput,
         control: &mut C,
     ) -> io::Result<GenerationOutput> {
@@ -379,8 +348,8 @@ impl RequestLifecycle for GenerationRequest {
             video_shape: OUTPUT_SHAPE,
             audio: waveform,
             audio_shape: [1, 2, audio::OUTPUT_SHAPE[2]],
-            audio_sample_rate: Pipeline::AUDIO_SAMPLE_RATE,
-            fps: Pipeline::FPS,
+            audio_sample_rate: State::AUDIO_SAMPLE_RATE,
+            fps: State::FPS,
             trajectory: self.trajectory.take().unwrap_or_default(),
             trajectory_timesteps: std::mem::take(&mut self.trajectory_timesteps),
         })

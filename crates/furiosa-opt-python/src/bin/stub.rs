@@ -81,7 +81,7 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 text = text.replace("from engine import ", &format!("from {package} import "));
                 text = text.replace("engine.diffusion", &format!("{package}.diffusion"));
                 let relative = submodule.replace('.', "/");
-                if matches!(submodule, "diffusion" | "diffusion._h3") {
+                if matches!(submodule, "diffusion") {
                     format!("{relative}/__init__.pyi")
                 } else {
                     format!("{relative}.pyi")
@@ -107,24 +107,6 @@ fn main() -> pyo3_stub_gen::Result<()> {
         fs::write(&path, text)?;
         paths.push(path);
     }
-    // Public classes are generated once by the shared binding. The private adapter seam
-    // adds only its Python conditioning helpers.
-    let path = directory.join("diffusion/_h3/__init__.pyi");
-    let text = fs::read_to_string(&path)?;
-    let helpers = concat!(
-        "\nfrom .host import host_to_tensor as host_to_tensor\n",
-        "from .inputs import prepare_transformer as prepare_transformer\n",
-        "from .inputs import transformer_inputs as transformer_inputs\n",
-    );
-    let mut text = patch(text, "\n__all__ = [", &format!("{helpers}\n__all__ = ["));
-    let end = text
-        .find("\n]\n")
-        .ok_or_else(|| io::Error::other("missing private adapter exports"))?;
-    text.insert_str(
-        end,
-        "\n    \"host_to_tensor\",\n    \"prepare_transformer\",\n    \"transformer_inputs\",",
-    );
-    fs::write(&path, text)?;
     for entry in fs::read_dir(&directory)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "pyi") && !paths.contains(&path) {

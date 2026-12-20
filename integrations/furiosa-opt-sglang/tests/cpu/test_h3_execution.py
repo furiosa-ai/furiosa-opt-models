@@ -56,6 +56,7 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         return_value=SimpleNamespace(
             video=np.zeros((1, 3, 2, 2, 2), dtype=np.float32),
             audio=np.zeros((1, 2, 8), dtype=np.float32),
+            audio_sample_rate=32000,
             trajectory_latents=None,
             trajectory_timesteps=None,
         )
@@ -80,6 +81,7 @@ def test_precomputed_native_encoder_output_preserves_hidden_states_and_tags() ->
         num_inference_steps=50,
         return_trajectory_latents=False,
         metrics=None,
+        usage=None,
     )
     plan = SimpleNamespace(seed=17, flow_shift=12.0, audio_flow_shift=3.0)
     server = SimpleNamespace(

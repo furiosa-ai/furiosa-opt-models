@@ -1,16 +1,15 @@
-//! Python bindings for model-specific APIs and the shared request callback.
+//! Central registration, shared output and callbacks for the diffusion facade.
 
-pub(super) mod minimax_h3;
+mod h3;
+mod input;
 mod profile;
 mod runtime;
-pub(super) mod wan;
+mod wan;
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::gen_stub_pyclass;
 use std::io;
-
-pub(super) use furiosa_opt_engine::residency::RequestAdmission as Admission;
 
 /// Completed diffusion values shared by every model pipeline.
 #[gen_stub_pyclass]
@@ -31,7 +30,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<profile::Model>()?;
     module.add_class::<profile::H3Profile>()?;
     module.add_class::<profile::WanProfile>()?;
-    crate::native_submodule(module, "_h3", minimax_h3::register)
+    Ok(())
 }
 
 /// Call a frontend checkpoint with the GIL while model execution runs without it.
