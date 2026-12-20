@@ -85,17 +85,16 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
         )
     if is_comfyui_mode(server_args):
         raise NotImplementedError("Furiosa MiniMax H3 does not support ComfyUI execution")
-    variant = (server_args.model_variant or "").strip().lower()
-    if variant not in ("", "fl2va"):
-        raise NotImplementedError("Furiosa MiniMax H3 supports only model_variant=fl2va")
-    server_args.model_variant = variant or None
-    configured_subfolder = server_args.model_subfolder
-    if configured_subfolder is not None and not configured_subfolder.strip():
-        raise ValueError("Furiosa MiniMax H3 model_subfolder must be FL2VA when specified")
-    subfolder = configured_subfolder.strip().lower() if configured_subfolder is not None else ""
-    if subfolder not in ("", "fl2va"):
-        raise NotImplementedError("Furiosa MiniMax H3 supports only the FL2VA model subfolder")
-    server_args.model_subfolder = "FL2VA" if subfolder else None
+    selectors = [
+        name
+        for name in ("model_variant", "model_subfolder")
+        if getattr(server_args, name) is not None
+    ]
+    if selectors:
+        raise ValueError(
+            "Furiosa MiniMax H3 selects its fixed FL2VA profile through model_path; "
+            f"omit redundant selectors: {', '.join(selectors)}"
+        )
     revision = engine.minimax_h3.Pipeline.revision
     if server_args.revision not in (None, revision):
         raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={revision}")

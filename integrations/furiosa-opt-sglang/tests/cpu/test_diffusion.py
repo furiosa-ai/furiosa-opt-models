@@ -195,7 +195,7 @@ def _server_args(**updates: object) -> SimpleNamespace:
         "regional_compile": False,
         "comfyui_mode": False,
         "cache_dit_config": None,
-        "model_variant": "FL2VA",
+        "model_variant": None,
         "model_subfolder": None,
         "revision": None,
         "component_paths": {},
@@ -237,16 +237,16 @@ def test_profile_revision_and_option_refusals(
     normalize_and_validate_options(options)
     assert options.revision == Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
-    options = _server_args(model_subfolder="fl2va")
-    normalize_and_validate_options(options)
-    assert options.model_subfolder == "FL2VA"
-
-    options = _server_args(model_variant="", model_subfolder=None)
-    normalize_and_validate_options(options)
     assert options.model_variant is None and options.model_subfolder is None
-
-    with pytest.raises(ValueError, match="model_subfolder must be FL2VA"):
-        normalize_and_validate_options(_server_args(model_subfolder=""))
+    for selectors in (
+        {"model_variant": "fl2va"},
+        {"model_subfolder": "FL2VA"},
+        {"model_variant": "fl2va", "model_subfolder": "FL2VA"},
+        {"model_variant": ""},
+        {"model_subfolder": " "},
+    ):
+        with pytest.raises(ValueError, match="model_path; omit redundant selectors"):
+            normalize_and_validate_options(_server_args(**selectors))
 
     normalize_and_validate_options(_server_args(component_quantizations={"transformer": None}))
 

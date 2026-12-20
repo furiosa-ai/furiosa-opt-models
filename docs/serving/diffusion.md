@@ -72,6 +72,8 @@ Each framework uses one control worker to drive four selected chips; replace the
 
     Install the system `ffmpeg` and `ffprobe` tools required by SGLang's output path.
 
+    SGLang uses `model_path` as the sole selector for this fixed FL2VA profile. Leave `model_variant` and `model_subfolder` unset; explicit values, including `fl2va`, are rejected as redundant selectors. A Hub ID or local repository root resolves to `FL2VA`; a direct FL2VA directory is used as supplied.
+
     ```bash
     SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu \
     FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
