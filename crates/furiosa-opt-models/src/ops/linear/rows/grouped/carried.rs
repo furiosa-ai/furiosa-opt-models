@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{Packed, Tile};
 use crate::ops::pointwise::Flat;
-use crate::specialize::contraction::{Prefetch, grouped_prefetch};
+use crate::specialize::contraction::Prefetch;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -214,7 +214,7 @@ impl<I: AxisName, O: AxisName, C: M> Packed<'_, I, O, C> {
 
 const fn prefetch<I: AxisName, O: AxisName, R: RowPlan>() -> Option<Prefetch> {
     match R::STORE {
-        Some(store) => grouped_prefetch(I::SIZE, O::SIZE, R::ROWS, store),
+        Some(store) => store.prefetch(I::SIZE, O::SIZE, R::ROWS),
         None => None,
     }
 }

@@ -19,6 +19,7 @@ use Routing::*;
 
 /// A slice's data memory is sixteen pages of 32 KiB.
 const PAGE: usize = 32 * 1024;
+const SLICE_BYTES: usize = 16 * PAGE;
 
 /// Data memory a resident BF16 slab and its E4M3 copy (three bytes a coefficient) may take: a
 /// policy, the widest measured tiling's eleven pages, leaving five to staged rows and results.
@@ -827,7 +828,7 @@ const fn widest(
 /// Whether a part's eight-lane fill ping-pongs in half the tensor registers and a band of staged
 /// rows fits the data memory beside the slab.
 const fn cheap(chunk: usize, block: usize) -> bool {
-    2 * LANES * chunk * 2 <= super::TRF && 2 * BAND * chunk + 3 * block * chunk <= 16 * PAGE
+    2 * LANES * chunk * 2 <= super::TRF && 2 * BAND * chunk + 3 * block * chunk <= SLICE_BYTES
 }
 
 /// Whether `(chunk, block, passes)` partitions `input` by `output` into the slice layout and fits a
@@ -1059,7 +1060,7 @@ impl Store {
                 if width.is_multiple_of(LANES * groups)
                     && width * k * BF16 <= SLAB
                     && width * size_of::<f32>() <= super::VRF
-                    && self.bytes(tile, input, output, rows) <= 16 * PAGE
+                    && self.bytes(tile, input, output, rows) <= SLICE_BYTES
                 {
                     return tile;
                 }
@@ -1084,53 +1085,52 @@ impl Store {
         };
         (width + 2 * half(rows)) * k * BF16 + 2 * result + width * size_of::<f32>() + scratch
     }
+
+    /// Prefetch a prefix of the second slab while computing the first. The
+    /// last two pairs of blocks finish the loop and drain the pending stores.
+    pub(crate) const fn prefetch(
+        self,
+        input: usize,
+        output: usize,
+        rows: usize,
+    ) -> Option<Prefetch> {
+        let tile = self.tile(input, output, rows);
+        let blocks = rows / (2 * half(rows));
+        if tile.passes != 2 || !blocks.is_multiple_of(2) {
+            return None;
+        }
+        let columns = tile.outputs(rows);
+        let k = input / tile.parts;
+        // Bias and output staging are already counted in the live bytes.
+        let free = SLICE_BYTES - self.bytes(tile, input, output, rows);
+        // The prefix must divide the slab. Each transfer lands whole packed
+        // output groups, at most one transfer per available pair of blocks.
+        let mut parts = 2;
+        while parts * OUTPUT_BLOCK <= columns {
+            if columns.is_multiple_of(parts * OUTPUT_BLOCK) {
+                let prefix = columns / parts;
+                if prefix * k * BF16 <= free {
+                    let mut loads = 4;
+                    while !prefix.is_multiple_of(loads * OUTPUT_BLOCK) {
+                        loads -= 1;
+                    }
+                    if loads + 2 > blocks / 2 {
+                        return None;
+                    }
+                    return Some(Prefetch {
+                        columns: prefix,
+                        transfer: prefix / loads,
+                    });
+                }
+            }
+            parts += 1;
+        }
+        None
+    }
 }
 
 /// The part of the second packed slab that fits beside the first, in output columns per slice.
 pub(crate) struct Prefetch {
     pub(crate) columns: usize,
     pub(crate) transfer: usize,
-}
-
-/// Fit the largest equal part of the next slab beside the current pass and its
-/// output buffers. Split early transfers into at most four loads of whole groups.
-pub(crate) const fn grouped_prefetch(
-    input: usize,
-    output: usize,
-    rows: usize,
-    store: Store,
-) -> Option<Prefetch> {
-    let tile = store.tile(input, output, rows);
-    let columns = tile.outputs(rows);
-    let result = LANES * tile.kept * BF16;
-    let scratch = match (input, output, rows) {
-        // Three FP32 temporaries and the BF16 result of tanh GELU.
-        (5120, 13824, 8192) => 7 * result,
-        // One row of the pass staged for a contiguous output write.
-        (13824, 5120, 8192) => output / tile.passes * BF16,
-        _ => return None,
-    };
-    let k = input / tile.parts;
-    let bias = columns * size_of::<f32>();
-    let used = (columns + 2 * half(rows)) * k * BF16 + 2 * result + bias + scratch;
-    assert!(tile.passes == 2 && bias <= super::VRF);
-    // Both the staged prefix and each remaining transfer must divide the slice stride.
-    let mut parts = 2;
-    while parts * 32 <= columns {
-        if columns.is_multiple_of(parts * 32) {
-            let prefix = columns / parts;
-            if used + prefix * k * BF16 <= 15 * PAGE {
-                let mut loads = 4;
-                while !prefix.is_multiple_of(loads * 32) {
-                    loads -= 1;
-                }
-                return Some(Prefetch {
-                    columns: prefix,
-                    transfer: prefix / loads,
-                });
-            }
-        }
-        parts += 1;
-    }
-    None
 }
