@@ -330,10 +330,19 @@ def normalize_metadata(data: dict) -> dict: ...
 
 @typing.final
 class WanSampling:
+    __match_args__: typing.ClassVar[tuple[builtins.str, ...]]
     steps: builtins.int
     flow_shift: builtins.float
     guidance: builtins.float
     guidance_2: builtins.float | None
     boundary_ratio: builtins.float | None
+    def __init__(
+        self,
+        steps: builtins.int,
+        flow_shift: builtins.float,
+        guidance: builtins.float,
+        guidance_2: builtins.float | None,
+        boundary_ratio: builtins.float | None,
+    ) -> None: ...
 
 def wan_sampling(boundary_ratio: builtins.float | None) -> WanSampling: ...

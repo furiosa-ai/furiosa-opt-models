@@ -89,7 +89,24 @@ fn main() -> pyo3_stub_gen::Result<()> {
                         "    \"WanPipeline\",\n",
                         "    \"WanPipeline\",\n    \"WanSampling\",\n    \"wan_sampling\",\n",
                     );
-                    text.push_str("\n@typing.final\nclass WanSampling:\n    steps: builtins.int\n    flow_shift: builtins.float\n    guidance: builtins.float\n    guidance_2: builtins.float | None\n    boundary_ratio: builtins.float | None\n\ndef wan_sampling(boundary_ratio: builtins.float | None) -> WanSampling: ...\n");
+                    text.push_str(concat!(
+                        "\n@typing.final\nclass WanSampling:\n",
+                        "    __match_args__: typing.ClassVar[tuple[builtins.str, ...]]\n",
+                        "    steps: builtins.int\n",
+                        "    flow_shift: builtins.float\n",
+                        "    guidance: builtins.float\n",
+                        "    guidance_2: builtins.float | None\n",
+                        "    boundary_ratio: builtins.float | None\n",
+                        "    def __init__(\n",
+                        "        self,\n",
+                        "        steps: builtins.int,\n",
+                        "        flow_shift: builtins.float,\n",
+                        "        guidance: builtins.float,\n",
+                        "        guidance_2: builtins.float | None,\n",
+                        "        boundary_ratio: builtins.float | None,\n",
+                        "    ) -> None: ...\n",
+                        "\ndef wan_sampling(boundary_ratio: builtins.float | None) -> WanSampling: ...\n",
+                    ));
                     "diffusion/__init__.pyi".to_string()
                 } else {
                     format!("{submodule}.pyi")
