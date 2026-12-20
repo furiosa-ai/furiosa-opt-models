@@ -76,7 +76,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
     result.set_item("video_rows", normalized.video_rows)?;
     result.set_item("selected_video", normalized.selected_video)?;
     result.set_item("bounds", normalized.bounds)?;
-    result.set_item("times", normalized.times)?;
+    result.set_item("times", (normalized.times[0], normalized.times[1]))?;
     result.set_item("video_mask", normalized.video_mask)?;
     result.set_item("audio_mask", normalized.audio_mask)?;
     Ok(result.unbind())
