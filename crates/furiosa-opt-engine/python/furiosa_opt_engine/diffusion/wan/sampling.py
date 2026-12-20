@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import final
 
-from ..._native.diffusion.wan import Pipeline
+from . import Pipeline
 
 
 @final
@@ -20,4 +20,11 @@ class WanSampling:
 
 def wan_sampling(boundary_ratio: float | None) -> WanSampling:
     """Read the compiled Wan sampling policy without opening a device."""
-    return WanSampling(*Pipeline.sampling(boundary_ratio), boundary_ratio)
+    steps, flow_shift, guidance, guidance_2 = Pipeline.sampling(boundary_ratio)
+    return WanSampling(
+        steps=steps,
+        flow_shift=flow_shift,
+        guidance=guidance,
+        guidance_2=guidance_2,
+        boundary_ratio=boundary_ratio,
+    )
