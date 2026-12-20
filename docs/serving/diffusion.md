@@ -153,31 +153,39 @@ cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
   -- --test-threads 1
 ```
 
-#### vLLM-Omni
+#### Framework generation
 
-Install the `omni` extra and supply the pinned private GPU capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`):
+Each frontend runs one opt-in full-generation case with the same text prompt, seed, 50 denoising steps, shift settings, and output profile. The cases check the generated video/audio container rather than compare numerical values.
+
+=== "vLLM-Omni"
+
+    Install the `omni` extra:
+
+    ```bash
+    python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+      integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+    ```
+
+=== "SGLang Diffusion"
+
+    Install the `diffusion` extra:
+
+    ```bash
+    python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
+      integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
+    ```
+
+#### Native binding reference and lifecycle
+
+The engine-owned Python NPU suite preserves the recorded GPU conditioning, raw frame/waveform oracle, and admission/callback/cache checks. It uses vLLM as a conditioning harness and requires the `omni` extra, four free chips, and the pinned private capture under `MiniMaxAI--MiniMax-H3@<first-seven-revision-characters>/` (`manifest.json`, `inputs.safetensors`, `outputs.safetensors`).
 
 ```bash
 python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
+  --references /private/references crates/furiosa-opt-python/python/tests/npu/test_minimax_h3.py
 ```
 
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
-It enters after text encoding and calls the Omni components directly.
-The same capture supports the callback failure, cache recovery, and queued reset cases.
-Keep reference files and test logs in private storage.
-
-#### SGLang Diffusion
-
-Install the `diffusion` extra and run the end-to-end device case:
-
-```bash
-python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/the/downloaded/snapshot/FL2VA \
-  integrations/furiosa-opt-sglang/tests/npu/test_minimax_h3.py
-```
-
-The SGLang case checks native request orchestration, profile size, and the saved media file. SGLang validates finalized media before returning its file path. These checks do not compare media against an independent numerical reference.
-The vLLM capture begins with recorded text embeddings and compares raw frames and waveform samples; the SGLang case starts with a text prompt and returns an encoded media file. Reusing that capture requires matching the conditioning and comparing raw outputs before media encoding.
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The same captured conditioning supports the callback failure, cache recovery, and queued reset cases.
+Keep reference files and test logs in private storage. The reference oracle is independent of the two frontend generation contracts; neither frontend requires a separate SGLang-specific oracle.
 
 ### Checkpoint access
 

@@ -46,10 +46,19 @@ runs:
 
           if [[ $fw == engine ]]; then
             uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints-$fw.txt"
-            uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints-$fw.txt" \
-              products/furiosa_opt_engine-*.whl numpy pytest
-            target="crates/furiosa-opt-python/python/tests"
-            packages=(furiosa_opt_engine)
+            if [[ $SUITE == cpu ]]; then
+              uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints-$fw.txt" \
+                products/furiosa_opt_engine-*.whl numpy pytest
+              packages=(furiosa_opt_engine)
+            else
+              # Native H3 reference/lifecycle tests reuse vLLM only as a conditioning harness.
+              local wheel
+              wheel=$(compgen -G "products/furiosa_opt_vllm-*.whl")
+              [[ -f $wheel ]] || { echo "::error::Expected the vLLM capture harness wheel." >&2; exit 1; }
+              uv pip install --python "$venv/bin/python" products/furiosa_opt_engine-*.whl "${wheel}[test]"
+              packages=(furiosa_opt_engine furiosa_opt_vllm)
+            fi
+            target="crates/furiosa-opt-python/python/tests/$SUITE"
           else
             local wheel
             wheel=$(compgen -G "products/furiosa_opt_${fw}-*.whl")
