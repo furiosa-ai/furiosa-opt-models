@@ -1,6 +1,6 @@
-# The engine's Python binding, which maturin builds as the extension module
-# `furiosa_opt_engine._native`: a package of its own, so the engine stays a plain library that
-# links no Python.
+# Python package and native binding owned by this project. Maturin builds the
+# `furiosa_opt_engine._native` extension into the furiosa-opt-engine distribution.
+# This crate depends on the Rust engine, which links no Python.
 [package]
 name = "furiosa-opt-python"
 version = "0.1.0"

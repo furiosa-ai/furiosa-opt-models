@@ -23,12 +23,8 @@ fn main() -> pyo3_stub_gen::Result<()> {
     }
     let info = furiosa_opt_python::stub_info()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // The wheel's pyproject sits in the engine's directory and builds this package.
-    let project = PyProject::parse_toml(
-        manifest
-            .with_file_name("furiosa-opt-engine")
-            .join("pyproject.toml"),
-    )?;
+    // This project owns both the native binding and the Python package in the wheel.
+    let project = PyProject::parse_toml(manifest.join("pyproject.toml"))?;
     let (package, _) = project
         .module_name()
         .rsplit_once('.')
