@@ -1,8 +1,9 @@
 //! Cross-attention over one key span with 128 features per head.
 
 use super::{
-    Attended, Calculate, Channel, ChannelMajor, Groups, Head, Key, Last, LoadScore, OnlineSoftmax,
-    Queries, Register, Rows, Tail, TailRows, Tokens as FullTokens, Transpose, Unit, Whole,
+    Attended, Calculate, Channel, ChannelMajor, Duo, Groups, Head, Key, Last, LoadScore,
+    OnlineSoftmax, Queries, Register, Rows, Span, Tail, TailRows, Tokens as FullTokens, Transpose,
+    Unit, Whole,
 };
 use crate::Op;
 use crate::tensor::axis::Single;
@@ -21,11 +22,13 @@ pub(crate) fn compact<Pairs: AxisName, Chips: M>(
     device: &mut Device,
     source: &FullTokens<Single, Pairs, Chips>,
 ) -> Tokens<Pairs, Chips> {
-    let prefix = source.view().tile::<m![super::Span], { KEY_ROWS }, m![Pairs, super::Duo, Single, super::Span = { KEY_ROWS } # super::Span, super::Head]>(0);
+    let prefix = source
+        .view()
+        .tile::<m![Span], { KEY_ROWS }, m![Pairs, Duo, Single, Span = { KEY_ROWS } # Span, Head]>(
+            0,
+        );
     // SAFETY: only the 512-row storage axis is renamed; every head keeps its first 512 rows.
-    let prefix = unsafe {
-        prefix.reshape::<Chips, m![Pairs, super::Duo, Single, Keys # super::Span, super::Head]>()
-    };
+    let prefix = unsafe { prefix.reshape::<Chips, m![Pairs, Duo, Single, Keys # Span, Head]>() };
     prefix.to_hbm(&mut device.tdma)
 }
 
@@ -147,22 +150,22 @@ mod tests {
 
     #[test]
     fn retained_prompt_storage_has_exactly_the_attended_prefix_per_head() {
-        type Full = m![Pairs, Duo, Single, super::super::Span, Head];
+        type Full = m![Pairs, Duo, Single, Span, Head];
         type Compact = m![Pairs, Duo, Single, Keys, Head];
         assert_eq!(Compact::SIZE * 4, Full::SIZE);
         assert_eq!(Keys::SIZE, 512);
         // Each head keeps its own 512-row prefix, not the first 512 rows of a flattened buffer.
         let source: Vec<usize> = (0..Full::SIZE).collect();
         let retained: Vec<usize> = source
-            .chunks_exact(super::super::Span::SIZE * Head::SIZE)
+            .chunks_exact(Span::SIZE * Head::SIZE)
             .flat_map(|head| head[..KEY_ROWS * Head::SIZE].iter().copied())
             .collect();
         assert_eq!(retained.len(), Compact::SIZE);
         for (head, values) in retained.chunks_exact(KEY_ROWS * Head::SIZE).enumerate() {
-            assert_eq!(values[0], head * super::super::Span::SIZE * Head::SIZE);
+            assert_eq!(values[0], head * Span::SIZE * Head::SIZE);
             assert_eq!(
                 values[values.len() - 1],
-                head * super::super::Span::SIZE * Head::SIZE + KEY_ROWS * Head::SIZE - 1
+                head * Span::SIZE * Head::SIZE + KEY_ROWS * Head::SIZE - 1
             );
         }
     }
