@@ -6,7 +6,6 @@ use crate::tensor::HostTensor;
 use furiosa_opt_engine::diffusion as engine;
 use furiosa_opt_models::tensor::memory::Dtype;
 use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
 use std::io;
 
 pub(in crate::model::diffusion) fn input(
