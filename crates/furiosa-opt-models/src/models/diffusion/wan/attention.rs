@@ -323,7 +323,7 @@ impl<R: AxisName> crate::Module<&Rows<R>, &Prompt, &mut ()> for Weights<false> {
         let mut result = unsafe { raw_query.reshape() };
         self.output
             .0
-            .project::<R>(device, &rows, &mut Output(&mut result));
+            .project(device, &rows, &mut Output(&mut result));
         // SAFETY: restore the original row and feature axes.
         unsafe { result.reshape() }
     }

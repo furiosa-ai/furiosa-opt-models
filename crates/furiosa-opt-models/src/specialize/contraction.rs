@@ -979,15 +979,7 @@ pub(crate) struct RowConfig {
 /// slab and slice geometry so a tile that cannot hold fails to compile.
 impl RowConfig {
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
-        // Only the measured long projections use these larger slabs. Short row
-        // tiles can hold two matrices at once (e.g. fused gate and up). Keep
-        // their smaller slabs and the same K groups used to pack the weights.
-        let (parts, kept, passes) = match (input, output, rows) {
-            (5120, 5120, 1280 | 8192) => (64, 320, 1),
-            (5120, 13824, 1280 | 8192) => (64, 432, 2),
-            (13824, 5120, 1280 | 8192) => (128, 160, 2),
-            _ => row_tile(input, output, half(rows)),
-        };
+        let (parts, kept, passes) = row_tile(input, output, half(rows));
         let tiling = RowConfig {
             parts,
             kept,
@@ -1007,12 +999,6 @@ impl RowConfig {
     pub(crate) const fn outputs(self, rows: usize) -> usize {
         self.parts / (half(rows) / 8) * self.kept
     }
-}
-
-/// The part of the second packed slab that fits beside the first, in output columns per slice.
-pub(crate) struct Prefetch {
-    pub(crate) columns: usize,
-    pub(crate) transfer: usize,
 }
 
 /// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
@@ -1042,10 +1028,79 @@ const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usi
     panic!("no row tile fits this projection")
 }
 
+/// The coefficient layout groups 32 outputs at the K split of a 256-row tile.
+pub(crate) const PACKED_ROWS: usize = 256;
+pub(crate) const OUTPUT_BLOCK: usize = 32;
+
+/// How a biased grouped projection writes its BF16 results.
+#[derive(Clone, Copy, PartialEq, Eq, std::marker::ConstParamTy)]
+pub(crate) enum Store {
+    Rows,
+    Gelu,
+}
+
+impl Store {
+    /// The packed weight already fixes the K groups. Take the fewest whole
+    /// passes that fit beside the inputs, bias and destination buffers.
+    pub(crate) const fn tile(self, input: usize, output: usize, rows: usize) -> RowConfig {
+        let parts = RowConfig::new(input, output, PACKED_ROWS).parts;
+        let k = input / parts;
+        let groups = parts / (half(rows) / LANES);
+        let columns = output / (super::SLICES / parts);
+        let mut passes = 1;
+        while passes * OUTPUT_BLOCK <= columns {
+            if columns.is_multiple_of(passes * OUTPUT_BLOCK) {
+                let width = columns / passes;
+                let tile = RowConfig {
+                    parts,
+                    kept: width / groups,
+                    passes,
+                };
+                if width.is_multiple_of(LANES * groups)
+                    && width * k * BF16 <= SLAB
+                    && width * size_of::<f32>() <= super::VRF
+                    && self.bytes(tile, input, output, rows) <= 16 * PAGE
+                {
+                    return tile;
+                }
+            }
+            passes += 1;
+        }
+        panic!("no row tile fits the packed weight and its destination")
+    }
+
+    /// Live bytes per slice during a biased projection. Each pass keeps two
+    /// blocks of inputs and results, a BF16 slab and the FP32 bias landing.
+    const fn bytes(self, tile: RowConfig, input: usize, output: usize, rows: usize) -> usize {
+        let width = tile.outputs(rows);
+        let k = input / tile.parts;
+        let result = LANES * tile.kept * BF16;
+        let scratch = match self {
+            // Three FP32 temporaries and the rounded BF16 result.
+            Self::Gelu => LANES * tile.kept * (3 * size_of::<f32>() + BF16),
+            // A short slice run is gathered into one contiguous pass row.
+            Self::Rows if !(tile.kept * BF16).is_multiple_of(256) => output / tile.passes * BF16,
+            Self::Rows => 0,
+        };
+        (width + 2 * half(rows)) * k * BF16 + 2 * result + width * size_of::<f32>() + scratch
+    }
+}
+
+/// The part of the second packed slab that fits beside the first, in output columns per slice.
+pub(crate) struct Prefetch {
+    pub(crate) columns: usize,
+    pub(crate) transfer: usize,
+}
+
 /// Fit the largest equal part of the next slab beside the current pass and its
 /// output buffers. Split early transfers into at most four loads of whole groups.
-pub(crate) const fn grouped_prefetch(input: usize, output: usize, rows: usize) -> Option<Prefetch> {
-    let tile = RowConfig::new(input, output, rows);
+pub(crate) const fn grouped_prefetch(
+    input: usize,
+    output: usize,
+    rows: usize,
+    store: Store,
+) -> Option<Prefetch> {
+    let tile = store.tile(input, output, rows);
     let columns = tile.outputs(rows);
     let result = LANES * tile.kept * BF16;
     let scratch = match (input, output, rows) {

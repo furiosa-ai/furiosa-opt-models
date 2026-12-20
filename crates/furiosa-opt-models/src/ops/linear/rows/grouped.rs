@@ -7,27 +7,51 @@
 
 use super::live::{Projection, Slab};
 use super::{
-    B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink,
-    Weight,
+    B, Blocked, Bs, Chunked, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink, Weight,
 };
 use super::{
-    InDm, Lines, Nr, Offset, Parts, Pass, Passes, Register, Rounding, RowBlock, Source, tiled,
+    InDm, Lines, Nr, Offset, Parts, Pass, Passes, Register, Rounding, RowBlock, RowPlan, Source,
+    tiled,
 };
 use crate::Op;
+use crate::specialize::contraction::{PACKED_ROWS, Store};
 use crate::tensor::form::grouped::Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 mod carried;
 
-type Tile = crate::tensor::axis::Rows<256>;
+type Tile = crate::tensor::axis::Rows<PACKED_ROWS>;
+
+/// A biased projection uses the K groups already present in the packed weights.
+#[derive(Debug, Clone)]
+pub(crate) struct PackedRows<R, const DEST: Store = { Store::Rows }>(PhantomData<R>);
+type Activated<R> = PackedRows<R, { Store::Gelu }>;
+
+impl<R: AxisName, const DEST: Store> RowPlan for PackedRows<R, DEST> {
+    type Axis = R;
+    const STORE: Option<Store> = Some(DEST);
+}
+
+/// The output fixes both the physical row axis and the scratch space of a pass.
+pub(crate) trait Destination {
+    type Plan: RowPlan;
+}
+
+impl<D: Scalar, Chips: M, R: AxisName, O: AxisName> Destination for Output<'_, D, Chips, R, O> {
+    type Plan = PackedRows<R>;
+}
+
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Destination for GeluChunks<I, O, R, Chips> {
+    type Plan = Activated<R>;
+}
 
 /// A packed tensor borrowed for the duration of a projection.
 pub(crate) struct Packed<'a, I: AxisName, O: AxisName, Chips: M>(
     pub(crate) &'a HbmTensor<bf16, Chips, Layout<I, O>>,
 );
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
+impl<I: AxisName, O: AxisName, R: RowPlan, Chips: M> Slab<I, O, R, Chips>
     for Packed<'_, I, O, Chips>
 {
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {
@@ -51,16 +75,25 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
     }
 }
 
+/// All columns of a pass gathered into consecutive rows for one HBM write.
+type StagedRows<D, I, O, R, Chips> = DmTensor<
+    D,
+    Chips,
+    super::Cluster<R>,
+    m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64],
+    m![O % ({ Np<I, O, R> })],
+>;
+
 /// Row-major grouped outputs, staged into whole HBM write units when a slice's output run is
 /// shorter than a unit. Ordinary projections retain their existing sink.
 pub(crate) struct Output<'a, D: Scalar, Chips: M, R: AxisName, O: AxisName>(
     pub(crate) &'a mut HbmTensor<D, Chips, m![R, O]>,
 );
 
-impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
-    Sink<D, I, O, R, Chips> for Output<'_, D, Chips, R, O>
+impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: RowPlan, Chips: M>
+    Sink<D, I, O, R, Chips> for Output<'_, D, Chips, R::Axis, O>
 {
-    type Envelope = R;
+    type Envelope = R::Axis;
     type Order = Rows<I, O, R>;
 
     fn store(
@@ -75,31 +108,27 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
                 "a pass row ends inside an HBM write unit"
             )
         };
+        // SAFETY: the blocks partition the rows in order; the pass selects its output columns.
+        let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, O>>() };
+        let tile = blocked
+            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
+            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                { Bs<R> } = 1 #{!} ({ Bs<R> }),
+                { B<R> },
+                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
+                O % ({ Np<I, O, R> })
+            ]>(pass);
         if const { (<KeptOutputs<I, O, R> as AxisName>::SIZE * D::BITS / 8).is_multiple_of(256) } {
-            self.0.store(device, kept, (block, pass));
+            kept.view().to_hbm_view(&mut device.tdma, tile);
         } else {
-            // SAFETY: the blocks partition the rows in order; the pass selects its output columns.
-            let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, O>>() };
-            let tile = blocked
-                .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, O]>(block)
-                .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                    { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                    { B<R> },
-                    O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                    O % ({ Np<I, O, R> })
-                ]>(pass);
-            let mut rows: DmTensor<
-                D,
-                Chips,
-                Cluster<R>,
-                m![{ B<R> } % 4, { B<R> } % ({ Hr<R> }) / 4 # 64],
-                m![O % ({ Np<I, O, R> })],
-            > = DmTensor::new();
+            let mut rows: StagedRows<D, I, O, R, Chips> = DmTensor::new();
             kept.view().to_dm_view(&mut device.tdma, rows.view_mut());
             rows.view().to_hbm_view(&mut device.tdma, tile);
         }
     }
 }
+
+type RowBuffer<R, W, Chips> = HbmTensor<bf16, Chips, m![R, W]>;
 
 /// One block of rows, with each contributor's consecutive columns kept together in HBM.
 pub(crate) type ColumnBlock<I, R, H, Chips> =
@@ -128,7 +157,7 @@ impl BlockSend for () {
     fn send(&mut self, _: &mut Device, _: usize) {}
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chips>>
+impl<I: AxisName, O: AxisName, R: RowPlan, Chips: M, Bias: Offset<I, O, R, Chips>>
     Projection<'_, I, O, R, Chips, Bias, bf16, Packed<'_, I, O, Chips>>
 {
     /// The send reads an independent, completed projection. Start at contraction
@@ -136,9 +165,9 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
     pub(crate) fn interleaved(
         &self,
         device: &mut Device,
-        rows: &HbmTensor<bf16, Chips, m![R, I]>,
+        rows: &RowBuffer<R::Axis, I, Chips>,
         send: impl FnMut(&mut Device, usize),
-    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+    ) -> RowBuffer<R::Axis, O, Chips> {
         self.pipeline(
             device,
             |device, block, tile| Source::<I, O, R, Chips>::to_dm(rows, device, block, tile),
@@ -150,8 +179,8 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
     pub(crate) fn project_blocks<H: AxisName>(
         &self,
         device: &mut Device,
-        mut receive: impl FnMut(&mut Device, usize) -> ColumnBlock<I, R, H, Chips>,
-    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        mut receive: impl FnMut(&mut Device, usize) -> ColumnBlock<I, R::Axis, H, Chips>,
+    ) -> RowBuffer<R::Axis, O, Chips> {
         const {
             assert!(I::SIZE.is_multiple_of(H::SIZE));
             assert!(H::SIZE.is_multiple_of(Chunked::<I, O, R>::SIZE));
@@ -174,10 +203,10 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chip
         device: &mut Device,
         mut land: impl FnMut(&mut Device, usize, &mut InDm<I, O, R, Chips, Lines<I, O, R>>),
         mut outgoing: S,
-    ) -> HbmTensor<bf16, Chips, m![R, O]> {
+    ) -> RowBuffer<R::Axis, O, Chips> {
         const {
             assert!(Passes::<I, O, R>::SIZE == 1);
-            assert!(R::SIZE.is_multiple_of(2 * RowBlock::<R>::SIZE));
+            assert!(R::ROWS.is_multiple_of(2 * RowBlock::<R>::SIZE));
             assert!(<Bs<R> as M>::SIZE >= 4);
         }
         let last = <Bs<R> as M>::SIZE - 1;
@@ -258,15 +287,19 @@ type ActivatedRows<I, O, R> = m![
 /// The up sink can write all eight rows of a slice as one contiguous HBM run.
 /// The reverse projection refines each kept feature chunk into its K groups.
 pub(crate) struct GeluChunks<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
-    HbmTensor<bf16, Chips, m![{ Bs<R> }, O / ({ Np<I, O, R> }), { ActivatedRows<I, O, R> }]>,
+    HbmTensor<
+        bf16,
+        Chips,
+        m![{ Bs<Activated<R>> }, O / ({ Np<I, O, Activated<R>> }), { ActivatedRows<I, O, Activated<R>> }],
+    >,
 );
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> GeluChunks<I, O, R, Chips> {
     pub(crate) fn new() -> Self {
         const {
             assert!(R::SIZE.is_multiple_of(RowBlock::<R>::SIZE));
-            let kept = KeptOutputs::<I, O, R>::SIZE;
-            let down_k = Chunked::<O, I, R>::SIZE;
+            let kept = KeptOutputs::<I, O, Activated<R>>::SIZE;
+            let down_k = Chunked::<O, I, PackedRows<R>>::SIZE;
             assert!((8 * kept * size_of::<bf16>()).is_multiple_of(256));
             assert!(kept.is_multiple_of(down_k));
             assert!((down_k * size_of::<bf16>()).is_multiple_of(8));
@@ -275,16 +308,16 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> GeluChunks<I, O, R, Chips>
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Sink<bf16, I, O, R, Chips>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Sink<bf16, I, O, Activated<R>, Chips>
     for GeluChunks<I, O, R, Chips>
 {
     type Envelope = R;
-    type Order = Rows<I, O, R>;
+    type Order = Rows<I, O, Activated<R>>;
 
     fn store(
         &mut self,
         device: &mut Device,
-        kept: &Result<bf16, I, O, R, Chips, Self::Order>,
+        kept: &Result<bf16, I, O, Activated<R>, Chips, Self::Order>,
         (block, pass): (usize, usize),
     ) {
         let activated = Op::forward(
@@ -295,40 +328,40 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Sink<bf16, I, O, R, Chips>
         let destination = self
             .0
             .view_mut()
-            .tile::<m![{ Bs<R> }], 1, m![
-                { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                O / ({ Np<I, O, R> }),
-                { ActivatedRows<I, O, R> }
+            .tile::<m![{ Bs<Activated<R>> }], 1, m![
+                { Bs<Activated<R>> } = 1 #{!} ({ Bs<Activated<R>> }),
+                O / ({ Np<I, O, Activated<R>> }),
+                { ActivatedRows<I, O, Activated<R>> }
             ]>(block)
-            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                { Bs<R> } = 1 #{!} ({ Bs<R> }),
-                O / ({ Np<I, O, R> }) = 1 #{!} (O / ({ Np<I, O, R> })),
-                { ActivatedRows<I, O, R> }
+            .tile::<m![O / ({ Np<I, O, Activated<R>> })], 1, m![
+                { Bs<Activated<R>> } = 1 #{!} ({ Bs<Activated<R>> }),
+                O / ({ Np<I, O, Activated<R>> }) = 1 #{!} (O / ({ Np<I, O, Activated<R>> })),
+                { ActivatedRows<I, O, Activated<R>> }
             ]>(pass);
         activated.view().to_hbm_view(&mut device.tdma, destination);
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<O, I, R, Chips>
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Source<O, I, PackedRows<R>, Chips>
     for GeluChunks<I, O, R, Chips>
 {
     type Envelope = R;
-    type Order = Lines<O, I, R>;
+    type Order = Lines<O, I, PackedRows<R>>;
 
     fn to_dm(
         &self,
         device: &mut Device,
         block: usize,
-        landed: &mut InDm<O, I, R, Chips, Self::Order>,
+        landed: &mut InDm<O, I, PackedRows<R>, Chips, Self::Order>,
     ) {
         // The pass and kept chunk digits are both digits of O. TDMA distributes
         // their features to the down projection's original K slices and row layout.
         self.0
             .view()
-            .tile::<m![{ Bs<R> }], 1, m![
-                { Bs<R> } = 1 # ({ Bs<R> }),
-                O / ({ Np<I, O, R> }),
-                { ActivatedRows<I, O, R> }
+            .tile::<m![{ Bs<Activated<R>> }], 1, m![
+                { Bs<Activated<R>> } = 1 # ({ Bs<Activated<R>> }),
+                O / ({ Np<I, O, Activated<R>> }),
+                { ActivatedRows<I, O, Activated<R>> }
             ]>(block)
             .to_dm_view(&mut device.tdma, landed.view_mut());
     }
@@ -339,7 +372,7 @@ impl<'s, 't, 'w, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Op<(&'
 where
     I: AxisName,
     O: AxisName,
-    R: AxisName,
+    R: RowPlan,
     Chips: M,
     Bias: Offset<I, O, R, Chips>,
     Out: Rounding,
@@ -464,7 +497,7 @@ impl<
     'w,
     I: AxisName,
     O: AxisName,
-    R: AxisName,
+    R: RowPlan,
     Chips: M,
     Bias: Offset<I, O, R, Chips>,
     Scalar,
@@ -513,15 +546,15 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{GeluChunks, Output, Passes};
+    use super::{Activated, GeluChunks, Output, PackedRows, Passes};
     use crate::load::{Context, Load};
     use crate::ops::linear::GroupedBiased;
     use crate::tensor::form::grouped::Grouped;
     use crate::tensor::parallel::{Parallel, Parallelism};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
-    // Both projections have two passes at these widths. The four-chip, 8192-row
-    // case also stages part of each second weight slab during the first pass.
+    // With 8,192 rows per chip, both projections stage part of their second
+    // weight slab during the first pass.
     axes![Hidden = 5120, Expanded = 13824, Rows = 8192];
     type Chips = <Parallel<4> as Parallelism>::Chip;
     type Input = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
@@ -535,13 +568,13 @@ mod tests {
         input: &Input,
     ) -> Input {
         const {
-            assert!(Passes::<Hidden, Expanded, Rows>::SIZE > 1);
-            assert!(Passes::<Expanded, Hidden, Rows>::SIZE > 1);
+            assert!(Passes::<Hidden, Expanded, Activated<Rows>>::SIZE > 1);
+            assert!(Passes::<Expanded, Hidden, PackedRows<Rows>>::SIZE > 1);
         }
         let mut activated = GeluChunks::new();
-        up.project::<Rows>(device, input, &mut activated);
+        up.project(device, input, &mut activated);
         let mut output = HbmTensor::new();
-        down.project::<Rows>(device, &activated, &mut Output(&mut output));
+        down.project(device, &activated, &mut Output(&mut output));
         output
     }
 
