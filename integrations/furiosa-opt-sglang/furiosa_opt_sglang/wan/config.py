@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import ModelDeploymentConfig
+from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
+    ModelDeploymentConfig,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui_mode
@@ -70,8 +72,13 @@ def validate_options(server_args: ServerArgs) -> None:
         if getattr(server_args, name) not in (None, 1):
             raise NotImplementedError(f"Furiosa Wan does not support SGLang {name}")
     if server_args.model_variant:
-        raise NotImplementedError("Furiosa Wan loads the checkpoint precision without weight variants")
-    if any(not server_args.model_loaded.get(name, True) for name in ("text_encoder", "transformer", "vae")):
+        raise NotImplementedError(
+            "Furiosa Wan loads the checkpoint precision without weight variants"
+        )
+    if any(
+        not server_args.model_loaded.get(name, True)
+        for name in ("text_encoder", "transformer", "vae")
+    ):
         raise NotImplementedError("Furiosa Wan requires all compute components")
     if server_args.lora_path or server_args.quantization or server_args.transformer_weights_path:
         raise NotImplementedError("Furiosa Wan loads checkpoint weights without LoRA or overrides")
