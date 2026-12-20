@@ -184,7 +184,7 @@ python -m pytest -m 'model(name="MiniMaxAI/MiniMax-H3")' --checkpoint /path/to/t
   --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3_native.py
 ```
 
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The same captured conditioning supports the callback failure, cache recovery, and queued reset cases.
+`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference. It enters after text encoding and calls the components directly. The callback failure, cache recovery, and queued reset cases use deterministic synthetic conditioning and require only the local checkpoint; only the raw-reference case requires private capture assets.
 Keep reference files and test logs in private storage. The reference oracle is independent of the two frontend generation contracts; neither frontend requires a separate SGLang-specific oracle.
 
 ### Checkpoint access

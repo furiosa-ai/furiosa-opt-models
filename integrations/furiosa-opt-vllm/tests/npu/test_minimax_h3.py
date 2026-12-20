@@ -6,9 +6,17 @@ from pathlib import Path
 
 import pytest
 from integrations.conftest import Device
-from integrations.h3 import FPS, PROFILE, assert_generated_media, checkpoint, t2va_request
+from integrations.h3 import (
+    FPS,
+    JIT_SCRIPT_DEPRECATION,
+    PROFILE,
+    assert_generated_media,
+    checkpoint,
+    t2va_request,
+)
 
 
+@pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION)
 @pytest.mark.local_checkpoint
 @pytest.mark.model(name="MiniMaxAI/MiniMax-H3")
 def test_t2va_generation(local_checkpoint: Path, tmp_path: Path) -> None:

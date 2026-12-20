@@ -26,6 +26,8 @@ import numpy.typing as npt
 import pytest
 import torch
 from integrations.conftest import Device, Inventory
+from integrations.h3 import JIT_SCRIPT_DEPRECATION
+from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
 from furiosa_opt_engine.diffusion.minimax_h3 import prepare_transformer
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
 pytestmark = [
     pytest.mark.local_checkpoint,
     pytest.mark.model(name="MiniMaxAI/MiniMax-H3"),
-    pytest.mark.filterwarnings("ignore:`torch.jit.script` is deprecated:DeprecationWarning"),
+    pytest.mark.filterwarnings(JIT_SCRIPT_DEPRECATION),
 ]
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
@@ -175,7 +177,7 @@ def test_rejects_replaced_reference_with_matching_manifest(tmp_path: Path) -> No
 
 @pytest.fixture(scope="module")
 def h3_distributed(
-    h3_reference: H3Reference, tmp_path_factory: pytest.TempPathFactory
+    local_checkpoint: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> Iterator[None]:
     import huggingface_hub.constants
     import vllm.platforms
@@ -191,7 +193,7 @@ def h3_distributed(
 
     from furiosa_opt_vllm.omni.platform import Platform
 
-    del h3_reference  # Validate local inputs before any model/device setup.
+    _ = resolve_checkpoint(local_checkpoint)  # Validate local inputs before model/device setup.
     rendezvous = tmp_path_factory.mktemp("h3-distributed") / "rendezvous"
     with ExitStack() as stack:
         environment = stack.enter_context(pytest.MonkeyPatch.context())
@@ -224,7 +226,7 @@ def h3_distributed(
 
 
 @pytest.fixture(scope="module")
-def h3_pipeline(h3_reference: H3Reference, h3_distributed: None) -> Iterator[Loaded]:
+def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded]:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
@@ -234,8 +236,9 @@ def h3_pipeline(h3_reference: H3Reference, h3_distributed: None) -> Iterator[Loa
     from furiosa_opt_vllm.omni.pipeline import Runner, directory
 
     del h3_distributed
+    checkpoint = resolve_checkpoint(local_checkpoint)
     configuration = OmniDiffusionConfig(
-        model=str(h3_reference.checkpoint),
+        model=str(checkpoint),
         model_class_name="MiniMaxH3Pipeline",
         trust_remote_code=True,
         enforce_eager=True,
@@ -273,7 +276,7 @@ def h3_pipeline(h3_reference: H3Reference, h3_distributed: None) -> Iterator[Loa
     # Preserve recorded()'s external-conditioning path while retaining the same owner's
     # text view for callback tests. This constructs a framework wrapper, not another engine.
     external = OmniDiffusionConfig(
-        model=str(h3_reference.checkpoint),
+        model=str(checkpoint),
         model_class_name="MiniMaxH3Pipeline",
         trust_remote_code=True,
         enforce_eager=True,
@@ -297,15 +300,15 @@ def h3_pipeline(h3_reference: H3Reference, h3_distributed: None) -> Iterator[Loa
         device.synchronize()
 
 
-def recorded(reference: H3Reference) -> StepRequestState:
-    """Use recorded reference conditioning with Omni scheduling and noise."""
+def recorded(inputs: dict[str, torch.Tensor]) -> StepRequestState:
+    """Use supplied conditioning with Omni scheduling and noise."""
     from vllm_omni.diffusion.worker.utils import StepRequestState
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
 
     conditioning = MiniMaxH3EncoderConditioning(
-        hidden_states=reference.inputs["text_embeddings"],
-        token_tags=reference.inputs["text_tags"],
+        hidden_states=inputs["text_embeddings"],
+        token_tags=inputs["text_tags"],
         task="t2va",
         height=768,
         width=1344,
@@ -338,7 +341,7 @@ def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
     h3_pipeline.transformer.reset_cache()
-    request = recorded(h3_reference)
+    request = recorded(h3_reference.inputs)
     with torch.inference_mode():
         _ = h3_pipeline.model.prepare_encode(request)
         for _ in range(50):
@@ -358,9 +361,16 @@ def test_raw_reference(h3_pipeline: Loaded, h3_reference: H3Reference) -> None:
 
 
 @pytest.fixture(scope="module")
-def h3_forward(h3_pipeline: Loaded, h3_reference: H3Reference) -> Forward:
+def h3_forward(h3_pipeline: Loaded) -> Forward:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
 
+    # Lifecycle checks need valid operands, not an external numerical reference.
+    inputs = {
+        "text_embeddings": torch.randn(77, 5120, generator=torch.Generator().manual_seed(0)).to(
+            torch.bfloat16
+        ),
+        "text_tags": torch.zeros(77, dtype=torch.int64),
+    }
     captured = Forward({})
 
     def capture(module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
@@ -368,12 +378,12 @@ def h3_forward(h3_pipeline: Loaded, h3_reference: H3Reference) -> Forward:
         if args:
             pytest.fail("H3 transformer no longer receives keyword arguments", pytrace=False)
         prompt = tensor(kwargs.get("prompt_embeds"), (77, 5120), torch.bfloat16, "forward prompt")
-        if not torch.equal(prompt, h3_reference.inputs["text_embeddings"]):
-            pytest.fail("Omni did not preserve the supplied reference conditioning", pytrace=False)
+        if not torch.equal(prompt, inputs["text_embeddings"]):
+            pytest.fail("Omni did not preserve the supplied conditioning", pytrace=False)
         captured.kwargs = deepcopy(kwargs)
 
     h3_pipeline.transformer.reset_cache()
-    request = recorded(h3_reference)
+    request = recorded(inputs)
     with torch.inference_mode():
         _ = h3_pipeline.model.prepare_encode(request)
         handle = h3_pipeline.model.transformer.register_forward_pre_hook(capture, with_kwargs=True)

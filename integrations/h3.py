@@ -10,6 +10,10 @@ from integrations.conftest import Inventory
 
 PROFILE = (768, 1344, 124)
 FPS = 24
+JIT_SCRIPT_DEPRECATION = (
+    r"ignore:^`torch\.jit\.script` is deprecated\. "
+    r"Please switch to `torch\.compile` or `torch\.export`\.$:DeprecationWarning"
+)
 
 
 def checkpoint(selected: Path) -> Path:
