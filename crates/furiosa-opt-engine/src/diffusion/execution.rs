@@ -1,0 +1,146 @@
+//! Model-independent lifecycle for a loaded diffusion request.
+
+use std::io;
+
+/// Completed model steps and the number selected by its checked schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub completed: usize,
+    pub total: usize,
+}
+
+/// A frontend may cancel at a completed execution boundary without owning model state.
+pub trait Control {
+    fn checkpoint(&mut self, progress: Progress) -> io::Result<()>;
+}
+
+impl Control for () {
+    fn checkpoint(&mut self, _: Progress) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// An exclusively admitted model request. Dropping it retires its execution and cache state.
+#[allow(async_fn_in_trait)]
+pub trait Request {
+    type Output;
+
+    fn progress(&self) -> Progress;
+    async fn step(&mut self) -> io::Result<()>;
+    async fn decode(self) -> io::Result<Self::Output>;
+}
+
+/// Execute a model's checked schedule and consume its decoder through the same lifecycle.
+/// Generation entry points also checkpoint before preparation; this first checkpoint follows it.
+pub async fn run<R: Request, C: Control>(mut request: R, control: &mut C) -> io::Result<R::Output> {
+    loop {
+        let progress = request.progress();
+        control.checkpoint(progress)?;
+        if progress.completed == progress.total {
+            break;
+        }
+        request.step().await?;
+    }
+    let progress = request.progress();
+    let output = request.decode().await?;
+    control.checkpoint(progress)?;
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        future::Future,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll, Waker},
+    };
+    use tokio::sync::{Mutex, OwnedMutexGuard};
+
+    struct Accepted {
+        _lease: OwnedMutexGuard<()>,
+        dropped: Arc<AtomicUsize>,
+        completed: usize,
+        pending: bool,
+    }
+
+    impl Drop for Accepted {
+        fn drop(&mut self) {
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Request for Accepted {
+        type Output = usize;
+        fn progress(&self) -> Progress {
+            Progress {
+                completed: self.completed,
+                total: 1,
+            }
+        }
+        async fn step(&mut self) -> io::Result<()> {
+            if self.pending {
+                std::future::pending::<()>().await;
+            }
+            self.completed += 1;
+            Ok(())
+        }
+        async fn decode(self) -> io::Result<usize> {
+            Ok(self.completed)
+        }
+    }
+
+    struct Cancel;
+    impl Control for Cancel {
+        fn checkpoint(&mut self, _: Progress) -> io::Result<()> {
+            Err(io::Error::other("cancelled"))
+        }
+    }
+
+    #[test]
+    fn frontend_cancellation_retires_the_accepted_request() {
+        let owner = Arc::new(Mutex::new(()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let request = Accepted {
+            _lease: owner.clone().try_lock_owned().unwrap(),
+            dropped: dropped.clone(),
+            completed: 0,
+            pending: false,
+        };
+        assert!(futures_executor::block_on(run(request, &mut Cancel)).is_err());
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        assert!(owner.try_lock().is_ok());
+    }
+
+    #[test]
+    fn dropping_during_a_step_releases_the_same_owner_for_the_next_request() {
+        let owner = Arc::new(Mutex::new(()));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let request = Accepted {
+            _lease: owner.clone().try_lock_owned().unwrap(),
+            dropped: dropped.clone(),
+            completed: 0,
+            pending: true,
+        };
+        let mut control = ();
+        let mut execution = Box::pin(run(request, &mut control));
+        assert!(matches!(
+            execution
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        drop(execution);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        let next = Accepted {
+            _lease: owner.clone().try_lock_owned().unwrap(),
+            dropped,
+            completed: 0,
+            pending: false,
+        };
+        assert_eq!(futures_executor::block_on(run(next, &mut ())).unwrap(), 1);
+    }
+}

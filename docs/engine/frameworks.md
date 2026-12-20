@@ -71,19 +71,32 @@ The frameworks own scheduling, cache lifetime, and EPD token accounting. vLLM's 
 
 ## Diffusion pipeline ownership
 
-H3 and Wan share an engine pipeline owner and native framework adapters.
-The Rust pipeline registry selects the model family; each family's `Pipeline.check(checkpoint)` validates its checkpoint and `Pipeline.load(checkpoint, device)` retains its weights and original device placement.
-The [model inventory](../models/inventory.json) records reference revisions, and each model implementation owns its supported profile and sampling policy.
+H3 and Wan execute complete model requests in Rust. The framework owns admission, native request formatting, seeded noise and media delivery. The engine owns model-specific sampling and execution through the original device placement.
 
-| Owner | Responsibility |
+| Module | Responsibility |
 | --- | --- |
-| Model family | Checkpoint documents, tensor layouts, model computation and supported sampling policy |
-| Engine pipeline | Loaded weights, chip placement, device lifetime and serialized execution |
-| vLLM-Omni adapter | Omni configuration, request admission, component composition or whole-request adaptation, and media transport |
-| SGLang adapter | Native model registration, CLI selection, worker lifecycle, seeded request generators and output processing |
+| Pipeline registry | Select and validate the checkpoint's model family before loading weights |
+| Model pipeline | Retain weights and the original placement; prepare one exclusively admitted request |
+| Model request | Encode text, build its schedule, update solver state, run the denoiser and decode |
+| `diffusion::execution` | Drive `Request::step` and `Request::decode`, with frontend control checkpoints |
+| Native adapter | Translate native options and data, report progress/cancellation, and package outputs |
 
-H3 exposes component views retaining the same engine owner because its native framework pipelines orchestrate H3 denoising.
-Wan exposes complete generation because its expert switching, UniPC history and causal decoder share one request's device state.
-Both Wan adapters read steps, flow shift and guidance through `wan.Pipeline.sampling`, which delegates to the Rust model profile.
-The framework registries map their native pipeline names to adapters; they do not reproduce checkpoint validation or model computation.
-See [Diffusion serving](../serving/diffusion.md) for supported model and framework combinations.
+The lifecycle contains no request scheduler or admission queue. H3 retains the existing state lease through generation; Wan borrows its original device exclusively. Both implement the same Rust request lifecycle with distinct model-specific inputs and outputs.
+
+A Rust frontend can prepare an H3 `GenerationInput` or a Wan request and call `diffusion::execution::run(request, control)` directly. Python generation methods only convert data and invoke this Rust execution. The existing H3 component views remain available for direct callers; vLLM and SGLang use complete generation.
+
+### Model policy
+
+H3 owns sigma grids, positive-context Euler and RES multistep updates, request-local history, TeaCache decisions, same-canvas refinement, latent unpacking and decoder normalization. The checkpoint's checked shifts and latent statistics are the source of those values. Video pixel reversal preserves the checkpoint processor's subtract/divide order, distinct from latent denormalization's multiply/add order.
+
+Wan owns UMT5, both classifier-free-guidance branches, UniPC history, expert switching and causal video decoding. The Python adapters read supported frames, output size, noise shape, step limit and sampling defaults from the engine.
+
+### Native choices and control
+
+vLLM exposes Euler and RES through its native H3 sampler option. SGLang's native H3 path exposes Euler. Both use the same Rust Euler arithmetic. vLLM's TeaCache options map to the Rust scalar policy and retained rows; SGLang retains its existing refusal of framework caches.
+
+The frontends have different sigma-grid admission rules, implemented once in Rust as `SchedulePolicy`. vLLM selects `Strict`; SGLang selects `UniqueConsecutive`. With the default shifts 12/3 and 50 steps, neither grid collapses. With both shifts set to `1e12`, FP32 arithmetic produces repeated ones followed by zero: vLLM rejects the grid, while SGLang removes repetitions and runs one step. The Rust lifecycle reports the effective step count.
+
+A generation entry point checkpoints before text encoding and again after preparation, then at every completed step and after decoding. Repeated completed counts mark distinct cancellation boundaries. Callback failures retain their Python exception identity. Retiring a generation state lease clears retained cache even if an awaited step fails or is cancelled.
+
+SGLang's existing H3 loop has no between-step cancellation hook; its native progress bar is driven through the Rust control callback. vLLM uses its native cancellation hook. Framework media encoders retain MP4 delivery and codec choices. See [Diffusion serving](../serving/diffusion.md) for supported profiles and native CLI meanings.

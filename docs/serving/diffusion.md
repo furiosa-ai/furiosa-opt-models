@@ -1,7 +1,7 @@
 # Diffusion serving
 
 Diffusion support uses each framework's native API, and the engine runs supported model computation on RNGD.
-The plugin adapts component or complete-pipeline calls; the serving framework keeps its Python and HTTP request/response APIs.
+The plugin translates native requests to complete Rust model execution; the serving framework keeps its Python and HTTP request/response APIs.
 
 ## Framework integrations
 
@@ -116,12 +116,20 @@ Each framework uses one control worker to drive four selected chips; replace the
     ```
 
     Set `SGLANG_EXTERNAL_MODEL_PACKAGE` so SGLang registers the out-of-tree pipeline for `MiniMaxAI/MiniMax-H3`.
-    The custom pipeline keeps SGLang's text, timestep, solver, and media orchestration; engine components own the model computations.
+    The custom pipeline keeps SGLang's native token formatting, independent seeded noise streams, progress and media delivery. Rust owns text encoding, sigma schedules, solver updates and decoding.
 
 The engine owns H3 computation and all four RNGD chips in both examples.
 vLLM-Omni requires eager execution and `--trust-remote-code` to construct component skeletons from this checkpoint.
 Its startup timeouts accommodate observed loading time; they are startup limits, not request latency targets.
 Startup reads the whole checkpoint, about 144 GB, so it takes longer on a slower disk; raise both timeouts there.
+
+### Sampling and execution
+
+The engine owns the complete H3 request. Euler is available through both native adapters; vLLM also exposes its native `res_multistep` sampler and same-canvas `latent_refine` option. SGLang retains its native minimum-step admission and Euler-only interface. These native option differences are separate from checkpoint/profile selection.
+
+Both adapters preserve the native H3 noise recipe: two CPU generators are independently reset to the same seed, one for raw video and one for channel-major audio. Latent statistics, solver history and decoded pixel normalization stay in Rust.
+
+vLLM uses strict sigma-grid admission; SGLang uses unique-consecutive sigmas. Their default grids agree. For an extreme shift such as `1e12`, SGLang may execute fewer steps after collapsing FP32 duplicates, while vLLM rejects the grid. See [Diffusion ownership](../engine/frameworks.md#diffusion-pipeline-ownership).
 
 ### Unsupported scope
 

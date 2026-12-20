@@ -48,15 +48,16 @@ Shared engine input contracts are tested in the engine Python CPU suite. The opt
 ### Wan pipeline test
 
 The [Wan profiles](../serving/wan.md) use the shared `--checkpoint PATH` option and model marker.
-Select the matching checkpoint ID to exercise both short and long requests through vLLM-Omni:
+Select the matching checkpoint ID to exercise both short and long requests through either native framework:
 
 ```bash
 python -m pytest -m 'model(name="Wan-AI/Wan2.2-T2V-A14B-Diffusers")' \
     --checkpoint /path/to/Wan2.2-T2V-A14B-Diffusers \
-    integrations/furiosa-opt-vllm/tests/npu/test_wan.py
+    integrations/furiosa-opt-vllm/tests/npu/test_wan.py \
+    integrations/furiosa-opt-sglang/tests/npu/test_wan.py
 ```
 
-The test uses two steps for Wan 2.1 and three for Wan 2.2 to exercise both experts.
+Both tests use two steps for Wan 2.1 and three for Wan 2.2 to exercise both experts.
 It repeats the short request after the long one to check seeded noise and causal decoder state.
 
 ## Reference outputs
@@ -138,3 +139,9 @@ How CI records the three levels defined in [Models](../models/index.md#what-is-m
 - The [`metrics/collect` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/collect/action.yml) downloads traces and serving summaries and turns them into records, taking the median across steps and across requests. Steps run one at a time, so a kernel span belongs to the `forward` span it is recorded in.
 - The [`metrics/publish` action](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/actions/metrics/publish/action.yml) publishes them. For a pull request it compares against the baseline revision within each level's budget in the [model inventory](../models/inventory.json).
 - Serving records median time to first token, time per output token and whole-request latency per concurrency width and workload, using vLLM's sweep tool in the [bench workflow](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/.github/workflows/bench.yml).
+
+## Diffusion execution contracts
+
+Rust CPU cases cover Euler/RES history, independent FP32 schedule reference values, strict/unique-consecutive grid admission, TeaCache reset and request cancellation/drop. Paired framework CPU cases compare the adapter's fixed-seed video/audio noise against each native pre-refactor input path. These cases need no model weights.
+
+The full H3 and Wan frontend tests use explicit local checkpoints and four RNGD chips. H3 checks the same T2VA prompt, seed, profile and output media through both frameworks. Wan checks 9, 81 and 9 frames in one worker through both frameworks.

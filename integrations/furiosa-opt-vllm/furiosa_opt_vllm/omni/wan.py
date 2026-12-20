@@ -6,7 +6,6 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, final
 
 import torch
-from furiosa_opt_engine.diffusion.wan import Sampling, sampling
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from typing_extensions import override
@@ -27,6 +26,8 @@ from vllm_omni.diffusion.request import (
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+
+from furiosa_opt_engine.diffusion.wan import Sampling, sampling
 
 if TYPE_CHECKING:
     from transformers import T5Tokenizer
@@ -125,7 +126,7 @@ class WanPipeline(nn.Module):
         positive_ids = self._encode(prompt)
         negative_ids = self._encode(negative)
         noise = randn_tensor(
-            (1, 16, (frames - 1) // 4 + 1, 60, 104),
+            (1, *self.owner.noise_shape(frames)),
             generator=generator,
             device=self.device,
             dtype=torch.float32,
@@ -183,9 +184,11 @@ def prompts(request: OmniDiffusionRequest) -> tuple[str, str]:
 
 def profile(request: OmniDiffusionRequest, defaults: Sampling) -> tuple[int, int]:
     """Resolve the frame and step counts before drawing noise or calling the engine."""
+    import furiosa_opt_engine as engine
+
     params = request.sampling_params
     steps = defaults.steps if params.num_inference_steps is None else params.num_inference_steps
-    if type(steps) is not int or not 1 <= steps <= 128:
+    if type(steps) is not int or not 1 <= steps <= engine.wan.Pipeline.max_steps:
         raise OmniClientError("Wan num_inference_steps must be between 1 and 128")
     if type(params.num_outputs_per_prompt) is not int or params.num_outputs_per_prompt != 1:
         raise OmniClientError("Wan requires one output per prompt")
@@ -206,9 +209,9 @@ def profile(request: OmniDiffusionRequest, defaults: Sampling) -> tuple[int, int
     else:
         frames = resolve_video_num_frames(frames, default_num_frames=81, is_dummy_run=False)
         if (
-            params.width not in (None, 832)
-            or params.height not in (None, 480)
-            or frames not in (9, 81)
+            params.width not in (None, engine.wan.Pipeline.output_size[0])
+            or params.height not in (None, engine.wan.Pipeline.output_size[1])
+            or frames not in engine.wan.Pipeline.frames
         ):
             raise OmniClientError("Wan requires 832x480 and 9 or 81 frames")
     if params.max_sequence_length not in (None, 512):

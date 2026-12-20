@@ -32,6 +32,31 @@ impl Pipeline {
         engine::Pipeline::CHIPS
     }
 
+    #[classattr]
+    fn frames() -> (usize, usize) {
+        (engine::Pipeline::FRAMES[0], engine::Pipeline::FRAMES[1])
+    }
+
+    #[classattr]
+    fn output_size() -> (usize, usize) {
+        (WIDTH, HEIGHT)
+    }
+
+    #[classattr]
+    fn max_steps() -> usize {
+        Steps::MAX
+    }
+
+    #[staticmethod]
+    fn noise_shape(num_frames: usize) -> PyResult<(usize, usize, usize, usize)> {
+        let depth = match num_frames {
+            9 => LocalPatches::<9>::DEPTH,
+            81 => LocalPatches::<81>::DEPTH,
+            _ => return Err(PyValueError::new_err("Wan accepts 9 or 81 frames")),
+        };
+        Ok((LATENT_CHANNELS, depth, LATENT_HEIGHT, LATENT_WIDTH))
+    }
+
     /// Return the compiled steps, flow shift and high/low guidance for an expert boundary.
     #[staticmethod]
     #[pyo3(signature = (boundary_ratio))]
@@ -40,7 +65,9 @@ impl Pipeline {
             None => Profile::Wan21,
             Some(ratio) if Some(ratio) == Profile::Wan22.boundary_ratio() => Profile::Wan22,
             Some(_) => {
-                return Err(PyValueError::new_err("Wan 2.2 requires boundary_ratio=0.875"));
+                return Err(PyValueError::new_err(
+                    "Wan 2.2 requires boundary_ratio=0.875",
+                ));
             }
         };
         Ok((
@@ -148,17 +175,12 @@ impl Pipeline {
             let mut shared = self.context.lock().unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
             let data = runtime.block_on(async {
-                let mut request = self
-                    .model
-                    .prepare::<F>(device, prompt, negative, &input, steps)
-                    .await?;
-                while request.timestep().is_some() {
-                    request.step().await?;
-                }
-                request.decode().await
+                self.model
+                    .generate::<F, _>(device, prompt, negative, &input, steps, &mut ())
+                    .await
             })?;
             drop(shared);
-            Ok(data.into_iter().map(f32::from).collect())
+            Ok(data.video.into_iter().map(f32::from).collect())
         })
     }
 }

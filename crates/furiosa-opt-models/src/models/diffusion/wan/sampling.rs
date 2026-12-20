@@ -23,6 +23,8 @@ pub const DEFAULT_STEPS: usize = Profile::Wan21.default_steps();
 pub struct Steps(usize);
 
 impl Steps {
+    pub const MAX: usize = StepRows::SIZE;
+
     pub(super) fn count(self) -> usize {
         self.0
     }
@@ -32,7 +34,7 @@ impl TryFrom<usize> for Steps {
     type Error = io::Error;
 
     fn try_from(steps: usize) -> io::Result<Self> {
-        if !(1..=StepRows::SIZE).contains(&steps) {
+        if !(1..=Self::MAX).contains(&steps) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("Wan steps must be in 1..={}, got {steps}", StepRows::SIZE),

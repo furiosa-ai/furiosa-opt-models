@@ -1,5 +1,8 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
+mod generation;
+use generation::GenerationOutput;
+
 use super::Checkpoint;
 use crate::tensor::{Device, HostTensor};
 use crate::{Error, Shared};
@@ -21,6 +24,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(normalize_metadata, module)?)?;
     module.add_class::<Component>()?;
     module.add_class::<Pipeline>()?;
+    module.add_class::<GenerationOutput>()?;
     module.add_class::<Transformer>()?;
     module.add_class::<TextEncoder>()?;
     module.add_class::<VideoDecoder>()?;
@@ -227,6 +231,29 @@ impl Pipeline {
     }
 
     #[classattr]
+    fn noise_shapes() -> ((usize, usize, usize, usize, usize), (usize, usize, usize)) {
+        let [b, c, t, h, w] = engine::Pipeline::VIDEO_NOISE_SHAPE;
+        let [a, n, d] = engine::Pipeline::AUDIO_NOISE_SHAPE;
+        ((b, c, t, h, w), (a, n, d))
+    }
+
+    #[classattr]
+    fn output_shape() -> (usize, usize, usize, usize, usize) {
+        let [b, c, t, h, w] = engine::Pipeline::OUTPUT_SHAPE;
+        (b, c, t, h, w)
+    }
+
+    #[classattr]
+    fn rates() -> (usize, usize) {
+        (engine::Pipeline::FPS, engine::Pipeline::AUDIO_SAMPLE_RATE)
+    }
+
+    #[classattr]
+    fn default_steps() -> usize {
+        engine::Sampling::default().steps
+    }
+
+    #[classattr]
     fn max_text_tokens() -> usize {
         engine::Pipeline::MAX_TEXT_TOKENS
     }
@@ -270,6 +297,44 @@ impl Pipeline {
         let prepared = py.detach(|| engine::Prepared::load(&checkpoint.0, shared.placement()))?;
         let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
         Ok(object(py, pipeline, device.0.clone())?)
+    }
+
+    /// Execute the native model request; Python only converts its inputs and completed arrays.
+    #[pyo3(signature = (tokens, video_noise, audio_noise, *, num_inference_steps=50, video_shift=None, audio_shift=None, solver="euler", schedule_policy="strict", cache_threshold=None, cache_coefficients=None, checkpoint=None, refine=None, retain_trajectory=false, cache_enabled=false))]
+    fn generate(
+        slf: PyRef<'_, Self>,
+        tokens: Vec<i32>,
+        video_noise: &HostTensor,
+        audio_noise: &HostTensor,
+        num_inference_steps: usize,
+        video_shift: Option<f64>,
+        audio_shift: Option<f64>,
+        solver: &str,
+        schedule_policy: &str,
+        cache_threshold: Option<f64>,
+        cache_coefficients: Option<Vec<f64>>,
+        checkpoint: Option<Py<PyAny>>,
+        refine: Option<f64>,
+        retain_trajectory: bool,
+        cache_enabled: bool,
+    ) -> Result<GenerationOutput, Error> {
+        generation::generate(
+            slf,
+            tokens,
+            video_noise,
+            audio_noise,
+            num_inference_steps,
+            video_shift,
+            audio_shift,
+            solver,
+            schedule_policy,
+            cache_threshold,
+            cache_coefficients,
+            checkpoint,
+            refine,
+            retain_trajectory,
+            cache_enabled,
+        )
     }
 
     #[getter]

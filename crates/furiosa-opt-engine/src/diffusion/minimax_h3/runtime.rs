@@ -1,7 +1,7 @@
 //! Framework component calls sharing one H3 pipeline, prompt memo and pinned media staging.
 //!
-//! Tokenization, schedules, solver steps and media packaging belong to the framework. This
-//! adapter delegates encoding, denoising and decoding to the core. Component views must retain
+//! Native request generation owns schedules and solver steps. Legacy component calls delegate
+//! encoding, denoising and decoding to the same core. Component views must retain
 //! an `Arc<Pipeline>` and use this same owner.
 
 use super::{
@@ -67,7 +67,7 @@ impl Prepared {
 
 /// Serialized framework component facade retaining the complete four-chip core.
 pub struct Pipeline {
-    core: Arc<Core>,
+    pub(super) core: Arc<Core>,
     // Serialize component calls. The DeviceContext lock is never held across core await points.
     state: Arc<Mutex<State>>,
     decision: Decision,
@@ -90,7 +90,7 @@ impl Pipeline {
     }
 
     /// Other threads queue normally; the synchronous policy must not wait on its own call.
-    async fn state(&self) -> io::Result<OwnedMutexGuard<State>> {
+    pub(super) async fn state(&self) -> io::Result<OwnedMutexGuard<State>> {
         self.decision.check()?;
         Ok(Arc::clone(&self.state).lock_owned().await)
     }
@@ -98,7 +98,15 @@ impl Pipeline {
     /// Check, pack and upload framework operands explicitly, under the same state and core
     /// admission leases that remain owned by the consuming device call and its result.
     pub async fn prepare(self: &Arc<Self>, input: Input) -> io::Result<PreparedStep> {
-        let mut state = self.state().await?;
+        self.prepare_owned(input, StateLease::component(self.state().await?))
+            .await
+    }
+
+    pub(super) async fn prepare_owned(
+        self: &Arc<Self>,
+        input: Input,
+        mut state: StateLease,
+    ) -> io::Result<PreparedStep> {
         let Checked {
             layout,
             input,
@@ -240,10 +248,64 @@ impl Decision {
     }
 }
 
-struct State {
+pub(super) struct State {
     memo: Option<Memo>,
     video: Staging,
     audio: Staging,
+}
+
+impl State {
+    pub(super) fn reset_generation(&mut self) {
+        self.memo = None;
+    }
+
+    pub(super) fn reset_cache(&mut self) {
+        if let Some(memo) = &mut self.memo {
+            memo.cache = None;
+        }
+    }
+}
+
+/// A generation invalidates retained cache on every lease retirement, including a cancelled await.
+pub(super) struct StateLease {
+    state: OwnedMutexGuard<State>,
+    generation: bool,
+}
+
+impl StateLease {
+    fn component(state: OwnedMutexGuard<State>) -> Self {
+        Self {
+            state,
+            generation: false,
+        }
+    }
+    pub(super) fn generation(state: OwnedMutexGuard<State>) -> Self {
+        Self {
+            state,
+            generation: true,
+        }
+    }
+}
+
+impl std::ops::Deref for StateLease {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateLease {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for StateLease {
+    fn drop(&mut self) {
+        if self.generation {
+            self.state.reset_cache();
+        }
+    }
 }
 
 struct Memo {
@@ -297,7 +359,7 @@ pub struct PreparedStep {
 // Retire core admission before unlocking staging, on every success/error/cancellation path.
 struct StepLease {
     request: Request,
-    state: OwnedMutexGuard<State>,
+    state: StateLease,
     owner: Arc<Pipeline>,
     layout: Layout,
     video_mask: Vec<bool>,
@@ -384,6 +446,12 @@ impl Output {
 
     /// Download video then audio and apply the original checked gather before committing cache.
     pub async fn to_host(self) -> io::Result<HostOutput> {
+        self.to_host_with_state()
+            .await
+            .map(|(output, _state)| output)
+    }
+
+    pub(super) async fn to_host_with_state(self) -> io::Result<(HostOutput, StateLease)> {
         let Self {
             pending,
             mut call,
@@ -420,7 +488,7 @@ impl Output {
         };
         drop(call.request);
         call.state.memo.as_mut().expect("completed memo").cache = next_cache;
-        Ok(output)
+        Ok((output, call.state))
     }
 }
 

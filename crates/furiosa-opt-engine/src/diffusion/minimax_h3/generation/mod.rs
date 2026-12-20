@@ -1,0 +1,505 @@
+//! Complete H3 execution with model-owned schedules, request state and media conversion.
+
+use super::{Pipeline, audio, runtime, video};
+use crate::diffusion::execution::{self, Control, Progress, Request as RequestLifecycle};
+use furiosa_opt_models::models::diffusion::minimax_h3::{
+    config::Statistics,
+    embeddings::{Condition, Latent, Patch},
+    packing::{AUDIO_TOKENS, VIDEO_TOKENS},
+    video::tiling::{LATENT_SHAPE, OUTPUT_SHAPE},
+};
+use furiosa_opt_std::prelude::{AxisName, bf16};
+use std::{io, sync::Arc};
+
+use sampling::Schedule;
+pub use sampling::{Sampling, SchedulePolicy, Solver, TeaCache};
+mod sampling;
+
+/// Native formatted tokens and independently seeded FP32 video/audio noise.
+pub struct GenerationInput {
+    pub tokens: Vec<i32>,
+    /// Channel-first noise with the compiled video latent shape.
+    pub video_noise: Vec<f32>,
+    /// Channel-major audio token noise, [2,207,32].
+    pub audio_noise: Vec<f32>,
+    pub sampling: Sampling,
+}
+
+/// Completed channel-first unit-range RGB and stereo 32 kHz waveform.
+pub struct GenerationOutput {
+    pub video: Vec<f32>,
+    pub video_shape: [usize; 5],
+    pub audio: Vec<f32>,
+    pub audio_shape: [usize; 3],
+    pub audio_sample_rate: usize,
+    pub fps: usize,
+    pub trajectory: Vec<Vec<f32>>,
+    pub trajectory_timesteps: Vec<f32>,
+}
+
+/// One model owner, an exclusive state lease and the complete numerical request state.
+pub struct GenerationRequest {
+    owner: Arc<Pipeline>,
+    state: Option<runtime::StateLease>,
+    prompt: Vec<bf16>,
+    tokens: usize,
+    positions: Vec<[f64; 3]>,
+    video: Vec<f32>,
+    audio: Vec<f32>,
+    video_schedule: Schedule,
+    audio_schedule: Schedule,
+    cache: Option<TeaCache>,
+    accumulated: f64,
+    completed: usize,
+    failed: bool,
+    refine_start: Option<usize>,
+    first_pass_steps: usize,
+    total: usize,
+    video_noise: Vec<f32>,
+    audio_noise: Vec<f32>,
+    trajectory: Option<Vec<Vec<f32>>>,
+    trajectory_timesteps: Vec<f32>,
+}
+
+impl Pipeline {
+    pub const VIDEO_NOISE_SHAPE: [usize; 5] = LATENT_SHAPE;
+    pub const AUDIO_NOISE_SHAPE: [usize; 3] = [2, 207, 32];
+    pub const OUTPUT_SHAPE: [usize; 5] =
+        furiosa_opt_models::models::diffusion::minimax_h3::video::tiling::OUTPUT_SHAPE;
+    pub const FPS: usize = 24;
+    pub const AUDIO_SAMPLE_RATE: usize = 32_000;
+
+    /// Validate a complete request before encoding its text, and admit it through decode.
+    pub async fn prepare_generation(
+        self: &Arc<Self>,
+        input: GenerationInput,
+    ) -> io::Result<GenerationRequest> {
+        self.prepare_generation_with_control(input, &mut ()).await
+    }
+
+    async fn prepare_generation_with_control<C: Control>(
+        self: &Arc<Self>,
+        input: GenerationInput,
+        control: &mut C,
+    ) -> io::Result<GenerationRequest> {
+        let GenerationInput {
+            tokens,
+            video_noise,
+            audio_noise,
+            sampling,
+        } = input;
+        if tokens.is_empty()
+            || tokens.len() > Self::MAX_TEXT_TOKENS
+            || video_noise.len() != LATENT_SHAPE.into_iter().product::<usize>()
+            || audio_noise.len() != AUDIO_TOKENS * Latent::SIZE
+        {
+            return Err(invalid(
+                "H3 requires 1..=2048 tokens and the compiled video/audio noise shapes",
+            ));
+        }
+        if let Some(cache) = &sampling.cache {
+            cache.validate()?;
+        }
+        let shifts = self.core.inputs().config().shifts();
+        let video_schedule = Schedule::new(
+            sampling.steps,
+            sampling.video_shift.unwrap_or(shifts.video()),
+            sampling.solver,
+            sampling.schedule_policy,
+        )?;
+        let audio_schedule = Schedule::new(
+            sampling.steps,
+            sampling.audio_shift.unwrap_or(shifts.audio()),
+            sampling.solver,
+            sampling.schedule_policy,
+        )?;
+        if video_schedule.sigmas.len() != audio_schedule.sigmas.len() {
+            return Err(invalid("H3 video/audio schedules must have equal length"));
+        }
+        let first_pass_steps = video_schedule.sigmas.len() - 1;
+        let refine_start = sampling
+            .refine
+            .map(|strength| {
+                if !strength.is_finite() || !(0.0 < strength && strength <= 1.0) {
+                    return Err(invalid("H3 refinement strength must be in (0,1]"));
+                }
+                Ok(first_pass_steps
+                    - ((strength * first_pass_steps as f64).round_ties_even() as usize).max(1))
+            })
+            .transpose()?;
+        let total = first_pass_steps
+            .checked_add(refine_start.map_or(0, |at| first_pass_steps - at))
+            .ok_or_else(|| invalid("H3 refinement step count overflows"))?;
+        let video = patchify(&video_noise);
+        let trajectory = sampling.retain_trajectory.then(|| vec![unpatchify(&video)]);
+        control.checkpoint(Progress {
+            completed: 0,
+            total,
+        })?;
+        let mut state = self.state().await?;
+        state.reset_generation();
+        let (prepared, lease) = self.core.prepare_text(&tokens).await?;
+        let encoded = self.core.encode(prepared).await?;
+        let prompt = self.core.download_encoded(encoded.finish().await?)?;
+        drop(lease);
+        let count = tokens.len();
+        Ok(GenerationRequest {
+            owner: Arc::clone(self),
+            state: Some(runtime::StateLease::generation(state)),
+            prompt,
+            tokens: count,
+            positions: positions(count),
+            video_noise: video.clone(),
+            audio_noise: audio_noise.clone(),
+            video,
+            audio: audio_noise,
+            video_schedule,
+            audio_schedule,
+            cache: sampling.cache,
+            accumulated: 0.0,
+            completed: 0,
+            failed: false,
+            refine_start,
+            first_pass_steps,
+            total,
+            trajectory,
+            trajectory_timesteps: vec![],
+        })
+    }
+
+    /// Run the same native request lifecycle used by a Rust serving frontend.
+    pub async fn generate<C: Control>(
+        self: &Arc<Self>,
+        input: GenerationInput,
+        control: &mut C,
+    ) -> io::Result<GenerationOutput> {
+        execution::run(
+            self.prepare_generation_with_control(input, control).await?,
+            control,
+        )
+        .await
+    }
+}
+
+impl RequestLifecycle for GenerationRequest {
+    type Output = GenerationOutput;
+
+    fn progress(&self) -> Progress {
+        Progress {
+            completed: self.completed,
+            total: self.total,
+        }
+    }
+
+    async fn step(&mut self) -> io::Result<()> {
+        if self.failed || self.completed == self.progress().total {
+            return Err(invalid("H3 request is failed or its schedule is exhausted"));
+        }
+        self.failed = true;
+        if self.completed == self.first_pass_steps {
+            if let Some(at) = self.refine_start {
+                self.video_schedule.restart(at);
+                self.audio_schedule.restart(at);
+                for (values, noise, sigma) in [
+                    (
+                        &mut self.video,
+                        &self.video_noise,
+                        self.video_schedule.sigmas[at],
+                    ),
+                    (
+                        &mut self.audio,
+                        &self.audio_noise,
+                        self.audio_schedule.sigmas[at],
+                    ),
+                ] {
+                    renoise(values, noise, sigma);
+                }
+                self.state.as_mut().expect("admitted request").reset_cache();
+                self.accumulated = 0.0;
+            }
+        }
+        let audio_start = self.tokens;
+        let video_start = audio_start + AUDIO_TOKENS;
+        let sequence = video_start + VIDEO_TOKENS;
+        let mut video = vec![0.0; sequence * Patch::SIZE];
+        video[video_start * Patch::SIZE..].copy_from_slice(&self.video);
+        let mut audio = vec![0.0; sequence * Latent::SIZE];
+        audio[audio_start * Latent::SIZE..video_start * Latent::SIZE].copy_from_slice(&self.audio);
+        let input = runtime::Input {
+            text_rows: (0..audio_start).collect(),
+            audio_rows: (audio_start..video_start).collect(),
+            video_rows: (video_start..sequence).collect(),
+            selected_video: (video_start..sequence).collect(),
+            bounds: vec![0, sequence, sequence],
+            sequence,
+            prompt: self.prompt.clone(),
+            prompt_shape: [self.tokens, Condition::SIZE],
+            positions: self.positions.clone(),
+            times: [
+                self.video_schedule.timestep(),
+                self.audio_schedule.timestep(),
+            ],
+            video,
+            video_shape: [sequence, Patch::SIZE],
+            audio,
+            audio_shape: [sequence, Latent::SIZE],
+            video_mask: vec![true; VIDEO_TOKENS],
+            audio_mask: vec![true; AUDIO_TOKENS],
+        };
+        let state = self
+            .state
+            .take()
+            .ok_or_else(|| invalid("H3 request no longer owns its state"))?;
+        let prepared = self.owner.prepare_owned(input, state).await?;
+        let output = if let Some(cache) = &self.cache {
+            let accumulated = &mut self.accumulated;
+            prepared
+                .forward_cached(|means| Ok(cache.decide(accumulated, means)))
+                .await?
+        } else {
+            prepared.forward().await?
+        };
+        let (velocities, state) = output.to_host_with_state().await?;
+        self.state = Some(state);
+        self.trajectory_timesteps
+            .push(self.video_schedule.timestep());
+        self.video_schedule
+            .update(&mut self.video, &velocities.video)?;
+        self.audio_schedule
+            .update(&mut self.audio, &velocities.audio)?;
+        if let Some(trajectory) = &mut self.trajectory {
+            trajectory.push(unpatchify(&self.video));
+        }
+        self.completed += 1;
+        self.failed = false;
+        Ok(())
+    }
+
+    async fn decode(mut self) -> io::Result<GenerationOutput> {
+        if self.failed || self.completed != self.progress().total {
+            return Err(invalid("H3 sampling is incomplete"));
+        }
+        let inputs = self.owner.core.inputs();
+        let video = denormalize_video(&self.video, inputs.video().statistics());
+        let audio = denormalize_audio(&self.audio, inputs.audio().statistics());
+        let (prepared, lease) = self
+            .owner
+            .core
+            .prepare_audio(audio::Latents::new(&[2, 32, 207], &audio)?)
+            .await?;
+        let waveform = self
+            .owner
+            .core
+            .decode_audio(prepared)
+            .await?
+            .to_host(self.owner.device())
+            .await?;
+        drop(lease);
+        let (prepared, lease) = self
+            .owner
+            .core
+            .prepare_video(video::Input::new(
+                &LATENT_SHAPE,
+                video,
+                Some(OUTPUT_SHAPE[2]),
+                false,
+            )?)
+            .await?;
+        let stream = self.owner.core.decode_video(prepared).await?;
+        let mut pixels = self.owner.core.finish_video(stream).await?;
+        drop(lease);
+        normalize_pixels(&mut pixels);
+        self.state.as_mut().expect("admitted request").reset_cache();
+        Ok(GenerationOutput {
+            video: pixels,
+            video_shape: OUTPUT_SHAPE,
+            audio: waveform,
+            audio_shape: [1, 2, audio::OUTPUT_SHAPE[2]],
+            audio_sample_rate: 32_000,
+            fps: 24,
+            trajectory: self.trajectory.take().unwrap_or_default(),
+            trajectory_timesteps: std::mem::take(&mut self.trajectory_timesteps),
+        })
+    }
+}
+
+impl Drop for GenerationRequest {
+    fn drop(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.reset_cache();
+        }
+    }
+}
+
+fn renoise(values: &mut [f32], noise: &[f32], sigma: f32) {
+    for (value, &noise) in values.iter_mut().zip(noise) {
+        let model = (1.0_f32 - sigma) * *value;
+        let random = sigma * noise;
+        *value = model + random;
+    }
+}
+
+fn patchify(values: &[f32]) -> Vec<f32> {
+    let [_, channels, depth, height, width] = LATENT_SHAPE;
+    let mut rows = Vec::with_capacity(values.len());
+    for t in 0..depth {
+        for y in (0..height).step_by(2) {
+            for x in (0..width).step_by(2) {
+                for c in 0..channels {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            rows.push(values[((c * depth + t) * height + y + dy) * width + x + dx]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn unpatchify(rows: &[f32]) -> Vec<f32> {
+    unpack(rows, |value, _| value)
+}
+
+fn denormalize_video(rows: &[f32], statistics: &Statistics<24>) -> Vec<f32> {
+    unpack(rows, |value, c| {
+        let scaled = value * statistics.std()[c] as f32;
+        scaled + statistics.mean()[c] as f32
+    })
+}
+
+fn unpack(rows: &[f32], map: impl Fn(f32, usize) -> f32) -> Vec<f32> {
+    let [_, channels, depth, height, width] = LATENT_SHAPE;
+    let mut values = vec![0.0; rows.len()];
+    let mut at = 0;
+    for t in 0..depth {
+        for y in (0..height).step_by(2) {
+            for x in (0..width).step_by(2) {
+                for c in 0..channels {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            values[((c * depth + t) * height + y + dy) * width + x + dx] =
+                                map(rows[at], c);
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    values
+}
+
+fn denormalize_audio(rows: &[f32], statistics: &Statistics<32>) -> Vec<f32> {
+    let mut values = vec![0.0; rows.len()];
+    for channel in 0..2 {
+        for t in 0..207 {
+            for c in 0..32 {
+                let scaled = rows[(channel * 207 + t) * 32 + c] * statistics.std()[c] as f32;
+                values[(channel * 32 + c) * 207 + t] = scaled + statistics.mean()[c] as f32;
+            }
+        }
+    }
+    values
+}
+
+fn normalize_pixels(values: &mut [f32]) {
+    let plane = OUTPUT_SHAPE[2..].iter().product::<usize>();
+    for (channel, values) in values.chunks_exact_mut(plane).enumerate() {
+        for value in values {
+            *value = normalize_pixel(*value, channel);
+        }
+    }
+}
+
+fn normalize_pixel(value: f32, channel: usize) -> f32 {
+    let mean = [0.485_f64, 0.456, 0.406][channel];
+    let std = [0.229_f64, 0.224, 0.225][channel];
+    let reverse_mean = (-mean / std) as f32;
+    let reverse_std = (1.0 / std) as f32;
+    let shifted = value - reverse_mean;
+    (shifted / reverse_std).clamp(0.0, 1.0)
+}
+
+fn positions(text: usize) -> Vec<[f64; 3]> {
+    let [_, _, depth, height, width] = LATENT_SHAPE;
+    let area = ((height * width) as f64).sqrt();
+    let axis = |dimension: usize, at: usize| {
+        let ratio = dimension as f64 / area;
+        let left = (1.0 - ratio) / 2.0;
+        let right = left + ratio;
+        let interval = (right - left) / (dimension / 2) as f64;
+        (left + interval * at as f64) * 32.0
+    };
+    let mut positions = Vec::with_capacity(text + AUDIO_TOKENS + VIDEO_TOKENS);
+    positions.extend((0..text).map(|at| [at as f64, 0.0, 0.0]));
+    for channel in 0..2 {
+        let edge = if channel == 0 { 0 } else { width / 2 - 1 };
+        positions.extend((0..207).map(|at| [text as f64 + at as f64, 0.0, axis(width, edge)]));
+    }
+    let mut elapsed = 0.0;
+    for t in 0..depth {
+        for y in 0..height / 2 {
+            for x in 0..width / 2 {
+                positions.push([text as f64 + elapsed, axis(height, y), axis(width, x)]);
+            }
+        }
+        elapsed += (5.0_f64 / 3.0) * [1.0, 4.0, 4.0, 4.0, 4.0][t % 5];
+    }
+    positions
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refinement_restarts_both_modalities_at_their_own_sigmas() {
+        let mut video = [1.0, -1.0];
+        let mut audio = [4.0, 2.0];
+        renoise(&mut video, &[3.0, 1.0], 0.5);
+        renoise(&mut audio, &[2.0, 6.0], 0.25);
+        assert_eq!(video, [2.0, 0.0]);
+        assert_eq!(audio, [3.5, 3.0]);
+    }
+
+    #[test]
+    fn pixel_reversal_matches_independent_imagenet_normalize_values() {
+        let reference = [
+            (0.0_f32, [0x3ef851ec, 0x3ee978d5, 0x3ecfdf3b]),
+            (0.125_f32, [0x3f037cee, 0x3ef7ced9, 0x3ede45a1]),
+            (-1.0_f32, [0x3e83126f, 0x3e6d916a, 0x3e395810]),
+            (1.0_f32, [0x3f36c8b4, 0x3f2e147b, 0x3f218936]),
+            (0.1_f32, [0x3f0205bc, 0x3ef4f0d8, 0x3edb645a]),
+            (0.01_f32, [0x3ef97e13, 0x3eea9e6f, 0x3ed10624]),
+        ];
+        for (value, channels) in reference {
+            for (channel, bits) in channels.into_iter().enumerate() {
+                assert_eq!(normalize_pixel(value, channel).to_bits(), bits);
+            }
+        }
+        assert_eq!(normalize_pixel(-100.0, 0), 0.0);
+        assert_eq!(normalize_pixel(100.0, 2), 1.0);
+    }
+
+    #[test]
+    fn patch_order_round_trips_every_channel_and_spatial_corner() {
+        let values: Vec<f32> = (0..LATENT_SHAPE.into_iter().product::<usize>())
+            .map(|v| v as f32)
+            .collect();
+        let packed = patchify(&values);
+        assert_eq!(unpatchify(&packed), values);
+        assert_eq!(packed[0], values[0]);
+        assert_eq!(packed[1], values[1]);
+        assert_eq!(packed[2], values[LATENT_SHAPE[4]]);
+        assert_eq!(
+            packed[4],
+            values[LATENT_SHAPE[2..].iter().product::<usize>()]
+        );
+    }
+}

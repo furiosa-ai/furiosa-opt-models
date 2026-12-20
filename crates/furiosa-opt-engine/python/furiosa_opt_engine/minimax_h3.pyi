@@ -16,6 +16,7 @@ __all__ = [
     "AudioOutput",
     "Component",
     "Encoded",
+    "GenerationOutput",
     "Output",
     "Pipeline",
     "PreparedAudio",
@@ -98,6 +99,13 @@ class Pipeline(Component):
     """
 
     chips: builtins.int
+    noise_shapes: tuple[
+        tuple[builtins.int, builtins.int, builtins.int, builtins.int, builtins.int],
+        tuple[builtins.int, builtins.int, builtins.int],
+    ]
+    output_shape: tuple[builtins.int, builtins.int, builtins.int, builtins.int, builtins.int]
+    rates: tuple[builtins.int, builtins.int]
+    default_steps: builtins.int
     max_text_tokens: builtins.int
     revision: builtins.str
     names: tuple[builtins.str, builtins.str, builtins.str, builtins.str]
@@ -131,6 +139,39 @@ class Pipeline(Component):
             NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
             RuntimeError: The device fails.
         """
+
+    def generate(
+        self,
+        tokens: typing.Sequence[builtins.int],
+        video_noise: engine.HostTensor,
+        audio_noise: engine.HostTensor,
+        *,
+        num_inference_steps: builtins.int = 50,
+        video_shift: builtins.float | None = None,
+        audio_shift: builtins.float | None = None,
+        solver: builtins.str = "euler",
+        schedule_policy: builtins.str = "strict",
+        cache_threshold: builtins.float | None = None,
+        cache_coefficients: typing.Sequence[builtins.float] | None = None,
+        checkpoint: typing.Any | None = None,
+        refine: builtins.float | None = None,
+        retain_trajectory: builtins.bool = False,
+        cache_enabled: builtins.bool = False,
+    ) -> GenerationOutput:
+        r"""
+        Execute the native model request; Python only converts its inputs and completed arrays.
+        """
+
+@typing.final
+class GenerationOutput:
+    r"""
+    Completed model values with optional request-owned latent history.
+    """
+
+    video: typing.Any
+    audio: typing.Any
+    trajectory_latents: typing.Any | None
+    trajectory_timesteps: typing.Any | None
 
 @typing.final
 class PreparedAudio:

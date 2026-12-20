@@ -16,7 +16,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
-from .components import compose, construct
+from .components import construct
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -85,7 +85,9 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
     pipeline = profile.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
-    return compose(registered, {name: getattr(pipeline, name) for name in served})
+    from .h3 import H3Pipeline
+
+    return H3Pipeline(pipeline, registered, od_config)
 
 
 def normalize_and_validate_options(
@@ -233,12 +235,18 @@ class Runner(DiffusionModelRunner):
             raise ValueError(
                 "a pipeline loads through the engine, without a load format or custom pipeline"
             )
-        # The loader calls a custom pipeline with `od_config` alone, so `build` loads the engine.
-        super().load_model(
-            memory_pool_context_fn, "custom_pipeline", f"{build.__module__}.{build.__qualname__}"
+        # Rust owns H3 TeaCache; leave native runner cache injection disabled while loading.
+        requested = self.od_config.cache_backend
+        engine_cache = (
+            self.od_config.model_class_name == "MiniMaxH3Pipeline" and requested == "tea_cache"
         )
-        if self.od_config.cache_backend == "tea_cache":
-            from .teacache import adopt
-
-            assert isinstance(self.pipeline, nn.Module)
-            adopt(self.pipeline)
+        if engine_cache:
+            self.od_config.cache_backend = None
+        try:
+            super().load_model(
+                memory_pool_context_fn,
+                "custom_pipeline",
+                f"{build.__module__}.{build.__qualname__}",
+            )
+        finally:
+            self.od_config.cache_backend = requested

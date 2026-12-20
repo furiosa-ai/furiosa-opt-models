@@ -116,6 +116,10 @@ impl<
         }))
     }
 
+    pub(super) fn inputs(&self) -> &furiosa_opt_models::models::diffusion::minimax_h3::Inputs {
+        self.weights.inputs()
+    }
+
     pub(super) fn device(&self) -> &SharedDevice {
         &self.device
     }

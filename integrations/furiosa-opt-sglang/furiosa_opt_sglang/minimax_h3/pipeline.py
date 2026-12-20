@@ -5,9 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import torch
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import MiniMaxH3Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    presentation,
     release_metadata,
     resolved_plan,
 )
@@ -16,12 +18,6 @@ from torch import nn
 from typing_extensions import override
 
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
-from .modules import (
-    _AudioDecoderModule,
-    _TextEncoderModule,
-    _TransformerModule,
-    _VideoDecoderModule,
-)
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -62,11 +58,66 @@ class _T2VAProfileStage(PipelineStage):
         return batch
 
 
+class _GenerationStage(PipelineStage):
+    """Map the native presentation and independent RNG streams to Rust execution."""
+
+    def __init__(self, owner: engine.minimax_h3.Pipeline, tokenizer: object) -> None:
+        super().__init__()
+        self.owner = owner
+        self.tokenizer = tokenizer
+
+    def forward(self, batch: Any, server_args: ServerArgs) -> Any:
+        from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+
+        import furiosa_opt_engine as engine
+
+        plan = resolved_plan.minimax_h3_plan_from_batch(batch)
+        if plan is None:
+            raise ValueError("Furiosa H3 requires a native resolved request plan")
+        ids = presentation.minimax_h3_text_only_ids(self.tokenizer, plan.prompt)
+        seed = plan.seed if plan.seed is not None else batch.seed
+        if type(seed) is not int:
+            raise ValueError("Furiosa H3 requires one native integer seed")
+        video_noise, audio_noise = seeded_noise(self.owner.noise_shapes, seed)
+        with self.progress_bar(total=batch.num_inference_steps, batch=batch) as progress:
+
+            def checkpoint(completed: int, total: int) -> None:
+                progress.total = total
+                progress.update(completed - progress.n)
+
+            output = self.owner.generate(
+                ids.tolist(),
+                engine.HostTensor.from_dlpack(video_noise),
+                engine.HostTensor.from_dlpack(audio_noise),
+                num_inference_steps=batch.num_inference_steps,
+                video_shift=plan.flow_shift,
+                audio_shift=plan.audio_flow_shift,
+                schedule_policy="unique_consecutive",
+                retain_trajectory=batch.return_trajectory_latents,
+                checkpoint=checkpoint,
+            )
+        video = torch.from_numpy(output.video)
+        video = server_args.pipeline_config.post_decoding(video, server_args)
+        trajectory = output.trajectory_latents
+        times = output.trajectory_timesteps
+        return OutputBatch(
+            output=video,
+            audio=torch.from_numpy(output.audio),
+            audio_sample_rate=self.owner.rates[1],
+            trajectory_latents=None
+            if trajectory is None
+            else torch.from_numpy(trajectory).swapaxes(0, 1),
+            trajectory_timesteps=None if times is None else torch.from_numpy(times),
+            metrics=batch.metrics,
+        )
+
+
 class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     """Native SGLang request stages with compute and device lifetime in opt-engine."""
 
     pipeline_name = "MiniMaxH3Pipeline"
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
+    _required_config_modules = ["tokenizer", "processor"]
     _model_index: dict[str, Any] | None = None
     _engine_pipeline: engine.minimax_h3.Pipeline | None = None
 
@@ -124,7 +175,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 "Furiosa MiniMax H3 loads only the FL2VA partition; "
                 f"checkpoint declares {metadata.partition!r}"
             )
-        processor = configure_vaes(self, server_args)
+        configure_vaes(self, server_args)
         if (
             server_args.pipeline_config.output_audio_sample_rate != 32_000
             or server_args.pipeline_config.output_audio_channels != 2
@@ -138,23 +189,15 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         self._engine_pipeline = owner
 
         modules = dict(loaded_modules or {})
-        modules.update(
-            {
-                "text_encoder": _TextEncoderModule(owner.text_encoder),
-                "transformer": _TransformerModule(owner.transformer),
-                "video_vae": _VideoDecoderModule(
-                    owner.video_vae,
-                    processor=processor,
-                ),
-                "audio_vae": _AudioDecoderModule(
-                    owner.audio_vae,
-                    sample_rate=32_000,
-                ),
-            }
-        )
-        # The native loader still loads the small tokenizer and processor modules; the four
-        # compute modules above are already owned by the engine and are never weight-loaded twice.
+        modules["pipeline"] = owner
         return super().load_modules(server_args, modules)
+
+    @override
+    def create_pipeline_stages(self, server_args: ServerArgs) -> None:
+        self.add_stage(InputValidationStage())
+        self.add_stage(release_metadata.MiniMaxH3PartitionAdmissionStage(self.release_metadata))
+        assert self._engine_pipeline is not None
+        self.add_stage(_GenerationStage(self._engine_pipeline, self.modules["tokenizer"]))
 
     @override
     def add_stage(
@@ -164,3 +207,16 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         if isinstance(stage, InputValidationStage):
             super().add_stage(_T2VAProfileStage())
         return self
+
+
+def seeded_noise(
+    shapes: tuple[tuple[int, ...], tuple[int, ...]], seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep SGLang's independent, identically seeded CPU streams for the two modalities."""
+    video = torch.randn(
+        shapes[0], generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32
+    )
+    audio = torch.randn(
+        shapes[1], generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32
+    )
+    return video, audio

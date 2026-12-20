@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from diffusers.utils.torch_utils import randn_tensor
-from furiosa_opt_engine.diffusion.wan import Sampling, sampling
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import ComposedPipelineBase
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
+
+from furiosa_opt_engine.diffusion.wan import Sampling, sampling
 
 from .config import FuriosaWanPipelineConfig, validate_options
 
@@ -55,7 +56,7 @@ class _GenerateStage(PipelineStage):
         if not isinstance(generator, torch.Generator) or generator.device.type != "cpu":
             raise ValueError("Furiosa Wan requires one SGLang CPU generator")
         noise = randn_tensor(
-            (1, 16, (frames - 1) // 4 + 1, 60, 104),
+            (1, *self.owner.noise_shape(frames)),
             generator=generator,
             device=torch.device("cpu"),
             dtype=torch.float32,
@@ -134,6 +135,8 @@ class FuriosaWanPipeline(ComposedPipelineBase):
 
 def validate_request(batch: Req, defaults: Sampling) -> tuple[int, int, str, str]:
     """Reject unsupported request controls before tokenizing or drawing noise."""
+    import furiosa_opt_engine as engine
+
     params = batch.sampling_params
     if type(params.num_outputs_per_prompt) is not int or params.num_outputs_per_prompt != 1:
         raise ValueError("Furiosa Wan requires one output per prompt")
@@ -158,12 +161,12 @@ def validate_request(batch: Req, defaults: Sampling) -> tuple[int, int, str, str
     ):
         raise NotImplementedError("Furiosa Wan accepts text and a noise seed")
     frames = params.num_frames
-    if type(frames) is not int or frames not in (9, 81):
+    if type(frames) is not int or frames not in engine.wan.Pipeline.frames:
         raise ValueError("Furiosa Wan requires 9 or 81 frames")
-    if params.width != 832 or params.height != 480:
+    if (params.width, params.height) != engine.wan.Pipeline.output_size:
         raise ValueError("Furiosa Wan requires 832x480")
     steps = defaults.steps if params.num_inference_steps is None else params.num_inference_steps
-    if type(steps) is not int or not 1 <= steps <= 128:
+    if type(steps) is not int or not 1 <= steps <= engine.wan.Pipeline.max_steps:
         raise ValueError("Furiosa Wan num_inference_steps must be between 1 and 128")
     if params.guidance_scale != defaults.guidance or params.guidance_rescale != 0.0:
         raise NotImplementedError(f"Furiosa Wan requires guidance_scale={defaults.guidance}")

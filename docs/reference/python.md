@@ -84,6 +84,10 @@ See [Diffusion serving](../serving/diffusion.md) for the supported serving profi
 
 ::: furiosa_opt_engine.minimax_h3.AudioOutput
 
+`minimax_h3.Pipeline.generate(tokens, video_noise, audio_noise, ...)` runs the complete Rust request and returns a `GenerationOutput` with channel-first RGB and stereo audio arrays. Its optional trajectory data belongs to that request. `noise_shapes`, `output_shape`, `rates` and `default_steps` describe the supported profile.
+The `checkpoint(completed, total)` callback is a frontend progress/cancellation seam; solver, schedule, cache and decoder work remain in Rust.
+Existing component preparation methods retain their direct-call contracts.
+
 `wan.Pipeline.sampling(boundary_ratio)` returns the engine's compiled steps, flow shift and high/low guidance without opening a device.
 Both framework adapters consume these settings.
 

@@ -12,6 +12,7 @@ mod cache;
 mod condition;
 mod denoiser;
 mod flight;
+mod generation;
 mod kernel;
 mod layout;
 mod memory;
@@ -23,6 +24,10 @@ pub(crate) mod text;
 mod video;
 mod weights;
 
+pub use generation::{
+    GenerationInput, GenerationOutput, GenerationRequest, Sampling, SchedulePolicy, Solver,
+    TeaCache,
+};
 pub use metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
 pub use runtime::{
     AudioOutput, Decoded, Encoded, HostOutput, Input, Output, Pipeline, Prepared, PreparedAudio,

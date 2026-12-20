@@ -1,0 +1,204 @@
+"""Translate native Omni H3 requests to one Engine-owned generation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, final
+
+import torch
+from torch import nn
+from typing_extensions import override
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.errors import OmniClientError
+
+if TYPE_CHECKING:
+    import furiosa_opt_engine as engine
+
+
+class _Frames:
+    """Publish completed Engine frames through Omni's native MP4 consumer."""
+
+    chunk_value_range = (0.0, 1.0)
+
+    def decode_with_chunks(
+        self, z: torch.Tensor, *, on_chunk: Callable[[torch.Tensor], None]
+    ) -> None:
+        on_chunk(z)
+
+
+@final
+class H3Pipeline(nn.Module):
+    """Omni owns request translation and media delivery; Rust owns model execution."""
+
+    device = torch.device("cpu")
+
+    def __init__(
+        self, owner: engine.minimax_h3.Pipeline, native: nn.Module, config: OmniDiffusionConfig
+    ) -> None:
+        super().__init__()
+        self.owner = owner
+        object.__setattr__(self, "native", native)
+        self.od_config = config
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        for name, _ in weights:
+            raise ValueError(f"H3 received unexpected framework weight {name}")
+        return set()
+
+    @override
+    def forward(self, batch: DiffusionRequestBatch) -> DiffusionOutput:
+        from vllm_omni.diffusion.cancellation import check_request_cancellation
+        from vllm_omni.diffusion.models.minimax_h3.continuation import (
+            plan_continuation_windows,
+            resolve_continuation,
+        )
+        from vllm_omni.diffusion.models.minimax_h3.latent_upscaler import (
+            parse_minimax_h3_latent_refine_request,
+        )
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+            get_minimax_h3_post_process_func,
+        )
+        from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
+            prepare_encoder_inputs,
+        )
+        from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
+            build_minimax_h3_presentation,
+        )
+
+        import furiosa_opt_engine as engine
+
+        check_request_cancellation()
+        if len(batch.prompts) != 1:
+            raise OmniClientError("MiniMax H3 supports one request at a time")
+        params = batch.sampling_params
+        extra = params.extra_args or {}
+        additional = self.od_config.additional_config or {}
+        # These require a different model/geometry, not another execution of the loaded profile.
+        for name in ("latent_upscale",):
+            if extra.get(name) not in (None, False, "full"):
+                raise OmniClientError(f"MiniMax H3 fixed T2VA does not support {name}")
+        task = extra.get("task", "t2va")
+        if task != "t2va":
+            raise OmniClientError("MiniMax H3 fixed profile serves task=t2va only")
+        prepared = prepare_encoder_inputs(batch.prompts[0], params, task=task)
+        media = prepared.media
+        shape = (media.height, media.width, media.num_frames)
+        _, _, frames_count, height, width = self.owner.output_shape
+        fps, sample_rate = self.owner.rates
+        if shape != (height, width, frames_count):
+            raise OmniClientError("MiniMax H3 requires 1344x768 and 124 frames")
+        continuation = resolve_continuation(extra, task=task, step_execution=False)
+        prompts = extra.get("continuation_prompts")
+        if continuation is not None:
+            windows = plan_continuation_windows(media.num_frames, *continuation)
+            if len(windows) != 1 or windows[0].end - windows[0].start != frames_count:
+                raise OmniClientError(
+                    "MiniMax H3 fixed profile requires one full continuation window"
+                )
+            if prompts is not None:
+                if (
+                    not isinstance(prompts, list)
+                    or len(prompts) != 1
+                    or not isinstance(prompts[0], str)
+                    or not prompts[0].strip()
+                ):
+                    raise OmniClientError("MiniMax H3 requires one nonempty continuation prompt")
+                prepared = replace(prepared, prompt=prompts[0])
+        elif prompts is not None:
+            raise OmniClientError("continuation_prompts requires continuation mode")
+        if params.num_outputs_per_prompt != 1:
+            raise OmniClientError("MiniMax H3 supports one output per prompt")
+        ids, _ = build_minimax_h3_presentation(
+            self.native.tokenizer,
+            prompt=prepared.prompt,
+            task=task,
+            condition_labels=prepared.condition_labels,
+            merge_size=int(self.native.processor.image_processor.merge_size),
+        )
+        seed = int(params.seed if params.seed is not None else 42)
+        video_noise, audio_noise = seeded_noise(self.owner.noise_shapes, seed)
+        refine = parse_minimax_h3_latent_refine_request(
+            extra.get("latent_refine", additional.get("latent_refine"))
+        )
+        if refine is not None and continuation is not None:
+            raise OmniClientError("MiniMax H3 refinement does not support continuation")
+        cache: dict[str, Any] = {}
+        if self.od_config.cache_backend == "tea_cache":
+            config = self.od_config.cache_config or {}
+            get = (
+                config.get if isinstance(config, dict) else lambda name: getattr(config, name, None)
+            )
+            cache = {"cache_enabled": True}
+            if get("rel_l1_thresh") is not None:
+                cache["cache_threshold"] = get("rel_l1_thresh")
+            if get("coefficients") is not None:
+                cache["cache_coefficients"] = get("coefficients")
+
+        def checkpoint(_completed: int, _total: int) -> None:
+            check_request_cancellation()
+
+        output = self.owner.generate(
+            ids.tolist(),
+            engine.HostTensor.from_dlpack(video_noise),
+            engine.HostTensor.from_dlpack(audio_noise),
+            num_inference_steps=params.num_inference_steps
+            if params.num_inference_steps is not None
+            else self.owner.default_steps,
+            video_shift=extra.get("flow_shift"),
+            audio_shift=extra.get("audio_flow_shift"),
+            solver=extra.get("sampler", "euler"),
+            checkpoint=checkpoint,
+            refine=refine.strength if refine is not None else None,
+            retain_trajectory=params.return_trajectory_latents,
+            **cache,
+        )
+        video = torch.from_numpy(output.video)
+        audio = torch.from_numpy(output.audio)
+        if extra.get("preencode_mp4"):
+            from vllm_omni.diffusion.utils.chunked_video import decode_to_mp4
+            from vllm_omni.diffusion.utils.media_utils import (
+                normalize_preencode_batch_frames,
+                normalize_video_codec_options,
+            )
+
+            [payload] = decode_to_mp4(
+                _Frames(),
+                video,
+                fps=fps,
+                audio_waveforms=[audio[0].numpy()],
+                audio_sample_rate=sample_rate,
+                batch_frames=normalize_preencode_batch_frames(
+                    extra.get("preencode_batch_frames", 17)
+                ),
+                video_codec_options=normalize_video_codec_options(
+                    extra.get("video_codec_options", {"preset": "ultrafast", "threads": "0"})
+                ),
+                crop=(height, width),
+            )
+            return DiffusionOutput(
+                output=(payload, None),
+                post_process_func=get_minimax_h3_post_process_func(self.od_config),
+            )
+        frames = (
+            video.clamp(0, 1).mul(255).round().to(torch.uint8).permute(0, 2, 3, 4, 1).contiguous()
+        )
+        return DiffusionOutput(
+            output=(frames, audio),
+            video_output_index=0,
+            post_process_func=get_minimax_h3_post_process_func(self.od_config),
+        )
+
+
+def seeded_noise(
+    shapes: tuple[tuple[int, ...], tuple[int, ...]], seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep Omni's independent, identically seeded CPU streams for the two modalities."""
+    video = torch.randn(
+        shapes[0], generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32
+    )
+    audio = torch.randn(
+        shapes[1], generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32
+    )
+    return video, audio

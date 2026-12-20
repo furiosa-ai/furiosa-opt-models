@@ -20,6 +20,9 @@ class Pipeline:
     """
 
     chips: builtins.int
+    frames: tuple[builtins.int, builtins.int]
+    output_size: tuple[builtins.int, builtins.int]
+    max_steps: builtins.int
     @property
     def max_num_seqs(self) -> builtins.int: ...
     @property
@@ -31,7 +34,13 @@ class Pipeline:
     @property
     def device(self) -> engine.Device: ...
     @staticmethod
-    def sampling(boundary_ratio: builtins.float | None) -> tuple[builtins.int, builtins.float, builtins.float, builtins.float | None]:
+    def noise_shape(
+        num_frames: builtins.int,
+    ) -> tuple[builtins.int, builtins.int, builtins.int, builtins.int]: ...
+    @staticmethod
+    def sampling(
+        boundary_ratio: builtins.float | None,
+    ) -> tuple[builtins.int, builtins.float, builtins.float, builtins.float | None]:
         r"""
         Return the compiled steps, flow shift and high/low guidance for an expert boundary.
         """
