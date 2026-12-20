@@ -10,7 +10,8 @@ pub use minimax_h3::{
     GenerationInput as H3Input, Sampling as H3Sampling, SchedulePolicy, Solver, TeaCache, TextInput,
 };
 pub use runtime::{
-    GenerationOutput, GenerationRequest, H3Profile, Model, Pipeline, Profile, WanInput, WanProfile,
+    AudioOutput, GenerationOutput, GenerationRequest, H3Profile, Model, Pipeline, Profile,
+    Trajectory, WanInput, WanProfile,
 };
 pub use wan::Frames as WanFrames;
 

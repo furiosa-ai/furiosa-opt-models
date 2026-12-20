@@ -1,5 +1,7 @@
 """Common diffusion facade and model-typed request metadata, without a device."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -52,3 +54,26 @@ def test_wan_tagged_request_constructor_checks_noise_shape() -> None:
 def test_diffusion_public_package_is_exported_from_engine() -> None:
     assert engine.diffusion.__name__ == "furiosa_opt_engine.diffusion"
     assert "diffusion" in engine.__all__
+
+
+def test_public_check_rejects_missing_h3_component_documents(tmp_path: Path) -> None:
+    checkpoint = engine.Checkpoint(tmp_path, config={"_class_name": "MiniMaxH3Pipeline"})
+    with pytest.raises(ValueError, match="model_index.json"):
+        engine.diffusion.Pipeline.check(checkpoint)
+
+
+def test_h3_tagged_constructor_accepts_tokens_and_rejects_invalid_text_choices() -> None:
+    api = engine.diffusion
+    profile = api.Model.H3.profile
+    assert isinstance(profile, api.H3Profile)
+    video = engine.HostTensor.from_dlpack(np.zeros(profile.noise_shapes[0], dtype=np.float32))
+    audio = engine.HostTensor.from_dlpack(np.zeros(profile.noise_shapes[1], dtype=np.float32))
+    request = api.GenerationRequest.h3(video, audio, tokens=[1], num_inference_steps=1)
+    assert request.kind == "h3"
+    with pytest.raises(ValueError, match="exactly one"):
+        api.GenerationRequest.h3(video, audio)
+    encoded = engine.HostTensor([[1.0] * 5120], dtype="bfloat16")
+    with pytest.raises(ValueError, match="exactly one"):
+        api.GenerationRequest.h3(video, audio, tokens=[1], encoded_prompt=encoded, token_tags=[1])
+    with pytest.raises(ValueError, match="video-role tag 0"):
+        api.GenerationRequest.h3(video, audio, encoded_prompt=encoded, token_tags=[0])

@@ -98,3 +98,31 @@ def test_wan_prompt_pair_noise_defaults_and_video(boundary_ratio: float | None) 
     checkpoint(steps, steps)
     assert progress.total == steps
     progress.update.assert_called_once_with(steps)
+
+
+def test_wan_loader_refuses_h3_before_tokenizer_or_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from transformers import T5Tokenizer
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.wan.pipeline import FuriosaWanPipeline
+
+    owner = object.__new__(FuriosaWanPipeline)
+    owner.model_path = "/unused/checkpoint"
+    owner._load_config = Mock(return_value={"_class_name": "MiniMaxH3Pipeline"})
+    monkeypatch.setattr(engine, "Checkpoint", lambda _path: object())
+    monkeypatch.setattr(
+        engine.diffusion,
+        "Pipeline",
+        SimpleNamespace(inspect=Mock(return_value=engine.diffusion.Model.H3.profile)),
+    )
+    device = Mock()
+    tokenizer = Mock()
+    monkeypatch.setattr(engine, "Device", device)
+    monkeypatch.setattr(T5Tokenizer, "from_pretrained", tokenizer)
+    with pytest.raises(ValueError, match="Wan checkpoint"):
+        owner.load_modules(SimpleNamespace())
+    device.assert_not_called()
+    tokenizer.assert_not_called()

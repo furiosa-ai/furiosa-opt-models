@@ -1,6 +1,6 @@
 //! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
-use furiosa_opt_engine::diffusion::{Model, Pipeline, Profile};
+use furiosa_opt_engine::diffusion::{Pipeline, Profile};
 use furiosa_opt_engine::{Checkpoint, Decoder, Encoder, LoadError, decoder, encoder};
 use serde_json::json;
 
@@ -171,7 +171,7 @@ fn checks_valid_documents() {
 
     let source = Checkpoint::new(root.path(), None).unwrap();
     Pipeline::check(&source).unwrap();
-    let Profile::H3(profile) = Model::H3.profile() else {
+    let Profile::H3(profile) = Pipeline::inspect(&source).unwrap() else {
         unreachable!()
     };
     assert_eq!(profile.chips, 4);

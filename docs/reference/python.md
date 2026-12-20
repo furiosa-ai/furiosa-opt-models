@@ -63,7 +63,7 @@ All diffusion models use one checkpoint-dispatched Pipeline and the same pipelin
 
 ::: furiosa_opt_engine.diffusion.WanProfile
 
-Construct `GenerationRequest.h3(video_noise, audio_noise, tokens=..., ...)` or `GenerationRequest.wan(prompt_ids, negative_ids, noise, num_frames=..., ...)`, then call `pipeline.generate(request, checkpoint=callback)`. The request constructors have model-specific signatures; no field bag accepts unused options for another model. H3 precomputed conditioning pairs `encoded_prompt` with text-role `token_tags`; supply exactly one text input. Unsupported tag 0 is refused before device execution.
+Construct `GenerationRequest.h3(video_noise, audio_noise, tokens=..., ...)` or `GenerationRequest.wan(prompt_ids, negative_ids, noise, num_frames=..., ...)`, then call `pipeline.generate(request, checkpoint=callback)`. Generation consumes its request payload once; construct a fresh request for a subsequent call. A wrong model tag is refused without consuming the payload. The request constructors have model-specific signatures; no field bag accepts unused options for another model. H3 precomputed conditioning pairs `encoded_prompt` with text-role `token_tags`; supply exactly one text input. Unsupported tag 0 is refused before device execution.
 
 All models return `GenerationOutput.video` as BCTHW RGB in [0,1]. Audio, model-fixed FPS and trajectory fields are optional. The checkpoint callback receives `(completed, total)` before preparation, between completed steps and after decoding; an exception cancels the request and preserves its Python identity.
 

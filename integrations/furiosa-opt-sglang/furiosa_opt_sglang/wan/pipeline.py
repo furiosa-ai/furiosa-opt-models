@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -15,7 +14,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion import Model, WanProfile
+from furiosa_opt_engine.diffusion import WanProfile
 
 from .config import FuriosaWanPipelineConfig, validate_options
 
@@ -112,12 +111,11 @@ class FuriosaWanPipeline(ComposedPipelineBase):
         self._load_config()
         checkpoint = engine.Checkpoint(self.model_path)
         profile = engine.diffusion.Pipeline
-        profile.check(checkpoint)
-        # Read the validated expert boundary before opening a device.
-        boundary = json.loads((Path(self.model_path) / "model_index.json").read_bytes()).get(
-            "boundary_ratio"
-        )
-        defaults = cast(WanProfile, Model.wan(boundary).profile)
+        defaults = profile.inspect(checkpoint)
+        if not isinstance(defaults, WanProfile):
+            raise ValueError("Furiosa Wan requires a Wan checkpoint")
+        # The checked profile supplies the expert boundary before opening a device.
+        boundary = defaults.boundary_ratio
         if server_args.boundary_ratio not in (None, boundary):
             raise NotImplementedError(f"Furiosa Wan requires boundary_ratio={boundary}")
         if boundary is not None and not server_args.model_loaded.get("transformer_2", True):

@@ -11,14 +11,17 @@ use crate::{Error, Shared};
 use furiosa_opt_engine::diffusion as engine;
 use furiosa_opt_engine::residency::{SharedDevice, block_on};
 use numpy::{IntoPyArray, PyReadonlyArray4};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use std::sync::{Mutex, PoisonError};
 
 /// One model's complete accepted inputs, tagged independently of the loaded checkpoint.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine.diffusion")]
 pub(super) struct GenerationRequest {
-    input: engine::GenerationRequest,
+    input: Mutex<Option<engine::GenerationRequest>>,
+    kind: &'static str,
 }
 
 #[gen_stub_pymethods]
@@ -44,7 +47,7 @@ impl GenerationRequest {
         token_tags: Option<Vec<i64>>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            input: engine::GenerationRequest::H3(minimax_h3::input(
+            input: Mutex::new(Some(engine::GenerationRequest::H3(minimax_h3::input(
                 video_noise,
                 audio_noise,
                 tokens,
@@ -60,7 +63,8 @@ impl GenerationRequest {
                 cache_enabled,
                 encoded_prompt,
                 token_tags,
-            )?),
+            )?))),
+            kind: "h3",
         })
     }
 
@@ -75,23 +79,41 @@ impl GenerationRequest {
         num_inference_steps: Option<usize>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            input: engine::GenerationRequest::Wan(wan::input(
+            input: Mutex::new(Some(engine::GenerationRequest::Wan(wan::input(
                 prompt,
                 negative_prompt,
                 noise,
                 num_frames,
                 num_inference_steps,
-            )?),
+            )?))),
+            kind: "wan",
         })
     }
 
     #[getter]
     fn kind(&self) -> &'static str {
-        match &self.input {
-            engine::GenerationRequest::H3(_) => "h3",
-            engine::GenerationRequest::Wan(_) => "wan",
-        }
+        self.kind
     }
+}
+
+impl GenerationRequest {
+    fn take_for(
+        &self,
+        accepts: impl FnOnce(&engine::GenerationRequest) -> bool,
+    ) -> PyResult<engine::GenerationRequest> {
+        let mut input = self.input.lock().unwrap_or_else(PoisonError::into_inner);
+        let value = input.as_ref().ok_or_else(consumed)?;
+        if !accepts(value) {
+            return Err(PyValueError::new_err(
+                "diffusion request model does not match the loaded checkpoint",
+            ));
+        }
+        input.take().ok_or_else(consumed)
+    }
+}
+
+fn consumed() -> PyErr {
+    PyRuntimeError::new_err("diffusion generation request has already been consumed")
 }
 
 /// Auto-dispatched checkpoint owner. Both model families use this one public runtime.
@@ -107,6 +129,7 @@ pub(super) struct Pipeline {
 impl Pipeline {
     #[staticmethod]
     fn check(checkpoint: &Checkpoint) -> Result<(), Error> {
+        engine::Pipeline::check(&checkpoint.0)?;
         Ok(())
     }
 
@@ -158,7 +181,7 @@ impl Pipeline {
         checkpoint: Option<Py<PyAny>>,
     ) -> Result<GenerationOutput, Error> {
         let mut control = Callback::new(checkpoint, py)?;
-        let input = request.input.clone();
+        let input = request.take_for(|input| self.model.accepts(input))?;
         let result = py.detach(|| block_on(self.model.generate(input, &mut control)));
         if let Some(error) = control.take_error() {
             return Err(error.into());
@@ -169,31 +192,29 @@ impl Pipeline {
             .into_pyarray(py)
             .call_method1("reshape", (output.video_shape,))?
             .unbind();
-        let audio = match output.audio {
-            Some(audio) => Some(
-                audio
-                    .into_pyarray(py)
-                    .call_method1("reshape", (output.audio_shape.expect("audio shape"),))?
-                    .unbind(),
+        let (audio, audio_sample_rate) = match output.audio {
+            Some(audio) => (
+                Some(
+                    audio
+                        .samples
+                        .into_pyarray(py)
+                        .call_method1("reshape", (audio.shape,))?
+                        .unbind(),
+                ),
+                Some(audio.sample_rate),
             ),
-            None => None,
+            None => (None, None),
         };
-        let (trajectory_latents, trajectory_timesteps) = match output.trajectory_shape {
-            Some(shape) => {
-                let values: Vec<f32> = output.trajectory.into_iter().flatten().collect();
+        let (trajectory_latents, trajectory_timesteps) = match output.trajectory {
+            Some(trajectory) => {
+                let values: Vec<f32> = trajectory.latents.into_iter().flatten().collect();
                 let rows = values
                     .into_pyarray(py)
-                    .call_method1("reshape", (shape,))?
+                    .call_method1("reshape", (trajectory.shape,))?
                     .unbind();
                 (
                     Some(rows),
-                    Some(
-                        output
-                            .trajectory_timesteps
-                            .into_pyarray(py)
-                            .into_any()
-                            .unbind(),
-                    ),
+                    Some(trajectory.timesteps.into_pyarray(py).into_any().unbind()),
                 )
             }
             None => (None, None),
@@ -203,7 +224,7 @@ impl Pipeline {
             audio,
             trajectory_latents,
             trajectory_timesteps,
-            audio_sample_rate: output.audio_sample_rate,
+            audio_sample_rate,
             fps: output.fps,
         })
     }
@@ -214,5 +235,34 @@ impl Pipeline {
             self.model.h3_components()?,
             self.context.clone(),
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_moves_payload_once_and_rejected_tag_keeps_it_available() {
+        Python::initialize();
+        let noise = vec![1.0_f32, 2.0, 3.0];
+        let address = noise.as_ptr();
+        let request = GenerationRequest {
+            input: Mutex::new(Some(engine::GenerationRequest::Wan(engine::WanInput {
+                prompt: vec![1],
+                negative_prompt: vec![1],
+                noise,
+                frames: engine::WanFrames::Short,
+                steps: Some(1),
+            }))),
+            kind: "wan",
+        };
+        assert!(request.take_for(|_| false).is_err());
+        let engine::GenerationRequest::Wan(input) = request.take_for(|_| true).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(input.noise.as_ptr(), address);
+        assert!(request.take_for(|_| true).is_err());
+        assert_eq!(request.kind, "wan");
     }
 }

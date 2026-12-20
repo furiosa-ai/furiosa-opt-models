@@ -48,6 +48,57 @@ pub enum Profile {
     Wan(WanProfile),
 }
 
+#[derive(Clone)]
+pub struct WanInput {
+    pub prompt: Vec<u32>,
+    pub negative_prompt: Vec<u32>,
+    pub noise: Vec<f32>,
+    pub frames: wan::Frames,
+    pub steps: Option<usize>,
+}
+
+/// Exactly one model's valid inputs. Request state is created only after matching the loaded model.
+#[derive(Clone)]
+pub enum GenerationRequest {
+    H3(H3Input),
+    Wan(WanInput),
+}
+
+/// Audio samples with inseparable shape and sampling metadata.
+pub struct AudioOutput {
+    pub samples: Vec<f32>,
+    pub shape: [usize; 3],
+    pub sample_rate: usize,
+}
+
+/// Latent snapshots with inseparable shape and model timesteps.
+pub struct Trajectory {
+    pub latents: Vec<Vec<f32>>,
+    pub shape: [usize; 6],
+    pub timesteps: Vec<f32>,
+}
+
+/// Canonical BCTHW RGB in [0,1], plus optional complete model payloads.
+pub struct GenerationOutput {
+    pub video: Vec<f32>,
+    pub video_shape: [usize; 5],
+    pub audio: Option<AudioOutput>,
+    pub fps: Option<usize>,
+    pub trajectory: Option<Trajectory>,
+}
+
+enum State {
+    H3(Arc<minimax_h3::Pipeline>),
+    Wan(wan::Pipeline),
+}
+
+/// The sole public loaded pipeline. Device, admission and execution policy belong here.
+pub struct Pipeline {
+    state: State,
+    device: SharedDevice,
+    model: Model,
+}
+
 impl Model {
     pub fn wan(boundary_ratio: Option<f64>) -> io::Result<Self> {
         match boundary_ratio {
@@ -121,10 +172,9 @@ impl Model {
             }
             "WanPipeline" => {
                 wan::Pipeline::check(source)?;
-                Ok(if source.config()["boundary_ratio"].as_f64().is_some() {
-                    Self::Wan22
-                } else {
-                    Self::Wan21
+                Ok(match wan::Pipeline::inputs(source)?.profile() {
+                    WanPolicy::Wan21 => Self::Wan21,
+                    WanPolicy::Wan22 => Self::Wan22,
                 })
             }
             _ => Err(LoadError::Unsupported {
@@ -149,47 +199,6 @@ impl WanProfile {
             wan_video::LATENT_WIDTH,
         ])
     }
-}
-
-#[derive(Clone)]
-pub struct WanInput {
-    pub prompt: Vec<u32>,
-    pub negative_prompt: Vec<u32>,
-    pub noise: Vec<f32>,
-    pub frames: wan::Frames,
-    pub steps: Option<usize>,
-}
-
-/// Exactly one model's valid inputs. Request state is created only after matching the loaded model.
-#[derive(Clone)]
-pub enum GenerationRequest {
-    H3(H3Input),
-    Wan(WanInput),
-}
-
-/// Canonical BCTHW RGB in [0,1], plus optional stereo audio and model-owned latent history.
-pub struct GenerationOutput {
-    pub video: Vec<f32>,
-    pub video_shape: [usize; 5],
-    pub audio: Option<Vec<f32>>,
-    pub audio_shape: Option<[usize; 3]>,
-    pub audio_sample_rate: Option<usize>,
-    pub fps: Option<usize>,
-    pub trajectory: Vec<Vec<f32>>,
-    pub trajectory_shape: Option<[usize; 6]>,
-    pub trajectory_timesteps: Vec<f32>,
-}
-
-enum State {
-    H3(Arc<minimax_h3::Pipeline>),
-    Wan(wan::Pipeline),
-}
-
-/// The sole public loaded pipeline. Device, admission and execution policy belong here.
-pub struct Pipeline {
-    state: State,
-    device: SharedDevice,
-    model: Model,
 }
 
 impl Pipeline {
@@ -229,6 +238,10 @@ impl Pipeline {
     pub fn profile(&self) -> Profile {
         self.model.profile()
     }
+    pub fn accepts(&self, input: &GenerationRequest) -> bool {
+        self.model.accepts(input)
+    }
+
     pub fn device(&self) -> &SharedDevice {
         &self.device
     }
@@ -257,13 +270,17 @@ impl Pipeline {
                 Ok(GenerationOutput {
                     video: output.video,
                     video_shape: output.video_shape,
-                    audio: Some(output.audio),
-                    audio_shape: Some(output.audio_shape),
-                    audio_sample_rate: Some(output.audio_sample_rate),
+                    audio: Some(AudioOutput {
+                        samples: output.audio,
+                        shape: output.audio_shape,
+                        sample_rate: output.audio_sample_rate,
+                    }),
                     fps: Some(output.fps),
-                    trajectory: output.trajectory,
-                    trajectory_shape: shape,
-                    trajectory_timesteps: output.trajectory_timesteps,
+                    trajectory: shape.map(|shape| Trajectory {
+                        latents: output.trajectory,
+                        shape,
+                        timesteps: output.trajectory_timesteps,
+                    }),
                 })
             }
             (State::Wan(model), GenerationRequest::Wan(input)) => {
@@ -280,34 +297,12 @@ impl Pipeline {
                     block_on(async {
                         match input.frames {
                             wan::Frames::Short => {
-                                execution::run(
-                                    model
-                                        .prepare::<9>(
-                                            device,
-                                            &input.prompt,
-                                            &input.negative_prompt,
-                                            &input.noise,
-                                            steps,
-                                        )
-                                        .await?,
-                                    control,
-                                )
-                                .await
+                                execute_wan_frames::<9, _>(model, device, &input, steps, control)
+                                    .await
                             }
                             wan::Frames::Full => {
-                                execution::run(
-                                    model
-                                        .prepare::<81>(
-                                            device,
-                                            &input.prompt,
-                                            &input.negative_prompt,
-                                            &input.noise,
-                                            steps,
-                                        )
-                                        .await?,
-                                    control,
-                                )
-                                .await
+                                execute_wan_frames::<81, _>(model, device, &input, steps, control)
+                                    .await
                             }
                         }
                     })
@@ -328,6 +323,28 @@ impl Pipeline {
     }
 }
 
+async fn execute_wan_frames<const F: usize, C: execution::Control>(
+    model: &wan::Pipeline,
+    device: &mut furiosa_opt_std::prelude::Device,
+    input: &WanInput,
+    steps: Steps,
+    control: &mut C,
+) -> io::Result<wan::GenerationOutput> {
+    execution::run(
+        model
+            .prepare::<F>(
+                device,
+                &input.prompt,
+                &input.negative_prompt,
+                &input.noise,
+                steps,
+            )
+            .await?,
+        control,
+    )
+    .await
+}
+
 fn canonical_wan(output: wan::GenerationOutput) -> GenerationOutput {
     let [frames, height, width, channels] = output.shape;
     let plane = frames * height * width;
@@ -341,12 +358,8 @@ fn canonical_wan(output: wan::GenerationOutput) -> GenerationOutput {
         video,
         video_shape: [1, channels, frames, height, width],
         audio: None,
-        audio_shape: None,
-        audio_sample_rate: None,
         fps: None,
-        trajectory: Vec::new(),
-        trajectory_shape: None,
-        trajectory_timesteps: Vec::new(),
+        trajectory: None,
     }
 }
 

@@ -54,6 +54,11 @@ struct Index {
 }
 
 impl Inputs {
+    /// The model policy selected from the checked original component index.
+    pub fn profile(&self) -> Profile {
+        self.profile
+    }
+
     /// Check component compatibility before reading a weight or allocating device memory.
     pub fn read(source: &Checkpoint) -> Result<Self, LoadError> {
         let index = "model_index.json";

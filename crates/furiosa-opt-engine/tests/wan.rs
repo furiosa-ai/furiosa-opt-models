@@ -3,7 +3,7 @@
 mod common;
 
 use common::Published;
-use furiosa_opt_engine::diffusion::{Model, Pipeline};
+use furiosa_opt_engine::diffusion::{Model, Pipeline, Profile};
 use furiosa_opt_engine::{Checkpoint, Decoder, Encoder, LoadError, decoder, encoder};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::tensor::form::fp8::Granularity;
@@ -51,10 +51,25 @@ fn snapshot(published: &Published, edit: impl Fn(&str, &mut Value)) -> TempDir {
 
 #[test]
 fn checks_both_published_t2v_pipelines_without_reading_weights() {
-    for published in [&WAN21, &WAN22] {
+    for (published, steps, shift, guidance, low) in [
+        (&*WAN21, 50, 3.0, 5.0, None),
+        (&*WAN22, 40, 12.0, 4.0, Some(3.0)),
+    ] {
         let directory = snapshot(published, |_, _| {});
         let source = Checkpoint::new(directory.path(), None).unwrap();
         Pipeline::check(&source).unwrap();
+        let Profile::Wan(profile) = Pipeline::inspect(&source).unwrap() else {
+            panic!("inspected another model family")
+        };
+        assert_eq!(
+            (
+                profile.steps,
+                profile.flow_shift,
+                profile.guidance,
+                profile.guidance_2
+            ),
+            (steps, shift, guidance, low)
+        );
     }
 }
 
