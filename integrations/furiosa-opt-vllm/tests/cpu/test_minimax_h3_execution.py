@@ -74,10 +74,12 @@ def test_raw_text_request_uses_the_native_t2va_presentation() -> None:
             noise_shapes=((1, 24, 37, 2, 2), (2, 207, 32)),
         )
     )
-    native = nn.Module()
-    native.tokenizer = Mock(return_value={"input_ids": [17, 23]})
-    native.processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
-    pipeline = H3Pipeline(owner, native, OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline"))
+    presentation = nn.Module()
+    presentation.tokenizer = Mock(return_value={"input_ids": [17, 23]})
+    presentation.processor = SimpleNamespace(image_processor=SimpleNamespace(merge_size=2))
+    pipeline = H3Pipeline(
+        owner, presentation, OmniDiffusionConfig(model_class_name="MiniMaxH3Pipeline")
+    )
     prompt = "  A lantern above a lake.  "
     request = OmniDiffusionRequest(
         prompt=prompt,
@@ -92,7 +94,7 @@ def test_raw_text_request_uses_the_native_t2va_presentation() -> None:
     )
     accepted = pipeline._request(DiffusionRequestBatch([request]))
     assert accepted.kind == "h3" and accepted.kwargs["tokens"] == [17, 23]
-    native.tokenizer.assert_called_once_with(prompt, add_special_tokens=False)
+    presentation.tokenizer.assert_called_once_with(prompt, add_special_tokens=False)
 
 
 @pytest.mark.parametrize("cache", [False, True], ids=["uncached", "tea-cache"])

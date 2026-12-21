@@ -63,28 +63,28 @@ impl Execution {
             block_on(async {
                 Ok(match input.frames {
                     Frames::Short => FrameRequest::Short(
-                        model
-                            .prepare::<{ Frames::SHORT }>(
-                                shared.clone(),
-                                device,
-                                &input.prompt,
-                                &input.negative_prompt,
-                                &input.noise,
-                                steps,
-                            )
-                            .await?,
+                        Request::<{ Frames::SHORT }>::prepare(
+                            model,
+                            shared.clone(),
+                            device,
+                            &input.prompt,
+                            &input.negative_prompt,
+                            &input.noise,
+                            steps,
+                        )
+                        .await?,
                     ),
                     Frames::Full => FrameRequest::Full(
-                        model
-                            .prepare::<{ Frames::FULL }>(
-                                shared.clone(),
-                                device,
-                                &input.prompt,
-                                &input.negative_prompt,
-                                &input.noise,
-                                steps,
-                            )
-                            .await?,
+                        Request::<{ Frames::FULL }>::prepare(
+                            model,
+                            shared.clone(),
+                            device,
+                            &input.prompt,
+                            &input.negative_prompt,
+                            &input.noise,
+                            steps,
+                        )
+                        .await?,
                     ),
                 })
             })
@@ -125,11 +125,11 @@ impl RequestLifecycle for Execution {
     }
 }
 
-impl State {
+impl<const F: usize> Request<F> {
     /// Encode both prompts once, project the timetable with each participating
     /// expert and cache the first expert's prompt keys and values.
-    async fn prepare<const F: usize>(
-        self: &Arc<Self>,
+    async fn prepare(
+        owner: &Arc<State>,
         shared: SharedDevice,
         device: &mut Device,
         prompt: &[u32],
@@ -137,13 +137,13 @@ impl State {
         noise: &[f32],
         steps: Steps,
     ) -> io::Result<Request<F>> {
-        if !Self::FRAMES.contains(&F) {
+        if !State::FRAMES.contains(&F) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Wan accepts 9 or 81 frames",
             ));
         }
-        if device.placement() != &self.placement {
+        if device.placement() != &owner.placement {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Wan must run on the chip and PE placement that holds its weights",
@@ -163,9 +163,9 @@ impl State {
             .map_err(io::Error::other)?;
         let video = Video::upload(device, &grid).await?;
         let pack = positions::prompt(device).await?;
-        let first = self.experts.start(device)?;
-        let low = self.experts.low();
-        let timetable = self.profile().schedule(steps);
+        let first = owner.experts.start(device)?;
+        let low = owner.experts.low();
+        let timetable = owner.profile().schedule(steps);
         let timesteps = timetable
             .iter()
             .map(|step| step.timestep() as f32)
@@ -178,14 +178,14 @@ impl State {
         )
         .await?;
         let prompts = Prompts {
-            positive: text::encode(device, &self.text, prompt).await?,
-            negative: text::encode(device, &self.text, negative).await?,
+            positive: text::encode(device, &owner.text, prompt).await?,
+            negative: text::encode(device, &owner.text, negative).await?,
             pack,
         };
         let denoiser = Denoiser::new(device, video, prompts, first, low).await?;
         let total = steps.as_slice().len();
         Ok(Request {
-            pipeline: Arc::clone(self),
+            pipeline: Arc::clone(owner),
             device: shared,
             denoiser,
             steps,

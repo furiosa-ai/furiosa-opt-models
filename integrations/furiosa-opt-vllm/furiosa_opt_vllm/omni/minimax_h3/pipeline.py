@@ -1,4 +1,4 @@
-"""Translate native Omni H3 requests to one Engine-owned generation."""
+"""Translate vLLM Omni H3 requests to one Engine-owned generation."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 
 
 class _Frames:
-    """Publish completed Engine frames through Omni's native MP4 consumer."""
+    """Publish completed Engine frames through Omni's vLLM MP4 consumer."""
 
     chunk_value_range = (0.0, 1.0)
 
@@ -42,12 +42,12 @@ class H3Pipeline(PipelineAdapter):
     def __init__(
         self,
         owner: engine.diffusion.Pipeline,
-        native: nn.Module,
+        presentation: nn.Module,
         config: OmniDiffusionConfig,
     ) -> None:
         super().__init__(owner)
         self.profile = cast("engine.diffusion.H3Profile", owner.profile)
-        object.__setattr__(self, "native", native)
+        object.__setattr__(self, "presentation", presentation)
         self.od_config = config
 
     @override
@@ -64,7 +64,7 @@ class H3Pipeline(PipelineAdapter):
             parse_minimax_h3_latent_refine_request,
         )
         from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
-            MiniMaxH3Pipeline as NativePipeline,
+            MiniMaxH3Pipeline as FrameworkPipeline,
         )
         from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
             prepare_encoder_inputs,
@@ -100,10 +100,10 @@ class H3Pipeline(PipelineAdapter):
         if not isinstance(information, Mapping):
             raise OmniClientError("MiniMax H3 additional information must be a mapping")
         payload = information.get("encoder_output")
-        external = NativePipeline._extract_text_conditioning(raw)
+        external = FrameworkPipeline._extract_text_conditioning(raw)
         prepared = None
         if isinstance(payload, dict) and "kv_metadata" in payload:
-            media = NativePipeline._extract_encoder_conditioning(raw)
+            media = FrameworkPipeline._extract_encoder_conditioning(raw)
             task = extra.get("task", media.task)
             if task != media.task:
                 raise OmniClientError("MiniMax H3 encoder task does not match the request")
@@ -169,14 +169,14 @@ class H3Pipeline(PipelineAdapter):
         else:
             assert prepared is not None
             ids, _ = build_minimax_h3_presentation(
-                self.native.tokenizer,
+                self.presentation.tokenizer,
                 prompt=prepared.prompt,
                 task=task,
                 condition_labels=prepared.condition_labels,
                 image_grid_thw=None,
                 video_grid_thw=None,
                 video_timestamps=prepared.video_timestamps,
-                merge_size=int(self.native.processor.image_processor.merge_size),
+                merge_size=int(self.presentation.processor.image_processor.merge_size),
             )
             text_input = {"tokens": ids.tolist()}
         seed = int(params.seed if params.seed is not None else 42)

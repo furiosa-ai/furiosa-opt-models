@@ -1,4 +1,4 @@
-"""Construct native tokenizer/processor skeletons without loading model weights."""
+"""Construct framework tokenizer/processor skeletons without loading model weights."""
 
 from __future__ import annotations
 

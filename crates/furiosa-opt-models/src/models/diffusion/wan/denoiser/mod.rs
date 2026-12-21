@@ -12,9 +12,6 @@ use std::io;
 
 pub mod attention;
 pub mod block;
-mod ffn;
-mod modulation;
-mod normalization;
 pub mod positions;
 pub(super) mod readout;
 mod residual;

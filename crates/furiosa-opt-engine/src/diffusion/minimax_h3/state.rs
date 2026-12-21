@@ -2,18 +2,34 @@
 //! diffusion::runtime owns frontend device admission and generation control.
 //!
 use super::{cache, core, denoiser, flight::Flight, layout::Layout, text, weights};
+use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
-use furiosa_opt_models::models::Class;
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     Inputs,
     embeddings::{Chips, Condition, Latent, Patch, Width},
     packing::{Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality},
+    video::tiling::LATENT_SHAPE,
 };
+use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::tensor::axis::Rows;
+use furiosa_opt_std::Placement;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 use tokio::sync::{Mutex, OwnedMutexGuard};
+
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub chips: usize,
+    pub revision: &'static str,
+    pub names: [&'static str; 4],
+    pub noise_shapes: ([usize; 5], [usize; 3]),
+    pub row_shapes: ([usize; 2], [usize; 2]),
+    pub output_shape: [usize; 5],
+    pub rates: [usize; 2],
+    pub steps: usize,
+    pub max_text_tokens: usize,
+}
 
 /// Strictly loaded host weights, before placement on the framework's existing device.
 pub struct Prepared(weights::Prepared);
@@ -52,6 +68,15 @@ impl Prepared {
             core,
             state: Arc::new(Mutex::new(state)),
         }))
+    }
+
+    /// Check registry selection and `placement`, validate component documents, and load host
+    /// weights for placement onto a shared four-chip device.
+    pub fn load(checkpoint: &Checkpoint, placement: &Placement) -> Result<Self, LoadError> {
+        State::check_entry(checkpoint)?;
+        <State as RegistryPipeline>::check_placement(placement)?;
+        let inputs = <State as RegistryPipeline>::inputs(checkpoint)?;
+        <State as RegistryPipeline>::prepare(checkpoint, inputs)
     }
 }
 
@@ -137,6 +162,24 @@ impl State {
             audio,
         })
     }
+
+    /// Validate registry selection and component documents without reading weights or opening a
+    /// device.
+    pub fn check(checkpoint: &Checkpoint) -> Result<(), LoadError> {
+        let chosen = Self::check_entry(checkpoint)?;
+        chosen.check(checkpoint)
+    }
+
+    fn check_entry(checkpoint: &Checkpoint) -> Result<&'static Implementation, LoadError> {
+        crate::diffusion::check_entry::<Self>(checkpoint)
+    }
+
+    pub const VIDEO_NOISE_SHAPE: [usize; 5] = LATENT_SHAPE;
+    pub const AUDIO_NOISE_SHAPE: [usize; 3] = [2, 207, 32];
+    pub const OUTPUT_SHAPE: [usize; 5] =
+        furiosa_opt_models::models::diffusion::minimax_h3::video::tiling::OUTPUT_SHAPE;
+    pub const FPS: usize = 24;
+    pub const AUDIO_SAMPLE_RATE: usize = 32_000;
 }
 
 pub(super) struct RequestState {
@@ -550,4 +593,70 @@ fn upload_times(device: &SharedDevice, times: [f32; 2]) -> io::Result<denoiser::
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            chips: State::CHIPS,
+            // Release metadata is compiled with the fixed H3 implementation, independent of input.
+            revision: crate::inventory::revision("MiniMaxAI/MiniMax-H3")
+                .expect("the compiled inventory contains the registered H3 revision"),
+            names: ["transformer", "text_encoder", "video_vae", "audio_vae"],
+            noise_shapes: (State::VIDEO_NOISE_SHAPE, State::AUDIO_NOISE_SHAPE),
+            row_shapes: (
+                [
+                    furiosa_opt_models::models::diffusion::minimax_h3::packing::VIDEO_TOKENS,
+                    furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Patch::SIZE,
+                ],
+                [
+                    furiosa_opt_models::models::diffusion::minimax_h3::packing::AUDIO_TOKENS,
+                    furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Latent::SIZE,
+                ],
+            ),
+            output_shape: State::OUTPUT_SHAPE,
+            rates: [State::FPS, State::AUDIO_SAMPLE_RATE],
+            steps: super::Sampling::default().steps,
+            max_text_tokens: State::MAX_TEXT_TOKENS,
+        }
+    }
+}
+
+impl Implements for State {
+    const SIZE: &'static str = "FL2VA";
+    const CLASS: Class = State::CLASS;
+
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        if source.config()["_class_name"].as_str() != Some("MiniMaxH3Pipeline") {
+            return Err(LoadError::InvalidData {
+                name: "config.json:_class_name".into(),
+                reason: "expected MiniMaxH3Pipeline".into(),
+            });
+        }
+        Ok("")
+    }
+}
+
+impl RegistryPipeline for State {
+    const CHIPS: usize = State::CHIPS;
+    type Inputs = Inputs;
+    type Prepared = Prepared;
+
+    fn inputs(source: &Checkpoint) -> Result<Inputs, LoadError> {
+        Inputs::read(source)
+    }
+
+    fn prepare(source: &Checkpoint, inputs: Inputs) -> Result<Prepared, LoadError> {
+        Prepared::from_inputs(source, inputs)
+    }
+
+    fn check_placement(placement: &Placement) -> Result<(), LoadError> {
+        if placement.chips.len() != State::CHIPS || placement.pes != (0..8) {
+            return Err(LoadError::Unsupported {
+                name: "placement".into(),
+                reason: "H3 requires four chips with all eight PEs per chip".into(),
+            });
+        }
+        Ok(())
+    }
 }

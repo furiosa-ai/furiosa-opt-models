@@ -46,16 +46,9 @@ pub struct GenerationRequest {
     trajectory_timesteps: Vec<f32>,
 }
 
-impl State {
-    pub const VIDEO_NOISE_SHAPE: [usize; 5] = LATENT_SHAPE;
-    pub const AUDIO_NOISE_SHAPE: [usize; 3] = [2, 207, 32];
-    pub const OUTPUT_SHAPE: [usize; 5] =
-        furiosa_opt_models::models::diffusion::minimax_h3::video::tiling::OUTPUT_SHAPE;
-    pub const FPS: usize = 24;
-    pub const AUDIO_SAMPLE_RATE: usize = 32_000;
-
-    async fn prepare_generation_with_control<C: Control>(
-        self: &Arc<Self>,
+impl GenerationRequest {
+    pub(crate) async fn prepare<C: Control>(
+        owner: &Arc<State>,
         input: GenerationInput,
         control: &mut C,
     ) -> io::Result<GenerationRequest> {
@@ -67,19 +60,19 @@ impl State {
         } = input;
         let count = text.count()?;
         if count == 0
-            || count > Self::MAX_TEXT_TOKENS
+            || count > State::MAX_TEXT_TOKENS
             || video_noise.len() != LATENT_SHAPE.into_iter().product::<usize>()
             || audio_noise.len() != AUDIO_TOKENS * Latent::SIZE
         {
             return Err(invalid(&format!(
                 "H3 requires 1..={} tokens and the compiled video/audio noise shapes",
-                Self::MAX_TEXT_TOKENS
+                State::MAX_TEXT_TOKENS
             )));
         }
         if let Some(cache) = &sampling.cache {
             cache.validate()?;
         }
-        let shifts = self.core.inputs().config().shifts();
+        let shifts = owner.core.inputs().config().shifts();
         let video_schedule = Schedule::new(
             sampling.steps,
             sampling.video_shift.unwrap_or(shifts.video()),
@@ -115,7 +108,7 @@ impl State {
             completed: 0,
             total,
         })?;
-        let computation = Computation::prepare(Arc::clone(self), text).await?;
+        let computation = Computation::prepare(Arc::clone(owner), text).await?;
         Ok(GenerationRequest {
             computation,
             pending: None,
@@ -136,26 +129,17 @@ impl State {
             trajectory_timesteps: vec![],
         })
     }
+}
 
-    pub(crate) async fn prepare<C: Control>(
-        self: &Arc<Self>,
-        input: GenerationInput,
-        control: &mut C,
-    ) -> io::Result<GenerationRequest> {
-        self.prepare_generation_with_control(input, control).await
-    }
-
-    pub(crate) async fn prepare_external(
-        self: &Arc<Self>,
-        input: ExternalInput,
-    ) -> io::Result<External> {
+impl External {
+    pub(crate) async fn prepare(owner: &Arc<State>, input: ExternalInput) -> io::Result<External> {
         if input.steps == 0 {
             return Err(invalid(
                 "H3 external execution needs at least one prediction",
             ));
         }
         Ok(External {
-            computation: Computation::prepare(Arc::clone(self), input.text).await?,
+            computation: Computation::prepare(Arc::clone(owner), input.text).await?,
             completed: 0,
             total: input.steps,
             failed: false,

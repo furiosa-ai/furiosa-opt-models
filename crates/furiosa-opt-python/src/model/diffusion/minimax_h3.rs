@@ -1,6 +1,5 @@
 //! Mechanical Python conversion for the native H3 generation lifecycle.
 
-use super::input::{floats, tensor_shape};
 use crate::Error;
 use crate::tensor::HostTensor;
 use furiosa_opt_engine::diffusion as engine;
@@ -252,6 +251,43 @@ fn validate_text_choice(tokens: bool, encoded_prompt: bool, token_tags: bool) ->
         ));
     }
     Ok(())
+}
+
+fn tensor_shape<const N: usize>(
+    tensor: &HostTensor,
+    dtype: Dtype,
+    name: &str,
+) -> PyResult<[usize; N]> {
+    let bytes = tensor
+        .shape
+        .iter()
+        .try_fold(dtype.size(), |size, &axis| size.checked_mul(axis));
+    if tensor.dtype != dtype || bytes != Some(tensor.buffer.len()) {
+        return Err(PyValueError::new_err(format!(
+            "{name} must hold contiguous {dtype:?} values"
+        )));
+    }
+    tensor
+        .shape
+        .as_slice()
+        .try_into()
+        .map_err(|_| PyValueError::new_err(format!("{name} must have {N} dimensions")))
+}
+
+fn floats(host: &HostTensor) -> PyResult<Vec<f32>> {
+    if host.dtype != Dtype::F32 {
+        return Err(PyValueError::new_err(
+            "diffusion inputs must be host float32",
+        ));
+    }
+    Ok(host
+        .buffer
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect())
 }
 
 #[cfg(test)]

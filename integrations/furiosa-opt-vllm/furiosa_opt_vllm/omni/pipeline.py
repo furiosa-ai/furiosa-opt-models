@@ -16,7 +16,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
 from .generation import PipelineAdapter
-from .minimax_h3.native import construct
+from .minimax_h3.construction import construct
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine

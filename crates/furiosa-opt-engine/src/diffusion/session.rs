@@ -5,7 +5,7 @@ use crate::residency::RequestLease;
 use execution::{Control, Progress, Request};
 use std::io;
 
-pub(super) enum State {
+pub(super) enum Execution {
     H3(minimax_h3::GenerationRequest),
     H3External(minimax_h3::External),
     Wan(wan::Execution),
@@ -14,12 +14,12 @@ pub(super) enum State {
 /// Owns model state and the context-wide request lease between every frontend call.
 /// Drop, cancellation and failed operations release both immediately.
 pub struct Session {
-    state: Option<State>,
+    state: Option<Execution>,
     lease: Option<RequestLease>,
 }
 
 impl Session {
-    pub(super) fn new(state: State, lease: RequestLease) -> Self {
+    pub(super) fn new(state: Execution, lease: RequestLease) -> Self {
         Self {
             state: Some(state),
             lease: Some(lease),
@@ -34,9 +34,9 @@ impl Session {
     pub fn timesteps(&mut self) -> io::Result<Vec<f32>> {
         self.transfer()?;
         Ok(match self.state.as_ref().ok_or_else(closed)? {
-            State::H3(request) => request.timesteps(),
-            State::Wan(request) => request.timesteps().to_vec(),
-            State::H3External(_) => {
+            Execution::H3(request) => request.timesteps(),
+            Execution::Wan(request) => request.timesteps().to_vec(),
+            Execution::H3External(_) => {
                 return Err(invalid("external sessions use caller-supplied timesteps"));
             }
         })
@@ -45,7 +45,7 @@ impl Session {
     pub fn latents(&mut self) -> io::Result<H3Latents> {
         self.transfer()?;
         match self.state.as_ref().ok_or_else(closed)? {
-            State::H3(request) => Ok(request.latents()),
+            Execution::H3(request) => Ok(request.latents()),
             _ => Err(invalid("latent row snapshots require managed H3")),
         }
     }
@@ -76,11 +76,13 @@ impl Session {
             self.transfer()?;
             control.checkpoint(self.current()?)?;
             let prediction = match (self.state.as_mut().ok_or_else(closed)?, input) {
-                (State::H3(request), None) if decide.is_none() => {
+                (Execution::H3(request), None) if decide.is_none() => {
                     request.predict().await?;
                     request.prediction()?
                 }
-                (State::H3External(request), Some(input)) => request.predict(input, decide).await?,
+                (Execution::H3External(request), Some(input)) => {
+                    request.predict(input, decide).await?
+                }
                 _ => {
                     return Err(invalid(
                         "H3 prediction input/cache policy does not match the session mode",
@@ -105,7 +107,7 @@ impl Session {
             self.transfer()?;
             control.checkpoint(self.current()?)?;
             match self.state.as_mut().ok_or_else(closed)? {
-                State::H3(request) => request.advance(video_velocity)?,
+                Execution::H3(request) => request.advance(video_velocity)?,
                 _ => return Err(invalid("advance requires a managed H3 pending prediction")),
             }
             let progress = self.current()?;
@@ -140,27 +142,29 @@ impl Session {
 
     fn current(&self) -> io::Result<Progress> {
         Ok(match self.state.as_ref().ok_or_else(closed)? {
-            State::H3(request) => request.progress(),
-            State::H3External(request) => request.progress(),
-            State::Wan(request) => request.progress(),
+            Execution::H3(request) => request.progress(),
+            Execution::H3External(request) => request.progress(),
+            Execution::Wan(request) => request.progress(),
         })
     }
 
     async fn step_inner(&mut self) -> io::Result<()> {
         match self.state.as_mut().ok_or_else(closed)? {
-            State::H3(request) => Request::step(request).await,
-            State::Wan(request) => Request::step(request).await,
-            State::H3External(_) => Err(invalid("external H3 requires a typed prediction input")),
+            Execution::H3(request) => Request::step(request).await,
+            Execution::Wan(request) => Request::step(request).await,
+            Execution::H3External(_) => {
+                Err(invalid("external H3 requires a typed prediction input"))
+            }
         }
     }
 
     async fn decode_inner(&mut self, latents: Option<H3Latents>) -> io::Result<GenerationOutput> {
         Ok(match (self.state.take().ok_or_else(closed)?, latents) {
-            (State::H3(request), None) => minimax_h3::canonical(request.decode().await?),
-            (State::H3External(request), Some(latents)) => {
+            (Execution::H3(request), None) => minimax_h3::canonical(request.decode().await?),
+            (Execution::H3External(request), Some(latents)) => {
                 minimax_h3::canonical(request.decode(latents).await?)
             }
-            (State::Wan(request), None) => wan::canonical(Request::decode(request).await?),
+            (Execution::Wan(request), None) => wan::canonical(Request::decode(request).await?),
             _ => {
                 return Err(invalid(
                     "final latent input does not match the session mode",

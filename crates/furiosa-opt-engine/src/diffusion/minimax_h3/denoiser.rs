@@ -1,6 +1,6 @@
 //! Resident denoising stages for uncached and TeaCache steps, with bounded accepted work.
 
-use super::{cache, condition, flight::Flight, kernel, request, weights::Component};
+use super::{cache, condition, flight::Flight, request, weights::Component};
 use crate::residency::{Launches, Resident, SharedDevice};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH},
@@ -53,7 +53,7 @@ pub(super) struct TimeBuffer(HbmBuffer);
 impl TimeBuffer {
     /// Allocate FP32 storage for the two embedded timesteps on the pipeline's chips.
     pub(super) fn allocate(device: &mut Device) -> io::Result<Self> {
-        kernel::EmbeddedTime::alloc(device)
+        model::launch::EmbeddedTime::alloc(device)
             .map(HbmTensor::into_buffer)
             .map(Self)
             .map_err(io::Error::other)
@@ -126,27 +126,27 @@ impl<
         device.with_device(|device| {
             Loadable::<(
                 &mut Device,
-                &kernel::Embed<'_, '_>,
+                &model::launch::Embed<'_, '_>,
                 &request::Inputs<R, K, T, A, V>,
                 &mut (),
                 (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
-            )>::load(kernel::embed, device)
+            )>::load(crate::forward_four, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
-                &kernel::Block<'_, '_>,
+                &model::launch::Block<'_, '_>,
                 &request::Inputs<R, K, T, A, V>,
                 &mut (),
-                (Hidden<R>, &kernel::EmbeddedTime),
-            )>::load(kernel::block, device)
+                (Hidden<R>, &model::launch::EmbeddedTime),
+            )>::load(crate::forward_four, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
-                &kernel::Heads<'_, '_>,
+                &model::launch::Heads<'_, '_>,
                 &request::Inputs<R, K, T, A, V>,
                 &mut (),
-                (&Hidden<R>, &kernel::EmbeddedTime),
-            )>::load(kernel::heads, device)
+                (&Hidden<R>, &model::launch::EmbeddedTime),
+            )>::load(crate::forward_four, device)
             .map_err(io::Error::other)?;
             cache::prime::<R, K, T, A, V>(device)
         })?;
@@ -244,11 +244,11 @@ impl<
                 output: hidden,
                 time,
             } = slots(flight.held_mut());
-            let mut output: (Hidden<R>, kernel::EmbeddedTime) =
+            let mut output: (Hidden<R>, model::launch::EmbeddedTime) =
                 (alias(hidden, ..)?, alias(time.buffer(), ..)?);
             let accepted = launches.forward_into_tracked(
-                kernel::Embed { model },
-                kernel::embed,
+                model::launch::Embed { model },
+                crate::forward_four,
                 &state.request.inputs,
                 &mut (),
                 (timesteps, (video, audio), &state.text.rows),
@@ -275,11 +275,11 @@ impl<
                     output,
                 } = slots(at, flight.held_mut());
                 let input: Hidden<R> = alias(input, ..)?;
-                let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+                let time: model::launch::EmbeddedTime = alias(time.buffer(), ..)?;
                 let mut output: Hidden<R> = alias(output, ..)?;
                 let accepted = launches.forward_into_tracked(
-                    kernel::Block { model },
-                    kernel::block,
+                    model::launch::Block { model },
+                    crate::forward_four,
                     &state.request.inputs,
                     &mut (),
                     (input, &time),
@@ -308,13 +308,13 @@ impl<
                 audio,
             } = slots(flight.held_mut());
             let input: Hidden<R> = alias(input, ..)?;
-            let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+            let time: model::launch::EmbeddedTime = alias(time.buffer(), ..)?;
             let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
             let accepted = launches.forward_into_tracked(
-                kernel::Heads {
+                model::launch::Heads {
                     model: model.readout(),
                 },
-                kernel::heads,
+                crate::forward_four,
                 &state.request.inputs,
                 &mut (),
                 (&input, &time),

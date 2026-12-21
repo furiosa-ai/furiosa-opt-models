@@ -1,8 +1,8 @@
 //! Readout from the denoiser's chip-local hidden rows to compact velocity patches.
 
 use super::attention::Rows;
-use super::modulation::{FeaturePart, Table};
-use super::normalization;
+use super::residual::modulation::{FeaturePart, Table};
+use super::residual::normalization;
 use super::stages::load_projection;
 use super::{CHANNELS, Chips, Hidden, PATCH};
 use crate::Op;

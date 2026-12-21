@@ -8,7 +8,7 @@ import torch
 from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.omni.minimax_h3.native import construct
+from furiosa_opt_vllm.omni.minimax_h3.construction import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
@@ -232,7 +232,7 @@ def test_framework_uses_the_preflight_snapshot(
         resolve_minimax_h3_diffusion_model_path,
     )
 
-    from furiosa_opt_vllm.omni.minimax_h3 import native
+    from furiosa_opt_vllm.omni.minimax_h3 import construction
 
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
@@ -253,7 +253,7 @@ def test_framework_uses_the_preflight_snapshot(
         )
         return nn.Identity()
 
-    monkeypatch.setattr(native, "initialize_model", initialize)
+    monkeypatch.setattr(construction, "initialize_model", initialize)
     _ = construct(config, directory(config), [])
     first, _ = moving_checkpoint
     assert loaded == [first / "FL2VA"]

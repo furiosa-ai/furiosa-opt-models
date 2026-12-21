@@ -3,15 +3,16 @@
 use super::{
     denoiser::{self, Denoiser, TimeBuffer},
     flight::Flight,
-    kernel as stage, request,
+    request,
 };
-use furiosa_opt_models::models::diffusion::minimax_h3::embeddings::{Chips, Width};
+use furiosa_opt_models::models::diffusion::minimax_h3::{
+    denoiser::{cache as operations, launch as stage},
+    embeddings::{Chips, Width},
+};
 use furiosa_opt_std::prelude::*;
 use std::{io, marker::PhantomData, sync::Arc};
 
 mod forward;
-mod kernel;
-mod rows;
 
 type Hidden<R> = HbmTensor<bf16, Chips, m![R, Width]>;
 
@@ -69,31 +70,23 @@ pub(super) fn prime<
 ) -> io::Result<()> {
     Loadable::<(
         &mut Device,
-        &kernel::Modulation<'_, '_>,
+        &operations::Modulation<'_, '_>,
         (),
-        &mut kernel::Modulations,
+        &mut operations::Modulations,
         &stage::EmbeddedTime,
-    )>::load(kernel::modulate, device)
+    )>::load(crate::forward_four, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
-        &kernel::Norm<'_, '_>,
+        &operations::Norm<'_, '_>,
         &request::Inputs<R, K, T, A, V>,
         &mut Hidden<R>,
-        (&Hidden<R>, &kernel::NormTables),
-    )>::load(kernel::norm, device)
+        (&Hidden<R>, &operations::NormTables),
+    )>::load(crate::forward_four, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
-        &kernel::L1,
-        &request::Inputs<R, K, T, A, V>,
-        &mut (),
-        (&Hidden<R>, &Hidden<R>),
-    )>::load(kernel::l1, device)
-    .map_err(io::Error::other)?;
-    Loadable::<(
-        &mut Device,
-        &rows::Add,
+        &operations::L1,
         &request::Inputs<R, K, T, A, V>,
         &mut (),
         (&Hidden<R>, &Hidden<R>),
@@ -101,7 +94,7 @@ pub(super) fn prime<
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
-        &rows::Subtract,
+        &operations::Add,
         &request::Inputs<R, K, T, A, V>,
         &mut (),
         (&Hidden<R>, &Hidden<R>),
@@ -109,7 +102,15 @@ pub(super) fn prime<
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
-        &rows::Copy,
+        &operations::Subtract,
+        &request::Inputs<R, K, T, A, V>,
+        &mut (),
+        (&Hidden<R>, &Hidden<R>),
+    )>::load(crate::forward_four, device)
+    .map_err(io::Error::other)?;
+    Loadable::<(
+        &mut Device,
+        &operations::Copy,
         &request::Inputs<R, K, T, A, V>,
         &mut Hidden<R>,
         &Hidden<R>,
@@ -157,8 +158,8 @@ pub(super) struct Workspace<R: AxisName, K: AxisName, T: AxisName, A: AxisName, 
     hidden: [HbmBuffer; 2],
     probe: HbmBuffer,
     time: TimeBuffer,
-    modulation: kernel::Modulations,
-    totals: kernel::Totals,
+    modulation: operations::Modulations,
+    totals: operations::Totals,
     velocities: (HbmBuffer, HbmBuffer),
 }
 

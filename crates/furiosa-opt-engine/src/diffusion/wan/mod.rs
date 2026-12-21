@@ -3,11 +3,11 @@
 mod denoiser;
 mod experts;
 mod generation;
-mod load;
 mod state;
 mod text;
 mod video;
 
 pub(super) use generation::{Execution, canonical};
 pub use generation::{Frames, GenerationInput};
+pub use state::Profile;
 pub(crate) use state::State;

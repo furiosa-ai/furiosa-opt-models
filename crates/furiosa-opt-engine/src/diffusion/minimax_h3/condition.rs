@@ -1,11 +1,11 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
-use super::{flight::Flight, kernel, weights::Component};
+use super::{flight::Flight, weights::Component};
 use crate::residency::{Resident, SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
-    denoiser::Denoiser,
     denoiser::transformer,
+    denoiser::{Denoiser, launch},
     embeddings::{self, Chips, Condition as Encoded, Width},
     packing::{Capacity, DEFAULT_MAX_TEXT, Modality, PARTS, Plan},
 };
@@ -72,33 +72,33 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         device.with_device(|device| {
             Loadable::<(
                 &mut Device,
-                &kernel::Condition<'_, '_>,
+                &launch::Condition<'_, '_>,
                 (),
                 &mut (),
                 (
                     &RowStorage<Encoded, bf16, Chips>,
                     &HbmTensor<i32, Chips, m![{Symbol<Span<N,N>>}]>,
                 ),
-            )>::load(kernel::condition, device)
+            )>::load(crate::forward_four, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
-                &kernel::RefinerLayer<'_, '_>,
+                &launch::RefinerLayer<'_, '_>,
                 (
                     &flash::Visible<RefinerKeys, Chips>,
                     &flash::KeyCount<RefinerKeys, Chips>,
                 ),
                 &mut (),
                 Hidden<N>,
-            )>::load(kernel::refine, device)
+            )>::load(crate::forward_four, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
-                &kernel::RefinerNorm<'_, '_>,
+                &launch::RefinerNorm<'_, '_>,
                 (),
                 &mut (),
                 &Hidden<N>,
-            )>::load(kernel::refine_norm, device)
+            )>::load(crate::forward_four, device)
             .map_err(io::Error::other)?;
             Ok(())
         })?;
@@ -133,8 +133,8 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let work = flight.held_mut();
             let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
             let accepted = launches.forward_into_tracked(
-                kernel::Condition { model },
-                kernel::condition,
+                launch::Condition { model },
+                crate::forward_four,
                 (),
                 &mut (),
                 (&work.metadata.rows, &work.metadata.offsets),
@@ -150,8 +150,8 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
                 let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
                 let accepted = launches.forward_into_tracked(
-                    kernel::RefinerLayer { model },
-                    kernel::refine,
+                    launch::RefinerLayer { model },
+                    crate::forward_four,
                     (&work.metadata.visible, &work.metadata.bound),
                     &mut (),
                     input,
@@ -167,8 +167,8 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let input: Hidden<N> = alias(&work.hidden[self.layers.len() % 2], ..)?;
             let mut output: Hidden<N> = alias(&work.refined, ..)?;
             let accepted = launches.forward_into_tracked(
-                kernel::RefinerNorm { model },
-                kernel::refine_norm,
+                launch::RefinerNorm { model },
+                crate::forward_four,
                 (),
                 &mut (),
                 &input,

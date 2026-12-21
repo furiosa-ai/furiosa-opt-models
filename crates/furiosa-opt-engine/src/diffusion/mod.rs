@@ -4,19 +4,20 @@
 //! `execution` drives their admitted requests through the same step/decode contract.
 
 pub mod execution;
-mod runtime;
+mod model;
+mod pipeline;
 mod session;
 pub use session::Session;
 
+pub use minimax_h3::Profile as H3Profile;
 pub use minimax_h3::{
     ExternalInput as H3ExternalInput, GenerationInput as H3Input, Latents as H3Latents,
     Prediction as H3Prediction, Sampling as H3Sampling, SchedulePolicy, Solver,
     StepInput as H3StepInput, TeaCache, TextInput,
 };
-pub use runtime::{
-    AudioOutput, GenerationOutput, GenerationRequest, H3Profile, Model, Pipeline, Profile,
-    Trajectory, WanProfile,
-};
+pub use model::{GenerationRequest, Model, Profile};
+pub use pipeline::{AudioOutput, GenerationOutput, Pipeline, Trajectory};
+pub use wan::Profile as WanProfile;
 pub use wan::{Frames as WanFrames, GenerationInput as WanInput};
 
 pub(crate) mod minimax_h3;

@@ -13,17 +13,15 @@ use crate::ops::normalization::{EPSILON, UnitRmsNorm};
 use crate::ops::pointwise::add::Add;
 use crate::tensor::parallel::Part;
 use crate::{First, Fork, Module, Op, Then};
-use activation::GatedGelu;
 use attention::RelativeAttention;
 use furiosa_opt_std::prelude::*;
-use projection::{Column, Row};
+use layers::activation::GatedGelu;
+use layers::projection::{Column, Row};
 use serde::Deserialize;
 use std::io;
 
-mod activation;
 mod attention;
-mod normalization;
-mod projection;
+mod layers;
 
 /// Wan's UMT5 encoder, loaded from a standalone component or a pipeline's `text_encoder`.
 /// The engine runs the shared embedding, each encoder block and the final normalization.
@@ -215,7 +213,7 @@ impl<R: AxisName> Op<(&Rows<R, Hidden>, &UnitNorm)> for LayerNorm {
         (input, unit): (&Rows<R, Hidden>, &UnitNorm),
     ) -> Self::Output {
         let normalized = Op::forward(unit, &mut *device, input);
-        normalization::apply_gain(device, &normalized, &self.weight)
+        layers::normalization::apply_gain(device, &normalized, &self.weight)
     }
 }
 
@@ -231,7 +229,7 @@ impl<'a, E> Module<FinalInput<'a>, E, &mut ()> for LayerNorm {
     ) -> PromptInput {
         let local = shard_rows(&mut *device, input);
         let mut hidden = Op::forward(self, &mut *device, (&local, unit));
-        normalization::clear_padding(device, &mut hidden, output_mask);
+        layers::normalization::clear_padding(device, &mut hidden, output_mask);
         hidden
     }
 }

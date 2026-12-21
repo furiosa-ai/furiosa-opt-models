@@ -1,9 +1,8 @@
 //! Central registration, shared output and callbacks for the diffusion facade.
 
-mod input;
 mod minimax_h3;
+mod pipeline;
 mod profile;
-mod runtime;
 mod session;
 mod wan;
 use furiosa_opt_engine::diffusion::execution::{Control, Progress};
@@ -30,8 +29,8 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<minimax_h3::H3StepInput>()?;
     module.add_class::<minimax_h3::H3Prediction>()?;
     module.add_class::<minimax_h3::H3Latents>()?;
-    module.add_class::<runtime::Pipeline>()?;
-    module.add_class::<runtime::GenerationRequest>()?;
+    module.add_class::<pipeline::Pipeline>()?;
+    module.add_class::<pipeline::GenerationRequest>()?;
     module.add_class::<profile::Model>()?;
     module.add_class::<profile::H3Profile>()?;
     module.add_class::<profile::WanProfile>()?;
