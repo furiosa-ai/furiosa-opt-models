@@ -1,10 +1,11 @@
 //! H3 execution on the pipeline's original four-chip device context.
 
-use furiosa_opt_models::load::{Checkpoint, LoadError, Part};
+use crate::load;
+use crate::registry::{Implementation, Pipeline as RegistryPipeline};
+use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_models::models::diffusion::minimax_h3::Inputs;
 use furiosa_opt_models::models::{Class, Implements};
-use furiosa_opt_models::ops::attention::full::paged::Tiling;
-use safetensors::Dtype;
+use furiosa_opt_std::Placement;
 
 mod audio;
 mod cache;
@@ -41,51 +42,35 @@ impl Implements for Pipeline {
     }
 }
 
-impl crate::registry::Pipeline for Pipeline {
+impl Pipeline {
+    /// Validate registry selection and component documents without reading weights or opening a
+    /// device.
+    pub fn check(checkpoint: &Checkpoint) -> Result<(), LoadError> {
+        let chosen = Self::check_entry(checkpoint)?;
+        chosen.check(checkpoint)
+    }
+
+    fn check_entry(checkpoint: &Checkpoint) -> Result<&'static Implementation, LoadError> {
+        let (name, implementations) = load::resolve_architecture(checkpoint, None)?;
+        Implementation::choose_pipeline::<Self>(name, implementations, checkpoint)
+    }
+}
+
+impl Prepared {
+    /// Check registry selection and `placement`, validate component documents, and load host
+    /// weights for placement onto a shared four-chip device.
+    pub fn load(checkpoint: &Checkpoint, placement: &Placement) -> Result<Self, LoadError> {
+        Pipeline::check_entry(checkpoint)?;
+        <Pipeline as RegistryPipeline>::check_placement(placement)?;
+        let inputs = <Pipeline as RegistryPipeline>::inputs(checkpoint)?;
+        <Pipeline as RegistryPipeline>::prepare(checkpoint, inputs)
+    }
+}
+
+impl RegistryPipeline for Pipeline {
     const CHIPS: usize = Pipeline::CHIPS;
     type Inputs = Inputs;
     type Prepared = Prepared;
-
-    fn reads(part: Part) -> Result<(), LoadError> {
-        match part {
-            Part::Whole => Ok(()),
-            Part::Encoder => Err(LoadError::Unsupported {
-                name: "encoder".into(),
-                reason: "H3 loads as one complete pipeline".into(),
-            }),
-        }
-    }
-
-    fn options(
-        chips: Option<usize>,
-        kv_cache: Option<Dtype>,
-        quantization: Option<crate::Quantization>,
-        tiling: Tiling,
-    ) -> Result<(), LoadError> {
-        let unsupported = |name: &str, reason: &str| LoadError::Unsupported {
-            name: name.into(),
-            reason: reason.into(),
-        };
-        if chips.is_some_and(|chosen| chosen != Pipeline::CHIPS) {
-            return Err(unsupported("chips", "H3 runs on four chips"));
-        }
-        if kv_cache.is_some() {
-            return Err(unsupported("kv_cache", "H3 has no KV cache"));
-        }
-        if quantization.is_some() {
-            return Err(unsupported(
-                "quantization",
-                "H3 loads its checkpoint precision",
-            ));
-        }
-        if tiling == Tiling::Fixed {
-            return Err(unsupported(
-                "batch_invariant",
-                "H3 uses its original attention tiling",
-            ));
-        }
-        Ok(())
-    }
 
     fn inputs(source: &Checkpoint) -> Result<Inputs, LoadError> {
         Inputs::read(source)
@@ -95,7 +80,7 @@ impl crate::registry::Pipeline for Pipeline {
         Prepared::from_inputs(source, inputs)
     }
 
-    fn check_placement(placement: &furiosa_opt_std::Placement) -> Result<(), LoadError> {
+    fn check_placement(placement: &Placement) -> Result<(), LoadError> {
         if placement.chips.len() != Pipeline::CHIPS || placement.pes != (0..8) {
             return Err(LoadError::Unsupported {
                 name: "placement".into(),

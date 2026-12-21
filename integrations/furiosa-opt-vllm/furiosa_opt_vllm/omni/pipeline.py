@@ -35,12 +35,12 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     remote = not Path(od_config.model).is_dir()
     if remote and od_config.model_class_name == "MiniMaxH3Pipeline":
         validate(od_config)
-    options = engine.LoadOptions()
+    profile = engine.minimax_h3.Pipeline
     # Metadata suffices for registry selection and H3's component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
-        options.parse(checkpoint)
+        profile.check(checkpoint)
     if od_config.model_class_name != "MiniMaxH3Pipeline":
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
@@ -48,14 +48,11 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
         checkpoint = engine.Checkpoint(path)
     else:
         validate(od_config)
-    profile = engine.minimax_h3.Pipeline
     served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
     [chips] = place([profile.chips], {chip: numa_node(chip) for chip in visible()})
     device = engine.Device(engine.Placement(chips, range(8)))
-    pipeline = options.load(checkpoint, device)
-    if not isinstance(pipeline, profile):
-        raise TypeError(f"{type(pipeline).__name__} is not the selected H3 pipeline")
+    pipeline = profile.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 

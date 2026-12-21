@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 use crate::ops::linear;
 pub use paged::{Pages, Read};
 
+pub mod causal;
 mod paged;
 mod partition;
 pub(crate) mod shard;

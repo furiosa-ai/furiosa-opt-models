@@ -2,14 +2,10 @@
 
 use super::{Cells, DEFAULT_MAX_TEXT, P, text};
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
-use furiosa_opt_models::models::decoder::attention::Head;
 use furiosa_opt_models::models::diffusion::minimax_h3::Inputs;
-use furiosa_opt_models::models::diffusion::minimax_h3::config::TextEncoder;
-use furiosa_opt_models::ops::rotary::PairFrequencies;
 
 pub(crate) struct Weights {
     pub(super) body: text::Body<P, Cells>,
-    pub(super) positions: text::position::Positions<Cells>,
     pub(super) capacity: usize,
 }
 
@@ -68,17 +64,6 @@ impl Weights {
                 })
             })
         })?;
-        // The checked schema fixes the rotary base; this uses the ordinary shared generator.
-        let frequencies = PairFrequencies::<Head>::unscaled::<Head>(TextEncoder::ROPE_THETA)
-            .map_err(|error| LoadError::InvalidData {
-                name: "text_encoder.rope_theta".into(),
-                reason: error.to_string(),
-            })?;
-        let positions = context.field("text_positions", "", |cx| Load::load(cx, &frequencies))?;
-        Ok(Self {
-            body,
-            positions,
-            capacity,
-        })
+        Ok(Self { body, capacity })
     }
 }

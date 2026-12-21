@@ -12,8 +12,8 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, LoadOptions};
+use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use tracing::Instrument;
 
@@ -50,11 +50,8 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = LoadOptions::new()
-        .load(&mut device, &checkpoint)
-        .unwrap()
-        .decoder()
-        .unwrap();
+    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let weights = model.load(&mut device, &checkpoint).unwrap();
     let limits = model.limits();
     let (chunk, block) = (
         limits.rows,
@@ -122,7 +119,9 @@ fn measure((repo, revision): (&str, &str)) {
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model.forward(&mut device, &cache, &requests, &[]).await?;
+                    let _rows = model
+                        .forward(&mut device, &weights, &cache, &requests, &[])
+                        .await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(io::Error::other)

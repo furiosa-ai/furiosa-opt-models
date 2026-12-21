@@ -99,7 +99,8 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
     """Drafts proposed together match each request's standalone continuation after rejected and
     accepted suffixes, also when its known tokens take more than one call's rows."""
     model = standalone.model
-    assert model is not None
+    weights = standalone.weights
+    assert weights is not None
     block = model.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
@@ -142,17 +143,18 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
         _ = runner.input_batch.add_request(runner.requests[req_id])
 
     def continuation(prefix: list[int]) -> list[int]:
-        cache = engine.decoder.Cache(model.cache, 128)
+        cache = engine.decoder.Cache(model.cache, standalone.device, 128)
         blocks = list(range(128))
         output: engine.HbmTensor | None = None
         for position, token in enumerate(prefix):
             output = model.forward(
+                weights,
+                cache,
                 [
                     engine.decoder.Request(
                         [blocks], position, engine.HostTensor((token,)).to_hbm(standalone.device)
                     )
                 ],
-                cache,
             )
         assert output is not None, "a reference prefix holds a token"
         tokens: list[int] = []
@@ -160,7 +162,9 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
             tokens.append(int(output.to_host().numpy()[0]))
             if offset < 2:
                 output = model.forward(
-                    [engine.decoder.Request([blocks], len(prefix) + offset, output)], cache
+                    weights,
+                    cache,
+                    [engine.decoder.Request([blocks], len(prefix) + offset, output)],
                 )
         return tokens
 
@@ -184,7 +188,6 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
 
 def test_refuses_shorter_window(draft: Draft, standalone: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
-    assert standalone.model is not None
     shorter = replace(draft, max_model_len=standalone.model.window + 1)
     assert refusal(lambda: Drafter.load(shorter, standalone)) == "speculative_config.model"
 

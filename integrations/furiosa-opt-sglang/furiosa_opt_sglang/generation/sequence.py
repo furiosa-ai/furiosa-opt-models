@@ -59,8 +59,8 @@ def paged(
     lengths = [len(tokens) for tokens in inputs]
     if model.cache is None:
         raise RuntimeError("cache initialization must precede paged generation")
-    storage, loaded = model.cache.storage, decoder.model
-    if storage is None or loaded is None:
+    storage, weights = model.cache.storage, decoder.weights
+    if storage is None or weights is None:
         raise RuntimeError(RELEASED)
     block = decoder.pool.block
     queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
@@ -102,6 +102,6 @@ def paged(
                     engine.decoder.Keep.ALL if every else last,
                 )
             )
-        output = loaded.forward(requests, storage)
+        output = decoder.model.forward(weights, storage, requests)
         # --8<-- [end:forward]
         yield [rows[row] for row in call.kept], output

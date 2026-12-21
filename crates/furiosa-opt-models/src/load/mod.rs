@@ -29,7 +29,7 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-pub use checkpoint::{Checkpoint, Part};
+pub use checkpoint::Checkpoint;
 pub use context::Context;
 pub use furiosa_opt_models_macros::Load;
 pub use named::Named;
@@ -49,7 +49,7 @@ mod context;
 mod leaf;
 mod named;
 pub(crate) mod quantization;
-mod tensor;
+pub(crate) mod tensor;
 mod tuple;
 mod update;
 

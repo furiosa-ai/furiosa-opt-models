@@ -7,25 +7,16 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_engine::Checkpoint;
-use furiosa_opt_engine::registry::Implementation;
-use furiosa_opt_models::load::LoadError;
 use furiosa_opt_models::models::Family;
 use furiosa_opt_models::models::decoder::hybrid::bamba::Size;
 use serde_json::json;
 
-use common::Published;
+use common::{Published, size};
 
 const BAMBA_9B: Published = Published::new(
     "ibm-ai-platform/Bamba-9B",
     "50ec8766310eae056e05e42ba70df45645912e1e",
 );
-
-/// The size of the implementation the registry chooses under `architecture` for `source`.
-fn load(architecture: &str, source: &Checkpoint) -> Result<&'static str, LoadError> {
-    let (name, implementations) = Implementation::listed(&[architecture])?;
-    Implementation::choose(name, implementations, source).map(Implementation::size)
-}
 
 // # Strict loads of the published checkpoints
 
@@ -35,7 +26,7 @@ fn load(architecture: &str, source: &Checkpoint) -> Result<&'static str, LoadErr
 #[should_panic(expected = "Unsupported")]
 fn bamba_9b_loads_strictly() {
     let checkpoint = BAMBA_9B.declared();
-    assert_eq!(load("BambaForCausalLM", &checkpoint).unwrap(), "9B");
+    assert_eq!(size("BambaForCausalLM", &checkpoint).unwrap(), "9B");
 }
 
 // # Configs

@@ -1,8 +1,10 @@
 //! Contiguous HBM rows normalized through a feature-sliced normalization kernel.
 
 use super::Spread;
+use super::panels::DeferredHeadNorm;
 use crate::Module;
 use crate::load::Load;
+use crate::tensor::live::BlockPrefix;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
@@ -33,5 +35,21 @@ where
         let input: Spread<W, R, C> = input.to_dm(&mut device.tdma);
         let output = self.0.forward(&mut *device, env, &mut (), &input);
         output.to_hbm(&mut device.tdma)
+    }
+}
+
+impl<X, R: AxisName, T: AxisName, Norm: Clone, E> Module<BlockPrefix<X, R, T>, E, &mut ()>
+    for PerRow<Norm>
+{
+    type Output = DeferredHeadNorm<X, R, T, Norm>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: E,
+        _: &mut (),
+        input: BlockPrefix<X, R, T>,
+    ) -> Self::Output {
+        DeferredHeadNorm::new(input, self.0.clone())
     }
 }

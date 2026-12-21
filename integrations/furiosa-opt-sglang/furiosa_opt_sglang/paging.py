@@ -13,7 +13,7 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
 from furiosa_opt_sglang.cache import Allocator, Cache, Pages
-from furiosa_opt_sglang.decoder import RELEASED, Decoder
+from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model
 from furiosa_opt_sglang.speculative import Speculative
 from furiosa_opt_sglang.speculative.standalone import Draft
@@ -38,8 +38,6 @@ class Limits:
 
 def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
     """Lend the framework a token pool over `pages` of `decoder`'s cache."""
-    if decoder.model is None:
-        raise RuntimeError(RELEASED)
     runner.kv_cache_dtype = pages.dtype
     runner.kv_cache_dtype_str = (
         "fp8_e4m3" if runner.kv_cache_dtype == torch.float8_e4m3fn else "auto"
@@ -59,7 +57,7 @@ def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Ca
         raise ValueError(f"max_total_tokens must be in 1..{capacity}")
     runner.max_total_num_tokens = (limits.tokens or capacity) // block * block
     runner.max_running_requests = limits.requests or decoder.rows
-    cache = Cache(decoder.model.cache, pages, runner.max_total_num_tokens)
+    cache = Cache(decoder.model.cache, device, pages, runner.max_total_num_tokens)
     if draft is not None:
         assert cache.storage is not None, "a new token pool holds its storage"
         # The draft caches each request in the blocks the target's table names.

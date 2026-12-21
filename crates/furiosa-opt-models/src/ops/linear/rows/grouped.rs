@@ -56,6 +56,7 @@ pub(crate) struct Output<'a, D: Scalar, Chips: M, R: AxisName, O: AxisName>(
 impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     Sink<D, I, O, R, Chips> for Output<'_, D, Chips, R, O>
 {
+    type Envelope = R;
     type Order = Rows<I, O, R>;
 
     fn store(

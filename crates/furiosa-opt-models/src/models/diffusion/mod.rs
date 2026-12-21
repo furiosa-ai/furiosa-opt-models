@@ -614,6 +614,10 @@ pub type SanaTransformer2DModel<
     Head,
 >;
 
+/// A Z-Image refiner and joint block: both sublayers post-normalize before their gate.
+type ZImageBlock<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate> =
+    diffusion::Adaptive<Modulation, Then<Attention, PostNorm>, Then<Mlp, PostNorm>, Norm, TanhGate>;
+
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/zimage.py`.
 /// Refined image/text embeddings feed layers with scale modulation, post-norm and tanh residual
 /// gates.
@@ -641,8 +645,7 @@ pub type ZImageTransformer2DModel<
     Conditioning,
     diffusion::Refined<
         Layers<
-            [diffusion::Sandwich<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate>;
-                IMAGE_DEPTH],
+            [ZImageBlock<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate>; IMAGE_DEPTH],
             Unrolled,
         >,
         Layers<
@@ -651,12 +654,11 @@ pub type ZImageTransformer2DModel<
         >,
         Join,
         Layers<
-            [diffusion::Sandwich<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate>;
-                JOINT_DEPTH],
+            [ZImageBlock<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate>; JOINT_DEPTH],
             Unrolled,
         >,
     >,
-    diffusion::Unpatch<Head, Restore>,
+    Sequential<Head, Restore>,
 >;
 
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/causal_wanvideo.py`.
@@ -1692,7 +1694,7 @@ pub type QwenImage21Transformer2DModel<
         >,
         First,
     >,
-    diffusion::Unpatch<diffusion::Head<OutputModulation, OutputNorm, OutputProjection>, First>,
+    diffusion::Head<OutputModulation, OutputNorm, OutputProjection>,
 >;
 
 /// Source: Diffusers `src/diffusers/models/attention.py`.
@@ -1738,7 +1740,7 @@ pub type SD3Transformer2DModel<
             Extra,
         >,
     >,
-    diffusion::Unpatch<Head, Restore>,
+    Sequential<Head, Restore>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/wan2_2/wan2_2_vace_transformer.py`.

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, Load, LoadError, LoadOptions, Quantization};
+use furiosa_opt_engine::{Checkpoint, Decoder, Load, LoadError, Quantization};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
@@ -270,12 +270,12 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = LoadOptions::new()
-            .quantization(quantization)
-            .load(&mut device, &checkpoint)
-            .unwrap()
-            .decoder()
-            .unwrap();
+        let model = Decoder::new(
+            &checkpoint,
+            decoder::Options::new().quantization(quantization),
+        )
+        .unwrap();
+        let weights = model.load(&mut device, &checkpoint).unwrap();
         runtime().block_on(async {
             let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
@@ -283,7 +283,13 @@ fn continues_the_prompt_quantized_at_load() {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
                 let request = request(&mut device, input, position).await;
                 let tokens = model
-                    .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                    .forward(
+                        &mut device,
+                        &weights,
+                        &cache,
+                        std::slice::from_ref(&request),
+                        &[],
+                    )
                     .await
                     .unwrap();
                 selected = token(&mut device, tokens).await;
@@ -309,12 +315,14 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         config["quantization_config"] = declared;
         Checkpoint::new(directory.path(), Some(config)).unwrap()
     };
-    let online = |quantization| LoadOptions::new().quantization(quantization);
-    let precision = |options: &LoadOptions, checkpoint: &Checkpoint| {
-        let selected = options.parse(checkpoint).unwrap();
+    let online = |quantization| decoder::Options::new().quantization(quantization);
+    let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
+        let selected = Decoder::new(checkpoint, options).unwrap();
         (selected.size(), selected.precision())
     };
-    let refusal = |options: &LoadOptions, checkpoint: &Checkpoint| match options.parse(checkpoint) {
+    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::new(
+        checkpoint, options,
+    ) {
         Err(LoadError::InvalidData { name, .. }) => name,
         other => panic!("{:?} is not `InvalidData`", other.map(drop)),
     };
@@ -323,7 +331,7 @@ fn selects_the_line_of_the_quantization_from_the_config() {
         declaring(serde_json::Value::Null),
     ] {
         assert_eq!(
-            precision(&LoadOptions::new(), &stored),
+            precision(decoder::Options::new(), &stored),
             ("0.6B", Dtype::BF16)
         );
         assert_eq!(Line::<form::Affine>::scope(&stored).unwrap(), "");
@@ -334,18 +342,23 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             assert_eq!(Line::<form::ChannelScaled>::scope(&quantized).unwrap(), "");
         }
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-            let options = online(quantization);
-            assert_eq!(precision(&options, &stored), ("0.6B", Dtype::F8_E4M3));
+            assert_eq!(
+                precision(online(quantization), &stored),
+                ("0.6B", Dtype::F8_E4M3)
+            );
             for architecture in ["Qwen3Model", "Qwen3ForSequenceClassification"] {
-                let other = options.clone().architecture(architecture).unwrap();
-                assert_eq!(refusal(&other, &stored), architecture);
+                let other = online(quantization).architecture(architecture).unwrap();
+                assert_eq!(refusal(other, &stored), architecture);
             }
         }
     }
     let blocks = declaring(serde_json::json!({
         "quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128],
     }));
-    assert_eq!(refusal(&LoadOptions::new(), &blocks), "Qwen3ForCausalLM");
-    let quantized = refusal(&online(Quantization::Fp8PerTensor), &blocks);
+    assert_eq!(
+        refusal(decoder::Options::new(), &blocks),
+        "Qwen3ForCausalLM"
+    );
+    let quantized = refusal(online(Quantization::Fp8PerTensor), &blocks);
     assert_eq!(quantized, "config.json:quantization_config");
 }

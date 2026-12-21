@@ -1,9 +1,10 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
+use super::Checkpoint;
 use crate::tensor::{Device, HostTensor};
 use crate::{Error, Shared};
 use furiosa_opt_engine::diffusion::minimax_h3 as engine;
-use furiosa_opt_engine::residency::block_on;
+use furiosa_opt_engine::residency::{SharedDevice, block_on};
 use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -32,20 +33,6 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PreparedVideo>()?;
     module.add_class::<VideoDecoding>()?;
     Ok(())
-}
-
-/// Prepare checked host weights, then place on the original context outside its device lock.
-pub(super) fn load(
-    py: Python<'_>,
-    options: &furiosa_opt_engine::LoadOptions,
-    checkpoint: &furiosa_opt_engine::Checkpoint,
-    device: &Device,
-) -> Result<Py<PyAny>, Error> {
-    let shared = py.detach(|| furiosa_opt_engine::residency::SharedDevice::bind(device.0.clone()));
-    let prepared =
-        py.detach(|| options.prepare_pipeline::<engine::Pipeline>(checkpoint, shared.placement()))?;
-    let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
-    Ok(object(py, pipeline, device.0.clone())?.into_any())
 }
 
 fn object(
@@ -200,6 +187,36 @@ impl Pipeline {
     #[classattr]
     fn names() -> (&'static str, &'static str, &'static str, &'static str) {
         ("transformer", "text_encoder", "video_vae", "audio_vae")
+    }
+
+    /// Check registry selection and component documents without reading weights or opening a
+    /// device.
+    ///
+    /// Raises:
+    ///     ValueError: The checkpoint names no H3 pipeline or a component document is malformed.
+    ///     NotImplementedError: The selected implementation is not this pipeline.
+    #[staticmethod]
+    fn check(checkpoint: &Checkpoint) -> Result<(), Error> {
+        engine::Pipeline::check(&checkpoint.0)?;
+        Ok(())
+    }
+
+    /// Prepare checked host weights and place the pipeline on `device`.
+    ///
+    /// Raises:
+    ///     ValueError: As `check` does, or a tensor is missing, unexpected or malformed.
+    ///     NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
+    ///     RuntimeError: The device fails.
+    #[staticmethod]
+    fn load(
+        py: Python<'_>,
+        checkpoint: &Checkpoint,
+        device: &Device,
+    ) -> Result<Py<Pipeline>, Error> {
+        let shared = py.detach(|| SharedDevice::bind(device.0.clone()));
+        let prepared = py.detach(|| engine::Prepared::load(&checkpoint.0, shared.placement()))?;
+        let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
+        Ok(object(py, pipeline, device.0.clone())?)
     }
 
     #[getter]

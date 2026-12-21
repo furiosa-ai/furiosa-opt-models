@@ -1,15 +1,16 @@
 //! The engine's Python binding, the extension module `furiosa_opt_engine._native` that the
 //! `furiosa_opt_engine` wheel installs: devices, the tensors a framework moves between its host and
-//! a device, checkpoints and the options that load a model from one, and the requests and cache of
-//! a decoder's calls.
+//! a device, checkpoints, stateless executables (`Decoder`, `Encoder`) and their device `Weights`,
+//! and the requests and cache of a decoder's calls.
 //!
-//! - `Device(placement)` opens chips; every tensor, buffer and cache on it keeps it open. Any
-//!   thread may use and drop them; the transfers and calls on one device run one at a time.
-//! - A load returns a `Decoder`, which serves every model alike, as an object of its model type's
-//!   class: each model type that loads has a submodule of its own for its classes, such as `qwen3`.
-//!   A load of a model's media encoder alone returns an `Encoder`, whatever its model.
+//! - `Device(placement)` opens chips; every tensor, buffer, cache and weight set on it keeps it
+//!   open. Any thread may use and drop them; the transfers and calls on one device run one at a
+//!   time.
+//! - `Decoder(checkpoint, ...)` and `Encoder(checkpoint, ...)` select and validate a stateless
+//!   executable from config alone; `load(checkpoint, device)` loads its `Weights` into HBM, and
+//!   each call borrows those weights.
 //! - The submodule `decoder` holds the requests and cache a decoder's calls take, and what they
-//!   return; `vision_language` holds the images and audio a media encoder's calls take.
+//!   return; `encoder` holds the image and audio inputs an `Encoder` takes.
 //! - A failure raises `ValueError` for invalid input or data, `NotImplementedError` for what the
 //!   engine does not serve, `RuntimeError` for a device failure and `OSError` for a file that
 //!   cannot be read.
@@ -30,10 +31,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use tokio::runtime::Runtime;
 
 mod decoder;
+mod encoder;
 mod model;
 mod stub;
 mod tensor;
-mod vision_language;
 
 pub use stub::stub_info;
 
@@ -41,9 +42,9 @@ pub use stub::stub_info;
 #[pymodule(name = "_native")]
 fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
-    // Load
+    // Model
     module.add_class::<model::Checkpoint>()?;
-    module.add_class::<model::LoadOptions>()?;
+    module.add_class::<model::Weights>()?;
     module.add_class::<model::Decoder>()?;
     module.add_class::<model::Encoder>()?;
     module.add_class::<tensor::Placement>()?;
@@ -56,10 +57,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<tensor::HbmTensor>()?;
     // Calls
     submodule(module, "decoder", decoder::register)?;
-    submodule(module, "vision_language", vision_language::register)?;
-    for (name, register, _) in model::FAMILIES {
-        submodule(module, name, register)?;
-    }
+    submodule(module, "encoder", encoder::register)?;
     submodule(module, "minimax_h3", model::minimax_h3::register)?;
     Ok(())
 }

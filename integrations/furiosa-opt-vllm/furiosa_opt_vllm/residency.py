@@ -60,7 +60,7 @@ def release(runner: Runner, tags: Collection[str], copy: engine.Checkpoint | Non
             continue
         match tag:
             case "weights":
-                runner.model = replace(served, model=None, copy=None)
+                runner.model = replace(served, weights=None, copy=None)
                 runner.asleep[tag] = Weights(copy)
             case "kv_cache":
                 if runner.cache is None:
@@ -78,9 +78,10 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
             case Weights(copy):
                 released = decoder(runner)
                 copy = released.checkpoint.mapped().read() if copy is None else copy
-                runner.model = replace(released, copy=copy).loaded(copy)
+                weights = released.model.load(copy, released.device)
+                runner.model = replace(released, weights=weights, copy=copy)
             case Storage(spec, blocks):
-                runner.cache = engine.decoder.Cache(spec, blocks)
+                runner.cache = engine.decoder.Cache(spec, decoder(runner).device, blocks)
             case None:
                 continue
         del runner.asleep[tag]
@@ -99,6 +100,7 @@ def reload(runner: Runner) -> None:
     # The load takes the served weights' memory: their calls end (vLLM does not pause its steps
     # for reload_weights), then their last reference drops.
     served.device.synchronize()
-    runner.model = released = replace(served, model=None)
+    runner.model = released = replace(served, weights=None)
     del served
-    runner.model = replace(released, copy=copy).loaded(mapped if copy is None else copy)
+    weights = released.model.load(mapped if copy is None else copy, released.device)
+    runner.model = replace(released, weights=weights, copy=copy)

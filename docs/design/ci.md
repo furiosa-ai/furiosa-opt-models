@@ -31,8 +31,8 @@ A change lands only on the merge queue's promise.
 - **A tree is checked once.**
   A pull request that is up to date with main and first in the queue lands the tree its own run passed, so its merge group runs `lint / source` alone.
 - **A pull request skips only what its diff cannot reach.**
-  A documentation-only diff runs `lint / source` alone, and a diff inside one plugin runs that plugin's tests.
-  Every other path, listed or not, runs the full suite, so a new directory is never skipped by omission.
+  A documentation-only diff runs `lint / source` alone; a Python-only diff skips Rust tests; a diff in `furiosa-opt-engine` or `furiosa-opt-python` skips upstream `furiosa-opt-models` device tests; and a diff inside one plugin runs that plugin's tests.
+  Every unlisted path fails closed and runs the full suite, so a new directory is never skipped by omission.
 - **Measurements do not gate.**
   The merge queue does not measure, and the `bench` label only decides whether a pull request is measured.
 - **One check is required, `pr / run`.**
@@ -46,19 +46,17 @@ The cost is wall time as an author sees it: until a pull request is green, and u
 
 - **A timeout is a budget, not a safety net.**
   Each job's `timeout-minutes` is its expected time on warm caches, so a slower job fails and raising the number is a reviewed change.
-  The one allowance is a source tree whose kernels are not stored yet, which may compile every kernel.
+  The one allowance is a compiler revision that has not completed a build yet, which compiles every kernel.
 - **A test that needs no chip runs without one.**
   `test / cpu` runs beside `test / npu` on a runner with no device, so a host-only test never waits for chips and a test that opens one there fails at once.
 - **Device tests run in one pass.**
-  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests share the 8-chip runner without a pass per chip count ([Hardware](testing.md#hardware)).
+  Each test opens the chips its topology needs and waits until they are free, so single- and multi-chip tests — including vLLM and SGLang together — share the 8-chip runner through one host lock pool ([Hardware](testing.md#hardware)).
+  When Rust device tests fail, downstream Python suites stop immediately instead of holding the runner.
 - **A pull request tests one checkpoint per signature.**
   The nightly run tests every checkpoint ([Scope](testing.md#scope)).
 - **Caches live in S3, shared by every run.**
   GitHub's cache was rejected because a pull request's saves reach that pull request alone.
   Every trusted run writes, so a later push, a stacked pull request and the merge queue reuse what an earlier run compiled.
-- **A tree's kernels are stored apart from every other tree's.**
-  The compiler keeps one entry per kernel, so two trees that compile a kernel differently would replace each other's entry on every run.
-  Each set is filed under a hash of the Rust sources it was compiled from: trees that agree share a set, and a new tree starts from its base's.
 
 | Cache | Key |
 | --- | --- |
@@ -71,8 +69,8 @@ A result counts only if code we trust produced it, from inputs we pinned, in a s
 
 - **Inputs are pinned.**
   A run resolves the runner image to one digest, verifies the compiler against its published checksum, and downloads each checkpoint at the revision the inventory pins.
-- **Forks read, never write.**
-  A fork's run has no secrets and its code produced whatever it would store, so it reads the shared caches anonymously, keeps its own in a separate directory, and compiles what it misses.
+- **Forks have no secrets and never write to S3.**
+  GitHub gates fork runs behind maintainer approval and omits repository secrets, so fork builds read shared S3 caches anonymously and compile what they miss; approved runs share the runner's local caches.
 - **Main's code reports a fork.**
   `report.yml` runs after the fork's run with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
@@ -124,7 +122,7 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
     │   ├── checkpoints/   # downloads the inventory's checkpoints and references
     │   └── python-suite/  # installs the wheels and runs pytest
     ├── cache/          # what a run reuses
-    │   ├── paths/         # local cache directories, separate for forks
+    │   ├── paths/         # shared local cache directories
     │   ├── kernels/       # compiled kernels in S3
     │   └── sccache/       # Rust objects in S3
     ├── metrics/        # what a run measured

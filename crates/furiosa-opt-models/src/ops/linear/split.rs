@@ -184,18 +184,18 @@ impl<In: AxisName, Out: AxisName, X: M> Precise<In, Out, X> {
 impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load<Stored<Out, In>>
     for Precise<In, Out, X, Matrix, Offset>
 where
-    Matrix: Load<HostTensor<bf16, m![{ X }, { m![{ Symbol<Stacked<Out>> }, In] }]>>,
-    Offset: Load<HostTensor<f32, m![{ X }, { m![Out] }]>>,
+    Matrix: Load<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, In]>>,
+    Offset: Load<HostTensor<f32, m![Out]>>,
 {
     fn load(context: &mut Context<'_>, stored: Stored<Out, In>) -> Result<Self, LoadError> {
         let (high, low) = stored.parts();
         let parts = [high, low].concat();
         Ok(Self {
             weight: context.field("weight", "weight", |cx| {
-                Matrix::load(cx, HostTensor::from_vec(parts.repeat(X::SIZE)))
+                Matrix::load(cx, HostTensor::from_vec(parts))
             })?,
             bias: context.field("bias", "bias", |cx| {
-                Offset::load(cx, HostTensor::from_vec(stored.bias.repeat(X::SIZE)))
+                Offset::load(cx, HostTensor::from_vec(stored.bias))
             })?,
             shape: PhantomData,
         })
@@ -369,32 +369,27 @@ impl<In: AxisName, Out: AxisName, X: M> Embedding<In, Out, X> {
 impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load<Stored<Out, In>>
     for Embedding<In, Out, X, Matrix, Offset>
 where
-    Matrix: Load<
-        HostTensor<
-            bf16,
-            m![{ X }, {
-                m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]
-            }],
-        >,
-    >,
-    Offset: Load<HostTensor<f32, m![{ X }, { m![Out] }]>>,
+    Matrix: Load<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
+    Offset: Load<HostTensor<f32, m![Out]>>,
 {
     fn load(context: &mut Context<'_>, stored: Stored<Out, In>) -> Result<Self, LoadError> {
         let (high, low) = stored.parts();
-        let zeros = vec![bf16::from_f32(0.0); In::SIZE];
-        let high = high
-            .chunks_exact(In::SIZE)
-            .flat_map(|row| [row, row].concat());
-        let low = low
-            .chunks_exact(In::SIZE)
-            .flat_map(|row| [row, &zeros].concat());
-        let coefficients: Vec<bf16> = high.chain(low).collect();
+        let (inputs, outputs) = (In::SIZE, Out::SIZE);
+        let mut coefficients = vec![bf16::from_f32(0.0); 2 * outputs * 2 * inputs];
+        for (o, row) in high.chunks_exact(inputs).enumerate() {
+            let dst = &mut coefficients[o * 2 * inputs..][..2 * inputs];
+            dst[..inputs].copy_from_slice(row);
+            dst[inputs..].copy_from_slice(row);
+        }
+        for (o, row) in low.chunks_exact(inputs).enumerate() {
+            coefficients[(outputs + o) * 2 * inputs..][..inputs].copy_from_slice(row);
+        }
         Ok(Self {
             weight: context.field("weight", "weight", |cx| {
-                Matrix::load(cx, HostTensor::from_vec(coefficients.repeat(X::SIZE)))
+                Matrix::load(cx, HostTensor::from_vec(coefficients))
             })?,
             bias: context.field("bias", "bias", |cx| {
-                Offset::load(cx, HostTensor::from_vec(stored.bias.repeat(X::SIZE)))
+                Offset::load(cx, HostTensor::from_vec(stored.bias))
             })?,
             shape: PhantomData,
         })
@@ -578,15 +573,8 @@ pub struct ResidentEmbedding<
 impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load<Stored<Out, In>>
     for ResidentEmbedding<In, Out, X, Matrix, Offset>
 where
-    Matrix: Load<
-        HostTensor<
-            bf16,
-            m![{ X }, {
-                m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]
-            }],
-        >,
-    >,
-    Offset: Load<HostTensor<f32, m![{ X }, { m![Out] }]>>,
+    Matrix: Load<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
+    Offset: Load<HostTensor<f32, m![Out]>>,
 {
     fn load(context: &mut Context<'_>, stored: Stored<Out, In>) -> Result<Self, LoadError> {
         let Embedding {
@@ -967,7 +955,7 @@ impl<'a, Hidden: AxisName, Out: AxisName, X: M + 'static, Frequencies, First, Se
 where
     First: Load<&'a Checkpoint>,
     Second: Load<&'a Checkpoint>,
-    Frequencies: Load<HostTensor<f32, m![{ X }, { m![Frequency] }]>>,
+    Frequencies: Load<HostTensor<f32, m![Frequency]>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -979,7 +967,7 @@ where
                 .map(|j| (-(10000f32.ln()) * j as f32 / Frequency::SIZE as f32).exp());
             let frequencies: Vec<f32> = frequencies.collect();
             let frequencies = cx.field("frequencies", "frequencies", |cx| {
-                Frequencies::load(cx, HostTensor::from_vec(frequencies.repeat(X::SIZE)))
+                Frequencies::load(cx, HostTensor::from_vec(frequencies))
             })?;
             Ok(Self {
                 frequencies,

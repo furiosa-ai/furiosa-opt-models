@@ -27,7 +27,7 @@ FRAME = "tomaarsen/Qwen3-Reranker-0.6B-seq-cls"
 FRAME_REVISION = INVENTORY.revisions[FRAME]
 """A converted reranker: its configuration and tokenizer frame each synthetic classifier."""
 DECODER = "Qwen/Qwen3-Reranker-0.6B"
-DECODER_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+DECODER_REVISION = INVENTORY.revisions[DECODER]
 """The same decoder in BF16 without a score head, whose weights each classifier reads in place."""
 PROMPTS = ["Paris is the capital of France.", "What is a compiler? " * 6]
 MEAN, SIGMA = 0.5, 2.0
