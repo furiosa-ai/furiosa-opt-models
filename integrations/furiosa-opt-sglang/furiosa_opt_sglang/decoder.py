@@ -1,14 +1,15 @@
 """A decoder the engine loaded onto a physical placement, and the rows and blocks its calls take.
 
-- `Decoder.load` loads a checkpoint as its causal model, whose calls return each kept row's greedy
-  token, or as its base model, whose calls return the kept rows' hidden values.
+- `Decoder.load` loads a checkpoint's weights for a stateless `engine.Decoder`, whose calls return
+  each kept row's greedy token for a causal model, hidden values for a base model or label scores
+  for a sequence classifier.
 - A served decoder caches every layer in one paged group of full-history attention, which SGLang's
   token pool pages as one pool.
-- A decoder keeps where its checkpoint is (`Location`) and the options it loads with: SGLang's
-  memory saver drops the loaded model to free its device memory, and `loaded` brings the weights
-  back by a new load. With a backup, the decoder loads a copy of the checkpoint's tensors in host
-  memory and keeps it, so the weights come back as the server loaded them whatever happens to the
-  files.
+- A decoder keeps its stateless `model` and where its checkpoint is (`Location`): SGLang's memory
+  saver drops `weights` to free device memory while keeping `model`, and `loaded` brings the
+  weights back via `model.load`. With a backup, the decoder loads a copy of the checkpoint's
+  tensors in host memory and keeps it, so the weights come back as the server loaded them whatever
+  happens to the files.
 """
 
 from __future__ import annotations
@@ -44,76 +45,74 @@ class Location:
 
 @dataclass(frozen=True, slots=True)
 class Decoder:
-    """A loaded decoder, where its checkpoint is and the options it loads with, the device it runs
-    on, the vocabulary its token IDs index, and the spec of its paged cache, which it keeps when
-    SGLang releases the weights."""
+    """A stateless decoder executable and its loaded weights, where its checkpoint is, the device
+    it runs on, the vocabulary its token IDs index, and the block format and layers of its paged
+    cache group."""
 
+    model: engine.Decoder
     # None while SGLang's memory saver released the weights.
-    model: engine.Decoder | None
+    weights: engine.Weights | None
     # With a backup, the checkpoint read into host memory that the weights last loaded from; None
     # without one, and while the released weights hold it.
     copy: engine.Checkpoint | None
     checkpoint: Location
-    options: engine.LoadOptions
     device: engine.Device
     vocabulary: int
-    cache_spec: engine.decoder.CacheSpec
     pool: engine.decoder.Pool
     layers: range
 
     @classmethod
     def load(
         cls,
+        model: engine.Decoder,
         checkpoint: Location,
-        options: engine.LoadOptions,
         device: engine.Device,
         vocabulary: int,
         *,
         backup: bool = False,
     ) -> Decoder:
-        """`checkpoint` loaded with `options` onto `device`; token IDs lie below `vocabulary`;
+        """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses a decoder whose calls return scores or whose cache is not one paged full-history
-        group."""
-        mapped = checkpoint.mapped()
-        copy = mapped.read() if backup else None
-        loaded = options.load(mapped if copy is None else copy, device)
-        match loaded:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
+        Refuses an unsupported output or a cache that is not one paged full-history group."""
+        match model:
+            case engine.Decoder(
+                output=engine.decoder.Output.TOKENS
+                | engine.decoder.Output.HIDDEN
+                | engine.decoder.Output.SCORES
+            ):
                 pass
             case _:
-                raise NotImplementedError(f"{type(loaded).__name__} is no served decoder")
-        cache_spec = loaded.cache
-        match cache_spec.groups:
+                raise NotImplementedError(f"{model.architecture} is no served decoder")
+        match model.cache.groups:
             case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
-                pool = cache_spec.pools[group.pool]
-                return cls(
-                    loaded,
-                    copy,
-                    checkpoint,
-                    options,
-                    device,
-                    vocabulary,
-                    cache_spec,
-                    pool,
-                    group.layers,
-                )
+                pool = model.cache.pools[group.pool]
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention group")
+        mapped = checkpoint.mapped()
+        copy = mapped.read() if backup else None
+        weights = model.load(mapped if copy is None else copy, device)
+        return cls(model, weights, copy, checkpoint, device, vocabulary, pool, group.layers)
 
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
-        """This decoder with the weights of `checkpoint` loaded onto its device by its options: the
-        line of its first load, whose cache format it keeps."""
-        return replace(self, model=self.options.load(checkpoint, self.device))
+        """This decoder with the weights of `checkpoint` loaded onto its device: the line of its
+        first load, whose cache format it keeps."""
+        return replace(self, weights=self.model.load(checkpoint, self.device))
 
     @property
     def rows(self) -> int:
         """Rows one call runs at most."""
-        if self.model is None:
-            raise RuntimeError(RELEASED)
         return self.model.rows
+
+    @property
+    def num_labels(self) -> int | None:
+        """The score labels of the loaded weights' sequence score head, or None without one."""
+        if self.weights is None:
+            raise RuntimeError(RELEASED)
+        return self.model.num_labels(self.weights)
 
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number
         their blocks alike, within the I32 byte offsets a layer addresses its blocks by."""
-        return cache_blocks_for_memory(memory, *(decoder.cache_spec for decoder in (self, *others)))
+        return cache_blocks_for_memory(
+            memory, *(decoder.model.cache for decoder in (self, *others))
+        )

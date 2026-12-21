@@ -154,6 +154,9 @@ nav:
       - Embedding:
           - Qwen3:
               - models/qwen3-embedding.md
+      - Reranking and classification:
+          - Qwen3:
+              - models/qwen3-reranker.md
   - Developer guide:
       - design/architecture.md
       - develop/compose.md

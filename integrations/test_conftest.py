@@ -335,7 +335,7 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     """Default collection selects one row per signature; `--all-models` selects every row."""
     text_rows = INVENTORY.task("text")
     embed_rows = INVENTORY.task("embedding")
-    assert len(Session().select(text_rows)) == 6
+    assert len(Session().select(text_rows)) == 5
     assert len(Session().select(embed_rows)) == 1
     assert len(Session(all_models=True).select(text_rows)) == len(text_rows)
     assert INVENTORY.row("Qwen/Qwen3-0.6B")["revision"] == INVENTORY.revisions["Qwen/Qwen3-0.6B"]

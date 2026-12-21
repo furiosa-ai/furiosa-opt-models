@@ -4,6 +4,7 @@ rollback a draft model needs. The engine's `DraftSession` tests cover the drafts
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Final
 
@@ -90,7 +91,10 @@ def test_refuses_recurrent_draft(
 
     # An engine that serves every architecture reads each checkpoint it is asked about.
     def serves(
-        _model: ModelConfig, _load: LoadConfig, option: str, _options: engine.LoadOptions
+        _model: ModelConfig,
+        _load: LoadConfig,
+        option: str,
+        _build: Callable[[engine.Checkpoint], object],
     ) -> None:
         read.append(option)
 

@@ -109,7 +109,7 @@ class DraftSession(Generic[SequenceId]):
         self._device = device
         self._vocabulary = vocabulary
         self._mask = validate_mask_token(mask, vocabulary)
-        self._cache = engine.decoder.Cache(cache, blocks)
+        self._cache = engine.decoder.Cache(cache, device, blocks)
         self._held: dict[SequenceId, int] = {}
 
     def retire(self, sequence: SequenceId) -> None:
@@ -126,9 +126,13 @@ class DraftSession(Generic[SequenceId]):
         self._held.clear()
 
     def propose(
-        self, model: engine.Decoder, requests: Sequence[DraftRequest[SequenceId]]
+        self,
+        model: engine.Decoder,
+        weights: engine.Weights,
+        requests: Sequence[DraftRequest[SequenceId]],
     ) -> tuple[tuple[int, ...], ...]:
-        """Each request's drafts by `model` in input order, bounded by cache and window capacity."""
+        """Each request's drafts by `model` with its loaded `weights` in input order, bounded by
+        cache and window capacity."""
         _require_token_output(model, "draft session")
         if _cache_layout(model.cache) != self._layout:
             raise ValueError("the draft model's cache layout differs from the session's")
@@ -136,9 +140,9 @@ class DraftSession(Generic[SequenceId]):
         # A failed decoder call may leave partial writes; retries must rebuild the prefix.
         for plan in plans.values():
             _ = self._held.pop(plan.request.sequence, None)
-        drafted = self._append(plans, model)
+        drafted = self._append(plans, model, weights)
         if self._mask is None:
-            self._draft_sequential(plans, drafted, model)
+            self._draft_sequential(plans, drafted, model, weights)
         return self._read_and_remember(requests, plans, drafted)
 
     def _plan(
@@ -210,7 +214,7 @@ class DraftSession(Generic[SequenceId]):
             yield tuple(call)
 
     def _append(
-        self, plans: dict[int, _Plan[SequenceId]], model: engine.Decoder
+        self, plans: dict[int, _Plan[SequenceId]], model: engine.Decoder, weights: engine.Weights
     ) -> dict[int, list[_OutputRow]]:
         drafted: dict[int, list[_OutputRow]] = {index: [] for index in plans}
         runs = tuple(
@@ -239,6 +243,8 @@ class DraftSession(Generic[SequenceId]):
             )
             kept_rows = [sum(rows[row].complete for row in run.rows) for run in call.requests]
             output = model.forward(
+                weights,
+                self._cache,
                 [
                     engine.decoder.Request(
                         plans[run.sequence].request.blocks,
@@ -248,7 +254,6 @@ class DraftSession(Generic[SequenceId]):
                     )
                     for run, kept in zip(call.requests, kept_rows, strict=True)
                 ],
-                self._cache,
             )
             for output_row, row in enumerate(call.kept):
                 drafted[rows[row].sequence].append(_OutputRow(output, output_row))
@@ -259,6 +264,7 @@ class DraftSession(Generic[SequenceId]):
         plans: dict[int, _Plan[SequenceId]],
         drafted: dict[int, list[_OutputRow]],
         model: engine.Decoder,
+        weights: engine.Weights,
     ) -> None:
         widest = max((plan.count for plan in plans.values()), default=0)
         for step in range(1, widest):
@@ -270,6 +276,8 @@ class DraftSession(Generic[SequenceId]):
             for call_runs in self._calls(plans, runs, model):
                 inputs = [drafted[run.index][-1] for run in call_runs]
                 output = model.forward(
+                    weights,
+                    self._cache,
                     [
                         engine.decoder.Request(
                             plans[run.index].request.blocks,
@@ -279,7 +287,6 @@ class DraftSession(Generic[SequenceId]):
                         )
                         for run, previous in zip(call_runs, inputs, strict=True)
                     ],
-                    self._cache,
                 )
                 for output_row, run in enumerate(call_runs):
                     drafted[run.index].append(_OutputRow(output, output_row))

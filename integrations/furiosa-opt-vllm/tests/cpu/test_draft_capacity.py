@@ -93,7 +93,8 @@ def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.Mo
     """A resized target pool gets a fresh draft cache that reads the new request table."""
     fake = SimpleNamespace(
         decoder=SimpleNamespace(
-            Cache=lambda _spec, blocks: SimpleNamespace(blocks=blocks), Kind=engine.decoder.Kind
+            Cache=lambda _spec, _device, blocks: SimpleNamespace(blocks=blocks),
+            Kind=engine.decoder.Kind,
         )
     )
     monkeypatch.setattr(engine_speculative, "engine", fake)

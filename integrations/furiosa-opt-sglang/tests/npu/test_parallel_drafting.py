@@ -52,13 +52,13 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
     device = engine.Device(engine.Placement.visible([0], PES))
+    target_location = Location(target_directory, None)
     target = Decoder.load(
-        Location(target_directory, None),
-        engine.LoadOptions(),
+        engine.Decoder(target_location.mapped()),
+        target_location,
         device,
         target_config.vocab_size,
     )
-    assert target.model is not None
     serving = SimpleNamespace(
         tokenizer_mode="auto",
         tokenizer_path=target_directory,

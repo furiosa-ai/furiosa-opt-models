@@ -19,7 +19,6 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -111,7 +110,7 @@ def _propose_parallel_drafts(
     # and they hold the chip this load opens.
     _ = gc.collect()
     target = Decoder.load(config)
-    assert isinstance(target.model, engine.qwen3.ForCausalLM)
+    assert target.model.architecture == "Qwen3ForCausalLM"
     block = target.model.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
@@ -126,7 +125,7 @@ def _propose_parallel_drafts(
         max_num_blocks_per_req=[128],
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.model is not None
+    assert drafter.decoder.weights is not None
     drafting = Drafting(drafter, 256, runner.requests)
     match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
@@ -203,9 +202,9 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
         proposer = selection.proposer
         assert isinstance(proposer, Drafting)
         return (
-            target_model.model is None,
+            target_model.weights is None,
             runner.cache is None,
-            proposer.drafter.decoder.model is None,
+            proposer.drafter.decoder.weights is None,
             proposer.session is None,
         )
 

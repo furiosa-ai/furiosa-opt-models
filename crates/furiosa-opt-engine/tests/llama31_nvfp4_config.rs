@@ -1,10 +1,11 @@
 //! Registry selection for the pinned NVFP4 checkpoint, without opening a device.
-use furiosa_opt_engine::{Checkpoint, LoadError, LoadOptions};
+use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, decoder};
 use safetensors::Dtype;
 use serde_json::{Value, json};
 
 fn config() -> Value {
-    serde_json::from_str(r#"{
+    serde_json::from_str(
+        r#"{
         "architectures": ["LlamaForCausalLM"], "model_type": "llama",
         "hidden_size": 4096, "intermediate_size": 14336, "num_hidden_layers": 32,
         "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
@@ -16,15 +17,17 @@ fn config() -> Value {
             "high_freq_factor": 4.0, "original_max_position_embeddings": 8192
         },
         "quantization_config": {
-            "quant_method": "modelopt", "quant_algo": "NVFP4", "ignore": ["lm_head"],
+            "quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "ignore": ["lm_head"],
             "config_groups": {"group_0": {
                 "targets": ["Linear"],
                 "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
-                "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16}
+                "input_activations": null
             }},
             "kv_cache_scheme": {"dynamic": false, "num_bits": 8, "type": "float"}
         }
-    }"#).unwrap()
+    }"#,
+    )
+    .unwrap()
 }
 fn source(config: Value) -> Checkpoint {
     Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config)).unwrap()
@@ -33,7 +36,7 @@ fn source(config: Value) -> Checkpoint {
 #[test]
 fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     let source = source(config());
-    let selected = LoadOptions::new().parse(&source).unwrap();
+    let selected = Decoder::new(&source, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("LlamaForCausalLM", "8B", 1)
@@ -49,18 +52,17 @@ fn refuses_unsupported_cache_and_adapter_choices() {
     let source = source(config());
     for (options, field, expected) in [
         (
-            LoadOptions::new().kv_cache(Dtype::F8_E4M3),
+            decoder::Options::new().kv_cache(Dtype::F8_E4M3),
             "kv_cache",
             "every implementation caches keys and values in BF16",
         ),
         (
-            LoadOptions::new().adapters(),
+            decoder::Options::new().adapters(),
             "adapters",
             "the LlamaForCausalLM 8B implementation takes no adapter",
         ),
     ] {
-        match options
-            .parse(&source)
+        match Decoder::new(&source, options)
             .err()
             .expect("unsupported load choice")
         {
@@ -77,8 +79,7 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
     // One invalid geometry pins registry selection; the model parser owns field coverage.
     let mut document = config();
     document["intermediate_size"] = json!(12288);
-    match LoadOptions::new()
-        .parse(&source(document))
+    match Decoder::new(&source(document), decoder::Options::new())
         .err()
         .expect("no compatible implementation")
     {
