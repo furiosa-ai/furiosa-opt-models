@@ -1,5 +1,5 @@
 //! Private H3 computation state, prompt memo and media staging.
-//! diffusion::runtime owns frontend device admission and generation control.
+//! diffusion::pipeline owns frontend device admission and generation control.
 //!
 use super::{cache, core, denoiser, flight::Flight, layout::Layout, text, weights};
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
