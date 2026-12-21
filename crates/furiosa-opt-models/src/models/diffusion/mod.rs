@@ -20,6 +20,7 @@ pub mod autoencoder;
 pub mod dit;
 pub mod flux;
 pub mod minimax_h3;
+pub mod wan;
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/pi0/modeling_pi0.py`.
 /// Image/text embedding → cached PaliGemma layers → final norm. No vocabulary head.

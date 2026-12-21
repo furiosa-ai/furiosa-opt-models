@@ -43,7 +43,13 @@ A test that compares with [reference outputs](#reference-outputs) reads them fro
 
 Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
 `integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
-Shared engine input contracts are tested in the engine Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
+Shared engine input contracts are tested in the engine Python CPU suite. Each frontend has a separate, matching full-generation case. Model-specific reference and lifecycle checks are described with their serving profiles.
+
+## Diffusion generation tests
+
+H3 and Wan each have matching full-generation cases in the vLLM-Omni and SGLang Diffusion NPU suites. They use the shared `--checkpoint PATH` option and model marker with four free RNGD chips. Run each framework's case in its own environment; see the [H3 test commands](../serving/diffusion.md#h3-tests) and [Wan test commands](../serving/diffusion.md#wan-tests) for checkpoint-specific setup and inputs.
+
+Rust CPU cases cover the shared execution lifecycle and model-specific sampling rules. Framework CPU cases check native request translation and seeded noise without loading weights. The full-generation cases check each supported profile's media output and request reuse.
 
 ## Reference outputs
 

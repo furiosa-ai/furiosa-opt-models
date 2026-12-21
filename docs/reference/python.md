@@ -45,44 +45,48 @@ Each decoder's `forward(weights, cache, requests, adapters=None)` returns its de
 
 ## Diffusion pipelines
 
-`Pipeline.check(checkpoint)` validates a MiniMax H3 checkpoint without reading weights or opening a device, and `Pipeline.load(checkpoint, device)` returns one four-chip `Pipeline` whose component views retain the same pipeline and device.
-A component's `prepare` checks and uploads host operands, and its prepared call's `forward` submits device work and returns an owned result.
-`Transformer.prepare` takes explicit prompt and media tensors, row indices, positions, timesteps and update masks.
-Use `wait` to wait without converting, or `to_host` to consume the result into NumPy arrays; the framework adapter converts those arrays into framework tensors.
-The video result is an ongoing two-buffer decode: `wait` waits for the current group, while `to_host` advances the remaining groups and performs the original ordered stitching.
-On the thread that prepares a call or receives its result, consume or drop the handle before another call on the same pipeline. The pipeline raises `RuntimeError` if a handle still holds admission on that thread. Calling `wait()` leaves the handle active. Calls from other threads wait for admission.
+All diffusion models use one checkpoint-dispatched Pipeline and the same pipeline lifecycle: `Pipeline.check(checkpoint)`, `Pipeline.load(checkpoint, device)`, and `Pipeline.generate(...)`. Request variants keep model-specific inputs typed, while output layout is shared.
 
-The synchronous callback passed to `PreparedStep.forward_cached` runs while the pipeline holds admission. A call into the same pipeline from the callback thread raises `RuntimeError`. Return from the callback before waiting for a call on another thread, since that call waits for the callback to finish.
+::: furiosa_opt_engine.diffusion.GenerationOutput
 
-See [Diffusion serving](../serving/diffusion.md) for the supported serving profile.
+`GenerationOutput.video` is the generated NumPy array. `audio` and trajectory fields are optional: H3 returns audio, while Wan returns video only.
 
-::: furiosa_opt_engine.minimax_h3.Component
+`diffusion.Pipeline.check(checkpoint)` validates the selected diffusion model without opening a device or reading weights. `inspect(checkpoint)` returns its typed H3 or Wan profile; `load(checkpoint, device)` constructs the same public Pipeline for either family. The checkpoint is the selector, and a mismatched request tag is refused before device work.
 
-::: furiosa_opt_engine.minimax_h3.Pipeline
+::: furiosa_opt_engine.diffusion.Pipeline
 
-::: furiosa_opt_engine.minimax_h3.Transformer
+::: furiosa_opt_engine.diffusion.GenerationRequest
 
-::: furiosa_opt_engine.minimax_h3.TextEncoder
+::: furiosa_opt_engine.diffusion.Model
 
-::: furiosa_opt_engine.minimax_h3.VideoDecoder
+::: furiosa_opt_engine.diffusion.H3Profile
 
-::: furiosa_opt_engine.minimax_h3.AudioDecoder
+::: furiosa_opt_engine.diffusion.WanProfile
 
-::: furiosa_opt_engine.minimax_h3.PreparedStep
+Construct `GenerationRequest.h3(video_noise, audio_noise, tokens=..., ...)` or `GenerationRequest.wan(prompt_ids, negative_ids, noise, num_frames=..., ...)`, then call `pipeline.generate(request, checkpoint=callback)`. Generation consumes its request payload once; construct a fresh request for a subsequent call. A wrong model tag is refused without consuming the payload. The request constructors have model-specific signatures; no field bag accepts unused options for another model. H3 precomputed conditioning pairs `encoded_prompt` with text-role `token_tags`; supply exactly one text input. Unsupported tag 0 is refused before device execution.
 
-::: furiosa_opt_engine.minimax_h3.Output
+All models return `GenerationOutput.video` as BCTHW RGB in [0,1]. Audio, model-fixed FPS and trajectory fields are optional. The checkpoint callback receives `(completed, total)` before preparation, between completed steps and after decoding; an exception cancels the request and preserves its Python identity.
 
-::: furiosa_opt_engine.minimax_h3.PreparedText
+`Model.H3.profile`, `Model.WAN21.profile` and `Model.WAN22.profile` provide compiled metadata before a serving adapter opens a device. Wan profile data includes its steps, flow shift, guidance, expert boundary and supported noise shapes; no separate sampling wrapper is needed.
 
-::: furiosa_opt_engine.minimax_h3.Encoded
 
-::: furiosa_opt_engine.minimax_h3.PreparedVideo
+### Diffusion sessions
 
-::: furiosa_opt_engine.minimax_h3.VideoDecoding
+`diffusion.Pipeline.begin(request) -> diffusion.Session` consumes the same tagged request as `generate`. Managed H3/Wan clients may call `session.step()` until `session.progress` reports completion, then `session.decode()`. `generate` drains that same Rust lifecycle. A request is consumed once; cancellation and execution/callback errors retire the accepted session. `session.cancel()` is idempotent.
 
-::: furiosa_opt_engine.minimax_h3.PreparedAudio
+H3 additionally exposes `predict()` and `advance(video_velocity=None)` for native staged serving. `timesteps` and typed `latents` provide the real H3 schedule and row state required by the vLLM runner. `GenerationRequest.h3_external(steps=..., tokens=...)` instead expects `predict(H3StepInput(...), decide=...)` with caller-owned normalized video/audio rows and times, then `decode(H3Latents(...))`. `H3Prediction.video_velocity/audio_velocity` are NumPy FP32 arrays. A final latent value is a distinct type from a prediction. Both text input forms retain the existing exclusive tokens versus encoded_prompt/token_tags contract.
 
-::: furiosa_opt_engine.minimax_h3.AudioOutput
+The tagged request determines which operations are valid:
+
+| Request | Step boundary | Final decode input |
+| --- | --- | --- |
+| Managed H3 | `step()` or `predict()` then `advance(video_velocity)` | None |
+| Managed Wan | `step()` | None |
+| External H3 | `predict(H3StepInput, decide=...)`; caller applies its scheduler | `H3Latents` |
+
+The runtime rejects crossed workflows before model computation; `progress` and `cancel` are shared. H3 schedule/latent snapshots serve the native vLLM request state, and no component views or model-specific Pipeline aliases are exposed.
+
+See [external schedulers](../serving/diffusion.md#stepped-sessions-and-external-schedulers) for the Difflet migration and native framework restrictions.
 
 ## Requests and cache
 

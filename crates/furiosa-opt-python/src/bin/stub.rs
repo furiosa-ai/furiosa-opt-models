@@ -63,19 +63,29 @@ fn main() -> pyo3_stub_gen::Result<()> {
             let replacement = format!("\n@typing_extensions.disjoint_base{anchor}");
             text = patch(text, &anchor, &replacement);
         }
-        let file = match name.strip_prefix("engine.") {
-            None => {
-                text = patch(
-                    text,
-                    "def __getitem__(self, rows: slice)",
-                    "def __getitem__(self, rows: slice, /)",
-                );
-                "__init__.pyi".to_string()
-            }
-            Some(submodule) => {
+        let file = if name == "engine" {
+            text = patch(
+                text,
+                "def __getitem__(self, rows: slice)",
+                "def __getitem__(self, rows: slice, /)",
+            );
+            "__init__.pyi".to_string()
+        } else {
+            let full_prefix = format!("{package}.");
+            let submodule = name
+                .strip_prefix("engine.")
+                .or_else(|| name.strip_prefix(&full_prefix))
+                .ok_or_else(|| io::Error::other(format!("unexpected stub module: {name}")))?;
+            {
                 text = text.replace("import engine\n", &format!("import {package} as engine\n"));
                 text = text.replace("from engine import ", &format!("from {package} import "));
-                format!("{submodule}.pyi")
+                text = text.replace("engine.diffusion", &format!("{package}.diffusion"));
+                let relative = submodule.replace('.', "/");
+                if matches!(submodule, "diffusion") {
+                    format!("{relative}/__init__.pyi")
+                } else {
+                    format!("{relative}.pyi")
+                }
             }
         };
         if name == "engine.decoder" {
@@ -91,6 +101,9 @@ fn main() -> pyo3_stub_gen::Result<()> {
             );
         }
         let path = directory.join(file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&path, text)?;
         paths.push(path);
     }

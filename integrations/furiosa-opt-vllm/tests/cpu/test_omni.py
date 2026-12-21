@@ -4,13 +4,23 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
+import torch
 from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
-from furiosa_opt_vllm.omni.components import construct
+from furiosa_opt_vllm.omni.minimax_h3.construction import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
 
 REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
+
+
+def remote_config(model_class: str, overrides: dict[str, object]) -> OmniDiffusionConfig:
+    return OmniDiffusionConfig.from_kwargs(
+        model="test-org/checkpoint",
+        model_class_name=model_class,
+        revision=REVISION,
+        **{"enforce_eager": True, **overrides},
+    )
 
 
 @pytest.fixture
@@ -121,7 +131,7 @@ def test_refuses_remote_options_before_weights(
     assert not transferred  # Startup refusals must precede even metadata downloads.
 
 
-@pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline"])
+@pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline", "WanPipeline"])
 @pytest.mark.parametrize("cached_index", [False, True], ids=["empty-cache", "partial-cache"])
 def test_preserves_remote_architecture_refusal(
     remote_checkpoint: tuple[Path, Path, list[str]], model_class: str, cached_index: bool
@@ -222,7 +232,7 @@ def test_framework_uses_the_preflight_snapshot(
         resolve_minimax_h3_diffusion_model_path,
     )
 
-    from furiosa_opt_vllm.omni import components
+    from furiosa_opt_vllm.omni.minimax_h3 import construction
 
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
@@ -243,71 +253,63 @@ def test_framework_uses_the_preflight_snapshot(
         )
         return nn.Identity()
 
-    monkeypatch.setattr(components, "initialize_model", initialize)
+    monkeypatch.setattr(construction, "initialize_model", initialize)
     _ = construct(config, directory(config), [])
     first, _ = moving_checkpoint
     assert loaded == [first / "FL2VA"]
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
-def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.MonkeyPatch) -> None:
-    from types import SimpleNamespace
-
-    import numpy as np
-    import torch
-    from torch import nn
-
-    from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
-
-    class Component:
-        def prepare(self, *_args: object, **_kwargs: object) -> "Component":
-            return self
-
-        def forward(self) -> "Component":
-            return self
-
-        def to_host(self) -> np.ndarray:
-            return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
-
-    class Wrapper(nn.Module):
-        chunk_value_range = (0.0, 1.0)
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.model = nn.Module()
-
-        def decode_latent(self, z: torch.Tensor) -> torch.Tensor:
-            return self.model.decode_base(z).clamp(0, 1)
-
-        def decode_with_chunks(self, *_args: object, **_kwargs: object) -> None:
-            raise AssertionError("unweighted skeleton chunk loop executed")
-
-    pipeline = nn.Module()
-    pipeline.video_vae = wrapper = Wrapper()
-    component = Component()
-    monkeypatch.setattr(
-        ModuleDiscovery,
-        "discover",
-        lambda _: SimpleNamespace(
-            dit_names=[],
-            dits=[],
-            encoder_names=[],
-            encoders=[],
-            vae_names=["video_vae"],
-            vaes=[wrapper],
+@pytest.mark.parametrize(
+    ("boundary_ratio", "overrides", "reason"),
+    [
+        (None, {"max_num_seqs": 4}, "--max-num-seqs 1"),
+        (None, {"parallel_config": {"text_encoder_tp_size": 2}}, "text_encoder_tp_size=1"),
+        (None, {"parallel_config": {"vae_patch_parallel_size": 2}}, "vae_patch_parallel_size=1"),
+        (
+            None,
+            {"parallel_config": {"vae_parallel_mode": "spatial_shard_height"}},
+            "vae_parallel_mode",
         ),
-    )
-    compose(pipeline, {"video_vae": component})
-    chunks: list[torch.Tensor] = []
-    pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=chunks.append)
-    assert pipeline.video_vae.model.component is component
-    assert pipeline.video_vae.chunk_value_range == (0.0, 1.0)
-    assert [chunk.shape for chunk in chunks] == [(1, 3, 17, 2, 2), (1, 3, 3, 2, 2)]
-    frames = torch.cat(chunks, dim=2)
-    torch.testing.assert_close(frames, torch.full_like(frames, 0.5))
-
-    def fail(_chunk: torch.Tensor) -> None:
-        raise LookupError("consumer failed")
-
-    with pytest.raises(LookupError, match="consumer failed"):
-        pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=fail)
+        (None, {"step_execution": True}, "without step execution"),
+        (None, {"boundary_ratio": 0.875}, "single-transformer"),
+        (None, {"flow_shift": 5.0}, "flow_shift=3"),
+        (0.875, {"boundary_ratio": 0.5}, "boundary_ratio=0.875"),
+        (0.875, {"flow_shift": 3.0}, "flow_shift=12"),
+        (
+            0.875,
+            {"boundary_ratio": 0.875, "model_loaded": {"transformer_2": False}},
+            "transformer_2",
+        ),
+        (None, {"model_loaded": {"text_encoder": False}}, "text encoder"),
+        (None, {"enable_prompt_embed_cache": True}, "does not cache prompt embeddings"),
+        (None, {"diffusion_attention_config": {"default": "FLASH_ATTN"}}, "attention overrides"),
+        (
+            None,
+            {"diffusion_attention_config": {"per_role": {"cross": "SAGE_ATTN"}}},
+            "attention overrides",
+        ),
+        (None, {"diffusion_kv_cache_dtype": "fp8"}, "KV cache quantization"),
+        (None, {"diffusion_kv_cache_skip_steps": "0-2"}, "KV cache quantization"),
+        (None, {"diffusion_kv_cache_skip_layers": "1"}, "KV cache quantization"),
+        (None, {"omni_kv_config": {"need_recv_cache": True}}, "transferred KV caches"),
+        (None, {"cache_backend": "tea_cache"}, "Wan cache backend 'tea_cache'"),
+        (None, {"dtype": torch.float16}, "bfloat16"),
+    ],
+)
+def test_refuses_wan_options_before_weights(
+    remote_checkpoint: tuple[Path, Path, list[str]],
+    boundary_ratio: float | None,
+    overrides: dict[str, object],
+    reason: str,
+) -> None:
+    repository, _, transferred = remote_checkpoint
+    index: dict[str, object] = {"_class_name": "WanPipeline"}
+    if boundary_ratio is not None:
+        index["transformer_2"] = ["diffusers", "WanTransformer3DModel"]
+        index["boundary_ratio"] = boundary_ratio
+    _ = (repository / "model_index.json").write_text(json.dumps(index))
+    config = remote_config("WanPipeline", overrides)
+    with pytest.raises(NotImplementedError, match=reason):
+        _ = build(od_config=config)
+    assert "model_index.json" in transferred

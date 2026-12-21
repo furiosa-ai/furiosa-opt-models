@@ -4,10 +4,10 @@
 //! weight ownership. Request preparation bounds text capacity and derives all consumer plans
 //! together; the context binds those readers to the matching positions and visibility.
 
+use super::denoiser::transformer::{Heads, SCALE};
 use super::embeddings::Chips;
 use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix, Transfers};
-use super::transformer::{Heads, SCALE};
 use crate::load::Named;
 use crate::modules::attention::Full;
 use crate::modules::parallel::Exchanged;

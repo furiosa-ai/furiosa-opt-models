@@ -2,81 +2,121 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from shutil import copyfile
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Any, cast, final
 
 from torch import nn
 from typing_extensions import override
 from vllm_omni.diffusion.data import OmniDiffusionConfig
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
-from .components import compose, construct
+from .generation import PipelineAdapter
+from .minimax_h3.construction import construct
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
-    """Check the load, construct architecture skeletons, then place one complete engine pipeline.
-
-    One framework worker drives all four chips. The engine streams the text encoder beside
-    resident denoiser/decoders; component views keep this same pipeline and context alive.
-    """
+    """Place one engine pipeline for the lifetime of the Omni worker."""
     import furiosa_opt_engine as engine
 
-    assert od_config.model is not None
+    if od_config.model is None:
+        raise ValueError("a pipeline checkpoint is required")
     if od_config.model_class_name == "MiniMaxH3Pipeline":
-        normalize_and_validate_options(od_config)
+        normalize_and_validate_options(od_config, None)
     path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
-    profile = engine.minimax_h3.Pipeline
-    # Metadata suffices for registry selection and H3's component-document checks.
+    pipelines = {"MiniMaxH3Pipeline", "WanPipeline"}
+    supported = od_config.model_class_name in pipelines
+    # Check Omni's choice against the checkpoint before fetching shards or opening a device.
+    index = path / "model_index.json"
+    boundary_ratio = None
+    if supported and index.is_file():
+        document = json.loads(index.read_bytes())
+        declared = document.get("_class_name") if isinstance(document, dict) else None
+        if declared in pipelines and declared != od_config.model_class_name:
+            raise ValueError(
+                f"Omni selected {od_config.model_class_name} for a {declared} checkpoint"
+            )
+        if declared == "WanPipeline":
+            # Both Wan checkpoints share a class. Only the index identifies the
+            # sampling profile before the engine checks all component documents.
+            boundary_ratio = document.get("boundary_ratio")
+    if remote and supported:
+        normalize_and_validate_options(od_config, boundary_ratio)
+    wan = od_config.model_class_name == "WanPipeline"
     # Preserve the registry's refusal for other architectures before fetching weights.
+    profile = (
+        engine.diffusion.Model.wan(boundary_ratio) if wan else engine.diffusion.Model.H3
+    ).profile
+    check = engine.diffusion.Pipeline.check
     context = configured(path) if remote else nullcontext(engine.Checkpoint(path))
     with context as checkpoint:
-        profile.check(checkpoint)
-    if od_config.model_class_name != "MiniMaxH3Pipeline":
+        check(checkpoint)
+    if not supported:
         raise NotImplementedError(f"{od_config.model_class_name}: the engine loads no pipeline")
     if remote:
         fetch(od_config, path)
         checkpoint = engine.Checkpoint(path)
-    served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
+    else:
+        normalize_and_validate_options(od_config, boundary_ratio)
+    if wan:
+        from transformers import T5Tokenizer
+
+        from .wan import WanPipeline
+
+        # Transformers 5 exposes T5TokenizerFast as T5Tokenizer.
+        tokenizer = T5Tokenizer.from_pretrained(
+            path / "tokenizer", local_files_only=True, truncation_side="right"
+        )
+        device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
+        pipeline = engine.diffusion.Pipeline.load(checkpoint, device)
+        od_config.max_num_seqs = pipeline.max_num_seqs
+        return WanPipeline(pipeline, tokenizer)
+
+    served = [
+        name
+        for name in cast(engine.diffusion.H3Profile, profile).names
+        if od_config.model_loaded.get(name, True)
+    ]
     registered = construct(od_config, path, served)
     device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
-    pipeline = profile.load(checkpoint, device)
+    pipeline = engine.diffusion.Pipeline.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
-    return compose(registered, {name: getattr(pipeline, name) for name in served})
+    from .minimax_h3 import H3Pipeline
+
+    return H3Pipeline(pipeline, registered, od_config)
 
 
-def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
-    """Pin the H3 revision and reject unsupported choices before fetching checkpoint weights."""
-    import furiosa_opt_engine as engine
+def normalize_and_validate_options(
+    od_config: OmniDiffusionConfig, boundary_ratio: float | None
+) -> None:
+    """Validate common worker requirements and dispatch the native model configuration."""
 
-    revision = engine.minimax_h3.Pipeline.revision
-    if od_config.revision not in (None, revision):
-        raise NotImplementedError(f"H3 requires revision={revision}")
-    od_config.revision = revision
+    wan = od_config.model_class_name == "WanPipeline"
+    name = "Wan" if wan else "H3"
     if od_config.parallel_config.world_size != 1:
-        raise NotImplementedError("one Omni worker drives the H3 pipeline's four RNGD chips")
+        raise NotImplementedError(f"one Omni worker drives the {name} pipeline's four RNGD chips")
     if od_config.enable_sleep_mode:
-        raise NotImplementedError("H3 pipeline sleep/wake is not implemented")
-    if resolve_offload(od_config).strategy is not OffloadStrategy.NONE:
-        raise NotImplementedError(
-            "the H3 engine owns encoder streaming and resident decoder weights"
-        )
+        raise NotImplementedError(f"{name} pipeline sleep/wake is not implemented")
     if od_config.quantization_config is not None or od_config.lora_path:
-        raise NotImplementedError("H3 loads its checkpoint precision without LoRA adapters")
-    if od_config.cache_backend not in (None, "none", "tea_cache"):
-        raise NotImplementedError(
-            f"H3 cache backend {od_config.cache_backend!r} is not implemented"
-        )
+        raise NotImplementedError(f"{name} loads its checkpoint precision without LoRA adapters")
     if not od_config.enforce_eager:
-        raise NotImplementedError("the H3 engine requires enforce_eager=True")
+        raise NotImplementedError(f"the {name} engine requires enforce_eager=True")
+    if wan:
+        from .wan.config import validate_config
+
+        validate_config(od_config, boundary_ratio)
+    else:
+        from .minimax_h3.config import validate_config
+
+        validate_config(od_config)
 
 
 def directory(od_config: OmniDiffusionConfig) -> Path:
@@ -176,6 +216,15 @@ class Runner(DiffusionModelRunner):
     """The diffusion runner that loads its pipeline through `build`."""
 
     @override
+    def _cleanup_finished_step_requests(self, scheduler_output: Any) -> None:
+        # The native InputBatch can still retain a cancelled state after state_cache removal.
+        for request_id in scheduler_output.finished_req_ids:
+            state = self.state_cache.get(request_id)
+            if state is not None and isinstance(self.pipeline, PipelineAdapter):
+                self.pipeline.cancel_request(state)
+        super()._cleanup_finished_step_requests(scheduler_output)
+
+    @override
     def load_model(
         self,
         memory_pool_context_fn: Callable[..., AbstractContextManager[object]] | None = None,
@@ -186,12 +235,18 @@ class Runner(DiffusionModelRunner):
             raise ValueError(
                 "a pipeline loads through the engine, without a load format or custom pipeline"
             )
-        # The loader calls a custom pipeline with `od_config` alone, so `build` loads the engine.
-        super().load_model(
-            memory_pool_context_fn, "custom_pipeline", f"{build.__module__}.{build.__qualname__}"
+        # Rust owns H3 TeaCache; leave native runner cache injection disabled while loading.
+        requested = self.od_config.cache_backend
+        engine_cache = (
+            self.od_config.model_class_name == "MiniMaxH3Pipeline" and requested == "tea_cache"
         )
-        if self.od_config.cache_backend == "tea_cache":
-            from .teacache import adopt
-
-            assert isinstance(self.pipeline, nn.Module)
-            adopt(self.pipeline)
+        if engine_cache:
+            self.od_config.cache_backend = None
+        try:
+            super().load_model(
+                memory_pool_context_fn,
+                "custom_pipeline",
+                f"{build.__module__}.{build.__qualname__}",
+            )
+        finally:
+            self.od_config.cache_backend = requested

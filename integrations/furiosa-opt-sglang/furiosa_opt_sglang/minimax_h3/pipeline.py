@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
+import torch
 from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import MiniMaxH3Pipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages import InputValidationStage, PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    constants,
+    presentation,
     release_metadata,
     resolved_plan,
 )
@@ -15,13 +18,8 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
+from ..diffusion_stage import GenerationStage, present
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
-from .modules import (
-    _AudioDecoderModule,
-    _TextEncoderModule,
-    _TransformerModule,
-    _VideoDecoderModule,
-)
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
@@ -41,6 +39,9 @@ class _T2VAProfileStage(PipelineStage):
             raise ValueError("Furiosa MiniMax H3 supports one output per prompt")
         if params.quality == "high":
             raise NotImplementedError("Furiosa MiniMax H3 does not support quality='high'")
+        # Native MiniMaxH3SamplingParams rejects TeaCache for packed video/audio denoising.
+        if params.enable_teacache:
+            raise NotImplementedError("Furiosa MiniMax H3 does not support SGLang TeaCache")
         if params.enable_cache_dit or params.enable_spectrum:
             raise NotImplementedError(
                 "Furiosa MiniMax H3 does not support SGLang Cache-DiT or Spectrum"
@@ -52,14 +53,72 @@ class _T2VAProfileStage(PipelineStage):
         plan = resolved_plan.minimax_h3_plan_from_batch(batch)
         if plan is None:
             raise ValueError("Furiosa MiniMax H3 requires a resolved request plan")
+        import furiosa_opt_engine as engine
+
+        profile = cast(engine.diffusion.H3Profile, engine.diffusion.Model.H3.profile)
+        _, _, frames, height, width = profile.output_shape
+        fps = profile.rates[0]
         shape = plan.shape
         actual = tuple(shape.get(name) for name in ("width", "height", "frame_count", "fps"))
-        if actual != (1344, 768, 124, 24):
+        if actual != (width, height, frames, fps):
             raise NotImplementedError(
-                "Furiosa MiniMax H3 requires 1344x768, 124 frames at 24 FPS; "
+                f"Furiosa MiniMax H3 requires {width}x{height}, {frames} frames at {fps} FPS; "
                 f"got width, height, frames, FPS={actual}"
             )
         return batch
+
+
+class _GenerationStage(GenerationStage):
+    """Map the native presentation and independent RNG streams to Rust execution."""
+
+    def __init__(self, owner: engine.diffusion.Pipeline, tokenizer: object) -> None:
+        super().__init__(owner)
+        self.profile = cast("engine.diffusion.H3Profile", owner.profile)
+        self.tokenizer = tokenizer
+
+    def forward(self, batch: Any, server_args: ServerArgs) -> Any:
+
+        import furiosa_opt_engine as engine
+
+        plan = resolved_plan.minimax_h3_plan_from_batch(batch)
+        if plan is None:
+            raise ValueError("Furiosa H3 requires a native resolved request plan")
+        seed = plan.seed if plan.seed is not None else batch.seed
+        if type(seed) is not int:
+            raise ValueError("Furiosa H3 requires one native integer seed")
+        # Native rich conditioning is one value: preserve both hidden rows and their role tags.
+        encoded = batch.extra.get(constants.MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY)
+        positive = encoded.get("positive") if isinstance(encoded, dict) else None
+        text_input: dict[str, Any] = {}
+        if encoded is not None and not isinstance(positive, dict):
+            raise ValueError("Furiosa H3 encoded text requires positive conditioning")
+        if isinstance(positive, dict):
+            hidden = positive.get("hidden_states")
+            tags = positive.get("text_token_tags")
+            if not isinstance(hidden, torch.Tensor) or not isinstance(tags, torch.Tensor):
+                raise ValueError("Furiosa H3 encoded text requires hidden states and token tags")
+            text_input = {
+                "encoded_prompt": engine.HostTensor.from_dlpack(hidden.detach().cpu()),
+                "token_tags": tags.detach().cpu().tolist(),
+            }
+        else:
+            ids = presentation.minimax_h3_text_only_ids(self.tokenizer, plan.prompt)
+            text_input = {"tokens": ids.tolist()}
+        video_noise, audio_noise = seeded_noise(self.profile.noise_shapes, seed)
+        accepted = engine.diffusion.GenerationRequest.h3(
+            engine.HostTensor.from_dlpack(video_noise),
+            engine.HostTensor.from_dlpack(audio_noise),
+            num_inference_steps=batch.num_inference_steps,
+            video_shift=plan.flow_shift,
+            audio_shift=plan.audio_flow_shift,
+            schedule_policy="unique_consecutive",
+            retain_trajectory=batch.return_trajectory_latents,
+            **text_input,
+        )
+        output = self.generate(accepted, batch, batch.num_inference_steps)
+        if output.audio is None:
+            raise RuntimeError("MiniMax H3 engine result did not include audio")
+        return present(output, batch, server_args)
 
 
 class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
@@ -67,8 +126,9 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
 
     pipeline_name = "MiniMaxH3Pipeline"
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
+    _required_config_modules = ["tokenizer", "processor"]
     _model_index: dict[str, Any] | None = None
-    _engine_pipeline: engine.minimax_h3.Pipeline | None = None
+    _engine_pipeline: engine.diffusion.Pipeline | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
         import furiosa_opt_engine as engine
@@ -77,7 +137,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         self._engine_pipeline = None
         normalize_and_validate_options(server_args)
         self._placement = engine.Placement.visible(
-            range(engine.minimax_h3.Pipeline.chips), range(8)
+            range(engine.diffusion.Model.H3.profile.chips), range(8)
         )
         super().__init__(model_path, server_args)
 
@@ -89,11 +149,14 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 verify_model_config_and_directory,
             )
 
-            # model_path is the sole selector; a repository root resolves to the fixed profile.
+            # The repository root also has a modular index; its FL2VA child is the served profile.
+            # An explicit FL2VA path remains the sole selector without redundant CLI options.
+            root = Path(self.model_path)
             subfolder = (
-                None
-                if (Path(self.model_path) / "model_index.json").is_file()
-                else self.default_model_subfolder
+                self.default_model_subfolder
+                if (root / self.default_model_subfolder / "model_index.json").is_file()
+                or not (root / "model_index.json").is_file()
+                else None
             )
             # H3's video VAE weights live under source_path. The engine validates that
             # weight tree; SGLang's flat component-weight glob is not this profile's layout.
@@ -124,37 +187,29 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 "Furiosa MiniMax H3 loads only the FL2VA partition; "
                 f"checkpoint declares {metadata.partition!r}"
             )
-        processor = configure_vaes(self, server_args)
+        configure_vaes(self, server_args)
         if (
             server_args.pipeline_config.output_audio_sample_rate != 32_000
             or server_args.pipeline_config.output_audio_channels != 2
             or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
-        profile = engine.minimax_h3.Pipeline
+        profile = engine.diffusion.Pipeline
         owner = profile.load(engine.Checkpoint(self.model_path), engine.Device(self._placement))
-        if not isinstance(owner, profile):
+        if not isinstance(owner.profile, engine.diffusion.H3Profile):
             raise TypeError(f"engine loaded {type(owner).__name__}, expected MiniMax H3 pipeline")
         self._engine_pipeline = owner
 
         modules = dict(loaded_modules or {})
-        modules.update(
-            {
-                "text_encoder": _TextEncoderModule(owner.text_encoder),
-                "transformer": _TransformerModule(owner.transformer),
-                "video_vae": _VideoDecoderModule(
-                    owner.video_vae,
-                    processor=processor,
-                ),
-                "audio_vae": _AudioDecoderModule(
-                    owner.audio_vae,
-                    sample_rate=32_000,
-                ),
-            }
-        )
-        # The native loader still loads the small tokenizer and processor modules; the four
-        # compute modules above are already owned by the engine and are never weight-loaded twice.
+        modules["pipeline"] = owner
         return super().load_modules(server_args, modules)
+
+    @override
+    def create_pipeline_stages(self, server_args: ServerArgs) -> None:
+        self.add_stage(InputValidationStage())
+        self.add_stage(release_metadata.MiniMaxH3PartitionAdmissionStage(self.release_metadata))
+        assert self._engine_pipeline is not None
+        self.add_stage(_GenerationStage(self._engine_pipeline, self.modules["tokenizer"]))
 
     @override
     def add_stage(
@@ -164,3 +219,16 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         if isinstance(stage, InputValidationStage):
             super().add_stage(_T2VAProfileStage())
         return self
+
+
+def seeded_noise(
+    shapes: tuple[tuple[int, ...], tuple[int, ...]], seed: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep SGLang's independent, identically seeded CPU streams for the two modalities."""
+    video = torch.randn(
+        shapes[0], generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32
+    )
+    audio = torch.randn(
+        shapes[1], generator=torch.Generator(device="cpu").manual_seed(seed), dtype=torch.float32
+    )
+    return video, audio

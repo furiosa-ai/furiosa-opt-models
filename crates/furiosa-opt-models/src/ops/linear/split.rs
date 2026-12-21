@@ -16,6 +16,8 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
+pub(crate) mod timestep;
+
 /// BF16 rows projected by `weight` with a per-output FP32 `bias`, each FP32 sum plus its offset
 /// rounded once to BF16; both are held owned or borrowed.
 #[derive(DeviceSend, Load, Residency)]

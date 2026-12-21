@@ -24,6 +24,7 @@ use core::marker::PhantomData;
 use std::io;
 
 mod single_pass;
+pub(crate) mod span;
 
 axes![
     Rows = 4096,
@@ -253,8 +254,8 @@ const START: f32 = -1e30;
 /// of 4,096 of them.
 pub type Queries<R, Pairs, Chips = Chip> = HbmTensor<bf16, Chips, m![R, Pairs, Duo, Head]>;
 /// Every head's keys or values, head-major so that a slice's keys of a span are one run.
-pub type Tokens<Spans, Pairs, Chips = Chip> =
-    HbmTensor<bf16, Chips, m![Pairs, Duo, Spans, Span, Head]>;
+pub type Tokens<Spans, Pairs, Chips = Chip, Storage = Span> =
+    HbmTensor<bf16, Chips, m![Pairs, Duo, Spans, Storage, Head]>;
 /// Each key's visibility, 1 or 0: the visible keys are a prefix, so only the last span holds absent
 /// keys, whose rows may hold any finite values.
 pub type Visible<Spans, Chips = Chip> = HbmTensor<bf16, Chips, m![Spans, Span]>;
@@ -402,9 +403,16 @@ trait Unit<Pairs: AxisName> {
 
     /// The first `WIDTH` keys `K` of span `span`, or their values, of unit `unit`'s pairs, `KEYS`
     /// a key slice, in their query groups.
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn tokens<
+        Spans: AxisName,
+        Chips: M,
+        K: AxisName,
+        const KEYS: usize,
+        const WIDTH: usize,
+        Storage: AxisName,
+    >(
         device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
+        tokens: &Tokens<Spans, Pairs, Chips, Storage>,
         unit: usize,
         span: usize,
     ) -> Key<Chips, Groups, Head, K, KEYS>;
@@ -440,27 +448,37 @@ impl<Pairs: AxisName> Unit<Pairs> for Whole {
             .to_dm(&mut device.tdma)
     }
 
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn tokens<
+        Spans: AxisName,
+        Chips: M,
+        K: AxisName,
+        const KEYS: usize,
+        const WIDTH: usize,
+        Storage: AxisName,
+    >(
         device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
+        tokens: &Tokens<Spans, Pairs, Chips, Storage>,
         pair: usize,
         span: usize,
     ) -> Key<Chips, Groups, Head, K, KEYS> {
-        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
+        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Storage::SIZE) };
         let keys = tokens
             .view()
-            .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, Duo, Spans, Span, Head]>(pair)
-            .tile::<m![Spans], 1, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .tile::<m![Span], WIDTH, m![
+            .tile::<m![Pairs], 1, m![Pairs = 1 # Pairs, Duo, Spans, Storage, Head]>(pair)
+            .tile::<m![Spans], 1, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, Storage, Head]>(
+                span,
+            )
+            .tile::<m![Storage], WIDTH, m![
                 Pairs = 1 # Pairs,
                 Duo,
                 Spans = 1 # Spans,
-                Span = { WIDTH } # Span,
+                Storage = { WIDTH } # Storage,
                 Head
             ]>(0);
         // SAFETY: the tile's keys are the span's first `WIDTH` in order; only the axis is renamed.
         let keys = unsafe {
-            keys.reshape::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
+            keys.reshape::<Chips, m![Pairs = 1 # Pairs, Duo, Spans = 1 # Spans, K # Storage, Head]>(
+            )
         };
         let in_dm: DmTensor<bf16, Chips, Cluster, Copies<K, KEYS>, m![K % { KEYS }, Head]> =
             keys.to_dm(&mut device.tdma);
@@ -512,33 +530,42 @@ impl<Pairs: AxisName> Unit<Pairs> for Tail {
         tile.to_dm(&mut device.tdma)
     }
 
-    fn tokens<Spans: AxisName, Chips: M, K: AxisName, const KEYS: usize, const WIDTH: usize>(
+    fn tokens<
+        Spans: AxisName,
+        Chips: M,
+        K: AxisName,
+        const KEYS: usize,
+        const WIDTH: usize,
+        Storage: AxisName,
+    >(
         device: &mut Device,
-        tokens: &Tokens<Spans, Pairs, Chips>,
+        tokens: &Tokens<Spans, Pairs, Chips, Storage>,
         unit: usize,
         span: usize,
     ) -> Key<Chips, Groups, Head, K, KEYS> {
-        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
+        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Storage::SIZE) };
         let pairs = tokens
             .view()
-            .tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Span, Head]>(
+            .tile::<m![Pairs], 4, m![Pairs = 4 # Pairs, Duo, Spans, Storage, Head]>(
                 (4 * unit).min(Pairs::SIZE - 4),
             );
         // SAFETY: pair p of the unit serves query rows p * 1024..; only the axis is renamed.
         let pairs =
-            unsafe { pairs.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans, Span, Head]>() };
+            unsafe { pairs.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans, Storage, Head]>() };
         let keys = pairs
-            .tile::<m![Spans], 1, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, Span, Head]>(span)
-            .tile::<m![Span], WIDTH, m![
+            .tile::<m![Spans], 1, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, Storage, Head]>(
+                span,
+            )
+            .tile::<m![Storage], WIDTH, m![
                 Rows / 1024 # Pairs,
                 Duo,
                 Spans = 1 # Spans,
-                Span = { WIDTH } # Span,
+                Storage = { WIDTH } # Storage,
                 Head
             ]>(0);
         // SAFETY: the tile's keys are the span's first `WIDTH` in order; only the axis is renamed.
         let keys = unsafe {
-            keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Span, Head]>()
+            keys.reshape::<Chips, m![Rows / 1024 # Pairs, Duo, Spans = 1 # Spans, K # Storage, Head]>()
         };
         let in_dm: DmTensor<
             bf16,
@@ -826,16 +853,16 @@ impl<
         for step in 0..live - 3 {
             let span = (step + 2).min(Spans::SIZE - 1);
             let in_dm = (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, span),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, span),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }, _>(device, key, unit, span),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }, _>(device, value, unit, span),
             );
             let staged = (visible, step + 1, &mut *transposed);
             trip = self.1.forward(&mut *device, (trip, (&rows, staged), in_dm));
         }
         // The last span's first `WIDTH` keys, which hold its live ones.
         let in_dm = (
-            U::tokens::<_, _, L, LAST, WIDTH>(device, key, unit, live - 1),
-            U::tokens::<_, _, L, LAST, WIDTH>(device, value, unit, live - 1),
+            U::tokens::<_, _, L, LAST, WIDTH, _>(device, key, unit, live - 1),
+            U::tokens::<_, _, L, LAST, WIDTH, _>(device, value, unit, live - 1),
         );
         let Trip {
             score,
@@ -1113,11 +1140,11 @@ impl<Chips: M, U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>
         let second = 1.min(Spans::SIZE - 1);
         InDm {
             rows: U::queries(device, query, from, unit),
-            keys: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, 0),
-            first: U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, 0),
+            keys: U::tokens::<_, _, Span, 64, { Span::SIZE }, _>(device, key, unit, 0),
+            first: U::tokens::<_, _, Span, 64, { Span::SIZE }, _>(device, value, unit, 0),
             second: (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, second),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, value, unit, second),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }, _>(device, key, unit, second),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }, _>(device, value, unit, second),
             ),
         }
     }
@@ -2371,20 +2398,20 @@ mod tests {
         const SIZE: usize = 2 * Pairs::SIZE;
     }
 
-    axes![Three = 3, Twenty = 20, Seven = 7];
+    axes![Two = 2, Three = 3, Four = 4, Twenty = 20, Seven = 7];
 
     /// The score multiplier of 128-wide heads, `1 / sqrt(128)`.
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 
     #[device(chip = 1)]
-    fn attend_heads<Spans: AxisName, Pairs: AxisName>(
+    fn attend_heads<R: AxisName, Spans: AxisName, Pairs: AxisName>(
         device: &mut Device,
-        query: &Queries<Rows, Pairs>,
+        query: &Queries<R, Pairs>,
         key: &Tokens<Spans, Pairs>,
         value: &Tokens<Spans, Pairs>,
         visible: &Visible<Spans>,
         keys: &KeyCount<Spans>,
-        output: &mut Queries<Rows, Pairs>,
+        output: &mut Queries<R, Pairs>,
         single_pass: &Value,
     ) {
         // Through the catalog leaf, as a model calls it.
@@ -2742,7 +2769,7 @@ mod tests {
     }
 
     /// Runs the kernel on token-major `q`, `k`, `v` over the first `live` keys; returns its output.
-    async fn run<Spans: AxisName, Pairs: AxisName>(
+    async fn run<R: AxisName, Spans: AxisName, Pairs: AxisName>(
         (q, k, v): (&[bf16], &[bf16], &[bf16]),
         live: usize,
         single_pass: bool,
@@ -2751,8 +2778,8 @@ mod tests {
         let keys = Spans::SIZE * Span::SIZE;
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(attend_heads.topology());
-        let query: Queries<Rows, Pairs> =
-            HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::from_vec(q.to_vec())
+        let query: Queries<R, Pairs> =
+            HostTensor::<bf16, m![R, Pairs, Duo, Head]>::from_vec(q.to_vec())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
@@ -2779,11 +2806,10 @@ mod tests {
             .await
             .unwrap();
         let count = KeyCount::upload(&mut device, live).await.unwrap();
-        let mut output: Queries<Rows, Pairs> =
-            HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::zero()
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
+        let mut output: Queries<R, Pairs> = HostTensor::<bf16, m![R, Pairs, Duo, Head]>::zero()
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
         launch(
             attend_heads,
             (
@@ -2800,19 +2826,19 @@ mod tests {
         .await
         .unwrap();
         output
-            .to_host::<m![Rows, Pairs, Duo, Head]>(&mut device.pdma)
+            .to_host::<m![R, Pairs, Duo, Head]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec()
     }
 
-    /// A 4,096-row tile over the first `live` keys, the absent ones four times larger so a leak
+    /// Query rows over the first `live` keys, the absent ones four times larger so a leak
     /// shows, against an FP64 softmax with BF16-rounded scores on every `stride`-th row.
-    async fn check<Spans: AxisName, Pairs: AxisName>(live: usize, stride: usize) {
+    async fn check<R: AxisName, Spans: AxisName, Pairs: AxisName>(live: usize, stride: usize) {
         let keys = Spans::SIZE * Span::SIZE;
         let heads = Pairs::SIZE * Duo::SIZE;
         // Scaled queries make the softmax peaked.
-        let q: Vec<bf16> = random(Rows::SIZE * heads * Head::SIZE, 0x9e37_79b9_7f4a_7c15)
+        let q: Vec<bf16> = random(R::SIZE * heads * Head::SIZE, 0x9e37_79b9_7f4a_7c15)
             .into_iter()
             .map(|x| bf16::from_f32(x.to_f32() * 8.0))
             .collect();
@@ -2833,10 +2859,10 @@ mod tests {
             })
             .collect();
         for single_pass in [false, true] {
-            let got = run::<Spans, Pairs>((&q, &k, &v), live, single_pass).await;
+            let got = run::<R, Spans, Pairs>((&q, &k, &v), live, single_pass).await;
             let scale = f32::from_bits(INVERSE_ROOT as u32) as f64;
             let (mut error, mut norm, mut worst) = (0.0f64, 0.0f64, 0.0f64);
-            for row in (0..Rows::SIZE).step_by(stride) {
+            for row in (0..R::SIZE).step_by(stride) {
                 for head in 0..heads {
                     let at = |t: &[bf16], r: usize, d: usize| {
                         t[(r * heads + head) * Head::SIZE + d].to_f32() as f64
@@ -2894,13 +2920,24 @@ mod tests {
     /// Two heads over three spans, the third's last 300 keys absent.
     #[tokio::test(flavor = "current_thread")]
     async fn matches_reference_softmax() {
-        check::<Three, Single>(3 * Span::SIZE - 300, 29).await;
+        check::<Rows, Three, Single>(3 * Span::SIZE - 300, 29).await;
+    }
+
+    /// Equal query and key capacities with four or three live spans. The last
+    /// span extends past its midpoint for both the one- and two-pair schedules.
+    #[tokio::test(flavor = "current_thread")]
+    async fn aligned_queries_respect_the_live_key_count() {
+        type Capacity = crate::tensor::axis::Rows<8192>;
+        for live in [Capacity::SIZE, 5800] {
+            check::<Capacity, Four, Single>(live, Rows::SIZE - 1).await;
+            check::<Capacity, Four, Two>(live, Rows::SIZE - 1).await;
+        }
     }
 
     /// Fourteen heads over 37,787 live keys of twenty spans, the last span's 923 live keys within
     /// its first half, which it attends alone.
     #[tokio::test(flavor = "current_thread")]
     async fn attends_a_long_sequence() {
-        check::<Twenty, Seven>(37_787, 1365).await;
+        check::<Rows, Twenty, Seven>(37_787, 1365).await;
     }
 }

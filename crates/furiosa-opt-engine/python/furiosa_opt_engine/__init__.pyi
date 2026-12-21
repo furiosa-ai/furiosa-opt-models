@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, encoder, minimax_h3
+from . import decoder, diffusion, encoder
 
 __all__ = [
     "Checkpoint",
@@ -26,8 +26,8 @@ __all__ = [
     "Transfer",
     "Weights",
     "decoder",
+    "diffusion",
     "encoder",
-    "minimax_h3",
 ]
 
 @typing.final

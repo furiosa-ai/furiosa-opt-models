@@ -298,6 +298,37 @@ where
         input: &HbmTensor<D, Chips, m![R, Width]>,
     ) -> Self::Output {
         type T<Width> = Symbol<TileRows<Width, VECTORS>>;
+        let mut output = HbmTensor::new();
+        let mut store = |device: &mut Device,
+                         tile: &Tile<bf16, R, Width, VECTORS, Chips>,
+                         at: usize| {
+            tile.view().to_hbm_view(
+                &mut device.tdma,
+                output
+                    .view_mut()
+                    .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 #{!} (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at),
+            );
+        };
+        self.for_each_hbm_tile(device, input, &mut store);
+        output
+    }
+}
+
+impl<Width: AxisName, const EPSILON: usize, Chips: M, T>
+    RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    /// Process rounded BF16 RMS tiles in row order without requiring an HBM output.
+    pub(crate) fn for_each_hbm_tile<D, R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+        mut store: impl FnMut(&mut Device, &Tile<bf16, R, Width, VECTORS, Chips>, usize),
+    ) where
+        D: MaterializableScalar + FetchCast<f32>,
+    {
+        type T<W> = Symbol<TileRows<W, VECTORS>>;
         let tiles = const {
             assert!(
                 R::SIZE.is_multiple_of(TileRows::<Width, VECTORS>::SIZE),
@@ -312,17 +343,6 @@ where
                 .view()
                 .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 # (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at)
                 .to_dm_view(&mut device.tdma, tile.view_mut());
-        };
-        let mut output = HbmTensor::new();
-        let mut store = |device: &mut Device,
-                         tile: &Tile<bf16, R, Width, VECTORS, Chips>,
-                         at: usize| {
-            tile.view().to_hbm_view(
-                &mut device.tdma,
-                output
-                    .view_mut()
-                    .tile::<m![R / ({ T<Width> })], 1, m![R / ({ T<Width> }) = 1 #{!} (R / ({ T<Width> })), R % ({ T<Width> }), Width]>(at),
-            );
         };
         let weight: Tile<bf16, R, Width, VECTORS, Chips> =
             self.weight.tensor().view().to_dm(&mut device.tdma);
@@ -391,7 +411,6 @@ where
             normalize(&mut *device, &first, &mut kept);
             store(&mut *device, &kept, tiles - 1);
         }
-        output
     }
 }
 

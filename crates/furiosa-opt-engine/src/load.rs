@@ -245,8 +245,8 @@ mod tests {
         struct OtherPipeline;
 
         impl Implements for OtherPipeline {
-            const SIZE: &'static str = <minimax_h3::Pipeline as Implements>::SIZE;
-            const CLASS: Class = minimax_h3::Pipeline::CLASS;
+            const SIZE: &'static str = <minimax_h3::State as Implements>::SIZE;
+            const CLASS: Class = minimax_h3::State::CLASS;
 
             fn scope(_: &Checkpoint) -> Result<&'static str, LoadError> {
                 panic!("an unregistered pipeline must not be selected")
@@ -254,7 +254,7 @@ mod tests {
         }
 
         impl Pipeline for OtherPipeline {
-            const CHIPS: usize = minimax_h3::Pipeline::CHIPS;
+            const CHIPS: usize = minimax_h3::State::CHIPS;
             type Inputs = ();
             type Prepared = ();
 

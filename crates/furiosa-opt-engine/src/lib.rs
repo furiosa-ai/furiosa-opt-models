@@ -18,7 +18,7 @@
 //! - An [`Encoder`] turns images, video frames and audio into rows of its language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
 //!   `furiosa_opt_engine` wheel.
-//! - Scheduling, cache block assignment and sampling stay in the framework.
+//! - Frontends own scheduling and media delivery; diffusion requests own their model sampling.
 
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]

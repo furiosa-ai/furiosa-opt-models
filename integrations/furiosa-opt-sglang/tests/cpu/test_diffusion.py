@@ -8,21 +8,12 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
-import torch
 from integrations.conftest import Inventory
 
 from furiosa_opt_sglang.minimax_h3 import config as h3_config
-from furiosa_opt_sglang.minimax_h3 import modules as h3_modules
 from furiosa_opt_sglang.minimax_h3 import pipeline as h3_pipeline
 from furiosa_opt_sglang.minimax_h3.config import normalize_and_validate_options
-from furiosa_opt_sglang.minimax_h3.modules import (
-    _AudioDecoderModule,
-    _TextEncoderModule,
-    _TransformerModule,
-    _VideoDecoderModule,
-)
 
 
 def test_h3_registration(tmp_path: Path) -> None:
@@ -56,6 +47,11 @@ for name in ("models--MiniMaxAI--MiniMax-H3/snapshots/test/FL2VA", "MiniMax-H3/F
             "task_aliases": {}, "sigma_shift_scales": {"video": 12.0, "audio": 3.0},
         },
     }))
+    (checkpoint.parent / "model_index.json").write_text(json.dumps({
+        "_class_name": "MiniMaxH3ModularPipeline", "_diffusers_version": "0.36.0.dev0",
+    }))
+    (checkpoint.parent / "transformer").mkdir()
+    (checkpoint.parent / "vae").mkdir()
     paths.append(str(checkpoint))
 for path in paths:
     info = get_model_info(path, backend="sglang")
@@ -63,14 +59,15 @@ for path in paths:
     assert info.pipeline_cls is FuriosaMiniMaxH3Pipeline, path
     assert info.pipeline_config_cls is FuriosaMiniMaxH3PipelineConfig, path
     if Path(path).is_dir():
-        pipeline = object.__new__(FuriosaMiniMaxH3Pipeline)
-        pipeline.model_path = path
-        pipeline.server_args = SimpleNamespace(
-            model_variant=None, model_subfolder=None, revision=None
-        )
-        pipeline._model_index = None
-        assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
-        assert pipeline.model_path == path
+        for selected in (path, str(Path(path).parent)):
+            pipeline = object.__new__(FuriosaMiniMaxH3Pipeline)
+            pipeline.model_path = selected
+            pipeline.server_args = SimpleNamespace(
+                model_variant=None, model_subfolder=None, revision=None
+            )
+            pipeline._model_index = None
+            assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
+            assert pipeline.model_path == path
 """
     environment = os.environ | {
         "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3",
@@ -82,94 +79,6 @@ for path in paths:
     assert result.returncode == 0, result.stderr
 
 
-class _Prepared:
-    def __init__(self, output: object) -> None:
-        self.output = output
-
-    def forward(self) -> _Prepared:
-        return self
-
-    def to_host(self) -> object:
-        return self.output
-
-
-class _Component:
-    def __init__(self, output: object) -> None:
-        self.output = output
-        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
-
-    def prepare(self, *args: object, **kwargs: object) -> _Prepared:
-        self.calls.append((args, kwargs))
-        return _Prepared(self.output)
-
-
-def test_component_ownership() -> None:
-    ids = torch.tensor([1, 2], dtype=torch.int64)
-    bits = np.array([[0x3F80, 0xBF80, 0, 0], [0xBF80, 0x3F80, 0, 0]], dtype=np.uint16)
-    text_component = _Component(bits)
-    text = _TextEncoderModule(text_component)
-    encoded = text.encode_ids(ids)
-    assert isinstance(encoded, torch.Tensor) and encoded.dtype == torch.bfloat16
-    assert encoded.tolist() == [[1.0, -1.0, 0.0, 0.0], [-1.0, 1.0, 0.0, 0.0]]
-    assert text_component.calls == [((ids,), {})]
-
-    video_component = _Component(np.zeros((1, 3, 2, 2, 2), dtype=np.float32))
-    video = _VideoDecoderModule(video_component, processor=object())
-    assert video.prepare_decoder_autocast_weights(torch.bfloat16) == 0
-    with pytest.raises(ValueError, match="fp16 or bf16"):
-        video.prepare_decoder_autocast_weights(torch.float32)
-    _ = video.decode_base(ids, frame_num=2, process_image=True)
-    _ = video.decode_base(ids, on_frames=None)
-    assert video_component.calls == [((ids, 2, True), {}), ((ids, None, False), {})]
-    with pytest.raises(NotImplementedError, match="does not stream frames"):
-        video.decode_base(ids, on_frames=lambda _: None)
-    with pytest.raises(NotImplementedError, match="video decoder options"):
-        video.decode_base(ids, unsupported=True)
-
-    audio_component = _Component(np.zeros((1, 2, 4), dtype=np.float32))
-    audio = _AudioDecoderModule(audio_component, sample_rate=32_000)
-    decoded = audio.decode(ids)
-    assert isinstance(decoded, torch.Tensor) and decoded.shape == (1, 2, 4)
-    assert audio.sample_rate == 32_000
-    assert audio_component.calls == [((ids,), {})]
-    with pytest.raises(NotImplementedError, match="audio decoder options"):
-        audio.forward(ids, unsupported=True)
-
-
-def test_transformer_adapter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    observed: dict[str, object] = {}
-
-    def prepare(component: object, *args: object, **kwargs: object) -> _Prepared:
-        observed.update(kwargs)
-        return _Prepared((np.zeros((1,), dtype=np.float32), np.zeros((1,), dtype=np.float32)))
-
-    monkeypatch.setattr(h3_modules, "prepare_transformer", prepare)
-    transformer = _TransformerModule(_Component(None))
-    assert transformer.prepare_adaln_plans([torch.tensor([0.5])]) is None
-    tags = torch.tensor([1], dtype=torch.int64)
-    positions = torch.zeros((1, 1, 3), dtype=torch.float32)
-    output = transformer(
-        x=torch.zeros((1, 1, 96)),
-        audio_x=torch.zeros((1, 1, 32)),
-        img_position_ids=positions,
-        block_token_tags=tags,
-        block_combined_indices=torch.zeros((1,), dtype=torch.int64),
-        local_embedding_layout={"unused": True},
-    )
-    assert isinstance(output, tuple)
-    assert observed["token_tags"] is tags
-    assert observed["img_position_ids"].dtype == torch.float64
-    assert "block_combined_indices" not in observed
-    assert "local_embedding_layout" not in observed
-
-    with pytest.raises(NotImplementedError, match="subblock_sparse_query_block_mask"):
-        transformer(subblock_sparse_query_block_mask=object())
-    with pytest.raises(NotImplementedError, match="adaln_cache_slot"):
-        transformer(adaln_cache_slot=torch.tensor(0))
-
-
 def test_t2va_task_refusal() -> None:
     from furiosa_opt_sglang.minimax_h3.pipeline import _T2VAProfileStage
 
@@ -178,6 +87,7 @@ def test_t2va_task_refusal() -> None:
             task="ref2va",
             num_outputs_per_prompt=1,
             quality="lossless",
+            enable_teacache=False,
             enable_cache_dit=False,
             enable_spectrum=False,
         )
@@ -379,6 +289,7 @@ def test_shape_precedes_encoding(
         task="t2va",
         num_outputs_per_prompt=1,
         quality="lossless",
+        enable_teacache=False,
         enable_cache_dit=False,
         enable_spectrum=False,
         conditions=[],
@@ -393,6 +304,9 @@ def test_shape_precedes_encoding(
     plan.shape.update(width=1344, height=768, frame_count=124, fps=24)
     batch = SimpleNamespace(sampling_params=params)
     assert stage.forward(batch, _server_args()) is batch
+    params.enable_teacache = True
+    with pytest.raises(NotImplementedError, match="SGLang TeaCache"):
+        stage.forward(batch, _server_args())
 
 
 def test_video_postprocessor_config() -> None:

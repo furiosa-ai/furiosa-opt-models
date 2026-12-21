@@ -382,7 +382,7 @@ impl<
             #[unroll]
             for pair in 0..pairs {
                 let wraps = (pair + 1) / pairs;
-                ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+                ready = UnitSweep::<Whole, R, _>(PhantomData, self).forward(
                     device,
                     (
                         (ready, &mut transposed),
@@ -406,7 +406,7 @@ impl<
         let from = first_row(tiles - 1);
         #[unroll]
         for pair in 0..pairs - 1 {
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            ready = UnitSweep::<Whole, R, _>(PhantomData, self).forward(
                 device,
                 (
                     (ready, &mut transposed),
@@ -426,7 +426,7 @@ impl<
         };
         if tail {
             let at = start + rows - TailRows::SIZE;
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            ready = UnitSweep::<Whole, R, _>(PhantomData, self).forward(
                 device,
                 (
                     (ready, &mut transposed),
@@ -441,7 +441,7 @@ impl<
             #[unroll]
             for unit in 0..units {
                 let next = (unit + 1).min(units - 1);
-                ready = UnitSweep::<Tail, _>(core::marker::PhantomData, self).forward(
+                ready = UnitSweep::<Tail, R, _>(PhantomData, self).forward(
                     device,
                     (
                         (ready, &mut transposed),
@@ -456,7 +456,7 @@ impl<
                 );
             }
         } else {
-            ready = UnitSweep::<Whole, _>(core::marker::PhantomData, self).forward(
+            ready = UnitSweep::<Whole, R, _>(PhantomData, self).forward(
                 device,
                 (
                     (ready, &mut transposed),
@@ -490,9 +490,10 @@ struct Sweep<
     live: usize,
 }
 
-struct UnitSweep<'a, U, S>(core::marker::PhantomData<U>, &'a S);
+struct UnitSweep<'a, U, R, S>(PhantomData<(U, R)>, &'a S);
 
 impl<
+    R: AxisName,
     Spans: AxisName,
     Pairs: AxisName,
     V: Visibility<Spans, Chips>,
@@ -503,7 +504,7 @@ impl<
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
 > Op<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
-    for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
+    for UnitSweep<'_, U, R, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
 {
     type Output = Ready<Chips>;
 
@@ -539,9 +540,19 @@ impl<
             values,
             softmax: OnlineSoftmax { max: held, sum },
         };
-        // The trips after the loop read the carried tensors where an even count of trips leaves
-        // them; after an odd count the loop's end copies them back.
-        for step in 0..live - 3 {
+        // An odd trip count copies the loop carry, including the full score tile, back
+        // to its initial buffers. When the query and key envelopes cover the same even
+        // number of spans, fold the last whole trip into the loop. The live count still
+        // determines which spans are read. A half-span finish needs all three tail trips.
+        // With just one head pair the folded loop exhausts SRAM when staging the next tile.
+        let fold = const {
+            !HALF
+                && Pairs::SIZE > 1
+                && Spans::SIZE.is_multiple_of(2)
+                && R::SIZE == Spans::SIZE * Span::SIZE
+        };
+        let end = live - if fold { 2 } else { 3 };
+        for step in 0..end {
             let landed = (
                 U::tokens(device, key, unit, (step + 2).min(Spans::SIZE - 1)),
                 U::tokens(device, value, unit, (step + 2).min(Spans::SIZE - 1)),
@@ -555,20 +566,23 @@ impl<
             return half::Finish::<U, _>(core::marker::PhantomData, self.1)
                 .forward(device, ((trip, rows, transposed), (unit, following), store));
         }
-        let landed = (
-            U::tokens(device, key, unit, live - 1),
-            U::tokens(device, value, unit, live - 1),
-        );
+        if !fold {
+            let landed = (
+                U::tokens(device, key, unit, live - 1),
+                U::tokens(device, value, unit, live - 1),
+            );
+            trip = self.1.forward(
+                &mut *device,
+                (trip, (&rows, (visible, live - 2, &mut *transposed)), landed),
+            );
+        }
         let Trip {
             score,
             scored,
             previous,
             values,
             softmax,
-        } = self.1.forward(
-            &mut *device,
-            (trip, (&rows, (visible, live - 2, &mut *transposed)), landed),
-        );
+        } = trip;
         let following = following(device);
         let top = Raise.forward(device, (&scored, previous, scale));
         let next = Calculate.forward(device, (score, &rows));

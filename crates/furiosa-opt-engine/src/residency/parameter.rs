@@ -111,6 +111,20 @@ impl Parameter {
         }
     }
 
+    /// Issue a fresh, caller-owned device copy. A resident copy, if any, is never aliased.
+    pub(super) fn copy_to(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+    ) -> io::Result<Issued> {
+        let host = self.state().host.clone();
+        match host {
+            Host::Prepared(source) => {
+                super::upload::place(device, &source).map(|buffer| (buffer, None))
+            }
+            Host::Pinned(image) => super::upload::issue(device, &image),
+        }
+    }
+
     pub(super) fn pin(&self) -> io::Result<()> {
         self.pin_with(Source::pin, || {})
     }

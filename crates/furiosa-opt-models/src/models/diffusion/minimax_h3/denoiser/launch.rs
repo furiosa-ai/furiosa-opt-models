@@ -2,9 +2,10 @@
 
 use super::super::request;
 use crate::models::diffusion::minimax_h3::{
+    denoiser::transformer,
     denoiser::{self, BlockState},
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
-    joint, transformer,
+    joint,
 };
 use crate::modules::{attention, diffusion::PackedEmbedding, language::Pooler};
 use crate::ops::{

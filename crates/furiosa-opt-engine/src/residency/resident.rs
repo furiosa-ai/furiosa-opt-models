@@ -38,6 +38,53 @@ struct Holds {
 #[derive(Default)]
 struct Loans(Vec<Arc<Parameter>>);
 
+/// A fresh HBM tree is private until the last transfer has completed.
+pub(crate) struct Pending<T> {
+    transfers: Transfers,
+    tree: Box<T>,
+}
+
+#[derive(Default)]
+struct Transfers(Vec<Arc<Completion>>);
+
+impl<T> Pending<T> {
+    pub(crate) async fn ready(self) -> io::Result<Box<T>> {
+        for transfer in &self.transfers.0 {
+            transfer.ended().await.map_err(io::Error::other)?;
+        }
+        Ok(self.tree)
+    }
+}
+
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        // This also covers a failed traversal or cancellation before ready().
+        for transfer in &self.0 {
+            let _ = transfer.wait();
+        }
+    }
+}
+
+struct CopyTo<'a>(&'a mut Device, &'a mut Transfers);
+
+impl<'t> Leaves<'t, Cells, Hbm> for CopyTo<'_> {
+    type Error = io::Error;
+    fn leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+        &mut self,
+        cell: &'t Cell<D, C, S>,
+        path: Path<'_>,
+    ) -> io::Result<HbmTensor<D, C, S>> {
+        let (buffer, upload) = cell
+            .parameter()
+            .copy_to(self.0)
+            .map_err(|error| io::Error::other(format!("{path}: {error}")))?;
+        if let Some(upload) = upload {
+            self.1.0.push(upload);
+        }
+        HbmTensor::try_from(buffer).map_err(io::Error::other)
+    }
+}
+
 struct Parameters(Vec<(Arc<Parameter>, String)>);
 struct Share;
 struct Pin;
@@ -81,6 +128,17 @@ impl<T: Residency> Resident<T> {
     pub(crate) fn pin(&self) -> io::Result<()> {
         let root = Path::ROOT;
         T::visit(&self.tree, &mut Pin, self.path(&root))
+    }
+
+    /// An exclusive device caller may own the entire copy for a phase of a request.
+    /// Its launches borrow that copy directly, without sharing the residency gate.
+    pub(crate) fn prefetch(&self, device: &mut Device) -> io::Result<Pending<T::In<Hbm>>> {
+        let mut transfers = Transfers::default();
+        let tree = T::map(&self.tree, &mut CopyTo(device, &mut transfers), Path::ROOT)?;
+        Ok(Pending {
+            transfers,
+            tree: Box::new(tree),
+        })
     }
 
     pub(super) fn to_hbm(&self, destination: &Destination<'_>) -> io::Result<()> {
