@@ -300,9 +300,11 @@ jobs:
       - name: Build and verify framework wheels
         run: |
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
+          # The vLLM plugin's RDMA transport, which its wheel requires and no index serves.
+          uv build integrations/furiosa-opt-kvlink --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
 
-          for pkg in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_sglang; do
+          for pkg in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_kvlink furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl
           done
 
