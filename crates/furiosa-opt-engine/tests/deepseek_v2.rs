@@ -7,25 +7,16 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_engine::Checkpoint;
-use furiosa_opt_engine::registry::Implementation;
-use furiosa_opt_models::load::LoadError;
 use furiosa_opt_models::models::Family;
 use furiosa_opt_models::models::decoder::attention::deepseek_v2::Size;
 use serde_json::json;
 
-use common::Published;
+use common::{Published, size};
 
 const DEEPSEEK_V2_LITE: Published = Published::new(
     "deepseek-ai/DeepSeek-V2-Lite",
     "604d5664dddd88a0433dbae533b7fe9472482de0",
 );
-
-/// The size of the implementation the registry chooses under `architecture` for `source`.
-fn load(architecture: &str, source: &Checkpoint) -> Result<&'static str, LoadError> {
-    let (name, implementations) = Implementation::listed(&[architecture])?;
-    Implementation::choose(name, implementations, source).map(Implementation::size)
-}
 
 // # Strict loads of the published checkpoints
 
@@ -35,7 +26,7 @@ fn load(architecture: &str, source: &Checkpoint) -> Result<&'static str, LoadErr
 #[should_panic(expected = "Unsupported")]
 fn deepseek_v2_lite_loads_strictly() {
     let checkpoint = DEEPSEEK_V2_LITE.declared();
-    assert_eq!(load("DeepseekV2ForCausalLM", &checkpoint).unwrap(), "Lite");
+    assert_eq!(size("DeepseekV2ForCausalLM", &checkpoint).unwrap(), "Lite");
 }
 
 // # Configs

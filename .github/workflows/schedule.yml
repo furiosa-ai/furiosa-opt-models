@@ -23,6 +23,7 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
+    secrets: inherit
 
   bench:
     needs: build
@@ -34,6 +35,7 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
+    secrets: inherit
 
   record:
     needs: [test, bench]

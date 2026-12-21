@@ -7,8 +7,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, Decoder, Instance, Keep, Request, Rows};
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Hbm, Load, LoadError, LoadOptions, Tiling};
+use furiosa_opt_engine::decoder::{self, Cache, Instance, Keep, Model, Request, Rows};
+use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::qwen3;
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -278,7 +278,7 @@ fn adapted_rows_match_merged_weights() {
         .map(|(peft, directory)| base(&peft.merged(&checkpoint, directory.path()), &mut device))
         .collect();
     runtime().block_on(async {
-        let cache = Cache::new(&mut device, &model.decoder().limits(Tiling::Adaptive).cache, 4).unwrap();
+        let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, 4).unwrap();
         let mut requests = Vec::new();
         for (index, adapter) in [None, Some(0), Some(1)].into_iter().enumerate() {
             requests.push(request(&mut device, index, adapter).await);
@@ -294,7 +294,7 @@ fn adapted_rows_match_merged_weights() {
                            model: &Instance<Base>,
                            index,
                            adapter: Option<&Adapter>| {
-            let cache = Cache::new(device, &model.decoder().limits(Tiling::Adaptive).cache, 4).unwrap();
+            let cache = Cache::new(device, &Base::limits(Tiling::Adaptive).cache, 4).unwrap();
             let request = request(device, index, adapter.map(|_| 0)).await;
             let slots = [adapter];
             let rows = model
@@ -334,11 +334,18 @@ fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
         Checkpoint::new(snapshot(model, revision, &["config.json"]), None).unwrap()
     };
-    let options = LoadOptions::new().adapters();
-    let small = options.parse(&config("Qwen/Qwen3-0.6B", REVISION)).unwrap();
+    let small = Decoder::new(
+        &config("Qwen/Qwen3-0.6B", REVISION),
+        decoder::Options::new().adapters(),
+    )
+    .unwrap();
     assert_eq!(small.size(), "0.6B");
-    match options.parse(&config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED)) {
+    match Decoder::new(
+        &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
+        decoder::Options::new().adapters(),
+    ) {
         Err(LoadError::Unsupported { name, .. }) => assert_eq!(name, "adapters"),
-        other => panic!("block-scaled Qwen3-8B for adapters: {other:?}"),
+        Err(other) => panic!("block-scaled Qwen3-8B for adapters: {other:?}"),
+        Ok(_) => panic!("block-scaled Qwen3-8B for adapters: expected refusal"),
     }
 }

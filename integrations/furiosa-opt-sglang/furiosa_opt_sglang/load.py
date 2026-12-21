@@ -1,8 +1,8 @@
-"""Translate framework load options into engine load options.
+"""Translate framework load options into engine decoder options.
 
-- `options` is the engine's options of the load of SGLang's checkpoint, which the platform checks
-  at startup and the scheduler loads with, so the engine alone decides which chips, cache dtypes
-  and models load.
+- `options` builds the keyword options for constructing a stateless `engine.Decoder` from SGLang's
+  checkpoint, which the platform checks at startup and the scheduler loads with, so the engine
+  alone decides which chips, cache dtypes and models load.
 - `verify_checkpoint` refuses at startup, from its config alone, a target or draft checkpoint the
   engine does not load as SGLang reads it; `verify_draft` also the operator's quantization of a
   draft.
@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, TypedDict, cast
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -22,46 +22,55 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from transformers import PretrainedConfig
 
-    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.generation.model import Model
     from furiosa_opt_sglang.platform import Standalone
 
 
+class Options(TypedDict, total=False):
+    """Keyword options for constructing a stateless `engine.Decoder`."""
+
+    chips: int
+    kv_cache: str
+    architecture: str
+    batch_invariant: bool
+
+
 def options(
     model_config: ModelConfig, tensor: int, dtype: CacheDtype, *, deterministic: bool
-) -> engine.LoadOptions:
-    """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
+) -> Options:
+    """The engine keyword options for `model_config`'s checkpoint: on `tensor` chips, with the
     cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
     model when SGLang pools the hidden rows of a causal checkpoint."""
     from sglang.srt.configs.model_config import is_generation_model
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
-    import furiosa_opt_engine as engine
-
     hf_config = cast("PretrainedConfig", model_config.hf_config)
-    loads = engine.LoadOptions().chips(tensor)
+    loads: Options = {"chips": tensor}
     if (cache_dtype := CACHE_DTYPES[dtype]) is not None:
-        loads = loads.kv_cache(cache_dtype)
+        loads["kv_cache"] = cache_dtype
     if deterministic:
-        loads = loads.batch_invariant()
+        loads["batch_invariant"] = True
     if not model_config.is_generation and is_generation_model(hf_config.architectures or []):
         # SGLang pools the hidden rows of a causal checkpoint's base model.
         base = MODEL_MAPPING_NAMES.get(hf_config.model_type)
         if base is None:
             raise ValueError(f"{hf_config.architectures} has no base model to embed with")
-        loads = loads.architecture(base)
+        loads["architecture"] = base
     return loads
 
 
-def verify_checkpoint(model_config: ModelConfig, loads: engine.LoadOptions, option: str) -> None:
-    """Refuse under `option` the checkpoint of `model_config` if the engine cannot load it with
-    `loads`, or would load as BF16 what SGLang found quantized. The config alone decides, so a
-    refused checkpoint downloads no weight."""
+def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) -> None:
+    """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
+    decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
+    decides, so a refused checkpoint downloads no weight."""
+    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import configured
 
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
     try:
-        loads.parse(configured(model_config.model_path, model_config.revision, overrides))
+        _ = engine.Decoder(
+            configured(model_config.model_path, model_config.revision, overrides), **loads
+        )
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
     # SGLang's model config leaves the method it resolves for the checkpoint untyped.
@@ -76,8 +85,6 @@ def verify_draft(options: Standalone, tensor: int, *, trust_remote_code: bool) -
     """Refuse a draft the engine does not load on `tensor` chips, or a quantization of it other than
     its checkpoint's own."""
     from sglang.srt.configs.model_config import ModelConfig
-
-    import furiosa_opt_engine as engine
 
     # Without the operator's method, which SGLang would keep over the checkpoint's own.
     draft = ModelConfig(
@@ -95,7 +102,7 @@ def verify_draft(options: Standalone, tensor: int, *, trust_remote_code: bool) -
             f"{method} is not the draft checkpoint's own quantization, {stored}; "
             "the engine quantizes no draft at load, so omit it or pass unquant",
         )
-    verify_checkpoint(draft, engine.LoadOptions().chips(tensor), "speculative_draft_model_path")
+    verify_checkpoint(draft, {"chips": tensor}, "speculative_draft_model_path")
 
 
 def bind(model_config: ModelConfig, first: int) -> Model:
@@ -130,17 +137,10 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     tensor = cast("int", get_parallel().tp_size)
     try:
         loads = options(model_config, tensor, dtype, deterministic=deterministic)
-        loads.parse(checkpoint.mapped())
+        model = engine.Decoder(checkpoint.mapped(), **loads)
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None
-    device = engine.Device(engine.Placement.visible(range(first, first + tensor), PES))
-    # Only the memory saver releases the weights, so only it keeps the backup they resume from.
-    backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
-    try:
-        decoder = Decoder.load(checkpoint, loads, device, model_config.vocab_size, backup=backup)
-    except NotImplementedError as error:
-        raise Refused("model_path", str(error)) from None
-    match decoder.model:
+    match model:
         case engine.Decoder(window=window) if model_config.context_len > window:
             raise Refused("context_length", f"requires context_length at most {window}")
         case engine.Decoder(output=engine.decoder.Output.HIDDEN) if model_config.is_generation:
@@ -150,4 +150,12 @@ def bind(model_config: ModelConfig, first: int) -> Model:
                 "SGLang pools hidden rows, which the calls of a causal model do not return"
             )
         case _:
-            return text(decoder)
+            pass
+    device = engine.Device(engine.Placement.visible(range(first, first + tensor), PES))
+    # Only the memory saver releases the weights, so only it keeps the backup they resume from.
+    backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
+    try:
+        decoder = Decoder.load(model, checkpoint, device, model_config.vocab_size, backup=backup)
+    except NotImplementedError as error:
+        raise Refused("model_path", str(error)) from None
+    return text(decoder)
