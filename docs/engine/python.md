@@ -21,6 +21,7 @@ weights = decoder.load(checkpoint, device)  # (3)!
 3. Loads the weights into the device's HBM and returns caller-owned `Weights`.
 
 `decoder.output` is `Output.TOKENS`: a call returns the greedy token ID of each row it keeps.
+A sequence classifier's `output` is `Output.SCORES` instead, and `decoder.num_labels(weights)` gives the label count of the loaded score head, the leading columns of each score row.
 One call takes at most `decoder.rows` rows, and a request reaches at most `decoder.window` positions.
 Dropping `weights` frees its device memory while keeping `decoder` reusable for later loads.
 

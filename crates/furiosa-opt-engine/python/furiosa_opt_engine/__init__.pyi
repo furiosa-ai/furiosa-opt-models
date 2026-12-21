@@ -137,6 +137,14 @@ class Decoder:
                 checkpoint, or an option value is invalid.
             NotImplementedError: The registry refuses the architecture or a requested option.
         """
+    def num_labels(self, weights: Weights) -> builtins.int | None:
+        r"""
+        Number of score labels of `weights`, loaded by this decoder's `load`, or `None` when it has
+        no sequence score head: the count is the loaded head's, as the config alone does not say it.
+
+        Raises:
+            ValueError: `weights` were loaded for another model.
+        """
     def load(self, checkpoint: Checkpoint, device: Device) -> Weights:
         r"""
         Load this decoder's weights strictly from `checkpoint` into HBM of `device`.
@@ -155,9 +163,10 @@ class Decoder:
         r"""
         The rows `requests` keep, in request order and then position order, as `output` names
         them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-        `[rows, columns]` FP32 scores with the label columns first. They are returned once the
-        device accepted the call; reading them waits for it. A request with an `adapter` runs with
-        that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
+        `[rows, 256]` FP32 score storage, whose first `num_labels` columns are the labels and whose
+        remaining columns are unspecified. They are returned once the device accepted the call;
+        reading them waits for it. A request with an `adapter` runs with that slot of `adapters`, a
+        list of at most `AdapterSpec.SLOTS`.
 
         Raises:
             ValueError: A request breaks a rule of the call, names an empty slot, `weights` were

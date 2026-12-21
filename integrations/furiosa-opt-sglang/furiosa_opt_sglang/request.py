@@ -12,6 +12,7 @@ from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.batch import admit
+from furiosa_opt_sglang.load import is_sequence_classifier
 from furiosa_opt_sglang.platform import Served, Unset
 
 if TYPE_CHECKING:
@@ -95,6 +96,13 @@ def validate_request(
         case EmbeddingReqInput():
             audio = None
             _ = Embedding.parse(obj)
+            if is_sequence_classifier(
+                cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
+            ):
+                if obj.dimensions is not None:
+                    raise ValueError("a score head does not support embedding dimensions")
+                if obj.return_pooled_hidden_states:
+                    raise ValueError("a score head does not return pooled hidden states")
         case _:
             assert_never(obj)
     acoustic = manager.model_config.is_encoder_decoder and hasattr(

@@ -122,7 +122,7 @@ impl Checkpoint {
     /// projection that holds E4M3 codes quantizes its BF16 weight under `granularity`. A config
     /// that declares a quantization is refused: such a checkpoint loads its own weights.
     pub fn quantized(&self, granularity: Granularity) -> Result<Self, LoadError> {
-        if self.declaration().is_some() {
+        if self.declaration()?.is_some() {
             return Err(LoadError::InvalidData {
                 name: "config.json:quantization_config".into(),
                 reason: "the checkpoint is quantized already, so it loads its own weights".into(),
@@ -142,9 +142,21 @@ impl Checkpoint {
     }
 
     /// The quantization the config declares for the stored weights: none when its
-    /// `quantization_config` is absent or null, as Transformers reads it.
-    pub fn declaration(&self) -> Option<&serde_json::Value> {
-        (self.config.get("quantization_config")).filter(|declared| !declared.is_null())
+    /// `quantization_config` is absent or null, as Transformers reads it. A declaration only where
+    /// frameworks also look, which a load would take for BF16, is refused.
+    pub fn declaration(&self) -> Result<Option<&serde_json::Value>, LoadError> {
+        let declared = |key: &str| self.config.pointer(key).filter(|found| !found.is_null());
+        if let Some(declaration) = declared("/quantization_config") {
+            return Ok(Some(declaration));
+        }
+        let misplaced = ["/text_config/quantization_config", "/compression_config"];
+        match misplaced.into_iter().find(|key| declared(key).is_some()) {
+            Some(key) => Err(LoadError::Unsupported {
+                name: format!("config.json:{}", key[1..].replace('/', ".")),
+                reason: "a quantization is read only from the top-level quantization_config".into(),
+            }),
+            None => Ok(None),
+        }
     }
 
     /// `T` loaded strictly from the whole checkpoint into HBM of `device`.
@@ -936,6 +948,35 @@ pub(super) mod tests {
         let declared = Checkpoint::declared(files.path()).unwrap();
         assert!(load::<Body<crate::load::Shapes>>(&declared).is_ok());
         let _ = load::<Body<Values>>(&declared);
+    }
+
+    /// A quantization declared only where the engine does not read it is refused by its key, not
+    /// taken for BF16; null declares none, and a top-level declaration comes first.
+    #[test]
+    fn refuses_a_misplaced_quantization() {
+        use serde_json::json;
+        let files = tempfile::tempdir().unwrap();
+        let awq = json!({"quant_method": "awq"});
+        let text = json!({"text_config": {"quantization_config": awq}});
+        let compression = json!({"text_config": null, "compression_config": awq});
+        for (config, expected) in [
+            (json!({"compression_config": null}), Ok(None)),
+            (
+                json!({"quantization_config": awq, "compression_config": {}}),
+                Ok(Some(&awq)),
+            ),
+            (text, Err("config.json:text_config.quantization_config")),
+            (compression, Err("config.json:compression_config")),
+        ] {
+            let checkpoint = Checkpoint::new(files.path(), Some(config.clone())).unwrap();
+            match (checkpoint.declaration(), expected) {
+                (Ok(found), Ok(expected)) => assert_eq!(found, expected, "{config}"),
+                (Err(LoadError::Unsupported { name, .. }), Err(expected)) => {
+                    assert_eq!(name, expected, "{config}");
+                }
+                (found, _) => panic!("{config}: {found:?}"),
+            }
+        }
     }
 
     /// A config file reads as Python's `json` writes it: a bare `Infinity` is an infinite number,

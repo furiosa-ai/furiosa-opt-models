@@ -1,8 +1,9 @@
 """A decoder the engine loaded onto the chips of vLLM's local ranks, and the rows its calls take.
 
 - `Decoder.load` selects the stateless engine decoder as its causal model, whose calls return each
-  kept row's greedy token, or as its base model, whose calls return the kept rows' hidden values,
-  when vLLM pools the hidden rows of a causal model, then loads its weights onto the device.
+  kept row's greedy token, as its base model, whose calls return the kept rows' hidden values,
+  when vLLM pools the hidden rows of a causal model, or as its sequence classifier, whose calls
+  return the kept rows' label scores, then loads its weights onto the device.
 - Sleep mode drops the weights to free device memory while keeping the stateless decoder, and
   waking or reloading calls `model.load` to bring weights back.
 - Under sleep mode the decoder loads a copy of the checkpoint's tensors in host memory and keeps
@@ -59,11 +60,6 @@ class Decoder:
         located = checkpoint.located(settings, config.load_config.download_dir)
         mapped = located.mapped()
         model = engine.Decoder(mapped, **decoder_options(config))
-        match model.output:
-            case engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN:
-                pass
-            case _:
-                raise NotImplementedError(f"{model.architecture} is no served decoder")
         if settings.max_model_len > model.window:
             raise Refused("max_model_len", f"requires max_model_len at most {model.window}")
         tensor = config.parallel_config.tensor_parallel_size
@@ -77,3 +73,10 @@ class Decoder:
     def rows(self) -> int:
         """Rows one call runs at most."""
         return self.model.rows
+
+    @property
+    def num_labels(self) -> int | None:
+        """The score labels of the loaded weights' sequence score head, or None without one."""
+        if self.weights is None:
+            raise RuntimeError(RELEASED)
+        return self.model.num_labels(self.weights)

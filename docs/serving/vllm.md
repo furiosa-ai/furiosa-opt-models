@@ -1,5 +1,7 @@
 # vLLM options
 
+{# Select the pinned Qwen3 reranker classification row for this command. #}
+{% set score_head = inventory.models | selectattr("doc", "equalto", "qwen3-reranker") | selectattr("task", "equalto", "classification") | first %}
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
 For vLLM-Omni diffusion support, see [Diffusion serving](diffusion.md).
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
@@ -26,7 +28,7 @@ The platform accepts these values:
 | `--max-model-len` | At most the decoder's compiled window, which startup names otherwise |
 | `--kv-cache-dtype` | `auto`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
 | `--tensor-parallel-size` | 1, or a chip count the model is compiled to split over; a refused count names the accepted ones |
-| `--convert classify` | A checkpoint with a score head, or `classifier_from_token` over its vocabulary head |
+| `--convert classify` | A `Qwen3ForSequenceClassification` checkpoint with a score head of 1 to 256 labels; `classifier_from_token` is refused ([Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head)) |
 | `head_dtype` in `--hf-overrides` | `float32`, the pooling default, for a score head |
 | `rope_parameters` and `max_position_embeddings` in `--hf-overrides` | A `rope_type` the engine computes, with `rope_theta`, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
 | Data, prefill context and decode context parallel degrees, `--nnodes` | 1 |
@@ -43,7 +45,19 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - Expert parallelism.
 - KV connectors other than `RNGDOffloadingConnector` (`--kv-transfer-config`), among them vLLM's own `OffloadingConnector`, an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`), and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
 - KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `canonical_layout` in `kv_connector_extra_config`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
-- Quantizing at load: `--quantization` must name a quantized checkpoint's own method; a BF16 checkpoint takes only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor`, without `ignore`, `targets` or an activation override.
+- Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
 Watermarking and requested prompt-token scoring are supported.
+
+## Sequence score head
+
+Serve the pinned Qwen3 score-head checkpoint with the pooling runner and classification conversion:
+
+```bash
+vllm serve {{ score_head.id }} \
+  --revision {{ score_head.revision }} \
+  --runner pooling --convert classify --dtype bfloat16
+```
+
+vLLM uses its native `/classify`, `/score` and `/v1/rerank` APIs. One-label classification and pair scores apply sigmoid by default; pass `PoolingParams(use_activation=False)` to `LLM.encode`, `LLM.classify` or `LLM.score` for the raw checkpoint score.

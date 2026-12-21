@@ -170,6 +170,10 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 pub trait Model: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
+    /// The number of score labels of these weights, or `None` for outputs without a score head.
+    fn num_labels(&self) -> Option<usize> {
+        None
+    }
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
@@ -272,6 +276,10 @@ pub trait Served: Send + Sync {
     /// What a call returns of each kept row.
     fn output(&self) -> Output;
 
+    /// The number of score labels of `weights`, loaded for this decoder, or `None` when it has no
+    /// score head; refuses weights loaded for another model.
+    fn num_labels(&self, weights: &Weights) -> io::Result<Option<usize>>;
+
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
     fn adapters(&self) -> Option<adapters::Loader>;
 
@@ -319,6 +327,10 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
 
     fn output(&self) -> Output {
         D::OUTPUT
+    }
+
+    fn num_labels(&self, weights: &Weights) -> io::Result<Option<usize>> {
+        Ok(weights.of::<D>()?.num_labels())
     }
 
     fn adapters(&self) -> Option<adapters::Loader> {
@@ -461,6 +473,7 @@ impl Decoder {
         load::read_quantized(checkpoint, options.quantization, |checkpoint| {
             let (architecture, implementations) =
                 load::resolve_architecture(checkpoint, options.architecture)?;
+            let precision = load::precision(checkpoint, false)?;
             let (implementation, scope) =
                 Implementation::choose_decoder(architecture, implementations, checkpoint)?;
             let chips = implementation.chips();
@@ -496,7 +509,7 @@ impl Decoder {
                 architecture,
                 implementation,
                 scope,
-                precision: load::precision(checkpoint, false),
+                precision,
                 kv_cache: Dtype::BF16,
                 chips,
                 tiling: options.tiling,
@@ -545,6 +558,13 @@ impl Decoder {
         self.served.adapters()
     }
 
+    /// The number of score labels of `weights`, loaded for this decoder, or `None` when it has no
+    /// sequence score head: the label count is a fact of the loaded head, not of the config alone.
+    /// Refuses weights loaded for another model.
+    pub fn num_labels(&self, weights: &Weights) -> io::Result<Option<usize>> {
+        self.served.num_labels(weights)
+    }
+
     /// Load this decoder's weights strictly from `checkpoint` into HBM of `device`.
     pub fn load(&self, device: &mut Device, checkpoint: &Checkpoint) -> Result<Weights, LoadError> {
         self.served
@@ -573,6 +593,11 @@ pub trait Root {
     type Place: Place;
     type Row: M;
     type Adapting: Adapting<Self::Size>;
+
+    /// The number of score labels, or `None` when this root has no score head.
+    fn num_labels(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
@@ -603,6 +628,10 @@ impl<S: Geometry + Decode + 'static, B, P> Root
     type Place = launch::Scores<S>;
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
+
+    fn num_labels(&self) -> Option<usize> {
+        Some(self.score.num_labels())
+    }
 }
 
 /// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
@@ -805,6 +834,10 @@ where
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
     type Layers = Blocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
+
+    fn num_labels(&self) -> Option<usize> {
+        Root::num_labels(self)
+    }
 
     fn limits(tiling: Tiling) -> Limits {
         limits::<R::Size>(Self::ADAPTERS, tiling)

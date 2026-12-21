@@ -1,7 +1,8 @@
 """A decoder the engine loaded onto a scheduler's chips, and the rows and blocks its calls take.
 
 - `Decoder.load` loads a checkpoint's weights for a stateless `engine.Decoder`, whose calls return
-  each kept row's greedy token for a causal model or hidden values for a base model.
+  each kept row's greedy token for a causal model, hidden values for a base model or label scores
+  for a sequence classifier.
 - A served decoder caches every layer in one paged group of full-history attention, which SGLang's
   token pool pages as one pool.
 - A decoder keeps its stateless `model` and where its checkpoint is (`Location`): SGLang's memory
@@ -70,10 +71,13 @@ class Decoder:
     ) -> Decoder:
         """`checkpoint` loaded for `model` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses a decoder whose calls return scores or whose cache is not one paged full-history
-        group."""
+        Refuses an unsupported output or a cache that is not one paged full-history group."""
         match model:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
+            case engine.Decoder(
+                output=engine.decoder.Output.TOKENS
+                | engine.decoder.Output.HIDDEN
+                | engine.decoder.Output.SCORES
+            ):
                 pass
             case _:
                 raise NotImplementedError(f"{model.architecture} is no served decoder")
@@ -96,6 +100,13 @@ class Decoder:
     def rows(self) -> int:
         """Rows one call runs at most."""
         return self.model.rows
+
+    @property
+    def num_labels(self) -> int | None:
+        """The score labels of the loaded weights' sequence score head, or None without one."""
+        if self.weights is None:
+            raise RuntimeError(RELEASED)
+        return self.model.num_labels(self.weights)
 
     def blocks(self, memory: int, *others: Decoder) -> int:
         """Cache blocks that `memory` bytes a chip hold for this decoder and `others`, which number

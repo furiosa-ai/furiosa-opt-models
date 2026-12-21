@@ -156,7 +156,7 @@ impl Encoder {
             architecture,
             implementation,
             scope,
-            precision: load::precision(checkpoint, true),
+            precision: load::precision(checkpoint, true)?,
             chips,
         })
     }

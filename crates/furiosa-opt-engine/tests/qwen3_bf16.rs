@@ -478,6 +478,7 @@ fn qwen3_model_returns_the_body_rows() {
     let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
     let base = Decoder::new(&checkpoint, options).unwrap();
     let weights = base.load(&mut device, &checkpoint).unwrap();
+    assert_eq!(base.num_labels(&weights).unwrap(), None);
     let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
     let body = Instance::new(causal.model, Tiling::Adaptive);
     runtime().block_on(async {
@@ -613,6 +614,7 @@ macro_rules! scores {
             let mut device = device();
             let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
             let weights = model.load(&mut device, &checkpoint).unwrap();
+            assert_eq!(model.num_labels(&weights).unwrap(), Some(1));
             let score = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = [0; 4];

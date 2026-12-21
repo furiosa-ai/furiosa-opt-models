@@ -801,6 +801,76 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         assert arguments.create_engine_config().model_config.quantization == "compressed-tensors"
 
 
+# The pinned NVFP4 checkpoint declares W4A4; the operator names the W4A16 the engine runs.
+W4A16 = {
+    "quantization_config": {
+        "quant_method": "modelopt",
+        "quant_algo": "W4A16_NVFP4",
+        "ignore": ["lm_head"],
+        "config_groups": {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+                "input_activations": None,
+            }
+        },
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+    }
+}
+
+
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize("named", [None, "modelopt_fp4"], ids=["detected", "native-option"])
+def test_admits_nvfp4(named: str | None, tmp_path: Path) -> None:
+    """The pinned ModelOpt NVFP4 config, named W4A16, loads by default or with vLLM's option."""
+    AutoConfig.from_pretrained(
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
+    ).save_pretrained(tmp_path)
+    arguments = EngineArgs(
+        model=str(tmp_path),
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        skip_tokenizer_init=True,
+        enable_prefix_caching=False,
+        quantization=named,
+        hf_overrides=W4A16,
+    )
+    config = arguments.create_engine_config()
+    assert config.model_config.quantization == "modelopt_fp4"
+    assert config.cache_config.cache_dtype == "bfloat16"
+    assert config.cache_config.enable_prefix_caching is False
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_refuses_mismatch(served: Path) -> None:
+    """vLLM rejects its native ModelOpt method before it can leave a BF16 checkpoint unchanged."""
+    arguments = EngineArgs(
+        model=str(served),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        quantization="modelopt_fp4",
+    )
+    with pytest.raises(ValidationError):
+        _ = arguments.create_engine_config()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_refuses_fp8_cache(tmp_path: Path) -> None:
+    """vLLM's ModelOpt-derived FP8 default is refused for a model compiled with BF16 cache."""
+    AutoConfig.from_pretrained(
+        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+        revision=INVENTORY.revisions["nvidia/Llama-3.1-8B-Instruct-NVFP4"],
+    ).save_pretrained(tmp_path)
+    refusal = refused(
+        EngineArgs(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True, hf_overrides=W4A16
+        )
+    )
+    assert refusal.option == "model"
+    assert "every implementation caches keys and values in BF16" in refusal.requirement
+
+
 @pytest.mark.usefixtures("platform_env")
 def test_refuses_kernels(served: Path) -> None:
     """Startup reports a model refusal when its architecture has no compiled kernels."""

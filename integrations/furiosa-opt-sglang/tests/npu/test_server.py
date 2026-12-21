@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Session
+from integrations.reference import ScoreReference
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -83,6 +84,9 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     rows = {
         "test_greedy_matches": TEXT_ALL,
         "test_embeddings_match_transformers": EMBEDDING_ALL,
+        "test_classifies": CLASSIFICATION,
+        "test_refuses_embedding_options_for_score_head": CLASSIFICATION,
+        "test_reranks_with_score_head": CLASSIFICATION,
     }.get(metafunc.function.__name__)
     if rows is not None:
         selected = Session.of(metafunc.config).select(rows)
@@ -512,7 +516,7 @@ def test_speculative_parity(
     [
         pytest.param(
             DEFAULT,
-            "mistralai/Mistral-7B-v0.1",
+            "mistralai/Mistral-7B-v0.3",
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),
@@ -610,17 +614,6 @@ def test_refuses_scored_requests(
             marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
-        *(
-            pytest.param(
-                row,
-                "ForSequenceClassification is no served decoder",
-                marks=pytest.mark.feature(
-                    "Classification and rewards from a score head", when="unsupported"
-                ),
-                id="score-head",
-            )
-            for row in CLASSIFICATION
-        ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
             "chips: unsupported, every implementation runs on one chip",
@@ -704,7 +697,7 @@ def test_greedy_matches(server: Server, pytestconfig: pytest.Config) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     checkpoint = server.row["id"]
-    revision = server.row.get("revision")
+    revision = INVENTORY.revisions.get(checkpoint)
     assert isinstance(checkpoint, str)
     assert revision is None or isinstance(revision, str)
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
@@ -1046,13 +1039,10 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     assert p_values[True] < 1e-3 <= p_values[False]
 
 
-@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
-    """Each prompt's label scores equal the checkpoint's score head on its last hidden row, up to
-    each BF16 hidden value's weighted relative precision."""
+    """Compare label scores to the BF16 backbone and FP32 checkpoint projection."""
     import torch
-    from transformers import AutoModelForSequenceClassification
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
@@ -1060,25 +1050,89 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    model = (
-        AutoModelForSequenceClassification.from_pretrained(
-            checkpoint, revision=INVENTORY.revisions.get(checkpoint)
-        )
-        .float()
-        .eval()
-    )
-    weight = model.score.weight
+    reference = ScoreReference.load(checkpoint, INVENTORY.revisions.get(checkpoint))
     with torch.inference_mode():
-        rows = torch.stack(
-            [
-                model.base_model(input_ids=torch.tensor([prompt])).last_hidden_state[0, -1]
-                for prompt in prompts
-            ]
-        )
-        expected = rows @ weight.T
-        bound = rows.abs() @ weight.abs().T * 2**-8
-    assert actual.shape == expected.shape
-    assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
+        rows = torch.stack([tokens[-1] for tokens in reference.rows(prompts)])
+    assert actual.shape == (len(prompts), reference.weight.shape[0])
+    reference.check(actual, rows)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "reason"),
+    [
+        (
+            "/v1/embeddings",
+            {"model": "checkpoint", "input": PROMPTS, "dimensions": 128},
+            "a score head does not support embedding dimensions",
+        ),
+        (
+            "/encode",
+            {"text": PROMPTS, "return_pooled_hidden_states": True},
+            "a score head does not return pooled hidden states",
+        ),
+    ],
+    ids=["dimensions", "pooled-hidden"],
+)
+@pytest.mark.feature("Classification and rewards from a score head")
+def test_refuses_embedding_options_for_score_head(
+    server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
+) -> None:
+    """Score heads refuse embedding-only request options with HTTP 400 and their specific reason,
+    and the server goes on scoring."""
+    from urllib.error import HTTPError
+
+    if path == "/v1/embeddings":
+        with server("/model_info") as response:
+            body = body | {"model": json.load(response)["model_path"]}
+    with pytest.raises(HTTPError) as error:
+        server(path, body)
+    assert error.value.code == 400
+    refusal = json.load(error.value)
+    # SGLang's OpenAI routes answer with a flat error object; its native routes nest it.
+    message = refusal["message"] if path.startswith("/v1/") else refusal["error"]["message"]
+    assert reason in message
+    with server("/encode", {"text": PROMPTS}) as response:
+        assert response.status == 200
+        assert len(json.load(response)) == len(PROMPTS)
+
+
+@pytest.mark.feature("Reranking")
+def test_reranks_with_score_head(server: Callable[..., HTTPResponse]) -> None:
+    """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""
+    import torch
+    from transformers import AutoTokenizer
+
+    request = {
+        "query": "What is the capital of France?",
+        "documents": ["Tokyo is the capital of Japan.", "Paris is the capital of France."],
+    }
+    with server("/model_info") as response:
+        checkpoint = json.load(response)["model_path"]
+    revision = INVENTORY.revisions.get(checkpoint)
+    with server("/v1/rerank", request) as response:
+        actual = json.load(response)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
+    reference = ScoreReference.load(checkpoint, revision)
+    encoded = tokenizer(
+        [request["query"]] * len(request["documents"]),
+        request["documents"],
+        padding=True,
+        return_tensors="pt",
+    )
+    sequences = [
+        ids[mask.bool()].tolist()
+        for ids, mask in zip(encoded["input_ids"], encoded["attention_mask"], strict=True)
+    ]
+    with torch.inference_mode():
+        rows = torch.stack([tokens[-1] for tokens in reference.rows(sequences)])
+        expected = reference.scores(rows)[:, 0]
+    scores = torch.empty_like(expected)
+    indices = [result["index"] for result in actual]
+    assert sorted(indices) == list(range(len(request["documents"])))
+    for result in actual:
+        scores[result["index"]] = result["score"]
+    reference.check(scores[:, None], rows)
+    assert actual[0]["index"] == int(expected.argmax())
 
 
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])

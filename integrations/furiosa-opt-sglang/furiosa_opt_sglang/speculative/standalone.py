@@ -78,8 +78,11 @@ class Draft:
                 "speculative_draft_model_path requires a causal model of the target vocabulary"
                 + " and blocks, whose window holds the context",
             )
-        # The draft shares the target's chips, whose memory the target's token pool then sizes.
-        draft_weights = draft_model.load(mapped, target.device)
+        try:
+            # The draft shares the target's chips, whose memory the target's token pool then sizes.
+            draft_weights = draft_model.load(mapped, target.device)
+        except (NotImplementedError, ValueError) as error:
+            raise Refused("speculative_draft_model_path", str(error)) from None
         self.decoder: Decoder = Decoder(
             draft_model,
             draft_weights,
