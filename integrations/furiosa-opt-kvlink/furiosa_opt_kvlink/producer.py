@@ -1,8 +1,10 @@
 """The producer side of disaggregated prefill for RNGD: a vLLM KV connector for a GPU instance that
 prefills a prompt and writes its keys and values into an RNGD consumer's cache.
 
-- Its scheduler side keeps a finished prompt's blocks and returns `kv_transfer_params` that name
-  this instance's side channel, which a proxy passes to the consumer with the same prompt.
+- Its scheduler side keeps the blocks of a finished prompt whose request asked for
+  `do_remote_decode` and returns `kv_transfer_params` that name this instance's side channel,
+  which a proxy passes to the consumer with the same prompt. Any other request frees its blocks
+  as it finishes.
 - Its worker side listens on the side channel. A consumer says where its cache lies and which of
   its blocks a request's positions go to; the worker gathers those positions from vLLM's cache
   into a staging buffer in the consumer's row format, and writes them from GPU memory into the
@@ -24,7 +26,6 @@ long a finished prompt's blocks wait for their consumer, default 60).
 from __future__ import annotations
 
 import os
-import re
 import socket
 import threading
 import time
@@ -43,7 +44,7 @@ from vllm.logger import init_logger
 from vllm.v1.request import RequestStatus
 
 from furiosa_opt_kvlink import codes, cuda, verbs, wire
-from furiosa_opt_kvlink.layout import Copy, Geometry, plan
+from furiosa_opt_kvlink.layout import Geometry, layer_index, plan, routed
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -57,7 +58,7 @@ if TYPE_CHECKING:
 # vLLM writes the records of its own loggers, so a transfer is reported through one.
 logger = init_logger("vllm.furiosa_opt_kvlink.producer")
 
-VERSION = 2
+VERSION = 3
 # Seconds a load waits for its prompt to reach the worker.
 ARRIVAL = 5.0
 # The ID of vLLM's null block, which stands for every block a windowed group released.
@@ -150,8 +151,12 @@ class RNGDProducerConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished_all_groups(
         self, request: Request, block_ids: tuple[list[int], ...]
     ) -> tuple[bool, dict[str, Any] | None]:
+        # Only a prompt a consumer was asked to decode: any other request's blocks would wait a
+        # whole lease for a consumer that never comes.
+        parameters = request.kv_transfer_params
+        asked = bool(parameters and parameters.get("do_remote_decode"))
         done = (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
-        if request.status not in done or not any(block_ids):
+        if not asked or request.status not in done or not any(block_ids):
             return False, None
         tokens = request.num_prompt_tokens
         self._finished.append(Held(request.request_id, [list(ids) for ids in block_ids], tokens))
@@ -212,14 +217,6 @@ class RNGDProducerConnector(KVConnectorBase_V1, SupportsHMA):
     def shutdown(self) -> None:
         if self._server is not None:
             self._server.close()
-
-
-def layer_index(name: str) -> int:
-    """The index of the model layer the cache `name` belongs to."""
-    numbers = re.findall(r"\d+", name)
-    if not numbers:
-        raise ValueError(f"cache layer {name!r} names no layer index")
-    return int(numbers[0])
 
 
 @final
@@ -326,7 +323,9 @@ class Server:
                 base = 0
                 for target in targets:
                     target.base = base
-                    base += target.geometry.layers * target.geometry.stride(target.most(self._staging))
+                    base += target.geometry.layers * target.geometry.stride(
+                        target.most(self._staging)
+                    )
                 link = verbs.Link(self._device, verbs.roce_v2(self._device))
                 stage = Stage(next(iter(self._layers.values())).device, base)
                 dmabuf = cuda.export(stage.device, stage.pointer, stage.size)
@@ -440,17 +439,14 @@ class Server:
                 # The producer's blocks of the group hold `span` positions each.
                 span = int(layers[0].shape[2])
                 sources = [
-                    prompt.blocks[group][first // span : -(-end // span)]
-                    for group in target.groups
+                    prompt.blocks[group][first // span : -(-end // span)] for group in target.groups
                 ]
                 stage.fill(
                     layers, sources, (first % span, count), geometry, target.base, target.scales
                 )
-                copies = [
-                    Copy(copy.source + target.base, copy.target + target.offset, copy.length)
-                    for copy in plan(geometry, blocks, count, target.starts)
-                ]
-                moved += link.write(local, target.region, copies)
+                copies = plan(geometry, blocks, count, target.starts)
+                for region, part in routed(copies, target.regions, target.base):
+                    moved += link.write(local, region, part)
             seconds = time.perf_counter() - started
         except Exception as error:  # noqa: BLE001 - every failure is the consumer's to report
             logger.warning("request %s was not transferred: %s", request, error)
@@ -460,7 +456,11 @@ class Server:
             self._released.add(request)
         logger.info(
             "request %s: wrote positions %d..%d (%.1f MB) in %.0f ms",
-            request, skip, end, moved / 1e6, seconds * 1e3,
+            request,
+            skip,
+            end,
+            moved / 1e6,
+            seconds * 1e3,
         )
         return {"kind": "done", "request": request, "bytes": moved, "seconds": seconds}
 
@@ -473,11 +473,9 @@ class Target:
     layers: list[int]
     """The model layers the group caches, in the group's layer order."""
     starts: list[int]
-    """Where each layer starts in the consumer's region."""
-    region: int
-    """The consumer's key of the memory region that holds the group."""
-    offset: int
-    """Where the group starts in that region."""
+    """Where each layer starts in its region."""
+    regions: list[int]
+    """For each layer, the consumer's key of the memory region that holds it."""
     window: int | None
     """Positions a row reads back to, if not its whole history."""
     element: str = "bf16"
@@ -503,13 +501,20 @@ class Target:
                 block=_integer(message, "block"),
             ),
             layers,
-            [int(start) for start in _list(message, "starts")],
-            _integer(message, "region"),
-            _integer(message, "offset"),
+            cls.places(message, "starts", len(layers)),
+            cls.places(message, "regions", len(layers)),
             None if window is None else int(window),
             cls.rows(message),
             [[float(key), float(value)] for key, value in message.get("scales") or []],
         )
+
+    @staticmethod
+    def places(message: dict[str, Any], key: str, layers: int) -> list[int]:
+        """A group's `key`, one non-negative integer for each of its `layers` layers."""
+        values = _list(message, key)
+        if len(values) != layers or not all(type(value) is int and value >= 0 for value in values):
+            raise ValueError(f"a cache group names one of its {key} for each layer")
+        return values
 
     @staticmethod
     def rows(message: dict[str, Any]) -> str:

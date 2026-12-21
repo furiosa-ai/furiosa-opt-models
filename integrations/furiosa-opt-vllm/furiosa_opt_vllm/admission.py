@@ -79,7 +79,7 @@ CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
 # The KV connector of a disaggregated prefill's consumer, which `--kv-transfer-config` names.
 TRANSFER: Final = "RNGDTransferConnector"
-TRANSFER_MODULE: Final = "furiosa_opt_vllm.transfer"
+TRANSFER_MODULE: Final = "furiosa_opt_vllm.kvlink"
 
 
 @final

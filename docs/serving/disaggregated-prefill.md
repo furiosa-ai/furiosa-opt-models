@@ -3,7 +3,7 @@
 Disaggregated prefill splits a request across an NVIDIA GPU instance of vLLM and an RNGD instance of vLLM, in either direction.
 One instance prefills the prompt; the other decodes from the prompt's keys and values moved directly from device memory to device memory over RDMA, with no host copy on either side.
 
-On the RNGD node, `furiosa-opt-vllm` provides `RNGDTransferConnector` (`furiosa_opt_vllm.transfer`) and installs the transport package `furiosa-opt-kvlink` as a dependency.
+On the RNGD node, `furiosa-opt-vllm` provides `RNGDTransferConnector` (`furiosa_opt_vllm.kvlink`) and installs the transport package `furiosa-opt-kvlink` as a dependency.
 On the GPU node, install the same `furiosa-opt-kvlink` wheel into the GPU vLLM environment; it declares no Python dependencies of its own (its connectors use the vLLM and PyTorch of the environment they run in) and loads `libibverbs.so.1` and `libcuda.so.1` at run time:
 
 ```bash
@@ -44,7 +44,7 @@ Start the RNGD instance as the consumer (`RNGDTransferConnector`):
 vllm serve Qwen/Qwen3-8B --port 8200 \
   --kv-transfer-config '{
     "kv_connector": "RNGDTransferConnector",
-    "kv_connector_module_path": "furiosa_opt_vllm.transfer",
+    "kv_connector_module_path": "furiosa_opt_vllm.kvlink",
     "kv_role": "kv_consumer",
     "kv_load_failure_policy": "recompute"
   }'
@@ -60,7 +60,7 @@ Start the RNGD instance as the producer (`RNGDTransferConnector` with `kv_role` 
 vllm serve Qwen/Qwen3-8B --port 8100 \
   --kv-transfer-config '{
     "kv_connector": "RNGDTransferConnector",
-    "kv_connector_module_path": "furiosa_opt_vllm.transfer",
+    "kv_connector_module_path": "furiosa_opt_vllm.kvlink",
     "kv_role": "kv_producer",
     "kv_connector_extra_config": {
       "host": "<rngd-host>",
@@ -113,7 +113,7 @@ All connector-specific options go in `kv_connector_extra_config` inside `--kv-tr
 
 A client or proxy splits each completion request into two hops:
 
-1. Send the prompt to the prefill instance with `max_tokens` set to `1`, `stream` set to `false`, and `"kv_transfer_params": {"do_remote_decode": true}`.
+1. Send the prompt to the prefill instance with `max_tokens` set to `1`, `stream` set to `false`, and `"kv_transfer_params": {"do_remote_decode": true}`. A producer holds a finished prompt only for a request that asks for `do_remote_decode`; any other request frees its blocks as it finishes and returns no `kv_transfer_params`.
 2. Read `kv_transfer_params` from the prefill response (carrying `do_remote_prefill`, `remote_request_id`, `remote_host`, `remote_port`, `remote_num_tokens`, and `remote_held_from`).
 3. Send the original request with those `kv_transfer_params` to the decode instance.
 
@@ -138,6 +138,8 @@ Every other request goes directly to the decode instance.
 - **Prompt leases and release**: A producer frees a held prompt's blocks once its consumer took them, once its consumer declined them, or after `lease_seconds` (default `60`). On an RNGD producer, starting a fetch renews the lease for another `lease_seconds` while the GPU consumer reads.
 - **Load failure policy**: Set `"kv_load_failure_policy": "recompute"` in `--kv-transfer-config` on consumers. vLLM's default (`"fail"`) fails the request when a transfer fails; `"recompute"` leaves the consumer to prefill the prompt locally instead.
 - **BF16 and FP8 engine caches**: The RNGD engine cache may hold BF16 rows or FP8 E4M3 codes scaled by per-layer `k_scale` and `v_scale` tensors from the checkpoint's safetensors files. The RNGD connector advertises the row format and scales on connection, and the GPU connector converts between BF16 and E4M3 codes during staging.
+- **Memory a peer reaches**: The RNGD instance registers only its cache layers with the NIC, one memory region for each run of layers that lie back to back in device memory, rounded out to whole 4 KiB pages. A connected peer can read and write those regions and nothing between them.
+- **Protocol version**: Both sides of a pair must run the same `furiosa-opt-kvlink` release; a side that speaks another side-channel version is refused at connection.
 - **Background loading**: Both consumers run transfers on a dedicated background thread (`kvlink-loader` on the GPU consumer, `kvlink-receiver` on the RNGD consumer), so running decode streams do not wait while another request loads.
 
 ## Requirements and limits

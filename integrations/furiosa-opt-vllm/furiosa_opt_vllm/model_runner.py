@@ -10,9 +10,9 @@ from furiosa_opt_vllm import embedding, encoder, generation, load, paging, reque
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.encoder import Encoder
 from furiosa_opt_vllm.generation import sequence
+from furiosa_opt_vllm.kvlink import RNGDTransferConnector
 from furiosa_opt_vllm.offload import RNGDOffloadingConnector
 from furiosa_opt_vllm.runner import Runner
-from furiosa_opt_vllm.transfer import RNGDTransferConnector
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig

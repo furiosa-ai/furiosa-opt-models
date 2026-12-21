@@ -1,6 +1,7 @@
 """The transfer connector's worker side: the engine cache as the target of a producer's writes.
 
-- `Receiver` exports the cache's storage from the chip as a dma-buf once, and keeps one session a
+- `Receiver` exports the cache's storage from the chip once, a dma-buf for each run of layers
+  that lie back to back, so that a producer reaches cache bytes only; and keeps one session a
   producer: its side channel and the queue pair the producer writes through.
 - A load names a request's blocks to its producer and waits for the producer's answer on a thread
   of its own, so a step never waits for a transfer; `ended` hands the step the loads that ended
@@ -12,24 +13,25 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import socket
 import threading
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Any, final
 
 from vllm.logger import init_logger
 
 from furiosa_opt_kvlink import npu, verbs, wire
-from furiosa_opt_kvlink.layout import Geometry
+from furiosa_opt_kvlink.layout import Geometry, extents
 
 if TYPE_CHECKING:
     import furiosa_opt_engine as engine
 
 # vLLM writes the records of its own loggers, so a failed load is reported through one.
-logger = init_logger("vllm.furiosa_opt_vllm.transfer")
+logger = init_logger("vllm.furiosa_opt_vllm.kvlink")
 
-VERSION = 2
+VERSION = 3
 MTU = 4096
 
 
@@ -79,9 +81,41 @@ class Group:
     layers: list[int]
     """The model layers the group caches, in the order its storage holds them."""
     starts: list[int]
-    """Where each layer's storage starts in the exported range."""
-    exported: npu.Exported
+    """Where each layer's storage starts in the dma-buf that holds it."""
+    exports: list[npu.Exported]
+    """The group's storage: one dma-buf for each run of layers that lie back to back."""
+    owners: list[int]
+    """For each layer, the index of the dma-buf that holds it."""
     window: int | None
+
+    def describe(self, link: verbs.Link) -> dict[str, Any]:
+        """Where the group lies, as a peer of `link` addresses it: the group's dma-bufs become
+        regions of the link, and each layer names its own."""
+        keys = [link.register(exported.dmabuf, exported.length).remote for exported in self.exports]
+        return {
+            "layers": self.layers,
+            "layer_bytes": self.geometry.layer_bytes,
+            "page": self.geometry.page,
+            "block": self.geometry.block,
+            "starts": self.starts,
+            "regions": [keys[owner] for owner in self.owners],
+        }
+
+
+def storage(cache: engine.decoder.Cache, group: int) -> list[engine.HbmBuffer]:
+    """The storage of each layer of `cache`'s `group`-th group, in the group's layer order.
+
+    `cache.layers` lists every group's layers back to back in the order of the spec's groups.
+    The group's layers are found as the engine's `Cache::layer(group, id)` finds them, after the
+    layers of the groups before it, and only in a cache that lists exactly its groups' layers:
+    another listing would map a group to another's storage without a sign.
+    """
+    groups = cache.spec.groups
+    layers = cache.layers
+    if len(layers) != sum(len(entry.layers) for entry in groups):
+        raise NotImplementedError("the cache lists other layers than its groups name")
+    base = sum(len(prior.layers) for prior in groups[:group])
+    return layers[base : base + len(groups[group].layers)]
 
 
 @final
@@ -102,15 +136,7 @@ class Session:
         try:
             described = [
                 {
-                    "layers": group.layers,
-                    "layer_bytes": group.geometry.layer_bytes,
-                    "page": group.geometry.page,
-                    "block": group.geometry.block,
-                    "starts": group.starts,
-                    "region": self.link.register(
-                        group.exported.dmabuf, group.exported.length
-                    ).remote,
-                    "offset": group.exported.offset,
+                    **group.describe(self.link),
                     "window": group.window,
                     "element": element,
                     "scales": None if scales is None else scales[index],
@@ -194,26 +220,34 @@ class Receiver:
         timeout: float,
     ) -> None:
         spec = cache.spec
-        storage = iter(cache.layers)
         self.groups: list[Group] = []
-        # The cache lists each layer's storage group by group, in the group's layer order.
-        for group in spec.groups:
-            layers = [next(storage) for _ in group.layers]
-            page = spec.pools[group.pool].bytes
-            size = len(layers[0])
-            if any(len(layer) != size for layer in layers) or size != page * cache.blocks:
-                raise NotImplementedError("a transfer fills cache layers of whole pages")
-            start = min(layer.addr for layer in layers)
-            end = max(layer.addr for layer in layers) + size
-            self.groups.append(
-                Group(
-                    Geometry(len(layers), size, page, block),
-                    list(group.layers),
-                    [layer.addr - start for layer in layers],
-                    npu.export(chip, start, end - start),
-                    group.window,
+        # Every dma-buf of the cache, which `shutdown` closes.
+        self._exports: list[npu.Exported] = []
+        try:
+            for index, group in enumerate(spec.groups):
+                layers = storage(cache, index)
+                page = spec.pools[group.pool].bytes
+                size = len(layers[0])
+                if any(len(layer) != size for layer in layers) or size != page * cache.blocks:
+                    raise NotImplementedError("a transfer fills cache layers of whole pages")
+                addresses = [layer.addr for layer in layers]
+                # A region is writable by its peer: none spans what lies between two layers.
+                spans, owners = extents(addresses, size)
+                exports: list[npu.Exported] = []
+                for start, length in spans:
+                    exports.append(npu.export(chip, start, length))
+                    self._exports.append(exports[-1])
+                starts = [
+                    address - spans[owner][0] + exports[owner].offset
+                    for address, owner in zip(addresses, owners, strict=True)
+                ]
+                geometry = Geometry(len(layers), size, page, block)
+                self.groups.append(
+                    Group(geometry, list(group.layers), starts, exports, owners, group.window)
                 )
-            )
+        except BaseException:
+            self._close()
+            raise
         self._device = device or verbs.first()
         self.device = self._device
         self.element = "bf16"
@@ -245,9 +279,15 @@ class Receiver:
         return loaded, failed
 
     def shutdown(self) -> None:
-        """End the loads not yet started and leave every producer."""
+        """End the loads not yet started, leave every producer and give up the cache's dma-bufs:
+        no session starts afterwards. A region a link still holds keeps its memory."""
         self._loads.put(None)
         self._thread.join(timeout=self._timeout)
+        self._close()
+
+    def _close(self) -> None:
+        while self._exports:
+            os.close(self._exports.pop().dmabuf)
 
     def _run(self) -> None:
         while (load := self._loads.get()) is not None:

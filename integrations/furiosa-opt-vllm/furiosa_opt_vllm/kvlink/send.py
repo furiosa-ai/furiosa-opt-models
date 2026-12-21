@@ -21,11 +21,11 @@ from vllm.logger import init_logger
 from furiosa_opt_kvlink import verbs, wire
 
 if TYPE_CHECKING:
-    from furiosa_opt_vllm.transfer.receive import Group, Part
+    from furiosa_opt_vllm.kvlink.receive import Group, Part
 
-logger = init_logger("vllm.furiosa_opt_vllm.transfer")
+logger = init_logger("vllm.furiosa_opt_vllm.kvlink")
 
-VERSION = 2
+VERSION = 3
 # Seconds a fetch waits for its prompt to reach the worker.
 ARRIVAL = 5.0
 
@@ -111,16 +111,14 @@ class Sender:
                 if hello.get("kind") != "pull" or hello.get("version") != VERSION:
                     wire.send(connection, {"kind": "refused", "reason": "another protocol"})
                     return
+                if self._closed:
+                    # The cache's dma-bufs are closed with the instance.
+                    wire.send(connection, {"kind": "refused", "reason": "shutting down"})
+                    return
                 link = verbs.Link(self._device, verbs.roce_v2(self._device))
                 described = [
                     {
-                        "layers": group.layers,
-                        "layer_bytes": group.geometry.layer_bytes,
-                        "page": group.geometry.page,
-                        "block": group.geometry.block,
-                        "starts": group.starts,
-                        "region": link.register(group.exported.dmabuf, group.exported.length).remote,
-                        "offset": group.exported.offset,
+                        **group.describe(link),
                         "element": self._element,
                         "scales": None if self._scales is None else self._scales[index],
                     }

@@ -34,7 +34,7 @@ The platform accepts these values:
 | `VLLM_BATCH_INVARIANT` | `0`, or `1` to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) |
 | `--ec-transfer-config` | An encoder-only instance (`ec_role` `ec_producer`) through `ECExampleConnector`, for a checkpoint whose media encoder the engine loads alone |
 | `--kv-offloading-size` | Native offloading through `RNGDOffloadingConnector` ([Offload the KV cache to host memory](index.md#offload-the-kv-cache-to-host-memory)), at tensor, pipeline and data parallel degrees 1, without sleep mode, for a model without recurrent state or encoder memory and not on an encoder-only instance; `--kv-transfer-config` beside it adds `kv_connector_extra_config` options of vLLM's CPU offloading |
-| `--kv-transfer-config` | `RNGDTransferConnector` of `furiosa_opt_vllm.transfer` ([Disaggregated prefill](disaggregated-prefill.md)) as `kv_consumer`, `kv_producer` or `kv_both`, at tensor, pipeline and data parallel degrees 1, without sleep mode or `--kv-offloading-size`, for a decoder without recurrent state or encoder memory and not on an encoder-only instance |
+| `--kv-transfer-config` | `RNGDTransferConnector` of `furiosa_opt_vllm.kvlink` ([Disaggregated prefill](disaggregated-prefill.md)) as `kv_consumer`, `kv_producer` or `kv_both`, at tensor, pipeline and data parallel degrees 1, without sleep mode or `--kv-offloading-size`, for a decoder without recurrent state or encoder memory and not on an encoder-only instance |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 

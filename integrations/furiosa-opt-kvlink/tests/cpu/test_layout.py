@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from furiosa_opt_kvlink.layout import Copy, Geometry, plan, runs
+from furiosa_opt_kvlink.layout import Copy, Geometry, extents, layer_index, plan, routed, runs
 
 pytestmark = pytest.mark.cpu
 
@@ -44,9 +44,10 @@ def test_plan_puts_each_position_in_its_block(blocks: list[int], positions: int)
         for position in range(positions):
             block, slot = blocks[position // GEOMETRY.block], position % GEOMETRY.block
             start = layer * GEOMETRY.layer_bytes + block * GEOMETRY.page + slot * GEOMETRY.row
-            assert target[start : start + GEOMETRY.row] == bytes(
-                [16 * (layer + 1) + position]
-            ) * GEOMETRY.row
+            assert (
+                target[start : start + GEOMETRY.row]
+                == bytes([16 * (layer + 1) + position]) * GEOMETRY.row
+            )
     # Nothing else was written.
     written = GEOMETRY.layers * positions * GEOMETRY.row
     assert sum(1 for byte in target if byte) == written
@@ -91,3 +92,61 @@ def test_plan_refuses_starts_that_miss_a_layer() -> None:
     geometry = Geometry(layers=3, layer_bytes=8 * 64, page=64, block=16)
     with pytest.raises(ValueError, match="one start"):
         plan(geometry, [0], 16, [0, 512])
+
+
+def test_plan_names_each_copy_its_layer() -> None:
+    copies = plan(GEOMETRY, [2, 3, 6], 12)
+    assert [copy.layer for copy in copies] == [0, 0, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("name", "index"),
+    [
+        ("model.layers.7.self_attn.attn", 7),
+        ("layers.12", 12),
+        # A digit of a model's name is no layer index.
+        ("qwen3.model.layers.5.self_attn.attn", 5),
+        ("language_model.gemma4_31b.layers.0.attn", 0),
+        ("transformer.h[11].attn", 11),
+    ],
+)
+def test_layer_index_reads_the_numeric_component(name: str, index: int) -> None:
+    assert layer_index(name) == index
+
+
+@pytest.mark.parametrize("name", ["qwen3.attn", "model.layers.self_attn", ""])
+def test_layer_index_refuses_names_without_an_index(name: str) -> None:
+    with pytest.raises(ValueError, match="no layer index"):
+        _ = layer_index(name)
+
+
+def test_extents_join_layers_that_lie_back_to_back() -> None:
+    assert extents([0, 64, 128], 64) == ([(0, 192)], [0, 0, 0])
+    # In address order, whatever order the group lists its layers in.
+    assert extents([128, 0, 64], 64) == ([(0, 192)], [0, 0, 0])
+
+
+def test_extents_leave_out_what_lies_between_layers() -> None:
+    spans, owners = extents([4096, 0, 64, 8192, 4160], 64)
+    assert spans == [(0, 128), (4096, 128), (8192, 64)]
+    assert owners == [1, 0, 0, 2, 1]
+    # Every byte of a run is a layer's.
+    assert sum(length for _, length in spans) == 5 * 64
+
+
+@pytest.mark.parametrize(("addresses", "size"), [([0, 32], 64), ([], 64), ([0], 0)])
+def test_extents_refuse_layers_that_overlap_or_are_none(addresses: list[int], size: int) -> None:
+    with pytest.raises(ValueError):
+        _ = extents(addresses, size)
+
+
+def test_routed_moves_each_layer_through_its_region() -> None:
+    geometry = Geometry(layers=3, layer_bytes=8 * 64, page=64, block=16)
+    # Layers 0 and 2 lie in one region, layer 1 in another.
+    copies = plan(geometry, [5, 6, 2], 40, [0, 0, 512])
+    parts = routed(copies, [11, 22, 11], base=1000)
+    assert [region for region, _ in parts] == [11, 22]
+    assert [[copy.layer for copy in part] for _, part in parts] == [[0, 0, 2, 2], [1, 1]]
+    moved = [copy for _, part in parts for copy in part]
+    assert sorted(copy.source for copy in moved) == sorted(copy.source + 1000 for copy in copies)
+    assert sum(copy.length for copy in moved) == sum(copy.length for copy in copies)

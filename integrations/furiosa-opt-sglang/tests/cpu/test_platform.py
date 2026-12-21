@@ -84,10 +84,15 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         pytest.param(
             ["--disaggregation-mode", "prefill"],
             "disaggregation_mode",
-            marks=pytest.mark.feature(
-                "Disaggregated prefill (GPU and RNGD over RDMA)",
-                when="unsupported",
-            ),
+            # SGLang's disaggregation moves the cache through its own transfer backends.
+            marks=[
+                pytest.mark.feature(
+                    "Disaggregated prefill (GPU and RNGD over RDMA)", when="unsupported"
+                ),
+                pytest.mark.feature(
+                    "Other KV connectors (NIXL, Mooncake, MoRIIO, LMCache)", when="unsupported"
+                ),
+            ],
         ),
         (["--load-format", "dummy"], "load_format"),
         (["--enable-unified-cache-external-linker"], "enable_unified_cache_external_linker"),

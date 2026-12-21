@@ -38,10 +38,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
-from furiosa_opt_vllm.transfer.receive import Load, Part, Receiver, Release
-from furiosa_opt_vllm.transfer.send import Held, Sender
+from furiosa_opt_kvlink.layout import layer_index
+from furiosa_opt_vllm.kvlink.receive import Load, Part, Receiver, Release
+from furiosa_opt_vllm.kvlink.send import Held, Sender
 
-logger = init_logger("vllm.furiosa_opt_vllm.transfer")
+logger = init_logger("vllm.furiosa_opt_vllm.kvlink")
 
 if TYPE_CHECKING:
     import torch
@@ -96,14 +97,6 @@ def covered(request: Request, reaches: list[int | None]) -> bool:
     return held <= max(0, request.num_prompt_tokens - min(windows))
 
 
-def layer_index(name: str) -> int:
-    """The index of the model layer the cache `name` belongs to."""
-    numbers = re.findall(r"\d+", name)
-    if not numbers:
-        raise ValueError(f"cache layer {name!r} names no layer index")
-    return int(numbers[0])
-
-
 def window(spec: object) -> int | None:
     """The positions a row of a cache group of `spec` reads back to, if not its whole history."""
     specs = getattr(spec, "kv_cache_specs", None)
@@ -137,9 +130,7 @@ def scales(model: str, groups: list[list[int]]) -> list[list[list[float]]]:
         ) from None
 
 
-def rows(
-    kind: str, model: str, receiver: Receiver
-) -> tuple[str, list[list[list[float]]] | None]:
+def rows(kind: str, model: str, receiver: Receiver) -> tuple[str, list[list[list[float]]] | None]:
     """What a row of a cache of `kind` holds, as a consumer reads it: `bf16` keys and values, or
     `e4m3` codes with each layer's key and value scale, group by group."""
     if "bf" in kind or kind == "auto":
@@ -306,7 +297,10 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
                     start += 1
             parts.append(Part(layers, start * self._block, list(ids[start:last])))
         self._finished.append(Held(request.request_id, prompt, parts))
-        held = max((part.skip for part, (_, reach) in zip(parts, self._groups) if reach), default=0)
+        held = max(
+            (part.skip for part, (_, reach) in zip(parts, self._groups, strict=True) if reach),
+            default=0,
+        )
         return True, {
             "do_remote_prefill": True,
             "do_remote_decode": False,
@@ -362,7 +356,8 @@ class RNGDTransferConnector(KVConnectorBase_V1, SupportsHMA):
 
     @override
     def shutdown(self) -> None:
-        if self._receiver is not None:
-            self._receiver.shutdown()
+        # The sender first: it serves the dma-bufs the receiver closes.
         if self._sender is not None:
             self._sender.close()
+        if self._receiver is not None:
+            self._receiver.shutdown()

@@ -36,7 +36,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import offload, transfer
+from furiosa_opt_vllm import kvlink, offload
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, encoder_options, quantization
 from furiosa_opt_vllm.platform import FuriosaPlatform
@@ -516,7 +516,7 @@ def consumer(role: str = "kv_consumer") -> KVTransferConfig:
     """A transfer config naming the plugin's transfer connector, in `role`."""
     return KVTransferConfig(
         kv_connector="RNGDTransferConnector",
-        kv_connector_module_path=transfer.__name__,
+        kv_connector_module_path=kvlink.__name__,
         kv_role=role,  # pyright: ignore[reportArgumentType]
     )
 
@@ -529,7 +529,7 @@ def test_receives_through_the_rngd_transfer_connector(served: Path) -> None:
     )
     config = arguments.create_engine_config().kv_transfer_config
     assert config is not None
-    assert KVConnectorFactory.get_connector_class(config) is transfer.RNGDTransferConnector
+    assert KVConnectorFactory.get_connector_class(config) is kvlink.RNGDTransferConnector
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -586,7 +586,7 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
             Ignored(kv_transfer_config=connector("RNGDOffloadingConnector", "example.offloading")),
             "kv_transfer_config",
             "serves no KV connector but RNGDOffloadingConnector, which --kv-offloading-size "
-            + "selects, and RNGDTransferConnector of furiosa_opt_vllm.transfer, a disaggregated "
+            + "selects, and RNGDTransferConnector of furiosa_opt_vllm.kvlink, a disaggregated "
             + "prefill's consumer",
         ),
         (

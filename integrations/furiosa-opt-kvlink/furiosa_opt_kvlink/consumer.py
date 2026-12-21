@@ -10,7 +10,7 @@ that decodes a prompt an RNGD instance prefilled.
   never waits for a transfer: the request waits for its load while the others decode, and a
   load that failed gives its blocks back for vLLM to prefill the prompt itself.
 
-The producer side is `furiosa_opt_vllm.transfer.RNGDTransferConnector` with `kv_role` of
+The producer side is `furiosa_opt_vllm.kvlink.RNGDTransferConnector` with `kv_role` of
 `kv_producer`. Select this side with::
 
     --kv-transfer-config '{"kv_connector": "RNGDConsumerConnector",
@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import os
 import queue
-import re
 import socket
 import threading
 import time
@@ -41,11 +40,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     SupportsHMA,
 )
-
 from vllm.logger import init_logger
 
 from furiosa_opt_kvlink import codes, cuda, verbs, wire
-from furiosa_opt_kvlink.layout import Copy, Geometry, plan
+from furiosa_opt_kvlink.layout import Geometry, layer_index, plan, routed
 from furiosa_opt_kvlink.producer import Stage
 
 if TYPE_CHECKING:
@@ -60,7 +58,7 @@ if TYPE_CHECKING:
 # vLLM writes the records of its own loggers, so a load is reported through one.
 logger = init_logger("vllm.furiosa_opt_kvlink.consumer")
 
-VERSION = 2
+VERSION = 3
 MTU = 4096
 # The ID of vLLM's null block, which stands for every block a windowed group released.
 NULL = 0
@@ -105,8 +103,9 @@ class Source:
     geometry: Geometry
     layers: list[int]
     starts: list[int]
-    region: int
-    offset: int
+    """Where each layer starts in its region."""
+    regions: list[int]
+    """For each layer, the producer's key of the memory region that holds it."""
     element: str
     """`bf16`, or `e4m3` for codes under each layer's `scales`."""
     scales: list[list[float]]
@@ -135,18 +134,13 @@ def window(spec: object) -> int | None:
     return None if reach is None else int(reach)
 
 
-def layer_index(name: str) -> int:
-    numbers = re.findall(r"\d+", name)
-    if not numbers:
-        raise ValueError(f"cache layer {name!r} names no layer index")
-    return int(numbers[0])
-
-
 @final
 class Session:
     """One producer: its side channel, the queue pair this side reads through and its staging."""
 
-    def __init__(self, host: str, port: int, device: str, gpu: torch.device, timeout: float) -> None:
+    def __init__(
+        self, host: str, port: int, device: str, gpu: torch.device, timeout: float
+    ) -> None:
         self.link = verbs.Link(device, verbs.roce_v2(device))
         self._gpu = gpu
         self._stage: Stage | None = None
@@ -176,13 +170,15 @@ class Session:
                     ),
                     [int(layer) for layer in group["layers"]],
                     [int(start) for start in group["starts"]],
-                    int(group["region"]),
-                    int(group["offset"]),
+                    [int(region) for region in group["regions"]],
                     str(group.get("element", "bf16")),
                     [[float(k), float(v)] for k, v in group.get("scales") or []],
                 )
                 for group in answer["groups"]  # pyright: ignore[reportGeneralTypeIssues]
             ]
+            for origin in self.sources:
+                if not len(origin.starts) == len(origin.regions) == origin.geometry.layers:
+                    raise ValueError("the producer names no start and region for each layer")
             self.link.connect(verbs.Address(str(answer["gid"]), int(answer["queue"])), MTU)  # pyright: ignore[reportArgumentType]
         except BaseException:
             self.close()
@@ -191,6 +187,11 @@ class Session:
     def stage(self, size: int) -> tuple[Stage, verbs.Region]:
         """A registered staging buffer of at least `size` bytes."""
         if self._stage is None or self._stage.size < size:
+            # The buffer it outgrew goes first, registration then memory: no read is in flight
+            # between two loads, and the NIC would keep the old memory as long as its region.
+            if self._local is not None:
+                self.link.deregister(self._local)
+            self._stage = self._local = None
             stage = Stage(self._gpu, size)
             dmabuf = cuda.export(stage.device, stage.pointer, stage.size)
             try:
@@ -409,42 +410,59 @@ class RNGDConsumerConnector(KVConnectorBase_V1, SupportsHMA):
                 # Not before what vLLM holds itself: a local hit may end inside a block.
                 firsts[layer] = max(first * span, fetch.skip, theirs)
             first = min(firsts.values())
-            plans.append((origin, first, blocks[(first - theirs) // origin.geometry.block :], size, firsts))
+            plans.append(
+                (origin, first, blocks[(first - theirs) // origin.geometry.block :], size, firsts)
+            )
             size += origin.geometry.layers * origin.geometry.stride(end - first)
         stage, local = session.stage(size)
         moved = 0
-        for origin, first, blocks, base, firsts in plans:
-            copies = [
-                Copy(copy.source + base, copy.target + origin.offset, copy.length)
-                for copy in plan(origin.geometry, blocks, end - first, origin.starts)
-            ]
-            moved += session.link.read(local, origin.region, copies, self._timeout)
-        for origin, first, _, base, firsts in plans:
-            count = end - first
-            stride = origin.geometry.stride(count)
-            for index, layer in enumerate(origin.layers):
-                cache = self._layers[layer]
-                _, heads, span, content = cache.shape
-                raw = stage._bytes[base + index * stride :][: count * origin.geometry.row]  # pyright: ignore[reportPrivateUsage]
-                rows = self._rows(raw, origin, index, (count, heads, content // 2))
-                begin = firsts[layer]
-                ids = fetch.blocks[self._owner(layer)][begin // span : -(-end // span)]
-                index = torch.tensor(ids, device=cache.device)
-                # The blocks as they are, so that only the loaded positions change: a block may
-                # hold positions of a local hit before them.
-                held = cache[index].view(len(ids), heads, span, 2, content // 2)
-                # [blocks, heads, block, key | value, head] -> [positions, key | value, heads, head]
-                pages = held.permute(0, 2, 3, 1, 4).reshape(len(ids) * span, 2, heads, content // 2)
-                lead = begin % span
-                pages[lead : lead + end - begin] = rows[begin - first :]
-                pages = pages.view(len(ids), span, 2, heads, content // 2).transpose(1, 3)
-                # [blocks, heads, key | value, block, head] -> [blocks, heads, block, key and value]
-                cache[index] = torch.cat((pages[:, :, 0], pages[:, :, 1]), dim=-1)
+        for origin, first, blocks, base, _ in plans:
+            copies = plan(origin.geometry, blocks, end - first, origin.starts)
+            for region, part in routed(copies, origin.regions, base):
+                moved += session.link.read(local, region, part, self._timeout)
+        try:
+            for origin, first, _, base, firsts in plans:
+                count = end - first
+                stride = origin.geometry.stride(count)
+                for index, layer in enumerate(origin.layers):
+                    cache = self._layers[layer]
+                    _, heads, span, content = cache.shape
+                    raw = stage._bytes[base + index * stride :][: count * origin.geometry.row]  # pyright: ignore[reportPrivateUsage]
+                    rows = self._rows(raw, origin, index, (count, heads, content // 2))
+                    begin = firsts[layer]
+                    ids = fetch.blocks[self._owner(layer)][begin // span : -(-end // span)]
+                    index = torch.tensor(ids, device=cache.device)
+                    # The blocks as they are, so that only the loaded positions change: a block may
+                    # hold positions of a local hit before them.
+                    held = cache[index].view(len(ids), heads, span, 2, content // 2)
+                    # [blocks, heads, block, key | value, head]
+                    # -> [positions, key | value, heads, head]
+                    pages = held.permute(0, 2, 3, 1, 4).reshape(
+                        len(ids) * span, 2, heads, content // 2
+                    )
+                    lead = begin % span
+                    pages[lead : lead + end - begin] = rows[begin - first :]
+                    pages = pages.view(len(ids), span, 2, heads, content // 2).transpose(1, 3)
+                    # [blocks, heads, key | value, block, head]
+                    # -> [blocks, heads, block, key and value]
+                    cache[index] = torch.cat((pages[:, :, 0], pages[:, :, 1]), dim=-1)
+        finally:
+            # The copies above are queued, not done. The next load's read overwrites the staging
+            # buffer without CUDA knowing, and vLLM schedules the request once the load is
+            # reported: both wait until the blocks hold the rows, and the first also when a copy
+            # failed.
+            torch.cuda.synchronize(stage.device)
         seconds = time.perf_counter() - started
         _ = session.ask({"kind": "release", "request": fetch.remote})
         logger.info(
             "request %s: read positions %d..%d (%.1f MB) from %s:%d in %.0f ms",
-            fetch.request, fetch.skip, end, moved / 1e6, fetch.host, fetch.port, seconds * 1e3,
+            fetch.request,
+            fetch.skip,
+            end,
+            moved / 1e6,
+            fetch.host,
+            fetch.port,
+            seconds * 1e3,
         )
 
     def _owner(self, layer: int) -> int:

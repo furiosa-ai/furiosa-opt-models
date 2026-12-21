@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -52,11 +53,64 @@ class Geometry:
 
 @dataclass(frozen=True)
 class Copy:
-    """Bytes to move: from `source` in the staged sequence to `target` in the consumer's group."""
+    """Bytes to move: from `source` in the staged sequence to `target` in the memory region that
+    holds the `layer`-th layer of the consumer's group."""
 
     source: int
     target: int
     length: int
+    layer: int = 0
+
+
+def layer_index(name: str) -> int:
+    """The index of the model layer the cache `name` belongs to: the first component of the dotted
+    name that is a number, as in `model.layers.7.self_attn.attn`. A digit of another component,
+    such as the 3 of `qwen3.layers.7`, is none.
+
+    Raises `ValueError` when no component is a number.
+    """
+    for part in re.split(r"[.\[\]]", name):
+        if part.isascii() and part.isdigit():
+            return int(part)
+    raise ValueError(f"cache layer {name!r} names no layer index")
+
+
+def extents(addresses: list[int], size: int) -> tuple[list[tuple[int, int]], list[int]]:
+    """Where layers of `size` bytes at `addresses` lie, without the bytes between them: each
+    `(start, length)` run of layers that lie back to back, in address order, and for each layer
+    the index of its run. A region a run makes holds cache bytes only, however far apart the
+    layers lie.
+
+    Raises `ValueError` for layers that overlap.
+    """
+    if size <= 0 or not addresses:
+        raise ValueError("a group has layers, of a size")
+    order = sorted(range(len(addresses)), key=addresses.__getitem__)
+    spans: list[tuple[int, int]] = []
+    owners = [0] * len(addresses)
+    for layer in order:
+        address = addresses[layer]
+        if spans:
+            start, length = spans[-1]
+            if address < start + length:
+                raise ValueError("cache layers overlap")
+            if address == start + length:
+                spans[-1] = (start, length + size)
+                owners[layer] = len(spans) - 1
+                continue
+        spans.append((address, size))
+        owners[layer] = len(spans) - 1
+    return spans, owners
+
+
+def routed(copies: list[Copy], regions: list[int], base: int = 0) -> list[tuple[int, list[Copy]]]:
+    """`copies` by the region each one's layer lies in, of `regions`, a group's region layer by
+    layer: one `(region, copies)` for each region, the copies' sources moved `base` bytes on."""
+    found: dict[int, list[Copy]] = {}
+    for copy in copies:
+        moved = Copy(copy.source + base, copy.target, copy.length, copy.layer)
+        found.setdefault(regions[copy.layer], []).append(moved)
+    return list(found.items())
 
 
 def runs(blocks: list[int]) -> list[tuple[int, int, int]]:
@@ -72,7 +126,7 @@ def plan(
 ) -> list[Copy]:
     """The copies that move the first `positions` positions of a staged sequence into `blocks`,
     the consumer's blocks of the sequence in position order, layer by layer. Layer `l` of the
-    consumer starts at `starts[l]`, by default `l * geometry.layer_bytes`.
+    consumer starts at `starts[l]` of its region, by default `l * geometry.layer_bytes`.
 
     Raises `ValueError` for blocks that cannot hold the positions, lie outside the group, or repeat.
     """
@@ -97,6 +151,7 @@ def plan(
                     source=layer * stride + first * geometry.row,
                     target=starts[layer] + block * geometry.page,
                     length=rows * geometry.row,
+                    layer=layer,
                 )
             )
     return copies

@@ -8,7 +8,8 @@ the decode instance to prefill the prompt itself. Every other request goes to th
 
 The direction is which instance is which: a GPU prefills for an RNGD, or an RNGD for a GPU. ::
 
-    python -m furiosa_opt_kvlink.proxy --prefill http://gpu:8100 --decode http://rngd:8200 --port 8000
+    python -m furiosa_opt_kvlink.proxy --prefill http://gpu:8100 --decode http://rngd:8200 \\
+        --port 8000
 """
 
 from __future__ import annotations
@@ -141,7 +142,9 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=600, help="seconds one instance may take")
     arguments = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    server = serve(arguments.prefill, arguments.decode, arguments.host, arguments.port, arguments.timeout)
+    server = serve(
+        arguments.prefill, arguments.decode, arguments.host, arguments.port, arguments.timeout
+    )
     logger.info("prefill at %s, decode at %s", arguments.prefill, arguments.decode)
     server.serve_forever()
 

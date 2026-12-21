@@ -46,9 +46,7 @@ def export(device: int, pointer: int, size: int) -> int:
         C.c_ulonglong,
     ]
     dmabuf = C.c_int(-1)
-    code: int = driver.cuMemGetHandleForAddressRange(
-        C.byref(dmabuf), pointer, size, _DMA_BUF_FD, 0
-    )
+    code: int = driver.cuMemGetHandleForAddressRange(C.byref(dmabuf), pointer, size, _DMA_BUF_FD, 0)
     if code or dmabuf.value < 0:
         raise RuntimeError(f"exporting GPU memory as a dma-buf failed with CUDA error {code}")
     return dmabuf.value

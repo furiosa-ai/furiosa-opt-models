@@ -22,6 +22,6 @@ For setup, options, behavior, and limits, see the [Disaggregated prefill](https:
 - `verbs` — `ctypes` wrapper over `libibverbs` managing reliable-connection queue pairs, dma-buf memory regions, and one-sided RDMA reads and writes over IPv4 RoCE v2.
 - `npu` — exports a range of RNGD chip DRAM (`/dev/rngd/npu<chip>bar4`) as a dma-buf for NIC registration.
 - `cuda` — exports a 2 MiB-aligned range of CUDA GPU memory as a dma-buf via `cuMemGetHandleForAddressRange`.
-- `layout` — describes cache group geometry and plans contiguous RDMA copies between staged rows and paged blocks.
+- `layout` — describes cache group geometry, plans contiguous RDMA copies between staged rows and paged blocks, and groups a cache's layers into the memory regions that hold them.
 - `codes` — encodes and decodes FP8 E4M3 KV cache codes (saturating at 448.0, round-to-nearest-even) under per-layer scales.
 - `wire` — length-prefixed JSON framing over the TCP side channel between producer and consumer.

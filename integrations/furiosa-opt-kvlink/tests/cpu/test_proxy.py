@@ -62,11 +62,21 @@ def bound(prefiller, decoder):
 
 
 def test_a_prompt_prefills_on_one_instance_and_decodes_on_the_other() -> None:
-    held = {"do_remote_prefill": True, "remote_request_id": "r", "remote_host": "h", "remote_port": 1}
+    held = {
+        "do_remote_prefill": True,
+        "remote_request_id": "r",
+        "remote_host": "h",
+        "remote_port": 1,
+    }
     prefiller, prefilled = instance(lambda body: (200, {"kv_transfer_params": held}))
     decoder, decoded = instance(lambda body: (200, {"choices": [{"text": "ok"}]}))
     server = bound(prefiller, decoder)
-    body = {"model": "m", "prompt": "p", "max_tokens": 32, "stream_options": {"include_usage": True}}
+    body = {
+        "model": "m",
+        "prompt": "p",
+        "max_tokens": 32,
+        "stream_options": {"include_usage": True},
+    }
     assert post(server, "/v1/completions", body) == {"choices": [{"text": "ok"}]}
     assert prefilled == [
         {

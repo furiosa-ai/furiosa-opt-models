@@ -172,6 +172,8 @@ def _ibverbs() -> C.CDLL:
     if _library is None:
         library = C.CDLL("libibverbs.so.1", use_errno=True)
         library.ibv_get_device_list.restype = C.POINTER(_P)
+        library.ibv_free_device_list.restype = None
+        library.ibv_free_device_list.argtypes = [C.POINTER(_P)]
         library.ibv_get_device_name.restype = C.c_char_p
         library.ibv_get_device_name.argtypes = [_P]
         for name, result, arguments in (
@@ -247,17 +249,35 @@ class Link:
     """One queue pair on `device`, addressed by its GID at `gid`."""
 
     def __init__(self, device: str, gid: int) -> None:
+        # What `close` releases, from before the first of them exists: a link that fails to open
+        # keeps nothing.
+        self._context = self._domain = self._completions = self._queue = 0
+        # Key of each region -> its `struct ibv_mr`.
+        self._regions: dict[int, int] = {}
+        try:
+            self._open(device, gid)
+        except BaseException:
+            self.close()
+            raise
+
+    def _open(self, device: str, gid: int) -> None:
         ibv = _ibverbs()
         count = C.c_int()
         devices = ibv.ibv_get_device_list(C.byref(count))
-        names = [ibv.ibv_get_device_name(devices[i]).decode() for i in range(count.value)]
-        if device not in names:
-            raise LookupError(f"{device} is not among the RDMA devices {names}")
-        self._context: int = ibv.ibv_open_device(devices[names.index(device)])
-        if not self._context:
-            raise _fail(f"opening {device}")
-        self._domain: int = ibv.ibv_alloc_pd(self._context)
-        self._completions: int = ibv.ibv_create_cq(self._context, 2 * DEPTH, None, None, 0)
+        if not devices:
+            raise _fail("listing the RDMA devices")
+        try:
+            names = [ibv.ibv_get_device_name(devices[i]).decode() for i in range(count.value)]
+            if device not in names:
+                raise LookupError(f"{device} is not among the RDMA devices {names}")
+            self._context = ibv.ibv_open_device(devices[names.index(device)]) or 0
+            if not self._context:
+                raise _fail(f"opening {device}")
+        finally:
+            # An open device outlives the list that named it.
+            ibv.ibv_free_device_list(devices)
+        self._domain = ibv.ibv_alloc_pd(self._context) or 0
+        self._completions = ibv.ibv_create_cq(self._context, 2 * DEPTH, None, None, 0) or 0
         if not self._domain or not self._completions:
             raise _fail(f"allocating on {device}")
         operations = self._context + C.sizeof(_P)
@@ -271,11 +291,9 @@ class Link:
         if ibv.ibv_query_gid(self._context, PORT, gid, raw) or not any(raw):
             raise LookupError(f"{device} has no address at GID index {gid}")
         self._gid = gid
-        attributes = _QpInitAttr(
-            send_cq=self._completions, recv_cq=self._completions, qp_type=_RC
-        )
+        attributes = _QpInitAttr(send_cq=self._completions, recv_cq=self._completions, qp_type=_RC)
         attributes.cap = _QpCap(DEPTH, 1, 1, 1, 0)
-        self._queue: int = ibv.ibv_create_qp(self._domain, C.byref(attributes))
+        self._queue = ibv.ibv_create_qp(self._domain, C.byref(attributes)) or 0
         if not self._queue:
             raise _fail("creating a queue pair")
         # `qp_num` follows six pointers and the handle in `struct ibv_qp`.
@@ -283,7 +301,6 @@ class Link:
         self.address = Address(bytes(raw).hex(), number)
         state = _QpAttr(qp_state=1, pkey_index=0, port_num=PORT, qp_access_flags=ACCESS)
         self._modify(state, 0x1 | 0x10 | 0x20 | 0x8, "initializing the queue pair")
-        self._regions: list[int] = []
 
     def _modify(self, attributes: _QpAttr, mask: int, what: str) -> None:
         code: int = _ibverbs().ibv_modify_qp(self._queue, C.byref(attributes), mask)
@@ -321,9 +338,18 @@ class Link:
         region: int = _ibverbs().ibv_reg_dmabuf_mr(self._domain, 0, length, 0, dmabuf, ACCESS)
         if not region:
             raise _fail(f"registering {length} bytes of device memory")
-        self._regions.append(region)
         fields = _Mr.from_address(region)
+        self._regions[fields.lkey] = region
         return Region(fields.lkey, fields.rkey, length)
+
+    def deregister(self, region: Region) -> None:
+        """Give up `region`, which no copy in flight names: the NIC no longer keeps its memory."""
+        handle = self._regions.pop(region.key, None)
+        if handle is None:
+            raise ValueError("the link holds no such region")
+        code: int = _ibverbs().ibv_dereg_mr(handle)
+        if code:
+            raise OSError(code, f"deregistering a region: {os.strerror(code)}")
 
     def write(self, local: Region, remote: int, copies: Iterable[Copy], timeout: float = 60) -> int:
         """Write each copy's bytes from `local` at its `source` to the peer's region `remote` at
@@ -394,7 +420,7 @@ class Link:
         if self._queue:
             _ = ibv.ibv_destroy_qp(self._queue)
             self._queue = 0
-        for region in self._regions:
+        for region in self._regions.values():
             _ = ibv.ibv_dereg_mr(region)
         self._regions.clear()
         if self._completions:
