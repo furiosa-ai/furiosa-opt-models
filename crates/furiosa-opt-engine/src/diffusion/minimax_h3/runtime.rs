@@ -1,6 +1,6 @@
-//! Framework component calls sharing one H3 pipeline, prompt memo and pinned media staging.
+//! Frontend component calls sharing one H3 pipeline, prompt memo and pinned media staging.
 //!
-//! Tokenization, schedules, solver steps and media packaging belong to the framework. This
+//! Tokenization, schedules, solver steps and media packaging belong to the frontend. This
 //! adapter delegates encoding, denoising and decoding to the core. Component views must retain
 //! an `Arc<Pipeline>` and use this same owner.
 
@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-/// Strictly loaded host weights, before placement on the framework's existing device.
+/// Strictly loaded host weights, before placement on the frontend's existing device.
 pub struct Prepared(weights::Prepared);
 
 impl Prepared {
@@ -65,7 +65,7 @@ impl Prepared {
     }
 }
 
-/// Serialized framework component facade retaining the complete four-chip core.
+/// Serialized frontend component facade retaining the complete four-chip core.
 pub struct Pipeline {
     core: Arc<Core>,
     // Serialize component calls. The DeviceContext lock is never held across core await points.
@@ -95,7 +95,7 @@ impl Pipeline {
         Ok(Arc::clone(&self.state).lock_owned().await)
     }
 
-    /// Check, pack and upload framework operands explicitly, under the same state and core
+    /// Check, pack and upload frontend operands explicitly, under the same state and core
     /// admission leases that remain owned by the consuming device call and its result.
     pub async fn prepare(self: &Arc<Self>, input: Input) -> io::Result<PreparedStep> {
         let mut state = self.state().await?;
@@ -424,7 +424,7 @@ impl Output {
     }
 }
 
-/// Completed FP32 velocities in exactly the framework's selected order and shapes.
+/// Completed FP32 velocities in exactly the frontend's selected order and shapes.
 pub struct HostOutput {
     pub video: Vec<f32>,
     pub video_shape: [usize; 2],

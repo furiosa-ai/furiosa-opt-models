@@ -54,6 +54,7 @@ def release(runner: Runner, tags: Collection[str], copy: engine.Checkpoint | Non
             "enable_sleep_mode",
             "sleeps only with enable_sleep_mode, whose loads keep the weights' copy for level 1",
         )
+    runner.drain()
     served = decoder(runner)
     for tag in reversed(TAGS):
         if tag not in tags or tag in runner.asleep:
@@ -94,6 +95,7 @@ def reload(runner: Runner) -> None:
     keep them serving; a failed load leaves no weights on the device and the decoder its copy."""
     if "weights" in runner.asleep:
         raise RuntimeError("reload_weights requires awake weights; wake them up first")
+    runner.drain()
     served = decoder(runner)
     mapped = served.checkpoint.mapped()
     copy = mapped.read() if runner.vllm_config.model_config.enable_sleep_mode else None

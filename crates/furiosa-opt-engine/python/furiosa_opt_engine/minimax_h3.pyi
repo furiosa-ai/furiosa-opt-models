@@ -74,7 +74,7 @@ class Encoded:
     def wait(self) -> None: ...
     def to_host(self) -> numpy.typing.NDArray[numpy.uint16]:
         r"""
-        Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the framework.
+        Consume into a uint16 NumPy tensor of BF16 bits, preserving every bit for the frontend.
         """
 
 @typing.final
@@ -163,13 +163,13 @@ class TextEncoder(Component):
     def prepare(self, input_ids: typing.Any, **media: typing.Any) -> PreparedText: ...
     def load_to_device(self) -> None:
         r"""
-        Streaming places each layer before its call; the framework has nothing to move here.
+        Streaming places each layer before its call; the frontend has nothing to move here.
         """
 
 @typing.final
 class Transformer(Component):
     r"""
-    Transformer evaluations and optional retained rows, with solver updates in the framework.
+    Transformer evaluations and optional retained rows, with solver updates in the frontend.
     """
     def prepare(
         self,

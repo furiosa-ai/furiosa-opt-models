@@ -19,7 +19,7 @@ No layer reaches back up.
 | Owner | Owns | Leaves to others |
 | --- | --- | --- |
 | Models | Module trees, their weights and how they load, the registry | Launches, requests, serving |
-| Engine | Stateless executables, weight loading, launches, decoder calls and their cache storage, the Python binding | Scheduling, block assignment, sampling |
+| Engine | Stateless executables, weight loading, launches, scheduled decoder call planning and cache storage, accepted work completion, the Python binding | Frontend scheduling policy, block assignment, sampling |
 | Integrations | Framework conversions | Mathematics |
 | Framework | Scheduling, cache blocks, sampling | Models, engine |
 
@@ -59,6 +59,7 @@ Runs the layer 3 structure from the host, one device launch at a time.
 - **`AsyncModule`:** the host counterpart of `Module`, which `Function` and every decoder implement; a call returns once the device accepted its launches.
 - **No implicit tensor transfers:** operands and results stay on the device, and a call uploads only what it plans on the host, so latency and ownership stay attributable.
 - **Decoder calls:** a decoder's call checks its requests on the host, nowhere else, and uploads their compact history: each request's rows, cached positions and blocks. It launches the body once, in the one row envelope the body compiles. The base model derives every layer's attention context from that history once, on the device, so no row count compiles a body of its own and the host builds no per-layer metadata.
+- **Scheduled decoder batches:** a frontend supplies ordered rows and block tables; the common planner splits calls by row and prompt limits and separates cache block conflicts. Each accepted chunk returns a completion retained with its inputs, weights, cache views, and output until device work ends.
 
 ## 5. Runtime memory
 

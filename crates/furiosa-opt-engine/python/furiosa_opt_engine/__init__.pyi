@@ -11,6 +11,8 @@ import numpy
 import numpy.typing
 import typing_extensions
 
+import furiosa_opt_engine.frontend
+
 from . import decoder, encoder, minimax_h3
 
 __all__ = [
@@ -165,6 +167,31 @@ class Decoder:
             NotImplementedError: A request asks for what the model does not serve.
             RuntimeError: The device refuses the call.
         """
+    def forward_scheduled_batch(
+        self,
+        weights: Weights,
+        *,
+        token_sources: collections.abc.Sequence[HbmTensor | decoder.Submission],
+        scheduled_rows: collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledInputRow],
+        sequence_inputs: collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledSequence],
+        keep_all_rows: builtins.bool,
+        cache: decoder.Cache,
+        host_token_ids: collections.abc.Sequence[int] | None = None,
+        vocabulary_size: builtins.int | None = None,
+        token_framing: furiosa_opt_engine.frontend.TokenFraming | None = None,
+        adapters: collections.abc.Sequence[decoder.Adapter | None] | None = None,
+    ) -> list[decoder.ScheduledBatchResult]:
+        r"""
+        Plan one frontend batch, split it by decoder row and prompt-slot limits, and submit all
+        slices in one Python/Rust call. Each `scheduled_row` names a local sequence index, position,
+        chunk-final marker, token-source index and source row. Each `sequence_input` names its cache
+        blocks and adapter slot. Device token sources must already contain nonnegative I32 IDs
+        below the model vocabulary; the engine does not read their values before launch. Optional
+        host token IDs are validated and uploaded in this call;
+        their source index follows `token_sources`. Optional framing is checked before submission.
+        Each result exposes its `submission`, half-open `input_rows` range and indexes of retained
+        output rows in the original frontend batch.
+        """
 
 @typing.final
 class Device:
@@ -312,7 +339,8 @@ class HbmBuffer:
         Raises:
             ValueError: `len(host)` is not this buffer's `len` times the chip count.
             RuntimeError: The transfer, or a call that writes the bytes, failed before this
-                returns; the `Transfer` raises a later failure.
+                returns; both failures are reported if they coincide. The `Transfer` raises a
+                later failure.
         """
 
 @typing.final
@@ -500,7 +528,7 @@ class Placement:
         r"""
         The chips at `positions` of `FURIOSA_VISIBLE_CHIPS`, with `pes` on each: position `i` is
         the `i`-th chip the variable lists, or the `i`-th installed chip while it lists none, as a
-        framework numbers the devices a process sees.
+        frontend numbers the devices a process sees.
 
         Raises:
             ValueError: An entry of the variable is no chip index, or `pes` has a step other

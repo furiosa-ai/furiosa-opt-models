@@ -1,8 +1,8 @@
-# vLLM options
+# vLLM plugin
 
-This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
+The vLLM plugin maps scheduled requests to opt-engine calls. This page lists the options it overrides or checks; other options keep vLLM's behavior.
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
-[Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+[Serving](index.md) shows each serving task, and [Integrating serving frontends](../engine/frontends.md) describes the shared engine contract.
 
 ## Gemma 4 encoder-only producer
 
@@ -46,4 +46,14 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
-Watermarking and requested prompt-token scoring are supported.
+## Engine integration
+
+vLLM assigns block IDs directly, so the plugin passes them to `engine.decoder.Request` unchanged:
+
+```python
+blocks = [2, 5]  # the request's block IDs from vLLM's block table
+# 20 positions cached, in the cache's one group of layers
+request = engine.decoder.Request([blocks], 20, tokens, engine.decoder.Keep.LAST)
+```
+
+The plugin keeps a plain greedy step's selected tokens on the device for the next step. Its [`greedy` rule](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/__init__.py) checks each request's sampling settings; [`generation/sequence.py`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/integrations/furiosa-opt-vllm/furiosa_opt_vllm/generation/sequence.py) maps the full step to engine calls.

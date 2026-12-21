@@ -46,7 +46,7 @@ pub(super) struct Statistics {
 
 impl Statistics {
     /// Sum chip totals in FP64 and divide by the semantic element count before rounding to
-    /// FP32, then BF16. Return exact FP32 representations of the BF16 means for the framework's
+    /// FP32, then BF16. Return exact FP32 representations of the BF16 means for the frontend's
     /// ratio and rescaling.
     pub(super) fn means(self, elements: usize) -> (f32, f32) {
         let mean = |totals: [f32; 4]| {

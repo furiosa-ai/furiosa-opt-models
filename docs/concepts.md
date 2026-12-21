@@ -2,7 +2,7 @@
 
 A checkpoint runs as model functions that were compiled for RNGD when the plugin was built.
 Compilation fixes their shapes ahead of time, so a server accepts only what the compiled functions can run and says so when it starts.
-The framework keeps everything else: it schedules requests, assigns cache blocks and samples tokens.
+The frontend keeps everything else: it schedules requests, assigns cache blocks and samples tokens.
 
 ## Compiled ahead of time
 
@@ -23,11 +23,11 @@ Four limits come from compilation:
 
 A step split into several calls runs them one after another, so its time grows with its rows.
 
-## The framework and the engine
+## The frontend and the engine
 
-The framework decides which requests run in each step; the plugin turns that step into engine calls, and the engine runs them on the device.
+The frontend decides which requests run in each step; the plugin turns that step into engine calls, and the engine runs them on the device.
 A step of greedy requests takes its tokens from the device; the plugins refuse a request that needs token scores or changes the token distribution, since a decoder's calls return no scores yet.
-[Integrating frameworks](engine/frameworks.md) gives each framework's eligibility rules, and [Architecture](design/architecture.md#boundaries) states what each part owns.
+[Integrating serving frontends](engine/frontends.md) describes their shared engine contract; the [vLLM](serving/vllm.md#engine-integration) and [SGLang](serving/sglang.md#engine-integration) pages give their own rules. [Architecture](design/architecture.md#boundaries) states what each part owns.
 
 ## Calls are asynchronous
 

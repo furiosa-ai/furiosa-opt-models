@@ -510,6 +510,7 @@ dependencies = [
  "safetensors",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
  "tracing",
  "tracing-chrometrace",

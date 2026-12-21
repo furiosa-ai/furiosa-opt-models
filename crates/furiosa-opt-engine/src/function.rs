@@ -1,7 +1,8 @@
 //! Run modules of loaded trees on the device: a `Function` binds a borrowed tree to the compiled
 //! entry that runs it, and its `forward` launches that entry.
 //!
-//! - The entry: `forward`, which runs any module on one chip.
+//! - The entries: `forward` and `forward_four`, which run a module on the compiled
+//!   one-, two-, or four-chip placement.
 //! - A call returns once the runtime accepted its launch. A refusal at submission is the call's
 //!   error; a failure after that surfaces where a result is read, which waits for the launch.
 //! - Nothing loads an entry before a call, and loading a tree binds none; a binary that loads

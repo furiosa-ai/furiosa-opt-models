@@ -11,7 +11,7 @@ from sglang.srt.entrypoints.openai.protocol import RerankContent
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-from furiosa_opt_sglang.batch import admit
+import furiosa_opt_engine as engine
 from furiosa_opt_sglang.platform import Served, Unset
 
 if TYPE_CHECKING:
@@ -109,7 +109,7 @@ def validate_request(
     # SGLang admits any token ID, and the engine's own refusal would stop the scheduler while it
     # runs a step; audio requests carry SGLang's placeholder IDs instead.
     if input_ids and not audio:
-        admit(input_ids, manager.model_config.vocab_size)
+        engine.decoder.admit_token_ids(input_ids, manager.model_config.vocab_size)
 
 
 def render(

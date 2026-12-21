@@ -8,7 +8,7 @@ hide: [navigation, toc]
 
 # Serve models on FuriosaAI RNGD
 
-One model stack on the RNGD accelerator, for any serving framework.
+One model stack on the RNGD accelerator, for any serving frontend.
 vLLM and SGLang serve it today through their own Python and HTTP APIs, and FuriosaAI's own engine, Furiosa LLM, is next.
 
 [Get started](getting-started/installation.md){ .md-button .md-button--primary }
@@ -60,7 +60,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
     ---
 
-    Load a checkpoint and run it from Python without a serving framework.
+    Load a checkpoint and run it from Python without a serving frontend.
 
     [Using the engine :octicons-arrow-right-24:](engine/python.md)
 
@@ -78,9 +78,9 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
 <div class="features" markdown>
 
-- **Framework agnostic.** The models and the engine know no serving framework; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling.
+- **Frontend agnostic.** The models and the engine know no serving frontend; a thin plugin adapts each one, which keeps its own APIs, scheduling and sampling.
 - **Checkpoints, not conversions.** A Hugging Face checkpoint loads as it is when a compiled model fits its architecture; [Models](models/index.md) lists the ones that do.
-- **One engine underneath.** The same compiled functions are callable from Python without a framework.
+- **One engine underneath.** The same compiled functions are callable from Python without a frontend.
 - **Measured continuously.** CI measures kernels, forward passes and serving on RNGD every night and on request for a pull request ([Models](models/index.md#how-availability-is-kept)).
 
 </div>

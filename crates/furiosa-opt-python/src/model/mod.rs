@@ -4,18 +4,21 @@
 //! keyword options without a device (refused choices raise before any weight is read), then calls
 //! `load(checkpoint, device)` to load `Weights` into HBM and borrows those weights on each call.
 
-use super::decoder::{self, Adapter, AdapterSpec, Cache, CacheSpec, Output, Request};
+use super::decoder::{
+    self, Adapter, AdapterSpec, Cache, CacheSpec, Output, Request, ScheduledInputRowTuple,
+    ScheduledSequenceTuple, TokenFramingTuple,
+};
 use super::encoder::{Audio, Image};
 use super::tensor::{Device, Element, HbmTensor};
 use super::{Context, Error, Shared};
 use furiosa_opt_engine as engine;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyRange, PyRangeMethods};
+use pyo3::types::{PyAny, PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 pub(super) mod minimax_h3;
 
@@ -68,7 +71,7 @@ impl Checkpoint {
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(crate) struct Weights {
-    pub(crate) inner: engine::Weights,
+    pub(crate) inner: Arc<engine::Weights>,
     pub(crate) context: Shared,
 }
 
@@ -224,7 +227,7 @@ impl Decoder {
             self.inner.load(&mut context.device, &checkpoint.0)
         })?;
         Ok(Weights {
-            inner,
+            inner: Arc::new(inner),
             context: device.0.clone(),
         })
     }
@@ -252,13 +255,75 @@ impl Decoder {
             imports = ("collections.abc",)
         ))]
         adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
-    ) -> Result<HbmTensor, Error> {
+    ) -> Result<Py<HbmTensor>, Error> {
         decoder::forward(
             py,
             &self.inner,
             weights,
             cache,
             requests,
+            adapters.unwrap_or_default(),
+        )
+    }
+    /// Plan one frontend batch, split it by decoder row and prompt-slot limits, and submit all
+    /// slices in one Python/Rust call. Each `scheduled_row` names a local sequence index, position,
+    /// chunk-final marker, token-source index and source row. Each `sequence_input` names its cache
+    /// blocks and adapter slot. Device token sources must already contain nonnegative I32 IDs
+    /// below the model vocabulary; the engine does not read their values before launch. Optional
+    /// host token IDs are validated and uploaded in this call;
+    /// their source index follows `token_sources`. Optional framing is checked before submission.
+    /// Each result exposes its `submission`, half-open `input_rows` range and indexes of retained
+    /// output rows in the original frontend batch.
+    #[pyo3(signature = (weights, *, token_sources, scheduled_rows, sequence_inputs, keep_all_rows, cache, host_token_ids=None, vocabulary_size=None, token_framing=None, adapters=None))]
+    #[gen_stub(override_return_type(type_repr = "list[decoder.ScheduledBatchResult]"))]
+    fn forward_scheduled_batch(
+        &self,
+        py: Python<'_>,
+        weights: &Weights,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[HbmTensor | decoder.Submission]",
+            imports = ("collections.abc",)
+        ))]
+        token_sources: Vec<Py<PyAny>>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledInputRow]",
+            imports = ("collections.abc", "furiosa_opt_engine.frontend")
+        ))]
+        scheduled_rows: Vec<ScheduledInputRowTuple>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[furiosa_opt_engine.frontend.ScheduledSequence]",
+            imports = ("collections.abc", "furiosa_opt_engine.frontend")
+        ))]
+        sequence_inputs: Vec<ScheduledSequenceTuple>,
+        keep_all_rows: bool,
+        cache: &decoder::Cache,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int] | None", imports = ("collections.abc",)))]
+        host_token_ids: Option<Vec<i64>>,
+        vocabulary_size: Option<usize>,
+        #[gen_stub(override_type(
+            type_repr = "furiosa_opt_engine.frontend.TokenFraming | None",
+            imports = ("furiosa_opt_engine.frontend",)
+        ))]
+        token_framing: Option<TokenFramingTuple>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[decoder.Adapter | None] | None",
+            imports = ("collections.abc",)
+        ))]
+        adapters: Option<Vec<Option<PyRef<'_, decoder::Adapter>>>>,
+    ) -> Result<Vec<Py<decoder::ScheduledBatchResult>>, Error> {
+        decoder::forward_scheduled_batch(
+            py,
+            &self.inner,
+            weights,
+            &weights.context,
+            cache,
+            token_sources,
+            scheduled_rows,
+            sequence_inputs,
+            keep_all_rows,
+            host_token_ids,
+            vocabulary_size,
+            token_framing,
             adapters.unwrap_or_default(),
         )
     }
@@ -334,7 +399,7 @@ impl Encoder {
             self.inner.load(&mut context.device, &checkpoint.0)
         })?;
         Ok(Weights {
-            inner,
+            inner: Arc::new(inner),
             context: device.0.clone(),
         })
     }
@@ -408,6 +473,7 @@ impl Encoder {
                 shape: rows.shape,
                 dtype: rows.dtype,
                 context: context.clone(),
+                completion: None,
             })
             .collect()
     }

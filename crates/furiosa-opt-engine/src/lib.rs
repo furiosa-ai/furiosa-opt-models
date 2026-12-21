@@ -18,7 +18,7 @@
 //! - An [`Encoder`] turns images, video frames and audio into rows of its language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
 //!   `furiosa_opt_engine` wheel.
-//! - Scheduling, cache block assignment and sampling stay in the framework.
+//! - Frontends assign cache blocks and sampling policy; the shared decoder plans scheduled rows.
 
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]
@@ -40,4 +40,17 @@ pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_models::tensor::memory::Hbm;
 pub use load::Quantization;
+pub use residency::Completion;
 pub use weights::Weights;
+
+/// A result and the completion of its accepted device work.
+pub struct Submission<T> {
+    pub output: T,
+    pub completion: Completion,
+}
+
+impl<T> Submission<T> {
+    pub fn new(output: T, completion: Completion) -> Self {
+        Self { output, completion }
+    }
+}

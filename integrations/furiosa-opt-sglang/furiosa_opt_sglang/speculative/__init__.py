@@ -19,7 +19,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
-from furiosa_opt_sglang.batch import Batch
+from furiosa_opt_sglang.batch import SequenceInputRows
 from furiosa_opt_sglang.generation import Sampled, integers, sequence
 
 if TYPE_CHECKING:
@@ -156,13 +156,33 @@ class Worker(BaseSpecWorker):
                 # A verification reads its tokens back to the host; no row keeps a device-selected
                 # one.
                 runner.selected.clear()
-                for rows, output in sequence.forward(
-                    runner, batch, Batch(chains, tuple(cached)), every=True, feed={}
-                ):
-                    for (request, offset), token in zip(
-                        rows, output.to_host().numpy()[: len(rows)], strict=True
-                    ):
-                        predicted[request][offset] = int(token)
+                outputs = list(
+                    sequence.forward(
+                        runner,
+                        batch,
+                        SequenceInputRows.from_rows(chains, cached),
+                        keep_all_rows=True,
+                        feed={},
+                    )
+                )
+                import furiosa_opt_engine as engine
+
+                submissions: list[engine.decoder.Submission] = []
+                source_indexes: dict[int, int] = {}
+                selected_rows: list[tuple[int, int]] = []
+                positions: list[tuple[int, int]] = []
+                for rows, output in outputs:
+                    key = id(output)
+                    if key not in source_indexes:
+                        source_indexes[key] = len(submissions)
+                        submissions.append(output)
+                    source = source_indexes[key]
+                    for row, position in enumerate(rows):
+                        selected_rows.append((source, row))
+                        positions.append(position)
+                tokens = engine.decoder.read_tokens(submissions, selected_rows)
+                for (request, offset), token in zip(positions, tokens, strict=True):
+                    predicted[request][offset] = token
 
                 def commit(
                     chain: tuple[int, ...], targets: Sequence[int | None]

@@ -2,9 +2,12 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import collections.abc
 import enum
 import typing
 
+import numpy
+import numpy.typing
 import typing_extensions
 
 import furiosa_opt_engine as engine
@@ -20,6 +23,13 @@ __all__ = [
     "Output",
     "Pool",
     "Request",
+    "ScheduledBatchResult",
+    "Submission",
+    "admit_token_ids",
+    "prune_submissions",
+    "read_outputs",
+    "read_tokens",
+    "wait_submissions",
 ]
 
 @typing.final
@@ -226,6 +236,47 @@ class Output(enum.Enum):
     Its scores.
     """
 
+def _validate_framing(
+    token_count: builtins.int,
+    lengths: typing.Sequence[builtins.int],
+    totals: typing.Sequence[builtins.int],
+) -> None:
+    r"""
+    Validate framing before Python page-table mapping or an empty-batch return.
+    """
+
+def admit_token_ids(ids: typing.Sequence[builtins.int], vocabulary: builtins.int | None) -> None:
+    r"""
+    Validate request token IDs against their selected checkpoint vocabulary.
+    """
+
+def prune_submissions(
+    submissions: collections.abc.Sequence[Submission],
+) -> builtins.list[Submission]:
+    r"""
+    Poll accepted decoder work as one Python/Rust call and return unfinished submissions.
+    """
+
+def read_outputs(
+    submissions: collections.abc.Sequence[Submission],
+) -> list[numpy.typing.NDArray[numpy.generic]]:
+    r"""
+    Read several decoder outputs as host NumPy arrays in one Python/Rust call.
+    """
+
+def read_tokens(
+    submissions: typing.Sequence[Submission],
+    rows: typing.Sequence[tuple[builtins.int, builtins.int]],
+) -> builtins.list[builtins.int]:
+    r"""
+    Read selected I32 decoder tokens from submissions in one Python/Rust call.
+    """
+
+def wait_submissions(submissions: collections.abc.Sequence[Submission]) -> None:
+    r"""
+    Wait for accepted decoder work as one Python/Rust call.
+    """
+
 @typing.final
 class Request:
     r"""
@@ -294,4 +345,41 @@ class Request:
         Raises:
             ValueError: `tokens` are not one-dimensional I32 IDs, or `keep` is a range with a step
                 other than 1 or a negative bound.
+        """
+
+@typing.final
+class ScheduledBatchResult:
+    r"""
+    One decoder submission and the scheduled input rows it covers and returns.
+    """
+    @property
+    def submission(self) -> Submission:
+        r"""
+        The accepted device work for this chunk.
+        """
+    @property
+    def input_rows(self) -> range:
+        r"""
+        The half-open range of scheduled input rows submitted in this chunk.
+        """
+    @property
+    def kept_rows(self) -> builtins.list[builtins.int]:
+        r"""
+        Indexes of retained output rows in the original scheduled batch.
+        """
+
+@typing.final
+class Submission:
+    r"""
+    Accepted device work and the tensor it writes; callers observe completion in batches.
+    """
+    @property
+    def shape(self) -> builtins.list[builtins.int]:
+        r"""
+        Output dimensions without waiting for the device call.
+        """
+    @property
+    def output(self) -> engine.HbmTensor:
+        r"""
+        The output tensor written by this call.
         """

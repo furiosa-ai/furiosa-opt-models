@@ -7,9 +7,9 @@
 //! placement retains its own source until its copy ends. Failed or unwinding preparation
 //! leaves the parameter retryable.
 
-use super::Completion;
 use super::gate::Gate;
 use super::source::{Image, Source};
+use super::{Completion, CompletionError};
 use furiosa_opt_std::prelude::{HbmBuffer, HbmTensor, M, MaterializableScalar, Placement};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::{any::Any, io};
@@ -71,7 +71,7 @@ pub(super) enum Closing {
 pub(super) struct Drained {
     _copy: Arc<HbmBuffer>,
     pub(super) work: Vec<Arc<Completion>>,
-    pub(super) failure: Option<String>,
+    pub(super) failure: Option<CompletionError>,
     _owner: Owner,
 }
 
@@ -720,6 +720,7 @@ mod tests {
                 .failure
                 .as_ref()
                 .unwrap()
+                .to_string()
                 .contains("accepted reader failed")
         );
         drop(drained);

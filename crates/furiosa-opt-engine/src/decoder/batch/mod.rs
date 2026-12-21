@@ -2,7 +2,7 @@
 //! staged on the device.
 //!
 //! - `Batch::new` is the only place a request is validated. It reads no token ID: the IDs stay on
-//!   the device, and the framework keeps each one in the vocabulary.
+//!   the device, and the frontend keeps each one in the vocabulary.
 //! - The call's rows are the appended rows of its one-row requests, then of the others, each in
 //!   request order; its compact history names each request's rows, its cached positions and the
 //!   blocks they use. A call returns its kept rows in request order.
@@ -114,9 +114,14 @@ impl<'a, A> Batch<'a, A> {
             .map(|group| match group {
                 Group {
                     pool,
-                    kind: Kind::Paged,
+                    kind: Kind::Paged { .. },
                     ..
-                } => Ok(limits.cache.pools[*pool].block),
+                } => limits
+                    .cache
+                    .pools
+                    .get(*pool)
+                    .map(|pool| pool.block)
+                    .ok_or_else(|| invalid("cache group names no pool")),
                 _ => Err(unsupported("a call plans paged cache groups")),
             })
             .collect::<io::Result<_>>()?;
@@ -292,8 +297,7 @@ mod tests {
                 groups: vec![Group {
                     pool: 0,
                     layers: 0..1,
-                    kind: Kind::Paged,
-                    window: None,
+                    kind: Kind::Paged { window: None },
                 }],
             },
             adapters: 0,
@@ -365,7 +369,7 @@ mod tests {
     }
 
     /// A request's blocks past those its positions use are not checked: a block ID outside the
-    /// cache there, as a framework pads its block table, is accepted.
+    /// cache there, as a frontend pads its block table, is accepted.
     #[test]
     fn accepts_any_block_past_the_used_ones() -> io::Result<()> {
         let device = device()?;
@@ -385,8 +389,7 @@ mod tests {
         limits.cache.groups.push(Group {
             pool: 0,
             layers: 1..2,
-            kind: Kind::Paged,
-            window: Some(8),
+            kind: Kind::Paged { window: Some(8) },
         });
         let cache = Cache::new(&device, &limits.cache, 8)?;
         let mut request = request(&device, &[7, 5], 3, 2)?;
@@ -455,7 +458,7 @@ mod tests {
             cache: CacheSpec {
                 pools: vec![Pool {
                     block: 1 << 20,
-                    bytes: 64,
+                    bytes: 1 << 22,
                 }],
                 ..limits.cache.clone()
             },
@@ -557,7 +560,8 @@ mod tests {
     }
 
     /// A request that needs what the call does not serve is refused as unsupported, with the
-    /// feature's own message, and so is a cache without paged groups or with another kind of group.
+    /// feature's own message, and so is a cache with another kind of group. Empty cache geometry
+    /// is refused before allocation.
     #[test]
     fn refuses_unserved_requests() -> io::Result<()> {
         let device = device()?;
@@ -616,7 +620,6 @@ mod tests {
                 &|groups: &mut Vec<Group>| groups[0].kind = Kind::Cross { length: 4 },
                 "an encoder",
             ),
-            (&|groups: &mut Vec<Group>| groups.clear(), "no group"),
         ] {
             let error = planned(edit)?;
             let refusal = (error.kind(), error.to_string());
@@ -626,6 +629,13 @@ mod tests {
             );
             assert_eq!(refusal, expected, "{case}");
         }
+        let empty = CacheSpec {
+            groups: Vec::new(),
+            ..limits.cache.clone()
+        };
+        let error = Cache::new(&device, &empty, 8).err().expect("no group");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "cache must contain at least one group");
         Ok(())
     }
 

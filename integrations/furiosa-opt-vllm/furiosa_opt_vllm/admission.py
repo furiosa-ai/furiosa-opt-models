@@ -23,8 +23,9 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypedDict, assert_never, final
 
 import torch
-from typing_extensions import override
 from vllm import envs
+
+from furiosa_opt_engine.frontend import OptionRefused
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -80,18 +81,8 @@ CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
 
 
 @final
-class Refused(ValueError):
-    """A server option the plugin cannot honor, and the requirement it violates."""
-
-    # A plain exception: context managers and pickling set and read exception attributes.
-    def __init__(self, option: str, requirement: str) -> None:
-        super().__init__(option, requirement)
-        self.option = option
-        self.requirement = requirement
-
-    @override
-    def __str__(self) -> str:
-        return f"furiosa-opt-vllm {self.requirement}"
+class Refused(OptionRefused):
+    frontend = "furiosa-opt-vllm"
 
 
 @dataclass(frozen=True, slots=True)

@@ -19,6 +19,7 @@
 mod adapters;
 mod batch;
 mod cache;
+pub mod frontend;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
@@ -27,7 +28,7 @@ pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 use crate::load::{self, Quantization};
 use crate::registry::Implementation;
 use crate::weights::Weights;
-use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
+use crate::{AsyncModule, Checkpoint, Completion, Load, LoadError, Submission, forward};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::Class;
@@ -174,7 +175,7 @@ pub trait Model: Send + Sync {
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
     /// What a call returns: the kept rows' token IDs, hidden values or scores.
-    type Output: TryInto<HbmTensor, Error = io::Error>;
+    type Output: TryInto<HbmTensor, Error = io::Error> + Send;
     /// The views a call borrows of a cache's layers.
     type Layers: Send + 'static;
     /// An adapter a call may run its requests with: a LoRA checkpoint loaded as the decoder's
@@ -204,7 +205,28 @@ pub trait Model: Send + Sync {
         layers: &mut Self::Layers,
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send;
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        async move {
+            let submission = self.call_tracked(device, layers, batch, tiling).await?;
+            Ok(submission.output)
+        }
+    }
+
+    /// Submit a call and retain its accepted completion for its caller.
+    fn call_tracked(
+        &self,
+        _device: &mut Device,
+        _layers: &mut Self::Layers,
+        _batch: Batch<'_, Self::Adapter>,
+        _tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Submission<Self::Output>>> + Send {
+        async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "decoder does not expose tracked submissions",
+            ))
+        }
+    }
 }
 
 /// A decoder and the tiling its load chose for its calls: the instance serves requests as that
@@ -296,6 +318,135 @@ pub trait Served: Send + Sync {
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>>;
+
+    /// Submit a call and return the completion that retains accepted device work.
+    fn forward_tracked<'a>(
+        &'a self,
+        _device: &'a mut Device,
+        _weights: &'a Weights,
+        _cache: &'a Cache,
+        _requests: &'a [Request],
+        _adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "decoder does not expose tracked submissions",
+            ))
+        })
+    }
+
+    /// Submit ordered chunks and drain accepted work if a later submission fails.
+    fn forward_chunks_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        chunks: &'a [&'a [Request]],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Submission<HbmTensor>>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut submissions = Vec::with_capacity(chunks.len());
+            for requests in chunks {
+                match self
+                    .forward_tracked(device, weights, cache, requests, adapters)
+                    .await
+                {
+                    Ok(submission) => submissions.push(submission),
+                    Err(error) => return Err(drain_after_failure(&submissions, error).await),
+                }
+            }
+            Ok(submissions)
+        })
+    }
+}
+
+async fn drain_after_failure<T>(submissions: &[Submission<T>], error: io::Error) -> io::Error {
+    let mut failure = None;
+    for submission in submissions {
+        if let Err(drain) = submission.completion.ended().await {
+            failure.get_or_insert(drain);
+        }
+    }
+    match failure {
+        Some(drain) => io::Error::new(
+            error.kind(),
+            format!(
+                "chunk submission failed: {error}; accepted work failed while draining: {drain}"
+            ),
+        ),
+        None => error,
+    }
+}
+
+/// An empty view still owns a full launch allocation; finish its work before replacing it.
+async fn release_empty_output(
+    device: &mut Device,
+    submission: Submission<HbmTensor>,
+) -> io::Result<Submission<HbmTensor>> {
+    if submission.output.shape.first() != Some(&0) {
+        return Ok(submission);
+    }
+    let Submission {
+        output: HbmTensor {
+            buffer,
+            shape,
+            dtype,
+        },
+        completion,
+    } = submission;
+    completion.ended().await.map_err(io::Error::other)?;
+    drop(buffer);
+    Ok(Submission::new(
+        HbmTensor {
+            buffer: HbmBuffer::alloc(device, 0).map_err(io::Error::other)?,
+            shape,
+            dtype,
+        },
+        completion,
+    ))
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::task::Poll;
+
+    struct CacheLoan(Arc<AtomicBool>);
+
+    impl Drop for CacheLoan {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn drains_first_chunk_and_releases_its_loan_after_later_failure() {
+        let released = Arc::new(AtomicBool::new(false));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (loan, count) = (released.clone(), polls.clone());
+        let completion = Completion::new(std::future::poll_fn(move |context| {
+            assert!(!loan.load(Ordering::Acquire));
+            if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                context.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }))
+        .retain(CacheLoan(released.clone()));
+        let first = Submission::new((), completion);
+        let later_error = io::Error::new(io::ErrorKind::InvalidInput, "second chunk refused");
+        let result = crate::residency::block_on(drain_after_failure(&[first], later_error));
+        assert_eq!(result.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(result.to_string(), "second chunk refused");
+        assert_eq!(polls.load(Ordering::Acquire), 2);
+        assert!(released.load(Ordering::Acquire));
+    }
 }
 
 pub(crate) struct Stateless<D> {
@@ -361,6 +512,92 @@ impl<D: for<'a> Load<&'a Checkpoint> + Model + 'static> Served for Stateless<D> 
                 .call(device, &mut layers, batch, self.tiling)
                 .await?;
             rows.try_into()
+        })
+    }
+
+    fn forward_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        requests: &'a [Request],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
+        Box::pin(async move {
+            let decoder = weights.of::<D>()?;
+            let adapters = (adapters.iter())
+                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                .collect::<io::Result<Vec<_>>>()?;
+            let limits = D::limits(self.tiling);
+            let batch = Batch::new(requests, &limits, cache, &adapters)?;
+            let mut layers = cache.lend(D::layers)?;
+            let Submission { output, completion } = decoder
+                .call_tracked(device, &mut layers, batch, self.tiling)
+                .await?;
+            match output.try_into() {
+                Ok(output) => {
+                    release_empty_output(device, Submission::new(output, completion)).await
+                }
+                Err(error) => match completion.ended().await {
+                    Ok(()) => Err(error),
+                    Err(drain) => Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "output conversion failed: {error}; accepted work failed while draining: {drain}"
+                        ),
+                    )),
+                },
+            }
+        })
+    }
+
+    fn forward_chunks_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        chunks: &'a [&'a [Request]],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Submission<HbmTensor>>>> + Send + 'a>> {
+        Box::pin(async move {
+            let decoder = weights.of::<D>()?;
+            let adapters = (adapters.iter())
+                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                .collect::<io::Result<Vec<_>>>()?;
+            let limits = D::limits(self.tiling);
+            let batches = chunks
+                .iter()
+                .map(|requests| Batch::new(requests, &limits, cache, &adapters))
+                .collect::<io::Result<Vec<_>>>()?;
+            let mut layers = cache.lend(D::layers)?;
+            let mut submissions = Vec::with_capacity(batches.len());
+            for batch in batches {
+                let result = decoder
+                    .call_tracked(device, &mut layers, batch, self.tiling)
+                    .await;
+                let result = match result {
+                    Ok(Submission { output, completion }) => match output.try_into() {
+                        Ok(output) => {
+                            release_empty_output(device, Submission::new(output, completion)).await
+                        }
+                        Err(error) => match completion.ended().await {
+                            Ok(()) => Err(error),
+                            Err(drain) => Err(io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "output conversion failed: {error}; accepted work failed while draining: {drain}"
+                                ),
+                            )),
+                        },
+                    },
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(submission) => submissions.push(submission),
+                    Err(error) => return Err(drain_after_failure(&submissions, error).await),
+                }
+            }
+            Ok(submissions)
         })
     }
 }
@@ -563,6 +800,30 @@ impl Decoder {
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
         self.served
             .forward(device, weights, cache, requests, adapters)
+    }
+
+    pub fn forward_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        requests: &'a [Request],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Submission<HbmTensor>>> + Send + 'a>> {
+        self.served
+            .forward_tracked(device, weights, cache, requests, adapters)
+    }
+
+    pub fn forward_chunks_tracked<'a>(
+        &'a self,
+        device: &'a mut Device,
+        weights: &'a Weights,
+        cache: &'a Cache,
+        chunks: &'a [&'a [Request]],
+        adapters: &'a [Option<&'a Adapter>],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Submission<HbmTensor>>>> + Send + 'a>> {
+        self.served
+            .forward_chunks_tracked(device, weights, cache, chunks, adapters)
     }
 }
 
@@ -824,16 +1085,17 @@ where
 
     // The root is captured and launched in place, never held across an await: that `Send` check
     // erases lifetimes and cannot prove the root's higher-ranked bounds.
-    fn call(
+    fn call_tracked(
         &self,
         device: &mut Device,
         layers: &mut Self::Layers,
         batch: Batch<'_, Self::Adapter>,
         tiling: Tiling,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+    ) -> impl Future<Output = io::Result<Submission<Self::Output>>> + Send {
         let root = self;
         async move {
-            let mut reads = batch.operands::<
+            let (buffer, completion) = {
+                let mut reads = batch.operands::<
                 launch::Capacity<R::Size>,
                 <R::Size as Decode>::Reach,
                 <R::Size as Decode>::Sequences,
@@ -843,63 +1105,83 @@ where
                 launch::Waves<R::Size>,
                 <R::Size as Decode>::Windows,
             >(0, tiling)?;
-            if let Some(binding) = batch.adapters() {
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
-                reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
-            }
-            // ponytail: placed each call; a load-lifetime place would spare two small uploads a
-            // call.
-            let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
-            // Staged last, so nothing of the size's axes is held across an await.
-            let (staged, views) = batch
+                if let Some(binding) = batch.adapters() {
+                    reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
+                    reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
+                }
+                // ponytail: placed each call; a load-lifetime place would spare two small uploads a
+                // call.
+                let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
+                // Staged last, so nothing of the size's axes is held across an await.
+                let (staged, views) = batch
                 .stage::<
                     launch::Capacity<R::Size>,
                     Tables<launch::Capacity<R::Size>, <R::Size as Decode>::Windows>,
                     Chip,
                 >(device, &reads, (0, Table::Blocks))
                 .await?;
-            let mut views = views.into_iter();
-            let mut next =
-                || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
-            let operands: launch::Operands<R::Size> = key_value::Operands {
-                batch: key_value::Batch {
-                    positions: alias(&next()?, ..)?,
-                    slot: alias(&next()?, ..)?,
-                },
-                work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
-                selected: Selected {
-                    live: alias(&next()?, ..)?,
-                    rows: alias(&next()?, ..)?,
-                },
-                slots: PhantomData,
+                let mut views = views.into_iter();
+                let mut next =
+                    || (views.next()).ok_or_else(|| io::Error::other("a read array is missing"));
+                let operands: launch::Operands<R::Size> = key_value::Operands {
+                    batch: key_value::Batch {
+                        positions: alias(&next()?, ..)?,
+                        slot: alias(&next()?, ..)?,
+                    },
+                    work: launch::Work::<R::Size>::bind(&mut next, &masks)?,
+                    selected: Selected {
+                        live: alias(&next()?, ..)?,
+                        rows: alias(&next()?, ..)?,
+                    },
+                    slots: PhantomData,
+                };
+                let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
+                let mut input: launch::Input<'_, R::Size> =
+                    Input::new(tokens, staged.count, &operands);
+                let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
+                let (place, completion) = match batch.adapters() {
+                    None => {
+                        let slots = (0..<R::Size as Geometry>::LAYERS)
+                            .map(|_| <launch::Layer>::default())
+                            .collect();
+                        submit(device, root, &mut input, (layers, slots), place)?
+                    }
+                    Some(binding) => {
+                        let selections = (
+                            adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
+                            adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
+                        );
+                        let held = binding.held();
+                        let slots = (0..<R::Size as Geometry>::LAYERS)
+                            .map(|at| -> launch::Layer<Held<'_, R>> {
+                                let states = <R::Adapting as Adapting<R::Size>>::states(
+                                    held,
+                                    at,
+                                    &selections,
+                                );
+                                (Default::default(), states)
+                            })
+                            .collect();
+                        submit(device, root, &mut input, (layers, slots), place)?
+                    }
+                };
+                (place.into_buffer(), completion)
             };
-            let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
-            let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
-            let place = DeviceOutput::alloc(device).map_err(io::Error::other)?;
-            let place = match batch.adapters() {
-                None => {
-                    let slots = (0..<R::Size as Geometry>::LAYERS)
-                        .map(|_| <launch::Layer>::default())
-                        .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
-                }
-                Some(binding) => {
-                    let selections = (
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<1>>(&mut next)?,
-                        adapters::selected::<launch::Capacity<R::Size>, Rank<2>>(&mut next)?,
-                    );
-                    let held = binding.held();
-                    let slots = (0..<R::Size as Geometry>::LAYERS)
-                        .map(|at| -> launch::Layer<Held<'_, R>> {
-                            let states =
-                                <R::Adapting as Adapting<R::Size>>::states(held, at, &selections);
-                            (Default::default(), states)
-                        })
-                        .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
+            let rows = match Rows::new(&buffer, 0..batch.kept().len()) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return match completion.ended().await {
+                        Ok(()) => Err(error),
+                        Err(drain) => Err(io::Error::new(
+                            error.kind(),
+                            format!(
+                                "output view failed: {error}; accepted work failed while draining: {drain}"
+                            ),
+                        )),
+                    };
                 }
             };
-            Rows::new(&place.into_buffer(), 0..batch.kept().len())
+            Ok(Submission::new(rows, completion))
         }
     }
 }
@@ -931,8 +1213,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             groups: vec![Group {
                 pool: 0,
                 layers: 0..S::LAYERS,
-                kind: Kind::Paged,
-                window: None,
+                kind: Kind::Paged { window: None },
             }],
         },
         adapters,
@@ -948,7 +1229,7 @@ fn submit<'i, 'a, 'b, R, L>(
     input: &'i mut launch::Input<'a, R::Size>,
     (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
     place: R::Place,
-) -> io::Result<R::Place>
+) -> io::Result<(R::Place, Completion)>
 where
     R: Root + DeviceSend,
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
@@ -969,13 +1250,14 @@ where
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
     let state: launch::State<'_, R::Size, _, R::Place> = &mut places;
-    launch(forward, (&mut *device, root, (), state, input))
-        .output(&mut ())
-        .submit()
-        .accepted()
-        .map(drop)
-        .map_err(io::Error::other)?;
-    Ok(places.1)
+    let completion = Completion::new(
+        launch(forward, (&mut *device, root, (), state, input))
+            .output(&mut ())
+            .submit()
+            .accepted()
+            .map_err(io::Error::other)?,
+    );
+    Ok((places.1, completion))
 }
 
 #[cfg(test)]

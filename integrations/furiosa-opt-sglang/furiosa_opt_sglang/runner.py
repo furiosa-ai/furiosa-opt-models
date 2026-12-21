@@ -15,6 +15,7 @@ from sglang.srt.runtime_context import get_model, get_parallel, get_server_args,
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_sglang import load
 from furiosa_opt_sglang.cache import Attention
 from furiosa_opt_sglang.decoder import Decoder
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
     from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
+    import furiosa_opt_engine as engine
     from furiosa_opt_sglang.generation import Sampled, Token
 
     # The memory SGLang's memory saver releases, by the tag SGLang names it with.
@@ -56,13 +58,14 @@ class Storage:
 
 
 @final
-class Module(torch.nn.Module):
+class Module(torch.nn.Module, SubmissionTracker[engine.decoder.Submission]):
     """SGLang's model object; the worker runs scheduled batches on the loaded model, of which
     SGLang's memory saver releases and restores the weights and cache storage."""
 
     def __init__(self, loaded: Model) -> None:
         super().__init__()
         self.loaded = loaded
+        self.init_submissions(engine.decoder)
         # The released memory, by its tag, and what resuming restores it from.
         self.asleep: dict[Tag, Weights | Storage] = {}
 
@@ -76,7 +79,7 @@ class Module(torch.nn.Module):
 class Runner(ModelRunner):
     model: Module
     req_to_token_pool: ReqToTokenPool | None
-    # Each request row's next token while a greedy step holds it on the device, until SGLang
+    # Each request row's next token while a sampled step holds it on the device, until SGLang
     # releases the row; SGLang's own relay holds a placeholder for these rows.
     selected: dict[int, Token]
     # The steps issued since the last one SGLang has certainly processed, oldest first.
@@ -139,6 +142,18 @@ class Runner(ModelRunner):
         self.init_attention_backends()
         self.init_cuda_graphs()
         self.init_ngram_embedding_manager()
+
+    def retain(self, submission: engine.decoder.Submission) -> engine.decoder.Submission:
+        """Keep accepted decoder work alive and report its failures before the next launch."""
+        return self.model.retain(submission)
+
+    def retain_many(self, submissions: list[engine.decoder.Submission]) -> None:
+        """Keep accepted decoder calls in one completion batch."""
+        self.model.retain_many(submissions)
+
+    def drain(self) -> None:
+        """Wait for every accepted decoder call before releasing model or cache storage."""
+        self.model.drain()
 
     @override
     def init_weight_updater(self) -> None:

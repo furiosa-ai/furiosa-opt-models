@@ -1,73 +1,82 @@
-"""The binding parses its batch, plans its calls and makes its token operand."""
+"""vLLM sequence metadata local to the adapter."""
 
-import pickle
-from contextlib import contextmanager
-from typing import cast
+from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
-from furiosa_opt_vllm import batch
+import furiosa_opt_engine as engine
+from furiosa_opt_vllm import generation
+from furiosa_opt_vllm.batch import Row
+from furiosa_opt_vllm.decoder import Decoder
+from furiosa_opt_vllm.generation import paged, sequence
 
 pytestmark = pytest.mark.cpu
 
 
-def test_call_preserves_chunks_and_kept_order() -> None:
-    rows = (batch.Row("a", 5, False), batch.Row("a", 6, True), batch.Row("b", 0, False))
-    call = batch.Call[str].plan(rows, every=False)
-    assert call.requests == (
-        batch.Request("a", 5, (0, 1), True),
-        batch.Request("b", 0, (2,), False),
+def test_row_marks_the_last_input_in_a_sequence_chunk() -> None:
+    row = Row("request-1", 17, True)
+    assert row.sequence == "request-1"
+    assert row.position == 17
+    assert row.last_in_sequence_chunk
+
+
+@dataclass(frozen=True)
+class ScheduledResult:
+    submission: object
+    input_rows: range
+    kept_rows: list[int]
+
+
+@pytest.mark.parametrize("drafts", [[], [5, 6]], ids=["prefill", "speculative"])
+def test_forward_consumes_structured_chunk_results(
+    monkeypatch: pytest.MonkeyPatch, drafts: list[int]
+) -> None:
+    """Non-iterable native results preserve request progress and each kept output's local row."""
+    tokens = [1, 2, 3, 4]
+    request = SimpleNamespace(
+        num_computed_tokens=0,
+        num_tokens=4,
+        num_prompt_tokens=4,
+        prompt_embeds=None,
+        prompt_token_ids=tokens,
+        prompt_is_token_ids=None,
+        get_token_id=lambda position: tokens[position],
     )
-    assert call.kept == (1,)
+    scheduler = SimpleNamespace(
+        num_scheduled_tokens={"a": 4 + len(drafts)},
+        scheduled_spec_decode_tokens={"a": drafts},
+    )
+    runner = SimpleNamespace(
+        requests={"a": request},
+        adapters=None,
+        selecting={},
+        pooler=None,
+        classifier=None,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(pooler_config=None)),
+        pending=None,
+    )
+    final = object()
+    results = [
+        ScheduledResult(object(), range(0, 3), list(range(3)) if drafts else []),
+        ScheduledResult(final, range(3, 4 + len(drafts)), list(range(3, 4 + len(drafts)))),
+    ]
+    loaded = SimpleNamespace(
+        output=engine.decoder.Output.TOKENS,
+        forward_scheduled_batch=lambda: None,
+    )
+    model = Decoder(loaded, object(), None, None, None, 32)
+    monkeypatch.setattr(generation, "device_argmax", lambda *args: object())
+    monkeypatch.setattr(generation, "scores_prompt", lambda *args: False)
 
+    def forward(*args):
+        rows, feed = args[-2:]
+        assert [row.last_in_sequence_chunk for row in rows] == [False] * (len(rows) - 1) + [True]
+        assert feed.keep_all_rows == bool(drafts)
+        return results
 
-def test_call_keeps_all_rows_for_pooling() -> None:
-    call = batch.Call[int].plan((batch.Row(0, 4, False), batch.Row(1, 0, True)), every=True)
-    assert call.kept == (0, 1)
+    monkeypatch.setattr(paged, "forward", forward)
 
-
-def test_batch_snapshots_framework_tokens() -> None:
-    tokens = [1, 2, 3]
-    parsed = batch.Batch.parse(tokens, [2, 1], [7, 1])
-    tokens[0] = 9
-    assert parsed.tokens == ((1, 2), (3,))
-    assert parsed.cached == (5, 0)
-
-
-def test_batch_refuses_wrong_framing() -> None:
-    with pytest.raises(batch.Framing) as refused:
-        _ = batch.Batch.parse([1], [2], [2])
-    assert refused.value.tokens == 1
-    assert refused.value.scheduled == 2
-
-
-@pytest.mark.parametrize(("lengths", "totals"), [((0, 1), (1, 2)), ((-1, 2), (1, 2)), ((1,), (0,))])
-def test_batch_refuses_invalid_lengths(lengths: tuple[int, ...], totals: tuple[int, ...]) -> None:
-    with pytest.raises(batch.Framing):
-        _ = batch.Batch.parse([1] * sum(lengths), lengths, totals)
-
-
-def test_refusal_survives_framework_error_handling() -> None:
-    """Context managers rewrite a raised refusal's traceback, and process pools pickle it."""
-
-    @contextmanager
-    def scope():
-        yield
-
-    with pytest.raises(batch.Framing) as refused, scope():
-        _ = batch.Batch.parse([1], [2], [2])
-    # pickle restores an untyped object.
-    restored = cast("batch.Framing", pickle.loads(pickle.dumps(refused.value)))
-    assert (restored.tokens, restored.scheduled) == (1, 2)
-
-
-@pytest.mark.parametrize(("ids", "vocabulary"), [([-1], 32), ([32], 32), ([0], None)])
-def test_operand_refuses_ids_outside_the_vocabulary(ids: list[int], vocabulary: int | None) -> None:
-    """An engine call reads its token IDs unchecked, so its operand holds only vocabulary IDs."""
-    with pytest.raises(ValueError, match="vocabulary"):
-        _ = batch.operand(ids, vocabulary)
-
-
-def test_operand_holds_vocabulary_ids_as_int32() -> None:
-    assert batch.operand([0, 31], 32).tolist() == [0, 31]
-    assert batch.operand([0, 31], 32).dtype == "int32"
+    assert sequence.forward(runner, model, scheduler) is None
+    assert request.num_computed_tokens == 4 + len(drafts)
+    assert runner.pending[1].values == {"a": [(final, row) for row in range(1 + len(drafts))]}

@@ -10,6 +10,7 @@ import torch
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.frontend import SubmissionTracker
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -65,7 +66,7 @@ class Tokens:
     """The device argmax token of each request that completed its scheduled rows: the output of
     the model call that writes it and its row there."""
 
-    values: Mapping[str, tuple[engine.HbmTensor, int]]
+    values: Mapping[str, tuple[engine.decoder.Submission, int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,24 +75,26 @@ class Argmax:
     row, and one more per scheduled draft; each is the output of the call that writes it and its
     row there."""
 
-    values: Mapping[str, list[tuple[engine.HbmTensor, int]]]
+    values: Mapping[str, list[tuple[engine.decoder.Submission, int]]]
 
 
 @dataclass(frozen=True, slots=True)
 class Logits:
     """The vocabulary scores `[vocab]` of each completed request's sampled rows, in position
-    order: one row, and one more per scheduled draft."""
+    order: one row, and one more per scheduled draft; held on the device until framework policy
+    needs host scores."""
 
     values: Mapping[str, list[torch.Tensor]]
 
 
-class Runner:
+class Runner(SubmissionTracker[engine.decoder.Submission]):
     def __init__(self, vllm_config: VllmConfig) -> None:
         self.vllm_config: VllmConfig = vllm_config
         # The speculative method the platform admitted before the runner starts.
         self.speculative: Speculative | None = speculative(vllm_config, Section.parse(vllm_config))
         self.model: Decoder | Encoder | None = None
         self.cache: engine.decoder.Cache | None = None
+        self.init_submissions(engine.decoder)
         # vLLM's driver of the KV connector around each step, which does nothing without one.
         self.kv_connector: KVConnector = NO_OP_KV_CONNECTOR
         # The memory sleep mode released, by its tag, and what waking restores it from.
@@ -106,7 +109,7 @@ class Runner:
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
         # req_id -> the uncollected output that selects the request's next token, and its row.
-        self.selecting: dict[str, tuple[engine.HbmTensor, int]] = {}
+        self.selecting: dict[str, tuple[engine.decoder.Submission, int]] = {}
         # Chosen once the target loads, since a draft model loads beside it.
         self.selection: Sampling | Speculation
         self.pooler: Pooler | None = None

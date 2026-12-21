@@ -11,21 +11,36 @@
 
 use super::model::{Checkpoint, Weights};
 use super::tensor::{Device, HbmBuffer, HbmTensor};
-use super::{Context, Error, Shared};
+use super::{CompletionLease, Context, Error, Shared};
+use furiosa_opt_engine::Submission as EngineSubmission;
 use furiosa_opt_engine::decoder;
+use furiosa_opt_engine::decoder::frontend::{
+    self as frontend, PlanningError, RowSelection, ScheduledCall, ScheduledRow,
+};
 use furiosa_opt_models::tensor::memory::Dtype;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyRange, PyRangeMethods};
+use pyo3::types::{PyAny, PyModule, PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{
-    gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pymethods,
+    gen_stub_pyclass, gen_stub_pyclass_complex_enum, gen_stub_pyclass_enum, gen_stub_pyfunction,
+    gen_stub_pymethods,
 };
 use pyo3_stub_gen::{PyStubType, TypeInfo};
+use std::ops::Range;
 use std::sync::{Arc, PoisonError};
 
 /// Adds the request and cache classes to `module`.
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(py_admit_token_ids, module)?)?;
+    module.add_function(wrap_pyfunction!(py_validate_framing, module)?)?;
+    module
+        .getattr("__all__")?
+        .call_method1("remove", ("_validate_framing",))?;
+    module.add_function(wrap_pyfunction!(py_prune_submissions, module)?)?;
+    module.add_function(wrap_pyfunction!(py_read_outputs, module)?)?;
+    module.add_function(wrap_pyfunction!(py_read_tokens, module)?)?;
+    module.add_function(wrap_pyfunction!(py_wait_submissions, module)?)?;
     module.add_class::<Request>()?;
     module.add_class::<Keep>()?;
     module.add_class::<Output>()?;
@@ -36,12 +51,210 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Cache>()?;
     module.add_class::<AdapterSpec>()?;
     module.add_class::<Adapter>()?;
+    module.add_class::<Submission>()?;
+    module.add_class::<ScheduledBatchResult>()?;
     Ok(())
 }
 
-/// The rows `model` keeps of `requests` on `cache` with `weights` and `adapters`, called without
-/// the GIL and returned once the device accepted it: `[rows]` for one-element rows, else
-/// `[rows, width]`.
+fn planning_error(py: Python<'_>, error: PlanningError) -> PyErr {
+    match error {
+        PlanningError::Framing {
+            token_count,
+            scheduled,
+            lengths,
+            totals,
+        } => {
+            let error = PyValueError::new_err("frontend batch framing is invalid");
+            let value = error.value(py);
+            value.setattr("tokens", token_count).unwrap();
+            value.setattr("scheduled", scheduled).unwrap();
+            value.setattr("lengths", lengths).unwrap();
+            value.setattr("totals", totals).unwrap();
+            error
+        }
+        error => PyValueError::new_err(error.to_string()),
+    }
+}
+
+/// Validate and convert host IDs before allocating or uploading their HBM source.
+fn admit_host_token_ids(
+    ids: Option<Vec<i64>>,
+    vocabulary: Option<usize>,
+) -> PyResult<Option<Vec<i32>>> {
+    ids.map(|ids| {
+        frontend::token_operand(&ids, vocabulary)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    })
+    .transpose()
+}
+
+/// Validate request token IDs against their selected checkpoint vocabulary.
+#[gen_stub_pyfunction(module = "engine.decoder")]
+#[pyfunction(name = "admit_token_ids")]
+fn py_admit_token_ids(ids: Vec<i64>, vocabulary: Option<usize>) -> PyResult<()> {
+    frontend::admit_token_ids(&ids, vocabulary)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
+/// Validate framing before Python page-table mapping or an empty-batch return.
+#[gen_stub_pyfunction(module = "engine.decoder")]
+#[pyfunction(name = "_validate_framing")]
+fn py_validate_framing(
+    py: Python<'_>,
+    token_count: usize,
+    lengths: Vec<i64>,
+    totals: Vec<i64>,
+) -> PyResult<()> {
+    frontend::validate_framing(token_count, &lengths, &totals)
+        .map_err(|error| planning_error(py, error))
+}
+
+/// Read selected I32 decoder tokens from submissions in one Python/Rust call.
+#[gen_stub_pyfunction(module = "engine.decoder")]
+#[pyfunction(name = "read_tokens")]
+fn py_read_tokens(
+    py: Python<'_>,
+    submissions: Vec<Py<Submission>>,
+    rows: Vec<(usize, usize)>,
+) -> Result<Vec<i32>, Error> {
+    let shapes = submissions
+        .iter()
+        .map(|submission| submission.borrow(py).output_shape(py))
+        .collect::<Vec<_>>();
+    if shapes.iter().any(|shape| shape.len() != 1) {
+        return Err(PyValueError::new_err("token submissions have one output axis").into());
+    }
+    let mut used = vec![false; submissions.len()];
+    for &(submission, row) in &rows {
+        let Some(shape) = shapes.get(submission) else {
+            return Err(PyValueError::new_err("selected submission index is out of range").into());
+        };
+        if row >= shape[0] {
+            return Err(PyValueError::new_err("selected token row is out of range").into());
+        }
+        used[submission] = true;
+    }
+    let mut wait_error = None;
+    for (index, submission) in submissions.iter().enumerate() {
+        if used[index] {
+            if let Err(error) = submission.borrow(py).completion.wait(py)
+                && wait_error.is_none()
+            {
+                wait_error = Some(error);
+            }
+        }
+    }
+    if let Some(error) = wait_error {
+        return Err(error.into());
+    }
+    let mut outputs = (0..submissions.len()).map(|_| None).collect::<Vec<_>>();
+    for (index, submission) in submissions.iter().enumerate() {
+        if !used[index] {
+            continue;
+        }
+        let submission = submission.borrow(py);
+        let output = submission.output.borrow(py);
+        let (shape, tokens) = output.to_host_i32(py)?;
+        if shape != shapes[index] {
+            return Err(PyValueError::new_err("token submission output shape changed").into());
+        }
+        outputs[index] = Some(tokens);
+    }
+    Ok(rows
+        .iter()
+        .map(|&(submission, row)| {
+            outputs[submission]
+                .as_ref()
+                .expect("selected submission was transferred")[row]
+        })
+        .collect())
+}
+
+/// Read several decoder outputs as host NumPy arrays in one Python/Rust call.
+#[gen_stub_pyfunction(module = "engine.decoder")]
+#[pyfunction(name = "read_outputs")]
+#[gen_stub(override_return_type(
+    type_repr = "list[numpy.typing.NDArray[numpy.generic]]",
+    imports = ("numpy", "numpy.typing")
+))]
+fn py_read_outputs(
+    py: Python<'_>,
+    #[gen_stub(override_type(
+        type_repr = "collections.abc.Sequence[Submission]",
+        imports = ("collections.abc",)
+    ))]
+    submissions: Vec<Py<Submission>>,
+) -> Result<Vec<Py<PyAny>>, Error> {
+    let mut wait_error = None;
+    for submission in &submissions {
+        if let Err(error) = submission.borrow(py).completion.wait(py)
+            && wait_error.is_none()
+        {
+            wait_error = Some(error);
+        }
+    }
+    if let Some(error) = wait_error {
+        return Err(error.into());
+    }
+    submissions
+        .iter()
+        .map(|submission| submission.borrow(py).to_host_numpy_ready(py))
+        .collect()
+}
+
+/// Poll accepted decoder work as one Python/Rust call and return unfinished submissions.
+#[gen_stub_pyfunction(module = "engine.decoder")]
+#[pyfunction(name = "prune_submissions")]
+fn py_prune_submissions(
+    py: Python<'_>,
+    #[gen_stub(override_type(
+        type_repr = "collections.abc.Sequence[Submission]",
+        imports = ("collections.abc",)
+    ))]
+    submissions: Vec<Py<Submission>>,
+) -> PyResult<Vec<Py<Submission>>> {
+    let mut pending = Vec::with_capacity(submissions.len());
+    let mut poll_error = None;
+    for submission in &submissions {
+        match submission.borrow(py).completion.done(py) {
+            Ok(false) => pending.push(submission.clone_ref(py)),
+            Ok(true) => {}
+            Err(error) if poll_error.is_none() => poll_error = Some(error),
+            Err(_) => {}
+        }
+    }
+    if let Some(error) = poll_error {
+        return Err(error);
+    }
+    Ok(pending)
+}
+
+/// Wait for accepted decoder work as one Python/Rust call.
+#[gen_stub_pyfunction(module = "engine.decoder")]
+#[pyfunction(name = "wait_submissions")]
+fn py_wait_submissions(
+    py: Python<'_>,
+    #[gen_stub(override_type(
+        type_repr = "collections.abc.Sequence[Submission]",
+        imports = ("collections.abc",)
+    ))]
+    submissions: Vec<Py<Submission>>,
+) -> PyResult<()> {
+    let mut wait_error = None;
+    for submission in submissions {
+        if let Err(error) = submission.borrow(py).completion.wait(py)
+            && wait_error.is_none()
+        {
+            wait_error = Some(error);
+        }
+    }
+    if let Some(error) = wait_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Submit one call and keep its accepted work beside the returned output.
 pub(super) fn forward(
     py: Python<'_>,
     model: &decoder::Decoder,
@@ -49,33 +262,527 @@ pub(super) fn forward(
     cache: &Cache,
     requests: Vec<PyRef<'_, Request>>,
     adapters: Vec<Option<PyRef<'_, Adapter>>>,
-) -> Result<HbmTensor, Error> {
+) -> Result<Py<HbmTensor>, Error> {
     let context = &weights.context;
+    let sources = requests
+        .iter()
+        .map(|request| request.tokens.clone_ref(py).into_any())
+        .collect::<Vec<_>>();
+    let requests = requests
+        .iter()
+        .map(|request| request.on(context))
+        .collect::<Result<Vec<_>, Error>>()?;
+    let submission = submit(
+        py, model, weights, context, cache, requests, &adapters, sources,
+    )?;
+    Ok(submission.borrow(py).output.clone_ref(py))
+}
+
+/// One scheduled row's sequence, position, chunk-final marker, token source and source row.
+pub(super) type ScheduledInputRowTuple = (usize, usize, bool, usize, usize);
+
+/// One scheduled sequence's cache blocks and adapter slot.
+pub(super) type ScheduledSequenceTuple = (Vec<Vec<u32>>, Option<usize>);
+
+/// Frontend token count, scheduled row lengths and total sequence lengths.
+pub(super) type TokenFramingTuple = (usize, Vec<i64>, Vec<i64>);
+
+/// Submit prepared engine requests with one shared cache and adapter list.
+fn submit(
+    py: Python<'_>,
+    model: &decoder::Decoder,
+    weights: &Weights,
+    context: &Shared,
+    cache: &Cache,
+    requests: Vec<decoder::Request>,
+    adapters: &[Option<PyRef<'_, Adapter>>],
+    token_sources: Vec<Py<PyAny>>,
+) -> Result<Py<Submission>, Error> {
     if !Arc::ptr_eq(&cache.context, context) {
         return Err(PyValueError::new_err("the cache lies on another device").into());
     }
-    let requests = (requests.iter())
-        .map(|request| request.on(context))
-        .collect::<Result<Vec<_>, Error>>()?;
     let adapters = (adapters.iter())
         .map(|adapter| {
             adapter
                 .as_ref()
-                .map(|adapter| adapter.on(context))
+                .map(|adapter| adapter.on(context).map(Clone::clone))
                 .transpose()
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let rows = py.detach(|| {
+    let cache_layers = cache
+        .inner
+        .layers()
+        .iter()
+        .map(|layer| layer.alias(..).map_err(Error::from))
+        .collect::<Result<Vec<_>, _>>()?;
+    let adapter_refs = adapters.iter().map(Option::as_ref).collect::<Vec<_>>();
+    let submission = py.detach(|| {
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, &weights.inner, &cache.inner, &requests, &adapters))
+        runtime.block_on(model.forward_tracked(
+            device,
+            &weights.inner,
+            &cache.inner,
+            &requests,
+            &adapter_refs,
+        ))
     })?;
-    Ok(HbmTensor {
-        buffer: rows.buffer,
-        shape: rows.shape,
-        dtype: rows.dtype,
-        context: context.clone(),
+    let EngineSubmission { output, completion } = submission;
+    let completion = Arc::new(completion.retain((
+        Arc::clone(&weights.inner),
+        requests,
+        cache_layers,
+        adapters,
+        token_sources,
+    )));
+    let completion_guard = [Arc::clone(&completion)];
+    let output = match Py::new(
+        py,
+        HbmTensor {
+            buffer: output.buffer,
+            shape: output.shape,
+            dtype: output.dtype,
+            context: context.clone(),
+            completion: Some(CompletionLease::shared(Arc::clone(&completion), context)),
+        },
+    ) {
+        Ok(output) => output,
+        Err(error) => return Err(construction_error(py, context, error, &completion_guard)),
+    };
+    match Py::new(
+        py,
+        Submission {
+            output,
+            completion: CompletionLease::shared(Arc::clone(&completion), context),
+        },
+    ) {
+        Ok(submission) => Ok(submission),
+        Err(error) => Err(construction_error(py, context, error, &completion_guard)),
+    }
+}
+
+/// Validate and submit every model-limited chunk before returning to Python.
+fn submit_chunks(
+    py: Python<'_>,
+    model: &decoder::Decoder,
+    weights: &Weights,
+    context: &Shared,
+    cache: &Cache,
+    requests: Vec<Vec<decoder::Request>>,
+    token_sources: Vec<Vec<Py<PyAny>>>,
+    adapters: &[Option<PyRef<'_, Adapter>>],
+) -> Result<Vec<Py<Submission>>, Error> {
+    if requests.len() != token_sources.len() {
+        return Err(
+            PyValueError::new_err("chunk request owners do not match the chunk count").into(),
+        );
+    }
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !Arc::ptr_eq(&cache.context, context) {
+        return Err(PyValueError::new_err("the cache lies on another device").into());
+    }
+    let adapters = Arc::new(
+        adapters
+            .iter()
+            .map(|adapter| {
+                adapter
+                    .as_ref()
+                    .map(|adapter| adapter.on(context).map(Clone::clone))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, Error>>()?,
+    );
+    let adapter_refs = adapters.iter().map(Option::as_ref).collect::<Vec<_>>();
+    let cache_layers = Arc::new(
+        cache
+            .inner
+            .layers()
+            .iter()
+            .map(|layer| layer.alias(..).map_err(Error::from))
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    let chunks = requests.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let submissions = py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(model.forward_chunks_tracked(
+            device,
+            &weights.inner,
+            &cache.inner,
+            &chunks,
+            &adapter_refs,
+        ))
+    })?;
+
+    if submissions.len() != requests.len() {
+        let owners = Arc::new((
+            Arc::clone(&weights.inner),
+            requests,
+            cache_layers,
+            adapters,
+            token_sources,
+        ));
+        let completions = submissions
+            .into_iter()
+            .map(|submission| {
+                let completion = Arc::new(submission.completion.retain(Arc::clone(&owners)));
+                completion
+            })
+            .collect::<Vec<_>>();
+        let reason = PyRuntimeError::new_err(format!(
+            "engine returned {} chunk submissions for {} requests",
+            completions.len(),
+            owners.1.len()
+        ));
+        return Err(construction_error(py, context, reason, &completions));
+    }
+
+    let mut tracked = Vec::with_capacity(submissions.len());
+    for ((requests, token_sources), submission) in
+        requests.into_iter().zip(token_sources).zip(submissions)
+    {
+        let EngineSubmission { output, completion } = submission;
+        let completion = Arc::new(completion.retain((
+            Arc::clone(&weights.inner),
+            requests,
+            Arc::clone(&cache_layers),
+            Arc::clone(&adapters),
+            token_sources,
+        )));
+        tracked.push((output, completion));
+    }
+    let completion_guard = tracked
+        .iter()
+        .map(|(_, completion)| Arc::clone(completion))
+        .collect::<Vec<_>>();
+    let mut outputs = Vec::with_capacity(tracked.len());
+    for (output, completion) in tracked {
+        let output = match Py::new(
+            py,
+            HbmTensor {
+                buffer: output.buffer,
+                shape: output.shape,
+                dtype: output.dtype,
+                context: context.clone(),
+                completion: Some(CompletionLease::shared(Arc::clone(&completion), context)),
+            },
+        ) {
+            Ok(output) => output,
+            Err(error) => return Err(construction_error(py, context, error, &completion_guard)),
+        };
+        let submission = Py::new(
+            py,
+            Submission {
+                output,
+                completion: CompletionLease::shared(Arc::clone(&completion), context),
+            },
+        );
+        match submission {
+            Ok(submission) => outputs.push(submission),
+            Err(error) => return Err(construction_error(py, context, error, &completion_guard)),
+        }
+    }
+    Ok(outputs)
+}
+
+fn drain_completions(
+    py: Python<'_>,
+    context: &Shared,
+    completions: &[Arc<furiosa_opt_engine::Completion>],
+) -> Result<(), String> {
+    py.detach(|| {
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { runtime, .. } = &mut *shared;
+        let mut first_error = None;
+        for completion in completions {
+            if let Err(error) = runtime.block_on(completion.ended()) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), |error| Err(error.to_string()))
     })
+}
+
+fn construction_error(
+    py: Python<'_>,
+    context: &Shared,
+    cause: PyErr,
+    completions: &[Arc<furiosa_opt_engine::Completion>],
+) -> Error {
+    match drain_completions(py, context, completions) {
+        Ok(()) => cause.into(),
+        Err(completion_error) => PyRuntimeError::new_err(format!(
+            "Python wrapper construction failed: {cause}; accepted decoder work also failed while draining: {completion_error}"
+        ))
+        .into(),
+    }
+}
+
+/// Extract a Python token source on the selected device for the engine's request planner.
+fn token_source_on(
+    py: Python<'_>,
+    context: &Shared,
+    source: &Py<PyAny>,
+) -> Result<decoder::HbmTensor, Error> {
+    let source = source.bind(py);
+    let source = if source.is_instance_of::<HbmTensor>() {
+        source
+            .extract::<Py<HbmTensor>>()
+            .map_err(|error| PyTypeError::new_err(error.to_string()))?
+    } else if source.is_instance_of::<Submission>() {
+        source
+            .extract::<PyRef<'_, Submission>>()
+            .map_err(|error| PyTypeError::new_err(error.to_string()))?
+            .output
+            .clone_ref(py)
+    } else {
+        return Err(
+            PyValueError::new_err("token sources are HBM tensors or decoder submissions").into(),
+        );
+    };
+    // Device sources preserve the Request contract: their IDs stay in HBM, so the caller must
+    // ensure every value is nonnegative and below the selected model's vocabulary.
+    let source = source.borrow(py);
+    if !Arc::ptr_eq(&source.context, context) {
+        return Err(PyValueError::new_err("a request tensor lies on another device").into());
+    }
+    Ok(decoder::HbmTensor {
+        buffer: source.buffer.alias(..)?,
+        shape: source.shape.clone(),
+        dtype: source.dtype,
+    })
+}
+
+/// Plan one frontend batch, upload host IDs once, and submit decoder-sized slices without
+/// returning to Python between them.
+pub(super) fn forward_scheduled_batch(
+    py: Python<'_>,
+    model: &decoder::Decoder,
+    weights: &Weights,
+    context: &Shared,
+    cache: &Cache,
+    token_sources: Vec<Py<PyAny>>,
+    scheduled_rows: Vec<ScheduledInputRowTuple>,
+    sequence_inputs: Vec<ScheduledSequenceTuple>,
+    keep_all_rows: bool,
+    host_token_ids: Option<Vec<i64>>,
+    vocabulary_size: Option<usize>,
+    token_framing: Option<TokenFramingTuple>,
+    adapters: Vec<Option<PyRef<'_, Adapter>>>,
+) -> Result<Vec<Py<ScheduledBatchResult>>, Error> {
+    if let Some((token_count, lengths, totals)) = token_framing {
+        frontend::validate_framing(token_count, &lengths, &totals)
+            .map_err(|error| planning_error(py, error))?;
+    }
+    let mut token_sources = token_sources;
+    if let Some(tokens) = admit_host_token_ids(host_token_ids, vocabulary_size)? {
+        if !tokens.is_empty() {
+            let tensor = HbmTensor::upload_i32(context, py, tokens)?;
+            token_sources.push(Py::new(py, tensor)?.into_any());
+        }
+    }
+
+    let scheduled = scheduled_rows
+        .into_iter()
+        .map(
+            |(sequence_index, position, last_in_sequence_chunk, source_index, source_row)| {
+                ScheduledRow {
+                    sequence_index,
+                    position,
+                    last_in_sequence_chunk,
+                    source_index,
+                    source_row,
+                }
+            },
+        )
+        .collect::<Vec<_>>();
+    let sequences = sequence_inputs
+        .into_iter()
+        .map(
+            |(cache_blocks, adapter_index)| frontend::ScheduledSequence {
+                cache_blocks,
+                adapter_index,
+            },
+        )
+        .collect::<Vec<_>>();
+    let limits = model.limits();
+    let selection = if keep_all_rows {
+        RowSelection::All
+    } else {
+        RowSelection::ChunkFinal
+    };
+    let sequence_blocks = sequences
+        .iter()
+        .map(|sequence| sequence.cache_blocks.as_slice())
+        .collect::<Vec<_>>();
+    let chunks = ScheduledCall::partition_cached(
+        &scheduled,
+        selection,
+        limits.rows,
+        limits.prompt_slots,
+        &sequence_blocks,
+        &limits.cache,
+    )
+    .map_err(|error| planning_error(py, error))?;
+    let mut request_chunks = Vec::with_capacity(chunks.len());
+    let mut source_chunks = Vec::with_capacity(chunks.len());
+    let mut input_ranges = Vec::with_capacity(chunks.len());
+    let mut output_rows = Vec::with_capacity(chunks.len());
+    let mut prepared_sources = (0..token_sources.len())
+        .map(|_| None)
+        .collect::<Vec<Option<decoder::HbmTensor>>>();
+    for chunk in chunks {
+        let input_range = chunk.input_rows.clone();
+        let offset = input_range.start;
+        let mut source_indexes = chunk
+            .call
+            .requests
+            .iter()
+            .map(|request| request.source_index)
+            .collect::<Vec<_>>();
+        source_indexes.sort_unstable();
+        source_indexes.dedup();
+        let sources = source_indexes
+            .into_iter()
+            .map(|index| {
+                let source = token_sources.get(index).ok_or_else(|| {
+                    PyValueError::new_err("request token source index is out of range")
+                })?;
+                if prepared_sources[index].is_none() {
+                    prepared_sources[index] = Some(token_source_on(py, context, source)?);
+                }
+                Ok(source.clone_ref(py))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let requests = chunk.call.materialize(&sequences, &prepared_sources)?;
+        request_chunks.push(requests);
+        source_chunks.push(sources);
+        input_ranges.push(input_range);
+        output_rows.push(
+            chunk
+                .call
+                .kept_rows
+                .into_iter()
+                .map(|row| offset + row)
+                .collect(),
+        );
+    }
+    let submissions = submit_chunks(
+        py,
+        model,
+        weights,
+        context,
+        cache,
+        request_chunks,
+        source_chunks,
+        &adapters,
+    )?;
+    let completion_guard = submissions
+        .iter()
+        .map(|submission| submission.borrow(py).completion.keepalive())
+        .collect::<Vec<_>>();
+    let mut results = Vec::with_capacity(submissions.len());
+    for ((submission, input_rows), kept_rows) in
+        submissions.into_iter().zip(input_ranges).zip(output_rows)
+    {
+        let result = Py::new(
+            py,
+            ScheduledBatchResult {
+                submission: submission.clone_ref(py),
+                input_rows,
+                kept_rows,
+            },
+        );
+        match result {
+            Ok(result) => results.push(result),
+            Err(error) => return Err(construction_error(py, context, error, &completion_guard)),
+        }
+    }
+    Ok(results)
+}
+
+/// Accepted device work and the tensor it writes; callers observe completion in batches.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.decoder")]
+pub(crate) struct Submission {
+    output: Py<HbmTensor>,
+    completion: CompletionLease,
+}
+
+/// One decoder submission and the scheduled input rows it covers and returns.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine.decoder")]
+pub(crate) struct ScheduledBatchResult {
+    submission: Py<Submission>,
+    input_rows: Range<usize>,
+    kept_rows: Vec<usize>,
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl ScheduledBatchResult {
+    /// The accepted device work for this chunk.
+    #[getter]
+    fn submission(&self, py: Python<'_>) -> Py<Submission> {
+        self.submission.clone_ref(py)
+    }
+
+    /// The half-open range of scheduled input rows submitted in this chunk.
+    #[getter]
+    #[gen_stub(override_return_type(type_repr = "range"))]
+    fn input_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyRange>> {
+        PyRange::new(
+            py,
+            self.input_rows.start.try_into()?,
+            self.input_rows.end.try_into()?,
+        )
+    }
+
+    /// Indexes of retained output rows in the original scheduled batch.
+    #[getter]
+    fn kept_rows(&self) -> Vec<usize> {
+        self.kept_rows.clone()
+    }
+}
+
+impl Submission {
+    /// The output dimensions without waiting for the device call.
+    pub(crate) fn output_shape(&self, py: Python<'_>) -> Vec<usize> {
+        self.output.borrow(py).shape.clone()
+    }
+
+    pub(crate) fn wait_for_completion(&self, py: Python<'_>) -> Result<(), Error> {
+        Ok(self.completion.wait(py)?)
+    }
+
+    /// Wait for this call and return its output as a host NumPy array.
+    pub(crate) fn to_host_numpy(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
+        self.wait_for_completion(py)?;
+        self.to_host_numpy_ready(py)
+    }
+
+    /// Copy output after a batched caller has already observed every completion.
+    pub(crate) fn to_host_numpy_ready(&self, py: Python<'_>) -> Result<Py<PyAny>, Error> {
+        self.output.borrow(py).to_host_numpy(py)
+    }
+}
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Submission {
+    /// Output dimensions without waiting for the device call.
+    #[getter]
+    fn shape(&self, py: Python<'_>) -> Vec<usize> {
+        self.output_shape(py)
+    }
+
+    /// The output tensor written by this call.
+    #[getter]
+    fn output(&self, py: Python<'_>) -> Py<HbmTensor> {
+        self.output.clone_ref(py)
+    }
 }
 
 /// One sequence's `tokens` after the `cached` positions its blocks hold: row `i`, position
@@ -362,7 +1069,7 @@ impl Group {
     #[getter]
     fn kind(&self) -> Kind {
         match self.0.kind {
-            decoder::Kind::Paged => Kind::Paged {},
+            decoder::Kind::Paged { .. } => Kind::Paged {},
             decoder::Kind::State => Kind::State {},
             decoder::Kind::Cross { length } => Kind::Cross { length },
         }
@@ -371,7 +1078,10 @@ impl Group {
     /// Positions a row attends back to in a sliding window; `None` attends the whole history.
     #[getter]
     fn window(&self) -> Option<usize> {
-        self.0.window
+        match self.0.kind {
+            decoder::Kind::Paged { window } => window,
+            decoder::Kind::State | decoder::Kind::Cross { .. } => None,
+        }
     }
 }
 
@@ -434,6 +1144,7 @@ impl Cache {
             Ok(HbmBuffer {
                 inner: layer.alias(..)?,
                 context: self.context.clone(),
+                completion: None,
             })
         };
         self.inner.layers().iter().map(layer).collect()

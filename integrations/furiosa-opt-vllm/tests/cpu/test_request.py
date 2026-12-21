@@ -11,7 +11,6 @@ from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.generation import draw, record, report
-from furiosa_opt_vllm.generation.sequence import prompt_prefix
 from furiosa_opt_vllm.request import update
 from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Sampling
@@ -177,6 +176,29 @@ def test_keeps_resent(runner: Runner, later: bool) -> None:
     assert batch.req_output_token_ids[index] == [7]
 
 
+@pytest.mark.parametrize("generated", [[6], [6, 8]], ids=["shorter", "same-length"])
+def test_restores_v1_confirmed_tokens_after_reset(runner: Runner, generated: list[int]) -> None:
+    """V1's authoritative tokens replace optimistic tokens after a cache reset."""
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    request = runner.requests["a"]
+    runner.extend(request, [7, 9])
+    step = schedule(runner, {}, {"a": 2}, {})
+    step.scheduled_cached_reqs.resumed_req_ids = {"a"}
+    step.scheduled_cached_reqs.all_token_ids = {"a": [1, 2, *generated]}
+    step.scheduled_cached_reqs.new_block_ids = [([1],)]
+    step.scheduled_cached_reqs.num_computed_tokens = [0]
+
+    update(runner, step)
+
+    batch = runner.input_batch
+    index = batch.req_id_to_index["a"]
+    assert request.output_token_ids == generated
+    assert request.block_ids == ([1],)
+    assert batch.req_output_token_ids[index] == generated
+    known = batch.token_ids_cpu[index, : batch.num_tokens_no_spec[index]]
+    assert list(map(int, known)) == [1, 2, *generated]
+
+
 def test_continues_stream(runner: Runner) -> None:
     """A seeded request draws the same token after preemption as an equal request that ran on."""
     params = SamplingParams(temperature=1, seed=7)
@@ -272,13 +294,47 @@ def test_restores_pending(runner: Runner) -> None:
     assert runner.requests == {} and runner.draws == {}
 
 
-def test_prompt_prefix() -> None:
-    decode = [str(i) for i in range(16)]
-    prompts = [req for req in decode for _ in range(16)]
-    assert prompt_prefix(decode, 8) == 16
-    assert prompt_prefix(prompts[:128], 8) == 128
-    assert prompt_prefix(prompts[:144], 8) == 128
-    mixed = ["decode", *prompts[:240]]
-    assert prompt_prefix(mixed, 8) == 129
-    assert prompt_prefix(mixed[129:], 8) == 112
-    assert prompt_prefix(mixed, None) == 241
+@pytest.mark.parametrize("collect_first", [True, False], ids=["collected", "deferred"])
+def test_prefill_token_survives_first_decode(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch, collect_first: bool
+) -> None:
+    """The first decode reads the prefill token before or after its deferred host collection."""
+    from types import SimpleNamespace
+
+    import furiosa_opt_engine as engine
+    from furiosa_opt_vllm import generation
+    from furiosa_opt_vllm.decoder import Decoder
+    from furiosa_opt_vllm.generation import paged, sequence
+
+    work = object()
+    feeds = []
+
+    def forward(*args):
+        rows, feed = args[-2:]
+        feeds.append(feed)
+        return [
+            SimpleNamespace(submission=work, input_rows=range(len(rows)), kept_rows=[len(rows) - 1])
+        ]
+
+    monkeypatch.setattr(paged, "forward", forward)
+    monkeypatch.setattr(generation, "read", lambda tokens: {key: [7] for key in tokens})
+    output = int(engine.decoder.Output.TOKENS)
+    assert output == engine.decoder.Output.TOKENS and output is not engine.decoder.Output.TOKENS
+    model = Decoder(
+        SimpleNamespace(output=output, forward_scheduled_batch=None), object(), None, None, None, 32
+    )
+    step = schedule(runner, {"a": [1, 2]}, {}, {})
+    update(runner, step)
+    sequence.forward(runner, model, step)
+    result = generation.sample(runner, None)
+    if collect_first:
+        result.get_output()
+    step = schedule(runner, {}, {"a": 1}, {})
+    update(runner, step)
+    sequence.forward(runner, model, step)
+    assert runner.requests["a"].num_computed_tokens == 3
+    assert (feeds[-1].host_token_ids, feeds[-1].fed) == (
+        ([7], {}) if collect_first else (None, {0: (work, 0)})
+    )
+    if not collect_first:
+        assert result.get_output().sampled_token_ids == [[7]]
