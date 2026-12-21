@@ -263,6 +263,24 @@ pub(crate) trait Partition: Sized {
         partial: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, P>,
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
+        Self::attend_with_values::<Count, Histories, MaskRows, _, _, _, _, _>(
+            device, query, key, value, bias, partial, lse, None,
+        );
+    }
+
+    // Fill the value registers only on first use. Returning them keeps
+    // the fill after the softmax, including on independent histories
+    // where the keys alone can occupy the whole tensor register file.
+    fn attend_with_values<Count: M, Histories: M, MaskRows: M, Q: M, K: M, B: M, P: M, L: M>(
+        device: &mut Device,
+        query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
+        key: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        value: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+        partial: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, P>,
+        lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
+        prepared: Option<Values<Self, Histories>>,
+    ) -> Values<Self, Histories> {
         let logits: Slots<Self, Count, f32> =
             qk_logits::<Self, Count, Histories, MaskRows, _, _, _>(device, query, key, bias)
                 .commit_trim::<m![{ Self::Keys } % 8]>()
@@ -398,7 +416,10 @@ pub(crate) trait Partition: Sized {
         let mut b = Partial::<Self, Count>::new();
         // The BF16 softmax and its rounding residual use the same value
         // rows. Keep one transposed copy for both contractions.
-        let value = values::<Self, Histories, _>(device, value);
+        let value = match prepared {
+            Some(v) => v,
+            None => values::<Self, Histories, _>(device, value),
+        };
         weighted_sum::<Self, Count, Histories, _>(device, &high, &total, &value, a.view_mut());
         weighted_sum::<Self, Count, Histories, _>(device, &low, &total, &value, b.view_mut());
         // Interleave complete head rows and sum the two FP32 terms in
@@ -416,6 +437,7 @@ pub(crate) trait Partition: Sized {
         >(device, (a.view(), b.view()))
         .commit_trim::<m![{ Self::Head } % 8]>()
         .commit_view(partial);
+        value
     }
 
     fn fold(
@@ -595,7 +617,7 @@ pub(crate) trait Partition: Sized {
 const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
-type Values<G, Count> = TrfTensor<
+pub(super) type Values<G, Count> = TrfTensor<
     bf16,
     Chip<G>,
     <G as Partition>::Cluster,

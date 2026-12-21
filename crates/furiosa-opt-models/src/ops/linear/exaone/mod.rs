@@ -186,31 +186,90 @@ fn column<D: VeScalar, R: AxisName, C: M>(
     (column, register)
 }
 
-/// Every active slice ranks one row. Count how many peers beat each
-/// candidate, then pick the eight payloads in increasing order of count.
-fn winners<R: AxisName, C: M>(
+type Parts<R> = m![1#(16/R),Candidate/8,R];
+/// For one or two rows split the 128 candidates across 16 slices.
+/// Each slice compares its eight candidates with the same 128 peers.
+fn column16<D: VeScalar, R: AxisName, C: M>(
     device: &mut Device,
-    scores: &Each<f32, R, C>,
-    ranks: &Each<i32, R, C>,
-    payload: &Each<i32, R, C>,
-) -> Slots<i32, R, C> {
-    const {
-        assert!(Candidate::SIZE == E::SIZE && E::SIZE == 128);
-    }
-    type PeerPackets = m![Candidate, E / 8];
-    type PeerHalves = m![Candidate, E / 4];
-    type Differences<R, C> = DmTensor<f32, Chips, C, m![R # 256], m![Candidate, E]>;
-    let (_, candidate) = column(device, scores);
-    let diff: Differences<R, C> = device
+    values: &Each<D, R, C>,
+) -> (
+    DmTensor<D, Chips, C, Parts<R>, m![E]>,
+    VrfTensor<D, Chips, C, Parts<R>, m![Candidate%8,1#8]>,
+) {
+    // SAFETY: Candidate and E enumerate the same experts in ID order.
+    let values = unsafe {
+        values
+            .view()
+            .reshape::<Chips, C, m![1#(16/R),1#16,R], m![Candidate]>()
+    };
+    let shards: DmTensor<D, Chips, C, Parts<R>, m![1#16,Candidate % 8]> = device
+        .sub
+        .begin(values)
+        .fetch::<m![Candidate / 8], m![Candidate % 8]>()
+        .switch::<Parts<R>, m![1#16]>(SwitchConfig::InterTranspose {
+            slice1: 16,
+            slice0: R::SIZE,
+            time0: 1,
+        })
+        .collect::<m![1#16], m![Candidate % 8]>()
+        .commit_trim::<m![Candidate % 8]>()
+        .commit();
+    let column: DmTensor<D, Chips, C, Parts<R>, m![Candidate%8,1#2]> = device
+        .sub
+        .begin(shards.view())
+        .fetch::<m![Candidate % 8 / 8, 1], m![Candidate % 8]>()
+        .collect::<m![Candidate % 8 / 8, 1], m![Candidate % 8]>()
+        .transpose::<m![Candidate % 8], m![1 # 8]>()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
+    let register = device
+        .sub
+        .begin(column.view())
+        .fetch::<m![Candidate % 8], m![1 # 2]>()
+        .collect::<m![Candidate % 8], m![1 # 8]>()
+        .to_vrf();
+
+    let repeated: DmTensor<D, Chips, C, m![1#(16/R),16,R], m![Candidate]> = device
+        .sub
+        .begin(shards.view())
+        .fetch::<m![Candidate % 8 / 8], m![Candidate % 8]>()
+        .switch::<m![1#(16/R),16,R], m![Candidate / 8]>(SwitchConfig::Broadcast1 {
+            slice1: 16,
+            slice0: R::SIZE,
+        })
+        .collect::<m![Candidate / 8], m![Candidate % 8]>()
+        .commit_trim::<m![Candidate % 8]>()
+        .commit();
+    // SAFETY: the broadcast restores all 128 experts in ID order.
+    (unsafe { repeated.reshape() }, register)
+}
+
+/// Each of the B candidates is compared with all expert scores. Returning
+/// the extra rank data avoids re-transposing it for the final selection.
+fn compare_positions<B: M, C: M, S: M, T>(
+    device: &mut Device,
+    scores: &DmTensor<f32, Chips, C, S, m![E]>,
+    candidate: VrfTensor<f32, Chips, C, S, m![{B},1#8]>,
+    ranks: impl FnOnce(
+        &mut Device,
+    ) -> (
+        VrfTensor<i32, Chips, C, S, m![E]>,
+        VrfTensor<i32, Chips, C, S, m![{B},1#8]>,
+        T,
+    ),
+) -> (DmTensor<i32, Chips, C, S, B>, T) {
+    type PeerPackets<B> = m![{ B }, E / 8];
+    type PeerHalves<B> = m![{ B }, E / 4];
+    let diff: DmTensor<f32, Chips, C, S, m![{ B }, E]> = device
         .main
         .begin(scores.view())
-        .fetch::<PeerPackets, Packet>()
-        .collect::<PeerPackets, Packet>()
+        .fetch::<PeerPackets<B>, Packet>()
+        .collect::<PeerPackets<B>, Packet>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<PeerHalves, Half>()
+        .vector_narrow_split::<PeerHalves<B>, Half>()
         .vector_fp_binary_with_mode(FpBinaryOp::SubF, BinaryArgMode::Mode10, &candidate)
-        .vector_widen_concat::<PeerPackets, Packet>()
+        .vector_widen_concat::<PeerPackets<B>, Packet>()
         .vector_final()
         .commit_trim::<Packet>()
         .commit();
@@ -218,13 +277,12 @@ fn winners<R: AxisName, C: M>(
     // makes subtracting any peer rank in 0..128 preserve that sign.
     // On a tie compare 127 - ID instead, so the lower ID wins. The
     // signed shift yields -1 per better peer and zero otherwise.
-    let (rank_column, candidate_rank) = column(device, ranks);
-    let peer_rank = register(device, ranks);
-    let position: DmTensor<i32, Chips, C, m![R # 256], m![Candidate]> = device
+    let (peer_rank, candidate_rank, extra) = ranks(device);
+    let position: DmTensor<i32, Chips, C, S, B> = device
         .main
         .begin(diff.view())
-        .fetch::<PeerPackets, Packet>()
-        .collect::<PeerPackets, Packet>()
+        .fetch::<PeerPackets<B>, Packet>()
+        .collect::<PeerPackets<B>, Packet>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Equal(0.0),
@@ -240,16 +298,62 @@ fn winners<R: AxisName, C: M>(
         )
         .vector_fxp(FxpBinaryOp::SubFxp, &peer_rank)
         .vector_fxp(FxpBinaryOp::ArithRightShift, 31)
-        .vector_narrow_split::<PeerHalves, Half>()
-        .vector_intra_slice_reduce::<E, m![Candidate], m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
+        .vector_narrow_split::<PeerHalves<B>, Half>()
+        .vector_intra_slice_reduce::<E, B, m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
-        .transpose::<m![Candidate / 2], m![Candidate % 2 # 8]>()
+        .transpose::<m![{ B } / 2], m![Candidate % 2 # 8]>()
         .commit_trim::<m![Candidate % 2]>()
         .commit();
-    // SAFETY: restore the original expert axis after the reduction.
-    let position: Each<i32, R, C> = unsafe { position.reshape() };
-
+    (position, extra)
+}
+/// Count how many peers beat each
+/// candidate, then pick the eight payloads in increasing order of count.
+fn winners<R: AxisName, C: M>(
+    device: &mut Device,
+    scores: &Each<f32, R, C>,
+    ranks: &Each<i32, R, C>,
+    payload: &Each<i32, R, C>,
+) -> Slots<i32, R, C> {
+    const {
+        assert!(Candidate::SIZE == E::SIZE && E::SIZE == 128);
+    }
+    let (position, rank_column): (Each<i32, R, C>, Column<i32, R, C>) = if const { R::SIZE <= 2 } {
+        let (inputs, candidate) = column16(device, scores);
+        let (position, ()) =
+            compare_positions::<m![Candidate % 8], _, _, _>(device, &inputs, candidate, |device| {
+                let (peers, candidate_rank) = column16(device, ranks);
+                let peer_rank = device
+                    .sub
+                    .begin(peers.view())
+                    .fetch::<Packets, Packet>()
+                    .collect::<Packets, Packet>()
+                    .to_vrf::<m![E]>();
+                (peer_rank, candidate_rank, ())
+            });
+        let position: DmTensor<i32, Chips, C, m![1#(16/R),16,R], m![Candidate]> = device
+            .sub
+            .begin(position.view())
+            .fetch::<m![1], m![Candidate % 8]>()
+            .switch::<m![1#(16/R),16,R], m![Candidate / 8]>(SwitchConfig::Broadcast1 {
+                slice1: 16,
+                slice0: R::SIZE,
+            })
+            .collect::<m![Candidate / 8], m![Candidate % 8]>()
+            .commit_trim::<m![Candidate % 8]>()
+            .commit();
+        // SAFETY: reunite the consecutive eight-candidate groups.
+        (unsafe { position.reshape() }, column(device, ranks).0)
+    } else {
+        let (_, candidate) = column(device, scores);
+        let (position, column) =
+            compare_positions::<m![Candidate], _, _, _>(device, scores, candidate, |device| {
+                let (rank_column, candidate_rank) = column(device, ranks);
+                (register(device, ranks), candidate_rank, rank_column)
+            });
+        // SAFETY: restore the original expert axis after the reduction.
+        (unsafe { position.reshape() }, column)
+    };
     // Subtract 127 from the first eight reverse ranks to get 0, -1, ..., -7.
     // SAFETY: partition the same contiguous column into groups of eight.
     let rows = unsafe {

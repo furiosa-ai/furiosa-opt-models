@@ -48,14 +48,22 @@ async fn replicated<D: MaterializableScalar, V: M>(
 #[tokio::test(flavor = "current_thread")]
 async fn biased_selection_uses_unbiased_weights() {
     let mut device = furiosa_opt_models::tests::open(routed.topology());
+    // The short path splits the candidate axis. Exercise it with both
+    // widths and retain the unsplit comparison at four rows.
+    check_selection::<Single>(&mut device).await;
+    check_selection::<furiosa_opt_models::tensor::axis::Rows<2>>(&mut device).await;
+    check_selection::<Rows>(&mut device).await;
+}
+
+async fn check_selection<R: AxisName>(device: &mut Device) {
     let mut weight = vec![bf16::from_f32(0.); E::SIZE * Hidden::SIZE];
-    let mut x = vec![bf16::from_f32(0.); Rows::SIZE * Hidden::SIZE];
+    let mut x = vec![bf16::from_f32(0.); R::SIZE * Hidden::SIZE];
     let mut bias = vec![-2f32; E::SIZE];
     let mut expected = Vec::new();
     bias[123] = -1.75;
     bias[25] = -1.875;
     bias[120] = -1.9999;
-    for r in 0..Rows::SIZE {
+    for r in 0..R::SIZE {
         x[r * Hidden::SIZE + r] = bf16::from_f32(1.);
         let mut scores = Vec::new();
         for e in 0..E::SIZE {
@@ -88,23 +96,21 @@ async fn biased_selection_uses_unbiased_weights() {
         );
     }
     let mut router = Router {
-        gate: Linear::new(Weight::new(replicated(&mut device, &weight).await)),
-        e_score_correction_bias: replicated(&mut device, &bias).await,
-        order: TopK::new(
-            replicated(&mut device, &(0..E::SIZE as i32).rev().collect::<Vec<_>>()).await,
-        ),
+        gate: Linear::new(Weight::new(replicated(device, &weight).await)),
+        e_score_correction_bias: replicated(device, &bias).await,
+        order: TopK::new(replicated(device, &(0..E::SIZE as i32).rev().collect::<Vec<_>>()).await),
     };
-    let input: Tokens<Rows, Hidden> = replicated(&mut device, &x).await;
-    let (ids, weights) = launch(routed, (&mut device, &router, &input))
+    let input: Tokens<R, Hidden> = replicated(device, &x).await;
+    let (ids, weights) = launch(routed, (&mut *device, &router, &input))
         .await
         .unwrap();
     let ids = ids
-        .to_host::<m![{ Chips }, Rows, Eight]>(&mut device.pdma)
+        .to_host::<m![{ Chips }, R, Eight]>(&mut device.pdma)
         .await
         .unwrap()
         .into_vec();
     let weights = weights
-        .to_host::<m![{ Chips }, Rows, Eight]>(&mut device.pdma)
+        .to_host::<m![{ Chips }, R, Eight]>(&mut device.pdma)
         .await
         .unwrap()
         .into_vec();
@@ -127,14 +133,14 @@ async fn biased_selection_uses_unbiased_weights() {
             correction[id] = value;
         }
     }
-    router.e_score_correction_bias = replicated(&mut device, &correction).await;
+    router.e_score_correction_bias = replicated(device, &correction).await;
     x.fill(bf16::from_f32(0.));
-    let input: Tokens<Rows, Hidden> = replicated(&mut device, &x).await;
-    let (ids, _) = launch(routed, (&mut device, &router, &input))
+    let input: Tokens<R, Hidden> = replicated(device, &x).await;
+    let (ids, _) = launch(routed, (&mut *device, &router, &input))
         .await
         .unwrap();
     let ids = ids
-        .to_host::<m![{ Chips }, Rows, Eight]>(&mut device.pdma)
+        .to_host::<m![{ Chips }, R, Eight]>(&mut device.pdma)
         .await
         .unwrap()
         .into_vec();
@@ -370,6 +376,22 @@ async fn assert_prefill_rows<Wide: AxisName>(
     actual: &[bf16],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let source = |r: usize| (r * 37 + (r / 128) * 11) % 128;
+    assert_routed_rows::<Wide>(device, block, x, actual, source).await?;
+    if Wide::SIZE == 1024 {
+        // Every token picks the same eight experts. Each expert fills
+        // sixteen complete 64-row groups, leaving no 32-row tail.
+        assert_routed_rows::<Wide>(device, block, x, actual, |_| 0).await?;
+    }
+    Ok(())
+}
+
+async fn assert_routed_rows<Wide: AxisName>(
+    device: &mut Device,
+    block: &Routed<Hidden>,
+    x: &[bf16],
+    actual: &[bf16],
+    source: impl Fn(usize) -> usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let joined: Vec<_> = (0..Wide::SIZE)
         .flat_map(|r| {
             x[source(r) * Hidden::SIZE..][..Hidden::SIZE]
