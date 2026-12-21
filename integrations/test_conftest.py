@@ -33,6 +33,18 @@ def test_checkpoint_option_preserves_local_paths(tmp_path: Path) -> None:
         checkpoints.checkpoint_path(missing)
 
 
+def test_h3_checkpoint_selects_release_profile(tmp_path: Path) -> None:
+    from integrations.h3 import checkpoint
+
+    root = tmp_path / "MiniMax-H3"
+    profile = root / "FL2VA"
+    profile.mkdir(parents=True)
+    (root / "model_index.json").write_text(json.dumps({"_class_name": "MiniMaxH3ModularPipeline"}))
+    (profile / "model_index.json").write_text(json.dumps({"_minimax_h3": {"partition": "fl2va"}}))
+    assert checkpoint(root) == profile
+    assert checkpoint(profile) == profile
+
+
 class SampleTuple(NamedTuple):
     name: str
     size: int

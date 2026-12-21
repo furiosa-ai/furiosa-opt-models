@@ -57,6 +57,10 @@ for name in ("models--MiniMaxAI--MiniMax-H3/snapshots/test/FL2VA", "MiniMax-H3/F
         },
     }))
     paths.append(str(checkpoint))
+    (checkpoint.parent / "model_index.json").write_text(json.dumps({
+        "_class_name": "MiniMaxH3ModularPipeline", "_diffusers_version": "0.36.0.dev0",
+    }))
+    paths.append(str(checkpoint.parent))
 for path in paths:
     info = get_model_info(path, backend="sglang")
     assert info is not None, path
@@ -70,7 +74,8 @@ for path in paths:
         )
         pipeline._model_index = None
         assert pipeline._load_config()["_minimax_h3"]["partition"] == "fl2va"
-        assert pipeline.model_path == path
+        expected = Path(path) if Path(path).name == "FL2VA" else Path(path) / "FL2VA"
+        assert pipeline.model_path == str(expected)
 """
     environment = os.environ | {
         "SGLANG_EXTERNAL_MODEL_PACKAGE": "furiosa_opt_sglang.minimax_h3",

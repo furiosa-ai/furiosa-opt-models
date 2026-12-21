@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,9 @@ JIT_SCRIPT_DEPRECATION = (
 
 
 def checkpoint(selected: Path) -> Path:
-    path = selected if (selected / "model_index.json").is_file() else selected / "FL2VA"
+    index = selected / "model_index.json"
+    release = json.loads(index.read_text()).get("_minimax_h3") if index.is_file() else None
+    path = selected if isinstance(release, dict) else selected / "FL2VA"
     if not path.is_dir():
         pytest.fail(f"FL2VA checkpoint directory missing at {path}", pytrace=False)
     revision = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -89,12 +90,10 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
                 verify_model_config_and_directory,
             )
 
-            # model_path is the sole selector; a repository root resolves to the fixed profile.
-            subfolder = (
-                None
-                if (Path(self.model_path) / "model_index.json").is_file()
-                else self.default_model_subfolder
-            )
+            # A modular repository also has an index; only the release marker selects a profile.
+            index = Path(self.model_path) / "model_index.json"
+            release = json.loads(index.read_text()).get("_minimax_h3") if index.is_file() else None
+            subfolder = None if isinstance(release, dict) else self.default_model_subfolder
             # H3's video VAE weights live under source_path. The engine validates that
             # weight tree; SGLang's flat component-weight glob is not this profile's layout.
             model_root = maybe_download_model(
