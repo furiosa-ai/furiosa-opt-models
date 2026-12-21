@@ -7,9 +7,9 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from integrations.vllm_test_support import leased_llm, post
 from integrations.conftest import Session
 from integrations.reference import ScoreReference
+from integrations.vllm_test_support import leased_llm, post
 
 if TYPE_CHECKING:
     import torch
