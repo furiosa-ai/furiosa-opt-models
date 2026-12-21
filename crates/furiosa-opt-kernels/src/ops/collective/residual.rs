@@ -60,10 +60,9 @@ axes![Four = 4, ChipPair = 2];
 // the high bit selects the FP32 pair (0,1) or (2,3).
 type Sources = m![ChipPair, Term];
 type Count<T, W> = Symbol<Quarter<Packets<T, W>>>;
-/// Row i maps destination d to source i XOR d.
-const PEERS: [[usize; 4]; 4] = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 3, 0, 1], [3, 2, 1, 0]];
-type Gathered<R, S, C> = DmTensor<bf16, Chips, C, Slices<S>, m![Four, R, Packet]>;
-type Parts<R, S, C> = Gathered<Quarter<R>, S, C>;
+type Divided<T, W> =
+    m![T / ({Symbol<RowsPerCluster<T>>}), {Symbol<Lanes<T,W>>}, Four, {Count<T,W>}, Packet];
+type DividedRows<R, T, W> = m![{Pass<R,T>}, {Divided<T,W>}];
 type Received<T, W> = DmTensor<
     bf16,
     m![Four],
@@ -88,6 +87,10 @@ impl<R: AxisName> AxisName for Quarter<R> {
 // Keeping Four outermost makes that partition visible to tensor DMA.
 type Band<T, W> = m![T / ({Symbol<RowsPerCluster<T>>}), {Symbol<Lanes<T,W>>}, {Count<T,W>}, Packet];
 type ByOwner<T, W> = m![Four,{Band<T,W>}];
+// Gather into local HBM before filling the reduction stripes. The peer
+// transfer into contiguous HBM plus a local read is faster than sending
+// directly to the destination slices. Sources stay in chip order.
+type Incoming<T, W> = HbmTensor<bf16, m![Four], m![{Sources},{Band<T,W>}]>;
 
 /// A chip-local update already in HBM or the sum of two BF16 branches.
 /// Combine branches in the tile used by the reduction to avoid a round trip.
@@ -95,6 +98,17 @@ trait Partial<R: AxisName, W: AxisName> {
     fn stripe<T: AxisName>(&self, device: &mut Device, pass: usize) -> Stripe<T, W>;
 
     fn scatter(&self, device: &mut Device) -> Received<R, W>;
+
+    fn exchange<T: AxisName>(&self, device: &mut Device, pass: usize) -> Received<T, W> {
+        let local = self.stripe::<T>(device, pass);
+        // SAFETY: split each stripe into four consecutive quarters,
+        // and relabel the source chips without changing their order.
+        let parts = unsafe {
+            local
+                .reshape::<Sources, Cluster<T>, Slices<Lanes<T, W>>, m![Four,{Count<T,W>},Packet]>()
+        };
+        parts.to_dm(&mut device.tdma)
+    }
 }
 
 impl<R: AxisName, W: AxisName> Partial<R, W> for Rows<R, W> {
@@ -106,13 +120,23 @@ impl<R: AxisName, W: AxisName> Partial<R, W> for Rows<R, W> {
             .to_dm(&mut device.tdma)
     }
 
+    fn exchange<T: AxisName>(&self, device: &mut Device, pass: usize) -> Received<T, W> {
+        let mut received = Received::<T, W>::new();
+        // SAFETY: same partition as stripe(), with the four quarters
+        // named so DMA can deliver each directly to its owner from HBM.
+        unsafe { self.view().reshape::<Sources, DividedRows<R, T, W>>() }
+            .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 # ({Pass<R,T>}), {Divided<T,W>}]>(pass)
+            .to_dm_view(&mut device.tdma, received.view_mut());
+        received
+    }
+
     fn scatter(&self, device: &mut Device) -> Received<R, W> {
-        let mut received = Received::<R, W>::new();
+        let mut received = Incoming::<R, W>::new();
         // SAFETY: four consecutive quarters, each split between clusters
         // and then into the same number of stripes per cluster.
         unsafe { self.view().reshape::<Sources, ByOwner<R, W>>() }
-            .to_dm_view(&mut device.tdma, received.view_mut());
-        received
+            .to_hbm_view(&mut device.tdma, received.view_mut());
+        received.to_dm(&mut device.tdma)
     }
 }
 
@@ -143,7 +167,10 @@ impl<R: AxisName, W: AxisName> Partial<R, W> for (&Rows<R, W>, &Rows<R, W>) {
                 (&routed, &shared),
             )
             .commit();
-        both.to_dm(&mut device.tdma)
+        let mut received = Incoming::<R, W>::new();
+        both.view()
+            .to_hbm_view(&mut device.tdma, received.view_mut());
+        received.to_dm(&mut device.tdma)
     }
 }
 
@@ -157,11 +184,7 @@ impl<R: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<R, W>, P)> for AllRed
             assert!(W::SIZE.is_multiple_of(64) && W::SIZE <= 64 * 256);
         }
         if const { R::SIZE >= 16 || (R::SIZE == 8 && W::SIZE.is_multiple_of(128)) } {
-            tiled::<R, Tile<R, W, true>, W>(device, input, residual, |device, tile, prior| {
-                self.quarters::<Packets<Tile<R, W, true>, W>, Lanes<Tile<R, W, true>, W>, _>(
-                    device, tile, prior,
-                )
-            })
+            quarters::<R, Tile<R, W, true>, W>(device, input, residual)
         } else {
             tiled::<R, Tile<R, W, false>, W>(device, input, residual, |device, tile, prior| {
                 self.whole::<Packets<Tile<R, W, false>, W>, Lanes<Tile<R, W, false>, W>, _>(
@@ -192,60 +215,48 @@ impl AllReduce<Parallel<4>> {
         let update = rounded::<R, S, f32, _>(device, pair, peer);
         rounded::<R, S, bf16, _>(device, prior, update)
     }
-    fn quarters<R: AxisName, S: AxisName, C: M>(
-        &self,
-        device: &mut Device,
-        tile: Local<bf16, R, S, C>,
-        prior: Local<bf16, R, S, C>,
-    ) -> Local<bf16, R, S, C> {
-        // Chip d receives quarter d from every chip. The four operands
-        // arrive in XOR order, which preserves the (0,1) and (2,3) FP32 pairs.
-        // SAFETY: both quarter axes partition consecutive packets.
-        let parts: Parts<R, S, C> = unsafe { tile.reshape() };
-        let prior: Parts<R, S, C> = unsafe { prior.reshape() };
-        let quarter = |device: &mut Device, peers: [usize; 4]| {
-            parts
-                .chip_shuffle(peers)
-                .chip_slice::<m![Four], m![{Symbol<Quarter<R>>}, Packet]>(PEERS[0])
-                .to_dm::<m![{Symbol<Quarter<R>>}, Packet]>(&mut device.tdma)
-        };
-        let first = quarter(device, PEERS[1]);
-        let local = quarter(device, PEERS[0]);
-        let second = quarter(device, PEERS[2]);
-        let third = quarter(device, PEERS[3]);
-        let pair = add::<Quarter<R>, S, bf16, _>(device, local, first);
-        let peer = add::<Quarter<R>, S, bf16, _>(device, second, third);
-        let part = rounded::<Quarter<R>, S, f32, _>(device, pair, peer);
-        let owned = prior
-            .chip_slice::<m![Four], m![{Symbol<Quarter<R>>},Packet]>(PEERS[0])
-            .to_dm::<m![{Symbol<Quarter<R>>},Packet]>(&mut device.tdma);
-        let part = rounded::<Quarter<R>, S, bf16, _>(device, owned, part);
-        self.gather::<R, S, _>(device, part)
-    }
+}
 
-    fn gather<R: AxisName, S: AxisName, C: M>(
-        &self,
-        device: &mut Device,
-        input: Local<bf16, Quarter<R>, S, C>,
-    ) -> Local<bf16, R, S, C> {
-        // Chip d receives quarter i XOR d at slot i. The same XOR map
-        // orders the slots back into their original contiguous row order.
-        let parts = peers::<Quarter<R>, S, _>(device, &input);
-        let mut ordered = Parts::<R, S, C>::new();
-        #[unroll]
-        for i in 0..4 {
-            parts
-                .chip_slice::<m![Four], m![{Symbol<Quarter<R>>}, Packet]>(PEERS[i])
-                .to_dm_view(
-                    &mut device.tdma,
-                    ordered
-                        .view_mut()
-                        .tile::<m![Four], 1, m![Four = 1 #{!} 4,{Symbol<Quarter<R>>},Packet]>(i),
-                );
+/// Each chip reduces a quarter of every stripe. Stream the two FP32
+/// pair additions, so the quarter need not fit in a vector register.
+fn quarters<R: AxisName, T: AxisName, W: AxisName>(
+    device: &mut Device,
+    input: impl Partial<R, W>,
+    residual: &Rows<R, W>,
+) -> Rows<R, W> {
+    let mut output = HbmTensor::<bf16, m![4], DividedRows<R, T, W>>::new();
+    // SAFETY: the residual is replicated. Match the same quarter on
+    // every chip as the exchange uses for its local part.
+    let prior = unsafe { residual.view().reshape::<m![4], DividedRows<R, T, W>>() };
+    let mut update = |device: &mut Device, pass: usize| {
+        let received = input.exchange::<T>(device, pass);
+        let part = reduce(device, received, |device| {
+            let mut owned = Owned::<T, W>::new();
+            prior
+                .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 # ({Pass<R,T>}), {Divided<T,W>}]>(pass)
+                .to_dm_view(&mut device.tdma, owned.view_mut());
+            owned
+        });
+        // Gather the four quarters straight into replicated HBM.
+        part.view().to_hbm_view(
+            &mut device.tdma,
+            output
+                .view_mut()
+                .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 #{!} ({Pass<R,T>}), {Divided<T,W>}]>(pass),
+        );
+    };
+    // A static single pass avoids carrying the HBM destination through
+    // a nested device loop inside the sparse-layer loop.
+    if const { <Pass<R, T> as M>::SIZE == 1 } {
+        update(device, 0);
+    } else {
+        for pass in 0..<Pass<R, T> as M>::SIZE {
+            update(device, pass);
         }
-        // SAFETY: concatenate the four adjacent quarters in canonical order.
-        unsafe { ordered.reshape() }
     }
+    // SAFETY: the four adjacent quarters make up the original stripe
+    // and each output chip holds the same complete row-major buffer.
+    unsafe { output.reshape() }
 }
 
 // Issue the residual read while the first two pair sums are in flight.
@@ -302,7 +313,7 @@ impl<R: AxisName, Q: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<Q, W>, P
 {
     type Output = Rows<Q, W>;
     fn forward(&self, device: &mut Device, (residual, input): (&Rows<Q, W>, P)) -> Self::Output {
-        const { assert!(R::SIZE == 4 * Q::SIZE && R::SIZE == 1024 && W::SIZE == 6144) }
+        const { assert!(R::SIZE == 4 * Q::SIZE && matches!(R::SIZE, 512 | 1024) && W::SIZE == 6144) }
         let received = input.scatter(device);
         let part = reduce::<R, W>(device, received, |device| {
             // SAFETY: each local band contains exactly Q complete rows.
@@ -415,23 +426,6 @@ fn tiled<R: AxisName, T: AxisName, W: AxisName>(
         full.view().to_hbm_view(&mut device.tdma, target);
     }
     output
-}
-
-fn peers<R: AxisName, S: AxisName, C: M>(
-    device: &mut Device,
-    input: &Local<bf16, R, S, C>,
-) -> Gathered<R, S, C> {
-    let mut parts = Gathered::<R, S, C>::new();
-    #[unroll]
-    for i in 0..4 {
-        input.chip_shuffle(PEERS[i]).to_dm_view(
-            &mut device.tdma,
-            parts
-                .view_mut()
-                .tile::<m![Four], 1, m![Four=1 #{!} 4,R,Packet]>(i),
-        );
-    }
-    parts
 }
 
 fn add<R: AxisName, S: AxisName, D: OutputScalar, C: M>(

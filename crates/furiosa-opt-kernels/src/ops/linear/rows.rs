@@ -904,8 +904,35 @@ pub(crate) fn qkv<I: AxisName, O: AxisName, Q: AxisName, R: AxisName, Chips: M, 
     let mut values = HbmTensor::new();
     let mut staged = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
     <_ as Source<I, O, R, Chips>>::to_dm(input, device, 0, &mut staged);
-    let wk = key_weight.tile::<Chunked<I, O, R>>(device, 0);
-    let wv = value_weight.tile::<Chunked<I, O, R>>(device, 0);
+    // Alternate eight-output strips of K and V within each slice. The
+    // feature groups and register fill are identical for both streams.
+    const {
+        assert!(KeptOutputs::<I, O, R>::SIZE == 8 && O::SIZE == 256);
+    }
+    axes![Stream = 2];
+    let mut coefficients: DmTensor<
+        bf16,
+        Chips,
+        Cluster<R>,
+        Slices<I, O, R>,
+        m![O%({Ns<I,O,R>})/8,Stream,O%8,I%({Ks<I,O,R>})],
+    > = DmTensor::new();
+    #[unroll]
+    for stream in 0..2 {
+        let weight = if stream == 0 {
+            key_weight
+        } else {
+            value_weight
+        };
+        weight.view().to_dm_view(
+            &mut device.tdma,
+            coefficients
+                .view_mut()
+                .tile::<m![Stream], 1, m![O%({Ns<I,O,R>})/8,Stream=1#{!}2,O%8,I%({Ks<I,O,R>})]>(
+                    stream,
+                ),
+        );
+    }
     #[unroll]
     for block in 0..Total::SIZE / RowBlock::<R>::SIZE {
         let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
@@ -925,24 +952,33 @@ pub(crate) fn qkv<I: AxisName, O: AxisName, Q: AxisName, R: AxisName, Chips: M, 
         );
         let register = fill::<I, O, R, Chips, _>(device, staged.view());
         staged = next;
-        let mut key_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
-        let mut value_rows = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
-        <() as Offset<I, O, R, Chips>>::contract(device, (&wk, &()), &register, &mut key_rows);
-        <() as Offset<I, O, R, Chips>>::contract(device, (&wv, &()), &register, &mut value_rows);
+        // Fold the same feature groups independently for each stream.
+        // This produces the interleaved order directly, before packing
+        // 128-feature transfers for the separate K and V tensors.
+        let mut pair = Result::<bf16, I, O, R, Chips, m![{B<R>}%8,Stream,O%8]>::new();
+        let sums = Contraction::<I, O>::packets::<
+            m![O % ({ Ns<I,O,R> }) / 8,Stream],
+            m![I % ({ Ks<I,O,R> }) / 4],
+            m![O % 8],
+            m![{B<R>} % ({Hr<R>}) / 8],
+            m![O % ({ Ns<I,O,R> }) / 8,Stream,{B<R>} % ({Hr<R>}) / 8,O%8],
+            m![{B<R>}%8],
+            4,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(device, &coefficients, &register)
+        .vector_init()
+        .vector_inter_slice_reduce::<Kept<I, O, R>, m![Stream, O % 8]>(InterSliceReduceOpF32::Add)
+        .vector_final();
+        Rounded::tail::<_, _, _, _, m![{ B<R> } % 8], m![Stream,O%8/4,{ B<R> } % 8], m![O % 4], _, _>(
+            sums,
+            pair.view_mut(),
+        );
         <_ as Sink<bf16, I, Q, R, Chips>>::store(&mut queries, device, &query_rows, (block, 0));
-        // Consolidate both eight-wide outputs into 128-feature packets
-        // in one transfer. The two HBM tensors stay independent.
-        const {
-            assert!(KeptOutputs::<I, O, R>::SIZE == 8 && O::SIZE == 256);
-        }
-        axes![Stream = 2];
-        let pair: Result<bf16, I, O, R, Chips, m![{B<R>}%8,Stream,O%8]> = device
-            .main
-            .begin_interleaved::<Stream, _, _, _, _, _>(key_rows.view(), value_rows.view())
-            .fetch::<m![{B<R>}%8,Stream], m![O%8 # 16]>()
-            .collect::<m![{B<R>}%8,Stream], m![O%8 # 16]>()
-            .commit_trim::<m![O % 8]>()
-            .commit();
         let packed: DmTensor<
             bf16,
             Chips,
@@ -972,7 +1008,7 @@ pub(crate) fn qkv<I: AxisName, O: AxisName, Q: AxisName, R: AxisName, Chips: M, 
     (queries, keys, values)
 }
 
-/// Keep the shared expert's activation in the same register tile for both
+/// Keep the dense or shared activation in the same register tile for both
 /// projections. Multiply the two rounded outputs directly in their slices.
 pub(crate) fn gated<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: AxisName>(
     device: &mut Device,
@@ -981,7 +1017,7 @@ pub(crate) fn gated<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: Axis
     input: &HbmTensor<bf16, Chips, m![Total, I]>,
 ) -> HbmTensor<bf16, Chips, m![Total, O]> {
     const {
-        assert!(Passes::<I, O, R>::SIZE == 1 && KeptOutputs::<I, O, R>::SIZE == 16);
+        assert!(Passes::<I, O, R>::SIZE == 1 && matches!(KeptOutputs::<I, O, R>::SIZE, 16 | 144));
     }
     let mut output = HbmTensor::new();
     let mut staged = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
@@ -1004,21 +1040,21 @@ pub(crate) fn gated<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: Axis
         let up_values = device
             .sub
             .begin(up_rows.view())
-            .fetch::<m![{B<R>}%8], m![O % 16]>()
+            .fetch::<m![{B<R>}%8,O%({Nr<I,O,R>})/16], m![O % 16]>()
             .fetch_cast::<f32>()
-            .collect::<m![{B<R>}%8,O%16/8], m![O % 8]>()
-            .to_vrf::<m![{B<R>}%8,O%16/8,O%8]>();
+            .collect::<m![{B<R>}%8,O%({Nr<I,O,R>})/8], m![O % 8]>()
+            .to_vrf::<m![{B<R>}%8,O%({Nr<I,O,R>})/8,O%8]>();
         let product: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = device
             .main
             .begin(gate_rows.view())
-            .fetch::<m![{B<R>}%8], m![O % 16]>()
+            .fetch::<m![{B<R>}%8,O%({Nr<I,O,R>})/16], m![O % 16]>()
             .fetch_cast::<f32>()
-            .collect::<m![{B<R>}%8,O%16/8], m![O % 8]>()
+            .collect::<m![{B<R>}%8,O%({Nr<I,O,R>})/8], m![O % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{B<R>}%8,O%16/4], m![O % 4]>()
+            .vector_narrow_split::<m![{B<R>}%8,O%({Nr<I,O,R>})/4], m![O % 4]>()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &up_values)
-            .vector_widen_concat::<m![{B<R>}%8,O%16/8], m![O % 8]>()
+            .vector_widen_concat::<m![{B<R>}%8,O%({Nr<I,O,R>})/8], m![O % 8]>()
             .vector_final()
             .cast::<bf16, m![O%8 # 16]>()
             .commit_trim::<m![O % 8]>()
@@ -1039,6 +1075,12 @@ pub(crate) fn prefetched<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
         assert!(Passes::<I, O, R>::SIZE == 1);
         assert!(Total::SIZE.is_multiple_of(RowBlock::<R>::SIZE));
     }
+    // For TP4 attention output and shared down, pair the groups that
+    // would otherwise read identical activations from HBM.
+    if const { Chips::SIZE == 4 && R::SIZE == 128 && O::SIZE == 6144 && matches!(I::SIZE, 512 | 2048) }
+    {
+        return paired_down(device, weight, rows);
+    }
     let mut output = HbmTensor::new();
     let mut staged = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
     <_ as Source<I, O, R, Chips>>::to_dm(rows, device, 0, &mut staged);
@@ -1054,5 +1096,90 @@ pub(crate) fn prefetched<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
         <() as Offset<I, O, R, Chips>>::contract(device, (weight, &()), &register, &mut kept);
         <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &kept, (block, 0));
     }
+    output
+}
+
+/// The output and shared down projections have eight feature groups.
+/// Read one copy of each activation for two output groups. Each group
+/// receives 32 rows per cluster. The switch broadcasts the other half
+/// into the same register lanes as a full 64-row read.
+fn paired_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: AxisName>(
+    device: &mut Device,
+    weight: &Weight<I, O, R, Chips>,
+    rows: &HbmTensor<bf16, Chips, m![Total, I]>,
+) -> HbmTensor<bf16, Chips, m![Total, O]> {
+    const {
+        assert!(Half::<R>::SIZE == 64 && I::SIZE / Chunked::<I, O, R>::SIZE == 8);
+        assert!(Total::SIZE >= RowBlock::<R>::SIZE);
+    }
+    type Input<I, O, R, Chips> = DmTensor<
+        bf16,
+        Chips,
+        Cluster<R>,
+        m![
+            O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }) / 2,
+            { B<R> } % ({ Hr<R> }) / 32,
+            I / ({ Ks<I, O, R> })
+        ],
+        m![{ B<R> } % 32, I % ({ Ks<I, O, R> })],
+    >;
+    let load = |device: &mut Device, block: usize| -> Input<I, O, R, Chips> {
+        // SAFETY: each block names consecutive rows in the same order.
+        unsafe { rows.view().reshape::<Chips, m![Total / ({ B<R> }), { B<R> }, I]>() }
+            .tile::<
+                m![Total / ({ B<R> })],
+                1,
+                m![Total / ({ B<R> }) = 1 # (Total / ({ B<R> })), { B<R> }, I],
+            >(block)
+            .to_dm(&mut device.tdma)
+    };
+    let fill = |device: &mut Device, input: &Input<I, O, R, Chips>| -> Register<I, O, R, Chips> {
+        device
+            .sub
+            .begin(input.view())
+            .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4], m![{ B<R> } % 32 / 8, I % 4]>()
+            .switch::<
+                Slices<I, O, R>,
+                m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
+            >(
+                SwitchConfig::Broadcast1 {
+                    slice1: 2,
+                    slice0: 8,
+                },
+            )
+            .collect::<
+                m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
+                m![{ B<R> } % 32 / 8, I % 4],
+            >()
+            .to_trf()
+    };
+    let project = |device: &mut Device, register: &Register<I, O, R, Chips>| {
+        let mut kept = Result::<bf16, I, O, R, Chips, Rows<I, O, R>>::new();
+        <() as Offset<I, O, R, Chips>>::contract(device, (weight, &()), register, &mut kept);
+        kept
+    };
+    let mut output = HbmTensor::new();
+    let first = load(device, 0);
+    let last = Total::SIZE / RowBlock::<R>::SIZE - 1;
+    let mut register = fill(device, &first);
+    if const { Total::SIZE > RowBlock::<R>::SIZE } {
+        // Keep one block in DM while the current block contracts.
+        // Peel the final two blocks so neither prefetch nor register
+        // fill needs a conditional in the unrolled loop.
+        let mut staged = load(device, 1);
+        #[unroll]
+        for block in 0..last - 1 {
+            let ahead = load(device, block + 2);
+            let kept = project(device, &register);
+            register = fill(device, &staged);
+            staged = ahead;
+            <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &kept, (block, 0));
+        }
+        let kept = project(device, &register);
+        register = fill(device, &staged);
+        <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &kept, (last - 1, 0));
+    }
+    let kept = project(device, &register);
+    <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &kept, (last, 0));
     output
 }

@@ -240,7 +240,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         }
         type Window = crate::tensor::axis::Rows<512>;
         let ranks = &self.router.order.ranks;
-        let mut selected = Offsets::<R>::new();
+        let mut selected = IdBlocks::<R>::new();
         let mut copies = DmTensor::<f32, Chips, m![2], m![R % 256], m![R/256,Eight,1#2]>::new();
         let read = |device: &mut Device, i: usize| {
             // SAFETY: each alias is a read-only, contiguous 512-row
@@ -373,14 +373,15 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                         .tile::<m![R / 256], 1, m![R/256=1#{!}(R/256),Half,H]>(i),
                 );
         };
-        // Put both gathers in the DMA queue before reducing either block.
+        // Keep the next gather queued during each reduction.
+        let mut pending = get(device, 0);
         #[unroll]
-        for i in 0..R::SIZE / 512 {
-            let a = get(device, 2 * i);
-            let b = get(device, 2 * i + 1);
-            put(device, 2 * i, a);
-            put(device, 2 * i + 1, b);
+        for i in 0..R::SIZE / 256 - 1 {
+            let next = get(device, i + 1);
+            put(device, i, pending);
+            pending = next;
         }
+        put(device, R::SIZE / 256 - 1, pending);
         result
     }
 }
@@ -1079,7 +1080,7 @@ pub fn check_split<R: AxisName, H: AxisName>(
 ) {
     let (offsets, (nd, td), (ns, ts)) = if const { R::SIZE == 1024 } {
         type Window = crate::tensor::axis::Rows<512>;
-        let mut selected = Offsets::<R>::new();
+        let mut selected = IdBlocks::<R>::new();
         for i in 0..2 {
             // SAFETY: both windows have 512 complete rows, two segments per window.
             let ids: DmTensor<i32, Chips, m![Window / 256], m![Window % 256], m![Eight,1#2]> =
@@ -1111,35 +1112,35 @@ pub fn check_split<R: AxisName, H: AxisName>(
     )
 }
 
+// Each of 128 senders needs one packet per 128 input rows.
+// Keep both selector windows in the slice layout read by broadcast().
+type IdBlocks<R> = DmTensor<i32, Chips, Cluster, m![1#2,R%E #128], m![R / E, Eight]>;
+
 /// Append the 512 selected rows to their half of the 1024-token ID table.
 fn store_ids<R: AxisName>(
     device: &mut Device,
-    selected: &mut Offsets<R>,
+    selected: &mut IdBlocks<R>,
     ids: &super::Slots<i32, Half, m![2]>,
     i: usize,
 ) {
-    type Window = crate::tensor::axis::Rows<512>;
-    // SAFETY: split consecutive rows into two 512-token windows while
-    // preserving the ordered eight selected experts within each row.
-    let packed: DmTensor<i32, Chips, m![Window / 256], m![Window % 256], m![Eight]> =
+    // SAFETY: name the cluster and slice bits of these 512 rows.
+    // The eight IDs in each packet retain their routing order.
+    let packed: DmTensor<i32, Chips, m![R % 512 / 256], m![R % 256], m![Eight]> =
         unsafe { pack(device, ids).reshape() };
-    packed.view().to_hbm_view(
+    packed.view().to_dm_view(
         &mut device.tdma,
-        unsafe {
-            selected
-                .view_mut()
-                .reshape::<Chips, m![R / 512, Window, Eight]>()
-        }
-        .tile::<m![R / 512], 1, m![R/512=1#{!}2,Window,Eight]>(i),
+        selected
+            .view_mut()
+            .tile::<m![R / 512], 1, m![R/512=1#{!}2,R%512/E,Eight]>(i),
     );
 }
+
 fn long_counts<R: AxisName>(
     device: &mut Device,
-    selected: &Offsets<R>,
+    selected: &IdBlocks<R>,
     ranks: &HbmTensor<i32, Chips, m![E]>,
 ) -> (Hits<R>, Running<R>) {
-    let local = selected.to_dm(&mut device.tdma);
-    let hits = broadcast::<R, E>(device, &local);
+    let hits = broadcast::<R, E>(device, selected);
     scan(device, hits, ranks)
 }
 

@@ -766,7 +766,8 @@ impl<W: AxisName, L: AxisName, R: AxisName> Op<&Rows<R>> for Mlp<W, L> {
             let hidden = output::write::<Hidden, L, R, Chips, 288>(device, &product);
             return project(device, &self.down_proj, &hidden);
         }
-        if const { L::SIZE == LocalShared::SIZE && R::SIZE >= 128 } {
+        if const { (L::SIZE == LocalShared::SIZE || L::SIZE == DenseLocal::SIZE) && R::SIZE >= 128 }
+        {
             type Tile = crate::tensor::axis::Rows<128>;
             let hidden = linear::rows::gated::<Hidden, L, Tile, Chips, R>(
                 device,

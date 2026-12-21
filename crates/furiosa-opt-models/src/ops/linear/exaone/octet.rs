@@ -24,6 +24,7 @@ axes![
     Prefill = 16,
     Words = 8,
     Terms = 2,
+    HalfGroup = 32,
     Part = 4
 ];
 const GATE: usize = 0;
@@ -187,6 +188,28 @@ pub(super) type Gate<Q, H> = (
     Option<Blocks<Q, H, GateSlices<Q, H>, 1536, GateRows<Q>>>,
     Codes<Q, H, GateSlices<Q, H>, 1536, GateRows<Q>>,
 );
+// The long path keeps slices with the same 1536 input columns next to
+// one another. This shrinks each activation broadcast from 32 to 8 slices.
+// Transpose the FP32 partial dots back to GateSlices before reducing.
+type WideSlices<Q, H> = m![Q / 2, H / 1536, L / (L / (128 / Q))];
+type WideBlocks<Q, H> = Blocks<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>>;
+type WideGate<Q, H> = (
+    WideBlocks<Q, H>,
+    Codes<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>>,
+);
+// Only one layout is live between passes. Separate options keep both
+// static shapes visible to the device compiler across the runtime loop.
+// The 1024-input tail uses WideSlices, all other tails use GateSlices.
+pub(super) type TailGate<Q, H> = (Option<Gate<Q, H>>, Option<WideGate<Q, H>>);
+// Loop boundary for wide prefill. Carry only activated channels, packed
+// down weights and the next gate scales. The two restored matrices stay
+// local to the iteration in which the input slabs consume them.
+type PendingDown<Q, H, R> = (
+    Rounded<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
+    Codes<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>,
+    Blocks<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>,
+    WideBlocks<Q, H>,
+);
 type RowInput<Q, H, R> =
     DmTensor<bf16, Chips, C<Q>, m![Q / 2, H / (H / (512 / Q))], m![R, H % (H / (512 / Q))]>;
 /// Four-row decode gives every selected expert the same four inputs.
@@ -254,6 +277,169 @@ impl<H: AxisName> Experts<H> {
             &select(code_offsets, tile),
         );
         (gs, early_up, gc)
+    }
+    /// Two 192 KiB restored matrices share each 16-row activation broadcast.
+    /// Gather at most 32 rows per expert at a time so both restored
+    /// weights fit while the previous result is still being stored.
+    fn gate_and_up<Q: AxisName, R: AxisName, N: AxisName>(
+        &self,
+        device: &mut Device,
+        get_input: impl Fn(&mut Device, usize) -> RowInput<Q, H, HalfGroup>,
+        code_offsets: &Offsets<N>,
+        scale_offsets: &Offsets<N>,
+        factors: &Scale<Q, N>,
+        tile: usize,
+        ready: (WideGate<Q, H>, WideGate<Q, H>),
+    ) -> PendingDown<Q, H, R> {
+        let codes_at = select(code_offsets, tile);
+        let scales_at = select(scale_offsets, tile);
+        let ((gate_scale, gate_codes), (up_scale, up_codes)) = ready;
+        let gw = restore::<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>>(
+            device,
+            &gate_codes,
+            &gate_scale,
+            None,
+        );
+        let mut input = get_input(device, 0);
+        let uw = restore::<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>>(
+            device, &up_codes, &up_scale, None,
+        );
+        let mut act = Rounded::<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>::new();
+
+        // While main contracts gate, sub finishes the previous up dot.
+        // The up contraction then hides the gate transpose and reduction.
+        type State<Q, H, R> = (
+            Rounded<Q, Slab<R>, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
+            PartialDot<Q, Slab<R>, H>,
+        );
+        let mut project_slab = |d: &mut Device,
+                                x: &Activation<Q, Slab<R>, H, WideSlices<Q, H>, 1536>,
+                                i: usize,
+                                prev: Option<State<Q, H, R>>| {
+            let gate = partial_dot::<Q, Slab<R>, H>(d, &gw, x);
+            if let Some((previous_gate, previous_up)) = prev {
+                let previous_up = finish_dot::<Q, Slab<R>, N, H, UP>(d, previous_up, factors, tile);
+                multiply(d, &previous_gate, &previous_up, &mut act, i - 1);
+            }
+            let g = finish_dot::<Q, Slab<R>, N, H, GATE>(d, gate, factors, tile);
+            let up = partial_dot::<Q, Slab<R>, H>(d, &uw, x);
+            (g, up)
+        };
+        // Use the last two slabs to hide the down matrix transfers.
+        let first = if const { R::SIZE == 64 } {
+            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
+            let pending = project_slab(device, &x, 0, None);
+            let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
+            input = get_input(device, 1);
+            Some(project_slab(device, &x, 1, Some(pending)))
+        } else {
+            None
+        };
+        // SAFETY: the packed up and down matrices have equal per-slice
+        // lengths. All up reads are complete. Overwrite both whole buffers
+        // in the down layout before using them again.
+        let mut dc: Codes<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>> =
+            unsafe { up_codes.reshape() };
+        let mut ds: Blocks<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>> =
+            unsafe { up_scale.reshape() };
+        let bank = &self.down_proj;
+        // SAFETY: pack_down writes 192-channel bands in three-row
+        // strips. Every slice receives the strips of its own band.
+        let striped = unsafe {
+            bank.codes.view().reshape::<Chips, m![
+                E,
+                H / 768,
+                H % 192 / 96,
+                H % 96 / 3,
+                H % 768 / 192,
+                H % 3,
+                L
+            ]>()
+        };
+        let target = unsafe {
+            dc.view_mut().reshape::<Chips,C<Q>,m![Q / 2, H / 768, H % 768 / 192],m![H % 192 / 96, H % 96 / 3, H % 3, L]>()
+        };
+        // Issue scales first so that a long code DMA does not stall the
+        // next activation broadcast, particularly in the two-slab case.
+        // SAFETY: one contiguous scale per 16 down columns.
+        unsafe { bank.scales.view().reshape::<Chips, m![E, H, L / 16]>() }
+            .gather::<m![E], m![H, L / 16]>()
+            .by_byte_offsets::<m![Q]>(&scales_at)
+            .to_dm_view(&mut device.tdma, ds.view_mut());
+        striped
+            .gather::<m![E], m![H / 768, H % 192 / 96, H % 96 / 3, H % 768 / 192, H % 3, L]>()
+            .by_byte_offsets::<m![Q]>(&codes_at)
+            .to_dm_view(&mut device.tdma, target);
+        let last = R::SIZE / Slab::<R>::SIZE - 1;
+        let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 0);
+        let pending = project_slab(device, &x, last - 1, first);
+        let x = broadcast_for::<Q, R, H, HalfGroup, WideSlices<Q, H>, true>(device, &input, 1);
+        let (g, u) = project_slab(device, &x, last, Some(pending));
+        let next_scales = scales_for::<Q, H, WideSlices<Q, H>>(
+            device,
+            &self.gate_proj,
+            &select::<Q, _>(scale_offsets, tile + 1),
+        );
+        let u = finish_dot::<Q, Slab<R>, N, H, UP>(device, u, factors, tile);
+        multiply(device, &g, &u, &mut act, last);
+        (act, dc, ds, next_scales)
+    }
+    /// Issue the gate read before restoring down. Delay the up read until
+    /// the first down dot has been issued, so the first activation broadcast
+    /// does not have to wait for the gate transfer to complete. The last
+    /// gate of a large-group pass is the first gate of the shorter groups.
+    fn finish_long<Q: AxisName, R: AxisName, N: AxisName, const PREFETCH: bool, Next>(
+        &self,
+        device: &mut Device,
+        code_offsets: &Offsets<N>,
+        scale_offsets: &Offsets<N>,
+        factors: &Scale<Q, N>,
+        tile: usize,
+        mid: PendingDown<Q, H, R>,
+        result: &mut DownOutput<Q, Single, R, H>,
+        advance: impl FnOnce(&mut Device, WideBlocks<Q, H>) -> Next,
+    ) -> (Next, WideGate<Q, H>) {
+        let (act, dc, ds, next_scales) = mid;
+        let gate = advance(device, next_scales);
+        let dw = restore::<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>(device, &dc, &ds, None);
+        // SAFETY: the reverse of gate_and_up's scratch buffer reshape.
+        // The final iteration discards this scratch without reading it.
+        let mut up_codes: Codes<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>> =
+            unsafe { dc.reshape() };
+        let mut up_scale: Blocks<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>> =
+            unsafe { ds.reshape() };
+        let mut load_up = |device: &mut Device| {
+            let bank = &self.up_proj;
+            // SAFETY: pack_scales groups eight rows by input partition.
+            let blocks = unsafe {
+                bank.scales
+                    .view()
+                    .reshape::<Chips, m![E, L / 8, H / 1536, L % 8, H % 1536 / 16]>()
+            };
+            blocks
+                .gather::<m![E], m![L / 8, H / 1536, L % 8, H % 1536 / 16]>()
+                .by_byte_offsets::<m![Q]>(&select::<Q, _>(scale_offsets, tile + 1))
+                .to_dm_view(&mut device.tdma, up_scale.view_mut());
+            bank.codes
+                .view()
+                .gather::<m![E], m![L, H]>()
+                .by_byte_offsets::<m![Q]>(&select::<Q, _>(code_offsets, tile + 1))
+                .to_dm_view(&mut device.tdma, up_codes.view_mut());
+        };
+        Self::down_into::<Q, R, N, Single, false>(
+            device,
+            act,
+            &dw,
+            factors,
+            tile,
+            result,
+            |d, i| {
+                if PREFETCH && i == 0 {
+                    load_up(d);
+                }
+            },
+        );
+        (gate, (up_scale, up_codes))
     }
     fn project_into<Q: AxisName, R: AxisName, N: AxisName, D, const EARLY: bool, Y: AxisName, V>(
         &self,
@@ -331,8 +517,10 @@ impl<H: AxisName> Experts<H> {
         };
         let down_scale =
             |device: &mut Device| down_scales::<Q, H>(device, &self.down_proj, &scales_at);
-        // Start the down scale transfer while the main unit restores the up weights.
-        let pending_scales = if const { EARLY } {
+        // In full steps of eight-row groups, a pending up read can delay
+        // the down scale DMA. Issue the first broadcast before that DMA
+        // so that the gate dot can start as soon as the weights are ready.
+        let mut pending_scales = if const { EARLY && !(Q::SIZE == 16 && R::SIZE == 8) } {
             Some(down_scale(device))
         } else {
             None
@@ -341,17 +529,24 @@ impl<H: AxisName> Experts<H> {
         // Finish both gate slabs before allocating the up projection.
         let (early, second, tail, pending) = if const { Q::SIZE == 16 } {
             let x = broadcast(device, input, 0);
+            if const { EARLY && R::SIZE == 8 } {
+                pending_scales = Some(down_scale(device));
+            }
             let first = gate(device, &x);
-            // With the previous step still draining, the up read can
-            // extend beyond the first gate slab. Delay the down codes
-            // until the second slab so the next broadcast need not wait.
-            let dc = if const { R::SIZE == 64 } {
+            // A wide group can still be reading up codes at the end
+            // of the first gate dot. Queue the next broadcast first.
+            // At 32 rows, use the last gate dot to hide the down read.
+            // At 64 rows, two further slabs can hide the whole read.
+            let mut dc = if const { R::SIZE == 64 || (R::SIZE == 32 && !EARLY) } {
                 None
             } else {
                 Some(down_code(device))
             };
             let second = if const { R::SIZE >= 32 } {
                 let x = broadcast(device, input, 1);
+                if const { R::SIZE == 32 && !EARLY } {
+                    dc = Some(down_code(device));
+                }
                 Some(gate(device, &x))
             } else {
                 None
@@ -455,6 +650,18 @@ impl<H: AxisName> Experts<H> {
         let dw =
             restore::<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>(device, &dc, &ds, down.as_ref());
 
+        Self::down_into::<Q, R, N, Y, EARLY>(device, act, &dw, factors, tile, result, |_, _| ());
+        prepared
+    }
+    fn down_into<Q: AxisName, R: AxisName, N: AxisName, Y: AxisName, const EARLY: bool>(
+        device: &mut Device,
+        act: Rounded<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
+        dw: &Weight<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>,
+        factors: &Scale<Q, N>,
+        tile: usize,
+        result: &mut DownOutput<Q, Y, R, H>,
+        mut prefetch: impl FnMut(&mut Device, usize),
+    ) {
         type Band<T> = crate::tensor::axis::Tile<T, 32>;
         type Count<T> = m![T / ({ Symbol<Band<T>> })];
         type Shape<T> = m![{ Count<T> }, { Symbol<Band<T>> }];
@@ -514,9 +721,9 @@ impl<H: AxisName> Experts<H> {
                 EARLY,
                 DownRows<Q, H>,
                 _,
-            >(device, &dw, &ax, factors, tile, target);
+            >(device, dw, &ax, factors, tile, target);
+            prefetch(device, i);
         }
-        prepared
     }
     /// All eight experts selected for one token share one projection step.
     /// At batch two or four, each pair shares a step. Avoiding dynamic
@@ -624,7 +831,7 @@ impl<H: AxisName> Experts<H> {
         device: &mut Device,
         count: &Pairs,
         transfer: &Transfers,
-        carry: &mut Option<Gate<Q, H>>,
+        carry: &mut Option<TailGate<Q, H>>,
         source: Source<'_, Inputs, Q, H, R, G, A>,
         output: &mut Rows<H, G, A>,
         project_shared: impl FnOnce(&mut Device) -> U,
@@ -705,18 +912,22 @@ impl<H: AxisName> Experts<H> {
             Source::Shared(x) => (None, Some(x), None),
             Source::Indexed(x, ids) => (None, None, Some((x, ids))),
         };
+        let group_ids = |ids: &HbmTensor<i32, Chips, m![A, G]>, tile: usize| {
+            // SAFETY: these Q consecutive groups are inside the lookup
+            // table even on the last lookahead. Its padded entries
+            // point at input row zero.
+            let step: HbmTensor<i32, Chips, m![Q, R]> = unsafe {
+                ids.view()
+                    .reshape::<Chips, m![N / Q, Q, R]>()
+                    .tile::<m![N / Q], 1, m![N/Q=1#(N/Q),Q,R]>(position(tile))
+                    .reshape::<Chips, m![Q, R]>()
+                    .alias()
+            };
+            step
+        };
         let gather = |d: &mut Device, tile: usize| -> Option<RowInput<Q, H, R>> {
             if let Some((x, ids)) = indexed {
-                // SAFETY: these Q consecutive groups are inside the lookup
-                // table even on the last lookahead. Its padded entries
-                // point at input row zero.
-                let step: HbmTensor<i32, Chips, m![Q, R]> = unsafe {
-                    ids.view()
-                        .reshape::<Chips, m![N / Q, Q, R]>()
-                        .tile::<m![N / Q], 1, m![N/Q=1#(N/Q),Q,R]>(position(tile))
-                        .reshape::<Chips, m![Q, R]>()
-                        .alias()
-                };
+                let step = group_ids(ids, tile);
                 Some(
                     x.gather::<m![Inputs], m![H]>()
                         .by_byte_offsets::<m![Q, R]>(&step)
@@ -754,6 +965,7 @@ impl<H: AxisName> Experts<H> {
         } else {
             0
         };
+        let (regular_gate, wide_gate) = carry.take().unwrap_or((None, None));
         let first = if const { R::SIZE == 8 } {
             // The wide decode gate always includes up scales. Unwrap
             // them before the join because the device cannot select a
@@ -796,10 +1008,118 @@ impl<H: AxisName> Experts<H> {
             };
             Some((gs, Some(us), gc))
         } else {
-            // During prompt processing, the larger groups may have
-            // already prefetched the first gate of this pass.
-            carry.take()
+            regular_gate
         };
+        if const { matches!(R::SIZE, 32 | 64) && Inputs::SIZE >= 512 && !EARLY } {
+            const {
+                assert!(Q::SIZE == 16);
+            }
+            let shared = project_shared(device);
+            // At 512 and 1024 inputs, at most half the assignments
+            // fit in the 128 tails alone. There is always a large step.
+            // The 32-row tail of the 1024-input pass can be empty.
+            let steps = count.extent::<m![N / Q]>();
+            if const { R::SIZE == G::SIZE } {
+                if steps == 0 {
+                    return (shared, successor(device));
+                }
+            }
+            let read = |d: &mut Device,
+                        bank: &Projection<H, L>,
+                        step: usize,
+                        ready: Option<WideBlocks<Q, H>>|
+             -> WideGate<Q, H> {
+                let blocks = ready.unwrap_or_else(|| {
+                    scales_for::<Q, H, WideSlices<Q, H>>(d, bank, &select::<Q, _>(&scales, step))
+                });
+                let packed = self::codes::<Q, H, L, WideSlices<Q, H>, 1536, GateRows<Q>>(
+                    d,
+                    bank,
+                    &select::<Q, _>(&codes, step),
+                );
+                (blocks, packed)
+            };
+            let first = if const { R::SIZE > G::SIZE } {
+                read(device, &self.gate_proj, 0, None)
+            } else {
+                wide_gate.unwrap()
+            };
+            let up = read(device, &self.up_proj, 0, None);
+            let run = |device: &mut Device,
+                       tile: usize,
+                       ready: (WideGate<Q, H>, WideGate<Q, H>)| {
+                let (x, ids) = indexed.unwrap();
+                let step = group_ids(ids, tile);
+                let get_input = |d: &mut Device, k: usize| -> RowInput<Q, H, HalfGroup> {
+                    if const { R::SIZE == 32 } {
+                        // SAFETY: this step has one complete 32-row input per group.
+                        let part: HbmTensor<i32, Chips, m![Q, HalfGroup]> =
+                            unsafe { step.view().reshape::<Chips, m![Q, HalfGroup]>().alias() };
+                        return x
+                            .gather::<m![Inputs], m![H]>()
+                            .by_byte_offsets::<m![Q, HalfGroup]>(&part)
+                            .to_dm(&mut d.tdma);
+                    }
+                    let step: DmTensor<i32, Chips, C<Q>, m![Q/2,1#(512/Q)], m![R / 32, R % 32]> =
+                        step.to_dm(&mut d.tdma);
+                    let mut out = HbmTensor::<i32, Chips, m![Q, R % 32]>::new();
+                    step.view()
+                        .tile::<m![R / 32], 1, m![R/32=1#2,R%32]>(k)
+                        .to_hbm_view(&mut d.tdma, out.view_mut());
+                    // SAFETY: select one contiguous 32-row half per group.
+                    let part: HbmTensor<i32, Chips, m![Q, HalfGroup]> = unsafe { out.reshape() };
+                    x.gather::<m![Inputs], m![H]>()
+                        .by_byte_offsets::<m![Q, HalfGroup]>(&part)
+                        .to_dm(&mut d.tdma)
+                };
+                self.gate_and_up::<Q, R, _>(
+                    device, get_input, &codes, &scales, &factors, tile, ready,
+                )
+            };
+            let mut finish = |device: &mut Device, tile: usize, mid: PendingDown<Q, H, R>| {
+                let mut result = DownOutput::new();
+                let ready = self.finish_long::<Q, R, _, true, _>(
+                    device,
+                    &codes,
+                    &scales,
+                    &factors,
+                    tile,
+                    mid,
+                    &mut result,
+                    |d, blocks| read(d, &self.gate_proj, tile + 1, Some(blocks)),
+                );
+                store::<Q, R, H, N, G, A>(device, position(tile), result, output);
+                ready
+            };
+            let mut mid = run(device, 0, (first, up));
+            for i in 0..steps - 1 {
+                let next = finish(device, i, mid);
+                mid = run(device, i + 1, next);
+            }
+            let mut result = DownOutput::new();
+            let next = self.finish_long::<Q, R, _, false, _>(
+                device,
+                &codes,
+                &scales,
+                &factors,
+                steps - 1,
+                mid,
+                &mut result,
+                |d, blocks| {
+                    if const { R::SIZE == 64 } {
+                        (None, Some(read(d, &self.gate_proj, steps, Some(blocks))))
+                    } else {
+                        // A 512-input tail runs in the ordinary 16-row layout.
+                        (Some(self.prepare_group(d, &codes, &scales, steps)), None)
+                    }
+                },
+            );
+            store::<Q, R, H, N, G, A>(device, position(steps - 1), result, output);
+            if const { R::SIZE > G::SIZE } {
+                *carry = Some(next.0);
+            }
+            return (shared, successor(device));
+        }
         let mut prepared = prepare(device, 0, first);
         let shared = project_shared(device);
         // At least one full step is guaranteed in decode. During its
@@ -838,7 +1158,7 @@ impl<H: AxisName> Experts<H> {
                 );
                 (result, next)
             };
-        if const { R::SIZE == 64 } {
+        if const { R::SIZE == 64 && EARLY } {
             const {
                 assert!(Inputs::SIZE == 1024 && G::SIZE == 32);
             }
@@ -880,7 +1200,7 @@ impl<H: AxisName> Experts<H> {
             (shared, query)
         } else {
             if const { R::SIZE > G::SIZE } {
-                *carry = Some(prepared.0);
+                *carry = Some((Some(prepared.0), None));
             }
             (shared, successor(device))
         }
@@ -1004,6 +1324,13 @@ fn gate_scales<Q: AxisName, H: AxisName>(
     bank: &Projection<H, L>,
     ids: &Tile<Q>,
 ) -> Blocks<Q, H, GateSlices<Q, H>, 1536, GateRows<Q>> {
+    scales_for::<Q, H, GateSlices<Q, H>>(device, bank, ids)
+}
+fn scales_for<Q: AxisName, H: AxisName, S: M>(
+    device: &mut Device,
+    bank: &Projection<H, L>,
+    ids: &Tile<Q>,
+) -> Blocks<Q, H, S, 1536, GateRows<Q>> {
     // SAFETY: pack_scales stored eight-row tiles in input-partition order.
     // Here each slice takes four or eight adjacent row tiles for its partition.
     let scales = unsafe {
@@ -1206,30 +1533,7 @@ fn dot_into<
             InterSliceReduceOpF32::Add,
         );
     let values = if let Some(ref global) = global {
-        let stream = sums
-            .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                m![{LocalRows}, { Layout<R>::Groups }, { Layout<R>::Lanes } # 8 / 4],
-                m![{ Layout<R>::Lanes } # 8 % 4],
-            >()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), global);
-        if P == GATE {
-            // Mul0 applied the reciprocal. Mul1 finishes the gate.
-            stream
-                .vector_stash()
-                .vector_fp_unary(FpUnaryOp::Sigmoid)
-                .vector_fp_binary_with_mode(
-                    FpBinaryOp::MulF(FpMulAlu::Mul1),
-                    BinaryArgMode::Mode10,
-                    Stash,
-                )
-                .vector_widen_concat::<m![{LocalRows},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
-                .vector_final()
-        } else {
-            stream
-                .vector_widen_concat::<m![{LocalRows},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
-                .vector_final()
-        }
+        scale_dot::<{ Tu::Main }, Q, R, T, LocalRows, P>(sums, global)
     } else if P == GATE {
         sums.vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split::<m![{LocalRows}, { Layout<R>::Groups }, { Layout<R>::Lanes }#8/4], m![{ Layout<R>::Lanes }#8%4]>()
@@ -1253,6 +1557,55 @@ fn dot_into<
     .commit_view(output)
 }
 
+// Both main and sub paths use this identical post-reduction sequence.
+fn scale_dot<'l, const UNIT: Tu, Q: AxisName, R: AxisName, T: M, LocalRows: M, const P: usize>(
+    sums: VectorInterSliceReduceTensor<
+        'l,
+        UNIT,
+        f32,
+        Chips,
+        C<Q>,
+        T,
+        m![{LocalRows},{Layout<R>::Groups}],
+        m![{Layout<R>::Lanes}#8],
+        { stage::VeOrder::InterFirst },
+    >,
+    global: &VrfTensor<f32, Chips, C<Q>, T, m![1#8]>,
+) -> VectorFinalTensor<
+    'l,
+    UNIT,
+    f32,
+    Chips,
+    C<Q>,
+    T,
+    m![{LocalRows},{Layout<R>::Groups}],
+    m![{Layout<R>::Lanes}#8],
+> {
+    let stream = sums
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{LocalRows}, { Layout<R>::Groups }, { Layout<R>::Lanes } # 8 / 4],
+            m![{ Layout<R>::Lanes } # 8 % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), global);
+    if P == GATE {
+        // Mul0 applied the reciprocal. Mul1 finishes the gate.
+        stream
+            .vector_stash()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary_with_mode(
+                FpBinaryOp::MulF(FpMulAlu::Mul1),
+                BinaryArgMode::Mode10,
+                Stash,
+            )
+            .vector_widen_concat::<m![{LocalRows},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
+            .vector_final()
+    } else {
+        stream
+            .vector_widen_concat::<m![{LocalRows},{Layout<R>::Groups}], m![{Layout<R>::Lanes}#8]>()
+            .vector_final()
+    }
+}
 fn multiply<Q: AxisName, T: AxisName, R: AxisName>(
     device: &mut Device,
     gate: &Rounded<Q, R, L, Reduced<Q, R>, Activated<Q, R>>,
@@ -1312,26 +1665,95 @@ fn broadcast<Q: AxisName, R: AxisName, H: AxisName>(
     x: &RowInput<Q, H, R>,
     at: usize,
 ) -> Activation<Q, Slab<R>, H, GateSlices<Q, H>, 1536> {
-    type Shape<R> = m![{Slabs<R>},{Symbol<Slab<R>>}];
+    broadcast_for::<Q, R, H, R, GateSlices<Q, H>, false>(device, x, at)
+}
+fn broadcast_for<Q: AxisName, R: AxisName, H: AxisName, A: AxisName, S: M, const WIDE: bool>(
+    device: &mut Device,
+    x: &RowInput<Q, H, A>,
+    at: usize,
+) -> Activation<Q, Slab<R>, H, S, 1536> {
+    const {
+        assert!(Slab::<A>::SIZE == Slab::<R>::SIZE);
+    }
+    type Shape<R, A> = m![{Slabs<A>},{Symbol<Slab<R>>}];
     // SAFETY: split the consecutive rows into one, two or four TRF loads.
     let groups = unsafe {
         x.view()
-            .reshape::<Chips, C<Q>, m![Q / 2, H / (H / (512 / Q))], m![{Shape<R>},H % (H/(512/Q))]>(
+            .reshape::<Chips, C<Q>, m![Q / 2, H / (H / (512 / Q))], m![{Shape<R, A>},H % (H/(512/Q))]>(
             )
     };
     let rows = groups
-        .tile::<Slabs<R>, 1, m![{Slabs<R>}=1#({Slabs<R>}),{Symbol<Slab<R>>},H % (H/(512/Q))]>(at);
+        .tile::<Slabs<A>, 1, m![{Slabs<A>}=1#({Slabs<A>}),{Symbol<Slab<R>>},H % (H/(512/Q))]>(at);
     type Pass<R> = Layout<Slab<R>>;
     device
         .sub
         .begin(rows)
-        .fetch::<m![{ Pass<R>::Lanes }, { Pass<R>::Groups }], m![H % (H/(512/Q))]>()
-        .switch::<GateSlices<Q,H>, m![{ Pass<R>::Lanes }, { Pass<R>::Groups }, H % 1536 / (H/(512/Q))]>(
-            SwitchConfig::TransposedBroadcast1 {
-                slice1: 4,
-                slice0:128/Q::SIZE,
+        .fetch::<m![{ Pass<R>::Lanes }, { Pass<R>::Groups }], m![H % (H / (512 / Q))]>()
+        .switch::<S, m![{ Pass<R>::Lanes }, { Pass<R>::Groups }, H % 1536 / (H/(512/Q))]>(
+            if const { WIDE } {
+                SwitchConfig::CustomBroadcast {
+                    ring_size: 128 / Q::SIZE,
+                }
+            } else {
+                SwitchConfig::TransposedBroadcast1 {
+                    slice1: 4,
+                    slice0: 128 / Q::SIZE,
+                }
             },
         )
         .collect::<m![{ Pass<R>::Lanes }, { Pass<R>::Groups }, H % 1536 / 16], m![H % 16]>()
         .to_trf()
+}
+
+type DotTime<Q, R> = m![{GateRows<Q>},{Layout<R>::Groups}];
+type DotPayload<R> = m![{Layout<R>::Lanes}];
+type DotCells<Q, R> = m![{DotTime<Q,R>},{DotPayload<R>}];
+type PartialDot<Q, R, H> = DmTensor<f32, Chips, C<Q>, WideSlices<Q, H>, DotCells<Q, R>>;
+// Keep each 16-row slab's 64 FP32 output channels in input-partition
+// order until the other context can transpose and reduce them.
+fn partial_dot<Q: AxisName, R: AxisName, H: AxisName>(
+    d: &mut Device,
+    w: &Weight<Q, H, WideSlices<Q, H>, 1536, GateRows<Q>>,
+    x: &Activation<Q, R, H, WideSlices<Q, H>, 1536>,
+) -> PartialDot<Q, R, H> {
+    Contraction::<H, L>::sums::<
+        bf16,
+        C<Q>,
+        WideSlices<Q, H>,
+        GateRows<Q>,
+        m![H % 1536],
+        m![{Layout<R>::Groups}],
+        m![{Layout<R>::Lanes}],
+        Chips,
+    >(d, w, x)
+    .commit_trim::<DotPayload<R>>()
+    .commit()
+}
+// Put the four input partitions back together in the same order as
+// dot_into. Apply the reciprocal and, for the gate, SiLU before rounding.
+fn finish_dot<Q: AxisName, R: AxisName, N: AxisName, H: AxisName, const P: usize>(
+    d: &mut Device,
+    y: PartialDot<Q, R, H>,
+    scale: &Scale<Q, N>,
+    tile: usize,
+) -> Rounded<Q, R, L, Reduced<Q, R>, Activated<Q, R>> {
+    let global = scale.get::<Reduced<Q, R>, P>(d, tile);
+    let sums = d
+        .sub
+        .begin(y.view())
+        .fetch::<DotTime<Q, R>, DotPayload<R>>()
+        .switch::<GateSlices<Q, H>, DotTime<Q, R>>(SwitchConfig::Transpose {
+            slice1: 4,
+            slice0: 128 / Q::SIZE,
+        })
+        .collect::<DotTime<Q, R>, m![{Layout<R>::Lanes}#8]>()
+        .vector_init()
+        .vector_inter_slice_reduce::<Reduced<Q, R>, m![{Activated<Q,R>},{Layout<R>::Groups}]>(
+            InterSliceReduceOpF32::Add,
+        );
+    let y = scale_dot::<{ Tu::Sub }, Q, R, Reduced<Q, R>, Activated<Q, R>, P>(sums, &global);
+    y.cast::<bf16, m![{Layout<R>::Lanes}#16]>()
+        .transpose::<m![{Activated<Q,R>}/4,{Layout<R>::Groups},{Layout<R>::Lanes}], m![L%4 #16]>()
+        .commit_trim::<m![L % 4]>()
+        .commit()
 }

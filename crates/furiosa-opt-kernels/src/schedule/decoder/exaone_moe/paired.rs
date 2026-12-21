@@ -1,8 +1,16 @@
 //! Use the first half of the slices for queries and the second half for
 //! keys. Both follow the usual per-head RMS and rotary arithmetic.
 use super::*;
+use crate::tensor::axis::{Lanes, Tile};
 
 axes![Dual = 2];
+// At 256 rows, each cluster handles one consecutive 128-row band.
+// Short decode keeps the single-cluster layout.
+type Band<R> = Tile<R, 128>;
+type Clusters<R> = m![R / ({Symbol<Band<R>>}) # 2];
+type GroupRows<R> = m![R % ({Symbol<Band<R>>}) / ({Symbol<Lanes<R>>})];
+type InSlice<R> = m![{GroupRows<R>}, Single];
+type PairedHeads<R> = DmTensor<bf16, Chips, Clusters<R>, DualLanes<R>, m![{InSlice<R>}, Head]>;
 type DualLanes<R> = m![Dual, {Layout<R>::Lanes}#8, LocalKvHeads, Groups];
 type Pick<R> = m![Dual=1#2, {Layout<R>::Lanes}#8, LocalKvHeads, Groups];
 type PickMut<R> = m![Dual=1#{!}2, {Layout<R>::Lanes}#8, LocalKvHeads, Groups];
@@ -19,12 +27,12 @@ impl Attention {
             impl Source<Chips = Chips>,
         ),
     ) -> Queries<R> {
-        let mut heads: Heads<R, DualLanes<R>> = DmTensor::new();
+        let mut heads: PairedHeads<R> = DmTensor::new();
         type Q<R> = m![Dual,{Layout<R>::Lanes}#8,LocalQuery/1024,LocalQuery%1024/128];
         type KSlice<R> = m![Dual,{Layout<R>::Lanes}#8,LocalKv/128,Groups];
         type QPart<R> = m![Dual=1#{!}2,{Layout<R>::Lanes}#8,LocalQuery/1024,LocalQuery%1024/128];
         type KPart<R> = m![Dual=1#{!}2,{Layout<R>::Lanes}#8,LocalKv/128,Groups];
-        type HeadRows<R, H> = m![{PerSlice<R>}, H%128];
+        type HeadRows<R, H> = m![{InSlice<R>}, H%128];
         // SAFETY: each view names exactly the same two halves of 128
         // slices. The first holds one slice per query, the second broadcasts
         // each key to its eight queries. A head always has 128 features.
@@ -33,14 +41,14 @@ impl Attention {
                 device,
                 heads
                     .view_mut()
-                    .reshape::<Chips, BroadcastClusters, Q<R>, HeadRows<R, LocalQuery>>()
+                    .reshape::<Chips, Clusters<R>, Q<R>, HeadRows<R, LocalQuery>>()
                     .slice_tile::<m![Dual], 1, QPart<R>>(0),
             );
             k.copy(
                 device,
                 heads
                     .view_mut()
-                    .reshape::<Chips, BroadcastClusters, KSlice<R>, HeadRows<R, LocalKv>>()
+                    .reshape::<Chips, Clusters<R>, KSlice<R>, HeadRows<R, LocalKv>>()
                     .slice_tile::<m![Dual], 1, KPart<R>>(1),
             );
         }
@@ -64,8 +72,7 @@ impl Attention {
             m![LocalKvHeads,1#128],
             m![R, KeyValue, Head],
         > = unsafe { pair.reshape() };
-        let mut gain: DmTensor<bf16, Chips, BroadcastClusters, DualLanes<R>, m![Head]> =
-            DmTensor::new();
+        let mut gain: DmTensor<bf16, Chips, Clusters<R>, DualLanes<R>, m![Head]> = DmTensor::new();
         self.q_norm.weight().tensor().view().to_dm_view(
             &mut device.tdma,
             gain.view_mut().slice_tile::<m![Dual], 1, PickMut<R>>(0),
@@ -74,14 +81,18 @@ impl Attention {
             &mut device.tdma,
             gain.view_mut().slice_tile::<m![Dual], 1, PickMut<R>>(1),
         );
-        let heads = Norm::<Head>::head_rows::<DualLanes<R>, PerSlice<R>>(device, &heads, |_| gain);
+        let heads =
+            Norm::<Head>::head_rows::<DualLanes<R>, InSlice<R>, _>(device, &heads, |_| gain);
         let heads = if sliding {
-            crate::ops::rotary::rotate_heads::<DualLanes<R>, R, Head, Chips>(
-                device,
-                &heads,
-                &input.rotation.low,
-                &input.rotation.high,
-            )
+            crate::ops::rotary::rotate_heads::<
+                DualLanes<R>,
+                Band<R>,
+                Head,
+                Chips,
+                Clusters<R>,
+                R,
+                GroupRows<R>,
+            >(device, &heads, &input.rotation.low, &input.rotation.high)
         } else {
             // Both branches need their own output allocation. Retaining
             // the input in this branch creates a scratchpad dependency cycle.
@@ -90,7 +101,7 @@ impl Attention {
         // SAFETY: in the key half all eight groups are replicas. Only
         // the selected copy of each key is read into the KV cache.
         let key = unsafe {
-            heads.view().reshape::<Chips,BroadcastClusters,m![Dual,{Layout<R>::Lanes}#8,LocalKvHeads,1#8],m![{PerSlice<R>},Head]>()
+            heads.view().reshape::<Chips,Clusters<R>,m![Dual,{Layout<R>::Lanes}#8,LocalKvHeads,1#8],m![{InSlice<R>},Head]>()
         };
         key.slice_tile::<m![Dual], 1, m![Dual=1#2,{Layout<R>::Lanes}#8,LocalKvHeads,1#8]>(1)
             .to_dm_view(

@@ -1,5 +1,5 @@
 //! Combine consecutive prefill chunks for expert dispatch. Attention remains in
-//! causal order, so each chunk can read all earlier KV rows. For four
+//! causal order, so each chunk can read all earlier KV rows. For two or four
 //! 256-row chunks the residual stays split by row across sparse layers.
 //! All other schedules retain the full residual on each chip.
 
@@ -169,7 +169,28 @@ impl<F> Layer<F> {
                 );
                 let query = attn.scatter(device, chunk, cache, sliding, projected);
                 let prefetch = |device: &mut Device| {
-                    if index + 1 == N {
+                    if N == 4 && index >= N - 2 {
+                        // Each slice holds 192 output rows. Read half
+                        // during each of the final two attention chunks,
+                        // preserving the resident weight layout.
+                        attn.o_proj
+                            .weight
+                            .tensor()
+                            .view()
+                            .tile::<
+                                m![Hidden % 192 / 96],
+                                1,
+                                m![Hidden / 192, Hidden % 192 / 96 = 1 # 2, Hidden % 96, LocalQuery],
+                            >(index - (N - 2))
+                            .to_dm_view(
+                                &mut device.tdma,
+                                weight.view_mut().tile::<
+                                    m![Hidden % 192 / 96],
+                                    1,
+                                    m![Hidden % 192 / 96 = 1 #{!} 2, Hidden % 96, LocalQuery % 256],
+                                >(index - (N - 2)),
+                            );
+                    } else if N != 4 && index + 1 == N {
                         attn.o_proj
                             .weight
                             .tensor()
@@ -212,25 +233,45 @@ impl Model<Routed<Hidden>> {
     ) -> Rows<K> {
         const {
             assert!(R::SIZE == N * Chunk::SIZE);
-            assert!(Skip::SIZE == R::SIZE || (N == 4 && Skip::SIZE == Chunk::SIZE));
+            assert!(Skip::SIZE == R::SIZE || (Chunk::SIZE == 256 && 4 * Skip::SIZE == R::SIZE));
         }
         let mut rows = Rows::<R>::new();
+        let first = &self.layers.dense;
         for index in 0..N {
             let chunk = &input.chunks[index];
-            let rest = chunk.full.rest.extent::<m![Windows]>();
             let embedded = self.embed_tokens.forward(device, &chunk.ids);
             let dense = if const { Chunk::SIZE == 128 } {
-                self.layers
-                    .dense
-                    .verify(device, chunk, &mut cache[0], embedded, true)
+                first.verify(device, chunk, &mut cache[0], embedded, true)
             } else {
-                self.layers
-                    .dense
-                    .forward(device, chunk, &mut cache[0], embedded, true, rest)
+                embedded
             };
             write::<R, N, Chunk, Hidden>(device, &mut rows, index, &dense);
         }
-        let mut rows = partition::<R, Skip>(device, rows);
+        let mut rows = if const { Chunk::SIZE == 256 } {
+            // As in the sparse layers, share the QKV and output projections
+            // while updating KV and attending in causal chunk order. The
+            // input embeddings are still replicated at this point.
+            let rows = first.chunk_attention::<R, K, N, Chunk, R>(
+                device,
+                input,
+                &mut cache[0],
+                &rows,
+                true,
+            );
+            // Reuse each dense MLP weight slab across all 128-row tiles,
+            // then reduce directly into the first residual bands.
+            let normalized = normalize_chunks::<R, N, Chunk, R>(
+                device,
+                &first.post_attention_layernorm,
+                &rows,
+                |_| (),
+            );
+            let updates = first.mlp.forward(device, &normalized);
+            let prior = partition::<R, Skip>(device, rows);
+            ReduceScatter::<R>(PhantomData).forward(device, (&prior, updates))
+        } else {
+            partition::<R, Skip>(device, rows)
+        };
         for i in 1..DEPTH {
             let layer = &self.layers.sparse[i - 1];
             let skip = layer.chunk_attention::<R, K, N, Chunk, Skip>(
@@ -303,6 +344,7 @@ where
         }
         type Full = crate::tensor::axis::Rows<1024>;
         type Short = crate::tensor::axis::Rows<512>;
+        type Quarter = crate::tensor::axis::Rows<128>;
         let selected = if const { N == 4 } {
             self.model
                 .segmented::<Full, _, N, Chunk, Chunk>(device, input, cache)
@@ -311,7 +353,7 @@ where
                 .segmented::<Full, _, N, Chunk, Full>(device, input, cache)
         } else {
             self.model
-                .segmented::<Short, _, N, Chunk, Short>(device, input, cache)
+                .segmented::<Short, _, N, Chunk, Quarter>(device, input, cache)
         };
         self.lm_head.forward(device, &selected)
     }
@@ -322,9 +364,15 @@ mod tests {
     use super::*;
     use furiosa_opt_std::runtime::launch;
 
-    type Full = crate::tensor::axis::Rows<1024>;
-    type Quarter = crate::tensor::axis::Rows<256>;
-    type Host = m![{ Chips }, Full, Hidden];
+    #[derive(Clone, Debug)]
+    struct Quarter<R>(PhantomData<R>);
+
+    impl<R: AxisName> AxisName for Quarter<R> {
+        const NAME: Ident = Ident::new("Quarter");
+        const SIZE: usize = R::SIZE / 4;
+    }
+
+    type Host<R> = m![{ Chips }, R, Hidden];
 
     #[device(chip = 4)]
     fn residuals<R: AxisName>(
@@ -334,7 +382,7 @@ mod tests {
         shared: &Rows<R>,
     ) -> (Rows<R>, Rows<R>) {
         let full = AllReduce::<Parallel<4>>::default().forward(device, (&prior, (routed, shared)));
-        let local = partition::<R, Quarter>(device, prior);
+        let local = partition::<R, Quarter<R>>(device, prior);
         let update = ReduceScatter::<R>(PhantomData).forward(device, (&local, (routed, shared)));
         (full, reassemble(device, update))
     }
@@ -342,26 +390,31 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn consecutive_row_bands_match_replicated_residuals() {
         let mut device = crate::tests::open(residuals.topology());
+        check::<crate::tensor::axis::Rows<512>>(&mut device).await;
+        check::<crate::tensor::axis::Rows<1024>>(&mut device).await;
+    }
+
+    async fn check<R: AxisName>(device: &mut Device) {
         let rows = |chip_stride: usize, seed: usize| {
-            let cells = Full::SIZE * Hidden::SIZE;
-            HostTensor::<bf16, Host>::from_vec((0..4 * cells).map(|i| {
+            let cells = R::SIZE * Hidden::SIZE;
+            HostTensor::<bf16, Host<R>>::from_vec((0..4 * cells).map(|i| {
                 let x = (i % cells * seed + i / cells * chip_stride) % 1021;
                 bf16::from_f32(x as f32 / 256.0 - 2.0)
             }))
         };
-        let prior: Rows<Full> = rows(0, 11).to_hbm(&mut device.pdma).await.unwrap();
+        let prior: Rows<R> = rows(0, 11).to_hbm(&mut device.pdma).await.unwrap();
         let routed = rows(71, 29).to_hbm(&mut device.pdma).await.unwrap();
         let shared = rows(173, 17).to_hbm(&mut device.pdma).await.unwrap();
-        let (full, sharded) = launch(residuals, (&mut device, prior, &routed, &shared))
+        let (full, sharded) = launch(residuals, (&mut *device, prior, &routed, &shared))
             .await
             .unwrap();
         let expected = full
-            .to_host::<Host>(&mut device.pdma)
+            .to_host::<Host<R>>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
         let actual = sharded
-            .to_host::<Host>(&mut device.pdma)
+            .to_host::<Host<R>>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
