@@ -523,7 +523,7 @@ impl Requirement {
     /// no quantization, quantized ones only if a load quantizes them, else the ones it declares.
     pub fn admits(self, source: &Checkpoint) -> Result<(), LoadError> {
         const DECLARED: &str = "config.json:quantization_config";
-        let declared = (source.declaration())
+        let declared = (source.declaration()?)
             .map(config::parse::<config::Quantization>)
             .transpose()
             .map_err(|error| {

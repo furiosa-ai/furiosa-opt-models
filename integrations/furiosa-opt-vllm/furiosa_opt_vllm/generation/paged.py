@@ -8,28 +8,18 @@ adapter of its slot in the runner's list of adapters.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeAlias
+from typing import TYPE_CHECKING
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.batch import operand
+from furiosa_opt_vllm.decoder import RELEASED
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from furiosa_opt_vllm.batch import Call
     from furiosa_opt_vllm.decoder import Decoder
     from furiosa_opt_vllm.runner import Runner
-
-    # A decoder's call: its hidden rows, or a causal model's greedy tokens, each request running
-    # with the adapter of its slot in the list.
-    Entry: TypeAlias = Callable[
-        [
-            list[engine.decoder.Request],
-            engine.decoder.Cache,
-            list[engine.decoder.Adapter | None] | None,
-        ],
-        engine.HbmTensor,
-    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,13 +44,16 @@ def upload(
     return engine.HostTensor.from_dlpack(operand(ids, decoder.vocabulary)).to_hbm(decoder.device)
 
 
-def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine.HbmTensor:
-    """`entry`'s output of `call`'s rows, appended to the runner's cache with one engine request
+def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> engine.HbmTensor:
+    """`decoder`'s output of `call`'s rows, appended to the runner's cache with one engine request
     per run of a sequence's rows and one more for a run's device token, each with its sequence's
     adapter slot."""
     cache = runner.cache
     if cache is None:
         raise RuntimeError("initialize_kv_cache must precede paged execution")
+    weights = decoder.weights
+    if weights is None:
+        raise RuntimeError(RELEASED)
     # --8<-- [start:execute]
     kept = set(call.kept)
     requests: list[engine.decoder.Request] = []
@@ -88,5 +81,5 @@ def forward(runner: Runner, entry: Entry, call: Call[str], feed: Feed) -> engine
             cached = request.cached + len(head)
             requests.append(engine.decoder.Request(blocks, cached, token, keep, adapter=slot))
     adapters = runner.adapters.slots if runner.adapters is not None else None
-    return entry(requests, cache, adapters)
+    return decoder.model.forward(weights, cache, requests, adapters)
     # --8<-- [end:execute]

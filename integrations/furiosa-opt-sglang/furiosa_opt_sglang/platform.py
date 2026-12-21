@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
+    from furiosa_opt_sglang.load import Options
+
 CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
 # SGLang's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
@@ -128,8 +130,8 @@ class Resolved(Served):
     enable_flexkv: Unset
     enable_unified_cache_external_linker: Unset
     prefill_only_disable_kv_cache: Unset
-    # No encoder output leaves the device for another instance.
-    encoder_only: Unset
+    # The engine runs registered encoder-only media producers; it serves no other EPD role.
+    encoder_only: bool
     language_only: Unset
     # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of
     # its own model, and its backend and directory options take effect only with it.
@@ -223,6 +225,7 @@ class Standalone(Speculation):
     )
     speculative_draft_model_path: str
     speculative_draft_model_revision: str | None
+    speculative_draft_model_quantization: str | None
 
 
 class Speculations(
@@ -316,11 +319,34 @@ class Platform(SRTPlatform):
         raw = requested(server_args)
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
-        speculative = Speculations.parse(server_args) is not None
+        speculation = Speculations.parse(server_args)
+        speculative = speculation is not None
         # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
         # Each data-parallel replica's first chip then lies that many chips past the last one's.
         tensor = cast("int", raw.get("tp_size") or 1)
+        if resolved.encoder_only:
+            if tensor != 1:
+                raise Refused(
+                    "tp_size", "loads the encoder-only model on one chip, which requires tp_size=1"
+                )
+            if resolved.kv_cache_dtype != "auto":
+                raise Refused("kv_cache_dtype", "uses no KV cache in --encoder-only mode")
+            if resolved.enable_deterministic_inference:
+                raise Refused("enable_deterministic_inference", "applies to decoder attention only")
+            if resolved.enable_hierarchical_cache:
+                raise Refused(
+                    "enable_hierarchical_cache", "uses no KV cache in --encoder-only mode"
+                )
+            if speculative:
+                raise Refused(
+                    "speculative_algorithm", "serves no speculative decoding in --encoder-only mode"
+                )
+            # The encoder-only load builds no decoder options, whose check would refuse it.
+            if resolved.quantization is not None:
+                raise Refused(
+                    "quantization", "loads the encoder's own BF16 weights; omit --quantization"
+                )
         server_args.gpu_id_step = tensor
         server_args.tp_size = 1
         # The engine allocates each chip's cache whole, so a model split over chips needs the
@@ -332,23 +358,41 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
-        from furiosa_opt_sglang.checkpoint import configured
-        from furiosa_opt_sglang.load import options
+        from furiosa_opt_sglang.load import options, verify_checkpoint, verify_draft
 
-        overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
-        loads = options(
-            model_config,
-            tensor,
-            resolved.kv_cache_dtype,
-            deterministic=resolved.enable_deterministic_inference,
-            quantization=resolved.quantization,
+        hf_config = cast("PretrainedConfig", model_config.hf_config)
+        # A decoder's options refuse a --quantization naming another method than the checkpoint's
+        # under its own option name, so they are built outside the model_path refusal below.
+        loads: Options | None = (
+            None
+            if resolved.encoder_only
+            else options(
+                model_config,
+                tensor,
+                resolved.kv_cache_dtype,
+                deterministic=resolved.enable_deterministic_inference,
+                quantization=resolved.quantization,
+            )
         )
         try:
-            loads.parse(configured(server_args.model_path, server_args.revision, overrides))
+            if loads is None:
+                import furiosa_opt_engine as engine
+                from furiosa_opt_sglang.checkpoint import configured
+                from furiosa_opt_sglang.encoder_adapter import require_adapter
+
+                overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
+                checkpoint = configured(server_args.model_path, server_args.revision, overrides)
+                architectures = getattr(hf_config, "architectures", ()) or ()
+                _ = require_adapter(architectures)
+                # The encoder reads no weight the language model's quantization covers.
+                _ = engine.Encoder(checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
+        if loads is not None:
+            verify_checkpoint(model_config, loads, "model_path")
+        if isinstance(speculation, Standalone):
+            verify_draft(speculation, tensor, trust_remote_code=server_args.trust_remote_code)
         # SGLang leaves the checkpoint's Transformers config untyped.
-        hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type
         quantization_config = getattr(hf_config, "quantization_config", None) or {}
         if (

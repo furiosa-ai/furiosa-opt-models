@@ -4,6 +4,17 @@ This page lists the vLLM options the plugin overrides or checks; other options k
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
+## Gemma 4 encoder-only producer
+
+Run the media encoder with vLLM's example encoder cache connector:
+
+```bash
+vllm serve unsloth/gemma-4-12b-it-NVFP4 \
+  --ec-transfer-config '{"ec_connector": "ECExampleConnector", "ec_role": "ec_producer", "ec_connector_extra_config": {"shared_storage_path": "/tmp/encoder-cache"}}'
+```
+
+The connector writes each item's rows, one for each placeholder token, to `<shared_storage_path>/<item hash>/encoder_cache.safetensors`. Pair this producer with a compatible language-only instance; the plugin does not serve the consumer.
+
 ## Options
 
 The platform accepts these values:
