@@ -182,6 +182,7 @@ impl<'a, X> Strided<'a, X> {
 impl<I: AxisName, O: AxisName, R: AxisName, L: AxisName, Chips: M> Source<I, O, R, Chips>
     for Strided<'_, HbmTensor<bf16, Chips, m![L, I]>>
 {
+    type Envelope = L;
     type Order = Lines<I, O, R>;
 
     fn to_dm(
@@ -223,6 +224,7 @@ where
     Chips: M,
     W: AxisName,
 {
+    type Envelope = R;
     type Order = Rows<I, O, R>;
 
     fn store(

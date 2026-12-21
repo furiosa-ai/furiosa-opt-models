@@ -36,6 +36,8 @@ pub enum Scheme {
     ChannelToken,
     /// E2M1 weights and inputs with an E4M3 scale per 16 inputs under a static FP32 tensor scale.
     Nvfp4,
+    /// [`Scheme::Nvfp4`]'s weights and BF16 inputs.
+    Nvfp4Bf16,
 }
 
 /// A checkpoint's `quantization_config`, by its quantization method.
@@ -195,6 +197,12 @@ enum Modelopt {
         ignore: Option<Vec<String>>,
         kv_cache_scheme: Option<Cache>,
     },
+    #[serde(rename = "W4A16_NVFP4")]
+    Nvfp4Bf16 {
+        config_groups: BTreeMap<String, Group<Values, Absent>>,
+        ignore: Option<Vec<String>>,
+        kv_cache_scheme: Option<Cache>,
+    },
     /// An algorithm the projections do not implement.
     #[serde(other)]
     Other,
@@ -208,11 +216,11 @@ enum Activations {
     Dynamic,
 }
 
-/// One quantized module group of a ModelOpt checkpoint, its values of kind `V`.
+/// One quantized module group of a ModelOpt checkpoint, its weights of kind `V` and inputs of `I`.
 #[derive(Clone, Debug, Deserialize)]
-struct Group<V> {
+struct Group<V, I = V> {
     weights: V,
-    input_activations: V,
+    input_activations: I,
     targets: Vec<String>,
 }
 
@@ -292,6 +300,13 @@ impl Group<Values> {
         };
         refined(&self.weights);
         refined(&self.input_activations);
+        self.targets == ["Linear"]
+    }
+}
+
+impl Group<Values, Absent> {
+    fn linear(&self) -> bool {
+        let Absent = &self.input_activations;
         self.targets == ["Linear"]
     }
 }
@@ -456,8 +471,26 @@ impl TryFrom<Value> for Quantization {
                     Some(cache.is_some()),
                 )
             }
+            Hf::Modelopt(Modelopt::Nvfp4Bf16 {
+                config_groups,
+                ignore,
+                kv_cache_scheme,
+            }) => {
+                if config_groups.is_empty()
+                    || !config_groups.values().all(Group::<Values, Absent>::linear)
+                {
+                    return Err(unsupported("expected NVFP4 linear weights"));
+                }
+                (
+                    Scheme::Nvfp4Bf16,
+                    ignore.unwrap_or_default(),
+                    Some(kv_cache_scheme.is_some()),
+                )
+            }
             Hf::Modelopt(Modelopt::Other) => {
-                return Err(unsupported("quant_algo: expected \"FP8\" or \"NVFP4\""));
+                return Err(unsupported(
+                    "quant_algo: expected \"FP8\", \"NVFP4\" or \"W4A16_NVFP4\"",
+                ));
             }
             Hf::CompressedTensors {
                 format,
@@ -499,7 +532,7 @@ impl TryFrom<Value> for Quantization {
             .into_iter()
             .map(|entry| {
                 let (exclusion, refusal) = match scheme {
-                    Scheme::Nvfp4 => (
+                    Scheme::Nvfp4 | Scheme::Nvfp4Bf16 => (
                         match entry.strip_suffix('*') {
                             Some(prefix) => Exclusion::Prefix(prefix.to_owned()),
                             None => Exclusion::Module(entry),
@@ -911,7 +944,7 @@ mod tests {
             (
                 Some(json!("W4A8_AWQ")),
                 io::ErrorKind::Unsupported,
-                r#"quant_algo: expected "FP8" or "NVFP4""#,
+                r#"quant_algo: expected "FP8", "NVFP4" or "W4A16_NVFP4""#,
             ),
             (Some(json!(0)), io::ErrorKind::InvalidData, number),
             (Some(json!(1)), io::ErrorKind::InvalidData, number),

@@ -31,6 +31,21 @@ if TYPE_CHECKING:
 
 
 DEFAULT = INVENTORY.row("Qwen/Qwen3-0.6B")
+SERVER_START_TIMEOUT_SECONDS = 180
+# Encoder-only startup also loads its media checkpoint, so allow a longer warm start.
+ENCODER_START_TIMEOUT_SECONDS = 600
+SERVER_LOG_TAIL_BYTES = 16 * 1024
+ENCODERS = [
+    pytest.param(
+        {
+            "id": "unsloth/gemma-4-12b-it-NVFP4",
+            "revision": INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+            "task": "encoder",
+            "flags": ["--encoder-only"],
+        },
+        id="gemma4",
+    )
+]
 TEXT_ALL = INVENTORY.task("text")
 EMBEDDING_ALL = INVENTORY.task("embedding")
 EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
@@ -62,22 +77,6 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
-SERVER_LOG_TAIL_BYTES = 8192
-
-
-def _server_log_tail(path: Path) -> str:
-    """Read only the last 8 KiB of a failed server log for bounded CI diagnostics."""
-    try:
-        with path.open("rb") as log:
-            log.seek(0, os.SEEK_END)
-            size = log.tell()
-            start = max(0, size - SERVER_LOG_TAIL_BYTES)
-            log.seek(start)
-            tail = log.read().decode(errors="replace")
-    except OSError as error:
-        return f"<could not read server log: {error}>"
-    prefix = "[earlier server log output omitted]\n" if start else ""
-    return prefix + tail
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -226,11 +225,30 @@ class Chips:
 
         self._live = Live(process, send, stack)
         try:
-            deadline = time.monotonic() + 180
+            timeout = (
+                ENCODER_START_TIMEOUT_SECONDS
+                if row.get("task") == "encoder"
+                else SERVER_START_TIMEOUT_SECONDS
+            )
+            deadline = time.monotonic() + timeout
             while True:
-                if (code := process.poll()) is not None or time.monotonic() >= deadline:
-                    reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}; see {log}:\n{_server_log_tail(log)}")
+                exit_code = process.poll()
+                timed_out = time.monotonic() >= deadline
+                if exit_code is not None or timed_out:
+                    with log.open("rb") as server_log:
+                        server_log.seek(0, os.SEEK_END)
+                        log_size = server_log.tell()
+                        server_log.seek(max(0, log_size - SERVER_LOG_TAIL_BYTES))
+                        log_tail = server_log.read().decode("utf-8", errors="replace")
+                    reason = (
+                        f"SGLang exited with code {exit_code}"
+                        if exit_code is not None
+                        else f"SGLang did not become healthy within {timeout}s"
+                    )
+                    omitted = (
+                        "[earlier server log omitted]\n" if log_size > SERVER_LOG_TAIL_BYTES else ""
+                    )
+                    pytest.fail(f"{reason}; server log {log}:\n{omitted}{log_tail}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
@@ -272,6 +290,7 @@ class Chips:
             device = stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
+            encoder = row["task"] == "encoder"
             port = get_free_port()
             with ExitStack() as io:
                 output = io.enter_context(log.open("w")) if log is not None else None
@@ -289,7 +308,11 @@ class Chips:
                         # checkpoint serves its text model through the config.
                         "--json-model-override-args",
                         json.dumps(
-                            {"is_matryoshka": True} if embedding else {"language_model_only": True}
+                            {}
+                            if encoder
+                            else {"is_matryoshka": True}
+                            if embedding
+                            else {"language_model_only": True}
                         ),
                         *shared(row.get("serve", [])),
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
@@ -343,6 +366,16 @@ def chips() -> Generator[Chips, None, None]:
     held = Chips()
     yield held
     held.stop()
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.parametrize("row", ENCODERS)
+def test_encoder_only_server_passes_media_health_check(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: dict[str, object]
+) -> None:
+    """SGLang loads each registered engine media producer through its encoder-only service."""
+    with chips.serve(tmp_path_factory, row):
+        pass
 
 
 @final
@@ -426,63 +459,70 @@ NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadt
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
 
 
-@pytest.mark.parametrize(
-    "flags",
-    [
-        (*NGRAM, "--speculative-num-draft-tokens", "4"),
-        (
-            *STANDALONE,
-            "Qwen/Qwen3-0.6B",
-            "--speculative-draft-model-revision",
-            INVENTORY.revisions["Qwen/Qwen3-0.6B"],
-        ),
-    ],
-    ids=["ngram", "standalone"],
-)
+SPEC_REPEATED: Final = "Repeat: red blue red blue red blue"
+SPEC_LONG: Final = "Explain briefly. " * 24 + "The capital of France is"
+
+
+@pytest.fixture(scope="module")
+def speculative_baseline(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips
+) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
+    """Ordinary greedy answers for the speculative parity requests, computed once per module."""
+    with chips.serve(tmp_path_factory, DEFAULT) as send:
+        with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
+            length = len(json.load(response)["tokens"])
+        # The context holds 128 tokens; the last request's final chains run out of room.
+        requests = [
+            ([SPEC_REPEATED, "The capital of France is"], 16),
+            ([SPEC_LONG], 128 - length),
+        ]
+        expected: list[list[list[int]]] = []
+        for texts, tokens in requests:
+            body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
+            with send("/generate", body) as response:
+                expected.append([item["output_ids"] for item in json.load(response)])
+    return requests, expected
+
+
+@pytest.mark.parametrize("algorithm", ["ngram", "standalone"])
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_speculative_parity(
-    tmp_path_factory: pytest.TempPathFactory, chips: Chips, flags: tuple[str, ...]
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    speculative_baseline: tuple[list[tuple[list[str], int]], list[list[list[int]]]],
+    algorithm: str,
 ) -> None:
     """Speculation accepts drafts and returns the greedy tokens of ordinary generation, for a batch
     of requests of different lengths and up to the context's last token."""
-    repeated = "Repeat: red blue red blue red blue"
-    long = "Explain briefly. " * 24 + "The capital of France is"
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
-        with send("/v1/tokenize", {"prompt": long}) as response:
-            length = len(json.load(response)["tokens"])
-
-        def generate(texts: list[str], tokens: int) -> list[dict[str, Any]]:
+    requests, expected = speculative_baseline
+    # TODO(upstream): SGLang's speculative_hook reads draft config without revision; pass snapshot.
+    flags = (
+        [*NGRAM, "--speculative-num-draft-tokens", "4"]
+        if algorithm == "ngram"
+        else [*STANDALONE, INVENTORY.snapshot("Qwen/Qwen3-0.6B")]
+    )
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
+        answers = []
+        for texts, tokens in requests:
             body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
             with send("/generate", body) as response:
-                return json.load(response)
-
-        # The context holds 128 tokens; the last request's final chains run out of room.
-        requests = [([repeated, "The capital of France is"], 16), ([long], 128 - length)]
-        expected = [[item["output_ids"] for item in generate(*request)] for request in requests]
-    with chips.serve(tmp_path_factory, DEFAULT | {"flags": list(flags)}) as send:
-        answers = [generate(*request) for request in requests]
+                answers.append(json.load(response))
     assert [[item["output_ids"] for item in answer] for answer in answers] == expected
     assert max(item["meta_info"]["spec_accept_length"] for answer in answers for item in answer) > 1
 
 
 @pytest.mark.parametrize(
-    ("row", "requirement"),
+    ("row", "draft", "requirement"),
     [
         pytest.param(
-            DEFAULT
-            | {
-                "flags": [
-                    *STANDALONE,
-                    "mistralai/Mistral-7B-v0.1",
-                    "--speculative-draft-model-revision",
-                    INVENTORY.revisions["mistralai/Mistral-7B-v0.1"],
-                ]
-            },
+            DEFAULT,
+            "mistralai/Mistral-7B-v0.3",
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),
         pytest.param(
             EMBEDDING_WITNESS | {"flags": list(NGRAM)},
+            None,
             "speculative_algorithm requires a causal attention language model",
             id="embedding-target",
         ),
@@ -493,9 +533,12 @@ def test_refuses_checkpoints(
     tmp_path_factory: pytest.TempPathFactory,
     chips: Chips,
     row: dict[str, Any],
+    draft: str | None,
     requirement: str,
 ) -> None:
     """A draft or target checkpoint speculation cannot serve stops the server with the reason."""
+    if draft is not None:
+        row = row | {"flags": [*STANDALONE, INVENTORY.snapshot(draft)]}
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
 

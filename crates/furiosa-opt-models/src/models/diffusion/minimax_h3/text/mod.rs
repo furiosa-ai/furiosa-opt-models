@@ -5,7 +5,7 @@
 //! Every chip holds the embedding, norms and residual rows; projections partition attention
 //! heads and MLP features, and row-parallel outputs sum those parts. Independent layer owners
 //! support the pipeline's shared weight residency without changing the numerical composition.
-//! Callers supply causal positions and each layer's KV cache separately from the weight tree.
+//! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use super::config::TextEncoder;
 use crate::load::Named;
@@ -13,20 +13,22 @@ use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
+    attention::gqa::causal::Causal,
     embedding,
-    normalization::{PerRow, RmsNorm},
+    linear::Blocked,
+    normalization::{Chunk as NormChunk, PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
 };
 use crate::tensor::{
     form::Weight,
+    mapping::Reshape,
     memory::{Hbm, Memory},
     parallel::{Parallel, Parallelism},
 };
-use crate::{Layers, Rolled};
+use crate::{Layers, Rolled, Sequential};
 use furiosa_opt_std::prelude::*;
 
 pub mod launch;
-pub mod position;
 pub mod request;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/encoder.py
@@ -48,25 +50,25 @@ pub type Embedding<P = Parallel<4>, X = Hbm> = embedding::Embedding<
     >,
 >;
 
-/// One ordinary pre-norm Qwen3 layer; its state carries its own causal KV cache.
+/// One pre-norm Qwen3 encoder layer over a full prompt.
 pub type Layer<P = Parallel<4>, X = Hbm> =
     transformer::PreNorm<Attention<P, X>, Mlp<P, X>, Norm<Hidden, P, X>, Add>;
 
-/// Separate Q/K/V projections with the checkpoint's independent per-head Q/K gains.
-pub type Attention<P = Parallel<4>, X = Hbm> = attention::Cached<
-    attention::NormalizedQkv<
-        attention::Projection<
-            Named<"q_proj", Heads<QueryWidth, Queries, P, X>>,
-            Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
-            Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+/// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
+pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
+    attention::Positioned<
+        attention::NormalizedQkv<
+            attention::Projection<
+                Named<"q_proj", BlockedHeads<QueryWidth, Queries, P, X>>,
+                Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
+                Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+            >,
+            Named<"q_norm", PerRow<Norm<Head, P, X>>>,
+            Named<"k_norm", PerRow<Norm<Head, P, X>>>,
         >,
-        Named<"q_norm", PerRow<Norm<Head, P, X>>>,
-        Named<"k_norm", PerRow<Norm<Head, P, X>>>,
+        decoder::Position<Group, bf16, Chips<P>>,
     >,
-    decoder::Position<Group, bf16, Chips<P>>,
-    crate::ops::index::scatter::Scatter,
-    (),
-    decoder::Attend<Group, SCALE, P>,
+    Causal<Chips<P>, launch::ChunkRows, Local<P, KvHeads>, Groups, Head, SCALE>,
     Named<"o_proj", decoder::Output<Projections, Hidden, Group, P, X>>,
 >;
 
@@ -92,6 +94,20 @@ type Norm<W, P, X> = RmsNorm<
     Chips<P>,
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
+type BlockedHeads<Width, Count, P, X> = Sequential<
+    Blocked<
+        decoder::Projection<
+            ShardedAffine<Hidden, Width>,
+            Hidden,
+            Local<P, Width>,
+            bf16,
+            Chips<P>,
+            X,
+        >,
+        NormChunk<Head>,
+    >,
+    Reshape<decoder::HeadView<Local<P, Count>, Head>>,
+>;
 type Heads<Width, Count, P, X> = decoder::Heads<
     ShardedAffine<Hidden, Width>,
     Hidden,
@@ -102,7 +118,7 @@ type Heads<Width, Count, P, X> = decoder::Heads<
     X,
 >;
 
-/// One-row, full-head rotation and paged causal attention geometry.
+/// Full-head rotation and grouped-query attention geometry.
 pub type Group =
     decoder::Group<KvHeads, Head, Groups, QueryWidth, KvWidth, Head, decoder::attention::Chunks>;
 type Language = qwen3_vl::Size<"32B">;

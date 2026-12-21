@@ -39,7 +39,7 @@ Parse each once into a refined type with `TryFrom` or a validating `new`, and na
 ## Level 3: runtime check
 
 When no type can hold a value, check it where it enters:
-`LoadOptions::parse` in [`load.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/load.rs) rejects a chip count that no model in the registry serves with `LoadError::Unsupported`; a level 4 test only pins that the check fires.
+`Decoder::new` in [`decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/decoder/mod.rs) rejects a chip count that no model in the registry serves with `LoadError::Unsupported`; a level 4 test only pins that the check fires.
 
 ## Level 4: tests
 
@@ -57,7 +57,7 @@ Test each property at the lowest surface where a caller observes it, named for t
 | --- | --- | --- |
 | Engine forward table | `O(M)` | Every inventory checkpoint verified once against its reference |
 | Framework adapter smoke | Signatures on PR, `O(M)` on nightly | One representative per unique `(architecture, quantization, serve-flags)` signature by default; every inventory checkpoint with `--all-models` |
-| Framework feature contracts | `O(F)` | One witness checkpoint per feature, or one per distinct kernel precision path (BF16, FP8, NVFP4) where execution paths differ |
+| Framework feature contracts | `O(F)` | One witness checkpoint per feature by default, expanding to distinct kernel precision paths (BF16, FP8) under `--all-models` |
 
 | Contract | Surface |
 | --- | --- |

@@ -63,14 +63,48 @@ where
         &self,
         device: &mut Device,
         rows: &X,
-        work: BlockPrefix<(), R, U>,
+        work: BlockPrefix<(), X::Envelope, U>,
         output: &mut Y,
     ) where
         D: Rounding,
         LE: M,
         RE: M,
         X: Source<I, O, R, Chips, Order = LE>,
-        Y: Sink<D, I, O, R, Chips, Order = RE>,
+        Y: Sink<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
+        U: AxisName,
+    {
+        self.run_prefix(
+            device,
+            rows,
+            work,
+            output,
+            |device, pass| self.weight.slab(device, pass),
+            |device, slab, offsets, register, result| {
+                Bias::contract(device, (slab, offsets), register, result);
+            },
+        );
+    }
+
+    pub(super) fn run_prefix<D, LE, RE, X, Y, U, State>(
+        &self,
+        device: &mut Device,
+        rows: &X,
+        work: BlockPrefix<(), X::Envelope, U>,
+        output: &mut Y,
+        mut prepare: impl FnMut(&mut Device, usize) -> State,
+        mut block: impl FnMut(
+            &mut Device,
+            &mut State,
+            &Bias::Pass,
+            &Register<I, O, R, Chips>,
+            &mut Result<D, I, O, R, Chips, RE>,
+        ),
+    ) where
+        D: Rounding,
+        LE: M,
+        RE: M,
+        X: Source<I, O, R, Chips, Order = LE>,
+        Y: Sink<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
         U: AxisName,
     {
         const {
@@ -85,7 +119,7 @@ where
             let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
             let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
             rows.to_dm(device, 0, &mut first);
-            let slab = self.weight.slab(device, pass);
+            let mut state = prepare(device, pass);
             if blocks > 1 {
                 rows.to_dm(device, 1, &mut second);
             }
@@ -100,25 +134,25 @@ where
             };
             let last = blocks - 1;
             let register = fill(device, &first);
-            Bias::contract(device, (&slab, &offsets), &register, &mut kept);
+            block(device, &mut state, &offsets, &register, &mut kept);
             rows.to_dm(device, 2.min(last), &mut first);
             // Keep each buffer's role fixed through the loop, as in the static pipelined
             // contraction. Runtime parity chooses only the final store, not a destination
             // inside every iteration. The next contraction overlaps the previous store.
             for pair in 0..last / 2 {
-                let block = 2 * pair + 1;
+                let at = 2 * pair + 1;
                 let register = fill(device, &second);
-                Bias::contract(device, (&slab, &offsets), &register, &mut held);
-                rows.to_dm(device, (block + 2).min(last), &mut second);
-                output.store(device, &kept, (block - 1, pass));
+                block(device, &mut state, &offsets, &register, &mut held);
+                rows.to_dm(device, (at + 2).min(last), &mut second);
+                output.store(device, &kept, (at - 1, pass));
                 let register = fill(device, &first);
-                Bias::contract(device, (&slab, &offsets), &register, &mut kept);
-                rows.to_dm(device, (block + 3).min(last), &mut first);
-                output.store(device, &held, (block, pass));
+                block(device, &mut state, &offsets, &register, &mut kept);
+                rows.to_dm(device, (at + 3).min(last), &mut first);
+                output.store(device, &held, (at, pass));
             }
             if blocks % 2 == 0 {
                 let register = fill(device, &second);
-                Bias::contract(device, (&slab, &offsets), &register, &mut held);
+                block(device, &mut state, &offsets, &register, &mut held);
                 output.store(device, &kept, (last - 1, pass));
                 output.store(device, &held, (last, pass));
             } else {
@@ -500,6 +534,7 @@ struct Window<'a, X> {
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, X: Source<I, O, R, Chips>>
     Source<I, O, R, Chips> for Window<'_, X>
 {
+    type Envelope = X::Envelope;
     type Order = X::Order;
 
     fn to_dm(

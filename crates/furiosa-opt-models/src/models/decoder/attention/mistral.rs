@@ -6,9 +6,7 @@ use crate::models::config::{
     self, Absent, Constant, Disabled, Scheme, Size, compiled, flattened, scaling,
 };
 use crate::models::decoder::attention::{Qwen2ForCausalLM, Qwen2Layer};
-use crate::models::decoder::{
-    self, Attention, Declaration, Envelope, Forms, Query, Requirement, Shape, form,
-};
+use crate::models::decoder::{self, Attention, Envelope, Forms, Query, Requirement, Shape, form};
 use crate::modules::{attention, language};
 use crate::ops::attention::gqa::Read;
 use crate::ops::embedding::Embedding;
@@ -440,11 +438,15 @@ where
         })?;
         let quantization = decoder.quantization_config;
         match (F::REQUIREMENT, &quantization) {
-            (Requirement::Declared(Declaration::Fp8(scheme)), Some(declared))
-                if declared.scheme == scheme && !declared.kv_cache => {}
+            (
+                Requirement::Declared(
+                    scheme @ (Scheme::Tensor | Scheme::Block | Scheme::ChannelToken),
+                ),
+                Some(declared),
+            ) if declared.scheme == scheme && !declared.kv_cache => {}
             // The NVFP4 parameters refuse cache scales: a declared E4M3 cache is at unit scale, and
             // a BF16 cache holds its values unrounded.
-            (Requirement::Declared(Declaration::Nvfp4(_)), Some(declared))
+            (Requirement::Declared(Scheme::Nvfp4), Some(declared))
                 if declared.scheme == Scheme::Nvfp4 => {}
             (Requirement::Unquantized | Requirement::Undeclared, None) => {}
             (Requirement::Declared(_), None) => {

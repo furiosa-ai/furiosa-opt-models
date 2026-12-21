@@ -1,78 +1,53 @@
 //! Text request storage and the admission budget for the same allocations.
 
-use super::{Cache, Hidden, text};
+use super::text;
 use furiosa_opt_models::models::diffusion::minimax_h3::embeddings::Chips;
 use furiosa_opt_std::prelude::*;
 use std::io;
-use text::request::Layout;
+use text::launch::{HiddenChunk, Tokens};
 
-pub(super) use text::launch::Row;
 pub(super) use text::request::Prepared;
 
-struct Storage {
-    image: HbmBuffer,
-    cache: HbmBuffer,
-}
-
-impl Storage {
-    fn allocate(device: &mut Device, layout: &Layout) -> io::Result<Self> {
-        let image = HbmBuffer::alloc(device, layout.image_bytes()).map_err(io::Error::other)?;
-        let cache = HbmBuffer::alloc(device, layout.cache_bytes()).map_err(io::Error::other)?;
-        Ok(Self { image, cache })
-    }
-}
-
 pub(super) struct Request {
-    rows: Vec<Row>,
-    storage: Storage,
+    rows: usize,
+    tokens: Tokens,
+    _image: HbmBuffer,
 }
 
 impl Request {
     pub(super) async fn upload(device: &mut Device, prepared: Prepared) -> io::Result<Self> {
-        let (layout, image) = prepared.into_parts();
-        let mut storage = Storage::allocate(device, &layout)?;
-        let copies = image.repeat(Chips::SIZE);
-        // Readers load full KV blocks even for a partial causal prefix. Masking cannot make
-        // arbitrary NaNs from unwritten keys safe.
-        let zeros = vec![0; layout.cache_bytes() * Chips::SIZE];
-        let metadata = storage.image.slice_mut(.., ..).map_err(io::Error::other)?;
-        let cache = storage.cache.slice_mut(.., ..).map_err(io::Error::other)?;
+        let mut storage =
+            HbmBuffer::alloc(device, Prepared::IMAGE_BYTES).map_err(io::Error::other)?;
+        let copies = prepared.image().repeat(Chips::SIZE);
+        let metadata = storage.slice_mut(.., ..).map_err(io::Error::other)?;
         device
             .pdma
-            .to_hbm([
-                (HostBufferSlice::from(&copies[..]), metadata),
-                (HostBufferSlice::from(&zeros[..]), cache),
-            ])
+            .to_hbm([(HostBufferSlice::from(&copies[..]), metadata)])
             .await
             .map_err(io::Error::other)?;
-        let rows = layout.bind_rows(&storage.image)?;
-        Ok(Self { rows, storage })
+        let (rows, tokens) = prepared.bind(&storage)?;
+        Ok(Self {
+            rows,
+            tokens,
+            _image: storage,
+        })
     }
 
-    pub(super) fn rows(&self) -> &[Row] {
-        &self.rows
+    pub(super) fn rows(&self) -> usize {
+        self.rows
     }
 
-    pub(super) fn cache(&self) -> io::Result<Cache> {
-        Cache::from_buffers([self.storage.cache.alias(..).map_err(io::Error::other)?])
+    pub(super) fn tokens(&self) -> &Tokens {
+        &self.tokens
     }
 }
 
-/// Reserve the same prompt image, cache, SDK table and hidden-row banks as execution.
-pub(super) fn workspace_bytes(device: &mut Device, capacity: usize) -> io::Result<usize> {
+/// Reserve the request metadata and the two hidden-row banks as execution does.
+pub(super) fn workspace_bytes(device: &mut Device) -> io::Result<usize> {
     super::super::memory::measure(device, |device| {
-        let request = Storage::allocate(device, &Layout::new(capacity, capacity)?)?;
-        let table = HbmBuffer::alloc(device, CACHE_TABLE_BYTES).map_err(io::Error::other)?;
-        let rows = (0..2 * capacity)
-            .map(|_| {
-                <Hidden as furiosa_opt_std::runtime::DeviceOutput>::alloc(device)
-                    .map(Hidden::into_buffer)
-                    .map_err(io::Error::other)
-            })
-            .collect::<io::Result<Vec<_>>>()?;
-        Ok((request, table, rows))
+        let request = HbmBuffer::alloc(device, Prepared::IMAGE_BYTES).map_err(io::Error::other)?;
+        let input = HiddenChunk::alloc(device).map_err(io::Error::other)?;
+        let output = HiddenChunk::alloc(device).map_err(io::Error::other)?;
+        Ok((request, input, output))
     })
 }
-
-// The strided Slice address-table header of the SDK revision pinned by Cargo.toml.
-const CACHE_TABLE_BYTES: usize = 64;

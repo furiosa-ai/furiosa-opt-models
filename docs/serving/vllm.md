@@ -6,6 +6,17 @@ This page lists the vLLM options the plugin overrides or checks; other options k
 For H3's `--omni`, eager-mode requirements and option refusals, see [MiniMax H3](minimax-h3.md).
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
+## Gemma 4 encoder-only producer
+
+Run the media encoder with vLLM's example encoder cache connector:
+
+```bash
+vllm serve unsloth/gemma-4-12b-it-NVFP4 \
+  --ec-transfer-config '{"ec_connector": "ECExampleConnector", "ec_role": "ec_producer", "ec_connector_extra_config": {"shared_storage_path": "/tmp/encoder-cache"}}'
+```
+
+The connector writes each item's rows, one for each placeholder token, to `<shared_storage_path>/<item hash>/encoder_cache.safetensors`. Pair this producer with a compatible language-only instance; the plugin does not serve the consumer.
+
 ## Options
 
 The platform accepts these values:
@@ -34,7 +45,7 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - Expert parallelism.
 - KV connectors other than `RNGDOffloadingConnector` (`--kv-transfer-config`), among them vLLM's own `OffloadingConnector`, an encoder cache connector other than the encoder-only one above (`--ec-transfer-config`), and weight offloading to the host (`--cpu-offload-gb`, `--offload-group-size`).
 - KV offloading through LMCache (`--kv-offloading-backend lmcache`), the simple CPU connector (`VLLM_USE_SIMPLE_KV_OFFLOAD=1`), an offloading spec other than `CPUOffloadingSpec` or `canonical_layout` in `kv_connector_extra_config`, `kv_load_failure_policy` `recompute`, over several chips (`--tensor-parallel-size`, `--pipeline-parallel-size`) or replicas (`--data-parallel-size`), or with sleep mode (`--enable-sleep-mode`).
-- Quantizing at load: `--quantization` must name a quantized checkpoint's own method; a BF16 checkpoint takes only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor`, without `ignore`, `targets` or an activation override.
+- Quantizing a BF16 checkpoint at load: only `fp8_per_tensor`, or `online` with `quantization_config.linear` `fp8_per_tensor` and no `ignore`, `targets` or activation override. For native quantized weights, `--quantization` names the checkpoint's own method, such as `compressed-tensors` for the supported [Llama 3.1 8B FP8](../models/llama3.1-8b-fp8.md) or `modelopt_fp4` for the supported [Llama 3.1 8B NVFP4](../models/llama3.1-8b-nvfp4.md) configuration; unsupported native formats or mismatched methods are refused.
 - `--prefix-match-unit` for a hybrid model with `--mamba-cache-mode align`, because the plugin copies no cache blocks.
 
 Watermarking and requested prompt-token scoring are supported.

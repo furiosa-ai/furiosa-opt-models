@@ -4,6 +4,7 @@ pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::Experts;
+pub use rows::panels::Blocked;
 pub(crate) use rows::{LiveProjection, Projection};
 
 use core::borrow::Borrow;
@@ -60,15 +61,12 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
 }
 
 /// A matrix whose value is built on host, as a converted one's is, held as its tensor is.
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, T>
-    Load<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>> for Linear<In, Out, Chips, T>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, E: M, T> Load<HostTensor<bf16, E>>
+    for Linear<In, Out, Chips, T>
 where
-    T: Load<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>>,
+    T: Load<HostTensor<bf16, E>>,
 {
-    fn load(
-        context: &mut load::Context<'_>,
-        host: HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-    ) -> Result<Self, LoadError> {
+    fn load(context: &mut load::Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
         T::load(context, host).map(|weight| Self {
             affine: Affine::new(weight, ()),
             shape: PhantomData,
@@ -142,20 +140,15 @@ where
 }
 
 /// A matrix built on host written into the held tensor's storage.
-impl<'t, In: AxisName, Out: AxisName, Chips: M + 'static, T>
-    Load<(
-        &'t mut Linear<In, Out, Chips, T>,
-        HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-    )> for &'t mut Linear<In, Out, Chips, T>
+impl<'t, In: AxisName, Out: AxisName, Chips: M + 'static, E: M, T>
+    Load<(&'t mut Linear<In, Out, Chips, T>, HostTensor<bf16, E>)>
+    for &'t mut Linear<In, Out, Chips, T>
 where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>)>,
+    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, E>)>,
 {
     fn load(
         context: &mut load::Context<'_>,
-        (into, host): (
-            &'t mut Linear<In, Out, Chips, T>,
-            HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>,
-        ),
+        (into, host): (&'t mut Linear<In, Out, Chips, T>, HostTensor<bf16, E>),
     ) -> Result<Self, LoadError> {
         <&mut T as Load<_>>::load(context, (&mut into.affine.weight, host))?;
         Ok(into)

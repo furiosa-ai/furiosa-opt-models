@@ -335,7 +335,7 @@ def test_all_models_option_and_signature_selection(tmp_path: Path) -> None:
     """Default collection selects one row per signature; `--all-models` selects every row."""
     text_rows = INVENTORY.task("text")
     embed_rows = INVENTORY.task("embedding")
-    assert len(Session().select(text_rows)) == 6
+    assert len(Session().select(text_rows)) == 5
     assert len(Session().select(embed_rows)) == 1
     assert len(Session(all_models=True).select(text_rows)) == len(text_rows)
     assert INVENTORY.row("Qwen/Qwen3-0.6B")["revision"] == INVENTORY.revisions["Qwen/Qwen3-0.6B"]
@@ -721,3 +721,15 @@ def test_device_open_serializes_across_processes(tmp_path: Path) -> None:
     results = [queue.get(timeout=1), queue.get(timeout=1)]
     assert results == [(0,), (0,)]
     assert elapsed >= 0.25
+
+
+def test_inventory_refuses_unknown_fixture_type_and_missing_snapshot(tmp_path: Path) -> None:
+    """`Inventory.load` rejects unsupported fixture types and `snapshot` rejects unknown IDs."""
+    bad = tmp_path / "inventory.json"
+    _ = bad.write_text(
+        json.dumps({"fixtures": [{"id": "org/bad", "revision": "a" * 40, "type": "space"}]})
+    )
+    with pytest.raises(ValueError, match="unsupported inventory type 'space'"):
+        _ = conftest.Inventory.load(bad)
+    with pytest.raises(KeyError, match="org/missing"):
+        _ = INVENTORY.snapshot("org/missing")

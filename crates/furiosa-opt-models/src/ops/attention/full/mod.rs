@@ -21,6 +21,7 @@ use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
 use furiosa_opt_std::prelude::*;
+use rayon::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
@@ -68,6 +69,14 @@ impl<L, Head, Rotated, const SOURCE: QkvSource> Projection<L, Head, Rotated, SOU
     }
 }
 
+type ReplicatedJoint<W, In> = HostTensor<bf16, m![{ Symbol<Joint<W>> }, In]>;
+type ShardedJoint<W, In, Chips> = HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>;
+
+enum JointHost<W: AxisName, In: AxisName, Chips: M> {
+    Replicated(ReplicatedJoint<W, In>),
+    Sharded(ShardedJoint<W, In, Chips>),
+}
+
 impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
     Projection<L, Head, Rotated, SOURCE>
 {
@@ -79,8 +88,8 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
     fn joint<In: AxisName, W: AxisName, Chips: M>(
         source: &Checkpoint,
         context: &mut load::Context<'_>,
-    ) -> Result<HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>, LoadError> {
-        const { assert!(W::SIZE.is_multiple_of(Head::SIZE)) };
+    ) -> Result<JointHost<W, In, Chips>, LoadError> {
+        const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
         let (name, view) = context.tensor(source)?;
         let invalid = |reason: String| LoadError::InvalidData {
             name: name.clone(),
@@ -108,10 +117,9 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
             }
         };
         let data = Checkpoint::bf16(&view, &name)?;
+        let src: &[u8] = &data;
         let (heads, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
-        let mut joint = vec![0; Chips::SIZE * rows * row];
-        for (chip, image) in joint.chunks_exact_mut(rows * row).enumerate() {
-            let first = if shared { 0 } else { chip * heads };
+        let fill = move |first: usize, image: &mut [u8]| {
             for head in 0..heads {
                 for part in 0..3 {
                     for d in 0..Head::SIZE {
@@ -121,13 +129,28 @@ impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
                         };
                         let from = (((first + head) * 3 + part) * Head::SIZE + d) * row;
                         let at = ((part * heads + head) * Head::SIZE + to) * row;
-                        image[at..][..row].copy_from_slice(&data[from..][..row]);
+                        image[at..][..row].copy_from_slice(&src[from..][..row]);
                     }
                 }
             }
+        };
+        if shared {
+            let mut joint = vec![0; rows * row];
+            fill(0, &mut joint);
+            let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
+            return HostTensor::try_from(image)
+                .map(JointHost::Replicated)
+                .map_err(|error| invalid(error.to_string()));
         }
+        let mut joint = vec![0; Chips::SIZE * rows * row];
+        joint
+            .par_chunks_exact_mut(rows * row)
+            .enumerate()
+            .for_each(|(chip, image)| fill(chip * heads, image));
         let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
-        HostTensor::try_from(image).map_err(|error| invalid(error.to_string()))
+        HostTensor::try_from(image)
+            .map(JointHost::Sharded)
+            .map_err(|error| invalid(error.to_string()))
     }
 }
 
@@ -144,14 +167,16 @@ impl<
 > Load<&'a Checkpoint> for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     Chips: M + 'static,
-    Linear<In, Joint<W>, Chips, T>:
-        Load<HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
+    Linear<In, Joint<W>, Chips, T>: Load<ReplicatedJoint<W, In>> + Load<ShardedJoint<W, In, Chips>>,
 {
     fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("0", "weight", |cx| {
-                let joint = Self::joint::<In, W, Chips>(from, cx)?;
-                Ok(Self::new(Load::load(cx, joint)?))
+                let linear = match Self::joint::<In, W, Chips>(from, cx)? {
+                    JointHost::Replicated(host) => Load::load(cx, host)?,
+                    JointHost::Sharded(host) => Load::load(cx, host)?,
+                };
+                Ok(Self::new(linear))
             })
         })
     }
@@ -176,9 +201,12 @@ impl<
 where
     Chips: M + 'static,
     for<'u> &'u mut Linear<In, Joint<W>, Chips, T>: Load<(
-        &'u mut Linear<In, Joint<W>, Chips, T>,
-        HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>,
-    )>,
+            &'u mut Linear<In, Joint<W>, Chips, T>,
+            ReplicatedJoint<W, In>,
+        )> + Load<(
+            &'u mut Linear<In, Joint<W>, Chips, T>,
+            ShardedJoint<W, In, Chips>,
+        )>,
 {
     fn load(
         context: &mut load::Context<'_>,
@@ -190,17 +218,21 @@ where
         context.checkpoint(from, |cx| {
             cx.field("0", "weight", |cx| {
                 cx.rule(
-                    |cx| {
-                        Projection::<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>::joint(
-                            from, cx,
+                    |cx| Projection::<(), Head, Rotated, SOURCE>::joint::<In, W, Chips>(from, cx),
+                    |cx, joint| match joint {
+                        JointHost::Replicated(host) => {
+                            <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
+                                cx,
+                                (&mut into.0, host),
+                            )
+                            .map(drop)
+                        }
+                        JointHost::Sharded(host) => <&mut Linear<In, Joint<W>, Chips, T> as Load<
+                            _,
+                        >>::load(
+                            cx, (&mut into.0, host)
                         )
-                    },
-                    |cx, joint| {
-                        <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
-                            cx,
-                            (&mut into.0, joint),
-                        )
-                        .map(drop)
+                        .map(drop),
                     },
                 )
             })

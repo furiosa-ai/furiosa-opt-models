@@ -23,9 +23,8 @@ def pool(
     runner: Runner, model: Model, batch: ScheduleBatch, forward_batch: ForwardBatch
 ) -> EmbeddingPoolerOutput:
     """Pool hidden rows for embeddings and only the last score for each sequence."""
-    decoder = model.core.model
-    score_head = decoder is not None and decoder.output == engine.decoder.Output.SCORES
-    num_labels = decoder.num_labels if score_head else None
+    score_head = model.core.model.output == engine.decoder.Output.SCORES
+    num_labels = model.core.num_labels if score_head else None
     if score_head and num_labels is None:
         raise RuntimeError("a score output has no label count")
     lengths = batch.extend_lens

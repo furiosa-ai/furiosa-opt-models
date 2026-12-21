@@ -38,8 +38,6 @@ class Pages:
     @classmethod
     def parse(cls, decoder: Decoder, heads: int, width: int) -> Self:
         """Refuse a row format whose blocks the engine sizes otherwise."""
-        if decoder.model is None:
-            raise RuntimeError(RELEASED)
         # PyTorch exposes its named dtypes through an untyped module lookup.
         dtype = cast("torch.dtype", getattr(torch, decoder.model.kv_cache))
         size = decoder.pool.block * 2 * heads * width * dtype.itemsize
@@ -53,7 +51,9 @@ class Cache(KVCache):
     """Keep engine storage alive for the runner, independently of request eviction; SGLang's memory
     saver drops the storage and allocates it again."""
 
-    def __init__(self, spec: engine.decoder.CacheSpec, pages: Pages, size: int) -> None:
+    def __init__(
+        self, spec: engine.decoder.CacheSpec, device: engine.Device, pages: Pages, size: int
+    ) -> None:
         block, layers = pages.pool.block, pages.layers
         super().__init__(
             size,
@@ -68,7 +68,7 @@ class Cache(KVCache):
         self.pages = pages
         # The token pool's pages, rounded up, and its dummy page; None while released.
         self.storage: engine.decoder.Cache | None = engine.decoder.Cache(
-            spec, (size + 2 * block - 1) // block
+            spec, device, (size + 2 * block - 1) // block
         )
 
     @override

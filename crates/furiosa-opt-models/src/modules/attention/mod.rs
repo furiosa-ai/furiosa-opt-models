@@ -196,6 +196,44 @@ where
     }
 }
 
+/// Owned Q/K normalization when neither norm carries mutable state.
+impl<
+    's,
+    X,
+    Q,
+    K,
+    V,
+    NormalizedQuery,
+    NormalizedKey,
+    ProjectionState,
+    Projection,
+    QueryNorm,
+    KeyNorm,
+    Env: Copy,
+> Module<&X, Env, &'s mut (ProjectionState,)> for NormalizedQkv<Projection, QueryNorm, KeyNorm>
+where
+    Projection: for<'x> Module<&'x X, Env, &'s mut ProjectionState, Output = (Q, K, V)>,
+    QueryNorm: for<'u> Module<Q, Env, &'u mut (), Output = NormalizedQuery>,
+    KeyNorm: for<'u> Module<K, Env, &'u mut (), Output = NormalizedKey>,
+{
+    type Output = (NormalizedQuery, NormalizedKey, V);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection,): &'s mut (ProjectionState,),
+        hidden: &X,
+    ) -> Self::Output {
+        let (query, key, value) = self
+            .projection
+            .forward(&mut *device, env, projection, hidden);
+        let query = self.query_norm.forward(&mut *device, env, &mut (), query);
+        let key = self.key_norm.forward(device, env, &mut (), key);
+        (query, key, value)
+    }
+}
+
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
 #[derive(DeviceSend, Load, Residency)]
 #[residency(children(Qkv, Cache, Attend, Project))]

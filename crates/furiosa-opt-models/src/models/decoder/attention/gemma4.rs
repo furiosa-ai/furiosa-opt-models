@@ -12,9 +12,7 @@ use crate::models::config::{
     self, Constant, Disabled, Enabled, Literal, Positive, Quantization, Scheme, Size, compiled,
     scaling::Spectra,
 };
-use crate::models::decoder::{
-    self, Attention, Declaration, Forms, Requirement, Rotation, Shape, form,
-};
+use crate::models::decoder::{self, Attention, Forms, Requirement, Rotation, Shape, form};
 use crate::modules::attention;
 use crate::modules::{language, multimodal, transformer};
 use crate::ops::attention::gqa::Cache;
@@ -423,23 +421,28 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
         let unsupported = |message: &str| io::Error::new(io::ErrorKind::Unsupported, message);
         let quantization = match (P::REQUIREMENT, text.extra.quantization_config) {
             (Requirement::Unquantized | Requirement::Undeclared, _) => None,
-            (Requirement::Declared(Declaration::Nvfp4(_)), Some(declared)) => {
+            (Requirement::Declared(Scheme::Nvfp4), Some(declared)) => {
                 let declared: Quantization = config::parse(&declared)?;
                 if declared.scheme != Scheme::Nvfp4 {
                     return Err(unsupported(
-                        "quantization_config: found FP8, compiled NVFP4 projections",
+                        "quantization_config: does not match the compiled NVFP4 projections",
                     ));
                 }
                 Some(declared)
             }
-            (Requirement::Declared(Declaration::Nvfp4(_)), None) => {
+            (Requirement::Declared(Scheme::Nvfp4), None) => {
                 return Err(unsupported(
                     "quantization_config: missing, compiled NVFP4 projections",
                 ));
             }
-            (Requirement::Declared(Declaration::Fp8(_)), _) => {
+            (
+                Requirement::Declared(
+                    Scheme::Tensor | Scheme::Block | Scheme::ChannelToken | Scheme::Nvfp4Bf16,
+                ),
+                _,
+            ) => {
                 return Err(unsupported(
-                    "quantization_config: this family reads no FP8 declaration",
+                    "quantization_config: this family reads no FP8 or W4A16 declaration",
                 ));
             }
         };
@@ -863,7 +866,7 @@ mod tests {
                 Declared::parse(&nested(Some(
                     &json!({"quant_method": "fp8", "activation_scheme": "static"}),
                 ))),
-                "quantization_config: found FP8, compiled NVFP4 projections",
+                "quantization_config: does not match the compiled NVFP4 projections",
             ),
         ] {
             let error = refusal.err().unwrap();

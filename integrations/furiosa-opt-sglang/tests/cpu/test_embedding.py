@@ -59,7 +59,7 @@ def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(embedding.sequence, "forward", run)
     model = SimpleNamespace(
         core=SimpleNamespace(
-            model=SimpleNamespace(output=engine.decoder.Output.SCORES, num_labels=1)
+            model=SimpleNamespace(output=engine.decoder.Output.SCORES), num_labels=1
         ),
         pooler=UnusedPooler(),
     )
@@ -81,7 +81,7 @@ def test_score_rows_join_calls_and_keep_their_labels(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(embedding.sequence, "forward", run)
     model = SimpleNamespace(
         core=SimpleNamespace(
-            model=SimpleNamespace(output=engine.decoder.Output.SCORES, num_labels=3)
+            model=SimpleNamespace(output=engine.decoder.Output.SCORES), num_labels=3
         ),
         pooler=None,
     )

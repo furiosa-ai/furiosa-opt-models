@@ -4,11 +4,11 @@ requests share its steps."""
 from __future__ import annotations
 
 from array import array
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 import pytest
 from conftest import leased_llm
-from integrations.conftest import INVENTORY
+from integrations.conftest import INVENTORY, Row, Session
 from vllm import SamplingParams
 from vllm.inputs import TokensPrompt
 
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from vllm import LLM
     from vllm.config.model import ConvertOption, RunnerOption
 
+TASK = "text"
+WITNESS: Final = "Qwen/Qwen3-0.6B"
 # A step's token budget: behind another request's 76-token prompt, this 68-token prompt prefills
 # over two steps, alone in one.
 BUDGET: Final = 128
@@ -35,24 +37,32 @@ COMPOSITIONS: Final = pytest.mark.parametrize(
 )
 
 
+def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
+    """Run generation invariance on BF16 by default and all precision paths under `--all-models`."""
+    del rows
+    if name == "test_tokens_keep_bits":
+        return session.precision_witnesses()
+    return [INVENTORY.row(WITNESS)]
+
+
 @pytest.fixture(scope="module")
-def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
-    """Qwen3-0.6B served batch invariant, generating, or pooling its last hidden row."""
+def llm(options: dict[str, Any], request: pytest.FixtureRequest) -> Generator[LLM]:
+    """The selected checkpoint served batch invariant, generating or pooling its last hidden row."""
     runner: RunnerOption = request.param
     convert: ConvertOption = "embed" if runner == "pooling" else "auto"
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_BATCH_INVARIANT", "1")
         with leased_llm(
-            model="Qwen/Qwen3-0.6B",
-            revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"],
-            runner=runner,
-            convert=convert,
-            dtype="bfloat16",
-            max_model_len=256,
-            max_num_seqs=16,
-            max_num_batched_tokens=BUDGET,
-            enable_chunked_prefill=True,
-            enable_prefix_caching=False,
+            **options
+            | {
+                "runner": runner,
+                "convert": convert,
+                "max_model_len": 256,
+                "max_num_seqs": 16,
+                "max_num_batched_tokens": BUDGET,
+                "enable_chunked_prefill": True,
+                "enable_prefix_caching": False,
+            }
         ) as model:
             yield model
 
