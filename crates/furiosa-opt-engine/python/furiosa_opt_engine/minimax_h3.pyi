@@ -26,6 +26,7 @@ __all__ = [
     "Transformer",
     "VideoDecoder",
     "VideoDecoding",
+    "normalize_metadata",
 ]
 
 @typing.final
@@ -98,6 +99,7 @@ class Pipeline(Component):
 
     chips: builtins.int
     max_text_tokens: builtins.int
+    revision: builtins.str
     names: tuple[builtins.str, builtins.str, builtins.str, builtins.str]
     @property
     def max_num_seqs(self) -> builtins.int: ...
@@ -217,3 +219,5 @@ class VideoDecoding:
         Wait for the currently submitted group; this does not produce or advance final frames.
         """
     def to_host(self) -> numpy.typing.NDArray[numpy.float32]: ...
+
+def normalize_metadata(data: dict) -> dict: ...

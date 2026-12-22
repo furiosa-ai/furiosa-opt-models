@@ -4,8 +4,8 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from conftest import refusal
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import refusal
 from pydantic import ValidationError
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs

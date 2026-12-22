@@ -10,7 +10,7 @@ use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, PoisonError},
@@ -18,6 +18,7 @@ use std::{
 };
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(normalize_metadata, module)?)?;
     module.add_class::<Component>()?;
     module.add_class::<Pipeline>()?;
     module.add_class::<Transformer>()?;
@@ -33,6 +34,52 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PreparedVideo>()?;
     module.add_class::<VideoDecoding>()?;
     Ok(())
+}
+
+#[gen_stub_pyfunction(module = "engine.minimax_h3")]
+#[pyfunction]
+fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
+    macro_rules! field {
+        ($name:literal, $type:ty) => {
+            data.get_item($name)?
+                .ok_or_else(|| PyValueError::new_err(concat!("missing ", $name)))?
+                .extract::<$type>()?
+        };
+    }
+
+    let layout = field!("video_layout", Option<(Vec<usize>, usize, usize)>);
+    let normalized = engine::FrameworkMetadata {
+        sequence: field!("sequence", usize),
+        text_rows: field!("text_rows", Vec<usize>),
+        audio_rows: field!("audio_rows", Vec<usize>),
+        video_rows: field!("video_rows", Vec<usize>),
+        selected_video: field!("selected_video", Vec<usize>),
+        bounds: field!("bounds", Vec<usize>),
+        max_seqlen_q: field!("max_seqlen_q", usize),
+        requests: field!("requests", usize),
+        refiner_bounds: field!("refiner_bounds", Vec<usize>),
+        refiner_max_seqlen_q: field!("refiner_max_seqlen_q", usize),
+        unique_timesteps: field!("unique_timesteps", Vec<f32>),
+        inverse_indices: field!("inverse_indices", Vec<usize>),
+        token_tags: field!("token_tags", Vec<i64>),
+        video_update_mask: field!("video_update_mask", Vec<bool>),
+        audio_update_mask: field!("audio_update_mask", Option<Vec<bool>>),
+        skip_mask_out_condition: field!("skip_mask_out_condition", bool),
+        video_layout: layout.map(|(grid, start, spans)| engine::VideoLayout { grid, start, spans }),
+        has_rope_table: field!("has_rope_table", bool),
+    }
+    .normalize()
+    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let result = PyDict::new(py);
+    result.set_item("text_rows", normalized.text_rows)?;
+    result.set_item("audio_rows", normalized.audio_rows)?;
+    result.set_item("video_rows", normalized.video_rows)?;
+    result.set_item("selected_video", normalized.selected_video)?;
+    result.set_item("bounds", normalized.bounds)?;
+    result.set_item("times", (normalized.times[0], normalized.times[1]))?;
+    result.set_item("video_mask", normalized.video_mask)?;
+    result.set_item("audio_mask", normalized.audio_mask)?;
+    Ok(result.unbind())
 }
 
 fn object(
@@ -182,6 +229,12 @@ impl Pipeline {
     #[classattr]
     fn max_text_tokens() -> usize {
         engine::Pipeline::MAX_TEXT_TOKENS
+    }
+
+    #[classattr]
+    fn revision() -> &'static str {
+        furiosa_opt_engine::inventory::revision("MiniMaxAI/MiniMax-H3")
+            .expect("the model inventory pins MiniMaxAI/MiniMax-H3")
     }
 
     #[classattr]

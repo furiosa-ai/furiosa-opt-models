@@ -6,7 +6,7 @@
 //! inputs or parameters.
 //!
 //! Each activation retains both of its stored filters through the ordinary `AntiAliased` loader.
-//! In checkpoint revision `42ed227ee7df40d41602854ae760620d6eb651fe`, all 254 stored activation
+//! In the pinned checkpoint revision, all 254 stored activation
 //! filters were checked and are bit-identical to `decoder.activation_post.upsample.filter`.
 //! Each activation loads its own filters, retaining stored differences in other checkpoints.
 

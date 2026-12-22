@@ -9,8 +9,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device
+from integrations.vllm_test_support import leased_llm
 
 if TYPE_CHECKING:
     import torch

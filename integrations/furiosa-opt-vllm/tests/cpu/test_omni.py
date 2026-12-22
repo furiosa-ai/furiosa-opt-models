@@ -4,10 +4,13 @@ from pathlib import Path
 from shutil import copyfile
 
 import pytest
+from integrations.conftest import Inventory
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 from furiosa_opt_vllm.omni.components import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
+
+REVISION = Inventory.load().revisions["MiniMaxAI/MiniMax-H3"]
 
 
 @pytest.fixture
@@ -21,7 +24,7 @@ def remote_checkpoint(
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
 
     repository = tmp_path / "repository"
-    snapshot = tmp_path / "hub" / "snapshots" / "test-revision"
+    snapshot = tmp_path / "hub" / "snapshots" / REVISION
     files = {
         "model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
         "FL2VA/model_index.json": json.dumps({"_class_name": "MiniMaxH3Pipeline"}),
@@ -46,7 +49,7 @@ def remote_checkpoint(
         **_: object,
     ) -> str:
         assert repo_id == "test-org/checkpoint"
-        assert revision == "test-revision"
+        assert revision == REVISION
         allowed = [allow_patterns] if isinstance(allow_patterns, str) else allow_patterns
         ignored = [ignore_patterns] if isinstance(ignore_patterns, str) else ignore_patterns or []
         snapshot.mkdir(parents=True, exist_ok=True)
@@ -106,7 +109,7 @@ def test_refuses_remote_options_before_weights(
         **{
             "model": "test-org/checkpoint",
             "model_class_name": "MiniMaxH3Pipeline",
-            "revision": "test-revision",
+            "revision": REVISION,
             "enforce_eager": True,
             **overrides,
         }
@@ -115,7 +118,7 @@ def test_refuses_remote_options_before_weights(
         build(od_config=config)
     assert str(refused.value) == reason
     _, _, transferred = remote_checkpoint
-    assert transferred  # Resolution may fetch metadata, but must never fetch weights.
+    assert not transferred  # Startup refusals must precede even metadata downloads.
 
 
 @pytest.mark.parametrize("model_class", ["FluxPipeline", "MiniMaxH3Pipeline"])
@@ -135,7 +138,7 @@ def test_preserves_remote_architecture_refusal(
     config = OmniDiffusionConfig(
         model="test-org/checkpoint",
         model_class_name=model_class,
-        revision="test-revision",
+        revision=REVISION,
         enforce_eager=True,
     )
     with pytest.raises(NotImplementedError) as refused:
@@ -247,84 +250,64 @@ def test_framework_uses_the_preflight_snapshot(
     assert config.model == "test-org/checkpoint" and config.revision == revision
 
 
-@pytest.fixture
-def transformer_kwargs() -> dict[str, object]:
-    """A small Omni-shaped call that needs no checkpoint or device."""
+def test_chunked_video_uses_engine_backed_full_decode(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
     import torch
+    from torch import nn
 
-    def rows(values: list[int]) -> dict[str, torch.Tensor]:
-        return {"position_ids": torch.tensor(values, dtype=torch.int64)}
+    from furiosa_opt_vllm.omni.components import ModuleDiscovery, compose
 
-    return {
-        "x": torch.zeros(1, 4, 96, dtype=torch.float32),
-        "audio_x": torch.zeros(1, 4, 32, dtype=torch.float32),
-        "img_position_ids": torch.arange(12, dtype=torch.float64).view(1, 3, 4).transpose(1, 2),
-        "prompt_embeds": torch.ones(1, 5120, dtype=torch.bfloat16),
-        "unique_timesteps": torch.tensor([0.25, 0.75], dtype=torch.float32),
-        "inverse_indices": torch.tensor([1, 0, 0, 1], dtype=torch.int64),
-        "token_tags": torch.tensor([0, 2, 1, 0], dtype=torch.int64),
-        "update_mask": torch.tensor([False], dtype=torch.bool),
-        "img_pos_info": rows([0]),
-        "audio_pos_info": rows([1]),
-        "text_pos_info": rows([2]),
-        "img_pos_for_infer_output_info": rows([0]),
-        "packed_seq_params": {
-            "num_requests": 1,
-            "cu_seqlens_q": torch.tensor([0, 3, 4], dtype=torch.int32),
-            "max_seqlen_q": 3,
-        },
-        "refiner_packed_seq_params": {
-            "cu_seqlens_q": torch.tensor([0, 1, 1], dtype=torch.int32),
-            "max_seqlen_q": 1,
-        },
-        "video_token_layout": {"video_spans": [], "latent_grid": (37, 24, 42), "prefix_len": 0},
-    }
+    class Component:
+        def prepare(self, *_args: object, **_kwargs: object) -> "Component":
+            return self
 
+        def forward(self) -> "Component":
+            return self
 
-def test_transformer_converts_omni_metadata_to_typed_operands(
-    transformer_kwargs: dict[str, object],
-) -> None:
-    import torch
+        def to_host(self) -> np.ndarray:
+            return np.full((1, 3, 20, 2, 2), 0.5, dtype=np.float32)
 
-    from furiosa_opt_vllm.omni.transformer import transformer_inputs
+    class Wrapper(nn.Module):
+        chunk_value_range = (0.0, 1.0)
 
-    inputs = transformer_inputs(**transformer_kwargs)
-    assert inputs["times"] == (0.75, 0.25)
-    assert inputs["bounds"] == [0, 3, 4]
-    assert (inputs["video_rows"], inputs["audio_rows"], inputs["text_rows"]) == ([0], [1], [2])
-    assert inputs["selected_video"] == [0]
-    assert inputs["video_mask"] == [False]
-    assert inputs["audio_mask"] == [True]
-    assert inputs["prompt"].dtype == "bfloat16"
-    assert inputs["video"].shape == [4, 96]
-    assert inputs["audio"].shape == [4, 32]
-    assert inputs["positions"].numpy().tolist() == [
-        [0.0, 4.0, 8.0],
-        [1.0, 5.0, 9.0],
-        [2.0, 6.0, 10.0],
-        [3.0, 7.0, 11.0],
-    ]
-    transformer_kwargs["update_audio_mask"] = torch.tensor([False], dtype=torch.bool)
-    assert transformer_inputs(**transformer_kwargs)["audio_mask"] == [False]
-    transformer_kwargs["skip_mask_out_condition"] = True
-    overridden = transformer_inputs(**transformer_kwargs)
-    assert (overridden["video_mask"], overridden["audio_mask"]) == ([True], [True])
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = nn.Module()
 
+        def decode_latent(self, z: torch.Tensor) -> torch.Tensor:
+            return self.model.decode_base(z).clamp(0, 1)
 
-def test_transformer_refuses_invalid_omni_metadata(transformer_kwargs: dict[str, object]) -> None:
-    import torch
+        def decode_with_chunks(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("unweighted skeleton chunk loop executed")
 
-    from furiosa_opt_vllm.omni.transformer import transformer_inputs
-
-    for change, message in [
-        ({"inverse_indices": torch.tensor([2, 0, 0, 1])}, "inverse_indices must select finite"),
-        ({"token_tags": torch.tensor([2, 2, 1, 0])}, "requires video/audio tags"),
-        ({"update_mask": torch.zeros(2, dtype=torch.bool)}, "update mask must cover selected rows"),
-        ({"rope_table": object()}, "prepared rope_table is unsupported"),
-        (
-            {"video_token_layout": {"video_spans": [{}, {}]}},
-            "reference video spans are unsupported",
+    pipeline = nn.Module()
+    pipeline.video_vae = wrapper = Wrapper()
+    component = Component()
+    monkeypatch.setattr(
+        ModuleDiscovery,
+        "discover",
+        lambda _: SimpleNamespace(
+            dit_names=[],
+            dits=[],
+            encoder_names=[],
+            encoders=[],
+            vae_names=["video_vae"],
+            vaes=[wrapper],
         ),
-    ]:
-        with pytest.raises(ValueError, match=message):
-            _ = transformer_inputs(**(transformer_kwargs | change))
+    )
+    compose(pipeline, {"video_vae": component})
+    chunks: list[torch.Tensor] = []
+    pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=chunks.append)
+    assert pipeline.video_vae.model.component is component
+    assert pipeline.video_vae.chunk_value_range == (0.0, 1.0)
+    assert [chunk.shape for chunk in chunks] == [(1, 3, 17, 2, 2), (1, 3, 3, 2, 2)]
+    frames = torch.cat(chunks, dim=2)
+    torch.testing.assert_close(frames, torch.full_like(frames, 0.5))
+
+    def fail(_chunk: torch.Tensor) -> None:
+        raise LookupError("consumer failed")
+
+    with pytest.raises(LookupError, match="consumer failed"):
+        pipeline.video_vae.decode_with_chunks(torch.zeros(1), on_chunk=fail)

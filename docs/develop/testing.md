@@ -24,6 +24,7 @@ A gated checkpoint needs the token that `hf auth login` stores there.
 ## Run the framework tests
 
 Install each plugin with its `test` extra as in [Installation](../getting-started/installation.md), in separate environments because their dependencies conflict.
+Feature-specific tests may require additional extras; install those documented for the feature.
 Each plugin splits chip-free unit tests (`tests/cpu`) from device tests (`tests/npu`); see [what the tests check](../design/testing.md).
 
 ```bash
@@ -37,53 +38,19 @@ python -m pytest integrations/furiosa-opt-sglang/tests/npu
 
 On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `Device.open` coordinates single- and multi-chip tests in one pass.
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
+See the feature's serving guide for any additional test setup and model-specific inputs.
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
 
-## Test MiniMax H3
-
-The H3 kernel and composition tests use synthetic inputs and run in the normal models test suite on up to four RNGD chips.
-To run the four-chip attention and exchange case, make four free chips available before starting.
-
-```bash
-cargo furiosa-opt test -p furiosa-opt-models --release --lib \
-  ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
-  -- --exact --test-threads 1
-```
-
-Use a host with four free chips and page-locked memory from `/dev/dma_heap/system` to run the full residency group.
-
-```bash
-cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
-  -- --test-threads 1
-```
-
-### H3 reference tests
-
-Install the vLLM plugin with its `omni` extra.
-Supply a local FL2VA checkpoint and place the private GPU reference files in `MiniMaxAI--MiniMax-H3@42ed227/` under the references directory (default `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or pass `--references <dir>`).
-The tag directory contains `manifest.json`, `inputs.safetensors`, and `outputs.safetensors`.
-Select four free chips and pass `--h3` to enable the tests.
-
-```bash
-FURIOSA_VISIBLE_CHIPS=4,5,6,7 \
-FURIOSA_H3_CHECKPOINT=/path/to/MiniMax-H3/FL2VA \
-python -m pytest --h3 --references /private/references integrations/furiosa-opt-vllm/tests/npu/test_minimax_h3.py
-```
-
-`test_raw_reference` supplies the recorded GPU conditioning for a 77-token prompt, runs 50 denoising steps, and compares five decoded frames and the full stereo waveform with the GPU reference.
-The test enters after text encoding and calls the Omni components directly.
-Text-encoder numerical comparison and HTTP serving measurements require separate runs.
-The same test file covers callback failure, cache recovery, and queued reset.
-The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
-Keep reference files and test logs in private storage.
+Shared test setup lives in `integrations/conftest.py`, `checkpoints.py`, and `features.py`: chip leases, inventory and reference selection, explicit local inputs, and feature marks are common to both frameworks.
+`integrations/vllm_test_support.py` supplies vLLM's typed `LLM` options, process shutdown, and server fixtures. SGLang's tests use its own runtime APIs and need only their feature-mark hook; they do not need a second copy of the vLLM support module.
+Shared engine input contracts are tested in the engine Python CPU suite. The optional native binding reference and lifecycle module uses vLLM as its conditioning harness and runs in that NPU suite. Each frontend has a separate, matching full-generation case.
 
 ## Reference outputs
 
 A reference output is what the upstream framework returns for one fixed request, recorded on the hardware it runs on.
-A test compares with it when that framework cannot run beside the test, as vLLM-Omni's GPU pipeline cannot run beside an RNGD test.
+A test compares with it when that framework cannot run beside the test host.
 It is never our own output, which would only pin today's behavior ([Assert against an oracle](../design/testing.md#assert-against-an-oracle)).
 
-The [H3 reference tests](#h3-reference-tests) use the same tag layout with private files supplied locally.
 The following workflow applies to checkpoints with a published inventory reference.
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.

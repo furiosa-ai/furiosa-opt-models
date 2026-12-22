@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import leased_llm
 from integrations.conftest import INVENTORY
 from integrations.reference import ScoreReference
+from integrations.vllm_test_support import leased_llm
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:

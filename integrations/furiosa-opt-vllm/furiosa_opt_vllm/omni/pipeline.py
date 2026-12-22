@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import tempfile
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from shutil import copyfile
@@ -30,11 +29,11 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     """
     import furiosa_opt_engine as engine
 
-    path = directory(od_config)
     assert od_config.model is not None
+    if od_config.model_class_name == "MiniMaxH3Pipeline":
+        normalize_and_validate_options(od_config)
+    path = directory(od_config)
     remote = not Path(od_config.model).is_dir()
-    if remote and od_config.model_class_name == "MiniMaxH3Pipeline":
-        validate(od_config)
     profile = engine.minimax_h3.Pipeline
     # Metadata suffices for registry selection and H3's component-document checks.
     # Preserve the registry's refusal for other architectures before fetching weights.
@@ -46,19 +45,22 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     if remote:
         fetch(od_config, path)
         checkpoint = engine.Checkpoint(path)
-    else:
-        validate(od_config)
     served = [name for name in profile.names if od_config.model_loaded.get(name, True)]
     registered = construct(od_config, path, served)
-    [chips] = place([profile.chips], {chip: numa_node(chip) for chip in visible()})
-    device = engine.Device(engine.Placement(chips, range(8)))
+    device = engine.Device(engine.Placement.visible(range(profile.chips), range(8)))
     pipeline = profile.load(checkpoint, device)
     od_config.max_num_seqs = pipeline.max_num_seqs
     return compose(registered, {name: getattr(pipeline, name) for name in served})
 
 
-def validate(od_config: OmniDiffusionConfig) -> None:
-    """Refuse unsupported H3 framework choices before fetching checkpoint weights."""
+def normalize_and_validate_options(od_config: OmniDiffusionConfig) -> None:
+    """Pin the H3 revision and reject unsupported choices before fetching checkpoint weights."""
+    import furiosa_opt_engine as engine
+
+    revision = engine.minimax_h3.Pipeline.revision
+    if od_config.revision not in (None, revision):
+        raise NotImplementedError(f"H3 requires revision={revision}")
+    od_config.revision = revision
     if od_config.parallel_config.world_size != 1:
         raise NotImplementedError("one Omni worker drives the H3 pipeline's four RNGD chips")
     if od_config.enable_sleep_mode:
@@ -167,37 +169,6 @@ def configured(path: Path) -> Generator[engine.Checkpoint, None, None]:
             target.parent.mkdir(parents=True, exist_ok=True)
             _ = copyfile(document, target)
         yield engine.Checkpoint(metadata)
-
-
-def visible() -> list[int]:
-    """Installed chip IDs in the runtime's visible order."""
-    listed = os.environ.get("FURIOSA_VISIBLE_CHIPS", "").split(",")
-    if chips := [int(chip) for chip in listed if chip.strip()]:
-        return chips
-    nodes = Path("/dev/rngd").glob("npu*mgmt")
-    return sorted(int(node.name.removeprefix("npu").removesuffix("mgmt")) for node in nodes)
-
-
-def numa_node(chip: int) -> int:
-    """The NUMA node of the chip's PCI device."""
-    bus = Path(f"/sys/class/rngd_mgmt/rngd!npu{chip}mgmt/busname").read_text().strip()
-    return int(Path("/sys/bus/pci/devices", bus, "numa_node").read_text())
-
-
-def place(counts: Sequence[int], sockets: Mapping[int, int]) -> list[list[int]]:
-    """Preserve the repro's placement: prefer one socket, placing the largest loads first."""
-    free, placed = [*sockets], [list[int]() for _ in counts]
-    for load in sorted(range(len(counts)), key=lambda load: -counts[load]):
-        groups = [
-            [chip for chip in free if sockets[chip] == socket]
-            for socket in dict.fromkeys(sockets[chip] for chip in free)
-        ]
-        group = next((group for group in reversed(groups) if len(group) >= counts[load]), free)
-        if len(group) < counts[load]:
-            raise ValueError(f"loads of {[*counts]} chips need more chips than {[*sockets]}")
-        placed[load] = group[: counts[load]]
-        free = [chip for chip in free if chip not in placed[load]]
-    return placed
 
 
 @final
