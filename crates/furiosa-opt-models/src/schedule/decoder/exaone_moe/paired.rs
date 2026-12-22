@@ -2,6 +2,7 @@
 //! keys. Both follow the usual per-head RMS and rotary arithmetic.
 use super::*;
 use crate::tensor::axis::{Lanes, Tile};
+use crate::tensor::cache::Block;
 
 axes![Dual = 2];
 // At 256 rows, each cluster handles one consecutive 128-row band.
@@ -65,13 +66,7 @@ impl Attention {
                 .tile::<m![KeyValue], 1, m![R,KeyValue=1#{!}2,LocalKv%128]>(1),
         );
         // SAFETY: reinterpret each consecutive 128-feature block as one head.
-        let mut pair: DmTensor<
-            bf16,
-            Chips,
-            BroadcastClusters,
-            m![LocalKvHeads,1#128],
-            m![R, KeyValue, Head],
-        > = unsafe { pair.reshape() };
+        let mut pair: KvRows<R> = unsafe { pair.reshape() };
         let mut gain: DmTensor<bf16, Chips, Clusters<R>, DualLanes<R>, m![Head]> = DmTensor::new();
         self.q_norm.weight().tensor().view().to_dm_view(
             &mut device.tdma,
@@ -114,12 +109,78 @@ impl Attention {
         } else {
             Live::<(), R>::read(&input.live)
         };
-        Scatter.forward(device, (&mut *cache, (&input.slots, live), &pair));
+        scatter_rows(device, cache, &input.slots, &pair, live);
         let mut out = Queries::new();
         heads
             .view()
             .slice_tile::<m![Dual], 1, Pick<R>>(0)
             .to_hbm_view(&mut device.tdma, out.view_mut());
         out
+    }
+}
+
+type KvRows<R> =
+    DmTensor<bf16, Chips, BroadcastClusters, m![LocalKvHeads, 1 # 128], m![R, KeyValue, Head]>;
+
+pub(super) fn scatter_rows<R: AxisName>(
+    device: &mut Device,
+    cache: &mut Pool,
+    slots: &HbmTensor<i32, Chips, m![R]>,
+    pair: &KvRows<R>,
+    live: Live<(), R>,
+) {
+    if (const { R::SIZE < 4 || R::SIZE > 256 || !R::SIZE.is_power_of_two() }) || live.start() != 0 {
+        return Scatter.forward(device, (cache, (slots, live), pair));
+    }
+    let count = live.rows();
+    if count == R::SIZE {
+        cache
+            .tokens
+            .scatter::<m![Block], m![LocalKvHeads, 1 # 128, KeyValue, Head]>()
+            .by_byte_offsets(slots.view())
+            .from_dm_view(&mut device.tdma, pair.view());
+    } else {
+        // Each set bit represents one aligned packet of live rows. For
+        // example, a 13-row prefix uses [0,8), [8,12) and [12,13).
+        packet::<R, 128>(device, cache, slots, pair, count);
+        packet::<R, 64>(device, cache, slots, pair, count);
+        packet::<R, 32>(device, cache, slots, pair, count);
+        packet::<R, 16>(device, cache, slots, pair, count);
+        packet::<R, 8>(device, cache, slots, pair, count);
+        packet::<R, 4>(device, cache, slots, pair, count);
+        packet::<R, 2>(device, cache, slots, pair, count);
+        packet::<R, 1>(device, cache, slots, pair, count);
+    }
+}
+
+fn packet<R: AxisName, const N: usize>(
+    device: &mut Device,
+    cache: &mut Pool,
+    slots: &HbmTensor<i32, Chips, m![R]>,
+    pair: &KvRows<R>,
+    count: usize,
+) {
+    if (const { N < R::SIZE }) && count / N % 2 != 0 {
+        let packet = count / N - 1;
+        // SAFETY: the selected packet contains N consecutive slot offsets
+        // on every chip. The scatter reads them without modifying them.
+        let index: HbmTensor<i32, Chips, m![R % { N }]> = unsafe {
+            slots
+                .view()
+                .tile::<m![R / { N }], 1, m![R/{N} = 1 # (R/{N}), R%{N}]>(packet)
+                .reshape::<Chips, m![R % { N }]>()
+                .alias()
+        };
+        cache
+            .tokens
+            .scatter::<m![Block], m![LocalKvHeads, 1 # 128, KeyValue, Head]>()
+            .by_byte_offsets(index.view())
+            .from_dm_view(
+                &mut device.tdma,
+                pair.view()
+                    .tile::<m![R / { N }], 1, m![R/{N} = 1 # (R/{N}), R%{N}, KeyValue, Head]>(
+                        packet,
+                    ),
+            );
     }
 }

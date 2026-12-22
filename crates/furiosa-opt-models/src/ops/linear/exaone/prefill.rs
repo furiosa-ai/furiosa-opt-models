@@ -322,14 +322,14 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         };
         let mut projected = Output::<H, Unit, LongStorage>::new();
         type Slots<H> = DmTensor<bf16, Chips, m![H / 3072], m![Half #256], m![Eight, H % 3072]>;
-        let lookup = source_offsets::<R, H, Unit>(device, ranks, &offsets);
+        let (lookup, halves) = source_offsets::<R, H, Unit, EARLY>(device, ranks, &offsets);
         self.experts
             .fill::<R, Width, LongPairs, Unit, super::octet::Prefill, _, LongStorage, _, EARLY>(
                 device,
                 &np,
                 &tp,
                 &mut carry,
-                Source::Indexed(rows, &lookup),
+                Source::Indexed(rows, halves.as_ref().unwrap_or(&lookup)),
                 &mut projected,
                 |_| (),
                 |_| (),
@@ -954,8 +954,10 @@ fn split<R: AxisName, H: AxisName>(
     // For p original pairs and t tails, the padded number of units is
     // 16*(ceil(p/16)+ceil((p+t)/16)) after filling spare pair slots.
     // This is at most floor((376+30)/16)*16 = 400.
-    // At 1024 inputs the same argument in 32-row units gives
-    // (8192+128*31)/32 = 380 live units, at most 400 padded units.
+    // At 1,024 inputs there are at most (8192+128*31)/32 = 380
+    // live units. fit_long() rounds this to a multiple of 16, at most 384.
+    // If some pairs split, the short groups of each expert remain
+    // contiguous above its large-group span.
     let packed: Running<R> = device
         .main
         .begin(encoded.view())
@@ -1147,15 +1149,16 @@ fn long_counts<R: AxisName>(
 // Scatter a whole aligned 256-byte record to avoid partial HBM writes.
 // Only the first word is needed for the subsequent indexed read.
 axes![Record = 64];
+type SourceOffsets<Unit> = HbmTensor<i32, Chips, m![LongStorage, Unit]>;
 
 /// Invert the route assignment. Instead of copying each activation to eight
 /// locations in sorted order, write its source address to those locations.
 /// Offsets for the final output gather still use the original row stride.
-fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName>(
+fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName, const EARLY: bool>(
     device: &mut Device,
     ranks: &HbmTensor<i32, Chips, m![E]>,
     offsets: &Offsets<R>,
-) -> HbmTensor<i32, Chips, m![LongStorage, Unit]> {
+) -> (SourceOffsets<Unit>, Option<SourceOffsets<Unit>>) {
     const {
         assert!(H::SIZE == 6144 && E::SIZE == 128);
         assert!(matches!(R::SIZE, 512 | 1024) && LongStorage::SIZE * Unit::SIZE < 32768);
@@ -1296,5 +1299,22 @@ fn source_offsets<R: AxisName, H: AxisName, Unit: AxisName>(
             .transpose::<m![LongStorage % 2, Unit / 2], m![Unit%2#8]>()
             .commit_trim::<m![Unit % 2]>()
             .commit();
-    ids.to_hbm(&mut device.tdma)
+    let halves = if const { R::SIZE == 1024 && !EARLY } {
+        // The wide pass consumes each 64-row group in two reads. Move
+        // the half-group bit ahead of the sixteen expert slots once here,
+        // so each read can use its offsets directly. Keep the ordinary
+        // order below for the 32-row tail and other projection schedules.
+        let paired = ids.to_hbm::<m![
+            LongStorage / 32,
+            LongStorage % 2,
+            LongStorage / 2 % 16,
+            Unit
+        ]>(&mut device.tdma);
+        // SAFETY: flatten the packet order for the shared table type.
+        // The 64-row reader restores the packet axes before indexing.
+        Some(unsafe { paired.reshape() })
+    } else {
+        None
+    };
+    (ids.to_hbm(&mut device.tdma), halves)
 }

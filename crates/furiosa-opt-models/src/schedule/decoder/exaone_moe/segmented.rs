@@ -135,26 +135,52 @@ impl<F> Layer<F> {
             type Tile = crate::tensor::axis::Rows<128>;
             let attn = &self.self_attn;
             let mut weight = linear::rows::Weight::<Hidden, LocalQuery, Tile, Chips>::new();
-            let normalized = normalize_chunks::<R, N, Chunk, Skip>(
-                device,
-                &self.input_layernorm,
-                rows,
-                |device| {
-                    attn.q_proj
-                        .weight
-                        .tensor()
-                        .view()
-                        .to_dm_view(&mut device.tdma, weight.view_mut())
-                },
-            );
-            let (queries, keys, values) =
+            let stage = |device: &mut Device| {
+                attn.q_proj
+                    .weight
+                    .tensor()
+                    .view()
+                    .to_dm_view(&mut device.tdma, weight.view_mut())
+            };
+            let key = attn.k_proj.weight.tensor();
+            let value = attn.v_proj.weight.tensor();
+            let (queries, keys, values) = if const { N == 4 && Skip::SIZE == 256 } {
+                type Band = crate::tensor::axis::Rows<512>;
+                let (x, ()) = normalize_prefill(device, &self.input_layernorm, rows, stage);
+                let x: Rows<Skip> = x.to_hbm(&mut device.tdma);
+                let gather = |device: &mut Device, i: usize| -> Rows<Band> {
+                    let mut dest = HbmTensor::<bf16, m![4], m![{ Chips }, Tile, Hidden]>::new();
+                    // SAFETY: i selects one of two disjoint halves of each chip's row band.
+                    unsafe { x.view().reshape::<Chips, m![{Parts<2>},Tile,Hidden]>() }
+                        .tile::<Parts<2>, 1, m![{Parts<2>}=1 # 2,Tile,Hidden]>(i)
+                        .to_hbm_view(&mut device.tdma, dest.view_mut());
+                    // SAFETY: concatenate the four tiles in chip order.
+                    unsafe { dest.reshape() }
+                };
+                let first = gather(device, 0);
+                linear::rows::qkv_bands::<Hidden, LocalKv, LocalQuery, Tile, Chips, R, Band>(
+                    device,
+                    &weight,
+                    key,
+                    value,
+                    &first,
+                    |device| gather(device, 1),
+                )
+            } else {
+                let normalized = normalize_chunks::<R, N, Chunk, Skip>(
+                    device,
+                    &self.input_layernorm,
+                    rows,
+                    stage,
+                );
                 linear::rows::qkv::<Hidden, LocalKv, LocalQuery, Tile, Chips, R>(
                     device,
                     &weight,
-                    attn.k_proj.weight.tensor(),
-                    attn.v_proj.weight.tensor(),
+                    key,
+                    value,
                     &normalized,
-                );
+                )
+            };
             // The output projection can likewise share one weight transfer
             // once every causal attention result is available.
             let mut attended = Rows::<R, LocalQuery>::new();
@@ -201,6 +227,17 @@ impl<F> Layer<F> {
                 let output =
                     Attention::attend_prefill(device, chunk, cache, query, sliding, rest, prefetch);
                 write::<R, N, Chunk, LocalQuery>(device, &mut attended, index, &output);
+            }
+            if const { N == 4 && Skip::SIZE == 256 } {
+                type Band = crate::tensor::axis::Rows<512>;
+                let (first, second) =
+                    linear::rows::project_bands::<LocalQuery, Hidden, Tile, Chips, R, Band, _>(
+                        device,
+                        &weight,
+                        &attended,
+                        |device, x| ReduceScatter::<Band>::send(device, x),
+                    );
+                return ReduceScatter::<Band>::complete(device, rows, first, second);
             }
             let projected = linear::rows::prefetched::<LocalQuery, Hidden, Tile, Chips, R>(
                 device, &weight, &attended,

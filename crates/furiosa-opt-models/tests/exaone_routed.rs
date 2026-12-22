@@ -799,7 +799,8 @@ async fn check_split<R: AxisName>(device: &mut Device) {
     // needs all 400 padded units, including 12 steps of pairs.
     // At 1024 rows seed 12 reaches 190 long groups and seed 13
     // leaves a nonempty tail in every one of the 128 experts. Seed 14
-    // needs all 400 padded units after moving 15 tails.
+    // saves one large packet by splitting a pair. Seed 15 needs 144
+    // short groups. Seed 16 splits 15 pairs owned by the last expert.
     let width = if R::SIZE == 1024 { 64 } else { 32 };
     let max_pairs = match R::SIZE {
         512 | 1024 => 192,
@@ -809,7 +810,7 @@ async fn check_split<R: AxisName>(device: &mut Device) {
     let blocks = |len: usize| (len + half - 1) / width;
 
     let cases = match R::SIZE {
-        1024 => 15,
+        1024 => 17,
         512 => 12,
         _ => 10,
     };
@@ -821,6 +822,15 @@ async fn check_split<R: AxisName>(device: &mut Device) {
             for k in 0..8 {
                 let slot = r * 8 + k;
                 let e = match seed {
+                    // Eight choices per row, separated by 1,024 assignments.
+                    16 => match k * 1024 + r {
+                        x @ 0..3056 => x % 61,
+                        x @ 3056..6932 => 61 + (x - 3056) % 51,
+                        x @ 6932..7232 => 112 + (x - 6932) % 15,
+                        _ => 127,
+                    },
+                    15 if slot < 88 * 84 => slot % 88,
+                    15 => 88 + (slot - 88 * 84) % 40,
                     14 if slot < 128 => slot,
                     14 if slot < 128 + 102 * 32 => (slot - 128) % 102,
                     14 => (slot - 128 - 102 * 32) % 75,
@@ -892,7 +902,16 @@ async fn check_split<R: AxisName>(device: &mut Device) {
         let mut small = Vec::new();
 
         let total: usize = seen.iter().map(|&len| blocks(len)).sum();
-        let mut spare = total.next_multiple_of(16) - total;
+        let tails = seen.iter().filter(|&&n| n > blocks(n) * width).count();
+        let groups = total + tails;
+        // Splitting the final partial packet of pairs saves one large
+        // step when every extra group fits in a vacant slot.
+        let capacity = if R::SIZE == 1024 && total % 16 <= groups.next_multiple_of(16) - groups {
+            total / 16 * 16
+        } else {
+            total.next_multiple_of(16)
+        };
+        let mut spare = capacity.saturating_sub(total);
         let mut limits = [0; 128];
         for (e, len) in seen.iter().enumerate() {
             start[e] = large.len() * width;
@@ -900,18 +919,39 @@ async fn check_split<R: AxisName>(device: &mut Device) {
             let orphan = usize::from(*len > blocks(*len) * width);
             let extra = spare.min(orphan);
             spare -= extra;
-            let paired = blocks(*len) + extra;
+            let wanted = blocks(*len) + extra;
+            let paired = wanted.min(capacity - large.len());
+            let split = wanted - paired;
             limits[e] = width * paired;
             large.extend(std::iter::repeat_n(e as i32 * 32, paired));
-            small.extend(std::iter::repeat_n(e as i32 * 32, orphan - extra));
+            small.extend(std::iter::repeat_n(
+                e as i32 * 32,
+                orphan - extra + 2 * split,
+            ));
         }
-        assert_eq!(large.len().div_ceil(16), total.div_ceil(16));
+        assert_eq!(large.len().div_ceil(16), capacity / 16);
+        assert_eq!(
+            large.len().div_ceil(16) + small.len().div_ceil(16),
+            groups.div_ceil(16)
+        );
+        if R::SIZE == 1024 {
+            assert_eq!(
+                2 * large.len().div_ceil(16) + small.len().div_ceil(16),
+                (2 * total + tails).div_ceil(16)
+            );
+        }
         assert!(large.len() <= max_pairs);
         if seed == 12 {
             assert_eq!((total, large.len(), small.len()), (190, 190, 0));
         }
         if seed == 14 {
-            assert_eq!((total, large.len(), small.len()), (177, 192, 11));
+            assert_eq!((total, large.len(), small.len()), (177, 176, 28));
+        }
+        if seed == 15 {
+            assert_eq!((total, large.len(), small.len()), (88, 80, 144));
+        }
+        if seed == 16 {
+            assert_eq!((total, large.len(), small.len()), (127, 112, 96));
         }
         if seed == 13 {
             assert_eq!((total, large.len(), small.len()), (96, 96, 128));

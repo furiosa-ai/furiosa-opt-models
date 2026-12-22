@@ -226,6 +226,130 @@ pub(super) fn plan<const WIDTH: i32>(
     }
 }
 
+type Stream<'l, Stage = stage::Tag, Stash = Fresh> = VectorTensor<
+    'l,
+    { Tu::Main },
+    Stage,
+    i32,
+    Chips,
+    Cluster,
+    S,
+    m![1],
+    V,
+    Stash,
+    { stage::VeOrder::IntraFirst },
+>;
+
+fn transform<Stage: stage::Stage, Stash: StashState>(
+    device: &mut Device,
+    src: &Lane,
+    f: impl for<'l> FnOnce(Stream<'l>) -> Stream<'l, Stage, Stash>,
+) -> Lane {
+    let input = device
+        .main
+        .begin(src.view())
+        .fetch::<m![1], W>()
+        .collect::<m![1], V>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero);
+    f(input).vector_final().commit_trim::<W>().commit()
+}
+fn pairs(device: &mut Device, x: &Lane) -> Lane {
+    transform(device, x, |v| {
+        v.vector_fxp(FxpBinaryOp::ArithRightShift, 16)
+    })
+}
+fn tails(device: &mut Device, x: &Lane) -> Lane {
+    transform(device, x, |v| {
+        v.vector_logic(LogicBinaryOpI32::BitAnd, 0xffff)
+    })
+}
+
+// For a 1,024-token input, 64-row and 32-row packets both contain
+// sixteen slots. With F pairs and T single tails, at least ceil((F+T)/16)
+// packets are needed, and the total number of 32-row units rounds up to
+// 16*ceil((2F+T)/16). Reach both bounds by using the difference of these
+// two ceilings as the number of large packets. Fill them with pairs first,
+// then tails. Any remaining pairs use two adjacent short slots apiece.
+fn fit_long(device: &mut Device, counts: &Lane, totals: &Lane) -> (Lane, Lane) {
+    // Broadcast F in the high word and T in the low word.
+    let track: Track = totals.to_dm(&mut device.tdma);
+    let all: DmTensor<i32, Chips, Cluster, One, W> = device
+        .main
+        .begin(track.view().tile::<m![E], 1, m![E=1#E,1#2]>(E::SIZE - 1))
+        .fetch::<m![1], W>()
+        .collect::<m![1], V>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .commit_trim::<W>()
+        .commit();
+    let copies: DmTensor<i32, Chips, Cluster, m![1#2,128], W> = all
+        .to_hbm::<m![1]>(&mut device.tdma)
+        .to_dm(&mut device.tdma);
+    // SAFETY: each of the 128 expert slices receives the same scalar.
+    let copies: Lane = unsafe { copies.reshape() };
+    // The large capacity is floor((F + ((F+T+15) mod 16))/16)*16.
+    let full = pairs(device, &copies);
+    let full = lane(device, &full);
+    let sum = transform(device, &copies, |x| {
+        x.vector_fxp(FxpBinaryOp::AddFxp, &full)
+            .vector_clip(ClipBinaryOpI32::AddFxp, 15)
+    });
+    let spill = transform(device, &sum, |x| {
+        x.vector_logic(LogicBinaryOpI32::BitAnd, 15)
+    });
+    let padded = transform(device, &spill, |x| x.vector_fxp(FxpBinaryOp::AddFxp, &full));
+    let cap = transform(device, &padded, |x| {
+        x.vector_logic(LogicBinaryOpI32::BitAnd, -16)
+    });
+    let room = transform(device, &cap, |x| {
+        x.vector_fxp(FxpBinaryOp::SubFxp, &full)
+            .vector_clip(ClipBinaryOpI32::Max, 0)
+    });
+    let room = lane(device, &room);
+    let cap = lane(device, &cap);
+    let counts = lane(device, counts);
+    let previous = transform(device, totals, |x| {
+        x.vector_fxp(FxpBinaryOp::SubFxp, &counts)
+    });
+
+    // Apply the same rule to each inclusive and exclusive prefix. Moving
+    // one tail to the pair field adds (2^16 - 1). Splitting one pair into
+    // two tails subtracts (2^16 - 2). At most 15 pairs split, so the low
+    // field is at most 128+2*15. All quantities fit in signed i32.
+    let adjust = |device: &mut Device, packed: &Lane| {
+        let large = pairs(device, packed);
+        let small = tails(device, packed);
+        let split = transform(device, &large, |x| {
+            x.vector_fxp(FxpBinaryOp::SubFxp, &cap)
+                .vector_clip(ClipBinaryOpI32::Max, 0)
+        });
+        let promoted = transform(device, &small, |x| {
+            x.vector_clip(ClipBinaryOpI32::Min, &room)
+        });
+        let removed = transform(device, &split, |x| {
+            x.vector_fxp(FxpBinaryOp::MulInt, (1 << 16) - 2)
+        });
+        let removed = lane(device, &removed);
+        let change = transform(device, &promoted, |x| {
+            x.vector_fxp(FxpBinaryOp::MulInt, (1 << 16) - 1)
+                .vector_fxp(FxpBinaryOp::SubFxp, &removed)
+        });
+        let change = lane(device, &change);
+        transform(device, packed, |x| {
+            x.vector_fxp(FxpBinaryOp::AddFxp, &change)
+        })
+    };
+    let next = adjust(device, totals);
+    let previous = adjust(device, &previous);
+    let previous = lane(device, &previous);
+    let counts = transform(device, &next, |x| {
+        x.vector_fxp(FxpBinaryOp::SubFxp, &previous)
+    });
+    (counts, next)
+}
+
 /// Count large groups and single tails in one prefix sum. The upper 16 bits
 /// carry the number of large groups and the lower 16 bits carry the tails.
 pub(super) fn split<const WIDTH: i32, const HALF: i32>(
@@ -241,45 +365,27 @@ pub(super) fn split<const WIDTH: i32, const HALF: i32>(
     // Prefix sums cannot carry between fields. There are at most 128
     // single groups and at most 190 large groups across all experts.
     let lo = lane(device, singles);
-    let counts: Lane = device
-        .main
-        .begin(large.view())
-        .fetch::<m![1], W>()
-        .collect::<m![1], V>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::MulInt, 1 << 16)
-        .vector_fxp(FxpBinaryOp::AddFxp, &lo)
-        .vector_final()
-        .commit_trim::<W>()
-        .commit();
+    let counts = transform(device, large, |x| {
+        x.vector_fxp(FxpBinaryOp::MulInt, 1 << 16)
+            .vector_fxp(FxpBinaryOp::AddFxp, &lo)
+    });
     let totals = prefix(device, &counts, &rank);
-    let blocks: Lane = device
-        .main
-        .begin(totals.view())
-        .fetch::<m![1], W>()
-        .collect::<m![1], V>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::ArithRightShift, 16)
-        .vector_final()
-        .commit_trim::<W>()
-        .commit();
-    let tails: Lane = device
-        .main
-        .begin(totals.view())
-        .fetch::<m![1], W>()
-        .collect::<m![1], V>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_logic(LogicBinaryOpI32::BitAnd, 0xffff)
-        .vector_final()
-        .commit_trim::<W>()
-        .commit();
-
-    // Each large step loads 16 sets of weights, including any vacant slots.
-    // Use those slots for the first single tails in expert order. One tail
-    // occupies a whole slot, but only its live rows are gathered.
+    if const { WIDTH == 64 } {
+        let (counts, totals) = fit_long(device, &counts, &totals);
+        let blocks = pairs(device, &totals);
+        let small = tails(device, &totals);
+        let large = pairs(device, &counts);
+        let singles = tails(device, &counts);
+        return (
+            finish::<WIDTH, 4>(device, &large, &rank, &blocks),
+            finish::<HALF, 4>(device, &singles, &rank, &small),
+            large,
+        );
+    }
+    // Retain the paired count at smaller widths. Only promote tails
+    // that fit in vacant slots.
+    let blocks = pairs(device, &totals);
+    let tails = tails(device, &totals);
     // Space in the final step is (-large_count) mod 16, including zero when
     // there are no large groups. This cannot add a step.
     let track: Track = blocks.to_dm(&mut device.tdma);
@@ -314,28 +420,10 @@ pub(super) fn split<const WIDTH: i32, const HALF: i32>(
     // Up to expert e, min(tail_prefix[e], space) tails move. For an
     // individual expert the increment is one exactly when it owns a
     // tail and its inclusive tail prefix does not exceed the space.
-    let used: Lane = device
-        .main
-        .begin(tails.view())
-        .fetch::<m![1], W>()
-        .collect::<m![1], V>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpI32::Min, &room)
-        .vector_final()
-        .commit_trim::<W>()
-        .commit();
-    let excess: Lane = device
-        .main
-        .begin(tails.view())
-        .fetch::<m![1], W>()
-        .collect::<m![1], V>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::SubFxp, &room)
-        .vector_final()
-        .commit_trim::<W>()
-        .commit();
+    let used = transform(device, &tails, |x| {
+        x.vector_clip(ClipBinaryOpI32::Min, &room)
+    });
+    let excess = transform(device, &tails, |x| x.vector_fxp(FxpBinaryOp::SubFxp, &room));
     let promote: Lane = device
         .main
         .begin(excess.view())
@@ -356,27 +444,18 @@ pub(super) fn split<const WIDTH: i32, const HALF: i32>(
     let moved_prefix = lane(device, &used);
     let promoted = lane(device, &promote);
     // Keep both cumulative totals and per-expert counts consistent.
-    let update = |device: &mut Device,
-                  values: &Lane,
-                  delta: &VrfTensor<i32, Chips, Cluster, S, V>,
-                  op|
-     -> Lane {
-        device
-            .main
-            .begin(values.view())
-            .fetch::<m![1], W>()
-            .collect::<m![1], V>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(op, delta)
-            .vector_final()
-            .commit_trim::<W>()
-            .commit()
-    };
-    let blocks = update(device, &blocks, &moved_prefix, FxpBinaryOp::AddFxp);
-    let tails = update(device, &tails, &moved_prefix, FxpBinaryOp::SubFxp);
-    let large = update(device, large, &promoted, FxpBinaryOp::AddFxp);
-    let singles = update(device, singles, &promoted, FxpBinaryOp::SubFxp);
+    let blocks = transform(device, &blocks, |x| {
+        x.vector_fxp(FxpBinaryOp::AddFxp, &moved_prefix)
+    });
+    let tails = transform(device, &tails, |x| {
+        x.vector_fxp(FxpBinaryOp::SubFxp, &moved_prefix)
+    });
+    let large = transform(device, large, |x| {
+        x.vector_fxp(FxpBinaryOp::AddFxp, &promoted)
+    });
+    let singles = transform(device, singles, |x| {
+        x.vector_fxp(FxpBinaryOp::SubFxp, &promoted)
+    });
     (
         finish::<WIDTH, 4>(device, &large, &rank, &blocks),
         finish::<HALF, 4>(device, &singles, &rank, &tails),
