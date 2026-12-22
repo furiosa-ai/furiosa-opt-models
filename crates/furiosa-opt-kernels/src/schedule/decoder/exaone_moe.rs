@@ -545,13 +545,12 @@ impl Attention {
             pair.view_mut()
                 .tile::<m![KeyValue], 1, m![R,KeyValue = 1 #{!} 2, Head]>(0),
         );
-        Scatter.forward(
+        paired::scatter_rows(
             device,
-            (
-                &mut *cache,
-                (&input.slots, Live::<(), R>::read(&input.live)),
-                &pair,
-            ),
+            cache,
+            &input.slots,
+            &pair,
+            Live::<(), R>::read(&input.live),
         );
         query.to_hbm(&mut device.tdma)
     }
@@ -769,20 +768,25 @@ impl<W: AxisName, L: AxisName, R: AxisName> Op<&Rows<R>> for Mlp<W, L> {
         if const { (L::SIZE == LocalShared::SIZE || L::SIZE == DenseLocal::SIZE) && R::SIZE >= 128 }
         {
             type Tile = crate::tensor::axis::Rows<128>;
-            let hidden = linear::rows::gated::<Hidden, L, Tile, Chips, R>(
-                device,
-                weight,
-                self.up_proj.weight.tensor(),
-                rows,
-            );
-            // This down projection fits in one slab. Stage each activation
-            // tile once, including the last tile of a long input.
-            let down = self
-                .down_proj
-                .weight
-                .tensor()
-                .tile::<linear::rows::Chunked<L, Hidden, Tile>>(device, 0);
-            return linear::rows::prefetched::<L, Hidden, Tile, Chips, R>(device, &down, &hidden);
+            let up = self.up_proj.weight.tensor();
+            let down_weight = self.down_proj.weight.tensor();
+            return if const { L::SIZE == LocalShared::SIZE && R::SIZE >= 512 } {
+                linear::rows::gated::<Hidden, L, Tile, Tile, Chips, R, true>(
+                    device,
+                    weight,
+                    up,
+                    down_weight,
+                    rows,
+                )
+            } else {
+                linear::rows::gated::<Hidden, L, Tile, Tile, Chips, R, false>(
+                    device,
+                    weight,
+                    up,
+                    down_weight,
+                    rows,
+                )
+            };
         }
         let gate: Rows<R, L> = if const { R::SIZE <= 64 } {
             Contraction::<Hidden, L>::silu::<R, _, _>(device, weight, rows.view())

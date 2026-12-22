@@ -238,6 +238,7 @@ fn quarters<R: AxisName, T: AxisName, W: AxisName>(
             owned
         });
         // Gather the four quarters straight into replicated HBM.
+        // SAFETY: each invocation replaces one different half.
         part.view().to_hbm_view(
             &mut device.tdma,
             output
@@ -322,6 +323,50 @@ impl<R: AxisName, Q: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<Q, W>, P
         let out = part.to_hbm::<Band<R, W>>(&mut device.tdma);
         // SAFETY: restore this chip's contiguous Q rows.
         unsafe { out.reshape() }
+    }
+}
+
+/// Half of each chip's residual band, in source chip order.
+/// Keep this in HBM until the remaining projection tiles have finished.
+pub(crate) struct HalfBand<R: AxisName, W: AxisName>(Incoming<R, W>);
+impl<R: AxisName> ReduceScatter<R> {
+    pub(crate) fn send<W: AxisName>(device: &mut Device, x: Rows<R, W>) -> HalfBand<R, W> {
+        let mut target = Incoming::<R, W>::new();
+        // SAFETY: split the four owner tiles without changing their order.
+        unsafe { x.view().reshape::<Sources, ByOwner<R, W>>() }
+            .to_hbm_view(&mut device.tdma, target.view_mut());
+        HalfBand(target)
+    }
+
+    pub(crate) fn complete<W: AxisName, Q: AxisName>(
+        device: &mut Device,
+        residual: &Rows<Q, W>,
+        first: HalfBand<R, W>,
+        second: Rows<R, W>,
+    ) -> Rows<Q, W> {
+        const {
+            assert!(R::SIZE == 512 && Q::SIZE == 256 && W::SIZE == 6144);
+        }
+        let second = Self::send(device, second);
+        let mut out = Rows::<Q, W>::new();
+        let mut store = |device: &mut Device, i: usize, x: HalfBand<R, W>| {
+            // SAFETY: two contiguous 128-row halves partition the local residual.
+            let local: Owned<R, W> =
+                unsafe { residual.view().reshape::<m![Four], m![2,{Band<R,W>}]>() }
+                    .tile::<m![2], 1, m![1 #2,{Band<R,W>}]>(i)
+                    .to_dm(&mut device.tdma);
+            let received = x.0.to_dm(&mut device.tdma);
+            let part = reduce::<R, W>(device, received, |_| local);
+            // SAFETY: each invocation replaces one different half.
+            part.view().to_hbm_view(
+                &mut device.tdma,
+                unsafe { out.view_mut().reshape::<m![Four], m![2,{Band<R,W>}]>() }
+                    .tile::<m![2], 1, m![1 #{!}2,{Band<R,W>}]>(i),
+            );
+        };
+        store(device, 0, first);
+        store(device, 1, second);
+        out
     }
 }
 

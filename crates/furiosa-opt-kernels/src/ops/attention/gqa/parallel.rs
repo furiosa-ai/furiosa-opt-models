@@ -227,31 +227,37 @@ impl<R: AxisName, W: AxisName, X: M> PageSource<R, X> for Stream<R, W, X> {
         const {
             assert!(H::SIZE == 2);
         }
-        let offsets: HbmTensor<i32, X, m![{ ReadRows<R,H,Histories> },BlockIndex]> = if const {
-            R::SIZE <= DIRECT_ROWS
-        } {
-            let mut offsets = HbmTensor::new();
-            self.table.view()
-                    .tile::<m![W],1,m![W = 1 # W, R, BlockIndex]>(window)
-                    .tile::<Layout<R,H>::Groups,1,m![W = 1 # W, {Layout<R,H>::Selected}, {Layout<R,H>::Rows}, BlockIndex]>(group)
-                    .to_hbm_view(&mut device.tdma, offsets.view_mut());
-            offsets
-        } else {
-            let lists = select::<R, W, X, H, Histories>(device, &self.lists, group, window);
-            // Expand only the lists needed by this tile.
-            let entries: DmTensor<
-                i32,
-                X,
-                m![1 # 2],
-                m![{ ReadRows<R,H,Histories> } # 256],
-                m![BlockIndex],
-            > = self
-                .table
-                .gather::<m![W, R], m![BlockIndex]>()
-                .by_byte_offsets(&lists)
-                .to_dm(&mut device.tdma);
-            entries.to_hbm(&mut device.tdma)
-        };
+        let offsets: HbmTensor<i32, X, m![{ ReadRows<R,H,Histories> },BlockIndex]> =
+            if const { R::SIZE <= DIRECT_ROWS } {
+                // SAFETY: one decode group uses every row of this window in
+                // order. The gather only reads the selected contiguous page list.
+                const {
+                    assert!(<Layout<R, H>::Groups as M>::SIZE == 1);
+                    assert!(ReadRows::<R, H, Histories>::SIZE == R::SIZE);
+                }
+                unsafe {
+                    self.table
+                        .view()
+                        .tile::<m![W], 1, m![W = 1 # W, R, BlockIndex]>(window)
+                        .reshape::<X, m![R, BlockIndex]>()
+                        .alias()
+                }
+            } else {
+                let lists = select::<R, W, X, H, Histories>(device, &self.lists, group, window);
+                // Expand only the lists needed by this tile.
+                let entries: DmTensor<
+                    i32,
+                    X,
+                    m![1 # 2],
+                    m![{ ReadRows<R,H,Histories> } # 256],
+                    m![BlockIndex],
+                > = self
+                    .table
+                    .gather::<m![W, R], m![BlockIndex]>()
+                    .by_byte_offsets(&lists)
+                    .to_dm(&mut device.tdma);
+                entries.to_hbm(&mut device.tdma)
+            };
         let lengths = select::<R, W, X, H, Histories>(device, &self.lengths, group, window);
         let kv: DmTensor<
             bf16,
@@ -565,27 +571,46 @@ impl<H: AxisName, G: AxisName, D: AxisName, const SCALE: usize> Windowed<H, G, D
         let load = |device: &mut Device, window: usize| {
             pages.load::<H, D, Histories>(device, pool, group, window)
         };
-        // Prefill amortizes the projection transfer across many rows.
-        // For decode, issuing it after the last gather prevents earlier
-        // windows from blocking subsequent KV reads on the DMA engine.
         let (kv, bias) = load(device, 0);
-        if (const { !LAST || P::WINDOWS == 1 }) || rest == 0 {
-            prefetch(device);
-        }
-        let (partial, lse) = Self::compute(device, &q, &kv, bias);
-        let merged = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::remaining(
-            device,
-            rest,
-            partial,
-            lse,
-            |device, window| {
-                let (kv, bias) = load(device, window);
-                if (const { LAST && P::WINDOWS > 1 }) && window == rest {
-                    prefetch(device);
-                }
+        let merged = if const { LAST && P::WINDOWS > 1 } {
+            // Decode has just one row tile. Gather the next global window
+            // during the current dot products and softmax. Fold in the
+            // original order and issue O only after the last KV read.
+            let (carry, running) = if rest == 0 {
+                prefetch(device);
                 Self::compute(device, &q, &kv, bias)
-            },
-        );
+            } else {
+                let mut staged = load(device, 1);
+                let (mut carry, mut running) = Self::compute(device, &q, &kv, bias);
+                for window in 1..rest {
+                    let next = load(device, window + 1);
+                    let (partial, lse) = Self::compute(device, &q, &staged.0, staged.1);
+                    (carry, running) = <Partition<R, H, G, D, SCALE, X> as shard::Partition>::fold(
+                        device, &carry, &running, &partial, &lse,
+                    );
+                    staged = next;
+                }
+                prefetch(device);
+                let (partial, lse) = Self::compute(device, &q, &staged.0, staged.1);
+                <Partition<R, H, G, D, SCALE, X> as shard::Partition>::fold(
+                    device, &carry, &running, &partial, &lse,
+                )
+            };
+            <Partition<R, H, G, D, SCALE, X> as shard::Partition>::finish(device, carry, running)
+        } else {
+            prefetch(device);
+            let (partial, lse) = Self::compute(device, &q, &kv, bias);
+            <Partition<R, H, G, D, SCALE, X> as shard::Partition>::remaining(
+                device,
+                rest,
+                partial,
+                lse,
+                |device, window| {
+                    let (kv, bias) = load(device, window);
+                    Self::compute(device, &q, &kv, bias)
+                },
+            )
+        };
         Self::write_group(device, &merged, output, group);
     }
 
@@ -972,6 +997,22 @@ fn select<R: AxisName, W: AxisName, X: M, H: AxisName, Histories: M>(
     group: usize,
     window: usize,
 ) -> HbmTensor<i32, X, ReadRows<R, H, Histories>> {
+    // Short decode and the 32/64-row packed tiles each use one
+    // contiguous group of indices, including the packed-list offsets.
+    if const { R::SIZE <= DIRECT_ROWS || (H::SIZE == 2 && matches!(R::SIZE, 32 | 64)) } {
+        // SAFETY: contiguous read-only words, one per decode row.
+        const {
+            assert!(<Layout<R, H>::Groups as M>::SIZE == 1);
+            assert!(ReadRows::<R, H, Histories>::SIZE == R::SIZE);
+        }
+        return unsafe {
+            array
+                .view()
+                .tile::<m![W], 1, m![W = 1 # W,R]>(window)
+                .reshape::<X, m![R]>()
+                .alias()
+        };
+    }
     type Words<R, H, W> = m![W = 1 # W, {Layout<R,H>::Selected}, {Layout<R,H>::Rows}];
     let tile = array
         .view()
