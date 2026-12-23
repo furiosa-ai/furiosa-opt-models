@@ -264,9 +264,23 @@ enum Views {
 }
 
 impl Cache {
-    /// `blocks` blocks of every layer `spec` lists, on `device`; block `j` of a layer is its bytes
-    /// `j * page..(j + 1) * page`.
-    pub fn new(device: &Device, spec: &Spec, blocks: usize) -> io::Result<Self> {
+    /// Allocate cache storage for `spec` on `device` according to `capacity`, refusing unsupported
+    /// snapshot or sequence pool options; block `j` of a layer spans `j * page..(j + 1) * page`.
+    pub fn new(device: &Device, spec: &Spec, capacity: impl Into<Capacity>) -> io::Result<Self> {
+        let capacity = capacity.into();
+        if capacity.snapshots != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cache snapshots are not supported",
+            ));
+        }
+        if capacity.sequences.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cache sequence pools are not supported",
+            ));
+        }
+        let blocks = capacity.blocks;
         let mut layers = Vec::new();
         for (group, size) in spec.groups.iter().zip(spec.sizes(blocks)?) {
             let count = group.layers.len();
@@ -295,29 +309,6 @@ impl Cache {
             spec: spec.clone(),
             views: Mutex::new(Views::Empty),
         })
-    }
-
-    /// Allocate cache storage according to `capacity`, refusing unsupported snapshot or sequence
-    /// pool options.
-    pub fn allocate(
-        device: &Device,
-        spec: &Spec,
-        capacity: impl Into<Capacity>,
-    ) -> io::Result<Self> {
-        let capacity = capacity.into();
-        if capacity.snapshots != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cache snapshots are not supported",
-            ));
-        }
-        if capacity.sequences.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "cache sequence pools are not supported",
-            ));
-        }
-        Self::new(device, spec, capacity.blocks)
     }
 
     /// Each layer's storage, group by group in spec order.
@@ -790,8 +781,8 @@ mod tests {
         assert_eq!(no_groups.blocks(4096, 1), 0);
     }
 
-    /// `Cache::allocate` accepts blocks-only capacities and refuses snapshot or sequence options
-    /// across all cache specs.
+    /// `Cache::new` accepts blocks-only capacities and refuses snapshot or sequence options across
+    /// all cache specs.
     #[test]
     fn allocates_cache_and_refuses_unsupported_options() -> io::Result<()> {
         let spec = paged(64, 0..2);
@@ -812,7 +803,7 @@ mod tests {
             chips: 1,
             pes: 8,
         });
-        let cache = Cache::allocate(&device, &spec, 3usize)?;
+        let cache = Cache::new(&device, &spec, 3usize)?;
         assert_eq!(cache.blocks(), 3);
         assert_eq!(cache.bytes(), 3 * 2 * 64);
 
@@ -823,7 +814,7 @@ mod tests {
                 sequences: None,
             };
             assert_eq!(
-                Cache::allocate(&device, candidate, with_snapshots)
+                Cache::new(&device, candidate, with_snapshots)
                     .err()
                     .unwrap()
                     .kind(),
@@ -836,7 +827,7 @@ mod tests {
                 sequences: Some(2),
             };
             assert_eq!(
-                Cache::allocate(&device, candidate, with_sequences)
+                Cache::new(&device, candidate, with_sequences)
                     .err()
                     .unwrap()
                     .kind(),
@@ -845,10 +836,7 @@ mod tests {
         }
 
         assert_eq!(
-            Cache::allocate(&device, &spec, 0usize)
-                .err()
-                .unwrap()
-                .kind(),
+            Cache::new(&device, &spec, 0usize).err().unwrap().kind(),
             io::ErrorKind::InvalidInput
         );
         Ok(())

@@ -11,8 +11,8 @@
 //!   stages kernel-layout weights in host memory as `Decoder<Host>`, and `to_hbm` loads weights
 //!   into HBM as `Decoder<Hbm>`, which runs calls against those weights.
 //! - An `Instance` pairs a typed `Model` with a tiling for direct Rust `forward` calls.
-//! - A call may run its requests with LoRA adapters: the caller's list of them, which a request
-//!   names an adapter of by its index (`adapter`); the batch keeps the list it checked.
+//! - A call may run its requests with LoRA adapters: each `Sequence` carries an optional `Adapter`,
+//!   and `Plan::new` deduplicates shared adapters into the call's adapter slots.
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
 //!   the rows' positions, cache slots, attention work and selected rows, and the launch writes the
 //!   selected rows' outputs in kept order.
@@ -174,78 +174,6 @@ pub struct Batch<S = Sequence> {
     pub input: Input,
     pub position: Position,
     pub sequences: Vec<S>,
-}
-
-/// Per-sequence sampling parameters for causal decoding.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Sampling {
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub uniform: f32,
-    pub banned: Vec<i32>,
-}
-
-/// Intermediate-layer tap or feedback conditioning tensor.
-#[derive(Clone, Debug)]
-pub enum Condition {
-    Taps(Tensor<Hbm>),
-    Feedback(Tensor<Hbm>),
-}
-
-/// Causal language model output types.
-pub mod causal {
-    use crate::{Hbm, Tensor};
-    use std::ops::Range;
-
-    /// Causal language model output under a single completion.
-    #[derive(Debug)]
-    pub enum Output {
-        /// Greedy token IDs `[kept]` in I32.
-        Tokens(Tensor<Hbm>),
-        /// Unnormalized vocabulary logits `[kept, vocab]`.
-        Logits(Tensor<Hbm>),
-        /// Greedy token IDs `[kept]` in I32 plus per-chip FP32 vocabulary shard scores.
-        Scored {
-            tokens: Tensor<Hbm>,
-            scores: Tensor<Hbm>,
-            /// Global token ID range owned by each chip shard.
-            vocab: Range<usize>,
-            /// Non-padded vocabulary columns.
-            width: usize,
-        },
-    }
-
-    impl Output {
-        /// Greedy token IDs carried by [`Output::Tokens`] or [`Output::Scored`], or `None` for
-        /// [`Output::Logits`].
-        pub fn tokens(&self) -> Option<&Tensor<Hbm>> {
-            match self {
-                Self::Tokens(tokens) | Self::Scored { tokens, .. } => Some(tokens),
-                Self::Logits(_) => None,
-            }
-        }
-    }
-
-    impl Clone for Output {
-        fn clone(&self) -> Self {
-            match self {
-                Self::Tokens(tokens) => Self::Tokens(tokens.clone()),
-                Self::Logits(logits) => Self::Logits(logits.clone()),
-                Self::Scored {
-                    tokens,
-                    scores,
-                    vocab,
-                    width,
-                } => Self::Scored {
-                    tokens: tokens.clone(),
-                    scores: scores.clone(),
-                    vocab: vocab.clone(),
-                    width: *width,
-                },
-            }
-        }
-    }
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -1518,8 +1446,6 @@ where
                 reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<1>>());
                 reads.extend(binding.selections::<launch::Capacity<R::Size>, Rank<2>>());
             }
-            // ponytail: placed each call; a load-lifetime place would spare two small uploads a
-            // call.
             let masks = Masks::<<R::Size as Decode>::Windows>::new(device).await?;
             // Staged last, so nothing of the size's axes is held across an await.
             let (staged, views) = batch
@@ -1857,9 +1783,9 @@ mod tests {
         assert_eq!(fixed_config.adapters, 0);
     }
 
-    /// Flat batch operands, sequences, sampling, and outputs share host/device storage on clone.
+    /// Flat batch operands and sequences share host/device storage on clone.
     #[test]
-    fn clones_flat_batch_and_outputs() -> io::Result<()> {
+    fn clones_flat_batch() -> io::Result<()> {
         let device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
         let make = |bytes: usize, shape: Vec<usize>, dtype: Dtype| -> io::Result<Tensor<Hbm>> {
             Ok(Tensor::<Hbm>::new(
@@ -1954,56 +1880,6 @@ mod tests {
                 .of::<u32>()?,
             42
         );
-
-        let sampling = Sampling {
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.9,
-            uniform: 0.25,
-            banned: vec![1, 2],
-        };
-        assert_eq!(sampling.clone(), sampling);
-
-        let taps = make(64, vec![2, 16], Dtype::BF16)?;
-        let taps_addr = taps.buffer().addr();
-        assert!(matches!(
-            Condition::Taps(taps).clone(),
-            Condition::Taps(ref tensor) if tensor.buffer().addr() == taps_addr
-        ));
-        let feedback = make(64, vec![2, 16], Dtype::BF16)?;
-        let feedback_addr = feedback.buffer().addr();
-        assert!(matches!(
-            Condition::Feedback(feedback).clone(),
-            Condition::Feedback(ref tensor) if tensor.buffer().addr() == feedback_addr
-        ));
-
-        let tokens = make(16, vec![4], Dtype::I32)?;
-        let token_addr = tokens.buffer().addr();
-        let greedy = causal::Output::Tokens(tokens);
-        assert_eq!(greedy.tokens().unwrap().buffer().addr(), token_addr);
-        assert_eq!(greedy.clone().tokens().unwrap().buffer().addr(), token_addr);
-
-        let logits = causal::Output::Logits(make(128, vec![4, 8], Dtype::F32)?);
-        assert!(logits.tokens().is_none());
-        assert!(matches!(logits.clone(), causal::Output::Logits(_)));
-
-        let scored = causal::Output::Scored {
-            tokens: make(16, vec![4], Dtype::I32)?,
-            scores: make(128, vec![4, 8], Dtype::F32)?,
-            vocab: 0..8,
-            width: 8,
-        };
-        let scored_addr = scored.tokens().unwrap().buffer().addr();
-        let cloned_scored = scored.clone();
-        assert!(matches!(
-            cloned_scored,
-            causal::Output::Scored {
-                ref tokens,
-                ref vocab,
-                width: 8,
-                ..
-            } if tokens.buffer().addr() == scored_addr && *vocab == (0..8)
-        ));
         Ok(())
     }
 

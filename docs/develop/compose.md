@@ -99,7 +99,7 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 
 ## The device entry
 
-`furiosa_opt_engine::forward` is the `#[device]` entry that runs a module on the env, state and input of its launch:
+`module::entry::one` is the single-chip `#[device]` entry that runs a module on the env, state and input of its launch:
 
 ```rust
 --8<-- "crates/furiosa-opt-engine/src/module.rs:entry"
@@ -116,7 +116,7 @@ A model's weights are the leaves of its tree.
 `#[derive(Load)]` loads the tree from a checkpoint by its field names; [`load.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/load/mod.rs) documents the trait, the derive and each attribute.
 
 - **The model and its weights are one type.** A tree is generic over its memory ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/tensor/memory.rs)): `T<Hbm>` owns its leaves in HBM, and a call borrows it as `T<&Hbm>`, which kernels run on.
-- **Nothing stays on host.** `checkpoint.load::<T<Hbm>>(&mut device)` moves the checkpoint into HBM one tensor at a time. Dropping the tree frees that HBM.
+- **Direct HBM loads keep nothing on host.** `checkpoint.load::<T<Hbm>>(&mut device)` moves the checkpoint into HBM one tensor at a time without retaining host copies. Dropping the tree frees that HBM.
 - **Fields carry the checkpoint's names.** `Named<"name", M>` names a generic child, as Qwen3's `Named<"embed_tokens", ..>` does ([`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs)). Attributes cover what the tree does not share with the checkpoint, such as fused projections, config values or the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/load/quantization/mod.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's geometry type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
@@ -148,7 +148,7 @@ Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so
 ## On the host
 
 The engine runs a loaded tree through a `Function`, which binds a borrowed tree to its compiled entry.
-A `Function` is the host counterpart of `Module`: its `forward` call returns once the device accepted the launch, and its output stays a device tensor.
+A `Function` is the host counterpart of `Module`: `Function::prepare` builds a launch whose submission returns once the device accepts it, and whose output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
 [Architecture](../design/architecture.md#4-engine-host-composition) states the engine's guarantees.
 

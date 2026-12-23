@@ -102,7 +102,7 @@ Run a forward test, whose harness installs one ([Reproduce a benchmark](../devel
 
 ### Every request fails after one error
 
-A device launch failed, which fails the device: every later call on it raises `OSError`.
+A device launch failed, which fails the device: every later call on it raises `RuntimeError`.
 Restart the server and resubmit the affected requests; with the engine API, follow [Errors and limits](../engine/usage.md#errors-and-limits).
 
 ## Benchmarks

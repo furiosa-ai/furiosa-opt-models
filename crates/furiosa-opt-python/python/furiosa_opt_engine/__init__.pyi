@@ -376,9 +376,9 @@ class Classifier(typing.Generic[_M]):
         What a call returns of each kept row.
         """
     @property
-    def num_labels(self) -> builtins.int | None:
+    def num_labels(self) -> builtins.int:
         r"""
-        Number of score labels of the loaded score head, or `None` while in `Storage`.
+        Number of score labels.
         """
     @property
     def adapters(self) -> decoder.AdapterSpec | None:
@@ -524,8 +524,7 @@ class Decoder(typing.Generic[_M]):
     @property
     def num_labels(self) -> builtins.int | None:
         r"""
-        Number of score labels of the loaded score head, or `None` when this decoder has no
-        sequence score head or has not yet loaded weights from `Storage`.
+        Number of score labels when this decoder has a sequence score head, or None.
         """
     @property
     def adapters(self) -> decoder.AdapterSpec | None:

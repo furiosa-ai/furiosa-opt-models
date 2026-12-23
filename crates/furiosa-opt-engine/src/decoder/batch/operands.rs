@@ -15,7 +15,6 @@ use furiosa_opt_std::prelude::*;
 use std::{io, ops::Range};
 
 /// Bytes between two rows of the blocked hidden state, which interleaves 16 features of each row.
-// ponytail: the readout's selection could take row indices and convert them itself.
 const ROW_BYTES: usize = 16 * size_of::<bf16>();
 
 /// Block IDs a work item reads in one run: an item row's request's table is padded to whole runs.

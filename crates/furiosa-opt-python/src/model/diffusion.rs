@@ -211,14 +211,14 @@ impl Diffusion {
             DiffusionTier::Host { inner, .. } => {
                 let shared = py.detach(|| SharedDevice::bind(device.shared.clone()));
                 let host = {
-                    let mut guard = inner.lock().unwrap_or_else(PoisonError::into_inner);
-                    let staged = guard.as_ref().ok_or_else(|| {
+                    let mut host = inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    let staged = host.as_ref().ok_or_else(|| {
                         PyRuntimeError::new_err(
                             "diffusion host weights have already been placed on a device",
                         )
                     })?;
                     staged.check_placement(shared.placement())?;
-                    guard.take().expect("checked present above")
+                    host.take().expect("checked present above")
                 };
                 py.detach(|| host.to_hbm(shared))?
             }

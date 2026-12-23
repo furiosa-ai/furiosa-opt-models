@@ -435,8 +435,7 @@ impl Decoder {
         on_tier!(self.0, inner => inner.output().into())
     }
 
-    /// Number of score labels of the loaded score head, or `None` when this decoder has no
-    /// sequence score head or has not yet loaded weights from `Storage`.
+    /// Number of score labels when this decoder has a sequence score head, or None.
     #[getter]
     fn num_labels(&self) -> Option<usize> {
         on_tier!(self.0, inner => inner.num_labels())
@@ -826,10 +825,10 @@ impl Classifier {
         on_tier!(self.0, model => model.model().output().into())
     }
 
-    /// Number of score labels of the loaded score head, or `None` while in `Storage`.
+    /// Number of score labels.
     #[getter]
-    fn num_labels(&self) -> Option<usize> {
-        on_tier!(self.0, model => model.model().num_labels())
+    fn num_labels(&self) -> usize {
+        on_tier!(self.0, model => model.num_labels())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.

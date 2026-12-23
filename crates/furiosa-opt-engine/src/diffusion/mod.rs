@@ -3,7 +3,7 @@
 use crate::load;
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use crate::residency::{SharedDevice, block_on};
-use crate::{Hbm, Host, Storage, Tensor};
+use crate::{Hbm, Host, Storage};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_std::Placement;
 use std::collections::BTreeMap;
@@ -25,40 +25,6 @@ pub use minimax_h3::runtime::{
 pub struct Config {
     pub chips: usize,
     pub boundary: Option<f32>,
-}
-
-/// Denoiser latent state across video, guided image-to-video, and audio-video pipelines.
-#[derive(Clone, Debug)]
-pub enum Latent {
-    Video(Tensor<Hbm>),
-    Guided {
-        latent: Tensor<Hbm>,
-        image: Tensor<Hbm>,
-        reference: Tensor<Hbm>,
-    },
-    AudioVideo {
-        video: Tensor<Hbm>,
-        audio: Tensor<Hbm>,
-        position: Tensor<Hbm>,
-    },
-}
-
-/// Single denoiser step input: timestep, conditioning tensor, and latent state.
-#[derive(Clone, Debug)]
-pub struct Input {
-    pub time: Tensor<Hbm>,
-    pub condition: Tensor<Hbm>,
-    pub latent: Latent,
-}
-
-/// Single denoiser step output across video and audio-video pipelines.
-#[derive(Clone, Debug)]
-pub enum Output {
-    Video(Tensor<Hbm>),
-    AudioVideo {
-        video: Tensor<Hbm>,
-        audio: Tensor<Hbm>,
-    },
 }
 
 enum Backing {
@@ -285,8 +251,8 @@ impl AudioVae {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioVae, Config, Denoiser, Diffusion, Input, Latent, Output, Text, VideoVae};
-    use crate::{Hbm, Host, Storage, Tensor};
+    use super::{AudioVae, Config, Denoiser, Diffusion, Text, VideoVae};
+    use crate::{Hbm, Host, Storage};
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use serde_json::json;
     use std::fmt::Debug;
@@ -294,31 +260,6 @@ mod tests {
     fn assert_send_sync<T: Send + Sync>() {}
 
     fn assert_data_traits<T: Clone + Debug + Send + Sync>() {}
-
-    fn build_types(tensor: Tensor<Hbm>) -> (Input, Output) {
-        let guided = Latent::Guided {
-            latent: tensor.clone(),
-            image: tensor.clone(),
-            reference: tensor.clone(),
-        };
-        let audio_video = Latent::AudioVideo {
-            video: tensor.clone(),
-            audio: tensor.clone(),
-            position: tensor.clone(),
-        };
-        let _ = (guided, audio_video);
-        let input = Input {
-            time: tensor.clone(),
-            condition: tensor.clone(),
-            latent: Latent::Video(tensor.clone()),
-        };
-        let _ = Output::Video(tensor.clone());
-        let output = Output::AudioVideo {
-            video: tensor.clone(),
-            audio: tensor,
-        };
-        (input, output)
-    }
 
     /// `Diffusion::open` refuses non-diffusion, unknown, and unimplemented checkpoints without
     /// opening a device, and diffusion types satisfy `Send + Sync`.
@@ -332,10 +273,6 @@ mod tests {
         assert_send_sync::<VideoVae>();
         assert_send_sync::<AudioVae>();
         assert_data_traits::<Config>();
-        assert_data_traits::<Latent>();
-        assert_data_traits::<Input>();
-        assert_data_traits::<Output>();
-        let _: fn(Tensor<Hbm>) -> (Input, Output) = build_types;
 
         let config = Config {
             chips: 4,

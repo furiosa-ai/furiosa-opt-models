@@ -63,7 +63,7 @@ Resolves a checkpoint's config and caller options into a `Storage`-tier root wit
 Numerical functions over device tensors, their weight trees, and typed checkpoint loading, with no serving or Python knowledge.
 
 - **Modules:** `ops/`, `modules/`, and `models/` compose leaf `Op`s and `Module`s under one calling convention ([The `Module` contract](../develop/compose.md#the-module-contract)).
-- **Memory tiers:** `Memory` spans `Host` (shared kernel-laid-out host tensors), `Hbm` (device tensors), and borrowed `&X` for kernel execution; `Storage` is a tier marker rather than a `Memory` implementation.
+- **Memory tiers:** `Memory` spans `Storage` (validated lazy `Source` leaves holding no materialized weight bytes), `Host` (shared kernel-laid-out host tensors), `Hbm` (device tensors), and borrowed `&X` for kernel execution.
 - **Data movement (`Load`):** parses unstructured checkpoints into kernel layouts — packing, sharding, tied storage, stacked layer backings, and online quantization — failing with `LoadError` ([Weights and loading](../develop/compose.md#weights-and-loading)).
 - **Execution order and scheduler seam:** decoders run plain loops over layers and row tiles that meet only at attention ([Execution order](../develop/compose.md#execution-order)). Offline schedule generation (`tools/furiosa-opt-scheduler`) sits strictly below `Module::forward`, so schedule changes never alter serving signatures.
 - **Checked:** shapes, dtypes, and mappings are verified at compile time with no CPU fallback.

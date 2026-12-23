@@ -22,7 +22,7 @@ macro_rules! define_encoder {
         #[doc = concat!("Three-tier ", $modality, " encoder root ([`Storage`], [`Host`], or [`Hbm`]).")]
         pub struct $name<M = Hbm> {
             config: Config,
-            backing: super::Backing<$input>,
+            backing: Backing<$input>,
             _tier: std::marker::PhantomData<M>,
         }
 
@@ -32,7 +32,7 @@ macro_rules! define_encoder {
                 &self.config
             }
 
-            fn with_backing<N>(&self, backing: super::Backing<$input>) -> $name<N> {
+            fn with_backing<N>(&self, backing: Backing<$input>) -> $name<N> {
                 $name {
                     config: self.config,
                     backing,
@@ -44,8 +44,7 @@ macro_rules! define_encoder {
         impl $name<Storage> {
             #[doc = concat!("Validate `checkpoint`'s ", $modality, " config and `options` without opening a device.")]
             pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
-                let (config, backing) =
-                    super::Backing::open(checkpoint, options, $modality, $serve)?;
+                let (config, backing) = Backing::open(checkpoint, options, $modality, $serve)?;
                 Ok(Self {
                     config,
                     backing,
@@ -56,14 +55,14 @@ macro_rules! define_encoder {
             #[doc = concat!("Stage this ", $modality, " encoder's weights into host memory.")]
             pub fn to_host(&self) -> Result<$name<Host>, LoadError> {
                 let (served, scope, checkpoint) = self.backing.storage();
-                Ok(self.with_backing(super::Backing::Host(served.load_host(checkpoint, scope)?)))
+                Ok(self.with_backing(Backing::Host(served.load_host(checkpoint, scope)?)))
             }
 
             #[doc = concat!("Load this ", $modality, " encoder's weights into HBM of `device`.")]
             pub fn to_hbm(&self, device: &mut Device) -> Result<$name<Hbm>, LoadError> {
                 let (served, scope, checkpoint) = self.backing.storage();
                 let loaded = served.load_hbm(device, checkpoint, scope)?;
-                Ok(self.with_backing(super::Backing::Hbm(crate::load::HbmWeights::new(loaded))))
+                Ok(self.with_backing(Backing::Hbm(crate::load::HbmWeights::new(loaded))))
             }
         }
 
@@ -71,12 +70,12 @@ macro_rules! define_encoder {
             #[doc = concat!("Upload this ", $modality, " encoder's host weights into HBM of `device`.")]
             pub fn to_hbm(&self, device: &mut Device) -> Result<$name<Hbm>, LoadError> {
                 let loaded = self.backing.host().to_hbm(device)?;
-                Ok(self.with_backing(super::Backing::Hbm(crate::load::HbmWeights::new(loaded))))
+                Ok(self.with_backing(Backing::Hbm(crate::load::HbmWeights::new(loaded))))
             }
 
             #[doc = concat!("Build a new host ", $modality, " encoder replacing leaves in `delta` zero-copy.")]
             pub fn replace(&self, delta: &Checkpoint) -> Result<$name<Host>, LoadError> {
-                Ok(self.with_backing(super::Backing::Host(self.backing.host().replace(delta)?)))
+                Ok(self.with_backing(Backing::Host(self.backing.host().replace(delta)?)))
             }
 
             #[doc = concat!("Overwrite this host ", $modality, " encoder atomically from `delta`.")]
@@ -90,7 +89,7 @@ macro_rules! define_encoder {
             #[doc = concat!("Download this ", $modality, " encoder's HBM weights into host memory.")]
             pub fn to_host(&self, device: &mut Device) -> Result<$name<Host>, LoadError> {
                 let loaded = self.backing.hbm().check_load()?.to_host(device)?;
-                Ok(self.with_backing(super::Backing::Host(loaded)))
+                Ok(self.with_backing(Backing::Host(loaded)))
             }
 
             #[doc = concat!("Build a new HBM ", $modality, " encoder replacing leaves in `delta` zero-copy.")]
@@ -103,7 +102,7 @@ macro_rules! define_encoder {
                     .backing
                     .hbm()
                     .replace(|loaded| loaded.replace(device, delta))?;
-                Ok(self.with_backing(super::Backing::Hbm(backing)))
+                Ok(self.with_backing(Backing::Hbm(backing)))
             }
 
             #[doc = concat!("Overwrite this HBM ", $modality, " encoder in place from `delta`, refusing shared aliases.")]
@@ -129,24 +128,36 @@ macro_rules! define_encoder {
     };
 }
 
-pub mod audio;
 mod plan;
 mod run;
-pub mod vision;
 
-pub use audio::Audio;
 pub(crate) use run::{Embed, serve};
-pub use vision::Vision;
 
 use crate::decoder::Rows;
 use crate::load;
 use crate::registry::Implementation;
-use crate::{Hbm, Tensor};
+use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::*;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
+
+define_encoder! {
+    name: Vision,
+    modality: "vision",
+    input: Image,
+    param: images,
+    serve: Implementation::serve_vision,
+}
+
+define_encoder! {
+    name: Audio,
+    modality: "audio",
+    input: Clip,
+    param: clips,
+    serve: Implementation::serve_audio,
+}
 
 /// An image or a video's frames as a processor gives them: merged patches in HBM, one row each,
 /// and each patch's (x, y) position in its frame.
@@ -192,7 +203,7 @@ impl Clip {
     }
 }
 
-pub(super) enum Backing<I> {
+enum Backing<I> {
     Storage {
         served: Box<dyn Served<I>>,
         scope: &'static str,
@@ -203,7 +214,7 @@ pub(super) enum Backing<I> {
 }
 
 impl<I> Backing<I> {
-    pub(super) fn open(
+    fn open(
         checkpoint: &Checkpoint,
         options: Options,
         modality: &'static str,
@@ -239,7 +250,7 @@ impl<I> Backing<I> {
         ))
     }
 
-    pub(super) fn storage(&self) -> (&dyn Served<I>, &'static str, &Checkpoint) {
+    fn storage(&self) -> (&dyn Served<I>, &'static str, &Checkpoint) {
         let Self::Storage {
             served,
             scope,
@@ -251,21 +262,21 @@ impl<I> Backing<I> {
         (served.as_ref(), scope, checkpoint)
     }
 
-    pub(super) fn host(&self) -> &dyn LoadedHost<I> {
+    fn host(&self) -> &dyn LoadedHost<I> {
         let Self::Host(loaded) = self else {
             unreachable!("host tier holds host weights");
         };
         loaded.as_ref()
     }
 
-    pub(super) fn hbm(&self) -> &load::HbmWeights<Box<dyn LoadedHbm<I>>> {
+    fn hbm(&self) -> &load::HbmWeights<Box<dyn LoadedHbm<I>>> {
         let Self::Hbm(loaded) = self else {
             unreachable!("HBM tier holds device weights");
         };
         loaded
     }
 
-    pub(super) fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn LoadedHbm<I>>> {
+    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn LoadedHbm<I>>> {
         let Self::Hbm(loaded) = self else {
             unreachable!("HBM tier holds device weights");
         };

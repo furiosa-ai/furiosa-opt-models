@@ -915,9 +915,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
 pub enum Kind {
     Decoder,
     CausalLM,
-    Drafter,
     Classifier,
-    Text,
     Vision,
     Audio,
     Diffusion,

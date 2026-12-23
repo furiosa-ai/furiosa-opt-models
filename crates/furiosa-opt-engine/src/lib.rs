@@ -37,7 +37,6 @@ pub use encoder::{Audio, Vision};
 pub use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
 pub use furiosa_opt_models::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_models::tensor::memory::{Hbm, Host, Storage, Tensor};
-pub use furiosa_opt_std::runtime::{Prepared, Submitted, Work};
 pub use load::Quantization;
 pub(crate) use module::entry::one as forward;
 pub(crate) use module::{Function, entry};

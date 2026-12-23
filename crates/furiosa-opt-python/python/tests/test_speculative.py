@@ -106,7 +106,7 @@ class Seq:
 
     len: int
     history: History
-    keep: engine.decoder.Keep | range = engine.decoder.Keep.LAST
+    keep: engine.decoder.Keep | range = field(default_factory=lambda: engine.decoder.Keep.LAST)
 
     @property
     def rows(self) -> tuple[tuple[int, ...], ...]:

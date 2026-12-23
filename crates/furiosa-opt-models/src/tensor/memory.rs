@@ -208,6 +208,11 @@ impl Tensor<Storage> {
         ))
     }
 
+    /// Stages bytes into host memory and uploads them into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> io::Result<Tensor<Hbm>> {
+        self.to_host()?.to_hbm(device)
+    }
+
     pub(crate) fn from_mapped(
         dtype: Dtype,
         shape: Vec<usize>,
