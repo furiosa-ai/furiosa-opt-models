@@ -70,19 +70,13 @@ where
 }
 
 impl<
+    'x,
     'e,
     X,
     Y,
     C: Copy,
-    Left,
-    Right,
-    J,
-    P,
-    A,
-    B,
     L,
     R,
-    O,
     LeftQkv,
     RightQkv,
     Join,
@@ -91,17 +85,17 @@ impl<
     Split,
     LeftOutput,
     RightOutput,
-> Module<(&(X, Y), &'e Context<C, (), ()>, &mut ())>
+> Module<(&'x (X, Y), &'e Context<C, (), ()>, &mut ())>
     for Joint<LeftQkv, RightQkv, Join, Position, Attend, Split, LeftOutput, RightOutput>
 where
-    Self: Module<(&(X, Y), &'e Context<C, (), ()>), Output = (L, R)>,
+    Self: Module<(&'x (X, Y), &'e Context<C, (), ()>), Output = (L, R)>,
 {
     type Output = (L, R);
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, env, _): (&(X, Y), &'e Context<C, (), ()>, &mut ()),
+        (input, env, _): (&'x (X, Y), &'e Context<C, (), ()>, &mut ()),
     ) -> Self::Output {
         self.forward(device, (input, env))
     }

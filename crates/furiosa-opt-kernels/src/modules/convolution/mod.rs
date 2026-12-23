@@ -119,17 +119,18 @@ where
 
 /// The env holds the condition, which the time projection reads, beside the reader every block
 /// reads.
-impl<'e, X, E, Y, T, Z, W, O, First, Time, Merge, Second, Shortcut, Add, Env>
-    Module<(&X, (&'e E, Env), &mut ())> for Conditioned<First, Time, Merge, Second, Shortcut, Add>
+impl<'x, 'e, X, E, O, First, Time, Merge, Second, Shortcut, Add, Env>
+    Module<(&'x X, (&'e E, Env), &mut ())>
+    for Conditioned<First, Time, Merge, Second, Shortcut, Add>
 where
-    Self: Module<(&X, &'e E), Output = O>,
+    Self: Module<(&'x X, &'e E), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        (input, (condition, _), _): (&X, (&'e E, Env), &mut ()),
+        (input, (condition, _), _): (&'x X, (&'e E, Env), &mut ()),
     ) -> O {
         self.forward(device, (input, condition))
     }

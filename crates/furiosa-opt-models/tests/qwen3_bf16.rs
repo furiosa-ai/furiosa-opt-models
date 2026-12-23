@@ -532,7 +532,7 @@ fn a_layer_loads_alone() {
     // The layer's first child is its pre-norm residual, whose norm holds `input_layernorm.weight`.
     type Width = <qwen3::Size<"0.6B"> as Geometry>::Hidden;
 
-    let norm = layer.0.0.0.weight().tensor();
+    let norm = layer.input_layernorm.weight().tensor();
     let values = runtime()
         .block_on(norm.to_host::<m![Width]>(&mut device.pdma).into_future())
         .unwrap()
