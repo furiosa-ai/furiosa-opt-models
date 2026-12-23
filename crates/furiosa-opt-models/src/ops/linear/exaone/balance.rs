@@ -30,6 +30,20 @@ pub(super) struct Transfers {
 }
 type Plan = (Pairs, Transfers, Lane);
 
+type Stream<'l, Stage = stage::Tag, Stash = Fresh> = VectorTensor<
+    'l,
+    { Tu::Main },
+    Stage,
+    i32,
+    Chips,
+    Cluster,
+    S,
+    m![1],
+    V,
+    Stash,
+    { stage::VeOrder::IntraFirst },
+>;
+
 /// Send one padded word per expert through the ring. Every slice receives
 /// all 128 words in sender order, then packs adjacent words locally.
 fn distribute(device: &mut Device, src: &Lane) -> All {
@@ -225,20 +239,6 @@ pub(super) fn plan<const WIDTH: i32>(
         finish::<WIDTH, 3>(device, counts, &rank, &total)
     }
 }
-
-type Stream<'l, Stage = stage::Tag, Stash = Fresh> = VectorTensor<
-    'l,
-    { Tu::Main },
-    Stage,
-    i32,
-    Chips,
-    Cluster,
-    S,
-    m![1],
-    V,
-    Stash,
-    { stage::VeOrder::IntraFirst },
->;
 
 fn transform<Stage: stage::Stage, Stash: StashState>(
     device: &mut Device,
