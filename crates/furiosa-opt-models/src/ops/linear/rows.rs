@@ -881,6 +881,18 @@ where
     }
 }
 
+type PairedInput<I, O, R, Chips> = DmTensor<
+    bf16,
+    Chips,
+    Cluster<R>,
+    m![
+        O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }) / 2,
+        { B<R> } % ({ Hr<R> }) / 32,
+        I / ({ Ks<I, O, R> })
+    ],
+    m![{ B<R> } % 32, I % ({ Ks<I, O, R> })],
+>;
+
 fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
     device: &mut Device,
     rows: DmTensorView<'_, bf16, Chips, Cluster<R>, Slices<I, O, R>, E>,
@@ -1279,18 +1291,6 @@ pub(crate) fn prefetched<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total:
     }
     output
 }
-
-type PairedInput<I, O, R, Chips> = DmTensor<
-    bf16,
-    Chips,
-    Cluster<R>,
-    m![
-        O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }) / 2,
-        { B<R> } % ({ Hr<R> }) / 32,
-        I / ({ Ks<I, O, R> })
-    ],
-    m![{ B<R> } % 32, I % ({ Ks<I, O, R> })],
->;
 
 /// The output and shared down projections have eight feature groups.
 /// Read one copy of each activation for two output groups. Each group

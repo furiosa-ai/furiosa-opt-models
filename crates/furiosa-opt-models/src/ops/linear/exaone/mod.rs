@@ -113,6 +113,8 @@ axes![Candidate = 128];
 type Column<D, R, C> = DmTensor<D, Chips, C, m![R # 256], m![Candidate, 1 # 2]>;
 type Spread<D, R, C> = VrfTensor<D, Chips, C, m![R # 256], m![Candidate, 1 # 8]>;
 
+type Parts<R> = m![1#(16/R),Candidate/8,R];
+
 fn register<D: VeScalar, R: AxisName, C: M>(
     device: &mut Device,
     values: &Each<D, R, C>,
@@ -186,7 +188,6 @@ fn column<D: VeScalar, R: AxisName, C: M>(
     (column, register)
 }
 
-type Parts<R> = m![1#(16/R),Candidate/8,R];
 /// For one or two rows split the 128 candidates across 16 slices.
 /// Each slice compares its eight candidates with the same 128 peers.
 fn column16<D: VeScalar, R: AxisName, C: M>(

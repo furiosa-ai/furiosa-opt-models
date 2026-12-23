@@ -393,6 +393,15 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
     }
 }
 
+// Each of 128 senders needs one packet per 128 input rows.
+// Keep both selector windows in the slice layout read by broadcast().
+type IdBlocks<R> = DmTensor<i32, Chips, Cluster, m![1#2,R%E #128], m![R / E, Eight]>;
+
+// Scatter a whole aligned 256-byte record to avoid partial HBM writes.
+// Only the first word is needed for the subsequent indexed read.
+axes![Record = 64];
+type SourceOffsets<Unit> = HbmTensor<i32, Chips, m![LongStorage, Unit]>;
+
 /// Each active slice owns one expert. The eight choices in each input
 /// row form a packet, scanned across rows with one carry per choice.
 /// Top-k selects distinct IDs, so at most one lane matches this expert.
@@ -1121,10 +1130,6 @@ pub fn check_split<R: AxisName, H: AxisName>(
     )
 }
 
-// Each of 128 senders needs one packet per 128 input rows.
-// Keep both selector windows in the slice layout read by broadcast().
-type IdBlocks<R> = DmTensor<i32, Chips, Cluster, m![1#2,R%E #128], m![R / E, Eight]>;
-
 /// Append the 512 selected rows to their half of the 1024-token ID table.
 fn store_ids<R: AxisName>(
     device: &mut Device,
@@ -1152,11 +1157,6 @@ fn long_counts<R: AxisName>(
     let hits = broadcast::<R, E>(device, selected);
     scan(device, hits, ranks)
 }
-
-// Scatter a whole aligned 256-byte record to avoid partial HBM writes.
-// Only the first word is needed for the subsequent indexed read.
-axes![Record = 64];
-type SourceOffsets<Unit> = HbmTensor<i32, Chips, m![LongStorage, Unit]>;
 
 /// Invert the route assignment. Instead of copying each activation to eight
 /// locations in sorted order, write its source address to those locations.

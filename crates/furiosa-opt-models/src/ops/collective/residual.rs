@@ -217,93 +217,6 @@ impl AllReduce<Parallel<4>> {
     }
 }
 
-/// Each chip reduces a quarter of every stripe. Stream the two FP32
-/// pair additions, so the quarter need not fit in a vector register.
-fn quarters<R: AxisName, T: AxisName, W: AxisName>(
-    device: &mut Device,
-    input: impl Partial<R, W>,
-    residual: &Rows<R, W>,
-) -> Rows<R, W> {
-    let mut output = HbmTensor::<bf16, m![4], DividedRows<R, T, W>>::new();
-    // SAFETY: the residual is replicated. Match the same quarter on
-    // every chip as the exchange uses for its local part.
-    let prior = unsafe { residual.view().reshape::<m![4], DividedRows<R, T, W>>() };
-    let mut update = |device: &mut Device, pass: usize| {
-        let received = input.exchange::<T>(device, pass);
-        let part = reduce(device, received, |device| {
-            let mut owned = Owned::<T, W>::new();
-            prior
-                .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 # ({Pass<R,T>}), {Divided<T,W>}]>(pass)
-                .to_dm_view(&mut device.tdma, owned.view_mut());
-            owned
-        });
-        // Gather the four quarters straight into replicated HBM.
-        part.view().to_hbm_view(
-            &mut device.tdma,
-            output
-                .view_mut()
-                .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 #{!} ({Pass<R,T>}), {Divided<T,W>}]>(pass),
-        );
-    };
-    // A static single pass avoids carrying the HBM destination through
-    // a nested device loop inside the sparse-layer loop.
-    if const { <Pass<R, T> as M>::SIZE == 1 } {
-        update(device, 0);
-    } else {
-        for pass in 0..<Pass<R, T> as M>::SIZE {
-            update(device, pass);
-        }
-    }
-    // SAFETY: the four adjacent quarters make up the original stripe
-    // and each output chip holds the same complete row-major buffer.
-    unsafe { output.reshape() }
-}
-
-// Issue the residual read while the first two pair sums are in flight.
-fn reduce<T: AxisName, W: AxisName>(
-    device: &mut Device,
-    received: Received<T, W>,
-    prior: impl FnOnce(&mut Device) -> Owned<T, W>,
-) -> Owned<T, W> {
-    let pairs: DmTensor<
-        f32,
-        m![Four],
-        Cluster<T>,
-        Slices<Lanes<T, W>>,
-        m![ChipPair,{Count<T,W>},Packet],
-    > = device
-        .main
-        .begin(received.view())
-        .fetch::<m![ChipPair,{Count<T,W>},Term,Packet/8], m![Packet % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![ChipPair,{Count<T,W>},Term,Packet/8], m![Packet % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<Term, m![ChipPair,{Count<T,W>},Packet/8]>()
-        .vector_clip_zip(ClipBinaryOpF32::Add)
-        .vector_final()
-        .commit_trim::<m![Packet % 8]>()
-        .commit();
-    let owned = prior(device);
-    let update: Owned<T, W> = device
-        .main
-        .begin(pairs.view())
-        .fetch::<m![{Count<T,W>},ChipPair,Packet/8], m![Packet % 8]>()
-        .collect::<m![{Count<T,W>},ChipPair,Packet/8], m![Packet % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<ChipPair, m![{Count<T,W>},Packet/8]>()
-        .vector_clip_zip(ClipBinaryOpF32::Add)
-        .vector_final()
-        .cast::<bf16, m![Packet%8 # 16]>()
-        .commit_trim::<m![Packet % 8]>()
-        .commit();
-
-    Add::of::<Count<T, W>, m![Packet / 8], m![Packet % 8], Term, _, _, _, _>(
-        device,
-        (&owned, &update),
-    )
-    .commit()
-}
-
 /// Retain one contiguous quarter of the residual on each chip.
 /// The following normalization then sees complete rows.
 pub(crate) struct ReduceScatter<R>(pub PhantomData<R>);
@@ -423,6 +336,93 @@ impl AllReduce<Parallel<4>> {
         let out: ExpertRows<R, H> = unsafe { output.reshape() };
         out.to_hbm(&mut device.tdma)
     }
+}
+
+/// Each chip reduces a quarter of every stripe. Stream the two FP32
+/// pair additions, so the quarter need not fit in a vector register.
+fn quarters<R: AxisName, T: AxisName, W: AxisName>(
+    device: &mut Device,
+    input: impl Partial<R, W>,
+    residual: &Rows<R, W>,
+) -> Rows<R, W> {
+    let mut output = HbmTensor::<bf16, m![4], DividedRows<R, T, W>>::new();
+    // SAFETY: the residual is replicated. Match the same quarter on
+    // every chip as the exchange uses for its local part.
+    let prior = unsafe { residual.view().reshape::<m![4], DividedRows<R, T, W>>() };
+    let mut update = |device: &mut Device, pass: usize| {
+        let received = input.exchange::<T>(device, pass);
+        let part = reduce(device, received, |device| {
+            let mut owned = Owned::<T, W>::new();
+            prior
+                .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 # ({Pass<R,T>}), {Divided<T,W>}]>(pass)
+                .to_dm_view(&mut device.tdma, owned.view_mut());
+            owned
+        });
+        // Gather the four quarters straight into replicated HBM.
+        part.view().to_hbm_view(
+            &mut device.tdma,
+            output
+                .view_mut()
+                .tile::<Pass<R, T>, 1, m![{Pass<R,T>}=1 #{!} ({Pass<R,T>}), {Divided<T,W>}]>(pass),
+        );
+    };
+    // A static single pass avoids carrying the HBM destination through
+    // a nested device loop inside the sparse-layer loop.
+    if const { <Pass<R, T> as M>::SIZE == 1 } {
+        update(device, 0);
+    } else {
+        for pass in 0..<Pass<R, T> as M>::SIZE {
+            update(device, pass);
+        }
+    }
+    // SAFETY: the four adjacent quarters make up the original stripe
+    // and each output chip holds the same complete row-major buffer.
+    unsafe { output.reshape() }
+}
+
+// Issue the residual read while the first two pair sums are in flight.
+fn reduce<T: AxisName, W: AxisName>(
+    device: &mut Device,
+    received: Received<T, W>,
+    prior: impl FnOnce(&mut Device) -> Owned<T, W>,
+) -> Owned<T, W> {
+    let pairs: DmTensor<
+        f32,
+        m![Four],
+        Cluster<T>,
+        Slices<Lanes<T, W>>,
+        m![ChipPair,{Count<T,W>},Packet],
+    > = device
+        .main
+        .begin(received.view())
+        .fetch::<m![ChipPair,{Count<T,W>},Term,Packet/8], m![Packet % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![ChipPair,{Count<T,W>},Term,Packet/8], m![Packet % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Term, m![ChipPair,{Count<T,W>},Packet/8]>()
+        .vector_clip_zip(ClipBinaryOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![Packet % 8]>()
+        .commit();
+    let owned = prior(device);
+    let update: Owned<T, W> = device
+        .main
+        .begin(pairs.view())
+        .fetch::<m![{Count<T,W>},ChipPair,Packet/8], m![Packet % 8]>()
+        .collect::<m![{Count<T,W>},ChipPair,Packet/8], m![Packet % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<ChipPair, m![{Count<T,W>},Packet/8]>()
+        .vector_clip_zip(ClipBinaryOpF32::Add)
+        .vector_final()
+        .cast::<bf16, m![Packet%8 # 16]>()
+        .commit_trim::<m![Packet % 8]>()
+        .commit();
+
+    Add::of::<Count<T, W>, m![Packet / 8], m![Packet % 8], Term, _, _, _, _>(
+        device,
+        (&owned, &update),
+    )
+    .commit()
 }
 
 // Divide each cluster's flat buffer into contiguous stripes. Using twice

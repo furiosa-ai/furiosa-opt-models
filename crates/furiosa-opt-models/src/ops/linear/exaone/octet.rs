@@ -1254,6 +1254,13 @@ impl<H: AxisName> Experts<H> {
     }
 }
 
+type ProductPackets<Q, R> = m![R, {Activated<Q, R>} / 4];
+type UpSlab<Q, R> = VrfTensor<f32, Chips, C<Q>, Reduced<Q, R>, m![R,{Activated<Q,R>}/4,L%4#8]>;
+type DotTime<Q, R> = m![{GateRows<Q>},{Layout<R>::Groups}];
+type DotPayload<R> = m![{Layout<R>::Lanes}];
+type DotCells<Q, R> = m![{DotTime<Q,R>},{DotPayload<R>}];
+type PartialDot<Q, R, H> = DmTensor<f32, Chips, C<Q>, WideSlices<Q, H>, DotCells<Q, R>>;
+
 /// Eight-row groups use the first 192 entries of the transfer table.
 /// All other prefixes divide the table into equal-size steps.
 fn prefix<Q: AxisName, N: AxisName>(values: &Offsets<N>) -> Tile<Q> {
@@ -1679,8 +1686,6 @@ fn multiply<Q: AxisName, T: AxisName, R: AxisName>(
     let up = load_up_slab(device, up);
     multiply_into(&mut device.main, gate, &up, out, at);
 }
-type ProductPackets<Q, R> = m![R, {Activated<Q, R>} / 4];
-type UpSlab<Q, R> = VrfTensor<f32, Chips, C<Q>, Reduced<Q, R>, m![R,{Activated<Q,R>}/4,L%4#8]>;
 fn load_up_slab<Q: AxisName, R: AxisName>(
     device: &mut Device,
     up: &Rounded<Q, R, L, Reduced<Q, R>, Activated<Q, R>>,
@@ -1783,10 +1788,6 @@ fn broadcast_for<Q: AxisName, R: AxisName, H: AxisName, A: AxisName, S: M, const
         .to_trf()
 }
 
-type DotTime<Q, R> = m![{GateRows<Q>},{Layout<R>::Groups}];
-type DotPayload<R> = m![{Layout<R>::Lanes}];
-type DotCells<Q, R> = m![{DotTime<Q,R>},{DotPayload<R>}];
-type PartialDot<Q, R, H> = DmTensor<f32, Chips, C<Q>, WideSlices<Q, H>, DotCells<Q, R>>;
 // Keep each 16-row slab's 64 FP32 output channels in input-partition
 // order until the other context can transpose and reduce them.
 fn partial_dot<Q: AxisName, R: AxisName, H: AxisName>(
