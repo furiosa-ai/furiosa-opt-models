@@ -38,7 +38,7 @@ use furiosa_opt_kernels::tensor::form::{
 use furiosa_opt_kernels::tensor::mapping::Reshape;
 use furiosa_opt_kernels::tensor::parallel::Parallelism;
 use furiosa_opt_kernels::tensor::scalar::F32;
-use furiosa_opt_std::prelude::{AxisName, M, Scalar, m};
+use furiosa_opt_std::prelude::{AxisName, M, Scalar, Symbol, m};
 use std::marker::PhantomData;
 
 /// Implement [`Residency`] for a struct or weightless type without a proc-macro.
@@ -52,25 +52,25 @@ macro_rules! residency_struct {
 
             fn map<
                 't,
-                From: ::furiosa_opt_kernels::tensor::memory::Memory,
-                To: ::furiosa_opt_kernels::tensor::memory::Memory,
-                L: crate::residency::tree::Leaves<'t, From, To>,
+                __From: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __To: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __L: crate::residency::tree::Leaves<'t, __From, __To>,
             >(
-                _: &'t Self::In<From>,
-                _: &mut L,
+                _: &'t Self::In<__From>,
+                _: &mut __L,
                 _: crate::residency::tree::Path<'_>,
-            ) -> Result<Self::In<To>, L::Error> {
+            ) -> Result<Self::In<__To>, __L::Error> {
                 Ok($construct)
             }
 
             fn visit<
                 __R: ::furiosa_opt_kernels::tensor::memory::Memory,
-                V: crate::residency::tree::Visit<__R>,
+                __V: crate::residency::tree::Visit<__R>,
             >(
                 _: &Self::In<__R>,
-                _: &mut V,
+                _: &mut __V,
                 _: crate::residency::tree::Path<'_>,
-            ) -> Result<(), V::Error> {
+            ) -> Result<(), __V::Error> {
                 Ok(())
             }
         }
@@ -85,25 +85,25 @@ macro_rules! residency_struct {
 
             fn map<
                 't,
-                From: ::furiosa_opt_kernels::tensor::memory::Memory,
-                To: ::furiosa_opt_kernels::tensor::memory::Memory,
-                L: crate::residency::tree::Leaves<'t, From, To>,
+                __From: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __To: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __L: crate::residency::tree::Leaves<'t, __From, __To>,
             >(
-                _: &'t Self::In<From>,
-                _: &mut L,
+                _: &'t Self::In<__From>,
+                _: &mut __L,
                 _: crate::residency::tree::Path<'_>,
-            ) -> Result<Self::In<To>, L::Error> {
+            ) -> Result<Self::In<__To>, __L::Error> {
                 Ok($construct)
             }
 
             fn visit<
                 __R: ::furiosa_opt_kernels::tensor::memory::Memory,
-                V: crate::residency::tree::Visit<__R>,
+                __V: crate::residency::tree::Visit<__R>,
             >(
                 _: &Self::In<__R>,
-                _: &mut V,
+                _: &mut __V,
                 _: crate::residency::tree::Path<'_>,
-            ) -> Result<(), V::Error> {
+            ) -> Result<(), __V::Error> {
                 Ok(())
             }
         }
@@ -123,14 +123,14 @@ macro_rules! residency_struct {
 
             fn map<
                 't,
-                From: ::furiosa_opt_kernels::tensor::memory::Memory,
-                To: ::furiosa_opt_kernels::tensor::memory::Memory,
-                L: crate::residency::tree::Leaves<'t, From, To>,
+                __From: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __To: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __L: crate::residency::tree::Leaves<'t, __From, __To>,
             >(
-                tree: &'t Self::In<From>,
-                leaves: &mut L,
+                tree: &'t Self::In<__From>,
+                leaves: &mut __L,
                 path: crate::residency::tree::Path<'_>,
-            ) -> Result<Self::In<To>, L::Error> {
+            ) -> Result<Self::In<__To>, __L::Error> {
                 Ok($($name)::+ {
                     $(
                         $field: <$fty as crate::residency::tree::Residency>::map(
@@ -145,12 +145,12 @@ macro_rules! residency_struct {
 
             fn visit<
                 __R: ::furiosa_opt_kernels::tensor::memory::Memory,
-                V: crate::residency::tree::Visit<__R>,
+                __V: crate::residency::tree::Visit<__R>,
             >(
                 tree: &Self::In<__R>,
-                visitor: &mut V,
+                visitor: &mut __V,
                 path: crate::residency::tree::Path<'_>,
-            ) -> Result<(), V::Error> {
+            ) -> Result<(), __V::Error> {
                 $(
                     <$fty as crate::residency::tree::Residency>::visit(
                         &tree.$field,
@@ -174,14 +174,14 @@ macro_rules! residency_struct {
 
             fn map<
                 't,
-                From: ::furiosa_opt_kernels::tensor::memory::Memory,
-                To: ::furiosa_opt_kernels::tensor::memory::Memory,
-                L: crate::residency::tree::Leaves<'t, From, To>,
+                __From: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __To: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __L: crate::residency::tree::Leaves<'t, __From, __To>,
             >(
-                tree: &'t Self::In<From>,
-                leaves: &mut L,
+                tree: &'t Self::In<__From>,
+                leaves: &mut __L,
                 path: crate::residency::tree::Path<'_>,
-            ) -> Result<Self::In<To>, L::Error> {
+            ) -> Result<Self::In<__To>, __L::Error> {
                 Ok($($name)::+ (<$fty as crate::residency::tree::Residency>::map(
                     &tree.0,
                     leaves,
@@ -191,12 +191,12 @@ macro_rules! residency_struct {
 
             fn visit<
                 __R: ::furiosa_opt_kernels::tensor::memory::Memory,
-                V: crate::residency::tree::Visit<__R>,
+                __V: crate::residency::tree::Visit<__R>,
             >(
                 tree: &Self::In<__R>,
-                visitor: &mut V,
+                visitor: &mut __V,
                 path: crate::residency::tree::Path<'_>,
-            ) -> Result<(), V::Error> {
+            ) -> Result<(), __V::Error> {
                 <$fty as crate::residency::tree::Residency>::visit(&tree.0, visitor, path)
             }
         }
@@ -214,14 +214,14 @@ macro_rules! residency_struct {
 
             fn map<
                 't,
-                From: ::furiosa_opt_kernels::tensor::memory::Memory,
-                To: ::furiosa_opt_kernels::tensor::memory::Memory,
-                L: crate::residency::tree::Leaves<'t, From, To>,
+                __From: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __To: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __L: crate::residency::tree::Leaves<'t, __From, __To>,
             >(
-                tree: &'t Self::In<From>,
-                leaves: &mut L,
+                tree: &'t Self::In<__From>,
+                leaves: &mut __L,
                 path: crate::residency::tree::Path<'_>,
-            ) -> Result<Self::In<To>, L::Error> {
+            ) -> Result<Self::In<__To>, __L::Error> {
                 Ok($($name)::+ (
                     $(
                         <$fty as crate::residency::tree::Residency>::map(
@@ -236,12 +236,12 @@ macro_rules! residency_struct {
 
             fn visit<
                 __R: ::furiosa_opt_kernels::tensor::memory::Memory,
-                V: crate::residency::tree::Visit<__R>,
+                __V: crate::residency::tree::Visit<__R>,
             >(
                 tree: &Self::In<__R>,
-                visitor: &mut V,
+                visitor: &mut __V,
                 path: crate::residency::tree::Path<'_>,
-            ) -> Result<(), V::Error> {
+            ) -> Result<(), __V::Error> {
                 $(
                     <$fty as crate::residency::tree::Residency>::visit(
                         &tree.$index,
@@ -270,14 +270,14 @@ macro_rules! residency_struct {
 
             fn map<
                 't,
-                From: ::furiosa_opt_kernels::tensor::memory::Memory,
-                To: ::furiosa_opt_kernels::tensor::memory::Memory,
-                L: crate::residency::tree::Leaves<'t, From, To>,
+                __From: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __To: ::furiosa_opt_kernels::tensor::memory::Memory,
+                __L: crate::residency::tree::Leaves<'t, __From, __To>,
             >(
-                $tree: &'t Self::In<From>,
-                leaves: &mut L,
+                $tree: &'t Self::In<__From>,
+                leaves: &mut __L,
                 $path: crate::residency::tree::Path<'_>,
-            ) -> Result<Self::In<To>, L::Error> {
+            ) -> Result<Self::In<__To>, __L::Error> {
                 let $mapped = <$fty as crate::residency::tree::Residency>::map(
                     $get,
                     leaves,
@@ -288,12 +288,12 @@ macro_rules! residency_struct {
 
             fn visit<
                 __R: ::furiosa_opt_kernels::tensor::memory::Memory,
-                V: crate::residency::tree::Visit<__R>,
+                __V: crate::residency::tree::Visit<__R>,
             >(
                 $tree: &Self::In<__R>,
-                visitor: &mut V,
+                visitor: &mut __V,
                 $path: crate::residency::tree::Path<'_>,
-            ) -> Result<(), V::Error> {
+            ) -> Result<(), __V::Error> {
                 <$fty as crate::residency::tree::Residency>::visit($get, visitor, $next)
             }
         }
