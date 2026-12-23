@@ -1,6 +1,9 @@
 //! `x / max(norm(x), epsilon)` per row: the Euclidean norm, as `torch.nn.functional.normalize`.
 
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
+use crate::ops::method::{Direct, Target};
+use crate::tensor::describe::TensorDesc;
 use furiosa_opt_std::prelude::*;
 
 /// Divide each row by max(its Euclidean norm, epsilon); zero preserves unclamped division.
@@ -68,5 +71,23 @@ impl<W: AxisName, N: AxisName>
         ),
     ) -> Self::Output {
         self.forward(device, (&*rows, &*epsilon))
+    }
+}
+
+impl<A> Describe<A> for Normalize {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Normalize",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Normalize, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Normalize", Vec::new())
     }
 }

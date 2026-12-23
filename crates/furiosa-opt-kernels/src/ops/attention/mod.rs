@@ -11,6 +11,8 @@ use crate::tensor::{
     parallel::Chip,
 };
 use furiosa_opt_std::prelude::*;
+pub use mask::Causal;
+pub use softmax::{ClearEmpty, ShiftExp};
 pub use split::{Packed, Split};
 use std::marker::PhantomData;
 
@@ -18,12 +20,16 @@ pub mod flash;
 pub mod full;
 pub mod gqa;
 pub mod latent;
+pub mod mask;
 mod output;
 mod producer;
 pub mod single;
 /// The softmax pieces attention composes from its scores.
-mod softmax {
+pub mod softmax {
+    pub use weight::{ClearEmpty, ShiftExp};
+
     pub(super) mod merge;
+    pub mod weight;
 }
 mod split;
 

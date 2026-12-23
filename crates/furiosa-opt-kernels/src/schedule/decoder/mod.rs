@@ -40,6 +40,7 @@ use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param};
 use crate::ops::embedding;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
 use crate::ops::linear::query::group::{Group, TilePair, Tiles};
@@ -51,9 +52,11 @@ use crate::ops::pointwise::{SwiGlu, add::Add};
 use crate::ops::rotary::group::{self, ToDm};
 use crate::ops::rotary::{Rotary, Row, SplitHalf};
 use crate::ops::swiglu::{self, Mlp};
+use crate::schedule::{self, Eval, Handle, Quote, Range, ScheduleIr, Sequencer};
 use crate::specialize::attention::Decode;
 use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};
+use crate::tensor::describe::{Alloc, SingleTensor, TensorDesc, ValueType};
 use crate::tensor::form::Weight;
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::memory::{Hbm, Layered, StackedTensor};
@@ -156,24 +159,78 @@ pub struct Attended<Z: Geometry + Decode>(QueryRows<Z>);
 /// `L` as its form lands it.
 type Output<'p, Z, L> = (Live<&'p Attended<Z>, Capacity<Z>>, &'p mut L);
 
-/// One layer's places of a launch: what its start stores and what its attention attends.
-struct Places<Z: Geometry + Decode> {
-    stored: Stored<Z>,
-    attended: Attended<Z>,
-}
-
-impl<Z: Geometry + Decode> Places<Z> {
-    fn new() -> Self {
-        Self {
-            stored: Stored {
-                rows: HbmTensor::new(),
-                queries: HbmTensor::new(),
-                retained: (HbmTensor::new(), HbmTensor::new()),
-            },
-            attended: Attended(HbmTensor::new()),
+impl<Z: Geometry + Decode> TensorDesc for Stored<Z> {
+    fn describe() -> ValueType {
+        ValueType::Opaque {
+            rust_type: format!("Stored<{}>", Z::SIZE),
         }
     }
 }
+
+impl<Z: Geometry + Decode> SingleTensor for Stored<Z> {}
+
+impl<Z: Geometry + Decode> Alloc for Stored<Z> {
+    fn alloc() -> Self {
+        Self {
+            rows: HbmTensor::new(),
+            queries: HbmTensor::new(),
+            retained: (HbmTensor::new(), HbmTensor::new()),
+        }
+    }
+}
+
+impl<Z: Geometry + Decode> TensorDesc for Attended<Z> {
+    fn describe() -> ValueType {
+        ValueType::Opaque {
+            rust_type: format!("Attended<{}>", Z::SIZE),
+        }
+    }
+}
+
+impl<Z: Geometry + Decode> SingleTensor for Attended<Z> {}
+
+impl<Z: Geometry + Decode> Alloc for Attended<Z> {
+    fn alloc() -> Self {
+        Self(HbmTensor::new())
+    }
+}
+
+#[repr(transparent)]
+struct Landing<T>(T);
+
+impl<T> TensorDesc for Landing<T> {
+    fn describe() -> ValueType {
+        ValueType::Opaque {
+            rust_type: "OutputLanding".to_owned(),
+        }
+    }
+}
+
+impl<T> SingleTensor for Landing<T> {}
+
+#[repr(transparent)]
+struct Panel<T>(T);
+
+impl<T> TensorDesc for Panel<T> {
+    fn describe() -> ValueType {
+        ValueType::Opaque {
+            rust_type: "DownPanel".to_owned(),
+        }
+    }
+}
+
+impl<T> SingleTensor for Panel<T> {}
+
+#[repr(transparent)]
+struct TileRows<Z: Geometry + Decode>(RowTile<Z>);
+
+impl<Z: Geometry + Decode + 'static> TensorDesc for TileRows<Z> {
+    fn describe() -> ValueType {
+        Owned::<Width<Z>, Span>::describe()
+    }
+}
+
+impl<Z: Geometry + Decode + 'static> SingleTensor for TileRows<Z> {}
 
 // # The cut of a pre-norm layer at its attention
 
@@ -795,6 +852,735 @@ where
     }
 }
 
+trait Steps {
+    type Size: Geometry + Decode + 'static;
+    type Landing;
+    type Panel;
+    type Single;
+    type Pair;
+
+    fn embed(&self, device: &mut Device, embedded: &mut Rows<Self::Size>);
+    fn prepare(&self, device: &mut Device, first: &Self::Single) -> Self::Landing;
+    fn first_layer(&self) -> Self::Single;
+    fn layer_pair(&self, layer: usize) -> Self::Pair;
+    fn final_layer(&self) -> Self::Single;
+    fn first(
+        &self,
+        device: &mut Device,
+        layer: &Self::Single,
+        span: usize,
+        embedded: &Rows<Self::Size>,
+        stored: &mut Stored<Self::Size>,
+        projecting: &mut Self::Landing,
+    );
+    fn attend(
+        &self,
+        device: &mut Device,
+        layer: usize,
+        blocks: &mut Blocks<KvHeads, Head>,
+        stored: &Stored<Self::Size>,
+        attended: &mut Attended<Self::Size>,
+    ) -> Self::Panel;
+    fn transition(
+        &self,
+        device: &mut Device,
+        pair: &Self::Pair,
+        span: usize,
+        attended: &Attended<Self::Size>,
+        panel: &Self::Panel,
+        stored: &mut Stored<Self::Size>,
+        projecting: &mut Self::Landing,
+    );
+    fn finish(
+        &self,
+        device: &mut Device,
+        layer: &Self::Single,
+        span: usize,
+        attended: &Attended<Self::Size>,
+        panel: &Self::Panel,
+        stored: &Stored<Self::Size>,
+        projecting: &mut Self::Landing,
+    ) -> RowTile<Self::Size>;
+    fn spill(
+        &self,
+        device: &mut Device,
+        span: usize,
+        rows: &RowTile<Self::Size>,
+        head: &mut Rows<Self::Size>,
+    );
+}
+
+struct Embed<'a, B>(&'a B);
+
+impl<'e, B: Steps> Module<&mut &'e mut Rows<B::Size>> for Embed<'_, B> {
+    type Output = ();
+
+    fn forward(&self, device: &mut Device, embedded: &mut &'e mut Rows<B::Size>) {
+        self.0.embed(device, embedded);
+    }
+}
+
+impl<B: Steps> Describe<&mut &mut Rows<B::Size>> for Embed<'_, B> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Embedding",
+            params: vec![
+                Param::axis::<Width<B::Size>>(),
+                Param::axis::<Capacity<B::Size>>(),
+            ],
+            method: MethodSpec::Tdma,
+        }
+    }
+}
+
+struct Prepare<'a, B: Steps>(&'a B, &'a B::Single);
+
+impl<B: Steps> Module<()> for Prepare<'_, B> {
+    type Output = Landing<B::Landing>;
+
+    fn forward(&self, device: &mut Device, (): ()) -> Self::Output {
+        Landing(self.0.prepare(device, self.1))
+    }
+}
+
+impl<B: Steps> Describe<()> for Prepare<'_, B> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "PrepareOutput",
+            params: vec![Param::axis::<Width<B::Size>>()],
+            method: MethodSpec::Tdma,
+        }
+    }
+}
+
+struct First<'a, B: Steps>(&'a B, &'a B::Single);
+
+impl<'e, B: Steps>
+    Module<(
+        usize,
+        &&'e mut Rows<B::Size>,
+        &mut Stored<B::Size>,
+        &mut Landing<B::Landing>,
+    )> for First<'_, B>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (span, embedded, stored, projecting): (
+            usize,
+            &&'e mut Rows<B::Size>,
+            &mut Stored<B::Size>,
+            &mut Landing<B::Landing>,
+        ),
+    ) {
+        self.0
+            .first(device, self.1, span, embedded, stored, &mut projecting.0);
+    }
+}
+
+impl<B: Steps>
+    Describe<(
+        usize,
+        &&mut Rows<B::Size>,
+        &mut Stored<B::Size>,
+        &mut Landing<B::Landing>,
+    )> for First<'_, B>
+{
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "TokenwiseFirst",
+            params: vec![Param::axis::<Width<B::Size>>(), Param::axis::<Span>()],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+struct Attend<'a, B>(&'a B);
+
+impl<'b, B: Steps>
+    Module<(
+        usize,
+        &mut &'b mut Blocks<KvHeads, Head>,
+        &Stored<B::Size>,
+        &mut Attended<B::Size>,
+    )> for Attend<'_, B>
+{
+    type Output = Panel<B::Panel>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (layer, blocks, stored, attended): (
+            usize,
+            &mut &'b mut Blocks<KvHeads, Head>,
+            &Stored<B::Size>,
+            &mut Attended<B::Size>,
+        ),
+    ) -> Self::Output {
+        Panel(self.0.attend(device, layer, blocks, stored, attended))
+    }
+}
+
+impl<B: Steps>
+    Describe<(
+        usize,
+        &mut &mut Blocks<KvHeads, Head>,
+        &Stored<B::Size>,
+        &mut Attended<B::Size>,
+    )> for Attend<'_, B>
+{
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "PagedAttend",
+            params: vec![
+                Param::axis::<KvHeads>(),
+                Param::axis::<Groups<B::Size>>(),
+                Param::axis::<Head>(),
+            ],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+struct Transition<'a, B: Steps>(&'a B, &'a B::Pair);
+
+impl<B: Steps>
+    Module<(
+        usize,
+        (&Attended<B::Size>, &Panel<B::Panel>),
+        &mut Stored<B::Size>,
+        &mut Landing<B::Landing>,
+    )> for Transition<'_, B>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (span, (attended, panel), stored, projecting): (
+            usize,
+            (&Attended<B::Size>, &Panel<B::Panel>),
+            &mut Stored<B::Size>,
+            &mut Landing<B::Landing>,
+        ),
+    ) {
+        self.0.transition(
+            device,
+            self.1,
+            span,
+            attended,
+            &panel.0,
+            stored,
+            &mut projecting.0,
+        );
+    }
+}
+
+impl<B: Steps>
+    Describe<(
+        usize,
+        (&Attended<B::Size>, &Panel<B::Panel>),
+        &mut Stored<B::Size>,
+        &mut Landing<B::Landing>,
+    )> for Transition<'_, B>
+{
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "TokenwiseLayer",
+            params: vec![
+                Param::axis::<Width<B::Size>>(),
+                Param::axis::<Intermediate<B::Size>>(),
+                Param::axis::<Span>(),
+            ],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+struct Finish<'a, B: Steps>(&'a B, &'a B::Single);
+
+impl<B: Steps>
+    Module<(
+        usize,
+        (&Attended<B::Size>, &Panel<B::Panel>),
+        &Stored<B::Size>,
+        &mut Landing<B::Landing>,
+    )> for Finish<'_, B>
+{
+    type Output = TileRows<B::Size>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (span, (attended, panel), stored, projecting): (
+            usize,
+            (&Attended<B::Size>, &Panel<B::Panel>),
+            &Stored<B::Size>,
+            &mut Landing<B::Landing>,
+        ),
+    ) -> Self::Output {
+        TileRows(self.0.finish(
+            device,
+            self.1,
+            span,
+            attended,
+            &panel.0,
+            stored,
+            &mut projecting.0,
+        ))
+    }
+}
+
+impl<B: Steps>
+    Describe<(
+        usize,
+        (&Attended<B::Size>, &Panel<B::Panel>),
+        &Stored<B::Size>,
+        &mut Landing<B::Landing>,
+    )> for Finish<'_, B>
+{
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "TokenwiseFinal",
+            params: vec![
+                Param::axis::<Width<B::Size>>(),
+                Param::axis::<Intermediate<B::Size>>(),
+                Param::axis::<Span>(),
+            ],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+struct SpillHead<'a, B>(&'a B);
+
+impl<B: Steps> Module<(usize, &TileRows<B::Size>, &mut Rows<B::Size>)> for SpillHead<'_, B> {
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (span, rows, head): (usize, &TileRows<B::Size>, &mut Rows<B::Size>),
+    ) {
+        self.0.spill(device, span, &rows.0, head);
+    }
+}
+
+impl<B: Steps> Describe<(usize, &TileRows<B::Size>, &mut Rows<B::Size>)> for SpillHead<'_, B> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Transfer",
+            params: vec![Param::Tensor {
+                tensor: Rows::<B::Size>::describe(),
+            }],
+            method: MethodSpec::Tdma,
+        }
+    }
+}
+
+fn schedule<S, B>(
+    s: &mut S,
+    steps: &B,
+    layers: Range<schedule::Layer>,
+    spans: Range<schedule::Row>,
+    mut embedded: Handle<S, &mut Rows<B::Size>>,
+    blocks: Handle<S, &mut Blocks<KvHeads, Head>>,
+) -> Handle<S, Rows<B::Size>>
+where
+    S: Sequencer,
+    B: Steps,
+{
+    s.step(&Embed(steps), &mut embedded);
+    let stored = s.empty::<Stored<B::Size>>();
+    let attended = s.empty::<Attended<B::Size>>();
+    let first_layer = steps.first_layer();
+    let projecting = s.step(&Prepare(steps, &first_layer), ());
+    let (stored, projecting) = s.fold(
+        spans,
+        (stored, projecting),
+        |s, span, (mut stored, mut projecting)| {
+            s.step(
+                &First(steps, &first_layer),
+                (span, &embedded, &mut stored, &mut projecting),
+            );
+            (stored, projecting)
+        },
+    );
+    let prefix = Range {
+        start: layers.start,
+        end: layers.end - 1,
+    };
+    let (mut blocks, stored, mut attended, projecting) = s.fold(
+        prefix,
+        (blocks, stored, attended, projecting),
+        |s, layer, (mut blocks, stored, mut attended, projecting)| {
+            let panel = s.step(&Attend(steps), (layer, &mut blocks, &stored, &mut attended));
+            let pair = steps.layer_pair(layer.value());
+            let (stored, projecting) = s.fold(
+                spans,
+                (stored, projecting),
+                |s, span, (mut stored, mut projecting)| {
+                    s.step(
+                        &Transition(steps, &pair),
+                        (span, (&attended, &panel), &mut stored, &mut projecting),
+                    );
+                    (stored, projecting)
+                },
+            );
+            (blocks, stored, attended, projecting)
+        },
+    );
+    let panel = s.step(
+        &Attend(steps),
+        (layers.end - 1, &mut blocks, &stored, &mut attended),
+    );
+    let final_layer = steps.final_layer();
+    let head = s.empty::<Rows<B::Size>>();
+    let (head, _) = s.fold(
+        spans,
+        (head, projecting),
+        |s, span, (mut head, mut projecting)| {
+            let rows = s.step(
+                &Finish(steps, &final_layer),
+                (span, (&attended, &panel), &stored, &mut projecting),
+            );
+            s.step(&SpillHead(steps), (span, &rows, &mut head));
+            (head, projecting)
+        },
+    );
+    head
+}
+
+struct QuoteSteps<Z>(PhantomData<fn() -> Z>);
+
+impl<Z: Geometry + Decode + 'static> Steps for QuoteSteps<Z> {
+    type Size = Z;
+    type Landing = ();
+    type Panel = ();
+    type Single = ();
+    type Pair = ();
+
+    fn embed(&self, _: &mut Device, _: &mut Rows<Z>) {
+        unreachable!("quote never executes device modules")
+    }
+
+    fn prepare(&self, _: &mut Device, _: &()) {
+        unreachable!("quote never executes device modules")
+    }
+
+    fn first_layer(&self) {}
+
+    fn layer_pair(&self, _: usize) {}
+
+    fn final_layer(&self) {}
+
+    fn first(&self, _: &mut Device, _: &(), _: usize, _: &Rows<Z>, _: &mut Stored<Z>, _: &mut ()) {
+        unreachable!("quote never executes device modules")
+    }
+
+    fn attend(
+        &self,
+        _: &mut Device,
+        _: usize,
+        _: &mut Blocks<KvHeads, Head>,
+        _: &Stored<Z>,
+        _: &mut Attended<Z>,
+    ) {
+        unreachable!("quote never executes device modules")
+    }
+
+    fn transition(
+        &self,
+        _: &mut Device,
+        _: &(),
+        _: usize,
+        _: &Attended<Z>,
+        _: &(),
+        _: &mut Stored<Z>,
+        _: &mut (),
+    ) {
+        unreachable!("quote never executes device modules")
+    }
+
+    fn finish(
+        &self,
+        _: &mut Device,
+        _: &(),
+        _: usize,
+        _: &Attended<Z>,
+        _: &(),
+        _: &Stored<Z>,
+        _: &mut (),
+    ) -> RowTile<Z> {
+        unreachable!("quote never executes device modules")
+    }
+
+    fn spill(&self, _: &mut Device, _: usize, _: &RowTile<Z>, _: &mut Rows<Z>) {
+        unreachable!("quote never executes device modules")
+    }
+}
+
+impl<Z: Geometry + Decode + 'static, B, P: Form> Decoder<launch::Over<Z, B, P>> {
+    /// Extracts canonical v1 `ScheduleIr` from the decoder family's shared `Sequencer` schedule.
+    pub fn quote(family: impl Into<String>) -> ScheduleIr {
+        let mut quote = Quote::new(family, 1);
+        let embedded = quote.input::<&mut Rows<Z>>();
+        let blocks = quote.input::<&mut Blocks<KvHeads, Head>>();
+        let head = schedule(
+            &mut quote,
+            &QuoteSteps::<Z>(PhantomData),
+            Range::<schedule::Layer>::new(<Z as Geometry>::LAYERS),
+            Range::<schedule::Row>::symbolic(),
+            embedded,
+            blocks,
+        );
+        quote.finish(head)
+    }
+}
+
+#[cfg(not(doc))]
+struct BaseSteps<'m, 'c, 'a, 'b, Z, P, T, const DEPTH: usize, OL, DF>
+where
+    Z: Geometry<Layers<()> = [(); DEPTH]> + Decode + qwen3::Front + 'static,
+    P: SliceForm,
+    swiglu::Down<Intermediate<Z>>: AxisName,
+{
+    model: &'m launch::Base<Z, P>,
+    call: Launched<'c, 'a, Z>,
+    live: Live<(), Capacity<Z>>,
+    spans: usize,
+    slots: &'b [launch::Layer<T>; DEPTH],
+    range: usize,
+    marker: PhantomData<fn() -> (OL, DF)>,
+}
+
+#[cfg(not(doc))]
+impl<Z, P, T, const DEPTH: usize, H, const E: usize, const C: usize, const L: usize, OL, DF>
+    BaseSteps<'_, '_, '_, '_, Z, P, T, DEPTH, OL, DF>
+where
+    Z: Geometry<
+            KvHeads = KvHeads,
+            Head = Head,
+            Hidden = H,
+            Norm<H, Hbm> = RmsNorm<H, E, Chip>,
+            Norm<H, Layered<DEPTH, Hbm>> = RmsNorm<
+                H,
+                E,
+                Chip,
+                Weight<m![H], Chip, StackedTensor<bf16, Chip, m![H], DEPTH>>,
+            >,
+            Layers<()> = [(); DEPTH],
+        > + Decode
+        + qwen3::Front
+        + 'static,
+    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
+    P: SliceForm,
+    T: States,
+    swiglu::Down<Intermediate<Z>>: AxisName,
+    Catalog<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
+    OutputProjection<P, Z>: Module<Begin<()>, Output = OL>,
+    DownProjection<P, Z>:
+        Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
+{
+    fn slice(&self, index: usize) -> Catalog<P, Z> {
+        qwen3::layer::<Z, P, bf16, Hbm, H, E, DEPTH>(&self.model.body.body.body.layers, index)
+    }
+
+    fn last(&self, span: usize) -> usize {
+        1 - (self.spans - 1 - span).min(1)
+    }
+}
+
+#[cfg(not(doc))]
+impl<Z, P, T, const DEPTH: usize, H, const E: usize, const C: usize, const L: usize, OL, DF> Steps
+    for BaseSteps<'_, '_, '_, '_, Z, P, T, DEPTH, OL, DF>
+where
+    Z: Geometry<
+            KvHeads = KvHeads,
+            Head = Head,
+            Hidden = H,
+            Norm<H, Hbm> = RmsNorm<H, E, Chip>,
+            Norm<H, Layered<DEPTH, Hbm>> = RmsNorm<
+                H,
+                E,
+                Chip,
+                Weight<m![H], Chip, StackedTensor<bf16, Chip, m![H], DEPTH>>,
+            >,
+            Layers<()> = [(); DEPTH],
+        > + Decode
+        + qwen3::Front
+        + 'static,
+    H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
+    P: SliceForm,
+    T: States,
+    swiglu::Down<Intermediate<Z>>: AxisName,
+    Catalog<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
+    OutputProjection<P, Z>: Module<Begin<()>, Output = OL>,
+    DownProjection<P, Z>:
+        Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
+{
+    type Size = Z;
+    type Landing = OL;
+    type Panel = DF;
+    type Single = (Catalog<P, Z>, T);
+    type Pair = (Catalog<P, Z>, Catalog<P, Z>, T, T);
+
+    fn embed(&self, device: &mut Device, embedded: &mut Rows<Z>) {
+        let language::Normalized {
+            body: Backbone { embedding, .. },
+            ..
+        } = &self.model.body;
+        let launch = embedding::Launch {
+            ids: self.call.tokens,
+            count: self.live,
+            output: embedded,
+        };
+        Module::forward(&embedding.0, device, launch);
+    }
+
+    fn first_layer(&self) -> Self::Single {
+        (self.slice(0), self.slots[0].1)
+    }
+
+    fn layer_pair(&self, index: usize) -> Self::Pair {
+        (
+            self.slice(index),
+            self.slice(index + 1),
+            self.slots[index].1,
+            self.slots[index + 1].1,
+        )
+    }
+
+    fn final_layer(&self) -> Self::Single {
+        (self.slice(DEPTH - 1), self.slots[DEPTH - 1].1)
+    }
+
+    fn prepare(&self, device: &mut Device, (first, _): &Self::Single) -> OL {
+        let PreNorm {
+            self_attn: attention,
+            ..
+        } = first;
+        attention.output.forward(device, Begin(()))
+    }
+
+    fn first(
+        &self,
+        device: &mut Device,
+        (first, adapters): &Self::Single,
+        span: usize,
+        embedded: &Rows<Z>,
+        stored: &mut Stored<Z>,
+        projecting: &mut OL,
+    ) {
+        let mut adapters = *adapters;
+        let tile = self.live.tile::<Span>(span);
+        let tokenwise = Tokenwise(embedded, first);
+        let state = (stored, &mut adapters, (projecting, self.last(span)));
+        tokenwise.forward(device, (tile, self.call, state));
+    }
+
+    fn attend(
+        &self,
+        device: &mut Device,
+        index: usize,
+        blocks: &mut Blocks<KvHeads, Head>,
+        stored: &Stored<Z>,
+        attended: &mut Attended<Z>,
+    ) -> DF {
+        let layer = self.slice(index);
+        let mut pool = cache::Layer {
+            blocks,
+            entry: index * self.range,
+        };
+        let PreNorm {
+            self_attn: attention,
+            mlp,
+            ..
+        } = &layer;
+        let Attention {
+            cache: stage,
+            attend,
+            ..
+        } = attention;
+        let (_, down) = mlp.parts();
+        let context = &self.call.context.0;
+        let operands = (&context.write, &context.read);
+        let deferred = stage.forward(
+            &mut *device,
+            ((&stored.retained, operands, self.live), &mut pool),
+        );
+        let history = Retained {
+            pool: pool.read(),
+            key: &stored.retained.0,
+            value: &stored.retained.1,
+            read: &stage.read,
+        };
+        let rows = (&stored.queries, &history, &context.read);
+        // The down projection's first panel lands while the attention's last history is in
+        // flight; the output projection's weights landed in the layer before's last period.
+        let mut panel = down.forward(&mut *device, Begin(Begin(())));
+        let boundary = (down, &mut panel);
+        let rows = (rows.0, rows.1, rows.2, boundary, &mut attended.0);
+        attend.forward(&mut *device, rows);
+        let rows = (deferred, &stored.retained, &context.write);
+        stage.forward(device, (rows, &mut pool));
+        panel
+    }
+
+    fn transition(
+        &self,
+        device: &mut Device,
+        (layer, next, adapters, following): &Self::Pair,
+        span: usize,
+        attended: &Attended<Z>,
+        panel: &DF,
+        stored: &mut Stored<Z>,
+        projecting: &mut OL,
+    ) {
+        let (mut adapters, mut following) = (*adapters, *following);
+        let tile = self.live.tile::<Span>(span);
+        let tokenwise = Tokenwise(layer, next);
+        let output = (tile.with(attended), projecting);
+        let ahead = (panel, self.last(span));
+        let state = (stored, (&mut adapters, &mut following), ahead);
+        tokenwise.forward(device, (output, self.call, state));
+    }
+
+    fn finish(
+        &self,
+        device: &mut Device,
+        (final_layer, adapters): &Self::Single,
+        span: usize,
+        attended: &Attended<Z>,
+        panel: &DF,
+        stored: &Stored<Z>,
+        projecting: &mut OL,
+    ) -> RowTile<Z> {
+        let mut adapters = *adapters;
+        let tile = self.live.tile::<Span>(span);
+        let input = tile.with(&stored.rows);
+        let output = (tile.with(attended), projecting);
+        let tokenwise = Tokenwise(final_layer, &self.model.body.norm);
+        let state = (&mut adapters, panel);
+        tokenwise.forward(device, ((output, input), self.call, state))
+    }
+
+    fn spill(&self, device: &mut Device, span: usize, rows: &RowTile<Z>, head: &mut Rows<Z>) {
+        let tile = self.live.tile::<Span>(span);
+        head.spill(device, rows.value(), tile);
+    }
+}
+
 /// A launch's rows through the catalog base model's leaves in the family's order, at any size and
 /// in any projection form whose leaves run the cut: embedded, the first layer's stores over every
 /// tile, then each layer attended and, tile by tile, its work up to the next layer's store or the
@@ -868,117 +1654,26 @@ where
         };
         let ((embedded, (blocks, slots)), ()) = body;
         let range = blocks.tokens.len() / DEPTH;
-        let language::Normalized {
-            body: Backbone { embedding, body },
-            norm,
-        } = &model.body;
-        let launch = embedding::Launch {
-            ids: call.tokens,
-            count: live,
-            output: &mut *embedded,
+        let spans = live.count::<Span>();
+        let steps = BaseSteps::<Z, P, T, DEPTH, OL, DF> {
+            model,
+            call,
+            live,
+            spans,
+            slots,
+            range,
+            marker: PhantomData,
         };
-        Module::forward(&embedding.0, &mut *device, launch);
-        let (layers, spans) = (&body.layers, live.count::<Span>());
-        // A layer's attention once every tile stored its rows: the rows attended as items written
-        // to its range of the cache before, the deferred rows after.
-        let attend = |device: &mut Device,
-                      layer: &Catalog<P, Z>,
-                      mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
-                      places: &mut Places<Z>| {
-            let PreNorm {
-                self_attn: attention,
-                mlp,
-                ..
-            } = layer;
-            let Attention {
-                cache: stage,
-                attend,
-                ..
-            } = attention;
-            let (_, down) = mlp.parts();
-            let context = &call.context.0;
-            let operands = (&context.write, &context.read);
-            let deferred = stage.forward(
-                &mut *device,
-                ((&places.stored.retained, operands, live), &mut pool),
-            );
-            let history = Retained {
-                pool: pool.read(),
-                key: &places.stored.retained.0,
-                value: &places.stored.retained.1,
-                read: &stage.read,
-            };
-            let rows = (&places.stored.queries, &history, &context.read);
-            // The down projection's first panel lands while the attention's last history is in
-            // flight; the output projection's weights landed in the layer before's last period.
-            let mut panel = down.forward(&mut *device, Begin(Begin(())));
-            let boundary = (down, &mut panel);
-            let rows = (rows.0, rows.1, rows.2, boundary, &mut places.attended.0);
-            attend.forward(&mut *device, rows);
-            let rows = (deferred, &places.stored.retained, &context.write);
-            stage.forward(device, (rows, &mut pool));
-            panel
-        };
-        let slice = |index| qwen3::layer::<Z, P, bf16, Hbm, H, E, DEPTH>(layers, index);
-        let mut places = Places::new();
-        let first = slice(0);
-        let mut adapters = slots[0].1;
-        // Every layer's output projection lands in one place, during the last tile's last period
-        // of the layer before, once that layer's own has been read there.
-        let PreNorm {
-            self_attn: attention,
-            ..
-        } = &first;
-        let mut projecting = attention.output.forward(&mut *device, Begin(()));
-        // Of the launch's tiles, the last lands what each layer's attention reads once all stored.
-        let last = |span: usize| 1 - (spans - 1 - span).min(1);
-        for span in 0..spans {
-            let tile = live.tile::<Span>(span);
-            let tokenwise = Tokenwise(&*embedded, &first);
-            let state = (
-                &mut places.stored,
-                &mut adapters,
-                (&mut projecting, last(span)),
-            );
-            tokenwise.forward(&mut *device, (tile, call, state));
-        }
-        for index in 0..DEPTH - 1 {
-            let (layer, next) = (slice(index), slice(index + 1));
-            let pool = cache::Layer {
-                blocks: &mut **blocks,
-                entry: index * range,
-            };
-            let panel = attend(&mut *device, &layer, pool, &mut places);
-            let (mut adapters, mut following) = (slots[index].1, slots[index + 1].1);
-            // In place, so the loop carries one state: a tile overwrites only its own rows, read
-            // just before, and the attention has read every store.
-            for span in 0..spans {
-                let tile = live.tile::<Span>(span);
-                let tokenwise = Tokenwise(&layer, &next);
-                let output = (tile.with(&places.attended), &mut projecting);
-                let ahead = (&panel, last(span));
-                let state = (&mut places.stored, (&mut adapters, &mut following), ahead);
-                tokenwise.forward(&mut *device, (output, call, state));
-            }
-        }
-        let final_layer = slice(DEPTH - 1);
-        let pool = cache::Layer {
-            blocks: &mut **blocks,
-            entry: (DEPTH - 1) * range,
-        };
-        let panel = attend(&mut *device, &final_layer, pool, &mut places);
-        let mut adapters = slots[DEPTH - 1].1;
-        let mut head: Rows<Z> = HbmTensor::new();
-        for span in 0..spans {
-            let tile = live.tile::<Span>(span);
-            let input = tile.with(&places.stored.rows);
-            let output = (tile.with(&places.attended), &mut projecting);
-            let tokenwise = Tokenwise(&final_layer, norm);
-            let state = (&mut adapters, &panel);
-            let rows = tokenwise.forward(&mut *device, ((output, input), call, state));
-            head.spill(&mut *device, rows.value(), tile);
-        }
-        (head, call.context.1)
+        let mut eval = Eval::new(device);
+        let head = schedule(
+            &mut eval,
+            &steps,
+            Range::<schedule::Layer>::new(DEPTH),
+            Range::<schedule::Row>::new(spans),
+            Eval::wrap(embedded),
+            Eval::wrap(&mut **blocks),
+        );
+        (Eval::unwrap(head), call.context.1)
     }
 }
 
@@ -1094,6 +1789,54 @@ mod tests {
     use super::*;
     use crate::models::decoder::attention::llama;
     use crate::models::decoder::form::{Affine, ChannelScaled};
+    use crate::schedule::Stmt;
+
+    fn count_stmts(stmts: &[Stmt]) -> (usize, usize, usize) {
+        stmts
+            .iter()
+            .fold((0, 0, 0), |(ops, layers, rows), stmt| match stmt {
+                Stmt::Op { .. } => (ops + 1, layers, rows),
+                Stmt::Fold { axis, body, .. } => {
+                    let (bo, bl, br) = count_stmts(body);
+                    (
+                        ops + bo,
+                        layers + bl + usize::from(axis == "Layer"),
+                        rows + br + usize::from(axis == "Row"),
+                    )
+                }
+                Stmt::Branch {
+                    then_body,
+                    else_body,
+                    ..
+                }
+                | Stmt::BranchIdx {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let (to, tl, tr) = count_stmts(then_body);
+                    let (eo, el, er) = count_stmts(else_body);
+                    (ops + to + eo, layers + tl + el, rows + tr + er)
+                }
+                Stmt::Empty { .. } => (ops, layers, rows),
+            })
+    }
+
+    fn verify_ir(ir: &ScheduleIr, family: &str) {
+        assert_eq!(ir.schema_version, 1);
+        assert_eq!(ir.family, family);
+        assert_eq!(ir.chips, 1);
+        assert!(!ir.inputs.is_empty());
+        assert!(!ir.outputs.is_empty());
+        assert!(!ir.values.is_empty());
+        let (ops, layers, rows) = count_stmts(&ir.body);
+        assert!(ops >= 7);
+        assert_eq!(layers, 1);
+        assert_eq!(rows, 3);
+        let json = serde_json::to_string(ir).expect("serialize ScheduleIr");
+        let parsed: ScheduleIr = serde_json::from_str(&json).expect("deserialize ScheduleIr");
+        assert_eq!(&parsed, ir);
+    }
 
     /// Each catalog root, of every size and projection form a registry row serves, runs by the
     /// decoder family's one loop on its launch's input and the state ending in the place its head
@@ -1127,7 +1870,65 @@ mod tests {
         runs::<fp8::ForCausalLM, Q<"8B">, launch::Tokens<Q<"8B">>>();
         type Llama = llama::Size<"8B">;
         runs::<launch::Model<Llama, Affine>, Llama, launch::Tokens<Llama>>();
+        runs::<llama::fp8::ForCausalLM, llama::fp8::Size, launch::Tokens<llama::fp8::Size>>();
+        runs::<
+            llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
+            llama::nvfp4::Size,
+            launch::Tokens<llama::nvfp4::Size>,
+        >();
+        runs::<
+            llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
+            llama::nvfp4::Size,
+            launch::Tokens<llama::nvfp4::Size>,
+        >();
         type Mistral = llama::Size<"Mistral-7B">;
         runs::<launch::Model<Mistral, Affine>, Mistral, launch::Tokens<Mistral>>();
+    }
+
+    /// Quoting the shared decoder schedule produces valid roundtripping v1 `ScheduleIr` for every
+    /// Qwen3, Llama, and Mistral catalog size and projection form.
+    #[test]
+    fn quotes_decoder_schedule() {
+        type Q<const N: &'static str> = qwen3::Size<N>;
+        verify_ir(
+            &Decoder::<launch::Base<Q<"0.6B">, Affine>>::quote("qwen3::0.6B::bf16"),
+            "qwen3::0.6B::bf16",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"1.7B">, Affine>>::quote("qwen3::1.7B::bf16"),
+            "qwen3::1.7B::bf16",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"4B">, Affine>>::quote("qwen3::4B::bf16"),
+            "qwen3::4B::bf16",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"8B">, Affine>>::quote("qwen3::8B::bf16"),
+            "qwen3::8B::bf16",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"0.6B">, ChannelScaled>>::quote("qwen3::0.6B::fp8"),
+            "qwen3::0.6B::fp8",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"1.7B">, ChannelScaled>>::quote("qwen3::1.7B::fp8"),
+            "qwen3::1.7B::fp8",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"4B">, ChannelScaled>>::quote("qwen3::4B::fp8"),
+            "qwen3::4B::fp8",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<Q<"8B">, BlockScaled>>::quote("qwen3::8B::fp8"),
+            "qwen3::8B::fp8",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<llama::Size<"8B">, Affine>>::quote("llama::8B::bf16"),
+            "llama::8B::bf16",
+        );
+        verify_ir(
+            &Decoder::<launch::Base<llama::Size<"Mistral-7B">, Affine>>::quote("mistral::7B::bf16"),
+            "mistral::7B::bf16",
+        );
     }
 }

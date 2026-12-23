@@ -2,6 +2,10 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
+// Execution methods and structural reflection.
+pub mod describe;
+pub mod method;
+
 // Elementwise functions.
 pub mod pointwise;
 pub(crate) mod vector;
@@ -21,6 +25,7 @@ pub mod collective;
 /// Rows selected or stored by index, and words copied between device buffers.
 pub mod index;
 pub mod reduction;
+pub mod transfer;
 
 // Image and embedding functions.
 pub mod convolution;

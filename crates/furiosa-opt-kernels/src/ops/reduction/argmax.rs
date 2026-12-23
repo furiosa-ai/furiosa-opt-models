@@ -211,6 +211,7 @@ type Index<Hidden, V> = m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> }
 type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
 type Half<Rows> = m![{ Layout<Rows>::Lanes } # 8 % 4];
 type Times<Rows> = m![{ Groups<Rows> }, { Layout<Rows>::Lanes } # 8 / 4];
+
 #[derive(Clone, Debug)]
 struct BatchSize<Rows>(PhantomData<Rows>);
 

@@ -515,6 +515,8 @@ version = "0.1.0"
 dependencies = [
  "furiosa-opt-std",
  "half",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

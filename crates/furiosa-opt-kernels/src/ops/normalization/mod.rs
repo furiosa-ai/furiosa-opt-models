@@ -2,11 +2,15 @@
 //! types, beside one file per norm.
 
 pub use adaptive::{AdaptiveRms, FinalNorm, Shift};
+pub use centered::CenteredRmsNorm;
 pub use gain::{Centered, Epsilon};
 pub use group_norm::GroupNorm;
 pub use layer_norm::LayerNorm;
+pub use moments::{InvNorm, SquareSum};
 pub use normalize::Normalize;
-pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
+pub use rms_norm::{
+    EPSILON, InDm, IntraGain, Learned, Rms, RmsNorm, Scaled, SliceReduce, UnitRmsNorm,
+};
 pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
 
@@ -15,9 +19,11 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) mod adaptive;
+mod centered;
 mod gain;
 mod group_norm;
 mod layer_norm;
+pub mod moments;
 mod normalize;
 pub mod panels;
 mod rms_norm;

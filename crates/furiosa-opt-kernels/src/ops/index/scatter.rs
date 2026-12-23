@@ -2,14 +2,18 @@
 
 use crate::Module;
 use crate::ops::attention;
-use crate::ops::index::gather::RowStorage;
+use crate::ops::describe::{Describe, MethodSpec, OpDesc, Param};
+use crate::ops::index::gather::{PosDomain, RowStorage, check_dm, check_indexed};
 use crate::ops::index::table::{self, Access, Length, Offsets};
+use crate::ops::method::{Target, Tdma};
 use crate::ops::normalization::Chunk;
 use crate::ops::normalization::{RowMajor, Spread};
 use crate::ops::reduction::Selected;
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
+use crate::tensor::describe::TensorDesc;
+use crate::tensor::map::SizeOf;
 use crate::tensor::{
     axis::{self, Lanes, Single, Tile},
     live::{BlockPrefix, Live},
@@ -19,6 +23,8 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::{ConstParamTy, PhantomData};
+
+const KV_SCATTER_DM_LIMIT: usize = 32 * 1024;
 
 type HiddenRows<Chips, Width, Rows> = HbmTensor<bf16, Chips, RowMajor<Width, Rows>>;
 
@@ -335,7 +341,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
 }
 
 /// Write key and value rows to distinct physical byte offsets, bounded by the supplied count.
-#[derive(Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Scatter;
 
 /// The offsets and count are owned or borrowed, so a count every layer shares stays one operand.
@@ -956,6 +962,520 @@ where
         let rows: &HbmTensor<f32, Chips, m![{ L<N> }, W]> = self.rows.borrow();
         rows.view().to_hbm_view(&mut device.tdma, target);
         stream
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, L>
+    Module<(
+        HbmTensor<D, X, Pair<N, Payload>>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b HbmTensor<i32, IdxX, L>,
+    )> for Scatter
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    L: M,
+{
+    type Output = HbmTensor<D, X, Pair<N, Payload>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, updates, offsets): (
+            HbmTensor<D, X, Pair<N, Payload>>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b HbmTensor<i32, IdxX, L>,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, IdxX, L, true>() };
+        check_dm::<C, S>();
+        dst.view_mut()
+            .scatter::<N, Payload>()
+            .by_byte_offsets::<L>(offsets.view())
+            .from_dm_view(&mut device.tdma, updates.view());
+        dst
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, Outer, L>
+    Module<(
+        HbmTensor<D, X, Pair<N, Payload>>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
+        usize,
+    )> for Scatter
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    Outer: M + 'static,
+    L: M,
+{
+    type Output = HbmTensor<D, X, Pair<N, Payload>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, updates, offsets, index): (
+            HbmTensor<D, X, Pair<N, Payload>>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
+            usize,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Outer::SIZE > 0,
+                "Scatter offset bank outer axis must be non-empty"
+            );
+            check_indexed::<D, X, N, Payload, IdxX, L, true>();
+        }
+        check_dm::<C, S>();
+        let row = index % Outer::SIZE;
+        let offsets_row = offsets
+            .view()
+            .tile::<Outer, 1, m![1 # ({ Symbol<SizeOf<Outer>> }), { L }]>(row);
+        dst.view_mut()
+            .scatter::<N, Payload>()
+            .by_byte_offsets(offsets_row)
+            .from_dm_view(&mut device.tdma, updates.view());
+        dst
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, IdxC, IdxPe, IdxE>
+    Module<(
+        HbmTensor<D, X, Pair<N, Payload>>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
+    )> for Scatter
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    IdxPe: PosDomain<IdxE>,
+    IdxC: PosDomain<IdxPe::Domain>,
+    IdxE: M,
+{
+    type Output = HbmTensor<D, X, Pair<N, Payload>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, updates, positions): (
+            HbmTensor<D, X, Pair<N, Payload>>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, IdxX, IdxC::Domain, true>() };
+        check_dm::<C, S>();
+        dst.view_mut()
+            .scatter::<N, Payload>()
+            .by_positions::<IdxC::Domain>(positions)
+            .from_dm_view(&mut device.tdma, updates.view());
+        dst
+    }
+}
+
+impl<'d, 'a, 'b, D, X, N, Payload, DstE, C, S, E, IdxX, L>
+    Module<(
+        &'d mut HbmTensor<D, X, DstE>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b HbmTensor<i32, IdxX, L>,
+    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    DstE: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    L: M,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (dst, updates, offsets): (
+            &'d mut HbmTensor<D, X, DstE>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b HbmTensor<i32, IdxX, L>,
+        ),
+    ) {
+        const {
+            assert!(
+                DstE::SIZE == Pair::<N, Payload>::SIZE,
+                "in-place Scatter destination element count must match table shape"
+            );
+            check_indexed::<D, X, N, Payload, IdxX, L, true>();
+        }
+        check_dm::<C, S>();
+        // SAFETY: `DstE::SIZE == Pair::<N, Payload>::SIZE` is enforced above.
+        unsafe { dst.view_mut().reshape::<X, Pair<N, Payload>>() }
+            .scatter::<N, Payload>()
+            .by_byte_offsets::<L>(offsets.view())
+            .from_dm_view(&mut device.tdma, updates.view());
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, L>
+    Module<(
+        HbmTensor<D, X, Pair<N, Payload>>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b HbmTensor<i32, IdxX, L>,
+    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    L: M,
+{
+    type Output = HbmTensor<D, X, Pair<N, Payload>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            HbmTensor<D, X, Pair<N, Payload>>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b HbmTensor<i32, IdxX, L>,
+        ),
+    ) -> Self::Output {
+        self.op.forward(device, args)
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, Outer, L>
+    Module<(
+        HbmTensor<D, X, Pair<N, Payload>>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
+        usize,
+    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    Outer: M + 'static,
+    L: M,
+{
+    type Output = HbmTensor<D, X, Pair<N, Payload>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            HbmTensor<D, X, Pair<N, Payload>>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b HbmTensor<i32, IdxX, Pair<Outer, L>>,
+            usize,
+        ),
+    ) -> Self::Output {
+        self.op.forward(device, args)
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, C, S, E, IdxX, IdxC, IdxPe, IdxE>
+    Module<(
+        HbmTensor<D, X, Pair<N, Payload>>,
+        &'a DmTensor<D, X, C, S, E>,
+        &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
+    )> for Target<Scatter, HbmTensor<D, X, Pair<N, Payload>>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    C: M,
+    S: M,
+    E: M,
+    IdxX: M,
+    IdxPe: PosDomain<IdxE>,
+    IdxC: PosDomain<IdxPe::Domain>,
+    IdxE: M,
+{
+    type Output = HbmTensor<D, X, Pair<N, Payload>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            HbmTensor<D, X, Pair<N, Payload>>,
+            &'a DmTensor<D, X, C, S, E>,
+            &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
+        ),
+    ) -> Self::Output {
+        self.op.forward(device, args)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct KvPerSlice<Rows, Heads>(PhantomData<(Rows, Heads)>);
+
+impl<Rows: AxisName, Heads: AxisName> AxisName for KvPerSlice<Rows, Heads> {
+    const NAME: Ident = Ident::new("KvPerSlice");
+    const SIZE: usize = Rows::SIZE.div_ceil(256 / Heads::SIZE);
+}
+
+type KvRows<Chips, R, Heads, Head> = HbmTensor<bf16, Chips, m![R, Heads, Head]>;
+type KvToken<Chips, T, Heads, Head> = DmTensor<
+    bf16,
+    Chips,
+    m![1 # 2],
+    m![Heads, T / ({ Symbol<KvPerSlice<T, Heads>> }) # (256 / Heads)],
+    m![T % ({ Symbol<KvPerSlice<T, Heads>> }), KeyValue, Head],
+>;
+
+struct KvScatter;
+
+impl KvScatter {
+    const fn fits(rows: usize, heads: usize, head: usize) -> bool {
+        rows.div_ceil(256 / heads) * 4 * head <= KV_SCATTER_DM_LIMIT
+    }
+
+    fn chunk<
+        R: AxisName,
+        T: AxisName,
+        const N: usize,
+        Heads: AxisName,
+        Head: AxisName,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, bf16, Chips>,
+        slots: &HbmTensor<i32, Chips, m![R]>,
+        keys: &KvRows<Chips, R, Heads, Head>,
+        values: &KvRows<Chips, R, Heads, Head>,
+        row: usize,
+    ) {
+        type RowsPerSlice<T, Heads> = Symbol<KvPerSlice<T, Heads>>;
+        const { assert!(T::SIZE == N) };
+        let mut token: KvToken<Chips, T, Heads, Head> = DmTensor::new();
+        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+        unsafe {
+            keys.view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                .reshape::<Chips, m![T # R, Heads, Head]>()
+        }
+        .to_dm_view(
+            &mut device.tdma,
+            token.view_mut().tile::<
+                m![KeyValue],
+                1,
+                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
+            >(0),
+        );
+        // SAFETY: the row relabel keeps the envelope padding and every live row coordinate.
+        unsafe {
+            values
+                .view()
+                .tile::<m![R], N, m![R = { N } # R, Heads, Head]>(row)
+                .reshape::<Chips, m![T # R, Heads, Head]>()
+        }
+        .to_dm_view(
+            &mut device.tdma,
+            token.view_mut().tile::<
+                m![KeyValue],
+                1,
+                m![T % ({ RowsPerSlice<T, Heads> }), KeyValue = 1 #{!} 2, Head],
+            >(1),
+        );
+        // SAFETY: the immutable window contains the chunk's slots in row order.
+        let destination: HbmTensor<i32, Chips, m![T]> = unsafe {
+            slots
+                .view()
+                .tile::<m![R], N, m![R = { N } # R]>(row)
+                .reshape::<Chips, m![T # R]>()
+                .alias()
+        };
+        layer
+            .tokens
+            .scatter::<m![Block], m![KeyValue, Heads, Head]>()
+            .by_byte_offsets::<m![T]>(destination.view())
+            .from_dm_view(&mut device.tdma, token.view());
+    }
+
+    fn level<
+        R: AxisName,
+        T: AxisName,
+        const N: usize,
+        const PREV_N: usize,
+        Heads: AxisName,
+        Head: AxisName,
+        Chips: M + 'static,
+    >(
+        device: &mut Device,
+        layer: &mut Blocks<Heads, Head, bf16, Chips>,
+        slots: &HbmTensor<i32, Chips, m![R]>,
+        keys: &KvRows<Chips, R, Heads, Head>,
+        values: &KvRows<Chips, R, Heads, Head>,
+        base: usize,
+        live: usize,
+    ) -> usize {
+        if const { R::SIZE >= N && Self::fits(N, Heads::SIZE, Head::SIZE) } {
+            let max_tiles = const {
+                if PREV_N > 0 && R::SIZE >= PREV_N && Self::fits(PREV_N, Heads::SIZE, Head::SIZE) {
+                    PREV_N / N - 1
+                } else {
+                    R::SIZE / N
+                }
+            };
+            for tile in 0..max_tiles {
+                if base + (tile + 1) * N <= live {
+                    Self::chunk::<R, T, N, Heads, Head, Chips>(
+                        device,
+                        layer,
+                        slots,
+                        keys,
+                        values,
+                        base + tile * N,
+                    );
+                }
+            }
+            base + ((live - base) / N) * N
+        } else {
+            base
+        }
+    }
+}
+
+impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
+    Module<(
+        &mut Blocks<Heads, Head, bf16, Chips>,
+        &HbmTensor<i32, Chips, m![R]>,
+        usize,
+        (
+            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+        ),
+    )> for Scatter
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (layer, slots, count, (keys, values)): (
+            &mut Blocks<Heads, Head, bf16, Chips>,
+            &HbmTensor<i32, Chips, m![R]>,
+            usize,
+            (
+                &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+                &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            ),
+        ),
+    ) {
+        const {
+            assert!(
+                Heads::SIZE > 0 && 256_usize.is_multiple_of(Heads::SIZE),
+                "Blocks KV Scatter requires Heads to divide 256"
+            );
+            assert!(
+                R::SIZE > 0 && Head::SIZE > 0,
+                "Blocks KV Scatter requires positive R and Head"
+            );
+        }
+        let live = if count > R::SIZE { R::SIZE } else { count };
+        let base = KvScatter::level::<R, axis::Rows<256>, 256, 0, Heads, Head, Chips>(
+            device, layer, slots, keys, values, 0, live,
+        );
+        let base = KvScatter::level::<R, axis::Rows<64>, 64, 256, Heads, Head, Chips>(
+            device, layer, slots, keys, values, base, live,
+        );
+        let base = KvScatter::level::<R, axis::Rows<16>, 16, 64, Heads, Head, Chips>(
+            device, layer, slots, keys, values, base, live,
+        );
+        let base = KvScatter::level::<R, axis::Rows<4>, 4, 16, Heads, Head, Chips>(
+            device, layer, slots, keys, values, base, live,
+        );
+        let _ = KvScatter::level::<R, Single, 1, 4, Heads, Head, Chips>(
+            device, layer, slots, keys, values, base, live,
+        );
+    }
+}
+
+impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
+    Module<(
+        &mut Blocks<Heads, Head, bf16, Chips>,
+        &HbmTensor<i32, Chips, m![R]>,
+        &HbmTensor<i32, Chips, m![1]>,
+        (
+            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+        ),
+    )> for Scatter
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (layer, slots, prefix, (keys, values)): (
+            &mut Blocks<Heads, Head, bf16, Chips>,
+            &HbmTensor<i32, Chips, m![R]>,
+            &HbmTensor<i32, Chips, m![1]>,
+            (
+                &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+                &HbmTensor<bf16, Chips, m![R, Heads, Head]>,
+            ),
+        ),
+    ) {
+        let raw = prefix.view().to_spm(&mut device.tdma);
+        let count = if raw > 0 { raw as usize } else { 0 };
+        self.forward(device, (layer, slots, count, (keys, values)));
+    }
+}
+
+impl<A> Describe<A> for Scatter {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Scatter",
+            params: Vec::new(),
+            method: MethodSpec::Tdma,
+        }
+    }
+}
+
+impl<Dst: TensorDesc, A> Describe<A> for Target<Scatter, Dst, Tdma> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Scatter",
+            params: vec![Param::Tensor {
+                tensor: Dst::describe(),
+            }],
+            method: MethodSpec::Tdma,
+        }
     }
 }
 
