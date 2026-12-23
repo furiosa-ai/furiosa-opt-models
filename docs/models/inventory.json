@@ -107,13 +107,10 @@
       "measured_as": "Qwen/Qwen3-8B"
     },
     {
-      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4", "architecture": "LlamaForCausalLM", "task": "text",
-      "doc": "llama3.1-8b-nvfp4", "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
-      "forward": "llama31_8b_nvfp4_forward",
-      "chat": true,
-      "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
-      "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
-      "download": ["*.json", "*.safetensors"]
+      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
+      "architecture": "Qwen3ForSequenceClassification", "task": "classification",
+      "doc": "qwen3-reranker", "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7",
+      "measured_as": "Qwen/Qwen3-0.6B"
     },
     {
       "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
@@ -146,12 +143,18 @@
       "revision": "f9f650fbab180c26498817718f0db5cae8f25136"
     },
     {
-      "id": "unsloth/gemma-4-12b-it-NVFP4",
-      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
+      "id": "MiniMaxAI/MiniMax-H3",
+      "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
+      "download": ["FL2VA/*.json"]
     },
     {
-      "id": "tomaarsen/Qwen3-Reranker-0.6B-seq-cls",
-      "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7"
+      "id": "nvidia/Llama-3.1-8B-Instruct-NVFP4",
+      "revision": "bdb54e24298451af785c0ac63c1b485e9b7400a2",
+      "download": ["*.json", "*.safetensors"]
+    },
+    {
+      "id": "unsloth/gemma-4-12b-it-NVFP4",
+      "revision": "b1f649734b34aa5575b03d186abd1b9be3d0d5c4"
     },
     {
       "id": "Qwen/Qwen3-Reranker-0.6B",

@@ -25,14 +25,16 @@ __all__ = [
 @typing.final
 class Adapter:
     r"""
-    A PEFT LoRA checkpoint loaded onto a decoder's device as its adapter tree: each adapted
+    A PEFT LoRA checkpoint loaded onto a `Device` as a decoder's adapter tree: each adapted
     module's `lora_A` and `lora_B`, the scale folded in. Nothing changes it, so a call reads it in
     place; a framework makes it active by putting it in a slot of the list a call takes.
     """
-    def __new__(cls, spec: AdapterSpec, checkpoint: engine.Checkpoint) -> Adapter:
+    def __new__(
+        cls, spec: AdapterSpec, device: engine.Device, checkpoint: engine.Checkpoint
+    ) -> Adapter:
         r"""
         Load `checkpoint`, a PEFT LoRA checkpoint opened with its `adapter_config.json` as its
-        config, as an adapter of the decoder `spec` describes.
+        config, onto `device` as an adapter of the decoder `spec` describes.
 
         Raises:
             ValueError: A factor is missing, malformed or of another shape, or the checkpoint
@@ -45,9 +47,9 @@ class Adapter:
 @typing.final
 class AdapterSpec:
     r"""
-    The LoRA adapters a loaded decoder's calls run their requests with: `RANK`, the rank every
-    update holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, checkpoint)` loads
-    one onto the decoder's device.
+    The LoRA adapters a decoder's calls run their requests with: `RANK`, the rank every update
+    holds, and `SLOTS`, the adapters one call runs with. `Adapter(spec, device, checkpoint)` loads
+    one onto `device`.
     """
 
     RANK: builtins.int = 32
@@ -62,8 +64,8 @@ class AdapterSpec:
 @typing.final
 class Cache:
     r"""
-    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on the device of the
-    decoder it describes. The framework assigns the blocks to sequences.
+    The storage of a `CacheSpec`: `blocks` blocks of every layer it lists, on a `Device`. The
+    framework assigns the blocks to sequences.
     """
     @property
     def blocks(self) -> builtins.int:
@@ -81,9 +83,9 @@ class Cache:
         r"""
         The spec the cache was allocated for.
         """
-    def __new__(cls, spec: CacheSpec, blocks: builtins.int) -> Cache:
+    def __new__(cls, spec: CacheSpec, device: engine.Device, blocks: builtins.int) -> Cache:
         r"""
-        Allocate `blocks` blocks of every layer `spec` lists.
+        Allocate `blocks` blocks of every layer `spec` lists on `device`.
 
         Raises:
             ValueError: `blocks` is zero or more than a layer's I32 byte offsets reach.
@@ -93,8 +95,8 @@ class Cache:
 @typing.final
 class CacheSpec:
     r"""
-    The cache a loaded decoder's calls read: block formats, and the groups of layers that use
-    them. `Cache(spec, blocks)` allocates its storage on the decoder's device.
+    The cache a decoder's calls read: block formats, and the groups of layers that use them.
+    `Cache(spec, device, blocks)` allocates its storage on `device`.
     """
     @property
     def pools(self) -> builtins.list[Pool]:

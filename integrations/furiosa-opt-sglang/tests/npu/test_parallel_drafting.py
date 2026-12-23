@@ -54,13 +54,13 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
     device = engine.Device(engine.Placement.visible([0], PES))
+    target_location = Location(target_directory, None)
     target = Decoder.load(
-        Location(target_directory, None),
-        engine.LoadOptions(),
+        engine.Decoder(target_location.mapped()),
+        target_location,
         device,
         target_config.vocab_size,
     )
-    assert target.model is not None
     serving = SimpleNamespace(
         tokenizer_mode="auto",
         tokenizer_path=target_directory,
@@ -122,10 +122,12 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     def run_target_call() -> None:
         """Run a real target call while the disjoint draft worker has a submitted proposal."""
-        assert target.model is not None
-        cache = engine.decoder.Cache(target.cache_spec, 1)
+        assert target.weights is not None
+        cache = engine.decoder.Cache(target.model.cache, device, 1)
         tokens = engine.HostTensor([13], dtype="int32").to_hbm(device)
-        output = target.model.forward([engine.decoder.Request([[0]], 0, tokens)], cache)
+        output = target.model.forward(
+            target.weights, cache, [engine.decoder.Request([[0]], 0, tokens)]
+        )
         assert output.to_host().numpy().shape == (1,)
 
     def check(requests: tuple[Decoding, ...], proposals: tuple[tuple[int, ...], ...]) -> None:

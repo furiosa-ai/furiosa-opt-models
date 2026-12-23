@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 
     from sglang.srt.server_args import ServerArgs
 
+    from furiosa_opt_sglang.load import Options
     from furiosa_opt_sglang.platform import Standalone
     from furiosa_opt_sglang.speculative import Decoding
 
@@ -118,8 +119,6 @@ class Draft:
         except ValueError as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
         checkpoint = Location(directory, None)
-        if target.model is None:
-            raise RuntimeError(RELEASED)
         try:
             mapped = checkpoint.mapped()
         except (NotImplementedError, ValueError) as error:
@@ -131,16 +130,19 @@ class Draft:
             if options.speculative_draft_kv_cache_dtype is not None
             else cast(CacheDtype, model.kv_cache_dtype)
         )
-        loads = engine.LoadOptions().chips(target.model.chips)
+        loads: Options = {"chips": target.model.chips}
         if (engine_cache_dtype := CACHE_DTYPES[cache_dtype]) is not None:
-            loads = loads.kv_cache(engine_cache_dtype)
+            loads["kv_cache"] = engine_cache_dtype
         # As the target's load is under deterministic inference.
         if cast("bool", get_exec().deterministic.enable_deterministic_inference):
-            loads = loads.batch_invariant()
+            loads["batch_invariant"] = True
+        # The stateless decoder is selected from the config alone, so a draft model whose cache
+        # cannot follow the target's is refused before a device opens or a weight is read.
         try:
-            loads.parse(mapped)
+            draft_model = engine.Decoder(mapped, **loads)
+            validate_draft_decoder(target.model, draft_model, context)
         except (NotImplementedError, ValueError) as error:
-            raise Refused("speculative_draft_model_path", str(error)) from error
+            raise Refused("speculative_draft_model_path", str(error)) from None
         requested = options.draft_placement
         placement = None if requested is None else requested.engine()
         try:
@@ -152,23 +154,8 @@ class Draft:
         except ValueError as error:
             raise Refused(DRAFT_PLACEMENT_ENV, str(error)) from None
         try:
-            draft = Decoder.load(
-                checkpoint,
-                loads,
-                device,
-                config.vocab_size,
-            )
-        except NotImplementedError as error:
-            raise Refused("speculative_draft_model_path", str(error)) from None
-        draft_model = draft.model
-        if draft_model is None:
-            raise Refused(
-                "speculative_draft_model_path",
-                "speculative_draft_model_path requires a causal draft model",
-            )
-        try:
-            validate_draft_decoder(target.model, draft_model, context)
-        except ValueError as error:
+            draft = Decoder.load(draft_model, checkpoint, device, config.vocab_size)
+        except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
         self._decoder: Decoder = draft
         self._target_device: engine.Device = target.device
@@ -195,7 +182,7 @@ class Draft:
             self._session.close()
             self._session = None
         self._session = DraftSession(
-            self._decoder.cache_spec,
+            self._decoder.model.cache,
             self._decoder.device,
             blocks,
             self._decoder.vocabulary,
@@ -204,25 +191,25 @@ class Draft:
 
     def propose(self, requests: tuple[Decoding, ...]) -> tuple[tuple[int, ...], ...]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
-        model, session = self._decoder.model, self._session
-        if model is None:
+        draft, session = self._decoder, self._session
+        if draft.weights is None:
             raise RuntimeError(RELEASED)
         if session is None:
             raise RuntimeError("the target's token pool must be sized before drafting")
         session.retain({request.rid for request in requests})
-        return session.propose(model, self._requests(requests))
+        return session.propose(draft.model, draft.weights, self._requests(requests))
 
     def prefetch(self, requests: Sequence[DraftRequest[str]]) -> None:
         """Submit requests completed by one target call as a single draft batch."""
-        model, session = self._decoder.model, self._session
-        if model is None:
+        draft, session = self._decoder, self._session
+        if draft.weights is None:
             raise RuntimeError(RELEASED)
         if session is None:
             raise RuntimeError("the target's token pool must be sized before drafting")
         requests = tuple(request for request in requests if request.drafts)
         if not requests:
             return
-        _ = session.propose_async(model, requests)
+        _ = session.propose_async(draft.model, draft.weights, requests)
 
     def synchronize(self) -> None:
         """Drain draft writes before SGLang can release or reuse request blocks."""

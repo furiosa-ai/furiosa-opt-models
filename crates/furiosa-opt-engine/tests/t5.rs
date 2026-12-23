@@ -7,7 +7,7 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_engine::{Config, LoadError, LoadOptions};
+use furiosa_opt_engine::{Decoder, LoadError, decoder};
 use furiosa_opt_models::models::Family;
 use furiosa_opt_models::models::encoder_decoder::{mt5, t5};
 use serde_json::{Value, json};
@@ -62,13 +62,14 @@ const MT5_LARGE: Published = Published::new(
 // # The published checkpoints
 
 /// Assert that `parsed` is the model list's refusal of `architecture`, a name no type serves yet.
-fn assert_refused(parsed: Result<Config, LoadError>, architecture: &str) {
+fn assert_refused(parsed: Result<Decoder, LoadError>, architecture: &str) {
     match parsed {
         Err(LoadError::Unsupported { name, reason }) => {
             assert_eq!(name, architecture);
             assert_eq!(reason, "no model type is implemented");
         }
-        other => panic!("{other:?}"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("expected unsupported architecture"),
     }
 }
 
@@ -77,7 +78,7 @@ fn assert_refused(parsed: Result<Config, LoadError>, architecture: &str) {
 #[test]
 fn t5_is_refused_until_its_root_exists() {
     for published in [T5_SMALL, T5_V1_1_SMALL] {
-        let parsed = LoadOptions::new().parse(&published.checkpoint());
+        let parsed = Decoder::new(&published.checkpoint(), decoder::Options::new());
         assert_refused(parsed, "T5ForConditionalGeneration");
     }
 }
@@ -86,7 +87,7 @@ fn t5_is_refused_until_its_root_exists() {
 /// name yet.
 #[test]
 fn mt5_is_refused_until_its_root_exists() {
-    let parsed = LoadOptions::new().parse(&MT5_SMALL.checkpoint());
+    let parsed = Decoder::new(&MT5_SMALL.checkpoint(), decoder::Options::new());
     assert_refused(parsed, "MT5ForConditionalGeneration");
 }
 
@@ -94,8 +95,8 @@ fn mt5_is_refused_until_its_root_exists() {
 /// name yet.
 #[test]
 fn t5_encoder_is_refused_until_its_root_exists() {
-    let options = LoadOptions::new().architecture("T5EncoderModel");
-    let parsed = options.and_then(|options| options.parse(&T5_V1_1_SMALL.checkpoint()));
+    let options = decoder::Options::new().architecture("T5EncoderModel");
+    let parsed = options.and_then(|options| Decoder::new(&T5_V1_1_SMALL.checkpoint(), options));
     assert_refused(parsed, "T5EncoderModel");
 }
 

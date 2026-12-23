@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class Scored:
-    """Rows' vocabulary scores, or their hidden states when a pooler reads them."""
+    """Vocabulary or sequence-classifier score rows; hidden rows when vLLM's pooler reads them."""
 
     scores: torch.Tensor
 

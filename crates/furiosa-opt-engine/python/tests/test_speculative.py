@@ -65,6 +65,7 @@ class Cache:
     """Allocation metadata only; the host stand-in stores no cache pages."""
 
     spec: object
+    device: object
     blocks: int
 
 
@@ -81,7 +82,8 @@ class Model:
     cache: SimpleNamespace = field(default_factory=lambda: cache_layout((16,)))
     calls: list[list[Request]] = field(default_factory=list)
 
-    def forward(self, requests: Sequence[Request], cache: Cache) -> Tensor:
+    def forward(self, weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
+        assert weights is WEIGHTS, "a call runs with the weights the session was given"
         assert sum(len(request.tokens.values) for request in requests) <= self.rows
         prompts = sum(len(request.tokens.values) > 1 for request in requests)
         assert self.prompt_slots is None or prompts <= self.prompt_slots, prompts
@@ -113,6 +115,9 @@ class Model:
 
 
 BLOCKS = 32
+
+# The weights a session's calls borrow; the recorder checks each call receives them.
+WEIGHTS = cast("engine.Weights", cast(object, SimpleNamespace()))
 
 
 def decoder_of(model: Model) -> engine.Decoder:
@@ -154,7 +159,7 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
 
 
 def decoder_view(
-    model: Model, forward: Callable[[Sequence[Request], Cache], Tensor]
+    model: Model, forward: Callable[[object, Cache, Sequence[Request]], Tensor]
 ) -> engine.Decoder:
     """Expose a host decoder with a replaceable forward callable."""
     return cast(
@@ -266,10 +271,10 @@ def test_session_rebuilds_prefix_after_block_table_change(model: Model) -> None:
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
     changed = DraftRequest("sequence", (1, 2, 3, 0), 3, ((8, 9),), 1)
 
-    _ = session.propose(decoder_of(model), (first,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
     model.calls.clear()
     session.retire("sequence")
-    _ = session.propose(decoder_of(model), (changed,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (changed,))
 
     request = model.calls[0][0]
     assert request.cached == 0
@@ -289,9 +294,9 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
     first = DraftRequest("sequence", (1, 2), 1, ((3,),), 1)
     appended = DraftRequest("sequence", (1, 2, 0), 2, ((3, 4),), 1)
 
-    _ = session.propose(decoder_of(model), (first,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
     model.calls.clear()
-    _ = session.propose(decoder_of(model), (appended,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (appended,))
 
     assert model.calls[0][0].cached == 2
     assert tuple(tuple(group) for group in model.calls[0][0].rows) == ((3, 4),)
@@ -309,13 +314,13 @@ def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bo
     first = DraftRequest("reused", (1, 2, 3), 2, ((7, 8),), 1)
     replacement = DraftRequest("reused", (3, 2, 1, 0), 3, ((7, 8),), 1)
 
-    _ = session.propose(decoder_of(model), (first,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
     if reset:
         session.reset()
     else:
         session.retire("reused")
     model.calls.clear()
-    _ = session.propose(decoder_of(model), (replacement,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (replacement,))
 
     assert model.calls[0][0].cached == 0
     assert tuple(tuple(group) for group in model.calls[0][0].rows) == ((7, 8),)
@@ -332,19 +337,19 @@ def test_session_prefills_cold_cache_and_reuses_known_prefix(model: Model) -> No
     )
     first = DraftRequest("sequence", (1, 2, 3), 2, ((3, 4),), 2)
 
-    _ = session.propose(decoder_of(model), (first,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
 
     assert model.calls[0][0].cached == 0
     model.calls.clear()
 
     next_step = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2)
-    _ = session.propose(decoder_of(model), (next_step,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (next_step,))
 
     assert model.calls[0][0].cached == 3
     model.calls.clear()
 
     limited = DraftRequest("sequence", (1, 2, 3, 0), 0, ((3, 4),), 2)
-    _ = session.propose(decoder_of(model), (limited,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (limited,))
 
     assert model.calls[0][0].cached == 0
 
@@ -360,7 +365,7 @@ def test_session_rebuilds_after_failed_proposal(
         4,
     )
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
-    _ = session.propose(decoder_of(model), (first,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
     model.calls.clear()
 
     def fail_after_cache_write(*_args: object) -> None:
@@ -370,11 +375,11 @@ def test_session_rebuilds_after_failed_proposal(
         patch.setattr(session, "_draft_sequential", fail_after_cache_write)
         interrupted = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2)
         with pytest.raises(RuntimeError, match="draft forward failed"):
-            _ = session.propose(decoder_of(model), (interrupted,))
+            _ = session.propose(decoder_of(model), WEIGHTS, (interrupted,))
 
     model.calls.clear()
     retry = DraftRequest("sequence", (1, 2, 3, 0, 1), 4, ((3, 4),), 1)
-    _ = session.propose(decoder_of(model), (retry,))
+    _ = session.propose(decoder_of(model), WEIGHTS, (retry,))
 
     assert model.calls[0][0].cached == 0
 
@@ -391,7 +396,7 @@ def test_session_refuses_a_model_of_another_cache_layout(model: Model) -> None:
     request = DraftRequest("sequence", (1, 2, 3), 0, ((3,),), 1)
 
     with pytest.raises(ValueError, match="cache layout differs"):
-        _ = session.propose(decoder_of(model), (request,))
+        _ = session.propose(decoder_of(model), WEIGHTS, (request,))
     assert model.calls == []
 
 
@@ -404,7 +409,7 @@ def test_zero_drafts_skip_the_decoder(model: Model) -> None:
     )
     request = DraftRequest("sequence", (1,), 0, ((0,),), 0)
 
-    assert session.propose(decoder_of(model), (request,)) == ((),)
+    assert session.propose(decoder_of(model), WEIGHTS, (request,)) == ((),)
     assert model.calls == []
 
 
@@ -433,7 +438,7 @@ def test_session_clips_drafts_to_remaining_context(model: Model) -> None:
     )
     request = DraftRequest("sequence", (1, 2, 3, 0), 0, ((0,),), 3)
 
-    assert len(session.propose(decoder_of(model), (request,))[0]) == 2
+    assert len(session.propose(decoder_of(model), WEIGHTS, (request,))[0]) == 2
 
 
 def test_session_clips_drafts_to_every_cache_group_capacity(model: Model) -> None:
@@ -446,7 +451,7 @@ def test_session_clips_drafts_to_every_cache_group_capacity(model: Model) -> Non
     )
     request = DraftRequest("sequence", (1, 2, 3, 0, 1), 0, ((10, 11), (20,)), 6)
 
-    assert len(session.propose(decoder_of(model), (request,))[0]) == 4
+    assert len(session.propose(decoder_of(model), WEIGHTS, (request,))[0]) == 4
     assert all(call_request.rows == request.blocks for call in model.calls for call_request in call)
 
 
@@ -551,7 +556,7 @@ def test_session_keeps_each_call_within_prompt_slots(model: Model) -> None:
         DraftRequest(f"sequence-{index}", (1, 2, 0), 0, ((index,),), 2) for index in range(9)
     )
 
-    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), requests))
+    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), WEIGHTS, requests))
     assert len(model.calls) == 2
 
 
@@ -576,7 +581,7 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
         DraftRequest("other", prompt, 0, ((8, 9),), 2),
     )
 
-    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), requests))
+    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), WEIGHTS, requests))
     assert [request.rows for request in model.calls[0]] == [((5, 6),), ((8, 9),)]
     assert [request.rows for request in model.calls[1]] == [((5, 7),)]
 
@@ -653,10 +658,10 @@ def test_verifies_an_independent_request_while_draft_is_in_flight(model: Model) 
 
     entered, release, finished = Event(), Event(), Event()
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         entered.set()
         assert release.wait(5)
-        _ = forward(requests, cache)
+        _ = forward(weights, cache, requests)
         result = Tensor(tuple(request.tokens.values[0] for request in requests))
         finished.set()
         return result
@@ -675,15 +680,15 @@ def test_verifies_an_independent_request_while_draft_is_in_flight(model: Model) 
     )
     verified = Event()
     target_model = Model()
-    target_cache = Cache(target_model.cache, 8)
+    target_cache = Cache(target_model.cache, None, 8)
     target_output: list[tuple[int, ...]] = []
-    job = session.propose_async(draft, requests)
+    job = session.propose_async(draft, WEIGHTS, requests)
     assert entered.wait(5)
     assert not finished.is_set()
 
     def verify_target_a() -> None:
         output = target_model.forward(
-            (Request(((1,),), 0, Tensor((3,)), range(0, 1)),), target_cache
+            WEIGHTS, target_cache, (Request(((1,),), 0, Tensor((3,)), range(0, 1)),)
         )
         target_output.append(output.values)
         verified.set()
@@ -713,10 +718,10 @@ def test_retiring_a_request_cancels_its_result_and_drains_cache_writes(
     forward = model.forward
     entered, release, retired = Event(), Event(), Event()
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         entered.set()
         assert release.wait(5)
-        _ = forward(requests, cache)
+        _ = forward(weights, cache, requests)
         return Tensor(tuple(request.tokens.values[0] for request in requests))
 
     draft = decoder_view(model, blocked_forward)
@@ -730,7 +735,7 @@ def test_retiring_a_request_cancels_its_result_and_drains_cache_writes(
         DraftRequest("B", (1,), 0, ((3, 4),), 1),
         DraftRequest("C", (2,), 0, ((5, 6),), 1),
     )
-    job = session.propose_async(draft, requests)
+    job = session.propose_async(draft, WEIGHTS, requests)
     assert entered.wait(5)
     waiting = observe_job_wait(job, monkeypatch)
 
@@ -763,10 +768,10 @@ def test_releasing_resources_waits_for_draft_writes(
     entered, release, finished = Event(), Event(), Event()
     forward = model.forward
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         entered.set()
         assert release.wait(5)
-        return forward(requests, cache)
+        return forward(weights, cache, requests)
 
     draft = decoder_view(model, blocked_forward)
     session = engine_speculative.DraftSession[str](
@@ -775,7 +780,7 @@ def test_releasing_resources_waits_for_draft_writes(
         8,
         4,
     )
-    job = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    job = session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
     waiting = observe_job_wait(job, monkeypatch)
     errors: list[BaseException] = []
@@ -811,10 +816,10 @@ def test_close_waits_for_draft_writes_and_rejects_later_submissions(
     entered, release, finished = Event(), Event(), Event()
     forward = model.forward
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         entered.set()
         assert release.wait(5)
-        return forward(requests, cache)
+        return forward(weights, cache, requests)
 
     draft = decoder_view(model, blocked_forward)
     session = engine_speculative.DraftSession[str](
@@ -823,7 +828,7 @@ def test_close_waits_for_draft_writes_and_rejects_later_submissions(
         8,
         4,
     )
-    job = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    job = session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
     waiting = observe_job_wait(job, monkeypatch)
     errors: list[BaseException] = []
@@ -854,7 +859,7 @@ def test_close_waits_for_draft_writes_and_rejects_later_submissions(
     assert not session._pending
     assert job.result() == ((),)
     with pytest.raises(RuntimeError, match="draft session is closed"):
-        session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+        session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
 
 
 def test_interrupted_drain_keeps_running_job_registered(
@@ -865,10 +870,10 @@ def test_interrupted_drain_keeps_running_job_registered(
 
     entered, release = Event(), Event()
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         entered.set()
         assert release.wait(5)
-        return forward(requests, cache)
+        return forward(weights, cache, requests)
 
     draft = decoder_view(model, blocked_forward)
     session = engine_speculative.DraftSession[str](
@@ -877,7 +882,7 @@ def test_interrupted_drain_keeps_running_job_registered(
         8,
         4,
     )
-    job = session.propose_async(draft, (DraftRequest("B", (1,), 0, ((3, 4),), 1),))
+    job = session.propose_async(draft, WEIGHTS, (DraftRequest("B", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
     generation = session._generation["B"]
     with pytest.raises(RuntimeError, match="cannot discard an unfinished draft job"):
@@ -922,11 +927,11 @@ def test_async_snapshots_read_only_new_token_suffixes(model: Model) -> None:
     forward = model.forward
     entered, release = Event(), Event()
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         if not entered.is_set():
             entered.set()
             assert release.wait(5)
-        return forward(requests, cache)
+        return forward(weights, cache, requests)
 
     draft = decoder_view(model, blocked_forward)
     session = engine_speculative.DraftSession[str](
@@ -936,12 +941,16 @@ def test_async_snapshots_read_only_new_token_suffixes(model: Model) -> None:
         4,
     )
     first_tokens = CountingTokens((1, 2))
-    first = session.propose_async(draft, (DraftRequest("sequence", first_tokens, 1, ((3, 4),), 1),))
+    first = session.propose_async(
+        draft, WEIGHTS, (DraftRequest("sequence", first_tokens, 1, ((3, 4),), 1),)
+    )
     assert entered.wait(5)
     assert first_tokens.reads == [0, 1]
 
     next_tokens = CountingTokens((1, 2, 3))
-    second = session.propose_async(draft, (DraftRequest("sequence", next_tokens, 2, ((3, 4),), 1),))
+    second = session.propose_async(
+        draft, WEIGHTS, (DraftRequest("sequence", next_tokens, 2, ((3, 4),), 1),)
+    )
     assert next_tokens.reads == [1, 2]
 
     release.set()
@@ -955,7 +964,7 @@ def test_retire_surfaces_completed_draft_failure_after_cleanup(model: Model) -> 
     entered = Event()
     synchronized: list[bool] = []
 
-    def fail_forward(_requests: Sequence[Request], _cache: Cache) -> Tensor:
+    def fail_forward(_weights: object, _cache: Cache, _requests: Sequence[Request]) -> Tensor:
         entered.set()
         raise RuntimeError("draft device failed")
 
@@ -969,7 +978,7 @@ def test_retire_surfaces_completed_draft_failure_after_cleanup(model: Model) -> 
         8,
         4,
     )
-    _ = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    _ = session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
 
     with pytest.raises(RuntimeError, match="draft device failed"):
@@ -989,12 +998,12 @@ def test_synchronize_clears_failed_prefetches_for_retry(model: Model) -> None:
     fail_forward = True
     forward = model.forward
 
-    def maybe_fail(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def maybe_fail(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         nonlocal fail_forward
         if fail_forward:
             entered.set()
             raise RuntimeError("draft device failed")
-        return forward(requests, cache)
+        return forward(weights, cache, requests)
 
     requests = (
         DraftRequest("A", (1,), 0, ((3, 4),), 1),
@@ -1010,7 +1019,7 @@ def test_synchronize_clears_failed_prefetches_for_retry(model: Model) -> None:
         8,
         4,
     )
-    job = session.propose_async(draft, requests)
+    job = session.propose_async(draft, WEIGHTS, requests)
     assert entered.wait(5)
 
     with pytest.raises(RuntimeError, match="draft device failed"):
@@ -1024,7 +1033,7 @@ def test_synchronize_clears_failed_prefetches_for_retry(model: Model) -> None:
     assert synchronized == [True]
     assert not session._prefetched
     fail_forward = False
-    assert session.propose(draft, requests) == ((0,), (0,))
+    assert session.propose(draft, WEIGHTS, requests) == ((0,), (0,))
     with pytest.raises(RuntimeError, match="draft device failed"):
         job.result()
     assert synchronized == [True]
@@ -1038,7 +1047,7 @@ def test_resource_release_surfaces_worker_failure_after_cleanup(
     entered = Event()
     synchronized: list[bool] = []
 
-    def fail_forward(_requests: Sequence[Request], _cache: Cache) -> Tensor:
+    def fail_forward(_weights: object, _cache: Cache, _requests: Sequence[Request]) -> Tensor:
         entered.set()
         raise RuntimeError("draft device failed")
 
@@ -1052,7 +1061,7 @@ def test_resource_release_surfaces_worker_failure_after_cleanup(
         8,
         4,
     )
-    _ = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    _ = session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
 
     with pytest.raises(RuntimeError, match="draft device failed"):
@@ -1069,7 +1078,7 @@ def test_failed_job_result_synchronizes_before_discard(model: Model) -> None:
     entered = Event()
     synchronized: list[bool] = []
 
-    def fail_forward(_requests: Sequence[Request], _cache: Cache) -> Tensor:
+    def fail_forward(_weights: object, _cache: Cache, _requests: Sequence[Request]) -> Tensor:
         entered.set()
         raise RuntimeError("draft device failed")
 
@@ -1083,7 +1092,7 @@ def test_failed_job_result_synchronizes_before_discard(model: Model) -> None:
         8,
         4,
     )
-    job = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    job = session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
 
     with pytest.raises(RuntimeError, match="draft device failed"):
@@ -1100,7 +1109,7 @@ def test_resource_release_keeps_state_if_device_sync_fails(model: Model) -> None
     fail_sync = True
     synchronized: list[bool] = []
 
-    def fail_forward(_requests: Sequence[Request], _cache: Cache) -> Tensor:
+    def fail_forward(_weights: object, _cache: Cache, _requests: Sequence[Request]) -> Tensor:
         entered.set()
         raise RuntimeError("draft forward failed")
 
@@ -1117,7 +1126,7 @@ def test_resource_release_keeps_state_if_device_sync_fails(model: Model) -> None
         8,
         4,
     )
-    job = session.propose_async(draft, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
+    job = session.propose_async(draft, WEIGHTS, (DraftRequest("sequence", (1,), 0, ((3, 4),), 1),))
     assert entered.wait(5)
 
     with pytest.raises(BaseExceptionGroup) as caught:
@@ -1147,7 +1156,7 @@ def test_retain_releases_history_without_a_cached_prefix(model: Model) -> None:
         8,
         4,
     )
-    job = session.propose_async(draft, (DraftRequest("retired", (1,), 0, ((3, 4),), 0),))
+    job = session.propose_async(draft, WEIGHTS, (DraftRequest("retired", (1,), 0, ((3, 4),), 0),))
 
     session.retain(())
 
@@ -1197,9 +1206,9 @@ def test_retire_resets_an_in_place_prefix_replacement(model: Model) -> None:
     original = DraftRequest("request", (1, 2, 3), 2, ((3, 4),), 1)
     changed = DraftRequest("request", (0, 2, 3), 2, ((3, 4),), 1)
 
-    assert session.propose_async(draft, (original,)).result() == ((0,),)
+    assert session.propose_async(draft, WEIGHTS, (original,)).result() == ((0,),)
     session.retire("request")
-    assert session.propose_async(draft, (changed,)).result() == ((0,),)
+    assert session.propose_async(draft, WEIGHTS, (changed,)).result() == ((0,),)
 
     assert [request.tokens.values for call in model.calls for request in call] == [
         (1, 2, 3),
@@ -1219,10 +1228,10 @@ def test_invalidate_token_snapshot_reuses_only_the_target_reusable_prefix(model:
     original = DraftRequest("request", (1, 2, 3, 4), 3, ((3, 4),), 1)
     changed = DraftRequest("request", (1, 2, 9, 4), 2, ((3, 4),), 1)
 
-    assert session.propose_async(draft, (original,)).result() == ((0,),)
+    assert session.propose_async(draft, WEIGHTS, (original,)).result() == ((0,),)
     session.invalidate_tokens("request")
     model.calls.clear()
-    assert session.propose_async(draft, (changed,)).result() == ((0,),)
+    assert session.propose_async(draft, WEIGHTS, (changed,)).result() == ((0,),)
 
     assert model.calls[0][0].cached == 2
     assert model.calls[0][0].tokens.values == (9, 4)
@@ -1237,7 +1246,7 @@ def test_equal_length_rewrite_discards_stale_prefetch(model: Model, rewrite: str
             return int(request.tokens.values[1])
         return int(request.rows[0][1])
 
-    def forward(requests: Sequence[Request], _cache: Cache) -> Tensor:
+    def forward(_weights: object, _cache: Cache, requests: Sequence[Request]) -> Tensor:
         model.calls.append(list(requests))
         return Tensor(tuple(oracle(request) for request in requests))
 
@@ -1266,7 +1275,7 @@ def test_equal_length_rewrite_discards_stale_prefetch(model: Model, rewrite: str
         expected = 99
 
     try:
-        job = session.propose_async(draft, (original,))
+        job = session.propose_async(draft, WEIGHTS, (original,))
         job.wait()
         assert job.matches(original)
         assert model.calls[0][0].tokens.values == original.tokens
@@ -1274,7 +1283,7 @@ def test_equal_length_rewrite_discards_stale_prefetch(model: Model, rewrite: str
         invalidate()
 
         assert not job.matches(changed)
-        assert session.propose(draft, (changed,)) == ((expected,),)
+        assert session.propose(draft, WEIGHTS, (changed,)) == ((expected,),)
         assert model.calls[1][0].tokens.values == changed.tokens
         assert model.calls[1][0].rows[0][1] == changed.blocks[0][1]
     finally:
@@ -1297,7 +1306,7 @@ def test_synchronous_propose_skips_prefetch_lookup_when_no_job_exists(model: Mod
 
     try:
         request = DraftRequest("request", (1, 2), 1, ((3, 4),), 1)
-        assert session.propose(draft, (request,)) == ((0,),)
+        assert session.propose(draft, WEIGHTS, (request,)) == ((0,),)
     finally:
         session.close()
 
@@ -1332,7 +1341,7 @@ def test_block_table_growth_reuses_the_common_cached_prefix(model: Model) -> Non
     original = DraftRequest("request", tokens, 15, (original_blocks,), 1)
     assert original_blocks.reads == []
 
-    job = session.propose_async(draft, (original,))
+    job = session.propose_async(draft, WEIGHTS, (original,))
     history = session._token_history["request"]
     block_history = session._block_history["request"][0]
     assert original_blocks.reads == [0]
@@ -1341,7 +1350,7 @@ def test_block_table_growth_reuses_the_common_cached_prefix(model: Model) -> Non
 
     grown_blocks = CountingBlocks((3, 4))
     grown = DraftRequest("request", tokens, 15, (grown_blocks,), 1)
-    next_job = session.propose_async(draft, (grown,))
+    next_job = session.propose_async(draft, WEIGHTS, (grown,))
     assert grown_blocks.reads == [0, 1]
     assert next_job.result() == ((0,),)
 
@@ -1381,10 +1390,10 @@ def test_unchanged_block_prefix_uses_only_boundary_page_reads(model: Model) -> N
         128,
         1600,
     )
-    assert session.propose_async(draft, (request,)).result() == ((0,),)
+    assert session.propose_async(draft, WEIGHTS, (request,)).result() == ((0,),)
 
     blocks.reads.clear()
-    assert session.propose_async(draft, (request,)).result() == ((0,),)
+    assert session.propose_async(draft, WEIGHTS, (request,)).result() == ((0,),)
 
     assert len(blocks.reads) <= 2
     session.close()

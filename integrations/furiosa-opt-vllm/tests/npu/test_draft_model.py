@@ -8,9 +8,9 @@ from dataclasses import replace
 
 import pytest
 import torch
-from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device, Session
 from integrations.reference import CausalReference, GreedyCache, Reference
+from integrations.vllm_test_support import leased_llm
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -18,7 +18,6 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -106,7 +105,7 @@ def test_proposes_greedy_drafts(
     and accepted suffixes, retirement and reset with reassigned blocks, also when its known tokens
     take more than one call's rows."""
     model = target.model
-    assert isinstance(model, engine.qwen3.ForCausalLM)
+    assert model.architecture == "Qwen3ForCausalLM"
     block = model.cache.pools[0].block
     # The runner's requests and batch, which a proposal reads and its sampled tokens extend.
     runner = Runner(config)
@@ -121,7 +120,7 @@ def test_proposes_greedy_drafts(
         max_num_blocks_per_req=[128],
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.decoder.model is not None
+    assert drafter.decoder.weights is not None
     drafting = Drafting(drafter, 256, runner.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
@@ -185,7 +184,7 @@ def test_stops_at_request_block_table_end(
 ) -> None:
     """Drafts stop when the request has no cache slots beyond its block table."""
     model = target.model
-    assert isinstance(model, engine.qwen3.ForCausalLM)
+    assert model.architecture == "Qwen3ForCausalLM"
     block = model.cache.pools[0].block
     capacity = 2 * block
     runner = Runner(config)
@@ -229,9 +228,16 @@ def test_stops_at_request_block_table_end(
 
 def test_refuses_shorter_window(config: VllmConfig, draft: Draft, target: Decoder) -> None:
     """A draft model must hold as long a context as the target serves."""
-    assert target.model is not None
     shorter = replace(draft, max_model_len=target.model.window + 1)
     refused = refusal(lambda: Drafter.load(shorter, target, config.model_config))
+    assert refused == "speculative_config.model"
+
+
+def test_refuses_its_cache_dtype(config: VllmConfig, draft: Draft, target: Decoder) -> None:
+    """A draft model loads with its admitted cache dtype: the engine compiles Qwen3-0.6B without an
+    FP8 cache and refuses one before it reads any weights."""
+    fp8 = replace(draft, cache_dtype="float8_e4m3fn")
+    refused = refusal(lambda: Drafter.load(fp8, target, config.model_config))
     assert refused == "speculative_config.model"
 
 

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use furiosa_opt_engine::decoder::{Cache, HbmTensor, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, LoadOptions};
+use furiosa_opt_engine::decoder::{self, Cache, HbmTensor, Keep, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 
 /// The hub repository and revision of Llama-3-8B this test reads.
@@ -102,11 +102,8 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
 fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
     let checkpoint = checkpoint(hub);
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = LoadOptions::new()
-        .load(&mut device, &checkpoint)
-        .unwrap()
-        .decoder()
-        .unwrap();
+    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let weights = model.load(&mut device, &checkpoint).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -119,7 +116,13 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
             let request = request(&mut device, input, position).await;
             let start = Instant::now();
             let tokens = model
-                .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
+                .forward(
+                    &mut device,
+                    &weights,
+                    &cache,
+                    std::slice::from_ref(&request),
+                    &[],
+                )
                 .await
                 .unwrap();
             selected = token(&mut device, tokens).await;
@@ -168,7 +171,7 @@ fn the_config_selects_the_8b_implementation() {
     let config = std::fs::read(snapshot(LLAMA, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
-    let selected = LoadOptions::new().parse(&checkpoint).unwrap();
+    let selected = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("LlamaForCausalLM", "8B", 1)
@@ -182,7 +185,7 @@ fn the_config_selects_the_mistral_implementation() {
     let config = std::fs::read(snapshot(MISTRAL, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
-    let selected = LoadOptions::new().parse(&checkpoint).unwrap();
+    let selected = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("MistralForCausalLM", "Mistral-7B", 1)

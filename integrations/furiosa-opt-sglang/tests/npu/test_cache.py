@@ -40,13 +40,11 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     directory = download(checkpoint, revision=revision)
     config = AutoConfig.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
-    decoder = Decoder.load(
-        Location(directory, None), engine.LoadOptions(), device, config.vocab_size
-    )
-    assert decoder.model is not None
+    location = Location(directory, None)
+    decoder = Decoder.load(engine.Decoder(location.mapped()), location, device, config.vocab_size)
     heads, head = config.num_key_value_heads, config.head_dim
     block, layers = decoder.pool.block, len(decoder.layers)
-    cache = Cache(decoder.model.cache, Pages.parse(decoder, heads, head), 4 * block)
+    cache = Cache(decoder.model.cache, device, Pages.parse(decoder, heads, head), 4 * block)
     source = torch.tensor([block + 1, block + 3])
     target = torch.tensor([2 * block + 2, 2 * block + 5])
     expected = [
@@ -79,12 +77,13 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     config = AutoConfig.from_pretrained(directory)
     tokenizer = AutoTokenizer.from_pretrained(directory)
     device = engine.Device(engine.Placement.visible([0], PES))
-    options = engine.LoadOptions().architecture("Qwen3Model")
-    decoder = Decoder.load(Location(directory, None), options, device, config.vocab_size)
-    block, model = decoder.pool.block, decoder.model
-    assert model is not None
+    location = Location(directory, None)
+    model = engine.Decoder(location.mapped(), architecture="Qwen3Model")
+    decoder = Decoder.load(model, location, device, config.vocab_size)
+    block, weights = decoder.pool.block, decoder.weights
+    assert weights is not None
     pages = Pages.parse(decoder, config.num_key_value_heads, config.head_dim)
-    cache = Cache(model.cache, pages, 9 * block)
+    cache = Cache(model.cache, device, pages, 9 * block)
     storage = cache.storage
     assert storage is not None
     text = "The capital of France is Paris. The capital of Japan is Tokyo. The capital of Italy is"
@@ -98,7 +97,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     ) -> torch.Tensor:
         tokens = engine.HostTensor.from_dlpack(np.asarray(ids, dtype=np.int32)).to_hbm(device)
         request = engine.decoder.Request([blocks], cached, tokens, keep)
-        return torch.as_tensor(model.forward([request], storage).to_host().numpy())
+        return torch.as_tensor(model.forward(weights, storage, [request]).to_host().numpy())
 
     def prefill(blocks: list[int], ids: list[int]) -> None:
         for start in range(0, len(ids), decoder.rows):

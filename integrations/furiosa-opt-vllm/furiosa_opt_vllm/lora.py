@@ -37,10 +37,15 @@ class Adapters:
     list."""
 
     def __init__(
-        self, config: LoRAConfig, spec: engine.decoder.AdapterSpec, positions: int
+        self,
+        config: LoRAConfig,
+        spec: engine.decoder.AdapterSpec,
+        device: engine.Device,
+        positions: int,
     ) -> None:
         self.config: LoRAConfig = config
         self.spec: engine.decoder.AdapterSpec = spec
+        self.device: engine.Device = device
         # The checkpoint's position limit, which vLLM's PEFT parser records.
         self.positions: int = positions
         # LoRA ID -> its engine adapter, least recently used first.
@@ -153,4 +158,4 @@ class Adapters:
         # vLLM's own refusals, such as a rank above --max-lora-rank.
         peft = PEFTHelper.from_dict(config | {"vllm_max_position_embeddings": self.positions})
         peft.validate_legal(self.config)
-        return engine.decoder.Adapter(self.spec, engine.Checkpoint(path, config))
+        return engine.decoder.Adapter(self.spec, self.device, engine.Checkpoint(path, config))

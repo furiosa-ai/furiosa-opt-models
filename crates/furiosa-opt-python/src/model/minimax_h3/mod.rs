@@ -1,15 +1,16 @@
 //! One H3 pipeline and component views retaining that same owner and device context.
 
+use super::Checkpoint;
 use crate::Error;
 use crate::tensor::{Device, HostTensor};
 use furiosa_opt_engine::diffusion::minimax_h3 as engine;
-use furiosa_opt_engine::residency::block_on;
+use furiosa_opt_engine::residency::{SharedDevice, block_on};
 use furiosa_opt_models::tensor::memory::Dtype;
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pyfunction, gen_stub_pymethods};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex, PoisonError},
@@ -17,6 +18,7 @@ use std::{
 };
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(normalize_metadata, module)?)?;
     module.add_class::<Component>()?;
     module.add_class::<Pipeline>()?;
     module.add_class::<Transformer>()?;
@@ -34,19 +36,50 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-/// Prepare checked host weights, then place on the original context outside its device lock.
-pub(super) fn load(
-    py: Python<'_>,
-    options: &furiosa_opt_engine::LoadOptions,
-    checkpoint: &furiosa_opt_engine::Checkpoint,
-    device: &Device,
-) -> Result<Py<PyAny>, Error> {
-    let shared =
-        py.detach(|| furiosa_opt_engine::residency::SharedDevice::bind(device.shared.clone()));
-    let prepared =
-        py.detach(|| options.prepare_pipeline::<engine::Pipeline>(checkpoint, shared.placement()))?;
-    let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
-    Ok(object(py, pipeline, device.clone())?.into_any())
+#[gen_stub_pyfunction(module = "engine.minimax_h3")]
+#[pyfunction]
+fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
+    macro_rules! field {
+        ($name:literal, $type:ty) => {
+            data.get_item($name)?
+                .ok_or_else(|| PyValueError::new_err(concat!("missing ", $name)))?
+                .extract::<$type>()?
+        };
+    }
+
+    let layout = field!("video_layout", Option<(Vec<usize>, usize, usize)>);
+    let normalized = engine::FrameworkMetadata {
+        sequence: field!("sequence", usize),
+        text_rows: field!("text_rows", Vec<usize>),
+        audio_rows: field!("audio_rows", Vec<usize>),
+        video_rows: field!("video_rows", Vec<usize>),
+        selected_video: field!("selected_video", Vec<usize>),
+        bounds: field!("bounds", Vec<usize>),
+        max_seqlen_q: field!("max_seqlen_q", usize),
+        requests: field!("requests", usize),
+        refiner_bounds: field!("refiner_bounds", Vec<usize>),
+        refiner_max_seqlen_q: field!("refiner_max_seqlen_q", usize),
+        unique_timesteps: field!("unique_timesteps", Vec<f32>),
+        inverse_indices: field!("inverse_indices", Vec<usize>),
+        token_tags: field!("token_tags", Vec<i64>),
+        video_update_mask: field!("video_update_mask", Vec<bool>),
+        audio_update_mask: field!("audio_update_mask", Option<Vec<bool>>),
+        skip_mask_out_condition: field!("skip_mask_out_condition", bool),
+        video_layout: layout.map(|(grid, start, spans)| engine::VideoLayout { grid, start, spans }),
+        has_rope_table: field!("has_rope_table", bool),
+    }
+    .normalize()
+    .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let result = PyDict::new(py);
+    result.set_item("text_rows", normalized.text_rows)?;
+    result.set_item("audio_rows", normalized.audio_rows)?;
+    result.set_item("video_rows", normalized.video_rows)?;
+    result.set_item("selected_video", normalized.selected_video)?;
+    result.set_item("bounds", normalized.bounds)?;
+    result.set_item("times", (normalized.times[0], normalized.times[1]))?;
+    result.set_item("video_mask", normalized.video_mask)?;
+    result.set_item("audio_mask", normalized.audio_mask)?;
+    Ok(result.unbind())
 }
 
 fn object(
@@ -199,8 +232,44 @@ impl Pipeline {
     }
 
     #[classattr]
+    fn revision() -> &'static str {
+        furiosa_opt_engine::inventory::revision("MiniMaxAI/MiniMax-H3")
+            .expect("the model inventory pins MiniMaxAI/MiniMax-H3")
+    }
+
+    #[classattr]
     fn names() -> (&'static str, &'static str, &'static str, &'static str) {
         ("transformer", "text_encoder", "video_vae", "audio_vae")
+    }
+
+    /// Check registry selection and component documents without reading weights or opening a
+    /// device.
+    ///
+    /// Raises:
+    ///     ValueError: The checkpoint names no H3 pipeline or a component document is malformed.
+    ///     NotImplementedError: The selected implementation is not this pipeline.
+    #[staticmethod]
+    fn check(checkpoint: &Checkpoint) -> Result<(), Error> {
+        engine::Pipeline::check(&checkpoint.0)?;
+        Ok(())
+    }
+
+    /// Prepare checked host weights and place the pipeline on `device`.
+    ///
+    /// Raises:
+    ///     ValueError: As `check` does, or a tensor is missing, unexpected or malformed.
+    ///     NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
+    ///     RuntimeError: The device fails.
+    #[staticmethod]
+    fn load(
+        py: Python<'_>,
+        checkpoint: &Checkpoint,
+        device: &Device,
+    ) -> Result<Py<Pipeline>, Error> {
+        let shared = py.detach(|| SharedDevice::bind(device.shared.clone()));
+        let prepared = py.detach(|| engine::Prepared::load(&checkpoint.0, shared.placement()))?;
+        let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
+        Ok(object(py, pipeline, device.clone())?)
     }
 
     #[getter]

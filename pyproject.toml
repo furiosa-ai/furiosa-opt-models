@@ -61,6 +61,8 @@ docstring-code-format = true
 addopts = ["-ra", "--strict-config", "--strict-markers"]
 testpaths = ["integrations"]
 markers = [
+    "model(name): identifies the model exercised by a test",
+    "local_checkpoint: requires an explicitly supplied local composite checkpoint",
     "cpu: runs without a framework installation or device",
     "feature(name, when='supported'): covers the named row of the serving feature support table",
 ]

@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, cast, final
 
 import numpy as np
@@ -32,7 +32,7 @@ from furiosa_opt_engine.speculative import (
 )
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import Refused
-from furiosa_opt_vllm.decoder import Decoder
+from furiosa_opt_vllm.decoder import RELEASED, Decoder
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from vllm.config import ModelConfig
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-    from furiosa_opt_vllm.admission import Draft
+    from furiosa_opt_vllm.admission import DecoderOptions, Draft
 
 
 class _VocabularyTokenizer(Protocol):
@@ -80,7 +80,7 @@ class Drafter:
         target_config: ModelConfig | None,
     ) -> Drafter:
         """Load `draft` beside token-input `target` after matching tokenizer IDs and cache shape."""
-        if target is None or target.model is None:
+        if target is None or target.weights is None:
             raise Refused(
                 "speculative_config.model",
                 "speculative_config.model requires a target whose attention cache takes token IDs",
@@ -98,6 +98,20 @@ class Drafter:
                 "speculative_config.model",
                 "speculative_config.model requires matching target and draft token-to-ID mappings",
             )
+        loads: DecoderOptions = {"chips": draft.parallel.tensor_parallel_size}
+        if draft.cache_dtype is not None:
+            loads["kv_cache"] = draft.cache_dtype
+        if envs.VLLM_BATCH_INVARIANT:
+            loads["batch_invariant"] = True
+        location = checkpoint.located(draft.model, draft.download_dir)
+        mapped = location.mapped()
+        # The stateless decoder is selected from the config alone, so a draft model whose cache
+        # cannot follow the target's is refused before a device opens or a weight is read.
+        try:
+            model = engine.Decoder(mapped, **loads)
+            validate_draft_decoder(target.model, model, draft.max_model_len)
+        except (NotImplementedError, ValueError) as error:
+            raise Refused("speculative_config.model", str(error)) from None
         try:
             device = draft_device(
                 target.device,
@@ -106,31 +120,18 @@ class Drafter:
             )
         except ValueError as error:
             raise Refused("additional_config.furiosa.draft_placement", str(error)) from None
-        options = engine.LoadOptions().chips(draft.parallel.tensor_parallel_size)
-        if draft.cache_dtype is not None:
-            options = options.kv_cache(draft.cache_dtype)
-        if envs.VLLM_BATCH_INVARIANT:
-            options = options.batch_invariant()
-        location = checkpoint.located(draft.model, draft.download_dir)
-        mapped = location.mapped()
         copy = mapped.read() if target_config.enable_sleep_mode else None
-        released = Decoder(None, copy, location, options, device, draft_vocabulary)
+        released = Decoder(model, None, copy, location, device, draft_vocabulary)
         drafter = cls(released, target.device, draft)
         drafter.loaded(target, mapped if copy is None else copy)
         return drafter
 
     def loaded(self, target: Decoder, source: engine.Checkpoint) -> None:
-        """Load the draft weights from `source` beside the awake `target`, refusing a draft model
-        whose cache cannot follow the target's."""
-        if target.model is None:
+        """Load the draft weights from `source` beside the awake `target`."""
+        if target.weights is None:
             raise RuntimeError("target weights must be awake before draft weights")
-        try:
-            decoder = self.decoder.loaded(source)
-            assert decoder.model is not None
-            validate_draft_decoder(target.model, decoder.model, self.draft.max_model_len)
-        except (NotImplementedError, ValueError) as error:
-            raise Refused("speculative_config.model", str(error)) from None
-        self.decoder = decoder
+        weights = self.decoder.model.load(source, self.decoder.device)
+        self.decoder = replace(self.decoder, weights=weights)
 
     def capacity(self, blocks: int, target_bytes_per_block: int) -> int:
         """Target blocks that fit beside draft KV under each placement's cache budget.
@@ -138,10 +139,7 @@ class Drafter:
         `blocks` is target capacity at `target_bytes_per_block`. Colocation splits that resolved
         budget; disjoint placement applies the framework's utilization headroom to the draft cache.
         """
-        model = self.decoder.model
-        if model is None:
-            raise RuntimeError("draft weights must be awake before cache sizing")
-        cache = model.cache
+        cache = self.decoder.model.cache
         device = self.decoder.device
         if device.placement == self.target_device.placement:
             return draft_blocks_for_shared_budget(blocks, target_bytes_per_block, cache)
@@ -178,12 +176,9 @@ class Drafting:
     def __init__(
         self, drafter: Drafter, blocks: int, requests: Mapping[str, CachedRequestState]
     ) -> None:
-        model = drafter.decoder.model
-        if model is None:
-            raise RuntimeError("draft weights must be awake before allocating their cache")
         self.drafter = drafter
         self._requests = requests
-        self._spec = model.cache
+        self._spec = drafter.decoder.model.cache
         self._blocks = blocks
         # None while sleep mode released the cache.
         self.session: DraftSession[str] | None = None
@@ -219,8 +214,8 @@ class Drafting:
         """Up to `count` greedy drafts after each request's known tokens in `batch`, in batch order;
         none for a request that sampled no token this step."""
         requests, indices = self._request_specs(batch, sampled, count)
-        model, session = self._ready()
-        drafted = session.propose(model, requests)
+        model, weights, session = self._ready()
+        drafted = session.propose(model, weights, requests)
         result: list[list[int]] = [[] for _ in sampled]
         for index, proposals in zip(indices, drafted, strict=True):
             result[index] = list(proposals)
@@ -238,11 +233,13 @@ class Drafting:
             indices.append(index)
         return requests, indices
 
-    def _ready(self) -> tuple[engine.Decoder, DraftSession[str]]:
-        model, session = self.drafter.decoder.model, self.session
-        if model is None or session is None:
-            raise RuntimeError("draft weights and KV cache must be awake before drafting")
-        return model, session
+    def _ready(self) -> tuple[engine.Decoder, engine.Weights, DraftSession[str]]:
+        decoder, session = self.drafter.decoder, self.session
+        if decoder.weights is None:
+            raise RuntimeError(RELEASED)
+        if session is None:
+            raise RuntimeError("draft KV cache must be awake before drafting")
+        return decoder.model, decoder.weights, session
 
     def _request(self, batch: InputBatch, index: int, count: int) -> DraftRequest[str]:
         """Build one framework-neutral request from vLLM's current batch row."""
@@ -269,8 +266,8 @@ class Drafting:
         for req_id, accepted_tokens in accepted.items():
             index = batch.req_id_to_index[req_id]
             requests.append(self._request(batch, index, count).with_accepted(accepted_tokens))
-        model, session = self._ready()
-        _ = session.propose_async(model, requests)
+        model, weights, session = self._ready()
+        _ = session.propose_async(model, weights, requests)
 
     def retire(self, req_id: str) -> None:
         """Forget what the cache holds of `req_id`, whose blocks vLLM freed or replaced."""

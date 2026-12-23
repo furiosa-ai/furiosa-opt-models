@@ -50,6 +50,8 @@ PAGE_BYTES: Final = BLOCK * 4
 ROWS: Final = 8
 PROMPTS: Final = {"short": list(range(100, 105)), "long": list(range(200, 200 + ROWS + 3))}
 TABLES: Final = {"short": list(range(128)), "long": list(range(128, 256))}
+# The weights the decoders in memory hold; the model in memory checks each call receives them.
+WEIGHTS: Final = cast("engine.Weights", cast(object, SimpleNamespace()))
 
 
 class _Waitable(Protocol):
@@ -113,6 +115,7 @@ class Cache:
     """Each written cache slot's token."""
 
     spec: object
+    device: object
     blocks: int
     slots: dict[int, int] = field(default_factory=dict)
 
@@ -144,10 +147,12 @@ class Model:
 
     def forward(
         self,
-        requests: Sequence[Request],
+        weights: object,
         cache: Cache,
+        requests: Sequence[Request],
         _adapters: list[object | None] | None = None,
     ) -> Tensor:
+        assert weights is WEIGHTS, "a call runs with the weights its decoder holds"
         assert sum(len(request.tokens.values) for request in requests) <= self.rows
         self.calls.append(list(requests))
         kept: list[int] = []
@@ -183,20 +188,21 @@ class Model:
 def patch_forward(
     monkeypatch: pytest.MonkeyPatch,
     model: Model,
-    forward: Callable[[Sequence[Request], Cache, list[object | None] | None], Tensor],
+    forward: Callable[[object, Cache, Sequence[Request], list[object | None] | None], Tensor],
 ) -> None:
     """Replace one slotted fake model's forward method without changing its siblings."""
     original = Model.forward
 
     def dispatch(
         instance: Model,
-        requests: Sequence[Request],
+        weights: object,
         cache: Cache,
+        requests: Sequence[Request],
         adapters: list[object | None] | None = None,
     ) -> Tensor:
         if instance is model:
-            return forward(requests, cache, adapters)
-        return original(instance, requests, cache, adapters)
+            return forward(weights, cache, requests, adapters)
+        return original(instance, weights, cache, requests, adapters)
 
     monkeypatch.setattr(Model, "forward", dispatch)
 
@@ -259,7 +265,7 @@ def session(monkeypatch: pytest.MonkeyPatch) -> Callable[[VllmConfig], Session]:
         placement = engine.Placement([0], range(8))
         device = cast("engine.Device", cast("object", SimpleNamespace(placement=placement)))
         served = ServedDecoder(
-            decoder, None, checkpoint.Location("", {}), engine.LoadOptions(), device, VOCABULARY
+            decoder, WEIGHTS, None, checkpoint.Location("", {}), device, VOCABULARY
         )
         proposer = Drafting(Drafter(served, device, draft), 256, runner.requests)
         return Session(proposer, model, runner)
@@ -292,18 +298,19 @@ def test_drafts_one_ready_request_while_verifying_another(
     """The vLLM adapter overlaps B's proposals with independent verification for A."""
     run = session(configuration(TARGET, parallel=False))
     entered, release, finished, verified = Event(), Event(), Event(), Event()
-    target_model, target_cache = Model(), Cache(run.model.cache, 8)
+    target_model, target_cache = Model(), Cache(run.model.cache, None, 8)
     target_output: list[tuple[int, ...]] = []
     forward = run.model.forward
 
     def blocked_forward(
-        requests: Sequence[Request],
+        weights: object,
         cache: Cache,
+        requests: Sequence[Request],
         adapters: list[object | None] | None = None,
     ) -> Tensor:
         entered.set()
         assert release.wait(5)
-        result = forward(requests, cache, adapters)
+        result = forward(weights, cache, requests, adapters)
         finished.set()
         return result
 
@@ -342,6 +349,8 @@ def test_drafts_one_ready_request_while_verifying_another(
 
         def verify_short() -> None:
             output = target_model.forward(
+                WEIGHTS,
+                target_cache,
                 (
                     Request(
                         ((0,),),
@@ -350,7 +359,6 @@ def test_drafts_one_ready_request_while_verifying_another(
                         engine.decoder.Keep.LAST,
                     ),
                 ),
-                target_cache,
             )
             target_output.append(output.values)
             verified.set()
@@ -403,13 +411,14 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
     draft_forward = run.model.forward
 
     def blocked_draft(
-        requests: Sequence[Request],
+        weights: object,
         cache: Cache,
+        requests: Sequence[Request],
         adapters: list[object | None] | None = None,
     ) -> Tensor:
         entered.set()
         assert release.wait(5)
-        result = draft_forward(requests, cache, adapters)
+        result = draft_forward(weights, cache, requests, adapters)
         finished.set()
         return result
 
@@ -417,15 +426,15 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
     target_model = Model(rows=1)
     target_device = cast(engine.Device, cast(object, SimpleNamespace(placement=object())))
     target_decoder = ServedDecoder(
-        target_model,
+        cast(engine.Decoder, cast(object, target_model)),
+        WEIGHTS,
         None,
         checkpoint.Location("", {}),
-        engine.LoadOptions(),
         target_device,
         VOCABULARY,
     )
     run.runner.model = target_decoder
-    run.runner.cache = Cache(target_model.cache, 256)
+    run.runner.cache = Cache(target_model.cache, target_device, 256)
     run.runner.selection = Speculation(cast(RejectionSampler, cast(object, None)), run.drafting)
     adapter_slots = (object(), object())
     request_slots = {"short": 0, "long": 1}
@@ -461,14 +470,15 @@ def test_serving_loop_prefetches_after_acceptance_during_later_target_calls(
     }
 
     def verify_target(
-        requests: Sequence[Request],
+        weights: object,
         cache: Cache,
+        requests: Sequence[Request],
         adapters: list[object | None] | None = None,
     ) -> Tensor:
         if submitted.is_set():
             assert entered.wait(5)
             target_progress.set()
-        result = target_forward(requests, cache, adapters)
+        result = target_forward(weights, cache, requests, adapters)
         output = 0
         for request in requests:
             slot = slots_by_blocks[tuple(request.rows[0])]
@@ -657,10 +667,13 @@ def test_colocated_drafting_waits_for_target_completion(
     forward = run.model.forward
 
     def draft_after_target(
-        requests: Sequence[Request], cache: Cache, adapters: list[object | None] | None = None
+        weights: object,
+        cache: Cache,
+        requests: Sequence[Request],
+        adapters: list[object | None] | None = None,
     ) -> Tensor:
         assert target_completed.is_set()
-        return forward(requests, cache, adapters)
+        return forward(weights, cache, requests, adapters)
 
     patch_forward(monkeypatch, run.model, draft_after_target)
     run.drafting.drafter.decoder = replace(
@@ -695,13 +708,14 @@ def test_retiring_one_prefetched_request_keeps_its_batched_sibling(
     forward = run.model.forward
 
     def blocked_forward(
-        requests: Sequence[Request],
+        weights: object,
         cache: Cache,
+        requests: Sequence[Request],
         adapters: list[object | None] | None = None,
     ) -> Tensor:
         entered.set()
         assert release.wait(5)
-        return forward(requests, cache, adapters)
+        return forward(weights, cache, requests, adapters)
 
     patch_forward(monkeypatch, run.model, blocked_forward)
     try:
@@ -801,7 +815,10 @@ def test_refuses_recurrent_draft(
 
     # An engine that serves every architecture reads each checkpoint it is asked about.
     def serves(
-        _model: ModelConfig, _load: LoadConfig, option: str, _options: engine.LoadOptions
+        _model: ModelConfig,
+        _load: LoadConfig,
+        option: str,
+        _build: Callable[[engine.Checkpoint], object],
     ) -> None:
         read.append(option)
 

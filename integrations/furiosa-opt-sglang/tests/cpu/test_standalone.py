@@ -78,9 +78,10 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
             self.retained = set(sequences)
 
         def propose(
-            self, model: object, requests: tuple[DraftRequest[str], ...]
+            self, model: object, weights: object, requests: tuple[DraftRequest[str], ...]
         ) -> tuple[tuple[int, ...], ...]:
             assert model is loaded
+            assert weights is held
             self.requests = requests
             return ((31, 32), (41,))
 
@@ -91,9 +92,9 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
             self.resets += 1
 
     session = Session()
-    loaded = object()
+    loaded, held = object(), object()
     draft = Draft.__new__(Draft)
-    draft._decoder = cast(Decoder, SimpleNamespace(model=loaded))
+    draft._decoder = cast(Decoder, SimpleNamespace(model=loaded, weights=held))
     draft._session = cast(DraftSession[str], session)
     requests = (
         Decoding("first", (10, 11, 12), 2, (3, 4)),
@@ -258,7 +259,7 @@ def test_worker_serializes_colocated_drafts_after_target_completion(
             pass
 
         def propose(
-            self, _model: object, requests: tuple[DraftRequest[str], ...]
+            self, _model: object, _weights: object, requests: tuple[DraftRequest[str], ...]
         ) -> tuple[tuple[int, ...], ...]:
             self.proposals += 1
             if self.proposals > 1:
@@ -267,7 +268,7 @@ def test_worker_serializes_colocated_drafts_after_target_completion(
             events.append("draft")
             return ((0,), (0,))
 
-        def propose_async(self, _model: object, _requests: object) -> None:
+        def propose_async(self, _model: object, _weights: object, _requests: object) -> None:
             pytest.fail("colocated drafting must not be prefetched during target calls")
 
         def synchronize(self) -> None:
@@ -285,7 +286,9 @@ def test_worker_serializes_colocated_drafts_after_target_completion(
 
     target_device = SimpleNamespace(placement=object())
     proposer = Draft.__new__(Draft)
-    proposer._decoder = cast(Decoder, SimpleNamespace(model=object(), device=target_device))
+    proposer._decoder = cast(
+        Decoder, SimpleNamespace(model=object(), weights=object(), device=target_device)
+    )
     proposer._target_device = target_device
     proposer._session = Session()
     speculative = Speculative(16, 1, proposer, width=2)
@@ -367,8 +370,9 @@ def test_drafts_one_ready_request_while_verifying_another(
             return Tensor(self.values[rows])
 
     class Cache:
-        def __init__(self, spec: object, blocks: int) -> None:
+        def __init__(self, spec: object, device: object, blocks: int) -> None:
             self.spec = spec
+            self.device = device
             self.blocks = blocks
 
     class Request:
@@ -403,7 +407,7 @@ def test_drafts_one_ready_request_while_verifying_another(
             self.prompt_slots = None
             self.calls: list[list[Request]] = []
 
-        def forward(self, requests: Sequence[Request], _cache: Cache) -> Tensor:
+        def forward(self, _weights: object, _cache: Cache, requests: Sequence[Request]) -> Tensor:
             self.calls.append(list(requests))
             values: list[int] = []
             for request in requests:
@@ -430,15 +434,15 @@ def test_drafts_one_ready_request_while_verifying_another(
     )
     monkeypatch.setattr(engine_speculative, "engine", fake_engine)
     model = Model()
-    target_model, target_cache = Model(), Cache(model.cache, 8)
+    target_model, target_cache = Model(), Cache(model.cache, None, 8)
     forward = model.forward
     target_output: list[tuple[int, ...]] = []
     entered, release, finished, verified = Event(), Event(), Event(), Event()
 
-    def blocked_forward(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_forward(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         entered.set()
         assert release.wait(5)
-        result = forward(requests, cache)
+        result = forward(weights, cache, requests)
         finished.set()
         return result
 
@@ -450,7 +454,7 @@ def test_drafts_one_ready_request_while_verifying_another(
         20,
     )
     draft = Draft.__new__(Draft)
-    draft._decoder = cast(Decoder, SimpleNamespace(model=model))
+    draft._decoder = cast(Decoder, SimpleNamespace(model=model, weights=object()))
     draft._session = session
     next_requests = (
         DraftRequest("B", (5, 7), 1, ((3, 4),), 1),
@@ -465,8 +469,9 @@ def test_drafts_one_ready_request_while_verifying_another(
 
         def verify_request_a() -> None:
             output = target_model.forward(
-                (Request(((0,),), 0, Tensor((3, 4)), engine.decoder.Keep.LAST),),
+                object(),
                 target_cache,
+                (Request(((0,),), 0, Tensor((3, 4)), engine.decoder.Keep.LAST),),
             )
             target_output.append(output.values)
             verified.set()
@@ -532,8 +537,9 @@ def test_worker_overlaps_ready_draft_with_later_target_calls(
             return Tensor(self.values[rows])
 
     class Cache:
-        def __init__(self, spec: object, blocks: int) -> None:
+        def __init__(self, spec: object, device: object, blocks: int) -> None:
             self.spec = spec
+            self.device = device
             self.blocks = blocks
 
     class Request:
@@ -568,7 +574,7 @@ def test_worker_overlaps_ready_draft_with_later_target_calls(
             self.prompt_slots = None
             self.calls: list[list[Request]] = []
 
-        def forward(self, requests: Sequence[Request], _cache: Cache) -> Tensor:
+        def forward(self, _weights: object, _cache: Cache, requests: Sequence[Request]) -> Tensor:
             self.calls.append(list(requests))
             count = sum(
                 len(request.keep)
@@ -593,11 +599,11 @@ def test_worker_overlaps_ready_draft_with_later_target_calls(
     draft_model = DraftModel()
     draft_forward = draft_model.forward
 
-    def blocked_draft(requests: Sequence[Request], cache: Cache) -> Tensor:
+    def blocked_draft(weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
         if requests[0].tokens.values[-1] == 5:
             entered.set()
             assert release.wait(5)
-        result = draft_forward(requests, cache)
+        result = draft_forward(weights, cache, requests)
         if entered.is_set():
             finished.set()
         return result
@@ -612,7 +618,9 @@ def test_worker_overlaps_ready_draft_with_later_target_calls(
         16,
     )
     proposer = Draft.__new__(Draft)
-    proposer._decoder = cast(Decoder, SimpleNamespace(model=draft_model, device=draft_device))
+    proposer._decoder = cast(
+        Decoder, SimpleNamespace(model=draft_model, weights=object(), device=draft_device)
+    )
     proposer._target_device = target_device
     proposer._mask = None
     proposer._session = session

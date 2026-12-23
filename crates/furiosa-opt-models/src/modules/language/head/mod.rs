@@ -450,12 +450,17 @@ where
     }
 }
 
-/// A sequence classifier's score head: one FP32 row of `H` coefficients a label, at most
-/// [`COLUMNS`] labels, whose scores of a row are its dot products with them.
+/// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
+/// [`COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
 #[derive(DeviceSend)]
 pub struct Classifier<H: AxisName>(Affine<Weights<H>, Bias>);
 
 impl<H: AxisName> Classifier<H> {
+    /// The score head's label count, retained as the number of loaded weight rows.
+    pub fn num_labels(&self) -> usize {
+        self.0.weight.len()
+    }
+
     /// The scores of the rows `selected` names among a launch's normalized rows `hidden`, label
     /// columns first, into the first rows of `scores`; called once the rows' last effect is issued.
     pub(crate) fn read<Capacity: AxisName>(
@@ -492,10 +497,10 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
     }
 }
 
-/// The rows of `weight`, `[labels, H]`; or, when the config names `classifier_from_token`, vLLM's
-/// conversion of the vocabulary head: those tokens' rows of the sibling `lm_head.weight`, or of
-/// `model.embed_tokens.weight` when tied, the second less the first when `method` is
-/// `from_2_way_softmax`, which `is_original_qwen3_reranker` implies.
+/// The rows of `weight`, `[labels, H]`, and optional `bias`, `[labels]`; or, when the config names
+/// `classifier_from_token`, vLLM's conversion of the vocabulary head: those tokens' rows of the
+/// sibling `lm_head.weight`, or of `model.embed_tokens.weight` when tied, the second less the first
+/// when `method` is `from_2_way_softmax`, which `is_original_qwen3_reranker` implies.
 impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
@@ -568,16 +573,31 @@ impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
                     reason: format!("{} labels, a head compiles 1 to {COLUMNS}", rows.len()),
                 });
             }
+            let labels = rows.len();
             let weights = rows.into_iter().enumerate().map(|(label, row)| {
                 cx.field(&label.to_string(), "", |cx| {
                     cx.upload::<f32, m![1], m![H], m![H]>(&HostTensor::from_vec(row))
                 })
             });
             let weights = weights.collect::<Result<Vec<_>, _>>()?;
-            Ok(Self(Affine::new(
-                Slice::from(weights),
-                Slice::from(Vec::new()),
-            )))
+            // vLLM's conversion of the vocabulary head adds no bias, whatever `score.bias` holds.
+            let biases = match tokens {
+                Some(_) => Vec::new(),
+                None => cx.field("bias", "bias", |cx| {
+                    let name = cx.name();
+                    let Some(rows) = classifier_bias(from, &name, labels)? else {
+                        return Ok(Vec::new());
+                    };
+                    cx.read(&name);
+                    let biases = rows.into_iter().enumerate().map(|(label, row)| {
+                        cx.field(&label.to_string(), "", |cx| {
+                            cx.upload::<f32, m![1], m![4], m![4]>(&HostTensor::from_vec(row))
+                        })
+                    });
+                    biases.collect::<Result<Vec<_>, _>>()
+                })?,
+            };
+            Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
         })
     }
 }
@@ -637,6 +657,35 @@ where
     }
 }
 
+/// The checkpoint's optional classifier bias padded as each label's four-element HBM row.
+fn classifier_bias(
+    from: &Checkpoint,
+    name: &str,
+    labels: usize,
+) -> Result<Option<Vec<Vec<f32>>>, LoadError> {
+    let Some(view) = from.get(name) else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| LoadError::InvalidData {
+        name: name.into(),
+        reason,
+    };
+    if view.shape() != [labels] {
+        return Err(invalid(format!(
+            "shape {:?}, one bias per score label ({labels})",
+            view.shape()
+        )));
+    }
+    let values = Checkpoint::floats(&view)
+        .ok_or_else(|| invalid(format!("stored as {:?}, not a float", view.dtype())))?;
+    Ok(Some(
+        values
+            .into_iter()
+            .map(|value| vec![value, 0.0, 0.0, 0.0])
+            .collect(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +698,38 @@ mod tests {
     /// A checkpoint vocabulary below the compiled one, so the bias, not the padding, bounds the
     /// selection.
     const LIVE: usize = 151_936 - 256;
+
+    /// A classifier bias is optional, one float a label, padded to its HBM row; another shape or
+    /// a non-float dtype is invalid data under the bias's name.
+    #[test]
+    fn classifier_bias_is_optional_and_padded_per_label() {
+        let mut checkpoint = Checkpoint::default();
+        assert_eq!(classifier_bias(&checkpoint, "score.bias", 2).unwrap(), None);
+
+        let values = [1.25f32, -2.5];
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        checkpoint
+            .insert("score.bias", safetensors::Dtype::F32, &[2], bytes)
+            .unwrap();
+        assert_eq!(
+            classifier_bias(&checkpoint, "score.bias", 2).unwrap(),
+            Some(vec![vec![1.25, 0.0, 0.0, 0.0], vec![-2.5, 0.0, 0.0, 0.0]])
+        );
+        let invalid = |result: Result<_, LoadError>| match result {
+            Err(LoadError::InvalidData { name, .. }) => name == "score.bias",
+            _ => false,
+        };
+        assert!(invalid(classifier_bias(&checkpoint, "score.bias", 3)));
+
+        let mut checkpoint = Checkpoint::default();
+        checkpoint
+            .insert("score.bias", safetensors::Dtype::I32, &[2], vec![0; 8])
+            .unwrap();
+        assert!(invalid(classifier_bias(&checkpoint, "score.bias", 2)));
+    }
 
     #[device(chip = 1)]
     fn selected<V: AxisName, R: AxisName>(

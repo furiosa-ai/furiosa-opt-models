@@ -96,14 +96,15 @@ def test_caps_disjoint_draft_by_each_device(target_blocks: int, expected: int) -
 
 
 def test_sizes_cache_from_saved_spec_after_weights_are_released() -> None:
-    """Cache planning uses saved layout metadata while the memory saver released model weights."""
+    """Cache planning reads the stateless decoder's cache spec while the memory saver released its
+    weights."""
     spec = SimpleNamespace(
         pools=[SimpleNamespace(bytes=8)],
         groups=[SimpleNamespace(pool=0, layers=range(2))],
     )
     released = cast(
         Decoder,
-        cast(object, SimpleNamespace(model=None, cache_spec=spec)),
+        cast(object, SimpleNamespace(model=SimpleNamespace(cache=spec), weights=None)),
     )
 
     assert Decoder.blocks(released, 64) == 4
@@ -196,15 +197,14 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
     )
     monkeypatch.setattr(Location, "mapped", mapped)
 
-    class LoadOptions:
-        def chips(self, count: int) -> LoadOptions:
-            assert count == 2
-            return self
+    selected: list[dict[str, object]] = []
 
-        def parse(self, _checkpoint: object) -> None:
-            pass
+    def select(_checkpoint: object, **loads: object) -> SimpleNamespace:
+        assert loads["chips"] == 2
+        selected.append(loads)
+        return causal_model()
 
-    monkeypatch.setattr(engine, "LoadOptions", LoadOptions)
+    monkeypatch.setattr(engine, "Decoder", select)
     opened_devices: list[engine.Device] = []
     opened_placements: list[engine.Placement] = []
 
@@ -256,8 +256,8 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
 
     def load(
         _cls: type[Decoder],
+        _model: object,
         _checkpoint: object,
-        _options: object,
         device: engine.Device,
         _vocabulary: int,
     ) -> Decoder:
@@ -276,6 +276,7 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
 
     _ = Draft(options, target, context=1024)
 
+    assert len(selected) == 1
     assert len(loads) == 1
     assert loads[0].placement == requested_placement
     if opened:

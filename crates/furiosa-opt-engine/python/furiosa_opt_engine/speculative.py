@@ -266,7 +266,7 @@ class DraftSession(Generic[SequenceId]):
         self._device = device
         self._vocabulary = vocabulary
         self._mask = validate_mask_token(mask, vocabulary)
-        self._cache = engine.decoder.Cache(cache, blocks)
+        self._cache = engine.decoder.Cache(cache, device, blocks)
         self._held: dict[SequenceId, int] = {}
         # `_gate` orders submissions and lifecycle changes; `_state` protects the cache and prefix
         # index while the draft worker executes.
@@ -350,16 +350,20 @@ class DraftSession(Generic[SequenceId]):
             _raise_drain_failures(self._drain_locked())
 
     def propose(
-        self, model: engine.Decoder, requests: Sequence[DraftRequest[SequenceId]]
+        self,
+        model: engine.Decoder,
+        weights: engine.Weights,
+        requests: Sequence[DraftRequest[SequenceId]],
     ) -> tuple[tuple[int, ...], ...]:
-        """Each request's drafts by `model` in input order, bounded by cache and window capacity."""
+        """Each request's drafts by `model` with its loaded `weights` in input order, bounded by
+        cache and window capacity."""
         self._require_compatible(model)
         with self._gate:
             self._require_open()
             _require_unique_sequences(requests)
             requests = tuple(self._snapshot_block_request(request) for request in requests)
             if requests and not self._pending and not self._prefetched:
-                return self._propose_serialized(model, requests)
+                return self._propose_serialized(model, weights, requests)
             result: list[tuple[int, ...] | None] = [None] * len(requests)
             collected: dict[DraftJob[SequenceId], tuple[tuple[int, ...], ...]] = {}
             pending: list[tuple[int, DraftRequest[SequenceId]]] = []
@@ -385,7 +389,7 @@ class DraftSession(Generic[SequenceId]):
             if pending:
                 self._raise_drain_error_locked()
                 proposals = self._propose_serialized(
-                    model, tuple(request for _, request in pending)
+                    model, weights, tuple(request for _, request in pending)
                 )
                 for (index, _), proposal in zip(pending, proposals, strict=True):
                     result[index] = proposal
@@ -394,9 +398,13 @@ class DraftSession(Generic[SequenceId]):
             return tuple(proposal for proposal in result if proposal is not None)
 
     def propose_async(
-        self, model: engine.Decoder, requests: Sequence[DraftRequest[SequenceId]]
+        self,
+        model: engine.Decoder,
+        weights: engine.Weights,
+        requests: Sequence[DraftRequest[SequenceId]],
     ) -> DraftJob[SequenceId]:
-        """Submit proposals by `model` without waiting for their decoder calls or host collection.
+        """Submit proposals by `model` with its loaded `weights` without waiting for their decoder
+        calls or host collection.
 
         Keep outstanding jobs bounded to one scheduled step: collect each returned job or drain
         pending jobs with `synchronize` before the step ends.
@@ -406,7 +414,7 @@ class DraftSession(Generic[SequenceId]):
             self._require_open()
             _require_unique_sequences(requests)
             snapshots = tuple(self._snapshot_request(request) for request in requests)
-            job = self._submit_locked(model, snapshots)
+            job = self._submit_locked(model, weights, snapshots)
             for index, request in enumerate(snapshots):
                 self._prefetched[request.sequence] = _Prefetched(job, index)
             return job
@@ -469,7 +477,10 @@ class DraftSession(Generic[SequenceId]):
         return tuple(_IntPrefix(stored, len(stored)) for stored in history)
 
     def _submit_locked(
-        self, model: engine.Decoder, requests: tuple[DraftRequest[SequenceId], ...]
+        self,
+        model: engine.Decoder,
+        weights: engine.Weights,
+        requests: tuple[DraftRequest[SequenceId], ...],
     ) -> DraftJob[SequenceId]:
         self._require_open()
         executor = self._executor
@@ -479,7 +490,7 @@ class DraftSession(Generic[SequenceId]):
         for request in requests:
             _ = self._generation.setdefault(request.sequence, object())
         generations = tuple(self._generation[request.sequence] for request in requests)
-        future = executor.submit(self._propose_serialized, model, requests)
+        future = executor.submit(self._propose_serialized, model, weights, requests)
         job = DraftJob(self, future, requests, generations)
         self._pending[job] = None
         return job
@@ -542,21 +553,27 @@ class DraftSession(Generic[SequenceId]):
         _ = self._pending.pop(job, None)
 
     def _propose_serialized(
-        self, model: engine.Decoder, requests: Sequence[DraftRequest[SequenceId]]
+        self,
+        model: engine.Decoder,
+        weights: engine.Weights,
+        requests: Sequence[DraftRequest[SequenceId]],
     ) -> tuple[tuple[int, ...], ...]:
         with self._state:
-            return self._propose(model, requests)
+            return self._propose(model, weights, requests)
 
     def _propose(
-        self, model: engine.Decoder, requests: Sequence[DraftRequest[SequenceId]]
+        self,
+        model: engine.Decoder,
+        weights: engine.Weights,
+        requests: Sequence[DraftRequest[SequenceId]],
     ) -> tuple[tuple[int, ...], ...]:
         plans = self._plan(requests, model)
         # A failed decoder call may leave partial writes; retries must rebuild the prefix.
         for plan in plans.values():
             _ = self._held.pop(plan.request.sequence, None)
-        drafted = self._append(plans, model)
+        drafted = self._append(plans, model, weights)
         if self._mask is None:
-            self._draft_sequential(plans, drafted, model)
+            self._draft_sequential(plans, drafted, model, weights)
         return self._read_and_remember(requests, plans, drafted)
 
     def _drain_locked(self) -> tuple[BaseException, ...]:
@@ -688,7 +705,7 @@ class DraftSession(Generic[SequenceId]):
             yield tuple(call)
 
     def _append(
-        self, plans: dict[int, _Plan[SequenceId]], model: engine.Decoder
+        self, plans: dict[int, _Plan[SequenceId]], model: engine.Decoder, weights: engine.Weights
     ) -> dict[int, list[_OutputRow]]:
         drafted: dict[int, list[_OutputRow]] = {index: [] for index in plans}
         runs = tuple(
@@ -717,6 +734,8 @@ class DraftSession(Generic[SequenceId]):
             )
             kept_rows = [sum(rows[row].complete for row in run.rows) for run in call.requests]
             output = model.forward(
+                weights,
+                self._cache,
                 [
                     engine.decoder.Request(
                         plans[run.sequence].request.blocks,
@@ -726,7 +745,6 @@ class DraftSession(Generic[SequenceId]):
                     )
                     for run, kept in zip(call.requests, kept_rows, strict=True)
                 ],
-                self._cache,
             )
             for output_row, row in enumerate(call.kept):
                 drafted[rows[row].sequence].append(_OutputRow(output, output_row))
@@ -737,6 +755,7 @@ class DraftSession(Generic[SequenceId]):
         plans: dict[int, _Plan[SequenceId]],
         drafted: dict[int, list[_OutputRow]],
         model: engine.Decoder,
+        weights: engine.Weights,
     ) -> None:
         widest = max((plan.count for plan in plans.values()), default=0)
         for step in range(1, widest):
@@ -748,6 +767,8 @@ class DraftSession(Generic[SequenceId]):
             for call_runs in self._calls(plans, runs, model):
                 inputs = [drafted[run.index][-1] for run in call_runs]
                 output = model.forward(
+                    weights,
+                    self._cache,
                     [
                         engine.decoder.Request(
                             plans[run.index].request.blocks,
@@ -757,7 +778,6 @@ class DraftSession(Generic[SequenceId]):
                         )
                         for run, previous in zip(call_runs, inputs, strict=True)
                     ],
-                    self._cache,
                 )
                 for output_row, run in enumerate(call_runs):
                     drafted[run.index].append(_OutputRow(output, output_row))

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
-from conftest import leased_llm, post, serve
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import leased_llm, post, serve
 from test_preemption import CHECKPOINT, CONTEXT, PREEMPTED, counter, greedy
 from vllm import LLM, SamplingParams
 from vllm.config import KVTransferConfig
