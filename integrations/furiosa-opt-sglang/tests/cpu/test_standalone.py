@@ -52,10 +52,9 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
             self.retained = sequences
 
         def propose(
-            self, model: object, weights: object, requests: tuple[DraftRequest[str], ...]
+            self, model: object, requests: tuple[DraftRequest[str], ...]
         ) -> tuple[tuple[int, ...], ...]:
             assert model is loaded
-            assert weights is held
             self.requests = requests
             return ((31, 32), (41,))
 
@@ -66,9 +65,9 @@ def test_translates_decodings_to_shared_draft_requests() -> None:
             self.resets += 1
 
     session = Session()
-    loaded, held = object(), object()
+    loaded = object()
     draft = Draft.__new__(Draft)
-    draft._decoder = cast(Decoder, SimpleNamespace(model=loaded, weights=held))
+    draft._decoder = cast(Decoder, SimpleNamespace(loaded=loaded))
     draft._session = cast(DraftSession[str], session)
     requests = (
         Decoding("first", (10, 11, 12), 2, (3, 4)),

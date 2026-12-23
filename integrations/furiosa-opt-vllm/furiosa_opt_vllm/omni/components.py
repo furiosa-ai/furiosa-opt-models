@@ -152,8 +152,8 @@ class TransformerAdapter(Adapter):
     def cached_forward(
         self, decide: Callable[[tuple[float, float] | None], bool], /, **kwargs: object
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        component = cast("engine.minimax_h3.Transformer", self.component)
-        prepared = cast("engine.minimax_h3.PreparedStep", self._prepare(**kwargs))
+        component = cast("engine.diffusion.Denoiser", self.component)
+        prepared = cast("engine.diffusion.PreparedStep", self._prepare(**kwargs))
         host = prepared.forward_cached(decide).to_host()
         try:
             return cast(tuple[torch.Tensor, torch.Tensor], host_to_torch(host))
@@ -165,7 +165,7 @@ class TransformerAdapter(Adapter):
             raise
 
     def reset_cache(self) -> None:
-        cast("engine.minimax_h3.Transformer", self.component).reset_cache()
+        cast("engine.diffusion.Denoiser", self.component).reset_cache()
 
 
 def construct(od_config: OmniDiffusionConfig, directory: Path, names: Iterable[str]) -> nn.Module:
@@ -218,7 +218,7 @@ def compose(pipeline: nn.Module, components: Mapping[str, Component]) -> nn.Modu
         # A framework wrapper keeps its tiling and reaches the checkpoint architecture as `model`.
         architecture = dict(modules[name].named_children()).get("model", modules[name])
         prepare = (
-            partial(prepare_transformer, cast("engine.minimax_h3.Transformer", component))
+            partial(prepare_transformer, cast("engine.diffusion.Denoiser", component))
             if name == "transformer"
             else None
         )

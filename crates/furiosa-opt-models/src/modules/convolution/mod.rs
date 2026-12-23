@@ -275,18 +275,16 @@ where
         (into, from): (&'t mut AntiAliased<C, X, U, D, I, F>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| AntiAliased::<C, X, U, D, I, F>::bands(from, cx),
-                |cx, (up, down)| {
-                    cx.field("up", "upsample.filter", |cx| {
-                        <&mut U as Load<_>>::load(cx, (&mut into.up.weight, up))
-                    })?;
-                    cx.field("down", "downsample.lowpass.filter", |cx| {
-                        <&mut D as Load<_>>::load(cx, (&mut into.down.weight, down))
-                    })
-                    .map(drop)
-                },
-            )?;
+            if let Some((up, down)) =
+                cx.optional(|cx| AntiAliased::<C, X, U, D, I, F>::bands(from, cx))?
+            {
+                cx.field("up", "upsample.filter", |cx| {
+                    <&mut U as Load<_>>::load(cx, (&mut into.up.weight, up))
+                })?;
+                cx.field("down", "downsample.lowpass.filter", |cx| {
+                    <&mut D as Load<_>>::load(cx, (&mut into.down.weight, down))
+                })?;
+            }
             cx.field("snake", "act", |cx| {
                 <&mut Snake<C, X, I, F> as Load<_>>::load(cx, (&mut into.snake, from))
             })

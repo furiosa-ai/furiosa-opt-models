@@ -230,7 +230,7 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 /// projection's input; its queries and keys add the rotated features.
 impl Geometry for Size<"Lite"> {
     const SIZE: &'static str = "Lite";
-    const FAMILY: &'static str = "deepseek_v2";
+    const MODEL_TYPE: &'static str = "deepseek_v2";
     type Queries = OutputWidth;
     type Hidden = Hidden;
     type Intermediate = DenseWidth;

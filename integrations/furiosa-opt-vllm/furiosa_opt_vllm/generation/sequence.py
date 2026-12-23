@@ -63,11 +63,11 @@ def forward(
         if adapters is not None
         else {}
     )
-    if model.weights is None:
+    if model.loaded is None:
         raise RuntimeError(RELEASED)
     prompt_slots = model.model.prompt_slots
     pending = dict(scheduled)
-    sampled: dict[str, list[tuple[engine.HbmTensor, int]]] = {}
+    sampled: dict[str, list[tuple[engine.Tensor[engine.Hbm], int]]] = {}
     logits: dict[str, list[torch.Tensor]] = {}
     features: dict[str, list[torch.Tensor]] = {req_id: [] for req_id in scheduled}
     # The step's draft tokens by request and position, which follow the request's known tokens.
@@ -142,7 +142,7 @@ def forward(
         call = Call[str].plan(planned, every=every)
         selected = {row: index for index, row in enumerate(call.kept)}
         read: Scored | Sampled | None = None
-        hidden: engine.HbmTensor | None = None
+        hidden: engine.Tensor[engine.Hbm] | None = None
         feed = paged.Feed(paged.upload(model, token_ids(input), fed), fed, every, slots)
         match model.model.output:
             case engine.decoder.Output.HIDDEN:

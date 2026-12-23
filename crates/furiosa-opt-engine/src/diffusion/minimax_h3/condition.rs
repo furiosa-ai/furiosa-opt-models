@@ -132,7 +132,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         self.device.launch(ready, |launches, model| {
             let work = flight.held_mut();
             let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
-            let accepted = launches.forward_into_tracked(
+            let accepted = launches.submit_into(
                 kernel::Condition { model },
                 kernel::condition,
                 (),
@@ -149,7 +149,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 let work = flight.held_mut();
                 let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
                 let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
-                let accepted = launches.forward_into_tracked(
+                let accepted = launches.submit_into(
                     kernel::RefinerLayer { model },
                     kernel::refine,
                     (&work.metadata.visible, &work.metadata.bound),
@@ -166,7 +166,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let work = flight.held_mut();
             let input: Hidden<N> = alias(&work.hidden[self.layers.len() % 2], ..)?;
             let mut output: Hidden<N> = alias(&work.refined, ..)?;
-            let accepted = launches.forward_into_tracked(
+            let accepted = launches.submit_into(
                 kernel::RefinerNorm { model },
                 kernel::refine_norm,
                 (),

@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 
 use furiosa_opt_std::prelude::{
-    AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar,
+    AxisTerm, HostTensor, Index, M, Mapping, MappingExt, MaterializableScalar, Pair, m,
 };
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
@@ -18,7 +18,7 @@ use safetensors::Dtype;
 use safetensors::tensor::TensorView;
 
 use super::{Checkpoint, Context, LoadError};
-use crate::tensor::memory::dtype;
+use crate::tensor::memory::{Source, dtype};
 
 const CHUNK_BYTES: usize = 1 << 20;
 
@@ -74,7 +74,7 @@ impl Checkpoint {
     /// for `C` and `S`.
     ///
     /// The read participates in `context`'s name accounting. The caller supplies the outer
-    /// [`Context::checkpoint`] traversal for strict unused-name checks and [`Context::leaf`]
+    /// [`Context::checkpoint`] traversal for strict unused-name checks and `Context::leaf`
     /// for tied-leaf comparison and sharing; this method performs neither scope itself.
     /// The returned bytes can be retained after the checkpoint is dropped. They are not
     /// guaranteed to be page-locked.
@@ -88,16 +88,34 @@ impl Checkpoint {
     ) -> Result<HostTensor<D, E>, LoadError> {
         if let Some(key) = context.config_key().map(str::to_owned) {
             let (name, value) = context.config_number(self, &key)?;
+            return Self::config_host::<D, S, E>(value, &name);
+        }
+        let (name, view) = context.tensor(self)?;
+        Self::value::<D, S, E>(&view, &name)
+    }
+
+    pub(crate) fn source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+        &self,
+        context: &mut Context<'_>,
+    ) -> Result<Source<D, C, S>, LoadError> {
+        if let Some(key) = context.config_key().map(str::to_owned) {
+            let (name, value) = context.config_number(self, &key)?;
             let shape: Vec<usize> = Self::stored(&S::to_value())
                 .iter()
                 .map(|axis| axis.size)
                 .collect();
-            let data = (value as f32).to_le_bytes().repeat(shape.iter().product());
-            let view = TensorView::new(Dtype::F32, shape, &data).expect("one value per element");
-            return Self::value::<D, S, E>(&view, &name);
+            Self::admit::<D, S, m![{ C }, { S }]>(Dtype::F32, &shape, &name)?;
+            return Ok(Source::new(move || {
+                Self::config_host::<D, S, m![{ C }, { S }]>(value, &name)
+            }));
         }
-        let (name, view) = context.tensor(self)?;
-        Self::value::<D, S, E>(&view, &name)
+        let (name, (dtype, shape)) = context.header(self)?;
+        Self::admit::<D, S, m![{ C }, { S }]>(dtype, shape, &name)?;
+        let stored = self.tensor(&name).expect("header found this tensor");
+        Ok(Source::new(move || {
+            let view = stored.view(&name);
+            Self::value::<D, S, m![{ C }, { S }]>(&view, &name)
+        }))
     }
 
     /// The leaf at the context's position, laid out as `E`, checked as `host` checks it without
@@ -111,6 +129,19 @@ impl Checkpoint {
         }
         let (name, (dtype, shape)) = context.header(self)?;
         Self::admit::<D, S, E>(dtype, shape, &name).map(drop)
+    }
+
+    fn config_host<D: MaterializableScalar, S: M, E: M>(
+        value: f64,
+        name: &str,
+    ) -> Result<HostTensor<D, E>, LoadError> {
+        let shape: Vec<usize> = Self::stored(&S::to_value())
+            .iter()
+            .map(|axis| axis.size)
+            .collect();
+        let data = (value as f32).to_le_bytes().repeat(shape.iter().product());
+        let view = TensorView::new(Dtype::F32, shape, &data).expect("one value per element");
+        Self::value::<D, S, E>(&view, name)
     }
 
     /// The dtype in which a leaf of `D`, element mapping `S` and layout `E` holds tensor `name`:

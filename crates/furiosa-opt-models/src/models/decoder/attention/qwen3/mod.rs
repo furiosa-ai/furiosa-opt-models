@@ -93,7 +93,7 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 impl Geometry for Size<"0.6B"> {
     const SIZE: &'static str = "0.6B";
-    const FAMILY: &'static str = "qwen3";
+    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<2048>;
     type Hidden = geometry::Hidden<1024>;
     type Intermediate = swiglu::Intermediate<3072>;
@@ -111,7 +111,7 @@ impl Geometry for Size<"0.6B"> {
 
 impl Geometry for Size<"1.7B"> {
     const SIZE: &'static str = "1.7B";
-    const FAMILY: &'static str = "qwen3";
+    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<2048>;
     type Hidden = geometry::Hidden<2048>;
     type Intermediate = swiglu::Intermediate<6144>;
@@ -129,7 +129,7 @@ impl Geometry for Size<"1.7B"> {
 
 impl Geometry for Size<"4B"> {
     const SIZE: &'static str = "4B";
-    const FAMILY: &'static str = "qwen3";
+    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<4096>;
     type Hidden = geometry::Hidden<2560>;
     type Intermediate = swiglu::Intermediate<9728>;
@@ -147,7 +147,7 @@ impl Geometry for Size<"4B"> {
 
 impl Geometry for Size<"8B"> {
     const SIZE: &'static str = "8B";
-    const FAMILY: &'static str = "qwen3";
+    const MODEL_TYPE: &'static str = "qwen3";
     type Queries = QueryWidth<4096>;
     type Hidden = geometry::Hidden<4096>;
     type Intermediate = swiglu::Intermediate<12288>;
@@ -434,9 +434,9 @@ pub type Qwen3Model<
 
 /// What the one catalog binding is generic over, private to Qwen3.
 mod catalog {
-    /// The catalog binding of a size `S` in projection form `P`, at the count of layers the
-    /// size's layer array holds, and its body.
-    pub trait Depth<S, P, C, X> {
+    /// The catalog binding and body of `ModelSize` in `Projection` form, with `Element` rotary
+    /// values over `Mem`, at the layer count the size's layer array holds.
+    pub trait Depth<ModelSize, Projection, Element, Mem> {
         type Catalog;
         type Body;
     }
@@ -529,39 +529,50 @@ pub type Layer<S, P, C, X> = super::Qwen2Layer<
     Add,
 >;
 
-/// The family's causal model of `N` layers over a size's axes and a form's projections:
+/// The family's causal model of `N` layers over `ModelSize`'s axes and `Projection`'s weights:
 /// `Qwen3ForCausalLM`, or `LlamaForCausalLM` as Qwen2's.
-type Bound<S, P, C, X, const N: usize> = Qwen2ForCausalLM<
-    Embed<S, X>,
-    Heads<S, P, X>,
-    Rotary<HeadOf<S>, HeadOf<S>, C>,
+type Bound<ModelSize, Projection, Element, Mem, const N: usize> = Qwen2ForCausalLM<
+    Embed<ModelSize, Mem>,
+    Heads<ModelSize, Projection, Mem>,
+    Rotary<HeadOf<ModelSize>, HeadOf<ModelSize>, Element>,
     Scatter,
     Gather,
-    Attend<S>,
-    Named<"o_proj", <P as Form>::Output<<S as Geometry>::Queries, Hidden<S>, X>>,
-    Ffn<S, P, X>,
-    Norm<S, Hidden<S>, X>,
+    Attend<ModelSize>,
+    Named<
+        "o_proj",
+        <Projection as Form>::Output<<ModelSize as Geometry>::Queries, Hidden<ModelSize>, Mem>,
+    >,
+    Ffn<ModelSize, Projection, Mem>,
+    Norm<ModelSize, Hidden<ModelSize>, Mem>,
     Add,
-    LmHead<S, X>,
+    LmHead<ModelSize, Mem>,
     N,
     Stack,
 >;
 
-impl<S: Geometry + Front + 'static, P: Form, C: Scalar, X: Memory, const N: usize> Depth<S, P, C, X>
-    for [(); N]
+impl<
+    ModelSize: Geometry + Front + 'static,
+    Projection: Form,
+    Element: Scalar,
+    Mem: Memory,
+    const N: usize,
+> Depth<ModelSize, Projection, Element, Mem> for [(); N]
 where
-    swiglu::Down<Intermediate<S>>: AxisName,
-    Layer<S, P, C, X>: View<N>,
+    swiglu::Down<Intermediate<ModelSize>>: AxisName,
+    Layer<ModelSize, Projection, Element, Mem>: View<N>,
 {
-    type Catalog = Bound<S, P, C, X, N>;
-    type Body = Bound<S, P, C, X, N>::Body;
+    type Catalog = Bound<ModelSize, Projection, Element, Mem, N>;
+    type Body = Bound<ModelSize, Projection, Element, Mem, N>::Body;
 }
 
-/// The one catalog binding of a size `S` in projection form `P` over memory `X`.
-pub type Catalog<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>>::Catalog;
+/// The catalog binding of `ModelSize` in `Projection` form, with `Element` rotary values over
+/// memory `Mem`.
+pub type Catalog<ModelSize, Projection, Element, Mem> =
+    <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Catalog;
 
 /// The catalog's body: the embedding, the layers and the final norm.
-pub type CatalogBody<S, P, C, X> = <<S as Geometry>::Layers<()> as Depth<S, P, C, X>>::Body;
+pub type CatalogBody<ModelSize, Projection, Element, Mem> =
+    <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Body;
 
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
@@ -570,7 +581,7 @@ pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
 }
 
 #[cfg(test)]
-pub(in crate::models) mod tests {
+mod tests {
     use super::*;
     use crate::load::{Checkpoint, Load};
     use crate::models::decoder::form;
@@ -692,7 +703,7 @@ pub(in crate::models) mod tests {
     }
 
     /// `Qwen/Qwen3-0.6B`'s config.json at revision c1899de289a04d12100db370d81485cdf75e47ca.
-    pub(in crate::models) fn published() -> Value {
+    fn published() -> Value {
         json!({
             "architectures": ["Qwen3ForCausalLM"], "attention_bias": false, "attention_dropout": 0.0,
             "bos_token_id": 151643, "eos_token_id": 151645, "head_dim": 128, "hidden_act": "silu",

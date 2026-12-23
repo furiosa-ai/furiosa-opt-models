@@ -7,8 +7,8 @@
 //!   work item of its own, so a row's values do not depend on how its prompt splits across calls.
 //! - Slots and chunk tables are pool byte offsets, selected rows blocked hidden-row byte offsets.
 
-use super::Batch;
-use furiosa_opt_models::ops::attention::full::paged::{Plan, Tiling, chunks};
+use super::Plan;
+use furiosa_opt_models::ops::attention::full::paged::{self, Tiling, chunks};
 use furiosa_opt_models::ops::index::table::FIELDS;
 use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
@@ -138,7 +138,7 @@ impl<W: AxisName> Plans<W> {
     }
 }
 
-impl<A> Batch<'_, A> {
+impl<A> Plan<'_, A> {
     /// The arrays a launch's attention front reads, in the order its operands bind them: positions,
     /// write slots, the work items of `KvHeads` heads grouped `G` of `Head` features in `Waves`,
     /// the prompt chunks over at most `W` windows, the count of selected rows and the selected rows
@@ -163,8 +163,11 @@ impl<A> Batch<'_, A> {
             &self.kept,
             tiling,
         )?;
-        let items =
-            Plan::new::<KvHeads, G, Head, Waves, Reach>(&plans.decode, &plans.history, tiling);
+        let items = paged::Plan::new::<KvHeads, G, Head, Waves, Reach>(
+            &plans.decode,
+            &plans.history,
+            tiling,
+        );
         let items = (items.reads()).map(|(values, words)| (values.to_vec(), words));
         let mut selected = plans.selected.clone();
         selected.resize(Capacity::SIZE, 0);

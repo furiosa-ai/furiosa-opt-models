@@ -26,6 +26,14 @@ from furiosa_opt_engine.speculative import (
 
 
 @dataclass(frozen=True, slots=True)
+class HbmBuffer:
+    """Host stand-in for device buffers allocated for mixed sequential batches."""
+
+    device: object
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
 class Tensor:
     """Host stand-in for engine token tensors; it has no device or kernel behavior."""
 
@@ -34,6 +42,12 @@ class Tensor:
     @staticmethod
     def from_dlpack(value: NDArray[np.int32]) -> Tensor:
         return Tensor(tuple(int(cast(np.int32, item)) for item in value))
+
+    @staticmethod
+    def from_buffer(buffer: HbmBuffer, shape: list[int], dtype: str) -> Tensor:
+        assert dtype == "int32"
+        assert len(shape) == 1 and buffer.size == shape[0] * 4
+        return Tensor((0,) * shape[0])
 
     def to_hbm(self, _device: object) -> Tensor:
         return self
@@ -49,13 +63,60 @@ class Tensor:
 
 
 @dataclass(frozen=True, slots=True)
-class Request:
-    """A request recorded by the host stand-in decoder."""
+class Slot:
+    blocks: tuple[int, ...]
 
-    rows: Sequence[Sequence[int]]
-    cached: int
+    @staticmethod
+    def paged(blocks: Sequence[int]) -> Slot:
+        return Slot(tuple(blocks))
+
+
+@dataclass(frozen=True, slots=True)
+class History:
+    tokens: int
+    groups: list[Slot]
+
+
+@dataclass(frozen=True, slots=True)
+class Override:
+    offset: int
+    rows: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class Input:
     tokens: Tensor
-    keep: engine.decoder.Keep | range
+
+    @staticmethod
+    def ids(ids: Tensor) -> Input:
+        return Input(ids)
+
+    @staticmethod
+    def mixed(ids: Tensor, overrides: Sequence[Override]) -> Input:
+        values = list(ids.values)
+        for override in overrides:
+            end = override.offset + len(override.rows.values)
+            values[override.offset : end] = override.rows.values
+        return Input(Tensor(tuple(values)))
+
+
+@dataclass(frozen=True, slots=True)
+class Seq:
+    """A sequence recorded by the host stand-in decoder."""
+
+    len: int
+    history: History
+    keep: engine.decoder.Keep | range = engine.decoder.Keep.LAST
+
+    @property
+    def rows(self) -> tuple[tuple[int, ...], ...]:
+        return tuple(slot.blocks for slot in self.history.groups)
+
+
+@dataclass(frozen=True, slots=True)
+class Batch:
+    input: Input
+    sequences: list[Seq]
 
 
 @dataclass(slots=True)
@@ -78,30 +139,32 @@ class Model:
     prompt_slots: int | None = None
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
     cache: SimpleNamespace = field(default_factory=lambda: cache_layout((16,)))
-    calls: list[list[Request]] = field(default_factory=list)
+    calls: list[list[Seq]] = field(default_factory=list)
 
-    def forward(self, weights: object, cache: Cache, requests: Sequence[Request]) -> Tensor:
-        assert weights is WEIGHTS, "a call runs with the weights the session was given"
-        assert sum(len(request.tokens.values) for request in requests) <= self.rows
-        prompts = sum(len(request.tokens.values) > 1 for request in requests)
+    def forward(self, cache: Cache, batch: Batch) -> Tensor:
+        assert sum(seq.len for seq in batch.sequences) == len(batch.input.tokens.values)
+        assert len(batch.input.tokens.values) <= self.rows
+        prompts = sum(seq.len > 1 for seq in batch.sequences)
         assert self.prompt_slots is None or prompts <= self.prompt_slots, prompts
         written: set[tuple[int, int]] = set()
-        for request in requests:
-            for group, (table, pool) in enumerate(zip(request.rows, self.cache.pools, strict=True)):
-                assert all(0 <= block < cache.blocks for block in table), table
-                for position in range(request.cached, request.cached + len(request.tokens.values)):
-                    slot = (group, table[position // pool.block] * pool.block)
-                    slot = (group, slot[1] + position % pool.block)
-                    assert slot not in written, "two appended positions share a cache slot"
-                    written.add(slot)
-        self.calls.append(list(requests))
+        for seq in batch.sequences:
+            for group, (slot, pool) in enumerate(
+                zip(seq.history.groups, self.cache.pools, strict=True)
+            ):
+                assert all(0 <= block < cache.blocks for block in slot.blocks), slot.blocks
+                for position in range(seq.history.tokens, seq.history.tokens + seq.len):
+                    cell = (group, slot.blocks[position // pool.block] * pool.block)
+                    cell = (group, cell[1] + position % pool.block)
+                    assert cell not in written, "two appended positions share a cache slot"
+                    written.add(cell)
+        self.calls.append(list(batch.sequences))
         kept = 0
-        for request in requests:
-            match request.keep:
+        for seq in batch.sequences:
+            match seq.keep:
                 case range():
-                    kept += len(request.keep)
+                    kept += len(seq.keep)
                 case engine.decoder.Keep.ALL:
-                    kept += len(request.tokens.values)
+                    kept += seq.len
                 case engine.decoder.Keep.LAST:
                     kept += 1
                 case engine.decoder.Keep.NONE:
@@ -111,13 +174,10 @@ class Model:
 
 BLOCKS = 32
 
-# The weights a session's calls borrow; the recorder checks each call receives them.
-WEIGHTS = cast("engine.Weights", cast(object, SimpleNamespace()))
 
-
-def decoder_of(model: Model) -> engine.Decoder:
+def decoder_of(model: Model) -> engine.Decoder[engine.Hbm]:
     """The recorder as the decoder a session proposes with."""
-    return cast(engine.Decoder, cast(object, model))
+    return cast(engine.Decoder[engine.Hbm], cast(object, model))
 
 
 def cache_layout(block_sizes: tuple[int, ...]) -> SimpleNamespace:
@@ -140,9 +200,15 @@ def cache_layout(block_sizes: tuple[int, ...]) -> SimpleNamespace:
 def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     """A host-only decoder call recorder; it does not model or execute an RNGD kernel."""
     fake = SimpleNamespace(
-        HostTensor=Tensor,
+        Tensor=Tensor,
+        HbmBuffer=HbmBuffer,
         decoder=SimpleNamespace(
-            Request=Request,
+            Batch=Batch,
+            Sequence=Seq,
+            History=History,
+            Slot=Slot,
+            Input=Input,
+            Override=Override,
             Cache=Cache,
             Kind=engine.decoder.Kind,
             Keep=engine.decoder.Keep,
@@ -153,10 +219,10 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Model:
     return Model()
 
 
-def decoder(block_sizes: tuple[int, ...], window: int = 2048) -> engine.Decoder:
+def decoder(block_sizes: tuple[int, ...], window: int = 2048) -> engine.Decoder[engine.Storage]:
     """A token decoder exposing cache metadata without loading a device model."""
     return cast(
-        engine.Decoder,
+        engine.Decoder[engine.Storage],
         cast(
             object,
             SimpleNamespace(
@@ -221,13 +287,13 @@ def test_session_rebuilds_prefix_after_block_table_change(model: Model) -> None:
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
     changed = DraftRequest("sequence", (1, 2, 3, 4), 3, ((8, 9),), 1)
 
-    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
+    _ = session.propose(decoder_of(model), (first,))
     model.calls.clear()
     session.retire("sequence")
-    _ = session.propose(decoder_of(model), WEIGHTS, (changed,))
+    _ = session.propose(decoder_of(model), (changed,))
 
     request = model.calls[0][0]
-    assert request.cached == 0
+    assert request.history.tokens == 0
     assert request.rows == ((8, 9),)
 
 
@@ -244,11 +310,11 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
     first = DraftRequest("sequence", (1, 2), 1, ((3,),), 1)
     appended = DraftRequest("sequence", (1, 2, 0), 2, ((3, 4),), 1)
 
-    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
+    _ = session.propose(decoder_of(model), (first,))
     model.calls.clear()
-    _ = session.propose(decoder_of(model), WEIGHTS, (appended,))
+    _ = session.propose(decoder_of(model), (appended,))
 
-    assert model.calls[0][0].cached == 2
+    assert model.calls[0][0].history.tokens == 2
     assert model.calls[0][0].rows == ((3, 4),)
 
 
@@ -264,15 +330,15 @@ def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bo
     first = DraftRequest("reused", (1, 2, 3), 2, ((7, 8),), 1)
     replacement = DraftRequest("reused", (3, 2, 1, 0), 3, ((7, 8),), 1)
 
-    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
+    _ = session.propose(decoder_of(model), (first,))
     if reset:
         session.reset()
     else:
         session.retire("reused")
     model.calls.clear()
-    _ = session.propose(decoder_of(model), WEIGHTS, (replacement,))
+    _ = session.propose(decoder_of(model), (replacement,))
 
-    assert model.calls[0][0].cached == 0
+    assert model.calls[0][0].history.tokens == 0
     assert model.calls[0][0].rows == ((7, 8),)
 
 
@@ -287,21 +353,21 @@ def test_session_prefills_cold_cache_and_reuses_known_prefix(model: Model) -> No
     )
     first = DraftRequest("sequence", (1, 2, 3), 2, ((3, 4),), 2)
 
-    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
+    _ = session.propose(decoder_of(model), (first,))
 
-    assert model.calls[0][0].cached == 0
+    assert model.calls[0][0].history.tokens == 0
     model.calls.clear()
 
     next_step = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2)
-    _ = session.propose(decoder_of(model), WEIGHTS, (next_step,))
+    _ = session.propose(decoder_of(model), (next_step,))
 
-    assert model.calls[0][0].cached == 3
+    assert model.calls[0][0].history.tokens == 3
     model.calls.clear()
 
     limited = DraftRequest("sequence", (1, 2, 3, 0), 0, ((3, 4),), 2)
-    _ = session.propose(decoder_of(model), WEIGHTS, (limited,))
+    _ = session.propose(decoder_of(model), (limited,))
 
-    assert model.calls[0][0].cached == 0
+    assert model.calls[0][0].history.tokens == 0
 
 
 def test_session_rebuilds_after_failed_proposal(
@@ -315,7 +381,7 @@ def test_session_rebuilds_after_failed_proposal(
         4,
     )
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
-    _ = session.propose(decoder_of(model), WEIGHTS, (first,))
+    _ = session.propose(decoder_of(model), (first,))
     model.calls.clear()
 
     def fail_after_cache_write(*_args: object) -> None:
@@ -325,13 +391,13 @@ def test_session_rebuilds_after_failed_proposal(
         patch.setattr(session, "_draft_sequential", fail_after_cache_write)
         interrupted = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2)
         with pytest.raises(RuntimeError, match="draft forward failed"):
-            _ = session.propose(decoder_of(model), WEIGHTS, (interrupted,))
+            _ = session.propose(decoder_of(model), (interrupted,))
 
     model.calls.clear()
     retry = DraftRequest("sequence", (1, 2, 3, 0, 1), 4, ((3, 4),), 1)
-    _ = session.propose(decoder_of(model), WEIGHTS, (retry,))
+    _ = session.propose(decoder_of(model), (retry,))
 
-    assert model.calls[0][0].cached == 0
+    assert model.calls[0][0].history.tokens == 0
 
 
 def test_session_refuses_a_model_of_another_cache_layout(model: Model) -> None:
@@ -346,7 +412,7 @@ def test_session_refuses_a_model_of_another_cache_layout(model: Model) -> None:
     request = DraftRequest("sequence", (1, 2, 3), 0, ((3,),), 1)
 
     with pytest.raises(ValueError, match="cache layout differs"):
-        _ = session.propose(decoder_of(model), WEIGHTS, (request,))
+        _ = session.propose(decoder_of(model), (request,))
     assert model.calls == []
 
 
@@ -359,14 +425,14 @@ def test_zero_drafts_skip_the_decoder(model: Model) -> None:
     )
     request = DraftRequest("sequence", (1,), 0, ((0,),), 0)
 
-    assert session.propose(decoder_of(model), WEIGHTS, (request,)) == ((),)
+    assert session.propose(decoder_of(model), (request,)) == ((),)
     assert model.calls == []
 
 
 def test_session_refuses_recurrent_cache_groups(model: Model) -> None:
     model.cache = SimpleNamespace(
         pools=[SimpleNamespace(block=16)],
-        groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.State())],
+        groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Recurrent())],
     )
 
     with pytest.raises(ValueError, match="requires paged attention cache groups"):
@@ -388,7 +454,7 @@ def test_session_clips_drafts_to_remaining_context(model: Model) -> None:
     )
     request = DraftRequest("sequence", (1, 2, 3, 0), 0, ((0,),), 3)
 
-    assert len(session.propose(decoder_of(model), WEIGHTS, (request,))[0]) == 2
+    assert len(session.propose(decoder_of(model), (request,))[0]) == 2
 
 
 def test_session_clips_drafts_to_every_cache_group_capacity(model: Model) -> None:
@@ -401,7 +467,7 @@ def test_session_clips_drafts_to_every_cache_group_capacity(model: Model) -> Non
     )
     request = DraftRequest("sequence", (1, 2, 3, 0, 1), 0, ((10, 11), (20,)), 6)
 
-    assert len(session.propose(decoder_of(model), WEIGHTS, (request,))[0]) == 4
+    assert len(session.propose(decoder_of(model), (request,))[0]) == 4
     assert all(call_request.rows == request.blocks for call in model.calls for call_request in call)
 
 
@@ -422,7 +488,7 @@ def test_validates_vocabulary_cache_layout_and_context() -> None:
         validate_draft_decoder(
             target,
             cast(
-                engine.Decoder,
+                engine.Decoder[engine.Storage],
                 cast(
                     object,
                     SimpleNamespace(
@@ -430,7 +496,7 @@ def test_validates_vocabulary_cache_layout_and_context() -> None:
                         window=2048,
                         cache=SimpleNamespace(
                             pools=[SimpleNamespace(block=16)],
-                            groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.State())],
+                            groups=[SimpleNamespace(pool=0, kind=engine.decoder.Kind.Recurrent())],
                         ),
                     ),
                 ),
@@ -506,7 +572,7 @@ def test_session_keeps_each_call_within_prompt_slots(model: Model) -> None:
         DraftRequest(f"sequence-{index}", (1, 2, 0), 0, ((index,),), 2) for index in range(9)
     )
 
-    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), WEIGHTS, requests))
+    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), requests))
     assert len(model.calls) == 2
 
 
@@ -531,7 +597,7 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
         DraftRequest("other", prompt, 0, ((8, 9),), 2),
     )
 
-    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), WEIGHTS, requests))
+    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), requests))
     assert [request.rows for request in model.calls[0]] == [((5, 6),), ((8, 9),)]
     assert [request.rows for request in model.calls[1]] == [((5, 7),)]
 

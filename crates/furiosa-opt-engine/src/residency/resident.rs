@@ -6,6 +6,7 @@ use super::parameter::{Closing, Destination, Owner, Parameter};
 use furiosa_opt_models::tensor::memory::Hbm;
 use furiosa_opt_models::tensor::memory::residency::{Leaves, Path, Residency, Visit};
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::DeviceOutput;
 use std::{collections::BTreeSet, convert::Infallible, io, sync::Arc};
 
 pub(crate) struct Resident<T: Residency> {
@@ -231,20 +232,20 @@ impl Launches<'_> {
         input: I,
     ) -> io::Result<O>
     where
-        M: DeviceSend + furiosa_opt_models::Module<I, E, S, Output = O> + Sync,
-        I: DeviceSend + Send,
-        E: DeviceSend + Send,
-        S: DeviceSend + Send,
-        O: furiosa_opt_std::runtime::DeviceOutput,
-        F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+        M: DeviceSend,
+        I: DeviceSend,
+        E: DeviceSend,
+        S: DeviceSend,
+        O: DeviceOutput,
+        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
     {
-        let (output, _) = self.forward_tracked(module, entry, env, state, input)?;
+        let (output, _) = self.submit(module, entry, env, state, input)?;
         Ok(output)
     }
 
     /// Retain completion both for the weight readers and for the caller's input/scratch owner.
     /// Request cleanup must drain that completion before releasing or reusing those buffers.
-    pub(crate) fn forward_tracked<M, F, I, E, S, O>(
+    pub(crate) fn submit<M, F, I, E, S, O>(
         &mut self,
         module: M,
         entry: F,
@@ -253,23 +254,21 @@ impl Launches<'_> {
         input: I,
     ) -> io::Result<(O, Arc<Completion>)>
     where
-        M: DeviceSend + furiosa_opt_models::Module<I, E, S, Output = O> + Sync,
-        I: DeviceSend + Send,
-        E: DeviceSend + Send,
-        S: DeviceSend + Send,
-        O: furiosa_opt_std::runtime::DeviceOutput,
-        F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+        M: DeviceSend,
+        I: DeviceSend,
+        E: DeviceSend,
+        S: DeviceSend,
+        O: DeviceOutput,
+        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
     {
-        let (output, work) =
-            crate::Function::new(module, entry).forward_tracked(self.device, env, state, input)?;
-        let work = Arc::new(work);
-        self.launched.push(Arc::clone(&work));
+        let mut output = O::alloc(self.device).map_err(io::Error::other)?;
+        let work = self.submit_into(module, entry, env, state, input, &mut output)?;
         Ok((output, work))
     }
 
     /// Submit into a retained caller-owned workspace slot and register accepted weight readers.
     /// The caller keeps that slot and every input alive until the returned completion ends.
-    pub(crate) fn forward_into_tracked<M, F, I, E, S, O>(
+    pub(crate) fn submit_into<M, F, I, E, S, O>(
         &mut self,
         module: M,
         entry: F,
@@ -279,20 +278,20 @@ impl Launches<'_> {
         output: &mut O,
     ) -> io::Result<Arc<Completion>>
     where
-        M: DeviceSend + furiosa_opt_models::Module<I, E, S, Output = O> + Sync,
-        I: DeviceSend + Send,
-        E: DeviceSend + Send,
-        S: DeviceSend + Send,
-        O: furiosa_opt_std::runtime::DeviceOutput,
-        F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+        M: DeviceSend,
+        I: DeviceSend,
+        E: DeviceSend,
+        S: DeviceSend,
+        O: DeviceOutput,
+        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
     {
-        let work = Arc::new(crate::Function::new(module, entry).forward_into_tracked(
-            self.device,
-            env,
-            state,
-            input,
-            output,
-        )?);
+        let accepted = crate::Function::new(module, entry)
+            .prepare(self.device, env, state, input)
+            .output(output)
+            .submit()
+            .accepted()
+            .map_err(io::Error::other)?;
+        let work = Arc::new(Completion::new(accepted));
         self.launched.push(Arc::clone(&work));
         Ok(work)
     }
@@ -549,7 +548,7 @@ mod tests {
                 futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
             let output = ready
                 .launch(&mut device.lock().unwrap(), |launches, tree| {
-                    launches.forward(tree, crate::forward_four, (), &mut (), ())
+                    launches.forward(tree, crate::entry::four, (), &mut (), ())
                 })
                 .unwrap();
             view.to_host().unwrap();

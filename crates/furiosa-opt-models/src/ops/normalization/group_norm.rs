@@ -1,7 +1,7 @@
 //! Normalization of each channel group over its channels and spatial extent.
 
 use crate::Op;
-use crate::tensor::image::Image;
+use crate::ops::image::Image;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

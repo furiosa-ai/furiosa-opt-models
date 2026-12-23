@@ -12,9 +12,12 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, Decoder};
+use furiosa_opt_engine::decoder::{
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+};
+use furiosa_opt_engine::{Checkpoint, Decoder, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
+use safetensors::Dtype;
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
@@ -49,8 +52,10 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
-    let weights = model.load(&mut device, &checkpoint).unwrap();
+    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
     let limits = model.limits();
     let (chunk, block) = (
         limits.rows,
@@ -96,31 +101,35 @@ fn measure((repo, revision): (&str, &str)) {
             .await
             .unwrap();
         for (case, cached, tokens, count) in cases {
-            let requests: Vec<Request> = (0..count)
-                .map(|row| Request {
-                    rows: vec![
-                        (0..used(cached, tokens))
-                            .map(|block| (block + row * blocks) as u32)
-                            .collect(),
-                    ],
-                    cached,
-                    tokens: Rows::new(&ids, row * tokens..(row + 1) * tokens).unwrap(),
-                    keep: Keep::Last,
-                    adapter: None,
-                    positions: None,
-                    mask: None,
-                    overrides: Vec::new(),
-                })
-                .collect();
+            let total = count * tokens;
+            let buffer = ids.alias(0..total * size_of::<i32>()).unwrap();
+            let batch = Batch {
+                input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![total], Dtype::I32)),
+                position: Position::Sequential,
+                sequences: (0..count)
+                    .map(|row| Sequence {
+                        len: tokens,
+                        history: History {
+                            tokens: cached,
+                            groups: vec![cache::Slot::Paged(
+                                (0..used(cached, tokens))
+                                    .map(|block| (block + row * blocks) as u32)
+                                    .collect(),
+                            )],
+                        },
+                        mask: Mask::Causal,
+                        keep: Keep::Last,
+                        adapter: None,
+                    })
+                    .collect(),
+            };
             for sample in 0..WARMUPS + REPETITIONS {
                 let span = match sample.checked_sub(WARMUPS) {
                     Some(step) => tracing::info_span!("forward", case, step = step + 1),
                     None => tracing::Span::none(),
                 };
                 async {
-                    let _rows = model
-                        .forward(&mut device, &weights, &cache, &requests, &[])
-                        .await?;
+                    let _rows = model.forward(&mut device, &cache, &batch).await?;
                     // Profile readbacks record a launch's kernel spans after it ends, so the
                     // call's span closes only once the device and those readbacks are done.
                     device.synchronize().await.map_err(io::Error::other)

@@ -6,13 +6,14 @@ use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::embedding::{Embedding, Table};
 use crate::ops::index::gather::{self, Rows};
 use crate::ops::index::scatter::Store;
-use crate::ops::linear::affine::{self, COLUMNS, Weights};
+use crate::ops::linear::affine::{self, COLUMNS};
 use crate::ops::linear::stream::{Columns, ToDm};
-use crate::ops::linear::{Affine, Bias, Biased};
+use crate::ops::linear::{Affine, Biased};
 use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
 use crate::tensor::live::Live;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::{axis::Tile, parallel::Chip};
 use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
@@ -361,11 +362,44 @@ where
         context.checkpoint(from, |cx| {
             cx.field("head", "", |cx| {
                 cx.field("weight", "weight", |cx| {
-                    cx.rule(|cx| cx.overwrite::<W>(from, write), |_, ()| Ok(()))
+                    cx.optional(|cx| cx.overwrite::<W>(from, write))
                 })
             })
         })?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, H: AxisName, V: AxisName, W, B, I> Load<(&'a Tree<H, V, W, B, I>, &'s Checkpoint)>
+    for Tree<H, V, W, B, I>
+where
+    W: for<'t> Load<&'t Table<'t, V, H>> + Load<&'a W>,
+    B: Load<&'a B>,
+    Argmax<V, Chip, I>: Load<&'a Argmax<V, Chip, I>>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Tree<H, V, W, B, I>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let weight = cx.field("head", "", |cx| {
+                cx.field("weight", "weight", |cx| {
+                    cx.compare(from)?;
+                    if from.header(&cx.name()).is_none() {
+                        return W::load(cx, &old.head.weight);
+                    }
+                    let table = Embedding::<V, H, Chip>::table(from, cx)?;
+                    W::load(cx, &*table)
+                })
+            })?;
+            let bias = cx.field("head", "", |cx| {
+                cx.field("bias", "bias", |cx| B::load(cx, &old.head.bias))
+            })?;
+            let argmax = cx.field("argmax", "argmax", |cx| {
+                Argmax::<V, Chip, I>::load(cx, &old.argmax)
+            })?;
+            Ok(Greedy::new(Affine::new(weight, bias), argmax))
+        })
     }
 }
 
@@ -453,14 +487,11 @@ where
 /// A sequence classifier's score head: one FP32 row of `H` coefficients per label, at most
 /// [`COLUMNS`] labels, whose scores are dot products plus any loaded per-label bias.
 #[derive(DeviceSend)]
-pub struct Classifier<H: AxisName>(Affine<Weights<H>, Bias>);
+pub struct Classifier<H: AxisName, X: Memory = Hbm>(
+    Affine<Slice<X::Tensor<f32, m![1], m![H]>>, Slice<X::Tensor<f32, m![1], m![4]>>>,
+);
 
 impl<H: AxisName> Classifier<H> {
-    /// The score head's label count, retained as the number of loaded weight rows.
-    pub fn num_labels(&self) -> usize {
-        self.0.weight.len()
-    }
-
     /// The scores of the rows `selected` names among a launch's normalized rows `hidden`, label
     /// columns first, into the first rows of `scores`; called once the rows' last effect is issued.
     pub(crate) fn read<Capacity: AxisName>(
@@ -497,92 +528,109 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
     }
 }
 
+impl<H: AxisName, X: Memory> Classifier<H, X> {
+    fn rows(cx: &mut Context<'_>, from: &Checkpoint) -> Result<Vec<Vec<f32>>, LoadError> {
+        let config = from.config();
+        let tokens = config.get("classifier_from_token");
+        let name = match (tokens, config["tie_word_embeddings"].as_bool()) {
+            (None, _) => cx.field("weight", "weight", |cx| cx.name()),
+            (Some(_), Some(true)) => cx.sibling("model.embed_tokens.weight"),
+            (Some(_), _) => cx.sibling("lm_head.weight"),
+        };
+        cx.read(&name);
+        let view = from
+            .get(&name)
+            .ok_or_else(|| LoadError::Missing(vec![name.clone()]))?;
+        let invalid = |name: &str, reason: String| LoadError::InvalidData {
+            name: name.into(),
+            reason,
+        };
+        let values = Checkpoint::floats(&view)
+            .ok_or_else(|| invalid(&name, format!("stored as {:?}", view.dtype())))?;
+        if view.shape().len() != 2 || view.shape()[1] != H::SIZE {
+            return Err(invalid(
+                &name,
+                format!("shape {:?}, rows of {} features", view.shape(), H::SIZE),
+            ));
+        }
+        let row = |index: usize| values[index * H::SIZE..][..H::SIZE].to_vec();
+        let rows: Vec<Vec<f32>> = match tokens {
+            None => (0..view.shape()[0]).map(row).collect(),
+            Some(tokens) => {
+                let key = "config.json:classifier_from_token";
+                cx.read(key);
+                let tokens = tokens
+                    .as_array()
+                    .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
+                let ids = tokens.iter().map(|token| {
+                    let token = token
+                        .as_str()
+                        .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
+                    let id = from.token(token)? as usize;
+                    match id < view.shape()[0] {
+                        true => Ok(row(id)),
+                        false => Err(invalid(key, format!("{token} has no head row"))),
+                    }
+                });
+                let rows = ids.collect::<Result<Vec<_>, _>>()?;
+                let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
+                let method = match config["method"].as_str() {
+                    Some(method) => method,
+                    None if original => "from_2_way_softmax",
+                    None => "no_post_processing",
+                };
+                match (method, rows.as_slice()) {
+                    ("no_post_processing", _) => rows,
+                    ("from_2_way_softmax", [no, yes]) => {
+                        vec![yes.iter().zip(no).map(|(yes, no)| yes - no).collect()]
+                    }
+                    (method, _) => {
+                        return Err(LoadError::Unsupported {
+                            name: "config.json:method".into(),
+                            reason: format!("{method} of {} tokens", rows.len()),
+                        });
+                    }
+                }
+            }
+        };
+        if !(1..=COLUMNS).contains(&rows.len()) {
+            return Err(LoadError::Unsupported {
+                name,
+                reason: format!("{} labels, a head compiles 1 to {COLUMNS}", rows.len()),
+            });
+        }
+        Ok(rows)
+    }
+}
+
 /// The rows of `weight`, `[labels, H]`, and optional `bias`, `[labels]`; or, when the config names
 /// `classifier_from_token`, vLLM's conversion of the vocabulary head: those tokens' rows of the
 /// sibling `lm_head.weight`, or of `model.embed_tokens.weight` when tied, the second less the first
 /// when `method` is `from_2_way_softmax`, which `is_original_qwen3_reranker` implies.
-impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
+impl<'a, H: AxisName, X: Memory> Load<&'a Checkpoint> for Classifier<H, X>
+where
+    X::Tensor<f32, m![1], m![H]>: Load<HostTensor<f32, m![H]>>,
+    X::Tensor<f32, m![1], m![4]>: Load<HostTensor<f32, m![4]>>,
+{
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            let config = from.config();
-            let tokens = config.get("classifier_from_token");
-            let name = match (tokens, config["tie_word_embeddings"].as_bool()) {
-                (None, _) => cx.field("weight", "weight", |cx| cx.name()),
-                (Some(_), Some(true)) => cx.sibling("model.embed_tokens.weight"),
-                (Some(_), _) => cx.sibling("lm_head.weight"),
-            };
-            cx.read(&name);
-            let view = from
-                .get(&name)
-                .ok_or_else(|| LoadError::Missing(vec![name.clone()]))?;
-            let invalid = |name: &str, reason: String| LoadError::InvalidData {
-                name: name.into(),
-                reason,
-            };
-            let values = Checkpoint::floats(&view)
-                .ok_or_else(|| invalid(&name, format!("stored as {:?}", view.dtype())))?;
-            if view.shape().len() != 2 || view.shape()[1] != H::SIZE {
-                return Err(invalid(
-                    &name,
-                    format!("shape {:?}, rows of {} features", view.shape(), H::SIZE),
-                ));
-            }
-            let row = |index: usize| values[index * H::SIZE..][..H::SIZE].to_vec();
-            let rows: Vec<Vec<f32>> = match tokens {
-                None => (0..view.shape()[0]).map(row).collect(),
-                Some(tokens) => {
-                    let key = "config.json:classifier_from_token";
-                    cx.read(key);
-                    let tokens = tokens
-                        .as_array()
-                        .ok_or_else(|| invalid(key, format!("{tokens} is no list of tokens")))?;
-                    let ids = tokens.iter().map(|token| {
-                        let token = token
-                            .as_str()
-                            .ok_or_else(|| invalid(key, format!("{token} is no token")))?;
-                        let id = from.token(token)? as usize;
-                        match id < view.shape()[0] {
-                            true => Ok(row(id)),
-                            false => Err(invalid(key, format!("{token} has no head row"))),
-                        }
-                    });
-                    let rows = ids.collect::<Result<Vec<_>, _>>()?;
-                    let original = config["is_original_qwen3_reranker"].as_bool() == Some(true);
-                    let method = match config["method"].as_str() {
-                        Some(method) => method,
-                        None if original => "from_2_way_softmax",
-                        None => "no_post_processing",
-                    };
-                    match (method, rows.as_slice()) {
-                        ("no_post_processing", _) => rows,
-                        ("from_2_way_softmax", [no, yes]) => {
-                            vec![yes.iter().zip(no).map(|(yes, no)| yes - no).collect()]
-                        }
-                        (method, _) => {
-                            return Err(LoadError::Unsupported {
-                                name: "config.json:method".into(),
-                                reason: format!("{method} of {} tokens", rows.len()),
-                            });
-                        }
-                    }
-                }
-            };
-            if !(1..=COLUMNS).contains(&rows.len()) {
-                return Err(LoadError::Unsupported {
-                    name,
-                    reason: format!("{} labels, a head compiles 1 to {COLUMNS}", rows.len()),
-                });
-            }
+            let rows = Self::rows(cx, from)?;
             let labels = rows.len();
             let weights = rows.into_iter().enumerate().map(|(label, row)| {
                 cx.field(&label.to_string(), "", |cx| {
-                    cx.upload::<f32, m![1], m![H], m![H]>(&HostTensor::from_vec(row))
+                    <X::Tensor<f32, m![1], m![H]> as Load<HostTensor<f32, m![H]>>>::load(
+                        cx,
+                        HostTensor::from_vec(row),
+                    )
                 })
             });
             let weights = weights.collect::<Result<Vec<_>, _>>()?;
             // vLLM's conversion of the vocabulary head adds no bias, whatever `score.bias` holds.
-            let biases = match tokens {
-                Some(_) => Vec::new(),
+            let biases = match from.config().get("classifier_from_token") {
+                Some(_) => {
+                    cx.ignore("bias");
+                    Vec::new()
+                }
                 None => cx.field("bias", "bias", |cx| {
                     let name = cx.name();
                     let Some(rows) = classifier_bias(from, &name, labels)? else {
@@ -591,7 +639,10 @@ impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
                     cx.read(&name);
                     let biases = rows.into_iter().enumerate().map(|(label, row)| {
                         cx.field(&label.to_string(), "", |cx| {
-                            cx.upload::<f32, m![1], m![4], m![4]>(&HostTensor::from_vec(row))
+                            <X::Tensor<f32, m![1], m![4]> as Load<HostTensor<f32, m![4]>>>::load(
+                                cx,
+                                HostTensor::from_vec(row),
+                            )
                         })
                     });
                     biases.collect::<Result<Vec<_>, _>>()
@@ -599,6 +650,187 @@ impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
             };
             Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
         })
+    }
+}
+
+impl<'a, H: AxisName, X: Memory, Y: Memory> Load<&'a Classifier<H, Y>> for Classifier<H, X>
+where
+    X::Tensor<f32, m![1], m![H]>: Load<&'a Y::Tensor<f32, m![1], m![H]>>,
+    X::Tensor<f32, m![1], m![4]>: Load<&'a Y::Tensor<f32, m![1], m![4]>>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Classifier<H, Y>) -> Result<Self, LoadError> {
+        let weights = from
+            .0
+            .weight
+            .iter()
+            .enumerate()
+            .map(|(label, row)| context.field(&label.to_string(), "", |cx| Load::load(cx, row)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let bias = context.field("bias", "bias", |cx| {
+            from.0
+                .bias
+                .iter()
+                .enumerate()
+                .map(|(label, row)| cx.field(&label.to_string(), "", |cx| Load::load(cx, row)))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        Ok(Self(Affine::new(Slice::from(weights), Slice::from(bias))))
+    }
+}
+
+impl<'a, 's, H: AxisName, X: Memory> Load<(&'a Classifier<H, X>, &'s Checkpoint)>
+    for Classifier<H, X>
+where
+    X::Tensor<f32, m![1], m![H]>:
+        Load<HostTensor<f32, m![H]>> + Load<&'a X::Tensor<f32, m![1], m![H]>>,
+    X::Tensor<f32, m![1], m![4]>:
+        Load<HostTensor<f32, m![4]>> + Load<&'a X::Tensor<f32, m![1], m![4]>>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Classifier<H, X>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let weights = match cx.optional(|cx| {
+                let rows = Self::rows(cx, from)?;
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(label, row)| {
+                        cx.field(&label.to_string(), "", |cx| {
+                            <X::Tensor<f32, m![1], m![H]> as Load<HostTensor<f32, m![H]>>>::load(
+                                cx,
+                                HostTensor::from_vec(row),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })? {
+                Some(value) => value,
+                None => old
+                    .0
+                    .weight
+                    .iter()
+                    .enumerate()
+                    .map(|(label, row)| cx.field(&label.to_string(), "", |cx| Load::load(cx, row)))
+                    .collect::<Result<Vec<_>, _>>()?,
+            };
+            let biases = match from.config().get("classifier_from_token") {
+                Some(_) => {
+                    cx.ignore("bias");
+                    Vec::new()
+                }
+                None => cx.field("bias", "bias", |cx| {
+                    let name = cx.name();
+                    let Some(rows) = classifier_bias(from, &name, weights.len())? else {
+                        if !old.0.bias.is_empty() && old.0.bias.len() != weights.len() {
+                            return Err(LoadError::InvalidData {
+                                name,
+                                reason: format!(
+                                    "{} labels, the loaded bias holds {}",
+                                    weights.len(),
+                                    old.0.bias.len()
+                                ),
+                            });
+                        }
+                        return old
+                            .0
+                            .bias
+                            .iter()
+                            .enumerate()
+                            .map(|(label, row)| {
+                                cx.field(&label.to_string(), "", |cx| Load::load(cx, row))
+                            })
+                            .collect::<Result<Vec<_>, _>>();
+                    };
+                    cx.read(&name);
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(label, row)| {
+                            cx.field(&label.to_string(), "", |cx| {
+                                        <X::Tensor<f32, m![1], m![4]> as Load<
+                                            HostTensor<f32, m![4]>,
+                                        >>::load(
+                                            cx, HostTensor::from_vec(row)
+                                        )
+                                    })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                })?,
+            };
+            Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
+        })
+    }
+}
+
+impl<'t, 's, H: AxisName, X: Memory> Load<(&'t mut Classifier<H, X>, &'s Checkpoint)>
+    for &'t mut Classifier<H, X>
+where
+    for<'u> &'u mut X::Tensor<f32, m![1], m![H]>:
+        Load<(&'u mut X::Tensor<f32, m![1], m![H]>, HostTensor<f32, m![H]>)>,
+    for<'u> &'u mut X::Tensor<f32, m![1], m![4]>:
+        Load<(&'u mut X::Tensor<f32, m![1], m![4]>, HostTensor<f32, m![4]>)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Classifier<H, X>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            if let Some(rows) = cx.optional(|cx| Classifier::<H, X>::rows(cx, from))? {
+                if rows.len() != into.0.weight.len() {
+                    return Err(LoadError::InvalidData {
+                        name: cx.name(),
+                        reason: format!(
+                            "{} labels, the loaded head holds {}",
+                            rows.len(),
+                            into.0.weight.len()
+                        ),
+                    });
+                }
+                for (label, (slot, row)) in into.0.weight.iter_mut().zip(rows).enumerate() {
+                    cx.field(&label.to_string(), "", |cx| {
+                        <&mut X::Tensor<f32, m![1], m![H]> as Load<(
+                            &mut X::Tensor<f32, m![1], m![H]>,
+                            HostTensor<f32, m![H]>,
+                        )>>::load(cx, (slot, HostTensor::from_vec(row)))
+                        .map(drop)
+                    })?;
+                }
+            }
+            match from.config().get("classifier_from_token") {
+                Some(_) => cx.ignore("bias"),
+                None => cx.field("bias", "bias", |cx| {
+                    let name = cx.name();
+                    let Some(rows) = classifier_bias(from, &name, into.0.weight.len())? else {
+                        return Ok(());
+                    };
+                    cx.read(&name);
+                    if rows.len() != into.0.bias.len() {
+                        return Err(LoadError::InvalidData {
+                            name,
+                            reason: format!(
+                                "{} bias values, the loaded head holds {}",
+                                rows.len(),
+                                into.0.bias.len()
+                            ),
+                        });
+                    }
+                    for (label, (slot, row)) in into.0.bias.iter_mut().zip(rows).enumerate() {
+                        cx.field(&label.to_string(), "", |cx| {
+                            <&mut X::Tensor<f32, m![1], m![4]> as Load<(
+                                &mut X::Tensor<f32, m![1], m![4]>,
+                                HostTensor<f32, m![4]>,
+                            )>>::load(
+                                cx, (slot, HostTensor::from_vec(row))
+                            )
+                            .map(drop)
+                        })?;
+                    }
+                    Ok(())
+                })?,
+            }
+            Ok(())
+        })?;
+        Ok(into)
     }
 }
 
@@ -729,6 +961,92 @@ mod tests {
             .insert("score.bias", safetensors::Dtype::I32, &[2], vec![0; 8])
             .unwrap();
         assert!(invalid(classifier_bias(&checkpoint, "score.bias", 2)));
+    }
+
+    /// Replacing a classifier updates `weight` and `bias` independently, preserving untouched
+    /// leaves via shared `Arc` handles.
+    #[test]
+    fn classifier_replace_preserves_weight_and_bias_independently() {
+        use crate::tensor::memory::Host;
+        use std::sync::Arc;
+
+        let f32_bytes =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let weight_row = |fill: f32| vec![fill; Hidden::SIZE];
+        let full_weight = |a: f32, b: f32| [weight_row(a), weight_row(b)].concat();
+
+        let mut base = Checkpoint::default();
+        base.insert(
+            "weight",
+            safetensors::Dtype::F32,
+            &[2, Hidden::SIZE],
+            f32_bytes(&full_weight(1.0, 2.0)),
+        )
+        .unwrap();
+        base.insert(
+            "bias",
+            safetensors::Dtype::F32,
+            &[2],
+            f32_bytes(&[1.5, -2.5]),
+        )
+        .unwrap();
+        let old = Classifier::<Hidden, Host>::load(&mut Context::new(None), &base).unwrap();
+
+        let mut weight_only = Checkpoint::default();
+        weight_only
+            .insert(
+                "weight",
+                safetensors::Dtype::F32,
+                &[2, Hidden::SIZE],
+                f32_bytes(&full_weight(3.0, 4.0)),
+            )
+            .unwrap();
+        let weight_replaced =
+            Classifier::<Hidden, Host>::load(&mut Context::new(None), (&old, &weight_only))
+                .unwrap();
+        assert!(!Arc::ptr_eq(&old.0.weight[0], &weight_replaced.0.weight[0]));
+        assert_eq!(
+            (*weight_replaced.0.weight[0]).clone().into_vec(),
+            weight_row(3.0)
+        );
+        assert_eq!(
+            (*weight_replaced.0.weight[1]).clone().into_vec(),
+            weight_row(4.0)
+        );
+        assert_eq!(weight_replaced.0.bias.len(), 2);
+        assert!(Arc::ptr_eq(&old.0.bias[0], &weight_replaced.0.bias[0]));
+        assert!(Arc::ptr_eq(&old.0.bias[1], &weight_replaced.0.bias[1]));
+        assert_eq!(
+            (*weight_replaced.0.bias[0]).clone().into_vec(),
+            [1.5, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            (*weight_replaced.0.bias[1]).clone().into_vec(),
+            [-2.5, 0.0, 0.0, 0.0]
+        );
+
+        let mut bias_only = Checkpoint::default();
+        bias_only
+            .insert(
+                "bias",
+                safetensors::Dtype::F32,
+                &[2],
+                f32_bytes(&[3.25, -4.0]),
+            )
+            .unwrap();
+        let bias_replaced =
+            Classifier::<Hidden, Host>::load(&mut Context::new(None), (&old, &bias_only)).unwrap();
+        assert!(Arc::ptr_eq(&old.0.weight[0], &bias_replaced.0.weight[0]));
+        assert!(Arc::ptr_eq(&old.0.weight[1], &bias_replaced.0.weight[1]));
+        assert!(!Arc::ptr_eq(&old.0.bias[0], &bias_replaced.0.bias[0]));
+        assert_eq!(
+            (*bias_replaced.0.bias[0]).clone().into_vec(),
+            [3.25, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            (*bias_replaced.0.bias[1]).clone().into_vec(),
+            [-4.0, 0.0, 0.0, 0.0]
+        );
     }
 
     #[device(chip = 1)]

@@ -1,13 +1,15 @@
 //! Packed gate/up weights: 1024-feature slabs staged for the MLP contraction kernels.
 use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::Weights;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
+use std::collections::VecDeque;
 
 #[derive(DeviceSend, crate::load::Load)]
-pub struct Panels<I: AxisName, O: AxisName> {
+pub struct Panels<I: AxisName, O: AxisName, X: Memory = Hbm> {
     #[load(rename = "")]
-    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>>,
+    pub weights: Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>,
 }
 
 pub type Stored<I, O> = m![
@@ -67,20 +69,34 @@ impl<I: AxisName, O: AxisName> Panels<I, O> {
     }
 }
 
-impl<I: AxisName, O: AxisName, const N: usize> View<N> for Panels<I, O> {
-    type Storage = <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::Storage;
+impl<I: AxisName, O: AxisName, X: Memory, const N: usize> View<N> for Panels<I, O, X>
+where
+    Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>:
+        View<N, Layer = Weights<I, O, Stored<I, O>, StoredScales<I, O>, X>>,
+{
+    type Storage = <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::Storage;
     type Layer = Self;
+    const IN_PLACE: bool =
+        <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::IN_PLACE;
     fn view(storage: &Self::Storage, layer: usize) -> Self {
         Self {
-            weights: <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::view(
+            weights: <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::view(
                 storage, layer,
             ),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <Weights<I, O, Stored<I, O>, StoredScales<I, O>> as View<N>>::stack(
+    fn stack(
+        layers: [Self; N],
+        cx: &mut crate::load::Context<'_>,
+    ) -> Result<Self::Storage, crate::load::LoadError> {
+        <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::stack(
             layers.map(|layer| layer.weights),
             cx,
         )
+    }
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <Weights<I, O, Stored<I, O>, StoredScales<I, O>, X> as View<N>>::collect_backings(
+            storage, backings,
+        );
     }
 }

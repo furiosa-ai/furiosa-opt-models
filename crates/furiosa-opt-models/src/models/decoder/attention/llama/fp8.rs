@@ -1,22 +1,22 @@
 //! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
 
-use crate::load::{Checkpoint, Load, LoadError};
+use crate::load::Load;
+use crate::models::Family;
 use crate::models::config::{Exclusion, Exclusions, Scheme, compiled, decoder, scaling::Spectrum};
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
 use crate::models::decoder::{form::TokenScaled, launch};
-use crate::models::{Class, Family, Implements};
 use crate::specialize::attention::Decode;
-use crate::tensor::memory::Memory;
+use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
 /// Llama 3.1 with preserved E4M3 channel weights and dynamic per-token E4M3 activations.
 /// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
 #[derive(DeviceSend, Load)]
-pub struct ForCausalLM {
+pub struct ForCausalLM<Model = launch::Model<Size, TokenScaled, Hbm>> {
     #[load(rename = "")]
-    pub model: launch::Model<Size, TokenScaled>,
+    pub model: Model,
 }
 
 /// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
@@ -32,7 +32,7 @@ pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size {
     const SIZE: &'static str = "8B";
-    const FAMILY: &'static str = "llama";
+    const MODEL_TYPE: &'static str = "llama";
     type Queries = QWidth;
     type Hidden = Hidden;
     type Intermediate = Intermediate;
@@ -100,26 +100,6 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
         compiled("sliding_window", config.sliding_window, None)?;
         config.rotary.bind::<Head, Head>()?;
         Ok(Self)
-    }
-}
-impl Implements for ForCausalLM {
-    const SIZE: &'static str = "8B";
-    const CLASS: Class = Class {
-        family: "llama",
-        name: "ForCausalLM",
-    };
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        Size::parse(source.config()).map_err(|error| {
-            let name = "config.json".into();
-            let reason = error.to_string();
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })?;
-        use crate::models::decoder::Form;
-        <TokenScaled as Form>::REQUIREMENT.admits(source)?;
-        Ok("")
     }
 }
 

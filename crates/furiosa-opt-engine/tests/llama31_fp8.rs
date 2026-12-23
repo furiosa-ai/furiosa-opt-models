@@ -1,8 +1,11 @@
 //! A short native W8A8 continuation through the engine's checkpoint and request boundaries.
-use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Model, Request, Rows};
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Tiling};
+use furiosa_opt_engine::decoder::{
+    Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
+};
+use furiosa_opt_engine::{AsyncModule, Checkpoint, Hbm, Tensor, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
+use safetensors::Dtype;
 use std::process::{Command, Stdio};
 
 const REPO: &str = "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic";
@@ -72,22 +75,26 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                 let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
                 for _ in expected {
                     let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
-                    let tokens = HostBufferSlice::from(&bytes[..])
+                    let buffer = HostBufferSlice::from(&bytes[..])
                         .to_hbm(&mut device.pdma)
                         .await
                         .unwrap();
-                    let request = Request {
-                        rows: vec![blocks.clone()],
-                        cached,
-                        tokens: Rows::new(&tokens, 0..ids.len()).unwrap(),
-                        keep: Keep::Last,
-                        adapter: None,
-                        positions: None,
-                        mask: None,
-                        overrides: Vec::new(),
+                    let batch = Batch {
+                        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32)),
+                        position: Position::Sequential,
+                        sequences: vec![Sequence {
+                            len: ids.len(),
+                            history: History {
+                                tokens: cached,
+                                groups: vec![cache::Slot::Paged(blocks.clone())],
+                            },
+                            mask: Mask::Causal,
+                            keep: Keep::Last,
+                            adapter: None,
+                        }],
                     };
                     let output = model
-                        .forward(&mut device, (), &cache, &[request][..])
+                        .forward(&mut device, (), &cache, &batch)
                         .await
                         .unwrap();
                     let mut bytes = [0; 4];

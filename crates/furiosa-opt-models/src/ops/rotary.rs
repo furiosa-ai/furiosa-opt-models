@@ -2,9 +2,7 @@
 //! position.
 
 use crate::Op;
-use crate::load::Context;
-use crate::load::Load;
-use crate::load::LoadError;
+use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::modules::generic::collection::View;
 use crate::ops::pointwise::cast::Convert;
 use crate::tensor::mapping::Packet;
@@ -1884,12 +1882,15 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M, const N: usize> Vie
 {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Self::new()
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 /// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
@@ -2290,6 +2291,59 @@ pub struct SplitHalf<Head: AxisName, Frequency = HbmTensor<f32, m![1], m![Head /
     pub head: PhantomData<Head>,
 }
 
+impl<'a, Head: AxisName, T: Load<&'a B>, B> Load<&'a SplitHalf<Head, B>> for SplitHalf<Head, T> {
+    fn load(context: &mut Context<'_>, from: &'a SplitHalf<Head, B>) -> Result<Self, LoadError> {
+        Ok(Self {
+            frequency: context.field("frequency", "", |cx| T::load(cx, &from.frequency))?,
+            head: PhantomData,
+        })
+    }
+}
+
+impl<'a, 's, Head: AxisName, T: Load<&'a T>> Load<(&'a SplitHalf<Head, T>, &'s Checkpoint)>
+    for SplitHalf<Head, T>
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a SplitHalf<Head, T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            Ok(Self {
+                frequency: cx.field("frequency", "", |cx| T::load(cx, &old.frequency))?,
+                head: PhantomData,
+            })
+        })
+    }
+}
+
+impl<'t, 's, Head: AxisName, T> Load<(&'t mut SplitHalf<Head, T>, &'s Checkpoint)>
+    for &'t mut SplitHalf<Head, T>
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut SplitHalf<Head, T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |_| Ok::<(), LoadError>(()))?;
+        Ok(into)
+    }
+}
+
+impl<'t, Head: AxisName, T> Load<(&'t mut SplitHalf<Head, T>, SplitHalf<Head, T>)>
+    for &'t mut SplitHalf<Head, T>
+where
+    for<'u> &'u mut T: Load<(&'u mut T, T)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut SplitHalf<Head, T>, SplitHalf<Head, T>),
+    ) -> Result<Self, LoadError> {
+        context.field("frequency", "", |cx| {
+            <&mut T as Load<(&mut T, T)>>::load(cx, (&mut into.frequency, from.frequency))
+        })?;
+        Ok(into)
+    }
+}
+
 impl<D: Scalar, Head: AxisName, Q: AxisName, K: AxisName, R: AxisName>
     crate::Op<(
         (HbmTensor<D, m![1], m![R, Q]>, HbmTensor<D, m![1], m![R, K]>),
@@ -2401,14 +2455,22 @@ pub mod group {
     use crate::ops::linear::query::group::Group;
     use crate::ops::linear::query::{Cluster, SpreadCopies, Tile, fp8};
     use crate::tensor::live::Live;
+    use crate::tensor::memory::{Hbm, Memory};
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
+    use std::sync::Arc;
 
     axes![InputHalf = 2, OutputHalf = 2];
 
     pub type Table<Position, Half> =
         HbmTensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
+
+    pub type HostTable<Position, Half> =
+        Arc<HostTensor<bf16, m![{ Chip }, { m![Position, Half, OutputHalf, InputHalf] }]>>;
+
+    pub type TableIn<Position, Half, X = Hbm> =
+        <X as Memory>::Tensor<bf16, Chip, m![Position, Half, OutputHalf, InputHalf]>;
 
     /// Each position's rotation, a [`Table`] owned or borrowed: what a gather reads.
     pub trait Rotations {
@@ -2433,16 +2495,21 @@ pub mod group {
         }
     }
 
-    /// Each position's rotation at `frequencies`: pair `j` of position `p` turns by `p f_j`, an
-    /// output half the sum over the input halves of `[[cos, -sin], [sin, cos]]` times them, scaled
-    /// by the frequencies' amplitude, for every position the compiled `Position` holds.
-    impl<'f, Head: AxisName, Position: AxisName> Load<&'f super::PairFrequencies<Head>>
-        for SplitHalf<Head, Table<Position, super::Row<Head>>>
-    {
-        fn load(
+    impl<Head: AxisName, T> SplitHalf<Head, T> {
+        fn table<Position: AxisName>(
             context: &mut Context<'_>,
-            frequencies: &'f super::PairFrequencies<Head>,
-        ) -> Result<Self, LoadError> {
+            frequencies: &super::PairFrequencies<Head>,
+        ) -> Result<Self, LoadError>
+        where
+            T: Load<
+                HostTensor<
+                    bf16,
+                    m![{ Chip }, {
+                        m![Position, { Symbol<super::Row<Head>> }, OutputHalf, InputHalf]
+                    }],
+                >,
+            >,
+        {
             let amplitude = f64::from(frequencies.amplitude());
             let pairs = frequencies.pairs();
             let table = (0..Position::SIZE).flat_map(|position| {
@@ -2461,6 +2528,31 @@ pub mod group {
                 frequency: context.field("frequency", "", |cx| Load::load(cx, table))?,
                 head: PhantomData,
             })
+        }
+    }
+
+    /// Each position's rotation at `frequencies`: pair `j` of position `p` turns by `p f_j`, an
+    /// output half the sum over the input halves of `[[cos, -sin], [sin, cos]]` times them, scaled
+    /// by the frequencies' amplitude, for every position the compiled `Position` holds.
+    impl<'f, Head: AxisName, Position: AxisName> Load<&'f super::PairFrequencies<Head>>
+        for SplitHalf<Head, Table<Position, super::Row<Head>>>
+    {
+        fn load(
+            context: &mut Context<'_>,
+            frequencies: &'f super::PairFrequencies<Head>,
+        ) -> Result<Self, LoadError> {
+            Self::table::<Position>(context, frequencies)
+        }
+    }
+
+    impl<'f, Head: AxisName, Position: AxisName> Load<&'f super::PairFrequencies<Head>>
+        for SplitHalf<Head, HostTable<Position, super::Row<Head>>>
+    {
+        fn load(
+            context: &mut Context<'_>,
+            frequencies: &'f super::PairFrequencies<Head>,
+        ) -> Result<Self, LoadError> {
+            Self::table::<Position>(context, frequencies)
         }
     }
     pub(crate) type Rotation<S, Half> =

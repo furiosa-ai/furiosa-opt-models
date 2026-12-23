@@ -16,6 +16,14 @@ pub type Weights<Hidden, Heads, Head> = StoredRows<
     Channel,
 >;
 
+pub type WeightsIn<Hidden, Heads, Head, X = Hbm> = StoredRows<
+    m![Hidden],
+    m![Heads, Head],
+    StoredIn<Hidden, Heads, Head, X>,
+    HeadScalesIn<Heads, Head, bf16, X>,
+    Channel,
+>;
+
 pub(crate) struct Prepared<Hidden: AxisName, Heads: AxisName, Head: AxisName> {
     weight: Weight<Hidden, Heads, Head>,
     scale: ValueScale<Hidden, Heads, Head, bf16>,

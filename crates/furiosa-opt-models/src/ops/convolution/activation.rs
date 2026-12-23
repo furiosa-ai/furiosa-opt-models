@@ -98,22 +98,20 @@ where
         (into, from): (&'t mut Snake<C, X, I, F>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| Snake::<C, X, I, F>::forms(from, cx),
-                |cx, (periods, offset, weight)| {
-                    cx.field("periods", "", |cx| {
-                        <&mut I as Load<_>>::load(cx, (&mut into.periods, periods))
-                    })?;
-                    cx.field("offset", "", |cx| {
-                        <&mut I as Load<_>>::load(cx, (&mut into.offset, offset))
-                    })?;
-                    cx.field("weight", "", |cx| {
-                        <&mut F as Load<_>>::load(cx, (&mut into.weight, weight))
-                    })
-                    .map(drop)
-                },
-            )
-            .map(drop)
+            if let Some((periods, offset, weight)) =
+                cx.optional(|cx| Snake::<C, X, I, F>::forms(from, cx))?
+            {
+                cx.field("periods", "", |cx| {
+                    <&mut I as Load<_>>::load(cx, (&mut into.periods, periods))
+                })?;
+                cx.field("offset", "", |cx| {
+                    <&mut I as Load<_>>::load(cx, (&mut into.offset, offset))
+                })?;
+                cx.field("weight", "", |cx| {
+                    <&mut F as Load<_>>::load(cx, (&mut into.weight, weight))
+                })?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

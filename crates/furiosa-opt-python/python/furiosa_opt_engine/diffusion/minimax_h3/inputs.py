@@ -20,10 +20,10 @@ class DLPackObject(Protocol):
 
 
 class TransformerInputs(TypedDict):
-    prompt: engine.HostTensor
-    video: engine.HostTensor
-    audio: engine.HostTensor
-    positions: engine.HostTensor
+    prompt: engine.Tensor[engine.Host]
+    video: engine.Tensor[engine.Host]
+    audio: engine.Tensor[engine.Host]
+    positions: engine.Tensor[engine.Host]
     times: tuple[float, float]
     text_rows: list[int]
     audio_rows: list[int]
@@ -73,7 +73,7 @@ def transformer_inputs(
     positions = _tensor(img_position_ids, "float64", "img_position_ids")
     if positions.shape != (1, sequence, 3):
         raise ValueError("img_position_ids must be [1, S, 3] FP64")
-    prompt = engine.HostTensor.from_dlpack(prompt_embeds)
+    prompt = engine.Tensor.from_dlpack(prompt_embeds)
     if prompt.dtype != "bfloat16":
         raise ValueError("prompt_embeds must be a host bfloat16 tensor")
 
@@ -140,16 +140,16 @@ def transformer_inputs(
         "video_layout": video_layout,
         "has_rope_table": rope_table is not None,
     }
-    normalized = cast(dict[str, object], engine.minimax_h3.normalize_metadata(metadata))
+    normalized = cast(dict[str, object], engine.diffusion.normalize_metadata(metadata))
 
-    def host(value: NDArray[np.generic]) -> engine.HostTensor:
+    def host(value: NDArray[np.generic]) -> engine.Tensor[engine.Host]:
         try:
-            return engine.HostTensor.from_dlpack(cast("object", value))
+            return engine.Tensor.from_dlpack(cast("object", value))
         except BufferError:
             # NumPy before versioned DLPack cannot export its read-only borrowed views.
             if value.flags.writeable:
                 raise
-            return engine.HostTensor.from_dlpack(cast("object", value.copy()))
+            return engine.Tensor.from_dlpack(cast("object", value.copy()))
 
     return TransformerInputs(
         prompt=prompt,
@@ -168,8 +168,8 @@ def transformer_inputs(
 
 
 def prepare_transformer(
-    component: engine.minimax_h3.Transformer, *args: object, **kwargs: object
-) -> engine.minimax_h3.PreparedStep:
+    component: engine.diffusion.Denoiser, *args: object, **kwargs: object
+) -> engine.diffusion.PreparedStep:
     """Normalize a framework's native H3 call and prepare the engine-owned step."""
     if args:
         raise TypeError("transformer takes forward keyword arguments")

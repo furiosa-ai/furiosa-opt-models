@@ -78,7 +78,7 @@ impl Decoder {
             let work = flight.held_mut();
             let mut waveform: audio::Output = alias(&work.waveform, ..)?;
             let mut state: kernel::State = Default::default();
-            let accepted = launches.forward_into_tracked(
+            let accepted = launches.submit_into(
                 model,
                 kernel::decode,
                 (),
@@ -230,7 +230,7 @@ mod tests {
 
 /// Four-chip launch binding and nested decoder state.
 mod kernel {
-    pub(super) use crate::forward_four as decode;
+    pub(super) use crate::entry::four as decode;
 
     type UnitState = ((), ((), ()));
     type BlockState = (UnitState, (UnitState, UnitState));

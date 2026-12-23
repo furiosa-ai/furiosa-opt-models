@@ -156,12 +156,11 @@ where
                 <&mut T as Load<_>>::load(cx, (&mut into.weight, from))
             })?;
             cx.field("bias", "bias", |cx| {
-                cx.rule(
-                    |cx| widened::<ShiftScale<W>, Chips>(from, cx),
-                    |cx, host| <&mut B as Load<_>>::load(cx, (&mut into.bias, host)).map(drop),
-                )
+                if let Some(host) = cx.optional(|cx| widened::<ShiftScale<W>, Chips>(from, cx))? {
+                    <&mut B as Load<_>>::load(cx, (&mut into.bias, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }
@@ -413,21 +412,21 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("weight", "weight", |cx| {
-                cx.rule(
-                    |cx| Projection::<In, W, Chips, L, T, B>::weight(from, cx),
-                    |cx, build| {
-                        <&mut T as Load<_>>::load(cx, (&mut into.weight, &build as &dyn Fn() -> _))
-                            .map(drop)
-                    },
-                )
+                if let Some(build) =
+                    cx.optional(|cx| Projection::<In, W, Chips, L, T, B>::weight(from, cx))?
+                {
+                    <&mut T as Load<_>>::load(cx, (&mut into.weight, &build as &dyn Fn() -> _))?;
+                }
+                Ok(())
             })?;
             cx.field("bias", "bias", |cx| {
-                cx.rule(
-                    |cx| Projection::<In, W, Chips, L, T, B>::bias(from, cx),
-                    |cx, host| <&mut B as Load<_>>::load(cx, (&mut into.bias, host)).map(drop),
-                )
+                if let Some(host) =
+                    cx.optional(|cx| Projection::<In, W, Chips, L, T, B>::bias(from, cx))?
+                {
+                    <&mut B as Load<_>>::load(cx, (&mut into.bias, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }

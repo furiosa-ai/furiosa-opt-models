@@ -119,6 +119,24 @@ where
     }
 }
 
+impl<'a, 's, X: Memory> Load<(&'a Late<W4A16, X>, &'s Checkpoint)> for Late<W4A16, X>
+where
+    Held<X>: Load<(&'a Held<X>, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Late<W4A16, X>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let input = cx.field("input", "", |cx| W4A16::load(cx, (&old.input, from)))?;
+            let output = cx.field("output", "weight_scale_2", |cx| {
+                Held::<X>::load(cx, (&old.output, from))
+            })?;
+            Ok(Self { input, output })
+        })
+    }
+}
+
 /// A ModelOpt checkpoint's input scale and weight tensor scale: the sum's factor is
 /// `input_scale * weight_scale_2`, the inputs quantize under `input_scale`.
 impl<'a, X: Memory> Load<&'a Checkpoint> for Late<W4A4<X>, X>
@@ -151,21 +169,38 @@ where
         (into, from): (&'t mut Late<W4A4<X>, X>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| scales(from, cx, ["input_scale", "weight_scale_2"]),
-                |cx, [input, weight]| {
-                    let factors = [
-                        (&mut into.output, input * weight),
-                        (&mut into.input.global, 1.0 / input),
-                        (&mut into.input.restore, 1.0 / (1.0 / input)),
-                    ];
-                    factors.into_iter().try_for_each(|(leaf, value)| {
-                        <&mut Held<X> as Load<_>>::load(cx, (leaf, factor(value))).map(drop)
-                    })
-                },
-            )
+            if let Some([input, weight]) =
+                cx.optional(|cx| scales(from, cx, ["input_scale", "weight_scale_2"]))?
+            {
+                let factors = [
+                    (&mut into.output, input * weight),
+                    (&mut into.input.global, 1.0 / input),
+                    (&mut into.input.restore, 1.0 / (1.0 / input)),
+                ];
+                factors.into_iter().try_for_each(|(leaf, value)| {
+                    <&mut Held<X> as Load<_>>::load(cx, (leaf, factor(value))).map(drop)
+                })?;
+            }
+            Ok(())
         })?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, X: Memory> Load<(&'a Late<W4A4<X>, X>, &'s Checkpoint)> for Late<W4A4<X>, X>
+where
+    Self: Load<&'s Checkpoint> + Load<&'a Self>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Late<W4A4<X>, X>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            match cx.optional(|cx| <Self as Load<&'s Checkpoint>>::load(cx, from))? {
+                Some(value) => Ok(value),
+                None => <Self as Load<&'a Self>>::load(cx, old),
+            }
+        })
     }
 }
 

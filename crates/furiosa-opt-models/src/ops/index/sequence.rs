@@ -1,6 +1,6 @@
 //! Concatenation and selection of contiguous token rows and feature columns.
 use crate::Op;
-use crate::tensor::image::Rows;
+use crate::ops::image::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

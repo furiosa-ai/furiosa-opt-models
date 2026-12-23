@@ -121,6 +121,8 @@ class FuriosaPlatform(Platform):
 
             recurrent_state(model_config, vllm_config.cache_config)
             if vllm_config.is_mm_encoder_only:
+                from furiosa_opt_vllm.encoder import Encoder
+
                 # Fail before checkpoint verification may access or download weights.
                 try:
                     _ = adapter_for(model_config.architectures)
@@ -131,7 +133,7 @@ class FuriosaPlatform(Platform):
                     model_config,
                     vllm_config.load_config,
                     "model",
-                    lambda ckpt: engine.Encoder(ckpt, **encoder_loads),
+                    lambda ckpt: Encoder.open(ckpt, **encoder_loads),
                 )
             else:
                 decoder_loads = decoder_options(vllm_config)
@@ -139,7 +141,7 @@ class FuriosaPlatform(Platform):
                     model_config,
                     vllm_config.load_config,
                     "model",
-                    lambda ckpt: engine.Decoder(ckpt, **decoder_loads),
+                    lambda ckpt: engine.Decoder.open(ckpt, **decoder_loads),
                 )
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":

@@ -159,7 +159,9 @@ class Speculation:
     drafts: DraftTokenIds | None = None
 
     def accept(
-        self, tokens: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]], batch: InputBatch
+        self,
+        tokens: Mapping[str, Sequence[tuple[engine.Tensor[engine.Hbm], int]]],
+        batch: InputBatch,
     ) -> dict[str, list[int]]:
         """The tokens greedy rejection keeps of each request's device argmax `tokens`, one per draft
         vLLM's `batch` holds for it and one more: each the output of the call that writes it and

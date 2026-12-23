@@ -42,8 +42,9 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
     ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint(tmp_path)
     with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
-        _ = engine.Decoder(checkpoint)
-    _ = engine.Encoder(checkpoint)
+        _ = engine.Decoder.open(checkpoint)
+    _ = engine.Vision.open(checkpoint)
+    _ = engine.Audio.open(checkpoint)
 
 
 @pytest.mark.usefixtures("platform_env")

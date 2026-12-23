@@ -169,9 +169,9 @@ mod tests {
                     if caller_output {
                         let mut output =
                             Values::alloc(launches.device()).map_err(io::Error::other)?;
-                        launches.forward_into_tracked(
+                        launches.submit_into(
                             Copy,
-                            crate::forward_four,
+                            crate::entry::four,
                             (),
                             &mut (),
                             *input,
@@ -179,7 +179,7 @@ mod tests {
                         )?;
                         Ok(output)
                     } else {
-                        launches.forward(Copy, crate::forward_four, (), &mut (), *input)
+                        launches.forward(Copy, crate::entry::four, (), &mut (), *input)
                     }
                 })
                 .unwrap();

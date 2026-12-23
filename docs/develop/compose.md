@@ -102,7 +102,7 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 `furiosa_opt_engine::forward` is the `#[device]` entry that runs a module on the env, state and input of its launch:
 
 ```rust
---8<-- "crates/furiosa-opt-engine/src/function.rs:entry"
+--8<-- "crates/furiosa-opt-engine/src/module.rs:entry"
 ```
 
 Each launch compiles the entry for its module and argument types, so a model adds no entry of its own.
@@ -120,7 +120,7 @@ A model's weights are the leaves of its tree.
 - **Fields carry the checkpoint's names.** `Named<"name", M>` names a generic child, as Qwen3's `Named<"embed_tokens", ..>` does ([`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/models/decoder/attention/qwen3/mod.rs)). Attributes cover what the tree does not share with the checkpoint, such as fused projections, config values or the scales of the [quantized formats](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/load/quantization/mod.rs).
 - **Loads are strict.** A name the tree reads that the checkpoint lacks fails the load, and so does a checkpoint name that no field reads and no `ignore` prefix covers. A checkpoint that does not match the tree never loads in part.
 - **Tying is decided by type.** A size's geometry type fixes whether its head ties to its embedding, and the config must agree, so an untied fine-tune of a tied size is another size type. A tied leaf shares its target's HBM.
-- **Updates write in place.** An [`Update`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/load/update.rs) writes new weights into a loaded tree as their chunks arrive, keeping its structure and ties. If a write fails after the device took it, the tree's values are unknown until it loads again.
+- **Overwrites write in place; replacements share unchanged leaves.** [`load::overwrite`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/load/mod.rs) writes new weights into a loaded tree in place, keeping its structure and ties, while `load::replace` builds a new tree that shares untouched leaves.
 
 ## Execution order
 
@@ -143,7 +143,7 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 [The registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-engine/src/registry.rs) names every upstream architecture once, under its model family, with the decoders its checkpoints load as, or none.
 Of the decoders a name lists, the one whose size serves the checkpoint loads; choosing it reads the config and the tensor names, never a weight.
 A refused name fails as `Unsupported` and an unknown one as `InvalidData`, so an error tells a model the stack does not serve yet from a name that does not exist.
-Constructing a `Decoder` returns one stateless executable whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
+Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so the registry is a plain table and dispatches nothing; what a model computes stays in its family's code.
 
 ## On the host
 

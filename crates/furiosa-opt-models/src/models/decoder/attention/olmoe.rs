@@ -135,7 +135,7 @@ const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size<"1B-7B"> {
     const SIZE: &'static str = "1B-7B";
-    const FAMILY: &'static str = "olmoe";
+    const MODEL_TYPE: &'static str = "olmoe";
     type Queries = QueryWidth;
     type Hidden = Hidden;
     type Intermediate = Intermediate;

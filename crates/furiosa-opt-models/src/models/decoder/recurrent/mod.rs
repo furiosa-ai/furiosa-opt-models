@@ -5,11 +5,9 @@
 //!   here. Fields carry Hugging Face's names, so a checkpoint loads into a class by name.
 //! - A layer's recurrent state, its convolution's and its scan's, is a call input, not a weight.
 
-use std::io;
 use std::marker::PhantomData;
 
-use crate::load::{Checkpoint, Load, LoadError};
-use crate::models::{Class, Family, Implements};
+use crate::load::Load;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
@@ -29,8 +27,8 @@ pub trait Geometry {
 
     /// The hub spelling of the size, as `"130m"`.
     const SIZE: &'static str;
-    /// The family whose classes the size is of, as `"mamba"`.
-    const FAMILY: &'static str;
+    /// The model type whose classes the size is of, as `"mamba"`.
+    const MODEL_TYPE: &'static str;
     /// `num_hidden_layers`.
     const LAYERS: usize;
     /// `layer_norm_epsilon`, as the bits of the FP32 nearest to it.
@@ -46,23 +44,4 @@ pub struct ForCausalLM<G: Geometry, Backbone, Head> {
     pub backbone: Backbone,
     #[load(tied = "backbone.embeddings", config = "tie_word_embeddings")]
     pub lm_head: Head,
-}
-
-/// A causal model reads a checkpoint at its root.
-impl<G: Geometry + Family, Backbone, Head> Implements for ForCausalLM<G, Backbone, Head> {
-    const SIZE: &'static str = G::SIZE;
-    const CLASS: Class = Class {
-        family: G::FAMILY,
-        name: "ForCausalLM",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        G::parse(source.config()).map(|_| "").map_err(|error| {
-            let (name, reason) = ("config.json".into(), error.to_string());
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })
-    }
 }

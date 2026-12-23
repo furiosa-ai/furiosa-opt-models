@@ -64,13 +64,10 @@ where
         (into, source): (&'t mut Bf16Rounded<C, m![A], T, E>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(source, |cx| {
-            cx.rule(
-                |cx| vector::<A, m![{ C }, { E }]>(source, cx),
-                |cx, host| {
-                    <&mut Bf16Rounded<C, m![A], T, E> as Load<_>>::load(cx, (&mut *into, host))
-                },
-            )
-            .map(drop)
+            if let Some(host) = cx.optional(|cx| vector::<A, m![{ C }, { E }]>(source, cx))? {
+                <&mut Bf16Rounded<C, m![A], T, E> as Load<_>>::load(cx, (&mut *into, host))?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

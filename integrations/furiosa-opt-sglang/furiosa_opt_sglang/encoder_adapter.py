@@ -77,7 +77,7 @@ class AudioAdapter(Protocol):
         item: MultimodalDataItem,
         input_width: int,
         device: engine.Device,
-    ) -> engine.encoder.Audio: ...
+    ) -> engine.encoder.Clip: ...
 
 
 _BY_ARCHITECTURE: dict[str, type[Adapter]] = {

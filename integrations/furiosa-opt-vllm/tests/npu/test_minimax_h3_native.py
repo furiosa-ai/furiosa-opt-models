@@ -79,10 +79,10 @@ class H3Reference:
 @dataclass(repr=False)
 class Loaded:
     model: MiniMaxH3Pipeline
-    transformer: engine.minimax_h3.Transformer
-    text: engine.minimax_h3.TextEncoder
-    video: engine.minimax_h3.VideoDecoder
-    audio: engine.minimax_h3.AudioDecoder
+    transformer: engine.diffusion.Denoiser
+    text: engine.diffusion.Text
+    video: engine.diffusion.VideoVae
+    audio: engine.diffusion.AudioVae
 
 
 @dataclass(repr=False)
@@ -262,12 +262,12 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     )
     transformer, text, video, audio = (cast(Adapter, view).component for view in views)
     if not (
-        isinstance(transformer, engine.minimax_h3.Transformer)
-        and isinstance(text, engine.minimax_h3.TextEncoder)
-        and isinstance(video, engine.minimax_h3.VideoDecoder)
-        and isinstance(audio, engine.minimax_h3.AudioDecoder)
+        isinstance(transformer, engine.diffusion.Denoiser)
+        and isinstance(text, engine.diffusion.Text)
+        and isinstance(video, engine.diffusion.VideoVae)
+        and isinstance(audio, engine.diffusion.AudioVae)
     ):
-        pytest.fail("Runner components are not the public H3 native bindings", pytrace=False)
+        pytest.fail("Runner components are not the public diffusion native bindings", pytrace=False)
     loaded = Loaded(model, transformer, text, video, audio)
     device = loaded.transformer.device
     for component in (loaded.text, loaded.video, loaded.audio):
@@ -422,7 +422,7 @@ def test_refuses_same_thread_calls_while_handle_is_live(
     h3_pipeline: Loaded, h3_forward: Forward
 ) -> None:
     native, kwargs = h3_pipeline.transformer, h3_forward.kwargs
-    reason = "cannot reenter an H3 pipeline while this thread holds"
+    reason = "cannot reenter a diffusion pipeline while this thread holds"
     prepared = prepare_transformer(native, **kwargs)
     with pytest.raises(RuntimeError, match=reason):
         native.reset_cache()

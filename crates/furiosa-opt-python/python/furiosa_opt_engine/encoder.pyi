@@ -7,16 +7,16 @@ import typing
 import furiosa_opt_engine as engine
 
 __all__ = [
-    "Audio",
+    "Clip",
     "Image",
 ]
 
 @typing.final
-class Audio:
+class Clip:
     r"""
-    Audio: `frames`, BF16 rows `[n, samples]` of samples each.
+    Audio clip: `frames`, BF16 rows `[n, samples]` of samples each.
     """
-    def __new__(cls, frames: engine.HbmTensor) -> Audio:
+    def __new__(cls, frames: engine.Tensor[engine.Hbm]) -> Clip:
         r"""
         `frames` lie on the model's device.
 
@@ -32,7 +32,7 @@ class Image:
     """
     def __new__(
         cls,
-        patches: engine.HbmTensor,
+        patches: engine.Tensor[engine.Hbm],
         positions: collections.abc.Sequence[collections.abc.Sequence[int]],
     ) -> Image:
         r"""

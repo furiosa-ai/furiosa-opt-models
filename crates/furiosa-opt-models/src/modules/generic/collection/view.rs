@@ -1,5 +1,5 @@
 use super::View;
-use crate::load::{Context, Named};
+use crate::load::{Context, LoadError, Named};
 use crate::modules::{attention, residual::Residual};
 use crate::ops::attention::Attention;
 use crate::ops::attention::full::{self, head::Replicated};
@@ -15,19 +15,26 @@ use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use crate::{First, Sequential};
 use furiosa_opt_std::prelude::*;
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 
 impl<A: View<N>, B: View<N>, const N: usize> View<N> for (A, B) {
     type Storage = (A::Storage, B::Storage);
     type Layer = (A::Layer, B::Layer);
+    const IN_PLACE: bool = A::IN_PLACE && B::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         (A::view(&storage.0, layer), B::view(&storage.1, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (a, b) = unzip(layers);
-        (A::stack(a, context), B::stack(b, context))
+        Ok((A::stack(a, context)?, B::stack(b, context)?))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        A::collect_backings(&storage.0, backings);
+        B::collect_backings(&storage.1, backings);
     }
 }
 
@@ -46,17 +53,22 @@ impl<
 {
     type Storage = <(W, (T, C)) as View<N>>::Storage;
     type Layer = BlockScaled<In, Out, E, S, B, C::Layer, Chips, W::Layer, T::Layer>;
+    const IN_PLACE: bool = <(W, (T, C)) as View<N>>::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         let (weight, (scale, contract)) = <(W, (T, C)) as View<N>>::view(storage, layer);
         BlockScaled::new(weight, scale, contract)
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         <(W, (T, C)) as View<N>>::stack(
             layers.map(|layer| (layer.weight, (layer.weight_scale, layer.contract))),
             context,
         )
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <(W, (T, C)) as View<N>>::collect_backings(storage, backings);
     }
 }
 
@@ -65,62 +77,85 @@ impl<In, Out, W: View<N>, S: View<N>, Format, const N: usize> View<N>
 {
     type Storage = (W::Storage, S::Storage);
     type Layer = fp8::Rows<In, Out, W::Layer, S::Layer, Format>;
+    const IN_PLACE: bool = W::IN_PLACE && S::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         fp8::Rows::new(W::view(&storage.0, layer), S::view(&storage.1, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (w, s) = unzip(layers.map(|layer| (layer.0, layer.1)));
-        (W::stack(w, context), S::stack(s, context))
+        Ok((W::stack(w, context)?, S::stack(s, context)?))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        W::collect_backings(&storage.0, backings);
+        S::collect_backings(&storage.1, backings);
     }
 }
 
 impl<const N: usize> View<N> for fp8::Cancelled {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Self
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 /// A part with no parameters, such as a key projection's absent head scales.
 impl<const N: usize> View<N> for () {
     type Storage = ();
     type Layer = ();
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {}
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 impl<const NAME: &'static str, A: View<N>, const N: usize> View<N> for Named<NAME, A> {
     type Storage = A::Storage;
     type Layer = Named<NAME, A::Layer>;
+    const IN_PLACE: bool = A::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Named(A::view(storage, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         A::stack(layers.map(|Named(a)| a), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        A::collect_backings(storage, backings);
     }
 }
 
 impl<A: View<N>, B: View<N>, const N: usize> View<N> for Sequential<A, B> {
     type Storage = (A::Storage, B::Storage);
     type Layer = Sequential<A::Layer, B::Layer>;
+    const IN_PLACE: bool = A::IN_PLACE && B::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Sequential(A::view(&storage.0, layer), B::view(&storage.1, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (a, b) = unzip(layers.map(|Sequential(a, b)| (a, b)));
-        (A::stack(a, context), B::stack(b, context))
+        Ok((A::stack(a, context)?, B::stack(b, context)?))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        A::collect_backings(&storage.0, backings);
+        B::collect_backings(&storage.1, backings);
     }
 }
 
@@ -129,6 +164,7 @@ impl<Norm: View<N>, Branch: View<N>, Add: View<N>, const N: usize> View<N>
 {
     type Storage = (Norm::Storage, Branch::Storage, Add::Storage);
     type Layer = Residual<Norm::Layer, Branch::Layer, Add::Layer>;
+    const IN_PLACE: bool = Norm::IN_PLACE && Branch::IN_PLACE && Add::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Residual(
@@ -138,25 +174,34 @@ impl<Norm: View<N>, Branch: View<N>, Add: View<N>, const N: usize> View<N>
         )
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (a, b, c) = unzip3(layers.map(|Residual(a, b, c)| (a, b, c)));
-        (
-            Norm::stack(a, context),
-            Branch::stack(b, context),
-            Add::stack(c, context),
-        )
+        Ok((
+            Norm::stack(a, context)?,
+            Branch::stack(b, context)?,
+            Add::stack(c, context)?,
+        ))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Norm::collect_backings(&storage.0, backings);
+        Branch::collect_backings(&storage.1, backings);
+        Add::collect_backings(&storage.2, backings);
     }
 }
 
 impl<const N: usize> View<N> for First {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Self
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 impl<Projection: View<N>, QueryNorm: View<N>, KeyNorm: View<N>, const N: usize> View<N>
@@ -164,6 +209,7 @@ impl<Projection: View<N>, QueryNorm: View<N>, KeyNorm: View<N>, const N: usize> 
 {
     type Storage = (Projection::Storage, QueryNorm::Storage, KeyNorm::Storage);
     type Layer = attention::NormalizedQkv<Projection::Layer, QueryNorm::Layer, KeyNorm::Layer>;
+    const IN_PLACE: bool = Projection::IN_PLACE && QueryNorm::IN_PLACE && KeyNorm::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         attention::NormalizedQkv {
@@ -173,7 +219,7 @@ impl<Projection: View<N>, QueryNorm: View<N>, KeyNorm: View<N>, const N: usize> 
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (p, q, k) = unzip3(layers.map(|layer| {
             let attention::NormalizedQkv {
                 projection,
@@ -182,11 +228,17 @@ impl<Projection: View<N>, QueryNorm: View<N>, KeyNorm: View<N>, const N: usize> 
             } = layer;
             (projection, query_norm, key_norm)
         }));
-        (
-            Projection::stack(p, context),
-            QueryNorm::stack(q, context),
-            KeyNorm::stack(k, context),
-        )
+        Ok((
+            Projection::stack(p, context)?,
+            QueryNorm::stack(q, context)?,
+            KeyNorm::stack(k, context)?,
+        ))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Projection::collect_backings(&storage.0, backings);
+        QueryNorm::collect_backings(&storage.1, backings);
+        KeyNorm::collect_backings(&storage.2, backings);
     }
 }
 
@@ -195,6 +247,7 @@ impl<Projection: View<N>, Position: View<N>, const N: usize> View<N>
 {
     type Storage = (Projection::Storage, Position::Storage);
     type Layer = attention::Positioned<Projection::Layer, Position::Layer>;
+    const IN_PLACE: bool = Projection::IN_PLACE && Position::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         attention::Positioned {
@@ -203,15 +256,21 @@ impl<Projection: View<N>, Position: View<N>, const N: usize> View<N>
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (p, r) = unzip(layers.map(|layer| (layer.projection, layer.positions)));
-        (Projection::stack(p, context), Position::stack(r, context))
+        Ok((Projection::stack(p, context)?, Position::stack(r, context)?))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Projection::collect_backings(&storage.0, backings);
+        Position::collect_backings(&storage.1, backings);
     }
 }
 
 impl<Write: View<N>, Read: View<N>, const N: usize> View<N> for attention::KeyValue<Write, Read> {
     type Storage = (Write::Storage, Read::Storage);
     type Layer = attention::KeyValue<Write::Layer, Read::Layer>;
+    const IN_PLACE: bool = Write::IN_PLACE && Read::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         attention::KeyValue {
@@ -220,9 +279,14 @@ impl<Write: View<N>, Read: View<N>, const N: usize> View<N> for attention::KeyVa
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (w, r) = unzip(layers.map(|layer| (layer.write, layer.read)));
-        (Write::stack(w, context), Read::stack(r, context))
+        Ok((Write::stack(w, context)?, Read::stack(r, context)?))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Write::collect_backings(&storage.0, backings);
+        Read::collect_backings(&storage.1, backings);
     }
 }
 
@@ -231,6 +295,7 @@ impl<Q: View<N>, C: View<N>, A: View<N>, O: View<N>, const N: usize> View<N>
 {
     type Storage = (Q::Storage, C::Storage, A::Storage, O::Storage);
     type Layer = attention::Attention<Q::Layer, C::Layer, A::Layer, O::Layer>;
+    const IN_PLACE: bool = Q::IN_PLACE && C::IN_PLACE && A::IN_PLACE && O::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         attention::Attention {
@@ -241,28 +306,40 @@ impl<Q: View<N>, C: View<N>, A: View<N>, O: View<N>, const N: usize> View<N>
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (q, c, a, o) =
             unzip4(layers.map(|layer| (layer.qkv, layer.cache, layer.attend, layer.output)));
-        (
-            Q::stack(q, context),
-            C::stack(c, context),
-            A::stack(a, context),
-            O::stack(o, context),
-        )
+        Ok((
+            Q::stack(q, context)?,
+            C::stack(c, context)?,
+            A::stack(a, context)?,
+            O::stack(o, context)?,
+        ))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Q::collect_backings(&storage.0, backings);
+        C::collect_backings(&storage.1, backings);
+        A::collect_backings(&storage.2, backings);
+        O::collect_backings(&storage.3, backings);
     }
 }
 
 impl<Matrix: View<N>, const N: usize> View<N> for Affine<Matrix, ()> {
     type Storage = Matrix::Storage;
     type Layer = Affine<Matrix::Layer, ()>;
+    const IN_PLACE: bool = Matrix::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Affine::new(Matrix::view(storage, layer), ())
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         Matrix::stack(layers.map(|layer| layer.weight), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Matrix::collect_backings(storage, backings);
     }
 }
 
@@ -271,6 +348,7 @@ impl<Q: View<N>, K: View<N>, V: View<N>, const N: usize> View<N>
 {
     type Storage = (Q::Storage, K::Storage, V::Storage);
     type Layer = attention::Projection<Q::Layer, K::Layer, V::Layer>;
+    const IN_PLACE: bool = Q::IN_PLACE && K::IN_PLACE && V::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         attention::Projection {
@@ -280,26 +358,37 @@ impl<Q: View<N>, K: View<N>, V: View<N>, const N: usize> View<N>
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (q, k, v) = unzip3(layers.map(|layer| (layer.query, layer.key, layer.value)));
-        (
-            Q::stack(q, context),
-            K::stack(k, context),
-            V::stack(v, context),
-        )
+        Ok((
+            Q::stack(q, context)?,
+            K::stack(k, context)?,
+            V::stack(v, context)?,
+        ))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Q::collect_backings(&storage.0, backings);
+        K::collect_backings(&storage.1, backings);
+        V::collect_backings(&storage.2, backings);
     }
 }
 
 impl<W: M, C: M, T: View<N>, const N: usize> View<N> for Weight<W, C, T> {
     type Storage = T::Storage;
     type Layer = Weight<W, C, T::Layer>;
+    const IN_PLACE: bool = T::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Weight::new(T::view(storage, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         T::stack(layers.map(Weight::into_tensor), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        T::collect_backings(storage, backings);
     }
 }
 
@@ -308,13 +397,18 @@ impl<Width: AxisName, Chips: M, const E: usize, Parameter: View<N>, const N: usi
 {
     type Storage = Parameter::Storage;
     type Layer = RmsNorm<Width, E, Chips, Parameter::Layer>;
+    const IN_PLACE: bool = Parameter::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         RmsNorm::new(Parameter::view(storage, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         Parameter::stack(layers.map(RmsNorm::into_weight), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        Parameter::collect_backings(storage, backings);
     }
 }
 
@@ -323,6 +417,7 @@ impl<H: AxisName, T: View<N>, const E: usize, const N: usize> View<N>
 {
     type Storage = T::Storage;
     type Layer = full::HeadNorm<H, Chip, Weight<Replicated<H>, Chip, T::Layer>, F32<E>>;
+    const IN_PLACE: bool = T::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         full::HeadNorm {
@@ -332,8 +427,12 @@ impl<H: AxisName, T: View<N>, const E: usize, const N: usize> View<N>
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         Weight::<Replicated<H>, Chip, T>::stack(layers.map(|norm| norm.weight), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        T::collect_backings(storage, backings);
     }
 }
 
@@ -343,14 +442,20 @@ where
 {
     type Storage = (F::Storage, D::Storage);
     type Layer = Mlp<H, I, F::Layer, D::Layer>;
+    const IN_PLACE: bool = F::IN_PLACE && D::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Mlp::new(F::view(&storage.0, layer), D::view(&storage.1, layer))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let (f, d) = unzip(layers.map(Mlp::into_parts));
-        (F::stack(f, context), D::stack(d, context))
+        Ok((F::stack(f, context)?, D::stack(d, context)?))
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        F::collect_backings(&storage.0, backings);
+        D::collect_backings(&storage.1, backings);
     }
 }
 
@@ -359,13 +464,18 @@ impl<In: AxisName, Out: AxisName, C: M, T: View<N>, const N: usize> View<N>
 {
     type Storage = T::Storage;
     type Layer = Linear<In, Out, C, T::Layer>;
+    const IN_PLACE: bool = T::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         Linear::new(Weight::new(T::view(storage, layer)))
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         T::stack(layers.map(|linear| linear.affine.weight), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        T::collect_backings(storage, backings);
     }
 }
 
@@ -374,6 +484,7 @@ impl<'s, Buckets: AxisName, Head: AxisName, const N: usize> View<N>
 {
     type Storage = &'s Table<Buckets, rotary::Row<Head>>;
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(storage: &Self::Storage, _: usize) -> Self {
         Self {
@@ -382,43 +493,52 @@ impl<'s, Buckets: AxisName, Head: AxisName, const N: usize> View<N>
         }
     }
 
-    fn stack(layers: [Self; N], _: &mut Context<'_>) -> Self::Storage {
+    fn stack(layers: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         let first = layers.into_iter().next().expect("a stack holds a layer");
-        first.frequency
+        Ok(first.frequency)
     }
 }
 
 impl<const N: usize> View<N> for Add {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Add
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 impl<const N: usize> View<N> for Scatter {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Scatter
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 impl<const N: usize> View<N> for Gather {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Gather
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 impl<H: AxisName, G: AxisName, W: AxisName, const S: usize, const N: usize> View<N>
@@ -426,6 +546,7 @@ impl<H: AxisName, G: AxisName, W: AxisName, const S: usize, const N: usize> View
 {
     type Storage = ();
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(_: &(), _: usize) -> Self {
         Self {
@@ -434,7 +555,9 @@ impl<H: AxisName, G: AxisName, W: AxisName, const S: usize, const N: usize> View
         }
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
+        Ok(())
+    }
 }
 
 /// Two parts of each of `N` layers, as two arrays of the layers.

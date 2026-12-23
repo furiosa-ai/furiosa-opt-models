@@ -8,7 +8,7 @@ mod stitch;
 use stitch::{FrameCount, Stitch};
 
 use super::{flight::Flight, weights::Component};
-use crate::forward_four;
+use crate::entry;
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::video::{
     Patch as PixelChannels, Rows as TileRows,
@@ -81,7 +81,7 @@ impl Decoder {
                 &video::LayerContext<'_>,
                 &mut DecoderState,
                 &video::Latent,
-            )>::load(forward_four, device)
+            )>::load(entry::four, device)
             .map_err(io::Error::other)?;
             video::Context::load(&mut furiosa_opt_models::load::Context::new(Some(device)))
                 .map(Arc::new)
@@ -216,9 +216,9 @@ impl Decoder {
                 (((), ()), [video::LayerState::default(); video::DEPTH]),
                 ((), ()),
             );
-            let accepted = launches.forward_into_tracked(
+            let accepted = launches.submit_into(
                 model,
-                forward_four,
+                entry::four,
                 &work.context.layer(),
                 &mut state,
                 &input,

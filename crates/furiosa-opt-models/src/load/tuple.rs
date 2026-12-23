@@ -45,6 +45,29 @@ macro_rules! tuples {
             }
         }
 
+        impl<'a, 's, $($T: Load<(&'a $T, &'s Checkpoint)>),+>
+            Load<(&'a ($($T,)+), &'s Checkpoint)> for ($($T,)+)
+        {
+            fn load(
+                context: &mut Context<'_>,
+                (old, from): (&'a ($($T,)+), &'s Checkpoint),
+            ) -> Result<Self, LoadError> {
+                context.checkpoint(from, |cx| {
+                    let mut children = Children::default();
+                    let built = ($(
+                        children.ask(cx.field(stringify!($i), "", |cx| {
+                            $T::load(cx, (&old.$i, from))
+                        }))?,
+                    )+);
+                    let built = match built {
+                        ($(Some($t),)+) => Some(($($t,)+)),
+                        _ => None,
+                    };
+                    children.node(built)
+                })
+            }
+        }
+
         impl<'a, $($T: Load<&'a $U>, $U),+> Load<&'a ($($U,)+)>
             for ($($T,)+)
         {
@@ -74,4 +97,5 @@ macro_rules! tuples {
 tuples! {
     (A0 B0 a0 0, A1 B1 a1 1);
     (A0 B0 a0 0, A1 B1 a1 1, A2 B2 a2 2);
+    (A0 B0 a0 0, A1 B1 a1 1, A2 B2 a2 2, A3 B3 a3 3);
 }

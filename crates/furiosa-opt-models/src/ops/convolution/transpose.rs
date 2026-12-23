@@ -219,22 +219,20 @@ where
         type Transposed<In, Out, const STRIDE: usize, X, T, B, P> =
             ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>;
         context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| Transposed::<In, Out, STRIDE, X, T, B, P>::phases(from, cx),
-                |cx, (weight, bias)| {
-                    cx.field("weight", "", |cx| {
-                        <&mut Coefficients<In, Out, STRIDE, X, T> as Load<_>>::load(
-                            cx,
-                            (&mut into.weight, weight),
-                        )
-                    })?;
-                    cx.field("bias", "bias", |cx| {
-                        <&mut B as Load<_>>::load(cx, (&mut into.bias, bias))
-                    })
-                    .map(drop)
-                },
-            )
-            .map(drop)
+            if let Some((weight, bias)) =
+                cx.optional(|cx| Transposed::<In, Out, STRIDE, X, T, B, P>::phases(from, cx))?
+            {
+                cx.field("weight", "", |cx| {
+                    <&mut Coefficients<In, Out, STRIDE, X, T> as Load<_>>::load(
+                        cx,
+                        (&mut into.weight, weight),
+                    )
+                })?;
+                cx.field("bias", "bias", |cx| {
+                    <&mut B as Load<_>>::load(cx, (&mut into.bias, bias))
+                })?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

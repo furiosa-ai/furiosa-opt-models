@@ -62,7 +62,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
     Load a checkpoint and run it from Python without a serving framework.
 
-    [Using the engine :octicons-arrow-right-24:](engine/python.md)
+    [Using the engine :octicons-arrow-right-24:](engine/usage.md)
 
 -   :octicons-plus-circle-24:{ .lg .middle } __Add a model__
 

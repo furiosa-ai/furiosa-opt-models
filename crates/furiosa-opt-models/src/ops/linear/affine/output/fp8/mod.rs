@@ -3,6 +3,7 @@
 use super::*;
 use crate::Op;
 use crate::tensor::form::fp8::Rows;
+use crate::tensor::memory::{Hbm, Memory};
 pub(crate) use to_dm::ToDm;
 
 pub use quantize::Tokens;
@@ -82,6 +83,17 @@ pub type Stored<Hidden, QWidth, Format = crate::tensor::form::fp8::Block, S = f3
     >,
     (),
 >;
+pub type StoredIn<Hidden, QWidth, Format = crate::tensor::form::fp8::Block, S = f32, X = Hbm> =
+    Affine<
+        Rows<
+            m![QWidth],
+            m![Hidden],
+            <X as Memory>::Tensor<f8e4m3, Chip, Blocked<Hidden, QWidth>>,
+            <X as Memory>::Tensor<S, Chip, m![Hidden]>,
+            Format,
+        >,
+        (),
+    >;
 pub(crate) type Staged<Hidden, QWidth, S = f32> =
     Affine<(Weight<Hidden, QWidth>, Channels<Hidden, QWidth, S>), ()>;
 

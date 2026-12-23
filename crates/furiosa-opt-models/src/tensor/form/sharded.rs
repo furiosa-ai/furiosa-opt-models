@@ -42,10 +42,10 @@ where
         (into, source): (&'t mut Sharded<In, Out, WI, WO, C, T>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(source, |cx| {
-            cx.rule(
-                |cx| image::<In, Out, WI, WO, C>(source, cx),
-                |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.tensor, host)).map(drop),
-            )
+            if let Some(host) = cx.optional(|cx| image::<In, Out, WI, WO, C>(source, cx))? {
+                <&mut T as Load<_>>::load(cx, (&mut into.tensor, host))?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

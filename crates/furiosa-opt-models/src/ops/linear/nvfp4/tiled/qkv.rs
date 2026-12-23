@@ -7,8 +7,10 @@ use super::prefetch::{Points, Stage};
 use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::normalization::span::Owned;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
+use std::collections::VecDeque;
 type Cluster<O> = m![O / (O / 2)];
 /// Heads in the layout consumed by Llama's RoPE/cache path.
 /// Only the live prefix is valid within this 128-row allocation.
@@ -23,9 +25,9 @@ pub type StoredScales<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64 / 16];
 
 /// Packed checkpoint tensors, reordered once on the host into contraction slices.
 #[derive(DeviceSend, crate::load::Load)]
-pub struct QkvProjection<H: AxisName, O: AxisName> {
+pub struct QkvProjection<H: AxisName, O: AxisName, X: Memory = Hbm> {
     #[load(rename = "")]
-    pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>>,
+    pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>,
 }
 impl<H: AxisName, O: AxisName> QkvProjection<H, O> {
     #[cfg(test)]
@@ -88,21 +90,35 @@ type PackRows<R, const N: usize> = m![R % { N } / 4];
 type DirectTiles<R, const W: usize> = m![R % 128 / { W }];
 type WaveCount<R, const W: usize> = m![R % { W } / 128];
 
-impl<H: AxisName, O: AxisName, const N: usize> View<N> for QkvProjection<H, O> {
-    type Storage = <Weights<H, O, Stored<H, O>, StoredScales<H, O>> as View<N>>::Storage;
+impl<H: AxisName, O: AxisName, X: Memory, const N: usize> View<N> for QkvProjection<H, O, X>
+where
+    Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>:
+        View<N, Layer = Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>>,
+{
+    type Storage = <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::Storage;
     type Layer = Self;
+    const IN_PLACE: bool =
+        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::IN_PLACE;
     fn view(storage: &Self::Storage, layer: usize) -> Self {
         Self {
-            weights: <Weights<H, O, Stored<H, O>, StoredScales<H, O>> as View<N>>::view(
+            weights: <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::view(
                 storage, layer,
             ),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <Weights<H, O, Stored<H, O>, StoredScales<H, O>> as View<N>>::stack(
+    fn stack(
+        layers: [Self; N],
+        cx: &mut crate::load::Context<'_>,
+    ) -> Result<Self::Storage, crate::load::LoadError> {
+        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::stack(
             layers.map(|layer| layer.weights),
             cx,
         )
+    }
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::collect_backings(
+            storage, backings,
+        );
     }
 }
 
@@ -849,13 +865,13 @@ mod tests {
             .collect();
         qn.weights.weight = fixtures::upload::<f4e2m1, qkv::Stored<Hidden, OutputWidth>>(
             &mut device.pdma,
-            QkvProjection::<Hidden, OutputWidth>::reorder::<1, _>(&codes),
+            <QkvProjection<Hidden, OutputWidth>>::reorder::<1, _>(&codes),
         )
         .await;
         qn.weights.weight_scale.tensor =
             fixtures::upload::<f8e4m3, qkv::StoredScales<Hidden, OutputWidth>>(
                 &mut device.pdma,
-                QkvProjection::<Hidden, OutputWidth>::reorder::<16, _>(&scales),
+                <QkvProjection<Hidden, OutputWidth>>::reorder::<16, _>(&scales),
             )
             .await;
         // Distinct row values detect reuse of the first operand in a prefetched tail.
@@ -944,8 +960,8 @@ mod tests {
     async fn projection<O: AxisName>(device: &mut Device) -> QkvProjection<Hidden, O> {
         let (weight, weight_scale, scales) = weights::<Hidden, O, _, _>(
             device,
-            QkvProjection::<Hidden, O>::reorder::<1, _>,
-            QkvProjection::<Hidden, O>::reorder::<16, _>,
+            <QkvProjection<Hidden, O>>::reorder::<1, _>,
+            <QkvProjection<Hidden, O>>::reorder::<16, _>,
         )
         .await;
         QkvProjection {

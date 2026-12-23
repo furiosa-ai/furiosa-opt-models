@@ -130,10 +130,10 @@ class Draft:
         # As the target's load is under deterministic inference.
         if cast("bool", get_exec().deterministic.enable_deterministic_inference):
             loads["batch_invariant"] = True
-        # The stateless decoder is selected from the config alone, so a draft model whose cache
+        # The Storage decoder is selected from the config alone, so a draft model whose cache
         # cannot follow the target's is refused before a device opens or a weight is read.
         try:
-            draft_model = engine.Decoder(mapped, **loads)
+            draft_model = engine.Decoder.open(mapped, **loads)
             validate_draft_decoder(target.model, draft_model, context)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
@@ -148,7 +148,7 @@ class Draft:
         except ValueError as error:
             raise Refused(DRAFT_PLACEMENT_ENV, str(error)) from None
         try:
-            draft = Decoder.load(draft_model, checkpoint, device, config.vocab_size)
+            draft = Decoder.load(draft_model, checkpoint, device, config.vocab_size, options=loads)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
         self._decoder: Decoder = draft
@@ -177,14 +177,13 @@ class Draft:
     def propose(self, requests: tuple[Decoding, ...]) -> tuple[tuple[int, ...], ...]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
         draft, session = self._decoder, self._session
-        if draft.weights is None:
+        if draft.loaded is None:
             raise RuntimeError(RELEASED)
         if session is None:
             raise RuntimeError("the target's token pool must be sized before drafting")
         session.retain(tuple(request.rid for request in requests))
         return session.propose(
-            draft.model,
-            draft.weights,
+            draft.loaded,
             tuple(
                 DraftRequest(
                     request.rid,

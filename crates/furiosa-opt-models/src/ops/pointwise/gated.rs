@@ -2,10 +2,10 @@
 
 use crate::Op;
 use crate::load::Load;
+use crate::ops::image::{Rows, Vector};
 use crate::ops::index::packed::{self, Join, Packed, Table};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
 use crate::ops::normalization::adaptive::rows;
-use crate::tensor::image::{Rows, Vector};
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 

@@ -153,7 +153,7 @@ impl Geometry for Size<"1.5-7b"> {
     >;
 
     const SIZE: &'static str = "1.5-7b";
-    const FAMILY: &'static str = "llava";
+    const MODEL_TYPE: &'static str = "llava";
     const LAYERS: usize = LAYERS;
     const EPSILON: usize = language::EPSILON.to_bits() as usize;
     const TIED_EMBEDDINGS: bool = false;

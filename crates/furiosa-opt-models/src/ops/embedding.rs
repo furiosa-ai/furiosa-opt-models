@@ -135,6 +135,34 @@ where
     }
 }
 
+impl<'a, 's, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
+    Load<(
+        &'a Embedding<Vocabulary, Hidden, Chips, Parameter>,
+        &'s Checkpoint,
+    )> for Embedding<Vocabulary, Hidden, Chips, Parameter>
+where
+    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden>> + Load<&'a Parameter>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (
+            &'a Embedding<Vocabulary, Hidden, Chips, Parameter>,
+            &'s Checkpoint,
+        ),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            cx.field("weight", "weight", |cx| {
+                cx.compare(from)?;
+                if from.header(&cx.name()).is_none() {
+                    return Parameter::load(cx, &old.weight).map(Self::new);
+                }
+                let table = Embedding::<Vocabulary, Hidden, Chips>::table(from, cx)?;
+                Ok(Self::new(Load::load(cx, &*table)?))
+            })
+        })
+    }
+}
+
 /// The table written in place: one rule of an update. By hand, with the build above: a derived
 /// `with` update copies a new leaf through host.
 impl<'t, 's, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: 'static>
@@ -158,7 +186,7 @@ where
         };
         context.checkpoint(from, |cx| {
             cx.field("weight", "weight", |cx| {
-                cx.rule(|cx| cx.overwrite::<Parameter>(from, write), |_, ()| Ok(()))
+                cx.optional(|cx| cx.overwrite::<Parameter>(from, write))
             })
         })?;
         Ok(into)

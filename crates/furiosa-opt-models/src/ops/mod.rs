@@ -26,3 +26,4 @@ pub mod reduction;
 pub mod convolution;
 pub mod embedding;
 pub mod gaussian;
+pub mod image;

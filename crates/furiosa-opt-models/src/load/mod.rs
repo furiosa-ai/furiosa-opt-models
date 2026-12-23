@@ -1,9 +1,9 @@
 //! Loading weight trees: one trait for every direction a tree is loaded in.
 //!
-//! - A tree is built from a [`Checkpoint`] into HBM, updated in place from one (an [`Update`]
-//!   gathers the chunks), borrowed for a call, or written in place from a value of its own type.
-//!   Each direction is an impl of [`Load`]; `#[derive(Load)]` writes them field-wise, and every
-//!   one fails with [`LoadError`].
+//! - A tree is built from a [`Checkpoint`] into HBM, updated in place or replaced from one,
+//!   borrowed for a call, or written in place from a value of its own type. Each direction is an
+//!   impl of [`Load`]; `#[derive(Load)]` writes them field-wise, and every one fails with
+//!   [`LoadError`].
 //! - Names: a field's checkpoint segment is its name or `rename`; array elements and the layers of
 //!   a stack are "0".."N-1", a stack's leaves each filling one backing of every layer; a
 //!   tuple field or element adds no checkpoint segment; [`Named`] names a generic child; a child
@@ -35,14 +35,13 @@ pub use furiosa_opt_models_macros::Load;
 pub use named::Named;
 #[cfg(any(test, feature = "test-support"))]
 pub use shapes::{Shape, Shapes};
-pub use update::{Failed, Update};
 
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::marker::PhantomData;
 
-use furiosa_opt_std::prelude::{HbmTensor, M, Scalar};
+use furiosa_opt_std::prelude::{Device, HbmTensor, M, Scalar};
 
 mod checkpoint;
 mod context;
@@ -51,7 +50,6 @@ mod named;
 pub(crate) mod quantization;
 pub(crate) mod tensor;
 mod tuple;
-mod update;
 
 /// `Self` built from `from`, or, when `Self` is `&mut T`, that `T` changed in place.
 pub trait Load<From>: Sized {
@@ -173,15 +171,6 @@ impl<T> Footprint for PhantomData<T> {
     const SIZE: usize = 0;
 }
 
-/// What one rule of an update pass read and lacked, at its tree path. A rule writes when it lacks
-/// nothing; one that lacks every name it read was not fed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rule {
-    pub tree: String,
-    pub required: Vec<String>,
-    pub absent: Vec<String>,
-}
-
 /// Array elements: element `i` under segment `"i"` in both paths.
 impl<'a, T: Load<&'a Checkpoint>, const N: usize> Load<&'a Checkpoint> for [T; N] {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
@@ -216,6 +205,31 @@ where
             })
         })?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, T: Load<(&'a T, &'s Checkpoint)>, const N: usize> Load<(&'a [T; N], &'s Checkpoint)>
+    for [T; N]
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a [T; N], &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let mut children = Children::default();
+            let built = old
+                .iter()
+                .enumerate()
+                .map(|(i, element)| {
+                    let replaced = cx.field(&i.to_string(), &i.to_string(), |cx| {
+                        T::load(cx, (element, from))
+                    });
+                    children.ask(replaced)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let built = children.node(built.into_iter().collect::<Option<Vec<T>>>())?;
+            Ok(built.try_into().ok().expect("one element per index"))
+        })
     }
 }
 
@@ -269,6 +283,15 @@ impl<'t, 's> Load<(&'t mut (), &'s Checkpoint)> for &'t mut () {
     }
 }
 
+impl<'a, 's> Load<(&'a (), &'s Checkpoint)> for () {
+    fn load(
+        context: &mut Context<'_>,
+        (_, from): (&'a (), &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |_| Ok(()))
+    }
+}
+
 impl<'a> Load<&'a ()> for () {
     fn load(_: &mut Context<'_>, _: &'a ()) -> Result<Self, LoadError> {
         Ok(())
@@ -295,6 +318,15 @@ impl<'t, 's, T> Load<(&'t mut PhantomData<T>, &'s Checkpoint)> for &'t mut Phant
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |_| Ok(()))?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, T> Load<(&'a PhantomData<T>, &'s Checkpoint)> for PhantomData<T> {
+    fn load(
+        context: &mut Context<'_>,
+        (_, from): (&'a PhantomData<T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |_| Ok(PhantomData))
     }
 }
 
@@ -366,8 +398,8 @@ mod shapes {
             Self(PhantomData)
         }
 
-        fn stack(_: [Self; N], _: &mut Context<'_>) -> Self {
-            Self(PhantomData)
+        fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<Self, LoadError> {
+            Ok(Self(PhantomData))
         }
     }
 
@@ -394,6 +426,43 @@ mod shapes {
     }
 }
 
+/// Load `T` strictly from `checkpoint`, uploading HBM leaves onto `device` when given.
+pub fn from_checkpoint<'c, T>(
+    checkpoint: &'c Checkpoint,
+    device: Option<&mut Device>,
+) -> Result<T, LoadError>
+where
+    T: Load<&'c Checkpoint>,
+{
+    T::load(&mut Context::new(device), checkpoint)
+}
+
+/// Overwrite `into` in place from `delta`, uploading changed HBM leaves onto `device` when given.
+pub fn overwrite<'t, 'c, T>(
+    into: &'t mut T,
+    delta: &'c Checkpoint,
+    device: Option<&mut Device>,
+) -> Result<(), LoadError>
+where
+    &'t mut T: Load<(&'t mut T, &'c Checkpoint)>,
+{
+    // Name the trait arguments explicitly so the solver does not search unrelated `&mut` impls.
+    <&'t mut T as Load<(&'t mut T, &'c Checkpoint)>>::load(&mut Context::new(device), (into, delta))
+        .map(|_| ())
+}
+
+/// Build a new `T` sharing unchanged leaves from `old` and replacing leaves present in `delta`.
+pub fn replace<'a, 'c, T>(
+    old: &'a T,
+    delta: &'c Checkpoint,
+    device: Option<&mut Device>,
+) -> Result<T, LoadError>
+where
+    T: Load<(&'a T, &'c Checkpoint)>,
+{
+    T::load(&mut Context::new(device), (old, delta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,22 +476,22 @@ mod tests {
         /// A tree loaded strictly from the whole checkpoint.
         fn build<T: for<'a> Load<&'a Checkpoint>>(&self) -> Result<T, LoadError>;
 
-        /// `tree` updated in place from this checkpoint as one pass.
-        fn update<T>(&self, tree: &mut T) -> Result<(), LoadError>
+        /// `tree` overwritten in place from this checkpoint as one pass.
+        fn overwrite<T>(&self, tree: &mut T) -> Result<(), LoadError>
         where
             for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>;
     }
 
     impl Traversals for Checkpoint {
         fn build<T: for<'a> Load<&'a Checkpoint>>(&self) -> Result<T, LoadError> {
-            T::load(&mut Context::new(None), self)
+            from_checkpoint::<T>(self, None)
         }
 
-        fn update<T>(&self, tree: &mut T) -> Result<(), LoadError>
+        fn overwrite<T>(&self, tree: &mut T) -> Result<(), LoadError>
         where
             for<'t, 's> &'t mut T: Load<(&'t mut T, &'s Checkpoint)>,
         {
-            <&mut T as Load<_>>::load(&mut Context::new(None), (tree, self)).map(drop)
+            overwrite::<T>(tree, self, None)
         }
     }
 
@@ -466,7 +535,7 @@ mod tests {
                 }
             };
             context.checkpoint(from, |cx| {
-                cx.rule(|cx| cx.overwrite::<Leaf<D>>(from, write), |_, ()| Ok(()))
+                cx.optional(|cx| cx.overwrite::<Leaf<D>>(from, write))
             })?;
             Ok(into)
         }
@@ -748,13 +817,13 @@ mod tests {
             (leaf(b"q"), leaf(b"p"))
         );
         let chunk = checkpoint(&[("q_norm.weight", b"r"), ("weight", b"s")]);
-        chunk.update(&mut tree).unwrap();
+        chunk.overwrite(&mut tree).unwrap();
         assert_eq!(
             (&tree.query_norm.weight, &tree.projection.weight),
             (&leaf(b"r"), &leaf(b"s"))
         );
         let error = checkpoint(&[("query_norm.weight", b"t")])
-            .update(&mut tree)
+            .overwrite(&mut tree)
             .err();
         assert_eq!(unexpected(error), ["query_norm.weight"]);
     }
@@ -804,7 +873,11 @@ mod tests {
         let error = source.build::<Ignoring<Bytes>>().err();
         assert_eq!(unexpected(error), ["mtps.w"]);
         let mut tree: Ignoring<Bytes> = checkpoint(&[("weight", b"w")]).build().unwrap();
-        assert!(checkpoint(&[("mtp.0.w", b"m")]).update(&mut tree).is_ok());
+        assert!(
+            checkpoint(&[("mtp.0.w", b"m")])
+                .overwrite(&mut tree)
+                .is_ok()
+        );
     }
 
     fn configured(tensors: &[(&str, &[u8])], config: serde_json::Value) -> Checkpoint {
@@ -893,7 +966,9 @@ mod tests {
     #[test]
     fn update_writes_a_tied_target_once() {
         let mut tree: Mixed<Bytes> = checkpoint(&[("a.weight", b"1")]).build().unwrap();
-        checkpoint(&[("a.weight", b"7")]).update(&mut tree).unwrap();
+        checkpoint(&[("a.weight", b"7")])
+            .overwrite(&mut tree)
+            .unwrap();
         assert_eq!(
             (
                 &tree.a.weight,
@@ -919,7 +994,7 @@ mod tests {
         let mut tree: Head<Untying, Bytes> = configured(&both, untied.clone()).build().unwrap();
         assert_eq!(tree.head.weight, leaf(b"2"));
         checkpoint(&[("head.weight", b"9")])
-            .update(&mut tree)
+            .overwrite(&mut tree)
             .unwrap();
         assert_eq!(
             tree.head.weight,
@@ -965,7 +1040,7 @@ mod tests {
             ["unit"]
         );
         checkpoint(&[("pair.a.weight", b"b")])
-            .update(&mut tree)
+            .overwrite(&mut tree)
             .unwrap();
         assert_eq!(
             (tree.weight, tree.pair.0.0.weight),
@@ -1002,19 +1077,22 @@ mod tests {
         assert_eq!(block.attention.weight, leaf(b"v"));
     }
 
-    /// A `from` struct reads the parts at its own path and converts them; an update of it writes
-    /// once all its parts arrived.
+    /// A `from` struct reads the parts at its own path and converts them; a partial multi-key
+    /// update fails with `Missing` and writes nothing, while a full update writes the converted
+    /// value.
     #[test]
     fn from_reads_parts_then_converts() {
         let source = checkpoint(&[("q_proj.weight", b"q"), ("k_proj.weight", b"k")]);
         let mut packed: Packed<Bytes> = source.build().unwrap();
         assert_eq!(packed.weight, leaf(b"qk"));
-        checkpoint(&[("q_proj.weight", b"Q")])
-            .update(&mut packed)
-            .unwrap();
-        assert_eq!(packed.weight, leaf(b"qk"), "a waiting rule writes nothing");
+        let partial = checkpoint(&[("q_proj.weight", b"Q")]).overwrite(&mut packed);
+        assert!(matches!(
+            partial,
+            Err(LoadError::Missing(missing)) if missing == ["k_proj.weight"]
+        ));
+        assert_eq!(packed.weight, leaf(b"qk"), "a partial rule writes nothing");
         let chunk = checkpoint(&[("q_proj.weight", b"Q"), ("k_proj.weight", b"K")]);
-        chunk.update(&mut packed).unwrap();
+        chunk.overwrite(&mut packed).unwrap();
         assert_eq!(packed.weight, leaf(b"QK"));
     }
 
@@ -1032,7 +1110,7 @@ mod tests {
     fn with_reads_through_its_function() {
         let mut tree: Converted = checkpoint(&[("scale", b"s")]).build().unwrap();
         assert_eq!(tree.scale, leaf(b"ss"));
-        checkpoint(&[("scale", b"t")]).update(&mut tree).unwrap();
+        checkpoint(&[("scale", b"t")]).overwrite(&mut tree).unwrap();
         assert_eq!(tree.scale, leaf(b"tt"));
     }
 }

@@ -123,6 +123,74 @@ where
     }
 }
 
+impl<'a, 's, H: AxisName, I: AxisName, F, D> Load<(&'a Mlp<H, I, F, D>, &'s Checkpoint)>
+    for Mlp<H, I, F, D>
+where
+    Down<I>: AxisName,
+    F: Load<Projections<'s, 2>> + Load<&'a F>,
+    D: Load<Projections<'s, 1>> + Load<&'a D>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Mlp<H, I, F, D>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let mut children = Children::default();
+            let names = ["gate_proj", "up_proj"];
+            let gate_up = cx.field("gate_up", "", |cx| {
+                match cx.optional(|cx| F::load(cx, Projections { from, names }))? {
+                    Some(value) => Ok(value),
+                    None => F::load(cx, &old.gate_up),
+                }
+            });
+            let gate_up = children.ask(gate_up)?;
+            let names = ["down_proj"];
+            let down = cx.field("down", "", |cx| {
+                match cx.optional(|cx| D::load(cx, Projections { from, names }))? {
+                    Some(value) => Ok(value),
+                    None => D::load(cx, &old.down),
+                }
+            });
+            let down = children.ask(down)?;
+            let (gate_up, down) = children.node(gate_up.zip(down))?;
+            Ok(Self::new(gate_up, down))
+        })
+    }
+}
+
+impl<'t, 's, H: AxisName, I: AxisName, F, D> Load<(&'t mut Mlp<H, I, F, D>, &'s Checkpoint)>
+    for &'t mut Mlp<H, I, F, D>
+where
+    Down<I>: AxisName,
+    F: Load<Projections<'s, 2>>,
+    D: Load<Projections<'s, 1>>,
+    for<'u> &'u mut F: Load<(&'u mut F, F)>,
+    for<'u> &'u mut D: Load<(&'u mut D, D)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Mlp<H, I, F, D>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let names = ["gate_proj", "up_proj"];
+            cx.field("gate_up", "", |cx| {
+                if let Some(new) = cx.optional(|cx| F::load(cx, Projections { from, names }))? {
+                    <&mut F as Load<(&mut F, F)>>::load(cx, (&mut into.gate_up, new))?;
+                }
+                Ok(())
+            })?;
+            let names = ["down_proj"];
+            cx.field("down", "", |cx| {
+                if let Some(new) = cx.optional(|cx| D::load(cx, Projections { from, names }))? {
+                    <&mut D as Load<(&mut D, D)>>::load(cx, (&mut into.down, new))?;
+                }
+                Ok(())
+            })
+        })?;
+        Ok(into)
+    }
+}
+
 // Gate then up in the packed projection.
 axes![Term = 2];
 

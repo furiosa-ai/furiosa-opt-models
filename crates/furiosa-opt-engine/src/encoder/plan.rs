@@ -38,7 +38,7 @@ pub(super) fn launches(
     rows: impl IntoIterator<Item = usize>,
     large_rows: usize,
 ) -> Vec<PackedLaunch> {
-    // Builder enforces positive, ordered launch row counts at compile time.
+    // Modality registration enforces positive, ordered launch row counts at compile time.
     let mut launches = Vec::<PackedLaunch>::new();
     for (item, count) in rows.into_iter().enumerate() {
         if count == 0 {

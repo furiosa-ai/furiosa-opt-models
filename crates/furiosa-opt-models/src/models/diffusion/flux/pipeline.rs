@@ -11,6 +11,7 @@ use crate::{
     modules::diffusion::{self, flow_match},
     ops::{
         convolution::Double,
+        image::{ChannelFirst, Grid, Image, Pack, Rows, Unpatch, Vector},
         pointwise::{
             activation::NewGelu,
             guidance,
@@ -18,7 +19,6 @@ use crate::{
             rescale::{Denormalize, Rescale},
         },
     },
-    tensor::image::{ChannelFirst, Grid, Image, Pack, Rows, Unpatch, Vector},
 };
 use encode::rotary;
 use furiosa_opt_std::prelude::*;

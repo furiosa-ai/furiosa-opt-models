@@ -6,9 +6,9 @@
   settings; the platform and the runner, which run in different processes, both parse it.
 - `quantization` parses vLLM's quantization options into the quantization a load gives a BF16
   checkpoint, which the platform and the runner both parse too.
-- `decoder_options` and `encoder_options` build the keyword options for `engine.Decoder` and
-  `engine.Encoder` from vLLM's config, so the engine alone decides which chips, cache dtypes,
-  models and LoRA adapters load.
+- `decoder_options` and `encoder_options` build the keyword options for `engine.Decoder.open` and
+  `engine.Vision.open` / `engine.Audio.open` from vLLM's config, so the engine alone decides which
+  chips, cache dtypes, models and LoRA adapters load.
 - `verify_checkpoint` refuses a checkpoint the engine cannot load, before the engine core starts,
   whose startup error vLLM reports without its reason; `adapters` refuses LoRA settings past the
   adapter terms the engine compiles.
@@ -44,7 +44,7 @@ Quantization: TypeAlias = Literal["fp8_per_tensor"]
 
 
 class DecoderOptions(TypedDict, total=False):
-    """Keyword options passed to `engine.Decoder`."""
+    """Keyword options passed to `engine.Decoder.open`."""
 
     chips: int
     kv_cache: str
@@ -56,7 +56,7 @@ class DecoderOptions(TypedDict, total=False):
 
 
 class EncoderOptions(TypedDict, total=False):
-    """Keyword options passed to `engine.Encoder`."""
+    """Keyword options passed to `engine.Vision.open` and `engine.Audio.open`."""
 
     chips: int
     architecture: str
@@ -607,7 +607,7 @@ class Draft:
             settings.draft_model_config,
             load,
             "speculative_config.model",
-            lambda ckpt: engine.Decoder(ckpt, **loads),
+            lambda ckpt: engine.Decoder.open(ckpt, **loads),
         )
         return cls(
             settings.draft_model_config,
@@ -622,9 +622,9 @@ class Draft:
 
 
 def decoder_options(config: VllmConfig) -> DecoderOptions:
-    """Keyword options for `engine.Decoder` from `config`: chips, cache dtype, batch invariance,
-    the base architecture when vLLM pools the hidden rows of a causal model, LoRA adapters, and
-    the quantization vLLM asks of a BF16 checkpoint."""
+    """Keyword options for `engine.Decoder.open` from `config`: chips, cache dtype, batch
+    invariance, the base architecture when vLLM pools the hidden rows of a causal model, LoRA
+    adapters, and the quantization vLLM asks of a BF16 checkpoint."""
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
     from vllm import envs
     from vllm.model_executor.models import ModelRegistry
@@ -662,7 +662,8 @@ def decoder_options(config: VllmConfig) -> DecoderOptions:
 
 
 def encoder_options(config: VllmConfig) -> EncoderOptions:
-    """Keyword options for `engine.Encoder` on vLLM's encoder-only cache producer."""
+    """Keyword options for `engine.Vision.open` and `engine.Audio.open` on vLLM's encoder-only
+    cache producer."""
     if config.parallel_config.tensor_parallel_size != 1:
         raise Refused(
             "tensor_parallel_size",

@@ -5,11 +5,10 @@
 
 mod common;
 
-use furiosa_opt_engine::{Decoder, decoder};
+use furiosa_opt_engine::{Decoder, Storage, decoder};
 use furiosa_opt_models::load::{Context, Load, LoadError, Shapes};
-use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::{self, qwen3};
-use furiosa_opt_models::models::decoder::{form, launch};
+use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::ops::attention::full::{HeadNorm, head::Replicated};
 use furiosa_opt_models::tensor::form::Weight;
 use furiosa_opt_models::tensor::memory::Memory;
@@ -40,9 +39,6 @@ type Catalog = attention::ForCausalLM<
     qwen3::LmHead<qwen3::Size<"8B">, Shapes>,
     form::Affine,
 >;
-
-/// The BF16 Qwen3-8B causal line.
-type Causal = launch::Model<qwen3::Size<"8B">, form::Affine>;
 
 /// Qwen3-8B loads as its size with its own head.
 #[test]
@@ -87,13 +83,11 @@ fn rejects_invalid_headers() {
 #[test]
 fn one_line_serves_each_precision() {
     let (bf16, fp8) = (QWEN3_8B.checkpoint(), QWEN3_8B_FP8.checkpoint());
-    assert_eq!(Causal::scope(&bf16).unwrap(), "");
-    assert!(matches!(
-        Causal::scope(&fp8),
-        Err(LoadError::Unsupported { .. })
-    ));
-    assert_eq!(qwen3::fp8::ForCausalLM::scope(&fp8).unwrap(), "");
-    assert!(qwen3::fp8::ForCausalLM::scope(&bf16).is_err());
-    let model = Decoder::new(&bf16, decoder::Options::new()).unwrap();
+    let model = Decoder::<Storage>::open(&bf16, decoder::Options::new()).unwrap();
     assert_eq!((model.size(), model.precision()), ("8B", Dtype::BF16));
+    let quantized = Decoder::<Storage>::open(&fp8, decoder::Options::new()).unwrap();
+    assert_eq!(
+        (quantized.size(), quantized.precision()),
+        ("8B", Dtype::F8_E4M3)
+    );
 }

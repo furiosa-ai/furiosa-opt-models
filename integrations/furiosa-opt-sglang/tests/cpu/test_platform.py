@@ -592,7 +592,7 @@ def test_refuses_extension(tmp_path: Path) -> None:
     ).to_dict()
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
-        _ = engine.Decoder(engine.Checkpoint(tmp_path, config=config))
+        _ = engine.Decoder.open(engine.Checkpoint(tmp_path, config=config))
 
 
 AWQ = {"quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128}}

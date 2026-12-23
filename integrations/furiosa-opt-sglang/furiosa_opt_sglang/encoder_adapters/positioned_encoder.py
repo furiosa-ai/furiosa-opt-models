@@ -79,7 +79,7 @@ class PositionedEncoderAdapter:
             input_width,
         )
         return engine.encoder.Image(
-            engine.HostTensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_hbm(device),
+            engine.Tensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_hbm(device),
             xy.tolist(),
         )
 
@@ -88,11 +88,11 @@ class PositionedEncoderAdapter:
         item: MultimodalDataItem,
         input_width: int,
         device: engine.Device,
-    ) -> engine.encoder.Audio:
+    ) -> engine.encoder.Clip:
         # EncoderPreprocessOutput preserves feature/mask alignment checked by _audio_result.
         rows = _audio_rows(item.feature, item.feature_attention_mask, input_width)
-        return engine.encoder.Audio(
-            engine.HostTensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_hbm(device)
+        return engine.encoder.Clip(
+            engine.Tensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_hbm(device)
         )
 
 

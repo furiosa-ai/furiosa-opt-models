@@ -5,6 +5,7 @@ pub(crate) use super::{
 };
 use crate::ops::linear::query::group::Group;
 use crate::ops::normalization::Scaled;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 use crate::{Op, ops::linear::Affine};
 pub(crate) use activation::{Fill, Quantize, RowScales};
@@ -45,11 +46,21 @@ pub type Layout<Hidden, Heads, Head> = m![
     Hidden % 64
 ];
 pub type Stored<Hidden, Heads, Head> = HbmTensor<f8e4m3, Chip, Layout<Hidden, Heads, Head>>;
+pub type StoredIn<Hidden, Heads, Head, X = Hbm> =
+    <X as Memory>::Tensor<f8e4m3, Chip, Layout<Hidden, Heads, Head>>;
 /// A head projection's stored weight: its codes, with `S` the row scales it keeps, if any.
 pub type Weights<Hidden, Heads, Head, S = ()> =
     crate::tensor::form::fp8::Rows<m![Hidden], m![Heads, Head], Stored<Hidden, Heads, Head>, S>;
+pub type WeightsIn<Hidden, Heads, Head, S = (), X = Hbm> = crate::tensor::form::fp8::Rows<
+    m![Hidden],
+    m![Heads, Head],
+    StoredIn<Hidden, Heads, Head, X>,
+    S,
+>;
 /// The value projection's row scales, its heads' scales.
 pub type HeadScales<Heads, Head, D = f32> = HbmTensor<D, Chip, m![Heads, Head]>;
+pub type HeadScalesIn<Heads, Head, D = f32, X = Hbm> =
+    <X as Memory>::Tensor<D, Chip, m![Heads, Head]>;
 pub(crate) type Input<Hidden, G> =
     DmTensor<f8e4m3, Chip, m![2], m![4, Hidden / 64], m![G, Tile, Hidden % 64]>;
 pub(crate) type Lanes<Hidden, G, Heads> = TrfTensor<

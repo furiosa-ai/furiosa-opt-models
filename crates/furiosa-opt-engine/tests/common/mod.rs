@@ -18,7 +18,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, decoder};
+use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, Storage, decoder};
 use furiosa_opt_models::models::Family;
 use serde_json::Value;
 
@@ -175,7 +175,7 @@ impl Published {
 /// The size of the implementation a load of `checkpoint` chooses under `architecture`.
 pub fn size(architecture: &str, checkpoint: &Checkpoint) -> Result<&'static str, LoadError> {
     let options = decoder::Options::new().architecture(architecture)?;
-    Ok(Decoder::new(checkpoint, options)?.size())
+    Ok(Decoder::<Storage>::open(checkpoint, options)?.size())
 }
 
 /// `S` parses `config`, the parsed size dropped.

@@ -6,6 +6,7 @@ use crate::models::{Family, Scalar};
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
 use crate::modules::{attention, diffusion, feedforward, language};
+use crate::ops::image::{Grid, Image, Unpatch, Vector};
 use crate::ops::{
     self,
     embedding::Lookup,
@@ -16,8 +17,6 @@ use crate::ops::{
         gated,
     },
 };
-use crate::tensor::image::Grid;
-use crate::tensor::image::{Image, Unpatch, Vector};
 use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;

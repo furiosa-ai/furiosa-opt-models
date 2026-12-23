@@ -7,9 +7,9 @@
 use super::{
     audio, cache, denoiser, flight::Flight, layout::Layout, pipeline, text, video, weights,
 };
+use crate::registry::Class;
 use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
-use furiosa_opt_models::models::Class;
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     Inputs,
     embeddings::{Chips, Condition, Latent, Patch, Width},
@@ -77,10 +77,9 @@ pub struct Pipeline {
 // submissions and ordinary completed DMA boundaries; completion waits release that lock.
 impl Pipeline {
     pub const CHIPS: usize = Chips::SIZE;
-    pub const MAX_TEXT_TOKENS: usize = DEFAULT_MAX_TEXT;
 
     pub const CLASS: Class = Class {
-        family: "minimax_h3",
+        model_type: "minimax_h3",
         name: "Pipeline",
     };
 

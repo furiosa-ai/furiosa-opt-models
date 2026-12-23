@@ -7,6 +7,7 @@ use crate::models::{Family, Scalar};
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::Attention;
+use crate::ops::image::{self, Rows};
 use crate::ops::{
     attention::full,
     index::sequence,
@@ -18,8 +19,6 @@ use crate::ops::{
     },
     rotary,
 };
-use crate::tensor::image;
-use crate::tensor::image::Rows;
 use crate::{Identity, Module, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;

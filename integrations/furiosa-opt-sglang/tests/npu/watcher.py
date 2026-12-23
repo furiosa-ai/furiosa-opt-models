@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 SCRATCH: Final = 1 << 30
 # Each copy into host pages, beside the pages it writes.
-Copies: TypeAlias = list[tuple[range, engine.Transfer]]
+Copies: TypeAlias = list[tuple[range, engine.Submitted]]
 
 
 @final
@@ -55,7 +55,7 @@ class Window:
         self.window = window
         self.copies = copies
 
-    def to_host(self, view: View) -> engine.Transfer:
+    def to_host(self, view: View) -> engine.Submitted:
         transfer = self.window.to_host(view.host)
         self.copies.append((view.pages, transfer))
         return transfer
@@ -78,7 +78,7 @@ def register() -> None:
 
     log = Path(__file__).with_name("allocations.jsonl")
     # Host page -> the transfers of the copies into it since it was last allocated.
-    written: dict[int, list[engine.Transfer]] = {}
+    written: dict[int, list[engine.Submitted]] = {}
     # The device of each token pool lent, which its host tier's scratch copies run on.
     devices: list[engine.Device] = []
     scratch: list[tuple[engine.HbmBuffer, engine.HostBuffer]] = []

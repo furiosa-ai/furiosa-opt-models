@@ -202,7 +202,7 @@ const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 /// The attention layers' geometry, which the size's attention decoder template holds.
 impl Geometry for Size<"9B"> {
     const SIZE: &'static str = "9B";
-    const FAMILY: &'static str = "bamba";
+    const MODEL_TYPE: &'static str = "bamba";
     type Queries = QueryWidth<{ AttentionHeads::SIZE * AttentionHead::SIZE }>;
     type Hidden = Width;
     type Intermediate = FeedForward;

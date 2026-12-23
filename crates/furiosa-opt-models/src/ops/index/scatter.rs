@@ -1015,12 +1015,13 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("rows", "", |cx| {
-                cx.rule(
-                    |cx| Registers::<W, AT, N, Chips, T, SHAPE>::learned(from, cx),
-                    |cx, rows| <&mut T as Load<_>>::load(cx, (&mut into.rows, rows)).map(drop),
-                )
+                if let Some(rows) =
+                    cx.optional(|cx| Registers::<W, AT, N, Chips, T, SHAPE>::learned(from, cx))?
+                {
+                    <&mut T as Load<_>>::load(cx, (&mut into.rows, rows))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }

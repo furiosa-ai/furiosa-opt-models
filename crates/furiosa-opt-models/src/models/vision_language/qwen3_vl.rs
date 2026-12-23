@@ -29,7 +29,7 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 impl Geometry for Size<"32B"> {
     const SIZE: &'static str = "32B";
-    const FAMILY: &'static str = "qwen3_vl";
+    const MODEL_TYPE: &'static str = "qwen3_vl";
     type Queries = QueryWidth<8192>;
     type Hidden = geometry::Hidden<5120>;
     type Intermediate = swiglu::Intermediate<25600>;

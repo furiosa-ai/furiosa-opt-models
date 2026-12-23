@@ -64,6 +64,37 @@ where
     }
 }
 
+impl<'t, Head: AxisName, Chips: M + 'static, T>
+    Load<(
+        &'t mut Weight<Replicated<Head>, Chips, T>,
+        HostTensor<f32, m![{ Chips }, { m![Head] }]>,
+    )> for &'t mut Weight<Replicated<Head>, Chips, T>
+where
+    for<'u> &'u mut T: Load<(
+        &'u mut T,
+        HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>,
+    )>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, gain): (
+            &'t mut Weight<Replicated<Head>, Chips, T>,
+            HostTensor<f32, m![{ Chips }, { m![Head] }]>,
+        ),
+    ) -> Result<Self, LoadError> {
+        let replicated = (gain.into_vec().chunks(Head::SIZE))
+            .flat_map(|head| {
+                let head = head.iter().map(|&g| bf16::from_f32(g));
+                head.cycle().take(Replica::SIZE * Head::SIZE)
+            })
+            .collect::<Vec<_>>();
+        <&mut Weight<Replicated<Head>, Chips, T> as Load<(
+            &mut Weight<Replicated<Head>, Chips, T>,
+            HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>,
+        )>>::load(context, (into, HostTensor::from_vec(replicated)))
+    }
+}
+
 /// A head norm whose gain the checkpoint stores, and the same norm with the gain written.
 pub(crate) type Stored<Head, const EPSILON: usize> =
     HeadNorm<Head, Chip, Weight<Replicated<Head>, Chip>, F32<EPSILON>>;

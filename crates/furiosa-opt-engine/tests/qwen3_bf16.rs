@@ -11,8 +11,12 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{self, Cache, HbmTensor, Instance, Keep, Model, Request, Rows};
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Tiling, Weights};
+use furiosa_opt_engine::decoder::{
+    self, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
+};
+use furiosa_opt_engine::{
+    AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling,
+};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -178,46 +182,49 @@ fn device() -> Device {
     furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 })
 }
 
-/// The decoder `checkpoint` selects and its weights loaded onto `device`.
-fn causal(checkpoint: &Checkpoint, device: &mut Device) -> (Decoder, Weights) {
-    let model = Decoder::new(checkpoint, decoder::Options::new()).unwrap();
-    let weights = model.load(device, checkpoint).unwrap();
-    (model, weights)
+/// The decoder `checkpoint` selects loaded onto `device`.
+fn causal(checkpoint: &Checkpoint, device: &mut Device) -> Decoder<Hbm> {
+    Decoder::<Storage>::open(checkpoint, decoder::Options::new())
+        .unwrap()
+        .to_hbm(device)
+        .unwrap()
 }
 
-/// One request a call: `tokens` appended after the `cached` positions of the history in `blocks`,
-/// keeping `keep`.
-async fn request(
-    device: &mut Device,
-    blocks: &[u32],
-    (cached, tokens): (usize, &[i32]),
-    keep: Keep,
-) -> Request {
-    let bytes: Vec<u8> = tokens
-        .iter()
-        .flat_map(|token| token.to_le_bytes())
-        .collect();
-    let ids = HostBufferSlice::from(&bytes[..])
+/// One batch a call: each entry appends `tokens` after the `cached` positions of the history in
+/// `blocks`, keeping `keep`.
+async fn batch(device: &mut Device, entries: &[(&[u32], (usize, &[i32]), Keep)]) -> Batch {
+    let mut ids = Vec::new();
+    let mut sequences = Vec::with_capacity(entries.len());
+    for &(blocks, (cached, tokens), keep) in entries {
+        ids.extend_from_slice(tokens);
+        sequences.push(Sequence {
+            len: tokens.len(),
+            history: History {
+                tokens: cached,
+                groups: vec![cache::Slot::Paged(blocks.to_vec())],
+            },
+            mask: Mask::Causal,
+            keep,
+            adapter: None,
+        });
+    }
+    let bytes: Vec<u8> = ids.iter().flat_map(|token| token.to_le_bytes()).collect();
+    let buffer = HostBufferSlice::from(&bytes[..])
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Request {
-        rows: vec![blocks.to_vec()],
-        cached,
-        tokens: Rows::new(&ids, 0..tokens.len()).unwrap(),
-        keep,
-        adapter: None,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
+    Batch {
+        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32)),
+        position: Position::Sequential,
+        sequences,
     }
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
     let mut host = [0; 4];
     tokens
-        .buffer
+        .buffer()
         .to_host(&mut device.pdma)
         .output(&mut host[..])
         .await
@@ -226,11 +233,11 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
 }
 
 /// The values of a call's kept BF16 rows, read back once the call completed, a vector a row.
-async fn hidden(device: &mut Device, rows: HbmTensor) -> Vec<Vec<f32>> {
-    assert_eq!(rows.dtype, Dtype::BF16);
-    let width = rows.shape[1];
-    let mut host = vec![0; rows.buffer.size()];
-    rows.buffer
+async fn hidden(device: &mut Device, rows: Tensor<Hbm>) -> Vec<Vec<f32>> {
+    assert_eq!(rows.dtype(), Dtype::BF16);
+    let width = rows.shape()[1];
+    let mut host = vec![0; rows.buffer().size()];
+    rows.buffer()
         .to_host(&mut device.pdma)
         .output(&mut host[..])
         .await
@@ -245,8 +252,7 @@ async fn hidden(device: &mut Device, rows: HbmTensor) -> Vec<Vec<f32>> {
 /// position appends the prompt's token, a later one the token selected before it.
 async fn greedy(
     device: &mut Device,
-    model: &Decoder,
-    weights: &Weights,
+    model: &Decoder<Hbm>,
     cache: &Cache,
     positions: Range<usize>,
 ) -> Vec<i32> {
@@ -257,11 +263,12 @@ async fn greedy(
     let mut selected = Vec::new();
     for position in positions {
         let input = QWEN.get(position).or(selected.last()).copied().unwrap();
-        let request = request(device, &BLOCKS, (position, &[input]), Keep::Last).await;
-        let tokens = model
-            .forward(device, weights, cache, std::slice::from_ref(&request), &[])
-            .await
-            .unwrap();
+        let call = batch(
+            device,
+            &[(&BLOCKS[..], (position, &[input][..]), Keep::Last)],
+        )
+        .await;
+        let tokens = model.forward(device, cache, &call).await.unwrap();
         selected.push(token(device, tokens).await);
     }
     selected
@@ -277,25 +284,21 @@ macro_rules! continues {
         fn $test() {
             let checkpoint = checkpoint(($published.repo, $published.revision));
             let mut device = device();
-            let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
-            let weights = model.load(&mut device, &checkpoint).unwrap();
+            let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+                .unwrap()
+                .to_hbm(&mut device)
+                .unwrap();
             runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let (mut selected, mut continued) = (0, Vec::new());
                 for position in 0..QWEN.len() + $published.continuation.len() - 1 {
                     let input = QWEN.get(position).copied().unwrap_or(selected);
-                    let request =
-                        request(&mut device, &BLOCKS, (position, &[input]), Keep::Last).await;
-                    let tokens = model
-                        .forward(
-                            &mut device,
-                            &weights,
-                            &cache,
-                            std::slice::from_ref(&request),
-                            &[],
-                        )
-                        .await
-                        .unwrap();
+                    let call = batch(
+                        &mut device,
+                        &[(&BLOCKS[..], (position, &[input][..]), Keep::Last)],
+                    )
+                    .await;
+                    let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
                     selected = token(&mut device, tokens).await;
                     if position + 1 >= QWEN.len() {
                         continued.push(selected);
@@ -363,9 +366,10 @@ fn a_call_of_requests_returns_each_alone() {
             let mut rows = Vec::new();
             for position in 0..tokens.len() {
                 let token = &tokens[position..=position];
-                let request = request(&mut device, blocks, (position, token), Keep::Last).await;
-                let row: HbmTensor = body
-                    .forward(&mut device, (), &cache, std::slice::from_ref(&request))
+                let call =
+                    batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
+                let row: Tensor<Hbm> = body
+                    .forward(&mut device, (), &cache, &call)
                     .await
                     .unwrap()
                     .try_into()
@@ -379,21 +383,21 @@ fn a_call_of_requests_returns_each_alone() {
         assert!(agreement(row, row).0 && !agreement(&doubled, row).0);
         // The same histories, then one call of both requests' rows, then each one's next row.
         let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, CACHED).unwrap();
-        let mut call = Vec::new();
+        let mut entries = Vec::new();
         for (tokens, cached, appended, kept, blocks) in &requests {
             for position in 0..*cached {
                 let token = &tokens[position..=position];
-                let request = request(&mut device, blocks, (position, token), Keep::Last).await;
-                body.forward(&mut device, (), &cache, std::slice::from_ref(&request))
-                    .await
-                    .unwrap();
+                let call =
+                    batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
+                body.forward(&mut device, (), &cache, &call).await.unwrap();
             }
             let rows = &tokens[*cached..cached + appended];
             let keep = Keep::Range(kept.start, kept.end);
-            call.push(request(&mut device, blocks, (*cached, rows), keep).await);
+            entries.push((&blocks[..], (*cached, rows), keep));
         }
-        let rows: HbmTensor = body
-            .forward(&mut device, (), &cache, call.as_slice())
+        let call = batch(&mut device, &entries).await;
+        let rows: Tensor<Hbm> = body
+            .forward(&mut device, (), &cache, &call)
             .await
             .unwrap()
             .try_into()
@@ -411,9 +415,9 @@ fn a_call_of_requests_returns_each_alone() {
         for ((tokens, cached, appended, _, blocks), rows) in requests.iter().zip(&alone) {
             let next = cached + appended;
             let token = &tokens[next..=next];
-            let request = request(&mut device, blocks, (next, token), Keep::Last).await;
-            let row: HbmTensor = body
-                .forward(&mut device, (), &cache, std::slice::from_ref(&request))
+            let call = batch(&mut device, &[(&blocks[..], (next, token), Keep::Last)]).await;
+            let row: Tensor<Hbm> = body
+                .forward(&mut device, (), &cache, &call)
                 .await
                 .unwrap()
                 .try_into()
@@ -432,15 +436,15 @@ fn dropping_a_model_frees_its_load() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let free = device.memory().usage().available;
-    let (model, weights) = causal(&checkpoint, &mut device);
+    let model = causal(&checkpoint, &mut device);
     let loaded = free - device.memory().usage().available;
     assert!(loaded > 0, "the weights take device memory");
     runtime().block_on(async {
         let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
-        greedy(&mut device, &model, &weights, &cache, 0..1).await;
+        greedy(&mut device, &model, &cache, 0..1).await;
         device.synchronize().await.unwrap();
         let serving = device.memory().usage().available;
-        drop(weights);
+        drop(model);
         assert_eq!(device.memory().usage().available - serving, loaded);
     });
 }
@@ -451,16 +455,17 @@ fn dropping_a_model_frees_its_load() {
 fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
+    let stored = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     runtime().block_on(async {
-        let (model, weights) = causal(&checkpoint, &mut device);
+        let model = stored.to_hbm(&mut device).unwrap();
         let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
         let prompt = QWEN.len() - 1;
-        greedy(&mut device, &model, &weights, &cache, 0..prompt).await;
-        drop(weights);
-        let weights = model.load(&mut device, &checkpoint).unwrap();
+        greedy(&mut device, &model, &cache, 0..prompt).await;
+        drop(model);
+        let model = stored.to_hbm(&mut device).unwrap();
         let positions = prompt..prompt + QWEN3_0_6B.continuation.len();
         assert_eq!(
-            greedy(&mut device, &model, &weights, &cache, positions).await,
+            greedy(&mut device, &model, &cache, positions).await,
             QWEN3_0_6B.continuation
         );
     });
@@ -476,15 +481,17 @@ fn qwen3_model_returns_the_body_rows() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
-    let base = Decoder::new(&checkpoint, options).unwrap();
-    let weights = base.load(&mut device, &checkpoint).unwrap();
-    assert_eq!(base.num_labels(&weights).unwrap(), None);
+    let base = Decoder::<Storage>::open(&checkpoint, options)
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
+    assert_eq!(base.num_labels(), None);
     let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
     let body = Instance::new(causal.model, Tiling::Adaptive);
     runtime().block_on(async {
-        let read = async |device: &mut Device, rows: HbmTensor| {
-            let mut host = vec![0; rows.buffer.size()];
-            rows.buffer
+        let read = async |device: &mut Device, rows: Tensor<Hbm>| {
+            let mut host = vec![0; rows.buffer().size()];
+            rows.buffer()
                 .to_host(&mut device.pdma)
                 .output(&mut host[..])
                 .await
@@ -492,23 +499,14 @@ fn qwen3_model_returns_the_body_rows() {
             host
         };
         let cache = Cache::new(&mut device, &base.limits().cache, CACHED).unwrap();
-        let call = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
-        let rows = base
-            .forward(
-                &mut device,
-                &weights,
-                &cache,
-                std::slice::from_ref(&call),
-                &[],
-            )
-            .await
-            .unwrap();
+        let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
+        let rows = base.forward(&mut device, &cache, &call).await.unwrap();
         let selected = read(&mut device, rows).await;
 
         let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, CACHED).unwrap();
-        let call = request(&mut device, &BLOCKS, (0, &QWEN[..1]), Keep::Last).await;
-        let rows: HbmTensor = body
-            .forward(&mut device, (), &cache, std::slice::from_ref(&call))
+        let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
+        let rows: Tensor<Hbm> = body
+            .forward(&mut device, (), &cache, &call)
             .await
             .unwrap()
             .try_into()
@@ -612,28 +610,24 @@ macro_rules! scores {
             }
             let checkpoint = Checkpoint::new(directory, Some(config)).unwrap();
             let mut device = device();
-            let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
-            let weights = model.load(&mut device, &checkpoint).unwrap();
-            assert_eq!(model.num_labels(&weights).unwrap(), Some(1));
+            let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+                .unwrap()
+                .to_hbm(&mut device)
+                .unwrap();
+            assert_eq!(model.num_labels(), Some(1));
             let score = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = [0; 4];
                 for (position, &token) in RERANKED.iter().enumerate() {
-                    let request =
-                        request(&mut device, &BLOCKS, (position, &[token]), Keep::Last).await;
-                    let scores = model
-                        .forward(
-                            &mut device,
-                            &weights,
-                            &cache,
-                            std::slice::from_ref(&request),
-                            &[],
-                        )
-                        .await
-                        .unwrap();
-                    let mut row = vec![0; scores.buffer.size()];
+                    let call = batch(
+                        &mut device,
+                        &[(&BLOCKS[..], (position, &[token][..]), Keep::Last)],
+                    )
+                    .await;
+                    let scores = model.forward(&mut device, &cache, &call).await.unwrap();
+                    let mut row = vec![0; scores.buffer().size()];
                     scores
-                        .buffer
+                        .buffer()
                         .to_host(&mut device.pdma)
                         .output(&mut row[..])
                         .await
@@ -665,26 +659,22 @@ macro_rules! embeds {
             let checkpoint = checkpoint(($embedder.repo, $embedder.revision));
             let mut device = device();
             let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
-            let model = Decoder::new(&checkpoint, options).unwrap();
-            let weights = model.load(&mut device, &checkpoint).unwrap();
+            let model = Decoder::<Storage>::open(&checkpoint, options)
+                .unwrap()
+                .to_hbm(&mut device)
+                .unwrap();
             let last = runtime().block_on(async {
                 let cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
                 let mut last = Vec::new();
                 for (position, &token) in EMBEDDED.iter().enumerate() {
-                    let request =
-                        request(&mut device, &BLOCKS, (position, &[token]), Keep::Last).await;
-                    let rows = model
-                        .forward(
-                            &mut device,
-                            &weights,
-                            &cache,
-                            std::slice::from_ref(&request),
-                            &[],
-                        )
-                        .await
-                        .unwrap();
-                    last = vec![0; rows.buffer.size()];
-                    rows.buffer
+                    let call = batch(
+                        &mut device,
+                        &[(&BLOCKS[..], (position, &[token][..]), Keep::Last)],
+                    )
+                    .await;
+                    let rows = model.forward(&mut device, &cache, &call).await.unwrap();
+                    last = vec![0; rows.buffer().size()];
+                    rows.buffer()
                         .to_host(&mut device.pdma)
                         .output(&mut last[..])
                         .await
@@ -722,8 +712,10 @@ fn batch_invariant_rows_keep_their_bits() {
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let options = (decoder::Options::new().architecture("Qwen3Model").unwrap()).batch_invariant();
-    let model = Decoder::new(&checkpoint, options).unwrap();
-    let weights = model.load(&mut device, &checkpoint).unwrap();
+    let model = Decoder::<Storage>::open(&checkpoint, options)
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
     // The followed request's blocks, two other prompts', and the long history's.
     let (followed, first, second) = ([0, 1, 2], [3, 4], [5, 6]);
     let long: Vec<u32> = (7..77).collect();
@@ -731,66 +723,65 @@ fn batch_invariant_rows_keep_their_bits() {
     let prompt: Vec<i32> = (0..20).map(|at| 5000 + 11 * at).collect();
     runtime().block_on(async {
         let cache = Cache::new(&mut device, &model.limits().cache, 80).unwrap();
-        let call = async |device: &mut Device, requests: Vec<Request>| {
-            let rows = model
-                .forward(device, &weights, &cache, &requests, &[])
-                .await
-                .unwrap();
-            let mut host = vec![0; rows.buffer.size()];
-            (rows.buffer.to_host(&mut device.pdma))
+        let call = async |device: &mut Device, batch: Batch| {
+            let rows = model.forward(device, &cache, &batch).await.unwrap();
+            let mut host = vec![0; rows.buffer().size()];
+            (rows.buffer().to_host(&mut device.pdma))
                 .output(&mut host[..])
                 .await
                 .unwrap();
             host
         };
-        let own = async |device: &mut Device, rows: Range<usize>| {
-            request(device, &followed, (rows.start, &tokens[rows]), Keep::All).await
-        };
-        let other = async |device: &mut Device, blocks: &[u32], rows: Range<usize>| {
-            request(device, blocks, (rows.start, &prompt[rows]), Keep::None).await
-        };
-        let decode = async |device: &mut Device, position: usize| {
-            request(device, &long, (position, &[7]), Keep::None).await
-        };
+        let own = |rows: Range<usize>| (&followed[..], (rows.start, &tokens[rows]), Keep::All);
+        fn other<'a>(
+            blocks: &'a [u32],
+            prompt: &'a [i32],
+            rows: Range<usize>,
+        ) -> (&'a [u32], (usize, &'a [i32]), Keep) {
+            (blocks, (rows.start, &prompt[rows]), Keep::None)
+        }
+        let decode = |position: usize| (&long[..], (position, &[7][..]), Keep::None);
         let mut alone = Vec::new();
         for start in (0..40).step_by(16) {
-            let request = own(&mut device, start..(start + 16).min(40)).await;
-            alone.extend(call(&mut device, vec![request]).await);
+            let step = batch(&mut device, &[own(start..(start + 16).min(40))]).await;
+            alone.extend(call(&mut device, step).await);
         }
         for start in (0..1100).step_by(16) {
             let history = vec![7; (1100 - start).min(16)];
-            let request = request(&mut device, &long, (start, &history), Keep::Last).await;
-            call(&mut device, vec![request]).await;
+            let step = batch(
+                &mut device,
+                &[(&long[..], (start, &history[..]), Keep::Last)],
+            )
+            .await;
+            call(&mut device, step).await;
         }
         let mut shared = Vec::new();
-        let requests = vec![
-            other(&mut device, &first, 0..11).await,
-            own(&mut device, 0..5).await,
-        ];
-        shared.extend(call(&mut device, requests).await);
-        let requests = vec![
-            own(&mut device, 5..15).await,
-            decode(&mut device, 1100).await,
-            other(&mut device, &second, 0..5).await,
-        ];
-        shared.extend(call(&mut device, requests).await);
-        let requests = vec![
-            other(&mut device, &second, 5..11).await,
-            own(&mut device, 15..18).await,
-            other(&mut device, &first, 11..18).await,
-        ];
-        shared.extend(call(&mut device, requests).await);
-        let requests = vec![
-            decode(&mut device, 1101).await,
-            own(&mut device, 18..30).await,
-            other(&mut device, &first, 18..19).await,
-        ];
-        shared.extend(call(&mut device, requests).await);
-        let requests = vec![
-            own(&mut device, 30..40).await,
-            other(&mut device, &second, 11..17).await,
-        ];
-        shared.extend(call(&mut device, requests).await);
+        let step = batch(&mut device, &[other(&first, &prompt, 0..11), own(0..5)]).await;
+        shared.extend(call(&mut device, step).await);
+        let step = batch(
+            &mut device,
+            &[own(5..15), decode(1100), other(&second, &prompt, 0..5)],
+        )
+        .await;
+        shared.extend(call(&mut device, step).await);
+        let step = batch(
+            &mut device,
+            &[
+                other(&second, &prompt, 5..11),
+                own(15..18),
+                other(&first, &prompt, 11..18),
+            ],
+        )
+        .await;
+        shared.extend(call(&mut device, step).await);
+        let step = batch(
+            &mut device,
+            &[decode(1101), own(18..30), other(&first, &prompt, 18..19)],
+        )
+        .await;
+        shared.extend(call(&mut device, step).await);
+        let step = batch(&mut device, &[own(30..40), other(&second, &prompt, 11..17)]).await;
+        shared.extend(call(&mut device, step).await);
         let width = 1024 * size_of::<bf16>();
         assert_eq!((alone.len(), shared.len()), (40 * width, 40 * width));
         let differs = (alone.chunks(width).zip(shared.chunks(width))).position(|(a, b)| a != b);
@@ -812,7 +803,7 @@ fn refusals_read_no_weight() {
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
 
-    let selected = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("Qwen3ForCausalLM", "0.6B", 1)
@@ -824,12 +815,12 @@ fn refusals_read_no_weight() {
         other => panic!("{other:?} is no refusal of a choice"),
     };
     let named = |name| decoder::Options::new().architecture(name).map(drop);
-    let open = |options: decoder::Options| Decoder::new(&checkpoint, options).map(drop);
+    let open = |options: decoder::Options| Decoder::<Storage>::open(&checkpoint, options).map(drop);
     let edited = |edit: fn(&mut serde_json::Value)| {
         let mut edited: serde_json::Value = serde_json::from_slice(&config).unwrap();
         edit(&mut edited);
         let checkpoint = Checkpoint::new(directory.path(), Some(edited)).unwrap();
-        Decoder::new(&checkpoint, decoder::Options::new()).map(drop)
+        Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).map(drop)
     };
     // Every implementation of the name refuses the checkpoint, the BF16 sizes, the block-FP8
     // Qwen3-8B line, which refuses the BF16 checkpoint by its quantization before its width, and

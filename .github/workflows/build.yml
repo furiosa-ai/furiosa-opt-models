@@ -202,9 +202,9 @@ jobs:
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
           cargo furiosa-opt run -p furiosa-opt-python --release --bin stub --locked
 
-          if [[ -n $(git status --porcelain -- crates/furiosa-opt-engine/python) ]]; then
-            git status --short -- crates/furiosa-opt-engine/python
-            git diff -- crates/furiosa-opt-engine/python
+          if [[ -n $(git status --porcelain -- crates/furiosa-opt-python/python) ]]; then
+            git status --short -- crates/furiosa-opt-python/python
+            git diff -- crates/furiosa-opt-python/python
             exit 1
           fi
 
@@ -295,7 +295,7 @@ jobs:
           heartbeat=$!
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
-          uv build crates/furiosa-opt-engine --wheel --out-dir products
+          uv build crates/furiosa-opt-python --wheel --out-dir products
 
       - name: Build and verify framework wheels
         run: |

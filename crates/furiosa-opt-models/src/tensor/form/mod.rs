@@ -194,30 +194,73 @@ where
                     <&mut W as Load<(&mut W, &Checkpoint)>>::load(cx, (&mut into.weight, from))
                 })?;
                 cx.field("weight_scale", "weight_scale", |cx| {
-                    <&mut T as Load<(&mut T, &Checkpoint)>>::load(cx, (&mut into.weight_scale, from))
+                    <&mut T as Load<(&mut T, &Checkpoint)>>::load(
+                        cx,
+                        (&mut into.weight_scale, from),
+                    )
                 })
                 .map(drop)
             }
-            Some(_) => cx
-                .rule(
-                    |cx| {
-                        BlockScaled::<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>::quantized(
-                            from, cx,
-                        )
-                    },
-                    |cx, (codes, scales)| {
-                        cx.field("weight", "weight", |cx| {
-                            <&mut W as Load<_>>::load(cx, (&mut into.weight, W::host(codes)))
-                        })?;
-                        cx.field("weight_scale", "weight_scale", |cx| {
-                            <&mut T as Load<_>>::load(cx, (&mut into.weight_scale, scales))
-                        })
-                        .map(drop)
-                    },
-                )
-                .map(drop),
+            Some(_) => {
+                if let Some((codes, scales)) = cx.optional(|cx| {
+                    BlockScaled::<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>::quantized(
+                        from, cx,
+                    )
+                })? {
+                    cx.field("weight", "weight", |cx| {
+                        <&mut W as Load<_>>::load(cx, (&mut into.weight, W::host(codes)))
+                    })?;
+                    cx.field("weight_scale", "weight_scale", |cx| {
+                        <&mut T as Load<_>>::load(cx, (&mut into.weight_scale, scales))
+                    })?;
+                }
+                Ok(())
+            }
         })?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, In: AxisName, Out: AxisName, Chips: M + 'static, W, T>
+    Load<(
+        &'a BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>,
+        &'s Checkpoint,
+    )> for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>
+where
+    W: Load<&'s Checkpoint>
+        + Load<&'a W>
+        + Load<(&'a W, &'s Checkpoint)>
+        + online::Unquantized<In, Out, Chips>
+        + Load<<W as online::Unquantized<In, Out, Chips>>::Host>,
+    T: Load<&'s Checkpoint>
+        + Load<&'a T>
+        + Load<(&'a T, &'s Checkpoint)>
+        + Load<online::Scales<Out, Chips>>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (
+            &'a BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>,
+            &'s Checkpoint,
+        ),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| match from.quantization() {
+            None => {
+                let mut children = Children::default();
+                let weight = cx.field("weight", "weight", |cx| W::load(cx, (&old.weight, from)));
+                let weight = children.ask(weight)?;
+                let scale = cx.field("weight_scale", "weight_scale", |cx| {
+                    T::load(cx, (&old.weight_scale, from))
+                });
+                let scale = children.ask(scale)?;
+                let (weight, scale) = children.node(weight.zip(scale))?;
+                Ok(Self::new(weight, scale, ()))
+            }
+            Some(_) => match cx.optional(|cx| <Self as Load<&'s Checkpoint>>::load(cx, from))? {
+                Some(value) => Ok(value),
+                None => <Self as Load<&'a Self>>::load(cx, old),
+            },
+        })
     }
 }
 
@@ -345,16 +388,49 @@ where
                 <&mut W as Load<_>>::load(cx, (&mut into.weight, from))
             })?;
             cx.field("weight_scale", "", |cx| {
-                cx.rule(
-                    |cx| fp8::scales::<In, Out, Chips>(from, cx),
-                    |cx, host| {
-                        <&mut T as Load<_>>::load(cx, (&mut into.weight_scale, host)).map(drop)
-                    },
-                )
+                if let Some(host) = cx.optional(|cx| fp8::scales::<In, Out, Chips>(from, cx))? {
+                    <&mut T as Load<_>>::load(cx, (&mut into.weight_scale, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, In: AxisName, Out: AxisName, Chips: M + 'static, W, T>
+    Load<(
+        &'a BlockScaled<In, Out, f8e4m3, f32, fp8::Scales<In, Out>, fp8::Block, Chips, W, T>,
+        &'s Checkpoint,
+    )> for BlockScaled<In, Out, f8e4m3, f32, fp8::Scales<In, Out>, fp8::Block, Chips, W, T>
+where
+    W: Load<(&'a W, &'s Checkpoint)>,
+    T: Load<HostTensor<f32, m![{ Chips }, { fp8::Scales<In, Out> }]>> + Load<&'a T>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (
+            &'a BlockScaled<In, Out, f8e4m3, f32, fp8::Scales<In, Out>, fp8::Block, Chips, W, T>,
+            &'s Checkpoint,
+        ),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let mut children = Children::default();
+            let weight = cx.field("weight", "weight", |cx| W::load(cx, (&old.weight, from)));
+            let weight = children.ask(weight)?;
+            let scale = cx.field("weight_scale", "", |cx| {
+                match cx.optional(|cx| {
+                    let scales = fp8::scales::<In, Out, Chips>(from, cx)?;
+                    T::load(cx, scales)
+                })? {
+                    Some(value) => Ok(value),
+                    None => T::load(cx, &old.weight_scale),
+                }
+            });
+            let scale = children.ask(scale)?;
+            let (weight, scale) = children.node(weight.zip(scale))?;
+            Ok(Self::new(weight, scale, fp8::Block))
+        })
     }
 }
 
@@ -470,6 +546,59 @@ where
     }
 }
 
+impl<'a, 's, In: AxisName, Out: AxisName, A, X: Memory, W, T>
+    Load<(&'a Nvfp4<In, Out, nvfp4::Late<A, X>, W, T>, &'s Checkpoint)>
+    for Nvfp4<In, Out, nvfp4::Late<A, X>, W, T>
+where
+    W: Load<Codes<In, Out>> + Load<&'a W>,
+    T: Load<(&'a T, &'s Checkpoint)>,
+    nvfp4::Late<A, X>: Load<(&'a nvfp4::Late<A, X>, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Nvfp4<In, Out, nvfp4::Late<A, X>, W, T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| old.replace(from, cx, "weight"))
+    }
+}
+
+impl<'a, 's, In: AxisName, Out: AxisName, A, X: Memory, W, T>
+    Load<(&'a Nvfp4<In, Out, nvfp4::Early<A, X>, W, T>, &'s Checkpoint)>
+    for Nvfp4<In, Out, nvfp4::Early<A, X>, W, T>
+where
+    W: Load<Codes<In, Out>> + Load<&'a W>,
+    T: Load<(&'a T, &'s Checkpoint)>,
+    nvfp4::Early<A, X>: Load<(&'a nvfp4::Early<A, X>, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Nvfp4<In, Out, nvfp4::Early<A, X>, W, T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| old.replace(from, cx, "weight_packed"))
+    }
+}
+
+impl<'a, 's, In: AxisName, Out: AxisName, A, X: Memory, W, T>
+    Load<(
+        &'a Nvfp4<In, Out, nvfp4::Summed<A, X>, W, T>,
+        &'s Checkpoint,
+    )> for Nvfp4<In, Out, nvfp4::Summed<A, X>, W, T>
+where
+    W: Load<Codes<In, Out>> + Load<&'a W>,
+    T: Load<(&'a T, &'s Checkpoint)>,
+    nvfp4::Summed<A, X>: Load<(&'a nvfp4::Summed<A, X>, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (
+            &'a Nvfp4<In, Out, nvfp4::Summed<A, X>, W, T>,
+            &'s Checkpoint,
+        ),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| old.replace(from, cx, "weight_packed"))
+    }
+}
+
 /// An NVFP4 [`BlockScaled`] weight under contract `C`.
 type Nvfp4<In, Out, C, W, T> =
     BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, C, Chip, W, T>;
@@ -517,10 +646,10 @@ impl<In: AxisName, Out: AxisName, C, W, T> Nvfp4<In, Out, C, W, T> {
         for<'u> &'u mut C: Load<(&'u mut C, &'s Checkpoint)>,
     {
         context.field("weight", codes, |cx| {
-            cx.rule(
-                |cx| nvfp4::codes::<Chip, In, Out>(from, cx),
-                |cx, host| <&mut W as Load<_>>::load(cx, (&mut self.weight, host)).map(drop),
-            )
+            if let Some(host) = cx.optional(|cx| nvfp4::codes::<Chip, In, Out>(from, cx))? {
+                <&mut W as Load<_>>::load(cx, (&mut self.weight, host))?;
+            }
+            Ok(())
         })?;
         context.field("weight_scale", "weight_scale", |cx| {
             <&mut T as Load<_>>::load(cx, (&mut self.weight_scale, from))
@@ -530,6 +659,38 @@ impl<In: AxisName, Out: AxisName, C, W, T> Nvfp4<In, Out, C, W, T> {
                 <&mut C as Load<_>>::load(cx, (&mut self.contract, from))
             })
             .map(drop)
+    }
+
+    pub(crate) fn replace<'a, 's>(
+        &'a self,
+        from: &'s Checkpoint,
+        context: &mut Context<'_>,
+        codes: &str,
+    ) -> Result<Self, LoadError>
+    where
+        W: Load<Codes<In, Out>> + Load<&'a W>,
+        T: Load<(&'a T, &'s Checkpoint)>,
+        C: Load<(&'a C, &'s Checkpoint)>,
+    {
+        let mut children = Children::default();
+        let weight = context.field("weight", codes, |cx| {
+            match cx.optional(|cx| {
+                let codes = nvfp4::codes::<Chip, In, Out>(from, cx)?;
+                W::load(cx, codes)
+            })? {
+                Some(value) => Ok(value),
+                None => W::load(cx, &self.weight),
+            }
+        });
+        let weight = children.ask(weight)?;
+        let scale = context.field("weight_scale", "weight_scale", |cx| {
+            T::load(cx, (&self.weight_scale, from))
+        });
+        let scale = children.ask(scale)?;
+        let contract = children
+            .ask(context.field("contract", "", |cx| C::load(cx, (&self.contract, from))))?;
+        let parts = weight.zip(scale).zip(contract);
+        children.node(parts).map(|((w, s), c)| Self::new(w, s, c))
     }
 }
 
@@ -581,6 +742,20 @@ where
             tensor,
             shape: PhantomData,
         })
+    }
+}
+
+impl<'t, S: M + 'static, Chips: M + 'static, E: M, T>
+    Load<(&'t mut Weight<S, Chips, T>, HostTensor<bf16, E>)> for &'t mut Weight<S, Chips, T>
+where
+    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, E>)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, host): (&'t mut Weight<S, Chips, T>, HostTensor<bf16, E>),
+    ) -> Result<Self, LoadError> {
+        <&mut T as Load<(&mut T, HostTensor<bf16, E>)>>::load(context, (&mut into.tensor, host))?;
+        Ok(into)
     }
 }
 

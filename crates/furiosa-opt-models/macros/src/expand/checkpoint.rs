@@ -1,4 +1,4 @@
-//! The checkpoint shapes: a new tree from a checkpoint, and an update of an existing tree in place.
+//! The checkpoint shapes: building a new tree, updating in place, and persistent replacement.
 
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -99,9 +99,7 @@ impl Shape<'_> {
         let write = |field: &Field| {
             let (member, ty) = (&field.member, field.ty);
             quote! {
-                |__cx, __new: #ty| {
-                    <&mut #ty as #load::Load<_>>::load(__cx, (&mut __into.#member, __new))
-                }
+                <&mut #ty as #load::Load<_>>::load(__cx, (&mut __into.#member, __new))?;
             }
         };
         let mut predicates: Vec<WherePredicate> = Vec::new();
@@ -122,14 +120,12 @@ impl Shape<'_> {
                     }
                 });
                 steps.push(quote! {
-                    __cx.rule(
-                        |__cx| <#this as #load::Load<&'__s #load::Checkpoint>>::load(__cx, __from),
-                        |__cx, __new: #this| {
-                            let #pattern = __new;
-                            #(#writes)*
-                            ::core::result::Result::Ok(())
-                        },
-                    )?;
+                    if let ::core::option::Option::Some(__new) = __cx.optional(|__cx| {
+                        <#this as #load::Load<&'__s #load::Checkpoint>>::load(__cx, __from)
+                    })? {
+                        let #pattern = __new;
+                        #(#writes)*
+                    }
                 });
             }
             None => {
@@ -168,7 +164,12 @@ impl Shape<'_> {
                             let write = write(field);
                             steps.push(quote! {
                                 __cx.field(#tree, #checkpoint, |__cx| {
-                                    __cx.rule(|__cx| #with(__from, __cx), #write)
+                                    if let ::core::option::Option::Some(__new) =
+                                        __cx.optional::<#ty>(|__cx| #with(__from, __cx))?
+                                    {
+                                        #write
+                                    }
+                                    ::core::result::Result::Ok(())
                                 })?;
                             });
                         }
@@ -177,15 +178,19 @@ impl Shape<'_> {
                             predicates.extend([reads(from), converts, copy(ty)]);
                             let write = write(field);
                             steps.push(quote! {
-                                __cx.field(#tree, #checkpoint, |__cx| __cx.rule(
-                                    |__cx| {
-                                        let __parts = <#from as #load::Load<
-                                            &'__s #load::Checkpoint,
-                                        >>::load(__cx, __from)?;
-                                        <#ty as #load::Load<#from>>::load(__cx, __parts)
-                                    },
-                                    #write,
-                                ))?;
+                                __cx.field(#tree, #checkpoint, |__cx| {
+                                    if let ::core::option::Option::Some(__new) =
+                                        __cx.optional::<#ty>(|__cx| {
+                                            let __parts = <#from as #load::Load<
+                                                &'__s #load::Checkpoint,
+                                            >>::load(__cx, __from)?;
+                                            <#ty as #load::Load<#from>>::load(__cx, __parts)
+                                        })?
+                                    {
+                                        #write
+                                    }
+                                    ::core::result::Result::Ok(())
+                                })?;
                             });
                         }
                     }
@@ -215,6 +220,172 @@ impl Shape<'_> {
                 ) -> ::core::result::Result<Self, #load::LoadError> {
                     __context.checkpoint(__from, |__cx| #visit)?;
                     ::core::result::Result::Ok(__into)
+                }
+            }
+        }
+    }
+
+    /// `T: Load<(&T, &Checkpoint)>`: persistent replace returning a new tree; untouched fields
+    /// alias the old tree zero-copy, tied fields follow their target, and partial rules fail.
+    pub(super) fn replace(&self) -> TokenStream {
+        let load = quote!(::furiosa_opt_models::load);
+        let this = self.this();
+        let reads = |ty: &dyn quote::ToTokens| -> WherePredicate {
+            parse_quote!(#ty: #load::Load<&'__s #load::Checkpoint>)
+        };
+        let keeps = |ty: &Type| -> WherePredicate { parse_quote!(#ty: #load::Load<&'__a #ty>) };
+        let replaces = |ty: &Type| -> WherePredicate {
+            parse_quote!(#ty: #load::Load<(&'__a #ty, &'__s #load::Checkpoint)>)
+        };
+        let mut predicates: Vec<WherePredicate> = Vec::new();
+        let ignore = self.ignore();
+        let body = match &self.declared.from {
+            Some(_) => {
+                predicates.push(reads(&this));
+                predicates.extend(self.fields.iter().map(|field| keeps(field.ty)));
+                let kept = self.construct(quote!(Self), |field| {
+                    let (tree, checkpoint, member, ty) =
+                        (&field.tree, &field.checkpoint, &field.member, field.ty);
+                    quote! {
+                        __cx.field(#tree, #checkpoint, |__cx| {
+                            <#ty as #load::Load<&'__a #ty>>::load(__cx, &__old.#member)
+                        })?
+                    }
+                });
+                quote! {
+                    #ignore
+                    match __cx.optional(|__cx| {
+                        <#this as #load::Load<&'__s #load::Checkpoint>>::load(__cx, __from)
+                    })? {
+                        ::core::option::Option::Some(__value) => ::core::result::Result::Ok(__value),
+                        ::core::option::Option::None => ::core::result::Result::Ok(#kept),
+                    }
+                }
+            }
+            None => {
+                let mut asks = Vec::new();
+                for field in self.visits() {
+                    let (tree, checkpoint, member, ty, binding) = (
+                        &field.tree,
+                        &field.checkpoint,
+                        &field.member,
+                        field.ty,
+                        &field.binding,
+                    );
+                    let keep = quote! {
+                        <#ty as #load::Load<&'__a #ty>>::load(__cx, &__old.#member)
+                    };
+                    let expr = match &field.read {
+                        Read::Config(_) => {
+                            predicates.push(keeps(ty));
+                            quote!(__cx.field(#tree, #checkpoint, |__cx| #keep))
+                        }
+                        Read::Field => {
+                            predicates.push(replaces(ty));
+                            quote! {
+                                __cx.field(#tree, #checkpoint, |__cx| {
+                                    <#ty as #load::Load<(&'__a #ty, &'__s #load::Checkpoint)>>::load(
+                                        __cx,
+                                        (&__old.#member, __from),
+                                    )
+                                })
+                            }
+                        }
+                        Read::Tied(target, key) => {
+                            predicates.push(replaces(ty));
+                            let replace_field = quote! {
+                                <#ty as #load::Load<(&'__a #ty, &'__s #load::Checkpoint)>>::load(
+                                    __cx,
+                                    (&__old.#member, __from),
+                                )
+                            };
+                            let own = quote!(__cx.field(#tree, #checkpoint, |__cx| #replace_field));
+                            let tied = quote! {
+                                __cx.tied(#tree, #checkpoint, #target, |__cx| #replace_field)
+                            };
+                            match key {
+                                None => tied,
+                                Some(_) => {
+                                    let decided = &self.tied;
+                                    quote!(match #decided { true => { #tied } false => { #own } })
+                                }
+                            }
+                        }
+                        Read::From(from) => {
+                            let converts: WherePredicate = parse_quote!(#ty: #load::Load<#from>);
+                            predicates.extend([reads(from), converts, keeps(ty)]);
+                            quote! {
+                                __cx.field(#tree, #checkpoint, |__cx| {
+                                    match __cx.optional::<#ty>(|__cx| {
+                                        let __parts = <#from as #load::Load<
+                                            &'__s #load::Checkpoint,
+                                        >>::load(__cx, __from)?;
+                                        <#ty as #load::Load<#from>>::load(__cx, __parts)
+                                    })? {
+                                        ::core::option::Option::Some(__value) => {
+                                            ::core::result::Result::Ok(__value)
+                                        }
+                                        ::core::option::Option::None => #keep,
+                                    }
+                                })
+                            }
+                        }
+                        Read::With(with) => {
+                            predicates.push(keeps(ty));
+                            quote! {
+                                __cx.field(#tree, #checkpoint, |__cx| {
+                                    match __cx.optional::<#ty>(|__cx| #with(__from, __cx))? {
+                                        ::core::option::Option::Some(__value) => {
+                                            ::core::result::Result::Ok(__value)
+                                        }
+                                        ::core::option::Option::None => #keep,
+                                    }
+                                })
+                            }
+                        }
+                    };
+                    asks.push(quote! {
+                        let #binding: ::core::option::Option<#ty> = __children.ask(#expr)?;
+                    });
+                }
+                let bindings: Vec<_> = self.fields.iter().map(|field| &field.binding).collect();
+                let value = self.construct(quote!(Self), |field| {
+                    let binding = &field.binding;
+                    quote!(#binding)
+                });
+                quote! {
+                    #ignore
+                    let mut __children = #load::Children::default();
+                    #(#asks)*
+                    #[allow(unreachable_patterns)]
+                    let __node = match (#(#bindings,)*) {
+                        (#(::core::option::Option::Some(#bindings),)*) => {
+                            ::core::option::Option::Some(#value)
+                        }
+                        _ => ::core::option::Option::None,
+                    };
+                    __children.node(__node)
+                }
+            }
+        };
+        let mut generics = self.generics(&[quote!('__a), quote!('__s)], &[]);
+        generics.make_where_clause().predicates.extend(predicates);
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
+        let targets = self.targets();
+        let visit = self.scoped(quote!(__cx.ties(&[#(#targets),*], |__cx| { #body })));
+        let old = match self.fields.is_empty() {
+            true => quote!(_),
+            false => quote!(__old),
+        };
+        quote! {
+            impl #impl_generics #load::Load<(&'__a #this, &'__s #load::Checkpoint)> for #this
+            #where_clause
+            {
+                fn load(
+                    __context: &mut #load::Context<'_>,
+                    (#old, __from): (&'__a #this, &'__s #load::Checkpoint),
+                ) -> ::core::result::Result<Self, #load::LoadError> {
+                    __context.checkpoint(__from, |__cx| #visit)
                 }
             }
         }

@@ -16,6 +16,8 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
+from furiosa_opt_engine.diffusion.minimax_h3 import CHIPS
+
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
 from .modules import (
     _AudioDecoderModule,
@@ -69,7 +71,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     pipeline_name = "MiniMaxH3Pipeline"
     pipeline_config_cls = FuriosaMiniMaxH3PipelineConfig
     _model_index: dict[str, Any] | None = None
-    _engine_pipeline: engine.minimax_h3.Pipeline | None = None
+    _engine_pipeline: engine.Diffusion[engine.Hbm] | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
         import furiosa_opt_engine as engine
@@ -77,9 +79,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
         self._model_index = None
         self._engine_pipeline = None
         normalize_and_validate_options(server_args)
-        self._placement = engine.Placement.visible(
-            range(engine.minimax_h3.Pipeline.chips), range(8)
-        )
+        self._placement = engine.Placement.visible(range(CHIPS), range(8))
         super().__init__(model_path, server_args)
 
     @override
@@ -130,23 +130,24 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
             or server_args.pipeline_config.audio_vae_config.arch_config.sample_rate != 32_000
         ):
             raise ValueError("Furiosa MiniMax H3 requires stereo audio at 32 kHz")
-        profile = engine.minimax_h3.Pipeline
-        owner = profile.load(engine.Checkpoint(self.model_path), engine.Device(self._placement))
-        if not isinstance(owner, profile):
-            raise TypeError(f"engine loaded {type(owner).__name__}, expected MiniMax H3 pipeline")
+        staged = engine.Diffusion.open(engine.Checkpoint(self.model_path))
+        owner = staged.to_hbm(engine.Device(self._placement))
         self._engine_pipeline = owner
+        audio = owner.audio()
+        if audio is None:
+            raise ValueError("Furiosa MiniMax H3 requires an audio decoder component")
 
         modules = dict(loaded_modules or {})
         modules.update(
             {
-                "text_encoder": _TextEncoderModule(owner.text_encoder),
-                "transformer": _TransformerModule(owner.transformer),
+                "text_encoder": _TextEncoderModule(owner.text()),
+                "transformer": _TransformerModule(owner.experts()["default"]),
                 "video_vae": _VideoDecoderModule(
-                    owner.video_vae,
+                    owner.video(),
                     processor=processor,
                 ),
                 "audio_vae": _AudioDecoderModule(
-                    owner.audio_vae,
+                    audio,
                     sample_rate=32_000,
                 ),
             }

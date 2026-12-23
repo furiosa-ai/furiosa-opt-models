@@ -162,13 +162,12 @@ where
         (into, from): (&'t mut Packed<KvHeads, S, X, D>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| Packed::<KvHeads, S, X, D>::join::<D>(from, cx)?(),
-                |cx, joined| {
-                    <&mut X::Tensor<D, m![1], S> as Load<_>>::load(cx, (&mut into.0, joined))
-                        .map(drop)
-                },
-            )
+            if let Some(joined) =
+                cx.optional(|cx| Packed::<KvHeads, S, X, D>::join::<D>(from, cx)?())?
+            {
+                <&mut X::Tensor<D, m![1], S> as Load<_>>::load(cx, (&mut into.0, joined))?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

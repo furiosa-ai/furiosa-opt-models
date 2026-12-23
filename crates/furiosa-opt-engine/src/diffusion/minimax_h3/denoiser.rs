@@ -246,7 +246,7 @@ impl<
             } = slots(flight.held_mut());
             let mut output: (Hidden<R>, kernel::EmbeddedTime) =
                 (alias(hidden, ..)?, alias(time.buffer(), ..)?);
-            let accepted = launches.forward_into_tracked(
+            let accepted = launches.submit_into(
                 kernel::Embed { model },
                 kernel::embed,
                 &state.request.inputs,
@@ -277,7 +277,7 @@ impl<
                 let input: Hidden<R> = alias(input, ..)?;
                 let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
                 let mut output: Hidden<R> = alias(output, ..)?;
-                let accepted = launches.forward_into_tracked(
+                let accepted = launches.submit_into(
                     kernel::Block { model },
                     kernel::block,
                     &state.request.inputs,
@@ -310,7 +310,7 @@ impl<
             let input: Hidden<R> = alias(input, ..)?;
             let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
             let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
-            let accepted = launches.forward_into_tracked(
+            let accepted = launches.submit_into(
                 kernel::Heads {
                     model: model.readout(),
                 },

@@ -1,5 +1,5 @@
-//! The derived impls: the checkpoint shapes (build, update in place), which a `tree` struct writes
-//! itself, and the tree shapes (borrow, copy in place).
+//! The derived impls: the checkpoint shapes (build, update in place, persistent replace), which a
+//! `tree` struct writes itself, and the tree shapes (borrow, copy in place).
 
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{ToTokens, format_ident, quote};
@@ -127,7 +127,7 @@ impl<'a> Shape<'a> {
         };
         let checkpoint = match shape.declared.tree {
             true => Vec::new(),
-            false => vec![shape.build(), shape.update()],
+            false => vec![shape.build(), shape.update(), shape.replace()],
         };
         Ok(checkpoint
             .into_iter()

@@ -4,6 +4,7 @@ use crate::models::{Scalar, config};
 use crate::modules::vision::Patch;
 use crate::modules::{attention, feedforward, language, residual::Residual, transformer, vision};
 use crate::ops;
+use crate::ops::image::{self, Grid, Image};
 use crate::ops::{
     index::{
         gather::Gather,
@@ -18,9 +19,6 @@ use crate::ops::{
     },
 };
 use crate::tensor::axis::Single;
-use crate::tensor::image;
-use crate::tensor::image::Grid;
-use crate::tensor::image::Image;
 use crate::{Identity, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;

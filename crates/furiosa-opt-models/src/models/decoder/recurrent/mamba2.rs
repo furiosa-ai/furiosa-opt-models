@@ -201,7 +201,7 @@ const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size<"130m"> {
     const SIZE: &'static str = "130m";
-    const FAMILY: &'static str = "mamba2";
+    const MODEL_TYPE: &'static str = "mamba2";
     type Hidden = geometry::Hidden<768>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];

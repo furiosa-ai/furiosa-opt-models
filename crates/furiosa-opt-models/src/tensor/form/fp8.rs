@@ -12,6 +12,7 @@
 
 use core::marker::PhantomData;
 use std::iter;
+use std::sync::Arc;
 
 use furiosa_opt_std::prelude::*;
 use safetensors::Dtype;
@@ -96,9 +97,33 @@ where
     }
 }
 
+impl<'a, In: M + 'static, Out: M + 'static, W, L: M + 'static> Load<&'a Checkpoint>
+    for Rows<In, Out, W, Arc<HostTensor<f32, m![{ Chip }, { L }]>>, Channel>
+where
+    W: Load<HostTensor<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        let (codes, rows) = channels::<In, Out>(from, context)?;
+        let rows = HostTensor::<f32, m![{ Chip }, { Out }]>::from_vec(rows.repeat(Chip::SIZE));
+        Self::place(codes, |cx| Load::load(cx, rows), context)
+    }
+}
+
 /// Native channel scales kept in BF16 until the vector operand fetch.
 impl<'a, In: M + 'static, Out: M + 'static, W, L: M + 'static> Load<&'a Checkpoint>
     for Rows<In, Out, W, HbmTensor<bf16, Chip, L>, Channel>
+where
+    W: Load<HostTensor<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        let (codes, rows) = channels_bf16::<In, Out>(from, context)?;
+        let rows = HostTensor::<bf16, m![{ Chip }, { Out }]>::from_vec(rows.repeat(Chip::SIZE));
+        Self::place(codes, |cx| Load::load(cx, rows), context)
+    }
+}
+
+impl<'a, In: M + 'static, Out: M + 'static, W, L: M + 'static> Load<&'a Checkpoint>
+    for Rows<In, Out, W, Arc<HostTensor<bf16, m![{ Chip }, { L }]>>, Channel>
 where
     W: Load<HostTensor<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
 {
@@ -150,9 +175,21 @@ where
     }
 }
 
+impl<'a, In: M + 'static, Out: M + 'static, W, L: M + 'static> Load<&'a Checkpoint>
+    for Rows<In, Out, W, Arc<HostTensor<f32, m![{ Chip }, { L }]>>>
+where
+    W: Load<HostTensor<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        let (codes, rows) = folded::<In, Out>(from, context)?;
+        let rows = HostTensor::<f32, m![{ Chip }, { Out }]>::from_vec(rows.repeat(Chip::SIZE));
+        Self::place(codes, |cx| Load::load(cx, rows), context)
+    }
+}
+
 /// The row scales of a projection whose rows of one head share one row scale: none kept, as a
 /// head norm of the rows its codes give cancels each head's scale but in epsilon.
-#[derive(DeviceSend)]
+#[derive(DeviceSend, Load)]
 pub struct Cancelled;
 
 /// The codes at the context's name, without their row scales; a head whose rows hold different
@@ -172,6 +209,91 @@ where
             });
         }
         Self::place(codes, |_| Ok(Cancelled), context)
+    }
+}
+
+impl<'a, In, Out, W: Load<&'a W2>, S: Load<&'a S2>, W2, S2, Format>
+    Load<&'a Rows<In, Out, W2, S2, Format>> for Rows<In, Out, W, S, Format>
+{
+    fn load(
+        context: &mut Context<'_>,
+        from: &'a Rows<In, Out, W2, S2, Format>,
+    ) -> Result<Self, LoadError> {
+        let codes = context.field("0", "", |cx| W::load(cx, &from.0))?;
+        let scales = context.field("1", "", |cx| S::load(cx, &from.1))?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<'t, In, Out, W, S, Format>
+    Load<(
+        &'t mut Rows<In, Out, W, S, Format>,
+        Rows<In, Out, W, S, Format>,
+    )> for &'t mut Rows<In, Out, W, S, Format>
+where
+    for<'u> &'u mut W: Load<(&'u mut W, W)>,
+    for<'u> &'u mut S: Load<(&'u mut S, S)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (
+            &'t mut Rows<In, Out, W, S, Format>,
+            Rows<In, Out, W, S, Format>,
+        ),
+    ) -> Result<Self, LoadError> {
+        context.field("0", "", |cx| {
+            <&mut W as Load<(&mut W, W)>>::load(cx, (&mut into.0, from.0))
+        })?;
+        context.field("1", "", |cx| {
+            <&mut S as Load<(&mut S, S)>>::load(cx, (&mut into.1, from.1))
+        })?;
+        Ok(into)
+    }
+}
+
+impl<'a, 's, In, Out, W, S, Format> Load<(&'a Rows<In, Out, W, S, Format>, &'s Checkpoint)>
+    for Rows<In, Out, W, S, Format>
+where
+    Self: Load<&'s Checkpoint> + Load<&'a Self>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Rows<In, Out, W, S, Format>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            match cx.optional(|cx| <Self as Load<&'s Checkpoint>>::load(cx, from))? {
+                Some(value) => Ok(value),
+                None => <Self as Load<&'a Self>>::load(cx, old),
+            }
+        })
+    }
+}
+
+impl<'t, 's, In, Out, W, S, Format> Load<(&'t mut Rows<In, Out, W, S, Format>, &'s Checkpoint)>
+    for &'t mut Rows<In, Out, W, S, Format>
+where
+    Rows<In, Out, W, S, Format>: Load<&'s Checkpoint>,
+    for<'u> &'u mut Rows<In, Out, W, S, Format>: Load<(
+        &'u mut Rows<In, Out, W, S, Format>,
+        Rows<In, Out, W, S, Format>,
+    )>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Rows<In, Out, W, S, Format>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            if let Some(new) = cx.optional(|cx| {
+                <Rows<In, Out, W, S, Format> as Load<&'s Checkpoint>>::load(cx, from)
+            })? {
+                <&mut Rows<In, Out, W, S, Format> as Load<(
+                    &mut Rows<In, Out, W, S, Format>,
+                    Rows<In, Out, W, S, Format>,
+                )>>::load(cx, (into, new))?;
+            }
+            Ok(())
+        })?;
+        Ok(into)
     }
 }
 
@@ -333,7 +455,10 @@ pub(crate) fn grid<In: M, Out: M>(
 ) -> Result<Vec<f32>, LoadError> {
     let mut stored = names.iter().filter(|name| from.get(name).is_some());
     let (name, second) = (stored.next(), stored.next());
-    let name = name.ok_or_else(|| LoadError::Missing(vec![names[0].clone()]))?;
+    let Some(name) = name else {
+        context.read(&names[0]);
+        return Err(LoadError::Missing(vec![names[0].clone()]));
+    };
     context.read(name);
     let invalid = |reason: &str| LoadError::InvalidData {
         name: name.clone(),

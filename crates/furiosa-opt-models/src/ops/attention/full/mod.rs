@@ -217,26 +217,26 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("0", "weight", |cx| {
-                cx.rule(
-                    |cx| Projection::<(), Head, Rotated, SOURCE>::joint::<In, W, Chips>(from, cx),
-                    |cx, joint| match joint {
+                if let Some(joint) = cx.optional(|cx| {
+                    Projection::<(), Head, Rotated, SOURCE>::joint::<In, W, Chips>(from, cx)
+                })? {
+                    match joint {
                         JointHost::Replicated(host) => {
                             <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
                                 cx,
                                 (&mut into.0, host),
-                            )
-                            .map(drop)
+                            )?;
                         }
-                        JointHost::Sharded(host) => <&mut Linear<In, Joint<W>, Chips, T> as Load<
-                            _,
-                        >>::load(
-                            cx, (&mut into.0, host)
-                        )
-                        .map(drop),
-                    },
-                )
+                        JointHost::Sharded(host) => {
+                            <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
+                                cx,
+                                (&mut into.0, host),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }
@@ -1055,20 +1055,52 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("weight", "weight", |cx| {
-                cx.rule(
-                    |cx| {
-                        HeadNorm::<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>::gain(
-                            from, cx,
-                        )?()
-                    },
-                    |cx, host| {
-                        <&mut Parameter as Load<_>>::load(cx, (&mut into.weight, host)).map(drop)
-                    },
-                )
+                if let Some(host) = cx.optional(|cx| {
+                    HeadNorm::<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>::gain(from, cx)?()
+                })? {
+                    <&mut Parameter as Load<_>>::load(cx, (&mut into.weight, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
+    }
+}
+
+impl<'a, 's, Head: AxisName, Chips, Parameter, Epsilon, const EPSILON: usize, Rotated: AxisName>
+    Load<(
+        &'a HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
+        &'s Checkpoint,
+    )> for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+where
+    Chips: M + 'static,
+    Parameter: for<'f> Load<&'f GainBuilder<'f, Head, Chips>> + Load<&'a Parameter>,
+    Epsilon: Load<&'a Epsilon>,
+{
+    fn load(
+        context: &mut load::Context<'_>,
+        (old, from): (
+            &'a HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
+            &'s Checkpoint,
+        ),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let weight = cx.field("weight", "weight", |cx| {
+                match cx.optional(|cx| {
+                    let gain = Self::gain(from, cx)?;
+                    Parameter::load(cx, &*gain)
+                })? {
+                    Some(value) => Ok(value),
+                    None => Parameter::load(cx, &old.weight),
+                }
+            })?;
+            let epsilon = cx.field("epsilon", "epsilon", |cx| Epsilon::load(cx, &old.epsilon))?;
+            Ok(Self {
+                weight,
+                epsilon,
+                head: PhantomData,
+            })
+        })
     }
 }
 

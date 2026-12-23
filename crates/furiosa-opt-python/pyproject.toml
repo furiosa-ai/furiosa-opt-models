@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [tool.maturin]
-manifest-path = "../furiosa-opt-python/Cargo.toml"
+manifest-path = "Cargo.toml"
 # The extension is the package's library, not its stub-writing binary.
 bindings = "pyo3"
 module-name = "furiosa_opt_engine._native"

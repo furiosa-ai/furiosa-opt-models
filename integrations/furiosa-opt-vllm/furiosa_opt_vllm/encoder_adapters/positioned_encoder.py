@@ -44,13 +44,13 @@ class PositionedEncoderAdapter:
         self,
         feature: MultiModalFeatureSpec,
         device: engine.Device,
-    ) -> engine.encoder.Audio:
+    ) -> engine.encoder.Clip:
         # vLLM preserves the processor's padded audio frames alongside their validity mask.
         data = cast("MultiModalKwargsItem", feature.data).get_data()
         frames = cast(torch.Tensor, data["input_features_padded"])
         mask = cast(torch.Tensor, data["input_features_mask"])
         rows = frames[mask.to(torch.bool)].to(torch.bfloat16)
-        return engine.encoder.Audio(engine.HostTensor.from_dlpack(rows.detach()).to_hbm(device))
+        return engine.encoder.Clip(engine.Tensor.from_dlpack(rows.detach()).to_hbm(device))
 
 
 def _image(
@@ -61,4 +61,4 @@ def _image(
     valid = ~(positions == -1).all(dim=-1)
     rows = patches[valid].to(torch.bfloat16)
     xy = positions[valid].tolist()
-    return engine.encoder.Image(engine.HostTensor.from_dlpack(rows.detach()).to_hbm(device), xy)
+    return engine.encoder.Image(engine.Tensor.from_dlpack(rows.detach()).to_hbm(device), xy)

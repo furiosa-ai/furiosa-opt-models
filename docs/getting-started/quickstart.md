@@ -91,4 +91,4 @@ The response's `choices[0].text` holds the generated continuation.
 
 - [Serving](../serving/index.md): embeddings, reranking, an FP8 KV cache and long contexts.
 - [Models](../models/index.md): which checkpoints run and how fast.
-- [Using the engine](../engine/python.md): run a checkpoint without a framework.
+- [Using the engine](../engine/usage.md): run a checkpoint without a framework.

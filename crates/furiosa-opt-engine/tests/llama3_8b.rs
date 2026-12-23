@@ -5,9 +5,12 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use furiosa_opt_engine::decoder::{self, Cache, HbmTensor, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, Decoder};
+use furiosa_opt_engine::decoder::{
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+};
+use furiosa_opt_engine::{Checkpoint, Decoder, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use safetensors::Dtype;
 
 /// The hub repository and revision of Llama-3-8B this test reads.
 const LLAMA: (&str, &str) = (
@@ -67,29 +70,33 @@ fn checkpoint(hub: (&str, &str)) -> Checkpoint {
     Checkpoint::new(snapshot(hub, &["*.json", "*.safetensors"]), None).unwrap()
 }
 
-/// One request a call: the token at `position` appended after the `position` cached ones.
-async fn request(device: &mut Device, token: i32, position: usize) -> Request {
-    let ids = HostBufferSlice::from(&token.to_le_bytes()[..])
+/// One sequence a call: the token at `position` appended after the `position` cached ones.
+async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
+    let buffer = HostBufferSlice::from(&token.to_le_bytes()[..])
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Request {
-        rows: vec![BLOCKS.to_vec()],
-        cached: position,
-        tokens: Rows::new(&ids, 0..1).unwrap(),
-        keep: Keep::Last,
-        adapter: None,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
+    Batch {
+        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32)),
+        position: Position::Sequential,
+        sequences: vec![Sequence {
+            len: 1,
+            history: History {
+                tokens: position,
+                groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
+            },
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        }],
     }
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
     let mut host = [0; 4];
     tokens
-        .buffer
+        .buffer()
         .to_host(&mut device.pdma)
         .output(&mut host[..])
         .await
@@ -102,8 +109,10 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
 fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
     let checkpoint = checkpoint(hub);
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
-    let weights = model.load(&mut device, &checkpoint).unwrap();
+    let model = Decoder::<Storage>::open(&checkpoint, decoder::Options::new())
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -113,18 +122,9 @@ fn continuation(hub: (&str, &str), prompt: &[i32], count: usize) -> Vec<i32> {
         let (mut selected, mut continued, mut steps) = (0, Vec::new(), Vec::new());
         for position in 0..prompt.len() + count - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);
-            let request = request(&mut device, input, position).await;
+            let call = batch(&mut device, input, position).await;
             let start = Instant::now();
-            let tokens = model
-                .forward(
-                    &mut device,
-                    &weights,
-                    &cache,
-                    std::slice::from_ref(&request),
-                    &[],
-                )
-                .await
-                .unwrap();
+            let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
             selected = token(&mut device, tokens).await;
             steps.push(start.elapsed());
             if position + 1 >= prompt.len() {
@@ -171,7 +171,7 @@ fn the_config_selects_the_8b_implementation() {
     let config = std::fs::read(snapshot(LLAMA, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
-    let selected = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("LlamaForCausalLM", "8B", 1)
@@ -185,7 +185,7 @@ fn the_config_selects_the_mistral_implementation() {
     let config = std::fs::read(snapshot(MISTRAL, &["config.json"]).join("config.json")).unwrap();
     std::fs::write(directory.path().join("config.json"), &config).unwrap();
     let checkpoint = Checkpoint::new(directory.path(), None).unwrap();
-    let selected = Decoder::new(&checkpoint, decoder::Options::new()).unwrap();
+    let selected = Decoder::<Storage>::open(&checkpoint, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("MistralForCausalLM", "Mistral-7B", 1)

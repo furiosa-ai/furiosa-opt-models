@@ -167,7 +167,7 @@ const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 impl Geometry for Size<"130m"> {
     const SIZE: &'static str = "130m";
-    const FAMILY: &'static str = "mamba";
+    const MODEL_TYPE: &'static str = "mamba";
     type Hidden = geometry::Hidden<768>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
@@ -180,7 +180,7 @@ impl Geometry for Size<"130m"> {
 
 impl Geometry for Size<"370m"> {
     const SIZE: &'static str = "370m";
-    const FAMILY: &'static str = "mamba";
+    const MODEL_TYPE: &'static str = "mamba";
     type Hidden = geometry::Hidden<1024>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
@@ -193,7 +193,7 @@ impl Geometry for Size<"370m"> {
 
 impl Geometry for Size<"790m"> {
     const SIZE: &'static str = "790m";
-    const FAMILY: &'static str = "mamba";
+    const MODEL_TYPE: &'static str = "mamba";
     type Hidden = geometry::Hidden<1536>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
@@ -206,7 +206,7 @@ impl Geometry for Size<"790m"> {
 
 impl Geometry for Size<"1.4b"> {
     const SIZE: &'static str = "1.4b";
-    const FAMILY: &'static str = "mamba";
+    const MODEL_TYPE: &'static str = "mamba";
     type Hidden = geometry::Hidden<2048>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];
@@ -219,7 +219,7 @@ impl Geometry for Size<"1.4b"> {
 
 impl Geometry for Size<"2.8b"> {
     const SIZE: &'static str = "2.8b";
-    const FAMILY: &'static str = "mamba";
+    const MODEL_TYPE: &'static str = "mamba";
     type Hidden = geometry::Hidden<2560>;
     type Vocabulary = axis::Vocabulary;
     type Layers<L> = [L; Self::LAYERS];

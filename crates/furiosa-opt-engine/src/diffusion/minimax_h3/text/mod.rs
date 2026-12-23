@@ -1,7 +1,7 @@
 //! Four-chip text encoding through independently resident layers of one retained weight tree.
 
 use super::flight::Flight;
-use crate::forward_four;
+use crate::entry;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::{
     config::TextEncoder, packing::DEFAULT_MAX_TEXT, text,
@@ -56,12 +56,12 @@ impl Encoder {
         owner.pin()?;
         device.with_device(|device| {
             Loadable::<(&mut Device, &Embed<'_, '_>, (), &mut (), &Tokens)>::load(
-                forward_four,
+                entry::four,
                 device,
             )
             .map_err(io::Error::other)?;
             Loadable::<(&mut Device, &Layer<'_, '_>, &Tokens, &mut (), HiddenChunk)>::load(
-                forward_four,
+                entry::four,
                 device,
             )
             .map_err(io::Error::other)?;
@@ -138,13 +138,8 @@ impl Encoder {
         let ready = self.device.admit(&self.embedding)?.landed().await?;
         let mut flight = Flight::new(Arc::clone(&request), 1);
         self.device.launch(ready, |launches, embedding| {
-            let (output, work) = launches.forward_tracked(
-                Embed(embedding),
-                forward_four,
-                (),
-                &mut (),
-                request.tokens(),
-            )?;
+            let (output, work) =
+                launches.submit(Embed(embedding), entry::four, (), &mut (), request.tokens())?;
             flight.accepted(output.into_buffer(), work);
             Ok(())
         })?;
@@ -159,13 +154,13 @@ impl Encoder {
             let input: HiddenChunk = alias(&rows[0], ..)?;
             let mut flight = Flight::new((rows, Arc::clone(&request)), 1);
             self.device.launch(ready, |launches, layer| {
-                let (output, work) = launches.forward_tracked(
+                let (output, work) = launches.submit(
                     Layer {
                         layer,
                         rotation: &self.rotation,
                         mask: &self.mask,
                     },
-                    forward_four,
+                    entry::four,
                     request.tokens(),
                     &mut (),
                     input,

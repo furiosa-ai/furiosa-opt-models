@@ -30,25 +30,25 @@ type ProductQuantizer<I, R> = Quantization<
     m![R % 4],
 >;
 
-pub type GateUpWeights<H, I> = StoredRows<
+pub type GateUpWeights<H, I, X = Hbm> = StoredRows<
     m![H],
     m![Term, I],
-    HbmTensor<f8e4m3, Chip, Blocked<H, I>>,
-    HbmTensor<bf16, Chip, m![Term, I]>,
+    <X as Memory>::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+    <X as Memory>::Tensor<bf16, Chip, m![Term, I]>,
     Channel,
 >;
 pub type Stored<H, const B: usize, const N: usize> = m![
     Panels = {N}, {Cluster<Inputs<B>>}, H / (H / 8), {Blocks<Inputs<B>>},
     H % (H / 8), {Symbol<Inputs<B>>} % {B}
 ];
-pub type DownWeights<H, I> = StoredRows<
+pub type DownWeights<H, I, X = Hbm> = StoredRows<
     m![I],
     m![H],
     (
-        HbmTensor<f8e4m3, Chip, Stored<H, 64, 3>>,
-        HbmTensor<f8e4m3, Chip, Stored<H, 32, 1>>,
+        <X as Memory>::Tensor<f8e4m3, Chip, Stored<H, 64, 3>>,
+        <X as Memory>::Tensor<f8e4m3, Chip, Stored<H, 32, 1>>,
     ),
-    HbmTensor<bf16, Chip, m![H]>,
+    <X as Memory>::Tensor<bf16, Chip, m![H]>,
     Channel,
 >;
 
@@ -61,7 +61,12 @@ impl<const B: usize> AxisName for Inputs<B> {
     const SIZE: usize = 64 * B;
 }
 
-impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H, I> {
+impl<'a, H: AxisName, I: AxisName, W, S> Load<Projections<'a, 2>>
+    for StoredRows<m![H], m![Term, I], W, S, Channel>
+where
+    W: Load<HostTensor<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>>,
+    S: Load<HostTensor<bf16, m![{ Chip }, { m![Term, I] }]>>,
+{
     fn load(cx: &mut Context<'_>, projections: Projections<'a, 2>) -> Result<Self, LoadError> {
         let [(gate, gates), (up, ups)] = projections.read(cx, |from, cx| {
             cx.field("weight", "weight", |cx| {
@@ -81,7 +86,13 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H,
     }
 }
 
-impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 1>> for DownWeights<H, I> {
+impl<'a, H: AxisName, I: AxisName, W0, W1, S> Load<Projections<'a, 1>>
+    for StoredRows<m![I], m![H], (W0, W1), S, Channel>
+where
+    W0: Load<HostTensor<f8e4m3, m![{ Chip }, { Stored<H, 64, 3> }]>>,
+    W1: Load<HostTensor<f8e4m3, m![{ Chip }, { Stored<H, 32, 1> }]>>,
+    S: Load<HostTensor<bf16, m![{ Chip }, H]>>,
+{
     fn load(cx: &mut Context<'_>, projections: Projections<'a, 1>) -> Result<Self, LoadError> {
         let [(codes, scales)] = projections.read(cx, |from, cx| {
             cx.field("weight", "weight", |cx| {
@@ -233,7 +244,7 @@ pub(crate) type FullPanel<H> = Down<H, Inputs<64>>;
 impl<H: AxisName, I: AxisName> Op<&mut FullPanel<H>> for DownWeights<H, I> {
     type Output = ();
     fn forward(&self, device: &mut Device, first: &mut FullPanel<H>) {
-        load_down::<H, I, 64>(device, self, 0, first);
+        stage_down::<H, I, 64>(device, self, 0, first);
     }
 }
 
@@ -444,11 +455,11 @@ pub(crate) fn down<H: AxisName, I: AxisName, const B: usize>(
         assert!(B == 64 || B == 32);
     }
     let mut output = Down::new();
-    load_down(device, weights, panel, &mut output);
+    stage_down(device, weights, panel, &mut output);
     output
 }
 
-fn load_down<H: AxisName, I: AxisName, const B: usize>(
+fn stage_down<H: AxisName, I: AxisName, const B: usize>(
     device: &mut Device,
     weights: &DownWeights<H, I>,
     panel: usize,
@@ -756,7 +767,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let weight = DownWeights::new(codes, scales);
+        let weight: DownWeights<H, I> = StoredRows::new(codes, scales);
         let value = |input: usize| {
             if input == I::SIZE - 1 {
                 448.0
@@ -917,7 +928,7 @@ mod tests {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-        let weight = DownWeights::new(codes, scales);
+        let weight: DownWeights<H, I> = StoredRows::new(codes, scales);
         for rows in [
             1, 8, 9, 16, 17, 24, 25, 32, 33, 129, 255, 256, 257, 497, 512,
         ] {

@@ -82,6 +82,33 @@ where
     }
 }
 
+/// The scale and offset replaced from a checkpoint or aliased zero-copy if absent; the epsilon
+/// aliases the old leaf unchanged.
+impl<'a, 's, Weight, Epsilon, const EPSILON: usize>
+    Load<(&'a LayerNorm<Weight, Epsilon, EPSILON>, &'s Checkpoint)>
+    for LayerNorm<Weight, Epsilon, EPSILON>
+where
+    Weight: Load<(&'a Weight, &'s Checkpoint)>,
+    Epsilon: Load<&'a Epsilon>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a LayerNorm<Weight, Epsilon, EPSILON>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let mut children = Children::default();
+            let weight = children.ask(cx.field("weight", "weight", |cx| {
+                Weight::load(cx, (&old.weight, from))
+            }))?;
+            let bias =
+                children.ask(cx.field("bias", "bias", |cx| Weight::load(cx, (&old.bias, from))))?;
+            let (weight, bias) = children.node(weight.zip(bias))?;
+            let epsilon = cx.field("epsilon", "epsilon", |cx| Epsilon::load(cx, &old.epsilon))?;
+            Ok(Self::new(weight, bias, epsilon))
+        })
+    }
+}
+
 impl<Width: AxisName, Rows: AxisName, const EPSILON: usize>
     Op<&HbmTensor<f32, m![1], m![Rows, Width]>>
     for LayerNorm<HbmTensor<f32, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, EPSILON>

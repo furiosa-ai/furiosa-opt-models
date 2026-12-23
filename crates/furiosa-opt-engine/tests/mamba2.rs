@@ -7,8 +7,6 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_engine::Checkpoint;
-use furiosa_opt_models::load::LoadError;
 use furiosa_opt_models::models::Family;
 use furiosa_opt_models::models::decoder::recurrent::mamba2::Size;
 use serde_json::json;
@@ -176,40 +174,4 @@ fn size_refuses_what_it_does_not_serve() {
     let error = Size::<"130m">::parse(&clamped).map(drop).unwrap_err();
     let refused = "time_step_limit: Mamba2 clamps no time step".to_owned();
     assert_eq!((error.kind(), error.to_string()), (Unsupported, refused));
-}
-
-/// A Mamba2 checkpoint is read at its root once its size parses its config; a config the size does
-/// not serve is refused under `config.json`, by the kind of its refusal.
-#[test]
-fn scope_reads_the_config_of_its_size() {
-    use furiosa_opt_models::models::Implements;
-    use furiosa_opt_models::models::decoder::recurrent::ForCausalLM;
-    let Some(published) = MAMBA2_130M.config().as_object().cloned() else {
-        panic!("a config object");
-    };
-    let directory = tempfile::tempdir().unwrap();
-    let scope = |edit: &[(&str, serde_json::Value)]| {
-        let mut config = published.clone();
-        config.extend(
-            edit.iter()
-                .map(|(key, value)| (key.to_string(), value.clone())),
-        );
-        let checkpoint = Checkpoint::new(directory.path(), Some(config.into())).unwrap();
-        ForCausalLM::<Size<"130m">, (), ()>::scope(&checkpoint)
-    };
-    assert_eq!(scope(&[]).unwrap(), "");
-    match scope(&[("use_bias", json!(true))]) {
-        Err(LoadError::Unsupported { name, reason }) => assert_eq!(
-            (name.as_str(), reason.as_str()),
-            ("config.json", "use_bias: Mamba2 projects without biases")
-        ),
-        other => panic!("{other:?}"),
-    }
-    match scope(&[("hidden_size", json!(1024))]) {
-        Err(LoadError::InvalidData { name, reason }) => assert_eq!(
-            (name.as_str(), reason.as_str()),
-            ("config.json", "hidden_size: 1024, the size 130m holds 768")
-        ),
-        other => panic!("{other:?}"),
-    }
 }

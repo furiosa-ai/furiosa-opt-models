@@ -2,7 +2,7 @@
 //! bodies sharing one condition, control branches and condition-bearing heads.
 
 use crate::load::Load;
-use crate::tensor::image::Vector;
+use crate::ops::image::Vector;
 use crate::tensor::memory::residency::Residency;
 use crate::{Layers, Module, Unrolled};
 use furiosa_opt_std::prelude::*;

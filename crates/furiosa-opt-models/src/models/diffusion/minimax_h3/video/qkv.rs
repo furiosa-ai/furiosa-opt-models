@@ -93,46 +93,43 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("weight", "", |cx| {
-                cx.rule(
-                    |cx| cx.field("source", "weight", |cx| weights(from, cx)),
-                    |cx, images| {
-                        let parts = [
-                            &mut into.projection.query,
-                            &mut into.projection.key,
-                            &mut into.projection.value,
-                        ];
-                        for ((name, part), host) in
-                            ["query", "key", "value"].into_iter().zip(parts).zip(images)
-                        {
-                            cx.field(name, "", |cx| {
-                                <&mut T as Load<_>>::load(cx, (&mut part.0.weight, host)).map(drop)
-                            })?;
-                        }
-                        Ok(())
-                    },
-                )
+                if let Some(images) =
+                    cx.optional(|cx| cx.field("source", "weight", |cx| weights(from, cx)))?
+                {
+                    let parts = [
+                        &mut into.projection.query,
+                        &mut into.projection.key,
+                        &mut into.projection.value,
+                    ];
+                    for ((name, part), host) in
+                        ["query", "key", "value"].into_iter().zip(parts).zip(images)
+                    {
+                        cx.field(name, "", |cx| {
+                            <&mut T as Load<_>>::load(cx, (&mut part.0.weight, host)).map(drop)
+                        })?;
+                    }
+                }
+                Ok(())
             })?;
             cx.field("bias", "", |cx| {
-                cx.rule(
-                    |cx| cx.field("source", "bias", |cx| biases(from, cx)),
-                    |cx, images| {
-                        let parts = [
-                            &mut into.projection.query,
-                            &mut into.projection.key,
-                            &mut into.projection.value,
-                        ];
-                        for ((name, part), host) in
-                            ["query", "key", "value"].into_iter().zip(parts).zip(images)
-                        {
-                            cx.field(name, "", |cx| {
-                                <&mut B as Load<_>>::load(cx, (&mut part.0.bias, host)).map(drop)
-                            })?;
-                        }
-                        Ok(())
-                    },
-                )
+                if let Some(images) =
+                    cx.optional(|cx| cx.field("source", "bias", |cx| biases(from, cx)))?
+                {
+                    let parts = [
+                        &mut into.projection.query,
+                        &mut into.projection.key,
+                        &mut into.projection.value,
+                    ];
+                    for ((name, part), host) in
+                        ["query", "key", "value"].into_iter().zip(parts).zip(images)
+                    {
+                        cx.field(name, "", |cx| {
+                            <&mut B as Load<_>>::load(cx, (&mut part.0.bias, host)).map(drop)
+                        })?;
+                    }
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }

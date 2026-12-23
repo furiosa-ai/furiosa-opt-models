@@ -10,6 +10,7 @@ use mllama::CrossLanguage;
 
 pub mod gemma4_unified;
 pub mod llava;
+pub mod media;
 pub mod mllama;
 pub mod qwen3_vl;
 

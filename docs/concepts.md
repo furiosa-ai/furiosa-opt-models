@@ -33,7 +33,7 @@ A step of greedy requests takes its tokens from the device; the plugins refuse a
 
 An engine call checks its inputs, submits its launches and returns device tensors before they finish, as PyTorch and JAX calls do.
 Only copies to the host and explicit waits block, so the next step is prepared while the device still runs the current one.
-[Using the engine](engine/python.md#run-calls-asynchronously) lists the calls that wait.
+[Using the engine](engine/usage.md#run-calls-asynchronously) lists the calls that wait.
 
 ## Refusals come first
 

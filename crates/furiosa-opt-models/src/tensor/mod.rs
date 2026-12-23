@@ -6,7 +6,6 @@
 pub mod axis;
 pub mod cache;
 pub mod form;
-pub mod image;
 pub mod live;
 pub mod mapping;
 pub mod memory;

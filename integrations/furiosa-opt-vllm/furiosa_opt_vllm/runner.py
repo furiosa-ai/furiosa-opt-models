@@ -65,7 +65,7 @@ class Tokens:
     """The device argmax token of each request that completed its scheduled rows: the output of
     the model call that writes it and its row there."""
 
-    values: Mapping[str, tuple[engine.HbmTensor, int]]
+    values: Mapping[str, tuple[engine.Tensor[engine.Hbm], int]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,7 +74,7 @@ class Argmax:
     row, and one more per scheduled draft; each is the output of the call that writes it and its
     row there."""
 
-    values: Mapping[str, list[tuple[engine.HbmTensor, int]]]
+    values: Mapping[str, list[tuple[engine.Tensor[engine.Hbm], int]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +106,7 @@ class Runner:
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
         # req_id -> the uncollected output that selects the request's next token, and its row.
-        self.selecting: dict[str, tuple[engine.HbmTensor, int]] = {}
+        self.selecting: dict[str, tuple[engine.Tensor[engine.Hbm], int]] = {}
         # Chosen once the target loads, since a draft model loads beside it.
         self.selection: Sampling | Speculation
         self.pooler: Pooler | None = None

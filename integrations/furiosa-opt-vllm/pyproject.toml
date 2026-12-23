@@ -42,4 +42,4 @@ furiosa = "furiosa_opt_vllm:register_omni"
 module-root = ""
 
 [tool.uv.sources]
-furiosa-opt-engine = { path = "../../crates/furiosa-opt-engine" }
+furiosa-opt-engine = { path = "../../crates/furiosa-opt-python" }

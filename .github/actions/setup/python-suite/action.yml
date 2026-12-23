@@ -48,7 +48,7 @@ runs:
             uv export --frozen --only-group dev --no-hashes -o "$RUNNER_TEMP/dev-constraints-$fw.txt"
             uv pip install --python "$venv/bin/python" -c "$RUNNER_TEMP/dev-constraints-$fw.txt" \
               products/furiosa_opt_engine-*.whl numpy pytest
-            target="crates/furiosa-opt-engine/python/tests"
+            target="crates/furiosa-opt-python/python/tests"
             packages=(furiosa_opt_engine)
           else
             local wheel

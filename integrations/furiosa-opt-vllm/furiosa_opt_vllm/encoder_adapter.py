@@ -33,7 +33,7 @@ class AudioAdapter(Protocol):
         self,
         feature: MultiModalFeatureSpec,
         device: engine.Device,
-    ) -> engine.encoder.Audio: ...
+    ) -> engine.encoder.Clip: ...
 
 
 _ADAPTERS: dict[str, type[Adapter]] = {

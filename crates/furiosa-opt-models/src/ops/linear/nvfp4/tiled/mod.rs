@@ -4,13 +4,12 @@
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::modules::generic::collection::View;
 use crate::tensor::{
-    form::{
-        BlockScaled,
-        nvfp4::{self, Scale},
-    },
+    form::{BlockScaled, nvfp4},
+    memory::{Hbm, Memory},
     parallel::Chip,
 };
 use furiosa_opt_std::prelude::*;
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 
 pub(crate) mod block;
@@ -24,29 +23,29 @@ pub mod qkv;
 
 /// The existing block-scaled form with each kernel's packed storage mapping.
 /// Canonical checkpoint tensors are transposed by the host upload, never at runtime.
-pub type Weights<I, O, W, B> = BlockScaled<
+pub type Weights<I, O, W, B, X = Hbm> = BlockScaled<
     I,
     O,
     f4e2m1,
     f8e4m3,
     nvfp4::Scales<I, O>,
-    Scales,
+    Scales<X>,
     Chip,
-    HbmTensor<f4e2m1, Chip, W>,
-    Blocks<I, O, B>,
+    <X as Memory>::Tensor<f4e2m1, Chip, W>,
+    Blocks<I, O, B, X>,
 >;
 
 /// A scale per 16 canonical input features, uploaded into a kernel's storage mapping.
 /// The explicit source shape avoids inferring checkpoint axes from a partitioned mapping.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
-pub struct Blocks<I: AxisName, O: AxisName, B: M> {
-    pub tensor: HbmTensor<f8e4m3, Chip, B>,
+pub struct Blocks<I: AxisName, O: AxisName, B: M + 'static, X: Memory = Hbm> {
+    pub tensor: X::Tensor<f8e4m3, Chip, B>,
     shape: PhantomData<fn() -> (I, O)>,
 }
 
-impl<I: AxisName, O: AxisName, B: M> Blocks<I, O, B> {
-    pub(crate) fn new(tensor: HbmTensor<f8e4m3, Chip, B>) -> Self {
+impl<I: AxisName, O: AxisName, B: M + 'static, X: Memory> Blocks<I, O, B, X> {
+    pub(crate) fn new(tensor: X::Tensor<f8e4m3, Chip, B>) -> Self {
         Self {
             tensor,
             shape: PhantomData,
@@ -54,61 +53,200 @@ impl<I: AxisName, O: AxisName, B: M> Blocks<I, O, B> {
     }
 }
 
-impl<'a, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static> Load<&'a Checkpoint>
-    for Weights<I, O, W, B>
+impl<'a, I: AxisName, O: AxisName, W, B: M + 'static, X: Memory> Load<&'a Checkpoint>
+    for BlockScaled<
+        I,
+        O,
+        f4e2m1,
+        f8e4m3,
+        nvfp4::Scales<I, O>,
+        Scales<X>,
+        Chip,
+        W,
+        Blocks<I, O, B, X>,
+    >
+where
+    W: Load<HostTensor<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
+    Blocks<I, O, B, X>: Load<&'a Checkpoint>,
+    Scales<X>: Load<&'a Checkpoint>,
 {
     fn load(cx: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         cx.checkpoint(from, |cx| Self::read(from, cx, "weight"))
     }
 }
 
-impl<'t, 's, I: AxisName, O: AxisName, W: M + 'static, B: M + 'static>
-    Load<(&'t mut Weights<I, O, W, B>, &'s Checkpoint)> for &'t mut Weights<I, O, W, B>
+impl<'a, 's, I: AxisName, O: AxisName, W, B: M + 'static, X: Memory>
+    Load<(
+        &'a BlockScaled<
+            I,
+            O,
+            f4e2m1,
+            f8e4m3,
+            nvfp4::Scales<I, O>,
+            Scales<X>,
+            Chip,
+            W,
+            Blocks<I, O, B, X>,
+        >,
+        &'s Checkpoint,
+    )>
+    for BlockScaled<
+        I,
+        O,
+        f4e2m1,
+        f8e4m3,
+        nvfp4::Scales<I, O>,
+        Scales<X>,
+        Chip,
+        W,
+        Blocks<I, O, B, X>,
+    >
+where
+    W: Load<HostTensor<f4e2m1, m![{ Chip }, { m![O, I] }]>> + Load<&'a W>,
+    Blocks<I, O, B, X>: Load<(&'a Blocks<I, O, B, X>, &'s Checkpoint)>,
+    Scales<X>: Load<(&'a Scales<X>, &'s Checkpoint)>,
 {
     fn load(
         cx: &mut Context<'_>,
-        (into, from): (&'t mut Weights<I, O, W, B>, &'s Checkpoint),
+        (old, from): (
+            &'a BlockScaled<
+                I,
+                O,
+                f4e2m1,
+                f8e4m3,
+                nvfp4::Scales<I, O>,
+                Scales<X>,
+                Chip,
+                W,
+                Blocks<I, O, B, X>,
+            >,
+            &'s Checkpoint,
+        ),
+    ) -> Result<Self, LoadError> {
+        cx.checkpoint(from, |cx| old.replace(from, cx, "weight"))
+    }
+}
+
+impl<'t, 's, I: AxisName, O: AxisName, W, B: M + 'static, X: Memory>
+    Load<(
+        &'t mut BlockScaled<
+            I,
+            O,
+            f4e2m1,
+            f8e4m3,
+            nvfp4::Scales<I, O>,
+            Scales<X>,
+            Chip,
+            W,
+            Blocks<I, O, B, X>,
+        >,
+        &'s Checkpoint,
+    )>
+    for &'t mut BlockScaled<
+        I,
+        O,
+        f4e2m1,
+        f8e4m3,
+        nvfp4::Scales<I, O>,
+        Scales<X>,
+        Chip,
+        W,
+        Blocks<I, O, B, X>,
+    >
+where
+    for<'u> &'u mut W: Load<(&'u mut W, HostTensor<f4e2m1, m![{ Chip }, { m![O, I] }]>)>,
+    for<'u> &'u mut Blocks<I, O, B, X>: Load<(&'u mut Blocks<I, O, B, X>, &'s Checkpoint)>,
+    for<'u> &'u mut Scales<X>: Load<(&'u mut Scales<X>, &'s Checkpoint)>,
+{
+    fn load(
+        cx: &mut Context<'_>,
+        (into, from): (
+            &'t mut BlockScaled<
+                I,
+                O,
+                f4e2m1,
+                f8e4m3,
+                nvfp4::Scales<I, O>,
+                Scales<X>,
+                Chip,
+                W,
+                Blocks<I, O, B, X>,
+            >,
+            &'s Checkpoint,
+        ),
     ) -> Result<Self, LoadError> {
         cx.checkpoint(from, |cx| into.update(from, cx, "weight"))?;
         Ok(into)
     }
 }
 
-impl<'a, I: AxisName, O: AxisName, B: M + 'static> Load<&'a Checkpoint> for Blocks<I, O, B> {
+impl<'a, I: AxisName, O: AxisName, B: M + 'static, X: Memory> Load<&'a Checkpoint>
+    for Blocks<I, O, B, X>
+where
+    X::Tensor<f8e4m3, Chip, B>: Load<HostTensor<f8e4m3, m![O, I / 16]>>,
+{
     fn load(cx: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         let host = block_scales::<I, O>(from, cx)?;
         Load::load(cx, host).map(Self::new)
     }
 }
 
-impl<'t, 's, I: AxisName, O: AxisName, B: M + 'static>
-    Load<(&'t mut Blocks<I, O, B>, &'s Checkpoint)> for &'t mut Blocks<I, O, B>
+impl<'a, 's, I: AxisName, O: AxisName, B: M + 'static, X: Memory>
+    Load<(&'a Blocks<I, O, B, X>, &'s Checkpoint)> for Blocks<I, O, B, X>
+where
+    Self: Load<&'s Checkpoint> + Load<&'a Self>,
 {
     fn load(
         cx: &mut Context<'_>,
-        (into, from): (&'t mut Blocks<I, O, B>, &'s Checkpoint),
+        (old, from): (&'a Blocks<I, O, B, X>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
-        cx.rule(
-            |cx| block_scales::<I, O>(from, cx),
-            |cx, host| {
-                <&mut HbmTensor<f8e4m3, Chip, B> as Load<_>>::load(cx, (&mut into.tensor, host))
-                    .map(drop)
-            },
-        )?;
+        match cx.optional(|cx| <Self as Load<&'s Checkpoint>>::load(cx, from))? {
+            Some(value) => Ok(value),
+            None => <Self as Load<&'a Self>>::load(cx, old),
+        }
+    }
+}
+
+impl<'t, 's, I: AxisName, O: AxisName, B: M + 'static, X: Memory>
+    Load<(&'t mut Blocks<I, O, B, X>, &'s Checkpoint)> for &'t mut Blocks<I, O, B, X>
+where
+    for<'u> &'u mut X::Tensor<f8e4m3, Chip, B>: Load<(
+        &'u mut X::Tensor<f8e4m3, Chip, B>,
+        HostTensor<f8e4m3, m![O, I / 16]>,
+    )>,
+{
+    fn load(
+        cx: &mut Context<'_>,
+        (into, from): (&'t mut Blocks<I, O, B, X>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        if let Some(host) = cx.optional(|cx| block_scales::<I, O>(from, cx))? {
+            <&mut X::Tensor<f8e4m3, Chip, B> as Load<(
+                &mut X::Tensor<f8e4m3, Chip, B>,
+                HostTensor<f8e4m3, m![O, I / 16]>,
+            )>>::load(cx, (&mut into.tensor, host))?;
+        }
         Ok(into)
     }
 }
 
-impl<I: AxisName, O: AxisName, B: M, const N: usize> View<N> for Blocks<I, O, B> {
-    type Storage = <HbmTensor<f8e4m3, Chip, B> as View<N>>::Storage;
+impl<I: AxisName, O: AxisName, B: M + 'static, X: Memory, const N: usize> View<N>
+    for Blocks<I, O, B, X>
+where
+    X::Tensor<f8e4m3, Chip, B>: View<N, Layer = X::Tensor<f8e4m3, Chip, B>>,
+{
+    type Storage = <X::Tensor<f8e4m3, Chip, B> as View<N>>::Storage;
     type Layer = Self;
+    const IN_PLACE: bool = <X::Tensor<f8e4m3, Chip, B> as View<N>>::IN_PLACE;
     fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self::new(<HbmTensor<f8e4m3, Chip, B> as View<N>>::view(
+        Self::new(<X::Tensor<f8e4m3, Chip, B> as View<N>>::view(
             storage, layer,
         ))
     }
-    fn stack(layers: [Self; N], cx: &mut Context<'_>) -> Self::Storage {
-        <HbmTensor<f8e4m3, Chip, B> as View<N>>::stack(layers.map(|layer| layer.tensor), cx)
+    fn stack(layers: [Self; N], cx: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        <X::Tensor<f8e4m3, Chip, B> as View<N>>::stack(layers.map(|layer| layer.tensor), cx)
+    }
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <X::Tensor<f8e4m3, Chip, B> as View<N>>::collect_backings(storage, backings);
     }
 }
 
@@ -116,11 +254,14 @@ impl<I: AxisName, O: AxisName, B: M, const N: usize> View<N> for Blocks<I, O, B>
 /// validated when loading and discarded; activations and cached keys/values remain BF16.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
-pub struct Scales {
-    pub output: Scale,
+pub struct Scales<X: Memory = Hbm> {
+    pub output: nvfp4::Held<X>,
 }
 
-impl<'a> Load<&'a Checkpoint> for Scales {
+impl<'a, X: Memory> Load<&'a Checkpoint> for Scales<X>
+where
+    nvfp4::Held<X>: Load<HostTensor<f32, m![1 # 8]>>,
+{
     fn load(cx: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         cx.checkpoint(from, |cx| {
             let host = tensor_scale(from, cx)?;
@@ -130,35 +271,64 @@ impl<'a> Load<&'a Checkpoint> for Scales {
         })
     }
 }
-impl<'t, 's> Load<(&'t mut Scales, &'s Checkpoint)> for &'t mut Scales {
+
+impl<'a, 's, X: Memory> Load<(&'a Scales<X>, &'s Checkpoint)> for Scales<X>
+where
+    Self: Load<&'s Checkpoint> + Load<&'a Self>,
+{
     fn load(
         cx: &mut Context<'_>,
-        (into, from): (&'t mut Scales, &'s Checkpoint),
+        (old, from): (&'a Scales<X>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         cx.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| tensor_scale(from, cx),
-                |cx, host| {
-                    cx.field("output", "", |cx| {
-                        <&mut Scale as Load<_>>::load(cx, (&mut into.output, host)).map(drop)
-                    })
-                },
-            )
+            match cx.optional(|cx| <Self as Load<&'s Checkpoint>>::load(cx, from))? {
+                Some(value) => Ok(value),
+                None => <Self as Load<&'a Self>>::load(cx, old),
+            }
+        })
+    }
+}
+
+impl<'t, 's, X: Memory> Load<(&'t mut Scales<X>, &'s Checkpoint)> for &'t mut Scales<X>
+where
+    for<'u> &'u mut nvfp4::Held<X>: Load<(&'u mut nvfp4::Held<X>, HostTensor<f32, m![1 # 8]>)>,
+{
+    fn load(
+        cx: &mut Context<'_>,
+        (into, from): (&'t mut Scales<X>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        cx.checkpoint(from, |cx| {
+            if let Some(host) = cx.optional(|cx| tensor_scale(from, cx))? {
+                cx.field("output", "", |cx| {
+                    <&mut nvfp4::Held<X> as Load<(
+                        &mut nvfp4::Held<X>,
+                        HostTensor<f32, m![1 # 8]>,
+                    )>>::load(cx, (&mut into.output, host))
+                })?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }
 }
 
-impl<const N: usize> View<N> for Scales {
-    type Storage = <Scale as View<N>>::Storage;
+impl<X: Memory, const N: usize> View<N> for Scales<X>
+where
+    nvfp4::Held<X>: View<N, Layer = nvfp4::Held<X>>,
+{
+    type Storage = <nvfp4::Held<X> as View<N>>::Storage;
     type Layer = Self;
+    const IN_PLACE: bool = <nvfp4::Held<X> as View<N>>::IN_PLACE;
     fn view(storage: &Self::Storage, layer: usize) -> Self {
         Self {
-            output: <Scale as View<N>>::view(storage, layer),
+            output: <nvfp4::Held<X> as View<N>>::view(storage, layer),
         }
     }
-    fn stack(layers: [Self; N], cx: &mut Context<'_>) -> Self::Storage {
-        <Scale as View<N>>::stack(layers.map(|layer| layer.output), cx)
+    fn stack(layers: [Self; N], cx: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        <nvfp4::Held<X> as View<N>>::stack(layers.map(|layer| layer.output), cx)
+    }
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <nvfp4::Held<X> as View<N>>::collect_backings(storage, backings);
     }
 }
 

@@ -2,7 +2,7 @@
 //! the catalog model a launch runs in that form.
 
 use super::{QueryHeads, Size};
-use crate::load::{Checkpoint, Load, LoadError};
+use crate::load::Load;
 use crate::models::config::decoder::Rotary;
 use crate::models::config::{
     self, Exclusions, Quantization, Scheme, compiled, decoder, scaling::Spectrum,
@@ -11,7 +11,7 @@ use crate::models::decoder::attention::extra_large::QWidth;
 use crate::models::decoder::attention::{Geometry, Head};
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
-use crate::models::{Class, Implements};
+use crate::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -76,32 +76,9 @@ impl TryFrom<&decoder::Config<Spectrum>> for Config {
 
 /// HF `Qwen3ForCausalLM` of a block-scaled E4M3 Qwen3-8B checkpoint: the model its launches run.
 #[derive(DeviceSend, Load)]
-pub struct ForCausalLM {
+pub struct ForCausalLM<Model = launch::Model<Size<"8B">, BlockScaled, Hbm>> {
     #[load(rename = "")]
-    pub model: launch::Model<Size<"8B">, BlockScaled>,
-}
-
-/// Block-scaled E4M3 Qwen3-8B reads a checkpoint at its root, and refuses one whose config is not of
-/// it.
-impl Implements for ForCausalLM {
-    const SIZE: &'static str = "8B";
-    const CLASS: Class = Class {
-        family: <Size<"8B"> as Geometry>::FAMILY,
-        name: "ForCausalLM",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        let refused = |error: io::Error| {
-            let (name, reason) = ("config.json".into(), error.to_string());
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        };
-        let config = crate::models::config::parse::<decoder::Config<Spectrum>>(source.config())
-            .map_err(refused)?;
-        Config::try_from(&config).map(|_| "").map_err(refused)
-    }
+    pub model: Model,
 }
 
 #[cfg(test)]
@@ -273,7 +250,9 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let source = Checkpoint::new(snapshot, None).unwrap();
-        assert_eq!(ForCausalLM::scope(&source).unwrap(), "");
+        let config: decoder::Config<Spectrum> =
+            crate::models::config::parse(source.config()).unwrap();
+        Config::try_from(&config).unwrap();
         source.load::<ForCausalLM>(&mut device).unwrap();
     }
 

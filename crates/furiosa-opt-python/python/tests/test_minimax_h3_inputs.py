@@ -12,7 +12,7 @@ import pytest
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.diffusion.minimax_h3 import transformer_inputs
 
-_NATIVE_HOST_TENSOR = engine.HostTensor
+_NATIVE_TENSOR = engine.Tensor
 
 
 @pytest.fixture(autouse=True)
@@ -20,15 +20,15 @@ def owned_prompt_import(monkeypatch: pytest.MonkeyPatch) -> None:
     # NumPy cannot export BF16. Supply an owned native prompt at this unit boundary;
     # media and position operands still use the real native DLPack conversion.
     def from_dlpack(value: object) -> object:
-        if isinstance(value, _NATIVE_HOST_TENSOR):
+        if isinstance(value, _NATIVE_TENSOR):
             return value
-        return _NATIVE_HOST_TENSOR.from_dlpack(value)
+        return _NATIVE_TENSOR.from_dlpack(value)
 
-    monkeypatch.setattr(engine, "HostTensor", SimpleNamespace(from_dlpack=from_dlpack))
+    monkeypatch.setattr(engine, "Tensor", SimpleNamespace(from_dlpack=from_dlpack))
 
 
 def _prompt(fill: float) -> object:
-    return _NATIVE_HOST_TENSOR([[fill] * 5120], dtype="bfloat16")
+    return _NATIVE_TENSOR([[fill] * 5120], dtype="bfloat16")
 
 
 @pytest.fixture

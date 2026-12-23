@@ -8,18 +8,20 @@
 //!   matching entry whose scope serves a checkpoint, from its config and names alone.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
+mod implements;
+
+pub use implements::Class;
+
 use crate::decoder;
 use crate::diffusion::minimax_h3;
 use crate::encoder;
-use furiosa_opt_models::encoder as encoder_model;
 use furiosa_opt_models::load::{Checkpoint, Load, LoadError};
 use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
 use furiosa_opt_models::models::vision_language::gemma4_unified;
-use furiosa_opt_models::models::{Class, Implements};
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
-use furiosa_opt_models::tensor::memory::Hbm;
+use furiosa_opt_models::tensor::memory::{Hbm, Host};
 use furiosa_opt_std::prelude::Placement;
 use std::any::TypeId;
 
@@ -184,11 +186,22 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         "LlamaForCausalLM",
         &[
             Implementation::tiled::<
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive>,
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant>,
-            >(),
-            Implementation::of::<llama::fp8::ForCausalLM>(),
-            Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine>>(),
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Hbm>,
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Host>,
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Hbm>,
+                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Host>,
+            >(implements::llama_nvfp4()),
+            Implementation::of::<
+                llama::fp8::ForCausalLM,
+                llama::fp8::ForCausalLM<launch::Model<llama::fp8::Size, form::TokenScaled, Host>>,
+            >(implements::llama_fp8()),
+            Implementation::of::<
+                launch::Model<llama::Size<"8B">, form::Affine, Hbm>,
+                launch::Model<llama::Size<"8B">, form::Affine, Host>,
+            >(implements::attention_causal::<
+                llama::Size<"8B">,
+                form::Affine,
+            >()),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -229,8 +242,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "MistralForCausalLM",
         &[Implementation::of::<
-            launch::Model<llama::Size<"Mistral-7B">, form::Affine>,
-        >()],
+            launch::Model<llama::Size<"Mistral-7B">, form::Affine, Hbm>,
+            launch::Model<llama::Size<"Mistral-7B">, form::Affine, Host>,
+        >(implements::attention_causal::<
+            llama::Size<"Mistral-7B">,
+            form::Affine,
+        >())],
     ),
     ("MistralForCausalLMEagle", &[]),
     ("MistralLarge3ForCausalLM", &[]),
@@ -291,33 +308,120 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine>>(),
-            Implementation::of::<qwen3::fp8::ForCausalLM>(),
-            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled>>(),
-            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled>>(),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"0.6B">, form::Affine, Hbm>,
+                launch::Model<qwen3::Size<"0.6B">, form::Affine, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"0.6B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"1.7B">, form::Affine, Hbm>,
+                launch::Model<qwen3::Size<"1.7B">, form::Affine, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"1.7B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"4B">, form::Affine, Hbm>,
+                launch::Model<qwen3::Size<"4B">, form::Affine, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"4B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"8B">, form::Affine, Hbm>,
+                launch::Model<qwen3::Size<"8B">, form::Affine, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"8B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                qwen3::fp8::ForCausalLM,
+                qwen3::fp8::ForCausalLM<launch::Model<qwen3::Size<"8B">, form::BlockScaled, Host>>,
+            >(implements::qwen3_fp8()),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>,
+                launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"0.6B">,
+                form::ChannelScaled,
+            >()),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled, Hbm>,
+                launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"1.7B">,
+                form::ChannelScaled,
+            >()),
+            Implementation::of::<
+                launch::Model<qwen3::Size<"4B">, form::ChannelScaled, Hbm>,
+                launch::Model<qwen3::Size<"4B">, form::ChannelScaled, Host>,
+            >(implements::attention_causal::<
+                qwen3::Size<"4B">,
+                form::ChannelScaled,
+            >()),
         ],
     ),
     ("Qwen3ForRewardModel", &[]),
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::of::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::of::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::of::<launch::Classifier<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::of::<launch::Classifier<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<
+                launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>,
+                launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Host>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"0.6B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>,
+                launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Host>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"1.7B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Classifier<qwen3::Size<"4B">, form::Affine, Hbm>,
+                launch::Classifier<qwen3::Size<"4B">, form::Affine, Host>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"4B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Classifier<qwen3::Size<"8B">, form::Affine, Hbm>,
+                launch::Classifier<qwen3::Size<"8B">, form::Affine, Host>,
+            >(implements::attention_classifier::<
+                qwen3::Size<"8B">,
+                form::Affine,
+            >()),
         ],
     ),
     (
         "Qwen3Model",
         &[
-            Implementation::of::<launch::Base<qwen3::Size<"0.6B">, form::Affine>>(),
-            Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine>>(),
-            Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine>>(),
-            Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine>>(),
+            Implementation::of::<
+                launch::Base<qwen3::Size<"0.6B">, form::Affine, Hbm>,
+                launch::Base<qwen3::Size<"0.6B">, form::Affine, Host>,
+            >(implements::attention_base::<
+                qwen3::Size<"0.6B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Base<qwen3::Size<"1.7B">, form::Affine, Hbm>,
+                launch::Base<qwen3::Size<"1.7B">, form::Affine, Host>,
+            >(implements::attention_base::<
+                qwen3::Size<"1.7B">,
+                form::Affine,
+            >()),
+            Implementation::of::<
+                launch::Base<qwen3::Size<"4B">, form::Affine, Hbm>,
+                launch::Base<qwen3::Size<"4B">, form::Affine, Host>,
+            >(implements::attention_base::<qwen3::Size<"4B">, form::Affine>()),
+            Implementation::of::<
+                launch::Base<qwen3::Size<"8B">, form::Affine, Hbm>,
+                launch::Base<qwen3::Size<"8B">, form::Affine, Host>,
+            >(implements::attention_base::<qwen3::Size<"8B">, form::Affine>()),
         ],
     ),
     ("Qwen3MoeForCausalLM", &[]),
@@ -480,7 +584,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForConditionalGeneration", &[]),
     (
         "Gemma4UnifiedForConditionalGeneration",
-        &[Implementation::encoder::<gemma4_unified::Encoder<Hbm>>()],
+        &[Implementation::encoder::<
+            gemma4_unified::Encoder<Hbm>,
+            gemma4_unified::Encoder<Host>,
+        >(implements::gemma4_encoder())],
     ),
     ("Glm4vForConditionalGeneration", &[]),
     ("Glm4vMoeForConditionalGeneration", &[]),
@@ -803,6 +910,19 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("ZImageTransformer2DModel", &[]),
 ];
 
+/// Execution contract served by a registered root model implementation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Decoder,
+    CausalLM,
+    Drafter,
+    Classifier,
+    Text,
+    Vision,
+    Audio,
+    Diffusion,
+}
+
 /// A type that implements an architecture at one size: its size, its class, the scope it reads a
 /// checkpoint at, and its stateless serving or pipeline entry.
 #[derive(Debug)]
@@ -816,13 +936,17 @@ pub struct Implementation {
 #[derive(Debug)]
 enum Entry {
     Decoder {
+        kind: Kind,
         adapters: usize,
         serve: fn(Tiling) -> Box<dyn decoder::Served>,
     },
     Encoder {
-        serve: fn() -> Box<dyn encoder::Served>,
+        kind: Kind,
+        vision: Option<fn() -> Box<dyn encoder::Served<encoder::Image>>>,
+        audio: Option<fn() -> Box<dyn encoder::Served<encoder::Clip>>>,
     },
     Pipeline {
+        kind: Kind,
         chips: usize,
         check: fn(&Checkpoint) -> Result<(), LoadError>,
         type_id: fn() -> TypeId,
@@ -831,7 +955,13 @@ enum Entry {
 
 /// A registered pipeline with checked component documents and a separately placed host tree.
 /// Its family keeps the concrete prepared type and places it on the caller's retained device.
-pub trait Pipeline: Implements + 'static {
+pub trait Pipeline: 'static {
+    /// The size, as the hub spells it.
+    const SIZE: &'static str;
+
+    /// The type's class within its family.
+    const CLASS: Class;
+
     /// The chip count required by this implementation.
     const CHIPS: usize;
 
@@ -840,6 +970,9 @@ pub trait Pipeline: Implements + 'static {
 
     /// Strictly loaded host weights, ready for placement by the family binding.
     type Prepared;
+
+    /// The scope a checkpoint is read at, or why the pipeline does not serve it.
+    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError>;
 
     /// Read and validate the component documents without reading a weight.
     fn inputs(source: &Checkpoint) -> Result<Self::Inputs, LoadError>;
@@ -852,71 +985,116 @@ pub trait Pipeline: Implements + 'static {
 }
 
 impl Implementation {
-    /// The decoder implementation the type `D` is.
-    pub const fn of<D>() -> Self
+    /// The decoder implementation the HBM type `D` and host type `H` are.
+    const fn of<D, H>(descriptor: implements::Descriptor) -> Self
     where
-        D: Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
+        D: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a H>
+            + for<'a, 's> Load<(&'a D, &'s Checkpoint)>
+            + decoder::Model
+            + 'static,
+        for<'t, 's> &'t mut D: Load<(&'t mut D, &'s Checkpoint)>,
+        H: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a D>
+            + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
+            + Send
+            + Sync
+            + 'static,
+        for<'t, 's> &'t mut H: Load<(&'t mut H, &'s Checkpoint)>,
     {
-        Self::tiled::<D, D>()
+        Self::tiled::<D, H, D, H>(descriptor)
     }
 
-    /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
-    const fn tiled<A, F>() -> Self
+    /// The decoder implementation backed by `(A, AH)` under adaptive tiling and `(F, FH)` under
+    /// fixed tiling.
+    const fn tiled<A, AH, F, FH>(descriptor: implements::Descriptor) -> Self
     where
-        A: Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
-        F: Implements + for<'a> Load<&'a Checkpoint> + decoder::Model + 'static,
+        A: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a AH>
+            + for<'a, 's> Load<(&'a A, &'s Checkpoint)>
+            + decoder::Model
+            + 'static,
+        for<'t, 's> &'t mut A: Load<(&'t mut A, &'s Checkpoint)>,
+        AH: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a A>
+            + for<'a, 's> Load<(&'a AH, &'s Checkpoint)>
+            + Send
+            + Sync
+            + 'static,
+        for<'t, 's> &'t mut AH: Load<(&'t mut AH, &'s Checkpoint)>,
+        F: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a FH>
+            + for<'a, 's> Load<(&'a F, &'s Checkpoint)>
+            + decoder::Model
+            + 'static,
+        for<'t, 's> &'t mut F: Load<(&'t mut F, &'s Checkpoint)>,
+        FH: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a F>
+            + for<'a, 's> Load<(&'a FH, &'s Checkpoint)>
+            + Send
+            + Sync
+            + 'static,
+        for<'t, 's> &'t mut FH: Load<(&'t mut FH, &'s Checkpoint)>,
     {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
         }
+        let kind = match A::OUTPUT {
+            decoder::Output::Hidden => Kind::Decoder,
+            decoder::Output::Tokens => Kind::CausalLM,
+            decoder::Output::Scores => Kind::Classifier,
+        };
         Self {
-            size: A::SIZE,
-            class: A::CLASS,
-            scope: A::scope,
+            size: descriptor.size,
+            class: descriptor.class,
+            scope: descriptor.scope,
             entry: Entry::Decoder {
+                kind,
                 adapters: A::ADAPTERS,
                 serve: |tiling| match tiling {
-                    Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
-                    Tiling::Fixed => Box::new(decoder::Stateless::<F>::new(tiling)),
+                    Tiling::Adaptive => Box::new(decoder::Stateless::<A, AH>::new(tiling)),
+                    Tiling::Fixed => Box::new(decoder::Stateless::<F, FH>::new(tiling)),
                 },
             },
         }
     }
 
     /// A media encoder implementation that embeds vision and audio rows.
-    #[allow(private_bounds)]
-    pub const fn encoder<E>() -> Self
+    const fn encoder<E, H>(descriptor: implements::Descriptor) -> Self
     where
-        E: Implements
-            + for<'a> Load<&'a Checkpoint>
-            + encoder_model::Encoder
-            + encoder_model::Vision
-            + encoder_model::Audio
+        E: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a H>
+            + for<'a, 's> Load<(&'a E, &'s Checkpoint)>
+            + encoder::Embed<encoder::Image>
+            + encoder::Embed<encoder::Clip>,
+        for<'t, 's> &'t mut E: Load<(&'t mut E, &'s Checkpoint)>,
+        H: for<'a> Load<&'a Checkpoint>
+            + for<'a> Load<&'a E>
+            + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
             + Send
             + Sync
             + 'static,
-        for<'a> E::View<'a>: encoder::EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
-            + encoder::EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>
-            + encoder::EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
-            + encoder::EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
     {
         Self {
-            size: E::SIZE,
-            class: E::CLASS,
-            scope: E::scope,
+            size: descriptor.size,
+            class: descriptor.class,
+            scope: descriptor.scope,
             entry: Entry::Encoder {
-                serve: || encoder::Builder::<E>::new().vision().audio().build(),
+                kind: Kind::Vision,
+                vision: Some(encoder::serve::<E, H, encoder::Image>),
+                audio: Some(encoder::serve::<E, H, encoder::Clip>),
             },
         }
     }
 
     /// A pipeline implementation whose family owns its prepared type and placement.
-    pub const fn pipeline<P: Pipeline>() -> Self {
+    const fn pipeline<P: Pipeline>() -> Self {
         Self {
             size: P::SIZE,
             class: P::CLASS,
             scope: P::scope,
             entry: Entry::Pipeline {
+                kind: Kind::Diffusion,
                 chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
                 type_id: TypeId::of::<P>,
@@ -959,7 +1137,10 @@ impl Implementation {
             {
                 ("pipeline", "a pipeline loads through its family")
             } else {
-                ("encoder", "a media encoder loads alone; use Encoder")
+                (
+                    "encoder",
+                    "a media encoder loads alone; use Vision or Audio",
+                )
             };
             return Err(LoadError::Unsupported {
                 name: kind.into(),
@@ -1053,9 +1234,16 @@ impl Implementation {
         }
     }
 
-    pub(crate) fn serve_encoder(&self) -> Box<dyn encoder::Served> {
+    pub(crate) fn serve_vision(&self) -> Option<Box<dyn encoder::Served<encoder::Image>>> {
         match self.entry {
-            Entry::Encoder { serve } => serve(),
+            Entry::Encoder { vision, .. } => vision.map(|serve| serve()),
+            _ => unreachable!("choose_encoder selects an encoder implementation"),
+        }
+    }
+
+    pub(crate) fn serve_audio(&self) -> Option<Box<dyn encoder::Served<encoder::Clip>>> {
+        match self.entry {
+            Entry::Encoder { audio, .. } => audio.map(|serve| serve()),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
         }
     }
@@ -1065,6 +1253,15 @@ impl Implementation {
         match self.entry {
             Entry::Pipeline { check, .. } => check(source),
             Entry::Decoder { .. } | Entry::Encoder { .. } => Ok(()),
+        }
+    }
+
+    /// Execution contract this implementation serves.
+    pub const fn kind(&self) -> Kind {
+        match self.entry {
+            Entry::Decoder { kind, .. }
+            | Entry::Encoder { kind, .. }
+            | Entry::Pipeline { kind, .. } => kind,
         }
     }
 
@@ -1097,39 +1294,72 @@ impl Implementation {
 
 #[cfg(test)]
 mod tests {
-    use super::{ARCHITECTURES, Implementation, Tiling};
-    use crate::decoder::{Batch, Limits, Model, Output, Rows};
+    use super::{ARCHITECTURES, Class, Implementation, Kind, Tiling, implements::Descriptor};
+    use crate::decoder::{Limits, Model, Output, Plan, Rows};
     use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
-    use furiosa_opt_models::models::{Class, Implements};
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
     use std::collections::HashSet;
     use std::io;
 
-    /// A decoder that serves the checkpoints whose config's `size` is its `SIZE` or `every`: a
+    /// A decoder that serves the checkpoints whose config's `size` is its size or `every`: a
     /// hidden-row decoder when large, a token decoder when small.
     struct Fixture<const LARGE: bool>;
 
-    impl<const LARGE: bool> Implements for Fixture<LARGE> {
-        const SIZE: &'static str = if LARGE { "large" } else { "small" };
-        const CLASS: Class = Class {
-            family: "fixture",
-            name: "Fixture",
-        };
+    const fn fixture_size<const LARGE: bool>() -> &'static str {
+        if LARGE { "large" } else { "small" }
+    }
 
-        fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-            match source.config()["size"].as_str() {
-                Some(size) if size == Self::SIZE || size == "every" => Ok(""),
-                _ => Err(LoadError::InvalidData {
-                    name: "config.json:size".into(),
-                    reason: format!("not {}", Self::SIZE),
-                }),
-            }
+    fn fixture_scope<const LARGE: bool>(source: &Checkpoint) -> Result<&'static str, LoadError> {
+        let expected = fixture_size::<LARGE>();
+        match source.config()["size"].as_str() {
+            Some(size) if size == expected || size == "every" => Ok(""),
+            _ => Err(LoadError::InvalidData {
+                name: "config.json:size".into(),
+                reason: format!("not {expected}"),
+            }),
+        }
+    }
+
+    const fn fixture_descriptor<const LARGE: bool>() -> Descriptor {
+        Descriptor {
+            size: fixture_size::<LARGE>(),
+            class: Class {
+                model_type: "fixture",
+                name: "Fixture",
+            },
+            scope: fixture_scope::<LARGE>,
         }
     }
 
     impl<'a, const LARGE: bool> Load<&'a Checkpoint> for Fixture<LARGE> {
         fn load(_: &mut Context<'_>, _: &'a Checkpoint) -> Result<Self, LoadError> {
             Ok(Self)
+        }
+    }
+
+    impl<'a, const LARGE: bool> Load<&'a Fixture<LARGE>> for Fixture<LARGE> {
+        fn load(_: &mut Context<'_>, _: &'a Fixture<LARGE>) -> Result<Self, LoadError> {
+            Ok(Self)
+        }
+    }
+
+    impl<'a, 's, const LARGE: bool> Load<(&'a Fixture<LARGE>, &'s Checkpoint)> for Fixture<LARGE> {
+        fn load(
+            _: &mut Context<'_>,
+            _: (&'a Fixture<LARGE>, &'s Checkpoint),
+        ) -> Result<Self, LoadError> {
+            Ok(Self)
+        }
+    }
+
+    impl<'t, 's, const LARGE: bool> Load<(&'t mut Fixture<LARGE>, &'s Checkpoint)>
+        for &'t mut Fixture<LARGE>
+    {
+        fn load(
+            _: &mut Context<'_>,
+            (into, _): (&'t mut Fixture<LARGE>, &'s Checkpoint),
+        ) -> Result<Self, LoadError> {
+            Ok(into)
         }
     }
 
@@ -1155,7 +1385,7 @@ mod tests {
             &self,
             _: &mut Device,
             (): &mut (),
-            _: Batch<'_, Self::Adapter>,
+            _: Plan<'_, Self::Adapter>,
             _: Tiling,
         ) -> io::Result<Self::Output> {
             unreachable!("a registry test calls no decoder")
@@ -1164,8 +1394,8 @@ mod tests {
 
     /// The implementations of a name: a small decoder and a large one.
     const SIZES: &[Implementation] = &[
-        Implementation::of::<Fixture<false>>(),
-        Implementation::of::<Fixture<true>>(),
+        Implementation::of::<Fixture<false>, Fixture<false>>(fixture_descriptor::<false>()),
+        Implementation::of::<Fixture<true>, Fixture<true>>(fixture_descriptor::<true>()),
     ];
 
     /// Every name is listed once, and parses to its row: one with implementations to them, a
@@ -1275,11 +1505,35 @@ mod tests {
     /// under fixed tiling.
     #[test]
     fn serves_by_tiling() {
-        let tiled = Implementation::tiled::<Fixture<false>, Fixture<true>>();
+        let tiled =
+            Implementation::tiled::<Fixture<false>, Fixture<false>, Fixture<true>, Fixture<true>>(
+                fixture_descriptor::<false>(),
+            );
         assert_eq!(
             tiled.serve_decoder(Tiling::Adaptive).output(),
             Output::Tokens
         );
         assert_eq!(tiled.serve_decoder(Tiling::Fixed).output(), Output::Hidden);
+    }
+
+    /// Every registered implementation reports the root `Kind` matching its execution contract.
+    #[test]
+    fn reports_kind() {
+        assert_eq!(SIZES[0].kind(), Kind::CausalLM);
+        assert_eq!(SIZES[1].kind(), Kind::Decoder);
+        let cases = [
+            ("Qwen3ForCausalLM", Kind::CausalLM),
+            ("Qwen3Model", Kind::Decoder),
+            ("Qwen3ForSequenceClassification", Kind::Classifier),
+            ("Gemma4UnifiedForConditionalGeneration", Kind::Vision),
+            ("MiniMaxH3Pipeline", Kind::Diffusion),
+        ];
+        for (name, expected) in cases {
+            let (_, implementations) = Implementation::listed(&[name]).unwrap();
+            assert!(
+                implementations.iter().all(|entry| entry.kind() == expected),
+                "{name}: expected {expected:?}"
+            );
+        }
     }
 }

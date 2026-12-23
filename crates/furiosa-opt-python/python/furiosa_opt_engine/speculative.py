@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, cast, final
+from typing import Generic, Protocol, TypeAlias, TypeVar, cast, final
 
 import numpy as np
 from numpy.typing import NDArray
@@ -14,6 +14,9 @@ import furiosa_opt_engine as engine
 from furiosa_opt_engine.batch import Call, Row, operand
 
 SequenceId = TypeVar("SequenceId", bound=Hashable)
+_Decoder: TypeAlias = (
+    engine.Decoder[engine.Storage] | engine.Decoder[engine.Host] | engine.Decoder[engine.Hbm]
+)
 
 __all__ = [
     "DraftRequest",
@@ -80,7 +83,7 @@ class _Run:
 
 @dataclass(frozen=True, slots=True)
 class _OutputRow:
-    output: engine.HbmTensor
+    output: engine.Tensor[engine.Hbm]
     row: int
 
 
@@ -127,12 +130,11 @@ class DraftSession(Generic[SequenceId]):
 
     def propose(
         self,
-        model: engine.Decoder,
-        weights: engine.Weights,
+        model: engine.Decoder[engine.Hbm],
         requests: Sequence[DraftRequest[SequenceId]],
     ) -> tuple[tuple[int, ...], ...]:
-        """Each request's drafts by `model` with its loaded `weights` in input order, bounded by
-        cache and window capacity."""
+        """Each request's drafts by `model` in input order, bounded by cache and window
+        capacity."""
         _require_token_output(model, "draft session")
         if _cache_layout(model.cache) != self._layout:
             raise ValueError("the draft model's cache layout differs from the session's")
@@ -140,13 +142,13 @@ class DraftSession(Generic[SequenceId]):
         # A failed decoder call may leave partial writes; retries must rebuild the prefix.
         for plan in plans.values():
             _ = self._held.pop(plan.request.sequence, None)
-        drafted = self._append(plans, model, weights)
+        drafted = self._append(plans, model)
         if self._mask is None:
-            self._draft_sequential(plans, drafted, model, weights)
+            self._draft_sequential(plans, drafted, model)
         return self._read_and_remember(requests, plans, drafted)
 
     def _plan(
-        self, requests: Sequence[DraftRequest[SequenceId]], model: engine.Decoder
+        self, requests: Sequence[DraftRequest[SequenceId]], model: engine.Decoder[engine.Hbm]
     ) -> dict[int, _Plan[SequenceId]]:
         if len({request.sequence for request in requests}) != len(requests):
             raise ValueError("a drafting batch must contain each sequence at most once")
@@ -178,7 +180,10 @@ class DraftSession(Generic[SequenceId]):
         return plans
 
     def _calls(
-        self, plans: Mapping[int, _Plan[SequenceId]], runs: Sequence[_Run], model: engine.Decoder
+        self,
+        plans: Mapping[int, _Plan[SequenceId]],
+        runs: Sequence[_Run],
+        model: engine.Decoder[engine.Hbm],
     ) -> Iterator[tuple[_Run, ...]]:
         """`runs` split into the calls `model` takes in order: within its rows and prompt slots,
         and each cache slot written once a call, as requests sharing a prefix block would not."""
@@ -214,7 +219,7 @@ class DraftSession(Generic[SequenceId]):
             yield tuple(call)
 
     def _append(
-        self, plans: dict[int, _Plan[SequenceId]], model: engine.Decoder, weights: engine.Weights
+        self, plans: dict[int, _Plan[SequenceId]], model: engine.Decoder[engine.Hbm]
     ) -> dict[int, list[_OutputRow]]:
         drafted: dict[int, list[_OutputRow]] = {index: [] for index in plans}
         runs = tuple(
@@ -238,22 +243,25 @@ class DraftSession(Generic[SequenceId]):
                 else self._mask
                 for row in rows
             ]
-            tokens = engine.HostTensor.from_dlpack(operand(ids, self._vocabulary)).to_hbm(
-                self._device
-            )
+            tokens = engine.Tensor.from_dlpack(operand(ids, self._vocabulary)).to_hbm(self._device)
             kept_rows = [sum(rows[row].complete for row in run.rows) for run in call.requests]
-            output = model.forward(
-                weights,
-                self._cache,
-                [
-                    engine.decoder.Request(
-                        plans[run.sequence].request.blocks,
+            sequences = [
+                engine.decoder.Sequence(
+                    len(run.rows),
+                    engine.decoder.History(
                         run.cached,
-                        tokens[run.rows[0] : run.rows[-1] + 1],
-                        range(len(run.rows) - kept, len(run.rows)),
-                    )
-                    for run, kept in zip(call.requests, kept_rows, strict=True)
-                ],
+                        [
+                            engine.decoder.Slot.paged(group)
+                            for group in plans[run.sequence].request.blocks
+                        ],
+                    ),
+                    range(len(run.rows) - kept, len(run.rows)),
+                )
+                for run, kept in zip(call.requests, kept_rows, strict=True)
+            ]
+            output = model.forward(
+                self._cache,
+                engine.decoder.Batch(engine.decoder.Input.ids(tokens), sequences),
             )
             for output_row, row in enumerate(call.kept):
                 drafted[rows[row].sequence].append(_OutputRow(output, output_row))
@@ -263,8 +271,7 @@ class DraftSession(Generic[SequenceId]):
         self,
         plans: dict[int, _Plan[SequenceId]],
         drafted: dict[int, list[_OutputRow]],
-        model: engine.Decoder,
-        weights: engine.Weights,
+        model: engine.Decoder[engine.Hbm],
     ) -> None:
         widest = max((plan.count for plan in plans.values()), default=0)
         for step in range(1, widest):
@@ -275,19 +282,40 @@ class DraftSession(Generic[SequenceId]):
             )
             for call_runs in self._calls(plans, runs, model):
                 inputs = [drafted[run.index][-1] for run in call_runs]
-                output = model.forward(
-                    weights,
-                    self._cache,
-                    [
-                        engine.decoder.Request(
-                            plans[run.index].request.blocks,
-                            run.start,
-                            previous.output[previous.row : previous.row + 1],
-                            engine.decoder.Keep.LAST,
+                first = inputs[0]
+                if all(
+                    previous.output is first.output and previous.row == first.row + offset
+                    for offset, previous in enumerate(inputs)
+                ):
+                    batch_input = engine.decoder.Input.ids(
+                        first.output[first.row : first.row + len(inputs)]
+                    )
+                else:
+                    base = engine.Tensor.from_buffer(
+                        engine.HbmBuffer(self._device, len(inputs) * 4), [len(inputs)], "int32"
+                    )
+                    overrides = [
+                        engine.decoder.Override(
+                            offset, previous.output[previous.row : previous.row + 1]
                         )
-                        for run, previous in zip(call_runs, inputs, strict=True)
-                    ],
-                )
+                        for offset, previous in enumerate(inputs)
+                    ]
+                    batch_input = engine.decoder.Input.mixed(base, overrides)
+                sequences = [
+                    engine.decoder.Sequence(
+                        1,
+                        engine.decoder.History(
+                            run.start,
+                            [
+                                engine.decoder.Slot.paged(group)
+                                for group in plans[run.index].request.blocks
+                            ],
+                        ),
+                        engine.decoder.Keep.LAST,
+                    )
+                    for run in call_runs
+                ]
+                output = model.forward(self._cache, engine.decoder.Batch(batch_input, sequences))
                 for output_row, run in enumerate(call_runs):
                     drafted[run.index].append(_OutputRow(output, output_row))
 
@@ -328,7 +356,7 @@ def validate_draft_vocabulary(target: int, draft: int) -> None:
         )
 
 
-def _require_token_output(decoder: engine.Decoder, role: str) -> None:
+def _require_token_output(decoder: _Decoder, role: str) -> None:
     """Require a decoder whose calls return token IDs."""
     if decoder.output != engine.decoder.Output.TOKENS:
         raise ValueError(f"{role} decoder must return token IDs")
@@ -355,7 +383,7 @@ def _cache_layout(cache: engine.decoder.CacheSpec) -> tuple[object, ...]:
     )
 
 
-def validate_draft_decoder(target: engine.Decoder, draft: engine.Decoder, context: int) -> None:
+def validate_draft_decoder(target: _Decoder, draft: _Decoder, context: int) -> None:
     """Require token output, matching paged-cache blocks and enough draft context."""
     _require_token_output(draft, "draft")
     if type(context) is not int or context < 1:

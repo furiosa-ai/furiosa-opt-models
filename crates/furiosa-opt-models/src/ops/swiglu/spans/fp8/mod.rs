@@ -5,13 +5,16 @@ use super::*;
 use crate::Begin;
 use crate::Op;
 use crate::load::{Context, Load, LoadError};
+use crate::modules::generic::collection::View;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu::Mlp;
 use crate::tensor::form::{Projections, fp8};
 use crate::tensor::mapping;
+use crate::tensor::memory::{Hbm, Memory};
 use activation::*;
 use contract::*;
+use std::collections::VecDeque;
 
 use input::*;
 use spread::*;
@@ -110,20 +113,31 @@ type StoredPanel<H, I> = m![{ Out<I> } / 64 = 1 # ({ Out<I> } / 64), { Cluster<I
     H / (H / 8), { Blocks<I> }, H % (H / 8), I % 64];
 pub type Blocked<H, I> = m![Term, H / 1024, I / (I / 64), H % 1024 / 128, { Out<I> }, H % 128];
 /// The packed gate/up weights, E4M3 blocks of 128 inputs, and their FP32 channel scales.
-pub type GateUpWeights<H, I> = (
-    HbmTensor<f8e4m3, Chip, Blocked<H, I>>,
-    HbmTensor<f32, Chip, m![Term, I]>,
+#[derive(DeviceSend, Load)]
+#[load(tree)]
+pub struct GateUpWeights<H: AxisName, I: AxisName, X: Memory = Hbm>(
+    pub X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+    pub X::Tensor<f32, Chip, m![Term, I]>,
 );
+
 /// The down weights, E4M3 panels of 64 inputs, and their FP32 channel scales.
-pub type DownWeights<H, I> = (
-    HbmTensor<f8e4m3, Chip, Stored<H, I>>,
-    HbmTensor<f32, Chip, m![H]>,
+#[derive(DeviceSend, Load)]
+#[load(tree)]
+pub struct DownWeights<H: AxisName, I: AxisName, X: Memory = Hbm>(
+    pub X::Tensor<f8e4m3, Chip, Stored<H, I>>,
+    pub X::Tensor<f32, Chip, m![H]>,
 );
+
 pub type QuantizedMlp<H, I> = Mlp<H, I, GateUpWeights<H, I>, DownWeights<H, I>>;
 
 /// The gate and up projections of a block-FP8 checkpoint, each row's block scales folded under its
 /// largest ([`fp8::folded`]): their codes packed in [`Blocked`] order, their row scales after them.
-impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H, I> {
+impl<'a, H: AxisName, I: AxisName, X: Memory> Load<Projections<'a, 2>> for GateUpWeights<H, I, X>
+where
+    X::Tensor<f8e4m3, Chip, Blocked<H, I>>:
+        Load<HostTensor<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>>,
+    X::Tensor<f32, Chip, m![Term, I]>: Load<HostTensor<f32, m![{ Chip }, { m![Term, I] }]>>,
+{
     fn load(context: &mut Context<'_>, projections: Projections<'a, 2>) -> Result<Self, LoadError> {
         let [(gate, gates), (up, ups)] = projections.read(context, |from, cx| {
             cx.field("weight", "weight", |cx| {
@@ -136,7 +150,7 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H,
         let scales = HostTensor::<f32, m![{ Chip }, { m![Term, I] }]>::from_vec(
             [gates, ups].concat().repeat(Chip::SIZE),
         );
-        Ok((
+        Ok(Self(
             context.field("0", "", |cx| Load::load(cx, codes))?,
             context.field("1", "", |cx| Load::load(cx, scales))?,
         ))
@@ -145,7 +159,11 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H,
 
 /// The down projection of a block-FP8 checkpoint, each row's block scales folded under its largest
 /// ([`fp8::folded`]): its codes in [`Stored`] order, its row scales after them.
-impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 1>> for DownWeights<H, I> {
+impl<'a, H: AxisName, I: AxisName, X: Memory> Load<Projections<'a, 1>> for DownWeights<H, I, X>
+where
+    X::Tensor<f8e4m3, Chip, Stored<H, I>>: Load<HostTensor<f8e4m3, m![{ Chip }, { m![H, I] }]>>,
+    X::Tensor<f32, Chip, m![H]>: Load<HostTensor<f32, m![{ Chip }, { m![H] }]>>,
+{
     fn load(context: &mut Context<'_>, projections: Projections<'a, 1>) -> Result<Self, LoadError> {
         let [(codes, scales)] = projections.read(context, |from, cx| {
             cx.field("weight", "weight", |cx| {
@@ -156,10 +174,86 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 1>> for DownWeights<H, I
             HostTensor::<f8e4m3, m![{ Chip }, { m![H, I] }]>::from_vec(codes.repeat(Chip::SIZE));
         let scales =
             HostTensor::<f32, m![{ Chip }, { m![H] }]>::from_vec(scales.repeat(Chip::SIZE));
-        Ok((
+        Ok(Self(
             context.field("0", "", |cx| Load::load(cx, codes))?,
             context.field("1", "", |cx| Load::load(cx, scales))?,
         ))
+    }
+}
+
+impl<H: AxisName, I: AxisName, X: Memory, const N: usize> View<N> for GateUpWeights<H, I, X>
+where
+    X::Tensor<f8e4m3, Chip, Blocked<H, I>>: View<N, Layer = X::Tensor<f8e4m3, Chip, Blocked<H, I>>>,
+    X::Tensor<f32, Chip, m![Term, I]>: View<N, Layer = X::Tensor<f32, Chip, m![Term, I]>>,
+{
+    type Storage = <(
+        X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+        X::Tensor<f32, Chip, m![Term, I]>,
+    ) as View<N>>::Storage;
+    type Layer = Self;
+    const IN_PLACE: bool = <(
+        X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+        X::Tensor<f32, Chip, m![Term, I]>,
+    ) as View<N>>::IN_PLACE;
+
+    fn view(storage: &Self::Storage, layer: usize) -> Self {
+        let (codes, scales) = <(
+            X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+            X::Tensor<f32, Chip, m![Term, I]>,
+        ) as View<N>>::view(storage, layer);
+        Self(codes, scales)
+    }
+
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        <(
+            X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+            X::Tensor<f32, Chip, m![Term, I]>,
+        ) as View<N>>::stack(layers.map(|Self(codes, scales)| (codes, scales)), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <(
+            X::Tensor<f8e4m3, Chip, Blocked<H, I>>,
+            X::Tensor<f32, Chip, m![Term, I]>,
+        ) as View<N>>::collect_backings(storage, backings);
+    }
+}
+
+impl<H: AxisName, I: AxisName, X: Memory, const N: usize> View<N> for DownWeights<H, I, X>
+where
+    X::Tensor<f8e4m3, Chip, Stored<H, I>>: View<N, Layer = X::Tensor<f8e4m3, Chip, Stored<H, I>>>,
+    X::Tensor<f32, Chip, m![H]>: View<N, Layer = X::Tensor<f32, Chip, m![H]>>,
+{
+    type Storage = <(
+        X::Tensor<f8e4m3, Chip, Stored<H, I>>,
+        X::Tensor<f32, Chip, m![H]>,
+    ) as View<N>>::Storage;
+    type Layer = Self;
+    const IN_PLACE: bool = <(
+        X::Tensor<f8e4m3, Chip, Stored<H, I>>,
+        X::Tensor<f32, Chip, m![H]>,
+    ) as View<N>>::IN_PLACE;
+
+    fn view(storage: &Self::Storage, layer: usize) -> Self {
+        let (codes, scales) = <(
+            X::Tensor<f8e4m3, Chip, Stored<H, I>>,
+            X::Tensor<f32, Chip, m![H]>,
+        ) as View<N>>::view(storage, layer);
+        Self(codes, scales)
+    }
+
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        <(
+            X::Tensor<f8e4m3, Chip, Stored<H, I>>,
+            X::Tensor<f32, Chip, m![H]>,
+        ) as View<N>>::stack(layers.map(|Self(codes, scales)| (codes, scales)), context)
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <(
+            X::Tensor<f8e4m3, Chip, Stored<H, I>>,
+            X::Tensor<f32, Chip, m![H]>,
+        ) as View<N>>::collect_backings(storage, backings);
     }
 }
 type Channels<I, Rows, D = f32> = DmTensor<D, Chip, Cluster<I>, Slice<I, Rows>, m![{ Out<I> }]>;

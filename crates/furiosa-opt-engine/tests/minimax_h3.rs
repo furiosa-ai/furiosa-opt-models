@@ -1,7 +1,8 @@
 //! H3 checkpoint checks and refusals at the engine's decoder, encoder, and pipeline boundaries.
 
-use furiosa_opt_engine::diffusion::minimax_h3::Pipeline;
-use furiosa_opt_engine::{Checkpoint, Decoder, Encoder, LoadError, decoder, encoder};
+use furiosa_opt_engine::{
+    Audio, Checkpoint, Decoder, Diffusion, LoadError, Storage, Vision, decoder, encoder,
+};
 use serde_json::json;
 
 /// Decoder and encoder entry points refuse an H3 checkpoint as unsupported.
@@ -14,11 +15,15 @@ fn refuses_h3_checkpoint() {
     )
     .unwrap();
     assert!(matches!(
-        Decoder::new(&source, decoder::Options::new()),
+        Decoder::<Storage>::open(&source, decoder::Options::new()),
         Err(LoadError::Unsupported { name, .. }) if name == "pipeline"
     ));
     assert!(matches!(
-        Encoder::new(&source, encoder::Options::new()),
+        Vision::<Storage>::open(&source, encoder::Options::new()),
+        Err(LoadError::Unsupported { name, .. }) if name == "encoder"
+    ));
+    assert!(matches!(
+        Audio::<Storage>::open(&source, encoder::Options::new()),
         Err(LoadError::Unsupported { name, .. }) if name == "encoder"
     ));
 }
@@ -32,9 +37,10 @@ fn requires_component_documents() {
         Some(json!({"_class_name": "MiniMaxH3Pipeline"})),
     )
     .unwrap();
-    match Pipeline::check(&source) {
+    match Diffusion::<Storage>::open(&source) {
         Err(LoadError::Missing(names)) => assert_eq!(names, ["model_index.json"]),
-        other => panic!("expected missing component index, got {other:?}"),
+        Err(other) => panic!("expected missing component index, got {other:?}"),
+        Ok(_) => panic!("expected missing component index, got Ok"),
     }
 }
 
@@ -170,6 +176,6 @@ fn checks_valid_documents() {
     );
 
     let source = Checkpoint::new(root.path(), None).unwrap();
-    Pipeline::check(&source).unwrap();
-    assert_eq!(Pipeline::CHIPS, 4);
+    let diffusion = Diffusion::<Storage>::open(&source).unwrap();
+    assert_eq!(diffusion.config().chips, 4);
 }

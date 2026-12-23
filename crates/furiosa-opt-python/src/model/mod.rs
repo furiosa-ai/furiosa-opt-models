@@ -1,23 +1,41 @@
-//! Checkpoints, stateless executables (`Decoder`, `Encoder`), and device `Weights`.
+//! Checkpoints, memory tier markers (`Storage`, `Host`, `Hbm`), and three-tier model roots
+//! (`Decoder`, `CausalLM`, `Classifier`, `Diffusion`, `Vision`, `Audio`).
 //!
-//! A framework opens a `Checkpoint`, constructs a stateless `Decoder` or `Encoder` from config and
-//! keyword options without a device (refused choices raise before any weight is read), then calls
-//! `load(checkpoint, device)` to load `Weights` into HBM and borrows those weights on each call.
+//! A framework opens a `Checkpoint`, validates a model root in `Storage` without a device, then
+//! stages weights in `Host` or loads them into `Hbm` to run calls.
 
-use super::decoder::{self, Adapter, AdapterSpec, Cache, CacheSpec, Output, Request};
-use super::encoder::{Audio, Image};
-use super::tensor::{Device, Element, HbmTensor};
+use super::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, Output};
+use super::encoder::{Clip, Image};
+use super::tensor::{Device, Element, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_engine as engine;
-use pyo3::exceptions::PyValueError;
+use furiosa_opt_engine::{self as engine, AsyncModule};
+use furiosa_opt_std::prelude::Device as NpuDevice;
+use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyRange, PyRangeMethods};
+use pyo3::types::{PyDict, PyRange, PyRangeMethods};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::PoisonError;
+use std::sync::{PoisonError, RwLock};
 
-pub(super) mod minimax_h3;
+pub(super) mod diffusion;
+pub(crate) use diffusion::Diffusion;
+
+/// Memory tier marker for checkpoints and unallocated model roots on storage.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine")]
+pub(super) struct Storage;
+
+/// Memory tier marker for tensors and buffers resident in host memory.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine")]
+pub(super) struct Host;
+
+/// Memory tier marker for tensors, buffers, and models resident in device HBM.
+#[gen_stub_pyclass]
+#[pyclass(frozen, module = "engine")]
+pub(super) struct Hbm;
 
 /// The tensors of a checkpoint directory, mapped or read into host memory, and the config of its
 /// model.
@@ -57,34 +75,261 @@ impl Checkpoint {
         Ok(Self(py.detach(|| engine::Checkpoint::new(path, config))?))
     }
 
+    /// Build an in-memory checkpoint from named `Tensor[Storage]` entries, with no config.
+    ///
+    /// Raises:
+    ///     TypeError: A key is not `str` or a value is not `Tensor[Storage]`.
+    #[staticmethod]
+    fn from_tensors(
+        #[gen_stub(override_type(type_repr = "dict[str, Tensor[Storage]]"))] tensors: &Bound<
+            '_,
+            PyDict,
+        >,
+    ) -> Result<Self, Error> {
+        let map = tensors
+            .iter()
+            .map(|(name, tensor)| {
+                let name = name.extract::<String>()?;
+                let tensor = tensor.cast::<Tensor>()?.get().as_storage()?.clone();
+                Ok((name, tensor))
+            })
+            .collect::<PyResult<BTreeMap<_, _>>>()?;
+        Ok(Self(engine::Checkpoint::from_tensors(map)))
+    }
+
     /// This checkpoint with every tensor copied into host memory, where neither the page cache's
     /// eviction nor a later change to its files reaches them.
     fn read(&self, py: Python<'_>) -> Self {
         Self(py.detach(|| self.0.read()))
     }
+
+    /// Tensor names in the checkpoint, in order.
+    fn keys(&self) -> Vec<String> {
+        self.0.names()
+    }
+
+    /// Stored tensor named `name`.
+    ///
+    /// Raises:
+    ///     KeyError: `name` is not present in the checkpoint.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Storage]"))]
+    fn __getitem__(&self, name: &str) -> PyResult<Tensor> {
+        self.0
+            .tensor(name)
+            .map(Tensor::from_storage)
+            .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
+    }
 }
 
-/// Model weights loaded into HBM on a `Device`; dropping frees their device storage.
-#[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine")]
-pub(crate) struct Weights {
-    pub(crate) inner: engine::Weights,
-    pub(crate) context: Shared,
+type Load<T> = Result<T, engine::LoadError>;
+
+trait Tiered {
+    const KIND: &'static str;
+    type Storage: Send + Sync;
+    type Host: Send + Sync;
+    type Hbm: Send + Sync;
+
+    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host>;
+    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host>;
+    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm>;
+    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm>;
+    fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host>;
+    fn replace_hbm(
+        model: &Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<Self::Hbm>;
+    fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()>;
+    fn overwrite_hbm(
+        model: &mut Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<()>;
 }
 
-/// A stateless decoder executable selected from a checkpoint's config: what its calls hold and
-/// return, the adapters they run with, `load` for HBM `Weights`, and `forward` on a cache.
-#[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine")]
-pub(super) struct Decoder {
-    inner: engine::Decoder,
+enum ModelTier<T: Tiered> {
+    Storage(T::Storage),
+    Host(RwLock<T::Host>),
+    Hbm {
+        inner: RwLock<T::Hbm>,
+        context: Shared,
+    },
 }
+
+impl<T: Tiered> ModelTier<T> {
+    fn tier_error(detail: &str) -> Error {
+        PyTypeError::new_err(format!("{} {detail}", T::KIND)).into()
+    }
+
+    fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
+        let host = match self {
+            Self::Storage(model) => py.detach(|| T::storage_to_host(model))?,
+            Self::Host(_) => return Err(Self::tier_error("is already in Host")),
+            Self::Hbm { inner, context } => py.detach(|| {
+                let model = inner.read().unwrap_or_else(PoisonError::into_inner);
+                let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+                T::hbm_to_host(&model, &mut shared.device)
+            })?,
+        };
+        Ok(Self::Host(RwLock::new(host)))
+    }
+
+    fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        let inner = match self {
+            Self::Storage(model) => py.detach(|| {
+                let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                T::storage_to_hbm(model, &mut context.device)
+            })?,
+            Self::Host(model) => py.detach(|| {
+                let model = model.read().unwrap_or_else(PoisonError::into_inner);
+                let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                T::host_to_hbm(&model, &mut context.device)
+            })?,
+            Self::Hbm { .. } => return Err(Self::tier_error("is already in HBM")),
+        };
+        Ok(Self::Hbm {
+            inner: RwLock::new(inner),
+            context: device.shared.clone(),
+        })
+    }
+
+    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+        match self {
+            Self::Storage(_) => Err(Self::tier_error("is in Storage; load to Host or HBM first")),
+            Self::Host(model) => {
+                let replaced = py.detach(|| {
+                    let model = model.read().unwrap_or_else(PoisonError::into_inner);
+                    T::replace_host(&model, &delta.0)
+                })?;
+                Ok(Self::Host(RwLock::new(replaced)))
+            }
+            Self::Hbm { inner, context } => {
+                let replaced = py.detach(|| {
+                    let model = inner.read().unwrap_or_else(PoisonError::into_inner);
+                    let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+                    T::replace_hbm(&model, &mut shared.device, &delta.0)
+                })?;
+                Ok(Self::Hbm {
+                    inner: RwLock::new(replaced),
+                    context: context.clone(),
+                })
+            }
+        }
+    }
+
+    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+        match self {
+            Self::Storage(_) => Err(Self::tier_error("is in Storage; load to Host or HBM first")),
+            Self::Host(model) => {
+                py.detach(|| {
+                    let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
+                    T::overwrite_host(&mut model, &delta.0)
+                })?;
+                Ok(())
+            }
+            Self::Hbm { inner, context } => {
+                py.detach(|| {
+                    let mut model = inner.write().unwrap_or_else(PoisonError::into_inner);
+                    let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+                    T::overwrite_hbm(&mut model, &mut shared.device, &delta.0)
+                })?;
+                Ok(())
+            }
+        }
+    }
+
+    fn hbm(&self) -> Result<(&RwLock<T::Hbm>, &Shared), Error> {
+        match self {
+            Self::Hbm { inner, context } => Ok((inner, context)),
+            Self::Storage(_) | Self::Host(_) => {
+                Err(Self::tier_error("is not in HBM; call to_hbm(device) first"))
+            }
+        }
+    }
+}
+
+macro_rules! impl_tiered {
+    ($marker:ident, $engine:ident, $kind:literal) => {
+        struct $marker;
+
+        impl Tiered for $marker {
+            const KIND: &'static str = $kind;
+            type Storage = engine::$engine<engine::Storage>;
+            type Host = engine::$engine<engine::Host>;
+            type Hbm = engine::$engine<engine::Hbm>;
+
+            fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+                model.to_host()
+            }
+            fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+                model.to_host(device)
+            }
+            fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+                model.to_hbm(device)
+            }
+            fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+                model.to_hbm(device)
+            }
+            fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
+                model.replace(delta)
+            }
+            fn replace_hbm(
+                model: &Self::Hbm,
+                device: &mut NpuDevice,
+                delta: &engine::Checkpoint,
+            ) -> Load<Self::Hbm> {
+                model.replace(device, delta)
+            }
+            fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
+                model.overwrite(delta)
+            }
+            fn overwrite_hbm(
+                model: &mut Self::Hbm,
+                device: &mut NpuDevice,
+                delta: &engine::Checkpoint,
+            ) -> Load<()> {
+                model.overwrite(device, delta)
+            }
+        }
+    };
+}
+
+impl_tiered!(DecoderModel, Decoder, "decoder");
+impl_tiered!(CausalModel, CausalLM, "causal language model");
+impl_tiered!(ClassifierModel, Classifier, "sequence classifier");
+impl_tiered!(VisionModel, Vision, "vision encoder");
+impl_tiered!(AudioModel, Audio, "audio encoder");
+
+macro_rules! on_tier {
+    ($tier:expr, $inner:ident => $body:expr) => {
+        match &$tier {
+            ModelTier::Storage($inner) => $body,
+            ModelTier::Host(inner) => {
+                let model = inner.read().unwrap_or_else(PoisonError::into_inner);
+                let $inner = &*model;
+                $body
+            }
+            ModelTier::Hbm { inner, .. } => {
+                let model = inner.read().unwrap_or_else(PoisonError::into_inner);
+                let $inner = &*model;
+                $body
+            }
+        }
+    };
+}
+
+/// Three-tier decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates
+/// config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves
+/// requests via `forward` or `__call__` in `Hbm`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "engine")]
+pub(super) struct Decoder(ModelTier<DecoderModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl Decoder {
-    /// Select and validate a decoder implementation from `checkpoint`'s config and options,
-    /// reading no weights and opening no device.
+    /// Select and validate a decoder implementation from `checkpoint`'s config and options in
+    /// `Storage`, reading no weights and opening no device.
     ///
     /// Raises:
     ///     ValueError: The config names no listed architecture, no listed model serves the
@@ -94,7 +339,8 @@ impl Decoder {
         clippy::too_many_arguments,
         reason = "Each decoder option has its own Python keyword."
     )]
-    #[new]
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Decoder[Storage]"))]
     #[pyo3(signature = (
         checkpoint,
         *,
@@ -106,7 +352,7 @@ impl Decoder {
         quantization=None,
         adapters=false,
     ))]
-    fn new(
+    fn open(
         checkpoint: &Checkpoint,
         chips: Option<usize>,
         kv_cache: Option<Element>,
@@ -116,311 +362,876 @@ impl Decoder {
         quantization: Option<String>,
         adapters: bool,
     ) -> Result<Self, Error> {
-        let mut opts = engine::decoder::Options::new();
-        if let Some(chips) = chips {
-            opts = opts.chips(chips)?;
-        }
-        if let Some(dtype) = kv_cache {
-            opts = opts.kv_cache(dtype.0);
-        }
-        if let Some(name) = architecture {
-            opts = opts.architecture(&name)?;
-        }
-        if let Some(range) = layers {
-            opts = opts.layers(layer_range(range)?);
-        }
-        if batch_invariant {
-            opts = opts.batch_invariant();
-        }
-        if let Some(name) = quantization {
-            opts = opts.quantization(name.parse()?);
-        }
-        if adapters {
-            opts = opts.adapters();
-        }
-        let inner = engine::Decoder::new(&checkpoint.0, opts)?;
-        Ok(Self { inner })
+        let opts = decoder_options(
+            chips,
+            kv_cache,
+            architecture,
+            layers,
+            batch_invariant,
+            quantization,
+            adapters,
+        )?;
+        let inner = engine::Decoder::<engine::Storage>::open(&checkpoint.0, opts)?;
+        Ok(Self(ModelTier::Storage(inner)))
     }
 
     /// The upstream architecture name the decoder implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        self.inner.architecture()
+        on_tier!(self.0, inner => inner.architecture())
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        self.inner.size()
+        on_tier!(self.0, inner => inner.size())
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        Element(self.inner.precision())
+        Element(on_tier!(self.0, inner => inner.precision()))
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        self.inner.chips()
+        on_tier!(self.0, inner => inner.chips())
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        Element(self.inner.kv_cache())
+        Element(on_tier!(self.0, inner => inner.kv_cache()))
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        CacheSpec::of(&self.inner)
+        on_tier!(self.0, inner => CacheSpec::of(inner))
     }
 
     /// Positions a request reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        self.inner.limits().window
+        on_tier!(self.0, inner => inner.limits().window)
     }
 
     /// Rows of one call at most, across its requests.
     #[getter]
     fn rows(&self) -> usize {
-        self.inner.limits().rows
+        on_tier!(self.0, inner => inner.limits().rows)
     }
 
     /// Multi-row requests per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        self.inner.limits().prompt_slots
+        on_tier!(self.0, inner => inner.limits().prompt_slots)
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        self.inner.output().into()
+        on_tier!(self.0, inner => inner.output().into())
     }
 
-    /// Number of score labels of `weights`, loaded by this decoder's `load`, or `None` when it has
-    /// no sequence score head: the count is the loaded head's, as the config alone does not say it.
-    ///
-    /// Raises:
-    ///     ValueError: `weights` were loaded for another model.
-    fn num_labels(&self, weights: &Weights) -> Result<Option<usize>, Error> {
-        Ok(self.inner.num_labels(&weights.inner)?)
+    /// Number of score labels of the loaded score head, or `None` when this decoder has no
+    /// sequence score head or has not yet loaded weights from `Storage`.
+    #[getter]
+    fn num_labels(&self) -> Option<usize> {
+        on_tier!(self.0, inner => inner.num_labels())
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        AdapterSpec::of(&self.inner)
+        on_tier!(self.0, inner => AdapterSpec::of(inner))
     }
 
-    /// Load this decoder's weights strictly from `checkpoint` into HBM of `device`.
+    /// Stage this decoder's weights from `Storage` or download them from `Hbm` into host memory.
     ///
     /// Raises:
+    ///     TypeError: This decoder is already in `Host`.
     ///     ValueError: A tensor is missing, unexpected or malformed.
     ///     RuntimeError: The device fails.
-    fn load(
-        &self,
-        py: Python<'_>,
-        checkpoint: &Checkpoint,
-        device: &Device,
-    ) -> Result<Weights, Error> {
-        let inner = py.detach(|| {
-            let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            self.inner.load(&mut context.device, &checkpoint.0)
-        })?;
-        Ok(Weights {
-            inner,
-            context: device.shared.clone(),
-        })
+    #[gen_stub(override_return_type(type_repr = "Decoder[Host]"))]
+    fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
+        self.0.to_host(py).map(Self)
     }
 
-    /// The rows `requests` keep, in request order and then position order, as `output` names
-    /// them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-    /// `[rows, 256]` FP32 score storage, whose first `num_labels` columns are the labels and whose
-    /// remaining columns are unspecified. They are returned once the device accepted the call;
-    /// reading them waits for it. A request with an `adapter` runs with that slot of `adapters`, a
-    /// list of at most `AdapterSpec.SLOTS`.
+    /// Load this decoder's weights from `Storage` or `Host` into HBM of `device`.
     ///
     /// Raises:
-    ///     ValueError: A request breaks a rule of the call, names an empty slot, `weights` were
-    ///         loaded for another model, or a cache, tensor or adapter lies on another device.
-    ///     NotImplementedError: A request asks for what the model does not serve.
+    ///     TypeError: This decoder is already in HBM.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Decoder[Hbm]"))]
+    fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_hbm(py, device).map(Self)
+    }
+
+    /// Build a new decoder in the same tier replacing leaves present in `delta` and sharing
+    /// untouched leaves zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Decoder[_M]"))]
+    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+        self.0.replace(py, delta).map(Self)
+    }
+
+    /// Overwrite this decoder's weights in place from `delta`.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+        self.0.overwrite(py, delta)
+    }
+
+    /// The rows `batch` keeps, in sequence order and then position order, as `output` names them:
+    /// one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or `[rows, 256]` FP32
+    /// score storage, whose first `num_labels` columns are the labels and whose remaining columns
+    /// are unspecified. They are returned once the device accepted the call; reading them waits for
+    /// it. Each sequence binds its own LoRA adapter via `Sequence.adapter`.
+    ///
+    /// Raises:
+    ///     TypeError: This decoder is not in `Hbm`; call `to_hbm(device)` first.
+    ///     ValueError: The batch breaks a rule of the call, exceeds `AdapterSpec.SLOTS` distinct
+    ///         adapters, or a cache, tensor or adapter lies on another device.
+    ///     NotImplementedError: The batch asks for what the model does not serve.
     ///     RuntimeError: The device refuses the call.
-    #[pyo3(signature = (weights, cache, requests, adapters=None))]
-    fn forward(
-        &self,
-        py: Python<'_>,
-        weights: &Weights,
-        cache: &Cache,
-        requests: Vec<PyRef<'_, Request>>,
-        #[gen_stub(override_type(
-            type_repr = "collections.abc.Sequence[decoder.Adapter | None] | None",
-            imports = ("collections.abc",)
-        ))]
-        adapters: Option<Vec<Option<PyRef<'_, Adapter>>>>,
-    ) -> Result<HbmTensor, Error> {
-        decoder::forward(
-            py,
-            &self.inner,
-            weights,
-            cache,
-            requests,
-            adapters.unwrap_or_default(),
-        )
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
+        let (inner, context) = self.0.hbm()?;
+        decoder::forward(py, inner, context, cache, batch)
+    }
+
+    /// Alias for `forward(cache, batch)`.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn __call__(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
+        self.forward(py, cache, batch)
     }
 }
 
-/// A stateless media encoder executable selected from a checkpoint's config: `load` for HBM
-/// `Weights`, and each supported modality mapped to rows of the model's output width.
+/// Three-tier causal language model root (`CausalLM[Storage]`, `CausalLM[Host]`, or
+/// `CausalLM[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
+/// `to_hbm(device)`, and serves batches via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine")]
-pub(super) struct Encoder {
-    inner: engine::Encoder,
-}
+#[pyclass(frozen, generic, module = "engine")]
+pub(super) struct CausalLM(ModelTier<CausalModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Encoder {
-    /// Select and validate a media encoder implementation from `checkpoint`'s config and options,
+impl CausalLM {
+    /// Select and validate a causal language model from `checkpoint`'s config and options in
+    /// `Storage`, reading no weights and opening no device.
+    ///
+    /// Raises:
+    ///     ValueError: The config names no listed architecture, no listed model serves the
+    ///         checkpoint, or an option value is invalid.
+    ///     NotImplementedError: The checkpoint does not serve a causal language model, or the
+    ///         registry refuses the architecture or a requested option.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each decoder option has its own Python keyword."
+    )]
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "CausalLM[Storage]"))]
+    #[pyo3(signature = (
+        checkpoint,
+        *,
+        chips=None,
+        kv_cache=None,
+        architecture=None,
+        layers=None,
+        batch_invariant=false,
+        quantization=None,
+        adapters=false,
+    ))]
+    fn open(
+        checkpoint: &Checkpoint,
+        chips: Option<usize>,
+        kv_cache: Option<Element>,
+        architecture: Option<String>,
+        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
+        batch_invariant: bool,
+        quantization: Option<String>,
+        adapters: bool,
+    ) -> Result<Self, Error> {
+        let opts = decoder_options(
+            chips,
+            kv_cache,
+            architecture,
+            layers,
+            batch_invariant,
+            quantization,
+            adapters,
+        )?;
+        let inner = engine::CausalLM::<engine::Storage>::open(&checkpoint.0, opts)?;
+        Ok(Self(ModelTier::Storage(inner)))
+    }
+
+    /// The upstream architecture name the causal language model implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        on_tier!(self.0, model => model.model().architecture())
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `0.6B`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        on_tier!(self.0, model => model.model().size())
+    }
+
+    /// The dtype of the projection weights.
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(on_tier!(self.0, model => model.model().precision()))
+    }
+
+    /// The chips the model runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        on_tier!(self.0, model => model.model().chips())
+    }
+
+    /// The dtype the cache stores keys and values in.
+    #[getter]
+    fn kv_cache(&self) -> Element {
+        Element(on_tier!(self.0, model => model.model().kv_cache()))
+    }
+
+    /// The cache the model's calls read.
+    #[getter]
+    fn cache(&self) -> CacheSpec {
+        on_tier!(self.0, model => CacheSpec::of(model.model()))
+    }
+
+    /// Positions a sequence reaches at most: the context the model attends.
+    #[getter]
+    fn window(&self) -> usize {
+        on_tier!(self.0, model => model.model().limits().window)
+    }
+
+    /// Rows of one call at most, across its sequences.
+    #[getter]
+    fn rows(&self) -> usize {
+        on_tier!(self.0, model => model.model().limits().rows)
+    }
+
+    /// Multi-row sequences per call, or None when only the row budget applies.
+    #[getter]
+    fn prompt_slots(&self) -> Option<usize> {
+        on_tier!(self.0, model => model.model().limits().prompt_slots)
+    }
+
+    /// What a call returns of each kept row.
+    #[getter]
+    fn output(&self) -> Output {
+        on_tier!(self.0, model => model.model().output().into())
+    }
+
+    /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
+    #[getter]
+    fn adapters(&self) -> Option<AdapterSpec> {
+        on_tier!(self.0, model => AdapterSpec::of(model.model()))
+    }
+
+    /// Stage this causal language model's weights from `Storage` or download them from `Hbm` into
+    /// host memory.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is already in `Host`.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "CausalLM[Host]"))]
+    fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
+        self.0.to_host(py).map(Self)
+    }
+
+    /// Load this causal language model's weights from `Storage` or `Host` into HBM of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is already in HBM.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "CausalLM[Hbm]"))]
+    fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_hbm(py, device).map(Self)
+    }
+
+    /// Build a new causal language model in the same tier replacing leaves present in `delta` and
+    /// sharing untouched leaves zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "CausalLM[_M]"))]
+    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+        self.0.replace(py, delta).map(Self)
+    }
+
+    /// Overwrite this causal language model's weights in place from `delta`.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+        self.0.overwrite(py, delta)
+    }
+
+    /// Run `batch` on `cache`, returning kept greedy token IDs once the device accepted the call;
+    /// reading them waits for it.
+    ///
+    /// Raises:
+    ///     TypeError: This causal language model is not in `Hbm`; call `to_hbm(device)` first.
+    ///     ValueError: The batch breaks a rule of the call, exceeds `AdapterSpec.SLOTS` distinct
+    ///         adapters, or a cache, tensor or adapter lies on another device.
+    ///     NotImplementedError: The batch asks for what the model does not serve.
+    ///     RuntimeError: The device refuses the call.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
+        let (inner, context) = self.0.hbm()?;
+        decoder::forward_causal(py, inner, context, cache, batch)
+    }
+
+    /// Alias for `forward(cache, batch)`.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn __call__(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
+        self.forward(py, cache, batch)
+    }
+}
+
+/// Three-tier sequence classifier root (`Classifier[Storage]`, `Classifier[Host]`, or
+/// `Classifier[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
+/// `to_hbm(device)`, and scores batches via `forward` or `__call__` in `Hbm`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "engine")]
+pub(super) struct Classifier(ModelTier<ClassifierModel>);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Classifier {
+    /// Select and validate a sequence classifier from `checkpoint`'s config and options in
+    /// `Storage`, reading no weights and opening no device.
+    ///
+    /// Raises:
+    ///     ValueError: The config names no listed architecture, no listed model serves the
+    ///         checkpoint, or an option value is invalid.
+    ///     NotImplementedError: The checkpoint does not serve a sequence classifier, or the
+    ///         registry refuses the architecture or a requested option.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each decoder option has its own Python keyword."
+    )]
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Classifier[Storage]"))]
+    #[pyo3(signature = (
+        checkpoint,
+        *,
+        chips=None,
+        kv_cache=None,
+        architecture=None,
+        layers=None,
+        batch_invariant=false,
+        quantization=None,
+        adapters=false,
+    ))]
+    fn open(
+        checkpoint: &Checkpoint,
+        chips: Option<usize>,
+        kv_cache: Option<Element>,
+        architecture: Option<String>,
+        #[gen_stub(override_type(type_repr = "range | None"))] layers: Option<&Bound<'_, PyRange>>,
+        batch_invariant: bool,
+        quantization: Option<String>,
+        adapters: bool,
+    ) -> Result<Self, Error> {
+        let opts = decoder_options(
+            chips,
+            kv_cache,
+            architecture,
+            layers,
+            batch_invariant,
+            quantization,
+            adapters,
+        )?;
+        let inner = engine::Classifier::<engine::Storage>::open(&checkpoint.0, opts)?;
+        Ok(Self(ModelTier::Storage(inner)))
+    }
+
+    /// The upstream architecture name the sequence classifier implements.
+    #[getter]
+    fn architecture(&self) -> &'static str {
+        on_tier!(self.0, model => model.model().architecture())
+    }
+
+    /// The checkpoint's size, as the hub spells it, such as `0.6B`.
+    #[getter]
+    fn size(&self) -> &'static str {
+        on_tier!(self.0, model => model.model().size())
+    }
+
+    /// The dtype of the projection weights.
+    #[getter]
+    fn precision(&self) -> Element {
+        Element(on_tier!(self.0, model => model.model().precision()))
+    }
+
+    /// The chips the model runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        on_tier!(self.0, model => model.model().chips())
+    }
+
+    /// The dtype the cache stores keys and values in.
+    #[getter]
+    fn kv_cache(&self) -> Element {
+        Element(on_tier!(self.0, model => model.model().kv_cache()))
+    }
+
+    /// The cache the model's calls read.
+    #[getter]
+    fn cache(&self) -> CacheSpec {
+        on_tier!(self.0, model => CacheSpec::of(model.model()))
+    }
+
+    /// Positions a sequence reaches at most: the context the model attends.
+    #[getter]
+    fn window(&self) -> usize {
+        on_tier!(self.0, model => model.model().limits().window)
+    }
+
+    /// Rows of one call at most, across its sequences.
+    #[getter]
+    fn rows(&self) -> usize {
+        on_tier!(self.0, model => model.model().limits().rows)
+    }
+
+    /// Multi-row sequences per call, or None when only the row budget applies.
+    #[getter]
+    fn prompt_slots(&self) -> Option<usize> {
+        on_tier!(self.0, model => model.model().limits().prompt_slots)
+    }
+
+    /// What a call returns of each kept row.
+    #[getter]
+    fn output(&self) -> Output {
+        on_tier!(self.0, model => model.model().output().into())
+    }
+
+    /// Number of score labels of the loaded score head, or `None` while in `Storage`.
+    #[getter]
+    fn num_labels(&self) -> Option<usize> {
+        on_tier!(self.0, model => model.model().num_labels())
+    }
+
+    /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
+    #[getter]
+    fn adapters(&self) -> Option<AdapterSpec> {
+        on_tier!(self.0, model => AdapterSpec::of(model.model()))
+    }
+
+    /// Stage this sequence classifier's weights from `Storage` or download them from `Hbm` into
+    /// host memory.
+    ///
+    /// Raises:
+    ///     TypeError: This sequence classifier is already in `Host`.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Classifier[Host]"))]
+    fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
+        self.0.to_host(py).map(Self)
+    }
+
+    /// Load this sequence classifier's weights from `Storage` or `Host` into HBM of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This sequence classifier is already in HBM.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Classifier[Hbm]"))]
+    fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_hbm(py, device).map(Self)
+    }
+
+    /// Build a new sequence classifier in the same tier replacing leaves present in `delta` and
+    /// sharing untouched leaves zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This sequence classifier is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Classifier[_M]"))]
+    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+        self.0.replace(py, delta).map(Self)
+    }
+
+    /// Overwrite this sequence classifier's weights in place from `delta`.
+    ///
+    /// Raises:
+    ///     TypeError: This sequence classifier is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+        self.0.overwrite(py, delta)
+    }
+
+    /// Run `batch` on `cache`, returning `[rows, columns]` FP32 scores with the label columns
+    /// first once the device accepted the call; reading them waits for it.
+    ///
+    /// Raises:
+    ///     TypeError: This sequence classifier is not in `Hbm`; call `to_hbm(device)` first.
+    ///     ValueError: The batch breaks a rule of the call, exceeds `AdapterSpec.SLOTS` distinct
+    ///         adapters, or a cache, tensor or adapter lies on another device.
+    ///     NotImplementedError: The batch asks for what the model does not serve.
+    ///     RuntimeError: The device refuses the call.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn forward(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
+        let (inner, context) = self.0.hbm()?;
+        decoder::forward_classifier(py, inner, context, cache, batch)
+    }
+
+    /// Alias for `forward(cache, batch)`.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn __call__(&self, py: Python<'_>, cache: &Cache, batch: &Batch) -> Result<Tensor, Error> {
+        self.forward(py, cache, batch)
+    }
+}
+
+/// Three-tier vision encoder root (`Vision[Storage]`, `Vision[Host]`, or `Vision[Hbm]`): validates
+/// config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds
+/// images in `Hbm`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "engine")]
+pub(super) struct Vision(ModelTier<VisionModel>);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Vision {
+    /// Select and validate a vision encoder from `checkpoint`'s config and options in `Storage`,
     /// reading no weights and opening no device.
     ///
     /// Raises:
     ///     ValueError: The config names no listed architecture, no listed encoder serves the
     ///         checkpoint, or an option value is invalid.
-    ///     NotImplementedError: The registry refuses the architecture or a requested option.
-    #[new]
+    ///     NotImplementedError: The registry refuses the architecture, the encoder has no vision
+    ///         path, or a requested option is unsupported.
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Vision[Storage]"))]
     #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
-    fn new(
+    fn open(
         checkpoint: &Checkpoint,
         chips: Option<usize>,
         architecture: Option<String>,
     ) -> Result<Self, Error> {
-        let mut opts = engine::encoder::Options::new();
-        if let Some(chips) = chips {
-            opts = opts.chips(chips)?;
-        }
-        if let Some(name) = architecture {
-            opts = opts.architecture(&name)?;
-        }
-        let inner = engine::Encoder::new(&checkpoint.0, opts)?;
-        Ok(Self { inner })
+        let opts = encoder_options(chips, architecture)?;
+        let inner = engine::Vision::<engine::Storage>::open(&checkpoint.0, opts)?;
+        Ok(Self(ModelTier::Storage(inner)))
     }
 
-    /// The number of BF16 values in each image or video patch row, if this model embeds vision.
+    /// The number of BF16 values in each image or video patch row.
     #[getter]
-    fn vision_input_width(&self) -> Option<usize> {
-        self.inner.vision_input_width()
-    }
-
-    /// The number of BF16 values in each audio frame, if this model embeds audio.
-    #[getter]
-    fn audio_input_width(&self) -> Option<usize> {
-        self.inner.audio_input_width()
+    fn input_width(&self) -> usize {
+        on_tier!(self.0, inner => inner.config().input)
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
     fn output_width(&self) -> usize {
-        self.inner.output_width()
+        on_tier!(self.0, inner => inner.config().output)
     }
 
-    /// Load this encoder's weights strictly from `checkpoint` into HBM of `device`.
+    /// The chips the vision encoder runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        on_tier!(self.0, inner => inner.config().chips)
+    }
+
+    /// Stage this vision encoder's weights from `Storage` or download them from `Hbm` into host
+    /// memory.
     ///
     /// Raises:
+    ///     TypeError: This vision encoder is already in `Host`.
     ///     ValueError: A tensor is missing, unexpected or malformed.
     ///     RuntimeError: The device fails.
-    fn load(
-        &self,
-        py: Python<'_>,
-        checkpoint: &Checkpoint,
-        device: &Device,
-    ) -> Result<Weights, Error> {
-        let inner = py.detach(|| {
-            let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            self.inner.load(&mut context.device, &checkpoint.0)
-        })?;
-        Ok(Weights {
-            inner,
-            context: device.shared.clone(),
-        })
+    #[gen_stub(override_return_type(type_repr = "Vision[Host]"))]
+    fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
+        self.0.to_host(py).map(Self)
+    }
+
+    /// Load this vision encoder's weights from `Storage` or `Host` into HBM of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This vision encoder is already in HBM.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Vision[Hbm]"))]
+    fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_hbm(py, device).map(Self)
+    }
+
+    /// Build a new vision encoder in the same tier replacing leaves present in `delta` and sharing
+    /// untouched leaves zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Vision[_M]"))]
+    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+        self.0.replace(py, delta).map(Self)
+    }
+
+    /// Overwrite this vision encoder's weights in place from `delta`.
+    ///
+    /// Raises:
+    ///     TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+        self.0.overwrite(py, delta)
     }
 
     /// The rows of each of `images`, `[patches, width]` BF16 in order, returned once the device
     /// accepted the call; reading them waits for it.
     ///
     /// Raises:
+    ///     TypeError: This vision encoder is not in `Hbm`; call `to_hbm(device)` first.
     ///     ValueError: A patch is not of the model's features, a position is outside those the
-    ///         model places, `weights` were loaded for another model, or a tensor lies on another
-    ///         device.
-    ///     NotImplementedError: This model does not embed vision.
+    ///         model places, or a tensor lies on another device.
     ///     RuntimeError: The device refuses the call.
-    fn vision(
+    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[Hbm]]", imports = ("builtins",)))]
+    fn forward(
         &self,
         py: Python<'_>,
-        weights: &Weights,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
         images: Vec<PyRef<'_, Image>>,
-    ) -> Result<Vec<HbmTensor>, Error> {
-        let images = (images.iter())
-            .map(|image| image.on(&weights.context))
+    ) -> Result<Vec<Tensor>, Error> {
+        let (inner, context) = self.0.hbm()?;
+        let images = images
+            .iter()
+            .map(|image| image.on(context))
             .collect::<Result<Vec<_>, Error>>()?;
-        let rows = py.detach(|| {
-            let mut shared = weights
-                .context
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Context { device, runtime } = &mut *shared;
-            runtime.block_on(self.inner.vision(device, &weights.inner, &images))
-        })?;
-        Ok(Self::tensors(rows, &weights.context))
+        forward_encoder(py, inner, context, images)
+    }
+
+    /// Alias for `forward(images)`.
+    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[Hbm]]", imports = ("builtins",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Image]", imports = ("collections.abc",)))]
+        images: Vec<PyRef<'_, Image>>,
+    ) -> Result<Vec<Tensor>, Error> {
+        self.forward(py, images)
+    }
+}
+
+/// Three-tier audio encoder root (`Audio[Storage]`, `Audio[Host]`, or `Audio[Hbm]`): validates
+/// config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds
+/// audio clips in `Hbm`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "engine")]
+pub(super) struct Audio(ModelTier<AudioModel>);
+
+#[gen_stub_pymethods]
+#[pymethods]
+impl Audio {
+    /// Select and validate an audio encoder from `checkpoint`'s config and options in `Storage`,
+    /// reading no weights and opening no device.
+    ///
+    /// Raises:
+    ///     ValueError: The config names no listed architecture, no listed encoder serves the
+    ///         checkpoint, or an option value is invalid.
+    ///     NotImplementedError: The registry refuses the architecture, the encoder has no audio
+    ///         path, or a requested option is unsupported.
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Audio[Storage]"))]
+    #[pyo3(signature = (checkpoint, *, chips=None, architecture=None))]
+    fn open(
+        checkpoint: &Checkpoint,
+        chips: Option<usize>,
+        architecture: Option<String>,
+    ) -> Result<Self, Error> {
+        let opts = encoder_options(chips, architecture)?;
+        let inner = engine::Audio::<engine::Storage>::open(&checkpoint.0, opts)?;
+        Ok(Self(ModelTier::Storage(inner)))
+    }
+
+    /// The number of BF16 values in each audio frame.
+    #[getter]
+    fn input_width(&self) -> usize {
+        on_tier!(self.0, inner => inner.config().input)
+    }
+
+    /// The number of BF16 values in each output row.
+    #[getter]
+    fn output_width(&self) -> usize {
+        on_tier!(self.0, inner => inner.config().output)
+    }
+
+    /// The chips the audio encoder runs on.
+    #[getter]
+    fn chips(&self) -> usize {
+        on_tier!(self.0, inner => inner.config().chips)
+    }
+
+    /// Stage this audio encoder's weights from `Storage` or download them from `Hbm` into host
+    /// memory.
+    ///
+    /// Raises:
+    ///     TypeError: This audio encoder is already in `Host`.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Audio[Host]"))]
+    fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
+        self.0.to_host(py).map(Self)
+    }
+
+    /// Load this audio encoder's weights from `Storage` or `Host` into HBM of `device`.
+    ///
+    /// Raises:
+    ///     TypeError: This audio encoder is already in HBM.
+    ///     ValueError: A tensor is missing, unexpected or malformed.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Audio[Hbm]"))]
+    fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
+        self.0.to_hbm(py, device).map(Self)
+    }
+
+    /// Build a new audio encoder in the same tier replacing leaves present in `delta` and sharing
+    /// untouched leaves zero-copy.
+    ///
+    /// Raises:
+    ///     TypeError: This audio encoder is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed or incomplete.
+    ///     RuntimeError: The device fails.
+    #[gen_stub(override_return_type(type_repr = "Audio[_M]"))]
+    fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
+        self.0.replace(py, delta).map(Self)
+    }
+
+    /// Overwrite this audio encoder's weights in place from `delta`.
+    ///
+    /// Raises:
+    ///     TypeError: This audio encoder is in `Storage`; load to `Host` or `Hbm` first.
+    ///     ValueError: A delta tensor is malformed, incomplete, or shared with another handle.
+    ///     RuntimeError: The device fails.
+    fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
+        self.0.overwrite(py, delta)
     }
 
     /// The rows of each of `clips`, `[frames, width]` BF16 in order, returned once the device
     /// accepted the call; reading them waits for it.
     ///
     /// Raises:
-    ///     ValueError: A frame is not of the model's samples, `weights` were loaded for another
-    ///         model, or a tensor lies on another device.
-    ///     NotImplementedError: This model does not embed audio.
+    ///     TypeError: This audio encoder is not in `Hbm`; call `to_hbm(device)` first.
+    ///     ValueError: A frame is not of the model's samples, or a tensor lies on another device.
     ///     RuntimeError: The device refuses the call.
-    fn audio(
+    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[Hbm]]", imports = ("builtins",)))]
+    fn forward(
         &self,
         py: Python<'_>,
-        weights: &Weights,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Audio]", imports = ("collections.abc",)))]
-        clips: Vec<PyRef<'_, Audio>>,
-    ) -> Result<Vec<HbmTensor>, Error> {
-        let clips = (clips.iter())
-            .map(|clip| clip.on(&weights.context))
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Clip]", imports = ("collections.abc",)))]
+        clips: Vec<PyRef<'_, Clip>>,
+    ) -> Result<Vec<Tensor>, Error> {
+        let (inner, context) = self.0.hbm()?;
+        let clips = clips
+            .iter()
+            .map(|clip| clip.on(context))
             .collect::<Result<Vec<_>, Error>>()?;
-        let rows = py.detach(|| {
-            let mut shared = weights
-                .context
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Context { device, runtime } = &mut *shared;
-            runtime.block_on(self.inner.audio(device, &weights.inner, &clips))
-        })?;
-        Ok(Self::tensors(rows, &weights.context))
+        forward_encoder(py, inner, context, clips)
+    }
+
+    /// Alias for `forward(clips)`.
+    #[gen_stub(override_return_type(type_repr = "builtins.list[Tensor[Hbm]]", imports = ("builtins",)))]
+    fn __call__(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[encoder.Clip]", imports = ("collections.abc",)))]
+        clips: Vec<PyRef<'_, Clip>>,
+    ) -> Result<Vec<Tensor>, Error> {
+        self.forward(py, clips)
     }
 }
 
-impl Encoder {
-    /// Each of a call's `rows` as a tensor on the device of `context`.
-    fn tensors(rows: Vec<engine::decoder::HbmTensor>, context: &Shared) -> Vec<HbmTensor> {
-        (rows.into_iter())
-            .map(|rows| HbmTensor {
-                buffer: rows.buffer,
-                shape: rows.shape,
-                dtype: rows.dtype,
-                context: context.clone(),
-            })
-            .collect()
+fn decoder_options(
+    chips: Option<usize>,
+    kv_cache: Option<Element>,
+    architecture: Option<String>,
+    layers: Option<&Bound<'_, PyRange>>,
+    batch_invariant: bool,
+    quantization: Option<String>,
+    adapters: bool,
+) -> Result<engine::decoder::Options, Error> {
+    let mut opts = engine::decoder::Options::new();
+    if let Some(chips) = chips {
+        opts = opts.chips(chips)?;
     }
+    if let Some(dtype) = kv_cache {
+        opts = opts.kv_cache(dtype.0);
+    }
+    if let Some(name) = architecture {
+        opts = opts.architecture(&name)?;
+    }
+    if let Some(range) = layers {
+        opts = opts.layers(layer_range(range)?);
+    }
+    if batch_invariant {
+        opts = opts.batch_invariant();
+    }
+    if let Some(name) = quantization {
+        opts = opts.quantization(name.parse()?);
+    }
+    if adapters {
+        opts = opts.adapters();
+    }
+    Ok(opts)
+}
+
+fn encoder_options(
+    chips: Option<usize>,
+    architecture: Option<String>,
+) -> Result<engine::encoder::Options, Error> {
+    let mut opts = engine::encoder::Options::new();
+    if let Some(chips) = chips {
+        opts = opts.chips(chips)?;
+    }
+    if let Some(name) = architecture {
+        opts = opts.architecture(&name)?;
+    }
+    Ok(opts)
+}
+
+fn forward_encoder<M, I>(
+    py: Python<'_>,
+    inner: &RwLock<M>,
+    context: &Shared,
+    inputs: Vec<I>,
+) -> Result<Vec<Tensor>, Error>
+where
+    M: Send
+        + Sync
+        + for<'a> AsyncModule<&'a [I], (), (), Output = Vec<engine::Tensor<engine::Hbm>>>,
+    I: Send + Sync,
+{
+    let rows = py.detach(|| {
+        let model = inner.read().unwrap_or_else(PoisonError::into_inner);
+        let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
+        let Context { device, runtime } = &mut *shared;
+        runtime.block_on(model.forward(device, (), (), inputs.as_slice()))
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|row| Tensor::from_engine(row, context))
+        .collect())
 }
 
 fn layer_range(layers: &Bound<'_, PyRange>) -> PyResult<Range<usize>> {
@@ -440,25 +1251,44 @@ fn layer_range(layers: &Bound<'_, PyRange>) -> PyResult<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyo3::types::PyDict;
 
     /// A config that Python's `json` writes with a `NaN` is refused with `ValueError` and where it
-    /// stops parsing, and loaded layers are a range of consecutive ones: another step or a negative
-    /// bound is refused with `ValueError`.
+    /// stops parsing, loaded layers are a range of consecutive ones, `Checkpoint` exposes `keys`,
+    /// `__getitem__`, and `from_tensors`, and `Storage`-tier models refuse `replace`, `overwrite`,
+    /// and `forward` with `TypeError`.
     #[test]
     fn refuses_configs_and_layers_it_cannot_read() {
         Python::initialize();
         Python::attach(|py| {
             let scope = PyDict::new(py);
             let classes = [
+                ("Storage", py.get_type::<Storage>()),
+                ("Host", py.get_type::<Host>()),
+                ("Hbm", py.get_type::<Hbm>()),
                 ("Checkpoint", py.get_type::<Checkpoint>()),
                 ("Decoder", py.get_type::<Decoder>()),
+                ("CausalLM", py.get_type::<CausalLM>()),
+                ("Classifier", py.get_type::<Classifier>()),
+                ("Diffusion", py.get_type::<Diffusion>()),
+                ("Vision", py.get_type::<Vision>()),
+                ("Audio", py.get_type::<Audio>()),
             ];
             for (name, class) in classes {
                 scope.set_item(name, class).unwrap();
             }
             let code = c"
-checkpoint = Checkpoint('.', {
+assert Decoder[Storage].__origin__ is Decoder
+assert Decoder[Host].__origin__ is Decoder
+assert CausalLM[Host].__origin__ is CausalLM
+assert CausalLM[Hbm].__origin__ is CausalLM
+assert Classifier[Storage].__origin__ is Classifier
+assert Classifier[Host].__origin__ is Classifier
+assert Diffusion[Storage].__origin__ is Diffusion
+assert Diffusion[Host].__origin__ is Diffusion
+assert Diffusion[Hbm].__origin__ is Diffusion
+assert Vision[Host].__origin__ is Vision
+assert Audio[Storage].__origin__ is Audio
+qwen3 = {
     'architectures': ['Qwen3ForCausalLM'],
     'hidden_size': 1024,
     'intermediate_size': 3072,
@@ -474,12 +1304,21 @@ checkpoint = Checkpoint('.', {
     'tie_word_embeddings': True,
     'use_sliding_window': False,
     'attention_bias': False,
-})
+}
+checkpoint = Checkpoint('.', qwen3)
+scorer = Checkpoint('.', {**qwen3, 'architectures': ['Qwen3ForSequenceClassification']})
+assert isinstance(checkpoint.keys(), list)
+try:
+    checkpoint['__missing__']
+except KeyError:
+    pass
+else:
+    raise AssertionError('missing tensor must raise KeyError')
 cases = (
     (lambda: Checkpoint('.', {'a': float('nan')}), 'config: expected value at line 1 column 7'),
-    (lambda: Decoder(checkpoint, layers=range(0, 4, 2)), 'layers are a range of consecutive layers'),
-    (lambda: Decoder(checkpoint, layers=range(-1, 2)), 'layers are a range of consecutive layers'),
-    (lambda: Decoder(checkpoint, layers=range(0, -1)), 'layers are a range of consecutive layers'),
+    (lambda: Decoder.open(checkpoint, layers=range(0, 4, 2)), 'layers are a range of consecutive layers'),
+    (lambda: Decoder.open(checkpoint, layers=range(-1, 2)), 'layers are a range of consecutive layers'),
+    (lambda: Decoder.open(checkpoint, layers=range(0, -1)), 'layers are a range of consecutive layers'),
 )
 for refused, reason in cases:
     try:
@@ -488,13 +1327,134 @@ for refused, reason in cases:
         assert str(error) == reason, error
     else:
         raise AssertionError(reason)
-Decoder(checkpoint)
+model = Decoder.open(checkpoint)
+assert model.architecture == 'Qwen3ForCausalLM'
+causal = CausalLM.open(checkpoint)
+assert causal.architecture == 'Qwen3ForCausalLM'
+classifier = Classifier.open(scorer)
+assert classifier.architecture == 'Qwen3ForSequenceClassification'
 try:
-    Decoder(checkpoint, layers=range(2, 4))
+    Classifier.open(checkpoint)
+except NotImplementedError:
+    pass
+else:
+    raise AssertionError('causal checkpoint must be refused by Classifier.open')
+try:
+    Decoder.open(checkpoint, layers=range(2, 4))
 except NotImplementedError as error:
     assert str(error) == 'layers: unsupported, every implementation loads whole', error
 else:
     raise AssertionError('partial layer loading must be refused as unsupported')
+for call, expected in (
+    (lambda: model.replace(checkpoint), 'decoder is in Storage; load to Host or HBM first'),
+    (lambda: model.overwrite(checkpoint), 'decoder is in Storage; load to Host or HBM first'),
+    (lambda: causal.replace(checkpoint), 'causal language model is in Storage; load to Host or HBM first'),
+    (lambda: causal.overwrite(checkpoint), 'causal language model is in Storage; load to Host or HBM first'),
+    (lambda: classifier.replace(scorer), 'sequence classifier is in Storage; load to Host or HBM first'),
+    (lambda: classifier.overwrite(scorer), 'sequence classifier is in Storage; load to Host or HBM first'),
+):
+    try:
+        call()
+    except TypeError as error:
+        assert str(error) == expected, error
+    else:
+        raise AssertionError(expected)
+media = Checkpoint('.', {
+    'model_type': 'gemma4_unified',
+    'text_config': {'hidden_size': 3840},
+    'vision_config': {
+        'mm_embed_dim': 3840,
+        'mm_posemb_size': 1120,
+        'patch_size': 16,
+        'pooling_kernel_size': 3,
+        'rms_norm_eps': 1e-6,
+    },
+    'audio_config': {'audio_embed_dim': 640, 'rms_norm_eps': 1e-6},
+    'architectures': ['Gemma4UnifiedForConditionalGeneration'],
+})
+vision = Vision.open(media)
+assert (vision.input_width, vision.output_width, vision.chips) == (6912, 3840, 1)
+audio = Audio.open(media)
+assert (audio.input_width, audio.output_width, audio.chips) == (640, 3840, 1)
+for call in (
+    lambda: model(None, None),
+    lambda: causal(None, None),
+    lambda: classifier(None, None),
+    lambda: vision([]),
+    lambda: vision.replace(media),
+    lambda: vision.overwrite(media),
+    lambda: audio([]),
+    lambda: audio.replace(media),
+    lambda: audio.overwrite(media),
+):
+    try:
+        call()
+    except TypeError:
+        pass
+    else:
+        raise AssertionError('Storage-tier model call must raise TypeError')
+";
+            py.run(code, Some(&scope), None).unwrap();
+        });
+    }
+
+    /// `Checkpoint.from_tensors` builds an in-memory checkpoint from `dict[str, Tensor[Storage]]`
+    /// (including `Tensor.from_bytes`) and refuses invalid inputs with `TypeError` or
+    /// `ValueError`.
+    #[test]
+    fn builds_checkpoint_from_storage_tensors() {
+        Python::initialize();
+        Python::attach(|py| {
+            let scope = PyDict::new(py);
+            scope
+                .set_item("Checkpoint", py.get_type::<Checkpoint>())
+                .unwrap();
+            scope.set_item("Tensor", py.get_type::<Tensor>()).unwrap();
+            let code = c"
+import json
+import pathlib
+import struct
+import tempfile
+
+empty = Checkpoint.from_tensors({})
+assert empty.keys() == []
+raw = struct.pack('<2f', 3.5, -1.25)
+created = Tensor.from_bytes('float32', [2], raw)
+assert created.shape == [2] and created.dtype == 'float32'
+assert created.to_host().numpy().tobytes() == raw
+from_mem = Checkpoint.from_tensors({'w': created})
+assert from_mem.keys() == ['w']
+assert from_mem['w'].to_host().numpy().tobytes() == raw
+for bad_args in (('float32', [3], raw), ('nope', [2], raw)):
+    try:
+        Tensor.from_bytes(*bad_args)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f'{bad_args!r} must raise ValueError')
+try:
+    Tensor.from_bytes('float32', [2], 123)
+except TypeError:
+    pass
+else:
+    raise AssertionError('non-buffer data must raise TypeError')
+with tempfile.TemporaryDirectory() as tmp:
+    header = json.dumps({'w': {'dtype': 'F32', 'shape': [2], 'data_offsets': [0, 8]}}).encode()
+    (pathlib.Path(tmp) / 'model.safetensors').write_bytes(
+        struct.pack('<Q', len(header)) + header + struct.pack('<2f', 1.0, 2.0)
+    )
+    (pathlib.Path(tmp) / 'config.json').write_text('{}')
+    source = Checkpoint(tmp)
+    rebuilt = Checkpoint.from_tensors({'a': source['w']})
+    assert rebuilt.keys() == ['a']
+    assert rebuilt['a'].shape == [2] and rebuilt['a'].dtype == 'float32'
+    for bad in ({'a': 1}, {'a': Tensor([1.0, 2.0])}, {1: source['w']}):
+        try:
+            Checkpoint.from_tensors(bad)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError(f'{bad!r} must raise TypeError')
 ";
             py.run(code, Some(&scope), None).unwrap();
         });

@@ -7,8 +7,13 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{self, Cache, Instance, Keep, Model, Request, Rows};
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Tiling};
+use furiosa_opt_engine::decoder::{
+    self, Adapter, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Rows,
+    Sequence, cache,
+};
+use furiosa_opt_engine::{
+    AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling,
+};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::qwen3;
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -20,9 +25,6 @@ use serde_json::{Value, json};
 /// The hub revisions of Qwen/Qwen3-0.6B and of the block-scaled E4M3 Qwen3-8B these tests read.
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
 const BLOCK_SCALED: &str = "6124ba90c39c8e2299ddd57f4b4f0df5845480c8";
-
-/// Qwen3-0.6B's adapter tree.
-type Adapter = launch::Adapter<qwen3::Size<"0.6B">, Hbm>;
 
 /// Qwen3-0.6B's base model, which returns the kept rows' hidden values.
 type Base = launch::Base<qwen3::Size<"0.6B">, form::Affine>;
@@ -209,24 +211,32 @@ fn base(checkpoint: &Checkpoint, device: &mut Device) -> Instance<Base> {
     Instance::new(causal.model, Tiling::Adaptive)
 }
 
-/// Prompt `index` as a request of every row's hidden values, on blocks of its own.
-async fn request(device: &mut Device, index: usize, adapter: Option<usize>) -> Request {
-    let bytes: Vec<u8> = (PROMPTS[index].iter())
-        .flat_map(|token| token.to_le_bytes())
-        .collect();
-    let ids = HostBufferSlice::from(&bytes[..])
+/// Prompts in `entries` as one batch of every row's hidden values, each on a block of its own.
+async fn batch(device: &mut Device, entries: &[(usize, Option<&Adapter>)]) -> Batch {
+    let mut ids = Vec::new();
+    let mut sequences = Vec::with_capacity(entries.len());
+    for &(index, adapter) in entries {
+        ids.extend_from_slice(PROMPTS[index]);
+        sequences.push(Sequence {
+            len: PROMPTS[index].len(),
+            history: History {
+                tokens: 0,
+                groups: vec![cache::Slot::Paged(vec![index as u32])],
+            },
+            mask: Mask::Causal,
+            keep: Keep::All,
+            adapter: adapter.cloned(),
+        });
+    }
+    let bytes: Vec<u8> = ids.iter().flat_map(|token| token.to_le_bytes()).collect();
+    let buffer = HostBufferSlice::from(&bytes[..])
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Request {
-        rows: vec![vec![index as u32]],
-        cached: 0,
-        tokens: Rows::new(&ids, 0..PROMPTS[index].len()).unwrap(),
-        keep: Keep::All,
-        adapter,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
+    Batch {
+        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![ids.len()], Dtype::I32)),
+        position: Position::Sequential,
+        sequences,
     }
 }
 
@@ -270,7 +280,7 @@ fn adapted_rows_match_merged_weights() {
     let adapters: Vec<Adapter> = (pefts.iter().zip(&directories))
         .map(|(peft, directory)| {
             let saved = peft.save(directory.path());
-            Base::adapter(&saved, &mut device).unwrap()
+            Adapter::new(Base::adapter(&saved, &mut device).unwrap())
         })
         .collect();
     let model = base(&checkpoint, &mut device);
@@ -279,13 +289,13 @@ fn adapted_rows_match_merged_weights() {
         .collect();
     runtime().block_on(async {
         let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, 4).unwrap();
-        let mut requests = Vec::new();
-        for (index, adapter) in [None, Some(0), Some(1)].into_iter().enumerate() {
-            requests.push(request(&mut device, index, adapter).await);
-        }
-        let slots = [Some(&adapters[0]), Some(&adapters[1])];
+        let call = batch(
+            &mut device,
+            &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
+        )
+        .await;
         let rows = model
-            .forward(&mut device, (), (&cache, &slots[..]), &requests[..])
+            .forward(&mut device, (), &cache, &call)
             .await
             .unwrap();
         let mixed = hidden(&mut device, rows).await;
@@ -295,12 +305,8 @@ fn adapted_rows_match_merged_weights() {
                            index,
                            adapter: Option<&Adapter>| {
             let cache = Cache::new(device, &Base::limits(Tiling::Adaptive).cache, 4).unwrap();
-            let request = request(device, index, adapter.map(|_| 0)).await;
-            let slots = [adapter];
-            let rows = model
-                .forward(device, (), (&cache, &slots[..adapter.iter().len()]), &[request][..])
-                .await
-                .unwrap();
+            let call = batch(device, &[(index, adapter)]).await;
+            let rows = model.forward(device, (), &cache, &call).await.unwrap();
             hidden(device, rows).await
         };
         // The rows of prompt `index` among the mixed call's, which returns them in request order.
@@ -334,13 +340,13 @@ fn loads_for_adapters_only_lines_that_take_them() {
     let config = |model: &str, revision: &str| {
         Checkpoint::new(snapshot(model, revision, &["config.json"]), None).unwrap()
     };
-    let small = Decoder::new(
+    let small = Decoder::<Storage>::open(
         &config("Qwen/Qwen3-0.6B", REVISION),
         decoder::Options::new().adapters(),
     )
     .unwrap();
     assert_eq!(small.size(), "0.6B");
-    match Decoder::new(
+    match Decoder::<Storage>::open(
         &config("furiosa-ai/Qwen3-8B-FP8", BLOCK_SCALED),
         decoder::Options::new().adapters(),
     ) {

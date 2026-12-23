@@ -6,7 +6,7 @@ use super::{
     kernel, rows, stage,
 };
 use crate::Function;
-use crate::residency::block_on;
+use crate::residency::{Completion, block_on};
 use furiosa_opt_models::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_std::prelude::*;
@@ -65,7 +65,7 @@ impl<
             .with_first_block(|launches, first| {
                 let work = flight.held_mut();
                 let time: stage::EmbeddedTime = alias(work.time.buffer(), ..)?;
-                let accepted = launches.forward_into_tracked(
+                let accepted = launches.submit_into(
                     kernel::Modulation {
                         model: &first.0.modulation.0,
                     },
@@ -80,7 +80,7 @@ impl<
                 let work = flight.held_mut();
                 let embedded: Hidden<R> = alias(&work.embedded, ..)?;
                 let mut probe: Hidden<R> = alias(&work.probe, ..)?;
-                let accepted = launches.forward_into_tracked(
+                let accepted = launches.submit_into(
                     kernel::Norm {
                         model: &first.0.norm.0,
                     },
@@ -102,14 +102,20 @@ impl<
                 let work = flight.held_mut();
                 let probe: Hidden<R> = alias(&work.probe, ..)?;
                 let previous: Hidden<R> = alias(&work.cache.probe, ..)?;
-                let accepted =
-                    Arc::new(Function::new(kernel::L1, kernel::l1).forward_into_tracked(
-                        device,
-                        &work.state.request.inputs,
-                        &mut (),
-                        (&probe, &previous),
-                        &mut work.totals,
-                    )?);
+                let accepted = Arc::new(
+                    Function::new(kernel::L1, kernel::l1)
+                        .prepare(
+                            device,
+                            &work.state.request.inputs,
+                            &mut (),
+                            (&probe, &previous),
+                        )
+                        .output(&mut work.totals)
+                        .submit()
+                        .accepted()
+                        .map(Completion::new)
+                        .map_err(io::Error::other)?,
+                );
                 flight.submitted(Arc::clone(&accepted));
                 Ok(accepted)
             })?;
@@ -171,13 +177,18 @@ impl<
                 let embedded: Hidden<R> = alias(&work.embedded, ..)?;
                 let mut residual: Hidden<R> = alias(&work.cache.residual, ..)?;
                 let accepted = Arc::new(
-                    Function::new(rows::Subtract, crate::forward_four).forward_into_tracked(
-                        device,
-                        &work.state.request.inputs,
-                        &mut (),
-                        (&result, &embedded),
-                        &mut residual,
-                    )?,
+                    Function::new(rows::Subtract, crate::entry::four)
+                        .prepare(
+                            device,
+                            &work.state.request.inputs,
+                            &mut (),
+                            (&result, &embedded),
+                        )
+                        .output(&mut residual)
+                        .submit()
+                        .accepted()
+                        .map(Completion::new)
+                        .map_err(io::Error::other)?,
                 );
                 flight.submitted(accepted);
                 Ok(())
@@ -191,13 +202,18 @@ impl<
                 let residual: Hidden<R> = alias(&work.cache.residual, ..)?;
                 let mut output: Hidden<R> = alias(&work.hidden[0], ..)?;
                 let accepted = Arc::new(
-                    Function::new(rows::Add, crate::forward_four).forward_into_tracked(
-                        device,
-                        &work.state.request.inputs,
-                        &mut (),
-                        (&embedded, &residual),
-                        &mut output,
-                    )?,
+                    Function::new(rows::Add, crate::entry::four)
+                        .prepare(
+                            device,
+                            &work.state.request.inputs,
+                            &mut (),
+                            (&embedded, &residual),
+                        )
+                        .output(&mut output)
+                        .submit()
+                        .accepted()
+                        .map(Completion::new)
+                        .map_err(io::Error::other)?,
                 );
                 flight.submitted(accepted);
                 Ok(())
@@ -210,13 +226,13 @@ impl<
             let probe: Hidden<R> = alias(&work.probe, ..)?;
             let mut retained: Hidden<R> = alias(&work.cache.probe, ..)?;
             let accepted = Arc::new(
-                Function::new(rows::Copy, crate::forward_four).forward_into_tracked(
-                    device,
-                    &work.state.request.inputs,
-                    &mut retained,
-                    &probe,
-                    &mut (),
-                )?,
+                Function::new(rows::Copy, crate::entry::four)
+                    .prepare(device, &work.state.request.inputs, &mut retained, &probe)
+                    .output(&mut ())
+                    .submit()
+                    .accepted()
+                    .map(Completion::new)
+                    .map_err(io::Error::other)?,
             );
             flight.submitted(accepted);
             Ok(())

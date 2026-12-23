@@ -188,13 +188,13 @@ where
                     reason: "grouped checkpoint load cannot split Out or In across chips".into(),
                 });
             }
-            cx.rule(
-                |cx| {
-                    cx.compare(from)?;
-                    from.host::<bf16, m![Out, In], Layout<In, Out>>(cx)
-                },
-                |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.weight, host)).map(drop),
-            )
+            if let Some(host) = cx.optional(|cx| {
+                cx.compare(from)?;
+                from.host::<bf16, m![Out, In], Layout<In, Out>>(cx)
+            })? {
+                <&mut T as Load<_>>::load(cx, (&mut into.weight, host))?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

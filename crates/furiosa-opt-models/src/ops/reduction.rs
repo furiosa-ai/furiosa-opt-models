@@ -123,6 +123,20 @@ impl<'t, 's, V: AxisName, Chips: M, Indices>
     }
 }
 
+impl<'a, 's, V: AxisName, Chips: M, Indices: Load<&'a Indices>>
+    Load<(&'a Argmax<V, Chips, Indices>, &'s Checkpoint)> for Argmax<V, Chips, Indices>
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Argmax<V, Chips, Indices>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            cx.field("indices", "indices", |cx| Indices::load(cx, &old.indices))
+                .map(Self::new)
+        })
+    }
+}
+
 impl<V: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip> {
     type Output = HbmTensor<i32, Chip, m![1 # 4]>;
 

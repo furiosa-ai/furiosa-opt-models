@@ -22,8 +22,7 @@ use crate::models::config::{
     self,
     scaling::{Spectra, Spectrum},
 };
-use crate::models::decoder::{Form, form};
-use crate::models::{Class, Family, Implements};
+use crate::models::decoder::form;
 use crate::modules::attention::key_value;
 use crate::modules::language::{self, Greedy};
 use crate::modules::{
@@ -78,8 +77,8 @@ pub trait Geometry {
     /// The hub spelling of the size, as `"0.6B"`.
     const SIZE: &'static str;
 
-    /// The family whose classes the size is of, as `"qwen3"`.
-    const FAMILY: &'static str;
+    /// The model type whose classes the size is of, as `"qwen3"`.
+    const MODEL_TYPE: &'static str;
 
     /// `num_hidden_layers`.
     const LAYERS: usize;
@@ -125,10 +124,6 @@ pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine
     pub model: Model,
     pub score: Score,
 }
-
-/// The scope a decoder's base model is read at in a checkpoint of a class with a head: Hugging
-/// Face's `base_model_prefix`.
-const PREFIX: &str = "model";
 
 /// The HF layer type whose rotary spectrum and attention window a paging load binds.
 pub trait LayerType {
@@ -209,6 +204,18 @@ impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
     }
 }
 
+impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
+    for SplitHalf<Head, rotary::group::HostTable<Position, rotary::Row<Head>>>
+{
+    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
+            let frequencies = spectrum.bind::<Head, Head>().map_err(refusal)?;
+            Load::load(cx, &frequencies)
+        })
+    }
+}
+
 impl<G: Geometry, Model, Projection, Select, P>
     ForCausalLM<G, Model, Greedy<G::Hidden, G::Vocabulary, Projection, Select>, P>
 {
@@ -216,64 +223,6 @@ impl<G: Geometry, Model, Projection, Select, P>
     /// scores of every vocabulary row.
     pub fn scores(&self) -> &Projection {
         &self.lm_head.head
-    }
-}
-
-/// A causal model reads a checkpoint at its root, if its form admits it.
-impl<G: Geometry + Family, Model, Head, P: Form> Implements for ForCausalLM<G, Model, Head, P> {
-    const SIZE: &'static str = G::SIZE;
-    const CLASS: Class = Class {
-        family: G::FAMILY,
-        name: "ForCausalLM",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        check::<G>(source.config())?;
-        P::REQUIREMENT.admits(source).map(|()| "")
-    }
-}
-
-/// A base model reads its own layout at a checkpoint's root, and a causal or classifier
-/// checkpoint's under `model`, not both, if its form admits the checkpoint.
-impl<G: Geometry + Family, Body, Rotary, P: Form> Implements for Model<G, Body, Rotary, P> {
-    const SIZE: &'static str = G::SIZE;
-    const CLASS: Class = Class {
-        family: G::FAMILY,
-        name: "Model",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        check::<G>(source.config())?;
-        P::REQUIREMENT.admits(source)?;
-        let names = source.names();
-        let holds = |name: &str| names.iter().any(|stored| stored == name);
-        match (
-            holds("embed_tokens.weight"),
-            holds("model.embed_tokens.weight"),
-        ) {
-            (true, true) => Err(LoadError::InvalidData {
-                name: "embed_tokens.weight".into(),
-                reason: format!("the checkpoint holds a base model at its root and under {PREFIX}"),
-            }),
-            (false, true) => Ok(PREFIX),
-            _ => Ok(""),
-        }
-    }
-}
-
-/// A sequence classifier reads a checkpoint at its root, if its form admits it.
-impl<G: Geometry + Family, Model, Score, P: Form> Implements
-    for ForSequenceClassification<G, Model, Score, P>
-{
-    const SIZE: &'static str = G::SIZE;
-    const CLASS: Class = Class {
-        family: G::FAMILY,
-        name: "ForSequenceClassification",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        check::<G>(source.config())?;
-        P::REQUIREMENT.admits(source).map(|()| "")
     }
 }
 
@@ -2561,11 +2510,6 @@ pub type Qwen4ExpForCausalLM<
     ORDER,
 >;
 
-/// Refuses a checkpoint config that the size `G` does not serve, as its family parses the config.
-fn check<G: Family>(config: &serde_json::Value) -> Result<(), LoadError> {
-    G::parse(config).map(drop).map_err(refusal)
-}
-
 /// A config parse's refusal as a load's: unsupported, or invalid data.
 fn refusal(error: io::Error) -> LoadError {
     let (name, reason) = ("config.json".into(), error.to_string());
@@ -3096,58 +3040,5 @@ mod tests {
         };
         assert_eq!(logit, merged(2 * (TOKEN + 10) + 9));
         assert_ne!(logit, merged(2 * (TOKEN + 10 + 9)));
-    }
-
-    /// A base model is read at the root of a checkpoint of its own layout and under `model` of a
-    /// causal one; a checkpoint holding both, or a config its size does not serve, is refused,
-    /// the config by the kind of its refusal.
-    #[test]
-    fn scopes_a_base_model_at_its_layout() {
-        type Base = Model<qwen3::Size<"0.6B">, (), ()>;
-        let directory = tempfile::tempdir().unwrap();
-        let scope = |config: serde_json::Value, names: &[&str]| {
-            let mut source = Checkpoint::new(directory.path(), Some(config)).unwrap();
-            for name in names {
-                let bytes = vec![0; 2];
-                source
-                    .insert(name, safetensors::Dtype::BF16, &[1], bytes)
-                    .unwrap();
-            }
-            Base::scope(&source)
-        };
-        let published = qwen3::tests::published;
-        let root = "embed_tokens.weight";
-        let nested = "model.embed_tokens.weight";
-        assert_eq!(scope(published(), &[root]).unwrap(), "");
-        assert_eq!(scope(published(), &[nested]).unwrap(), "model");
-        let both = "the checkpoint holds a base model at its root and under model";
-        let mut windowed = published();
-        windowed["use_sliding_window"] = serde_json::json!(true);
-        let mut wide = published();
-        wide["hidden_size"] = serde_json::json!(1000);
-        for (refused, expected) in [
-            (
-                scope(published(), &[root, nested]),
-                format!("invalid {root}: {both}"),
-            ),
-            (
-                scope(windowed, &[]),
-                "unsupported config.json: use_sliding_window: Qwen3 attends the whole history"
-                    .into(),
-            ),
-            (
-                scope(wide, &[]),
-                "invalid config.json: hidden_size: 1000, the size 0.6B holds 1024".into(),
-            ),
-        ] {
-            let refusal = match refused {
-                Err(LoadError::InvalidData { name, reason }) => format!("invalid {name}: {reason}"),
-                Err(LoadError::Unsupported { name, reason }) => {
-                    format!("unsupported {name}: {reason}")
-                }
-                other => panic!("{other:?}"),
-            };
-            assert_eq!(refusal, expected);
-        }
     }
 }

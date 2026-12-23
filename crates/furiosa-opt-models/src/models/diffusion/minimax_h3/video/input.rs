@@ -109,18 +109,15 @@ where
         (into, from): (&'t mut Folded<C, T, B>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            cx.rule(
-                |cx| Folded::<C, T, B>::folded(from, cx),
-                |cx, (weight, bias)| {
-                    cx.field("weight", "", |cx| {
-                        <&mut T as Load<_>>::load(cx, (&mut into.weight, weight)).map(drop)
-                    })?;
-                    cx.field("bias", "", |cx| {
-                        <&mut B as Load<_>>::load(cx, (&mut into.bias, bias)).map(drop)
-                    })
-                },
-            )
-            .map(drop)
+            if let Some((weight, bias)) = cx.optional(|cx| Folded::<C, T, B>::folded(from, cx))? {
+                cx.field("weight", "", |cx| {
+                    <&mut T as Load<_>>::load(cx, (&mut into.weight, weight))
+                })?;
+                cx.field("bias", "", |cx| {
+                    <&mut B as Load<_>>::load(cx, (&mut into.bias, bias))
+                })?;
+            }
+            Ok(())
         })?;
         Ok(into)
     }

@@ -6,6 +6,7 @@ use crate::modules::vision::Class;
 use crate::modules::vision::Patch;
 use crate::modules::vision::{Captured, GatedPosition, Mask, Merge, Pad, Positions, Rows};
 use crate::modules::{attention, feedforward, residual::Scaled, transformer};
+use crate::ops::image::Grid;
 use crate::ops::{
     index::sequence::Sum,
     linear::Affine,
@@ -17,7 +18,6 @@ use crate::ops::{
     },
 };
 use crate::tensor::axis::Single;
-use crate::tensor::image::Grid;
 use crate::{First, Identity, Module, Then};
 use std::marker::PhantomData;
 

@@ -712,17 +712,17 @@ pub mod form {
                 (),
             >;
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::channel::Weights<Hidden, Heads, Head>, ()>;
+            linear::Affine<query::fp8::channel::WeightsIn<Hidden, Heads, Head, X>, ()>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             Self::Query<Hidden, Heads, Head, X>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             Self::Query<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::channel::Stored<Hidden, Queries>;
+            output::fp8::channel::StoredIn<Hidden, Queries, X>;
         type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate>;
+            swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate>;
+            swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
         const REQUIREMENT: Requirement = Requirement::Declared(Scheme::ChannelToken);
         type Caches = (bf16,);
     }
@@ -755,21 +755,27 @@ pub mod form {
             >;
 
         /// Each run of heads spread over the slices, the values' with their heads' scales (the head
-        /// norms cancel the queries' and keys'); every leaf in HBM, whatever `X`.
+        /// norms cancel the queries' and keys'), in memory `X`.
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<query::fp8::Weights<Hidden, Heads, Head, Cancelled>, ()>;
+            linear::Affine<query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            linear::Affine<(query::fp8::Weights<Hidden, Heads, Head, Cancelled>, ()), ()>;
+            linear::Affine<(query::fp8::WeightsIn<Hidden, Heads, Head, Cancelled, X>, ()), ()>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> = linear::Affine<
-            query::fp8::Weights<Hidden, Heads, Head, query::fp8::HeadScales<Heads, Head>>,
+            query::fp8::WeightsIn<
+                Hidden,
+                Heads,
+                Head,
+                query::fp8::HeadScalesIn<Heads, Head, f32, X>,
+                X,
+            >,
             (),
         >;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =
-            output::fp8::Stored<Hidden, Queries>;
+            output::fp8::StoredIn<Hidden, Queries, Block, f32, X>;
         type GateUp<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate>;
+            swiglu::spans::fp8::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
-            swiglu::spans::fp8::DownWeights<Hidden, Intermediate>;
+            swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
 
         const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Block);
 

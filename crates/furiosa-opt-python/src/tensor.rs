@@ -2,16 +2,16 @@
 //!
 //! A framework copies inputs to the device before a call and reads results back after it. A
 //! `HostBuffer` holds host bytes and an `HbmBuffer` device bytes; `to_hbm` and `to_host` copy
-//! between them and return the copy as a `Transfer` once it is submitted. A `HostTensor` or
-//! `HbmTensor` gives such bytes a shape and a dtype. For example,
-//! `HostTensor.from_dlpack(rows).to_hbm(device)` copies a PyTorch tensor to `device`. Device
-//! memory belongs to one `Device`, which stays open while any buffer on it lives.
+//! between them, returning a new buffer or a `Submitted` handle for in-place copies. A `Tensor`
+//! gives such bytes a shape and a dtype in `Storage`, `Host`, or `Hbm`. For example,
+//! `Tensor.from_dlpack(rows).to_hbm(device)` copies a PyTorch tensor to `device`. Device memory
+//! belongs to one `Device`, which stays open while any buffer on it lives.
 //!
 //! The device runs a call's launches after those of the calls submitted before it, and after the
 //! copies submitted before it on their bytes. A copy runs after the earlier calls and copies that
 //! write its bytes, through whichever tensor, slice or buffer names them, and also after those
 //! that read the bytes it writes. A copy of pinned `HostBuffer` memory may return before it ends;
-//! `Transfer.wait`, every other copy, `HbmTensor.wait` and `Device.synchronize` wait for the
+//! `Submitted.wait`, every other copy, `Tensor.wait` and `Device.synchronize` wait for the
 //! device, and nothing else waits for a launch.
 
 use super::{Context, Error, Shared};
@@ -31,11 +31,14 @@ use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::collections::HashSet;
 use std::env::{self, VarError};
 use std::ffi::{c_int, c_void};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::slice;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::task::{Poll, Waker};
-use std::{io, slice};
 
 /// Physical chips, in rank order, and the PEs used on each: where a `Device` opens.
 #[gen_stub_pyclass]
@@ -236,6 +239,161 @@ impl Device {
     fn synchronize(&self, py: Python<'_>) -> Result<(), Error> {
         Context::transfer(&self.shared, py, async |device| device.synchronize().await)
     }
+
+    /// Copy each `(source, host)` pair on this device in one batch; return once submitted.
+    /// Accepts `bulk=True` as a reserved hint for a separate bulk transfer lane.
+    ///
+    /// Raises:
+    ///     ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
+    ///         or two destinations overlap in the same `HostBuffer`.
+    ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
+    ///         the `Submitted` handle raises a later failure.
+    #[pyo3(signature = (pairs, *, bulk=false))]
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, HbmBuffer>, PyRef<'_, HostBuffer>)>,
+        bulk: bool,
+    ) -> PyResult<Submitted> {
+        let _ = bulk;
+        if pairs.is_empty() {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let owners = host_owners(pairs.iter().map(|(_, host)| Arc::clone(&host.memory)));
+        let items = pairs
+            .iter()
+            .map(|(source, host)| {
+                if !Arc::ptr_eq(&source.context, &self.shared) {
+                    return Err(PyValueError::new_err("a buffer lies on another device"));
+                }
+                let buffer = source.inner.alias(..).map_err(Error::from)?;
+                Ok((
+                    buffer,
+                    owner_index(&owners, &host.memory),
+                    host.bytes.clone(),
+                ))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        drop(pairs);
+        Submitted::new(
+            py,
+            Context::transfer(&self.shared, py, async move |device| {
+                let mut guards = owners
+                    .iter()
+                    .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
+                    .collect::<Vec<_>>();
+                let mut host_slices: Vec<Option<prelude::HostBufferSliceMut<'_>>> =
+                    (0..items.len()).map(|_| None).collect();
+                for (owner_idx, guard) in guards.iter_mut().enumerate() {
+                    let mut entries: Vec<(usize, Range<usize>)> = items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, (_, owner, range))| {
+                            (*owner == owner_idx).then(|| (idx, range.clone()))
+                        })
+                        .collect();
+                    entries.sort_by_key(|(_, range)| (range.start, range.end));
+                    let mut rest = guard.slice_mut(..)?;
+                    let mut cursor = 0;
+                    for (idx, range) in entries {
+                        if range.start < cursor {
+                            return Err(prelude::Error::Invalid(
+                                "batched host destinations overlap",
+                            ));
+                        }
+                        let (_, tail) = rest.split_at(range.start - cursor)?;
+                        let (piece, next) = tail.split_at(range.len())?;
+                        rest = next;
+                        cursor = range.end;
+                        host_slices[idx] = Some(piece);
+                    }
+                }
+                let batch = items.iter().zip(host_slices).map(|((source, _, _), host)| {
+                    (source, host.expect("every pair receives a host slice"))
+                });
+                Ok::<Running, _>(Box::pin(device.pdma.to_host(batch).submit()))
+            })?,
+        )
+    }
+
+    /// Copy each `(host, target)` pair on this device in one batch; return once submitted.
+    /// Accepts `bulk=True` as a reserved hint for a separate bulk transfer lane.
+    ///
+    /// Raises:
+    ///     ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
+    ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
+    ///         later failure.
+    #[pyo3(signature = (pairs, *, bulk=false))]
+    fn to_hbm(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(
+            type_repr = "collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]]",
+            imports = ("collections.abc",)
+        ))]
+        pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, HbmBuffer>)>,
+        bulk: bool,
+    ) -> PyResult<Submitted> {
+        let _ = bulk;
+        if pairs.is_empty() {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let owners = host_owners(pairs.iter().map(|(host, _)| Arc::clone(&host.memory)));
+        let mut items = pairs
+            .iter()
+            .map(|(host, target)| {
+                if !Arc::ptr_eq(&target.context, &self.shared) {
+                    return Err(PyValueError::new_err("a buffer lies on another device"));
+                }
+                let buffer = target.inner.alias(..).map_err(Error::from)?;
+                Ok((
+                    owner_index(&owners, &host.memory),
+                    host.bytes.clone(),
+                    buffer,
+                ))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        drop(pairs);
+        Submitted::new(
+            py,
+            Context::transfer(&self.shared, py, async move |device| {
+                let guards = owners
+                    .iter()
+                    .map(|owner| owner.lock().unwrap_or_else(PoisonError::into_inner))
+                    .collect::<Vec<_>>();
+                let batch = items
+                    .iter_mut()
+                    .map(|(owner, range, target)| {
+                        Ok((guards[*owner].slice(range.clone())?, &mut *target))
+                    })
+                    .collect::<Result<Vec<_>, prelude::Error>>()?;
+                Ok::<Running, _>(Box::pin(device.pdma.to_hbm(batch).submit()))
+            })?,
+        )
+    }
+}
+
+fn host_owners(
+    hosts: impl Iterator<Item = Arc<Mutex<prelude::HostBuffer>>>,
+) -> Vec<Arc<Mutex<prelude::HostBuffer>>> {
+    let mut owners: Vec<_> = hosts.collect();
+    owners.sort_by_key(|owner| Arc::as_ptr(owner).addr());
+    owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+    owners
+}
+
+fn owner_index(
+    owners: &[Arc<Mutex<prelude::HostBuffer>>],
+    memory: &Arc<Mutex<prelude::HostBuffer>>,
+) -> usize {
+    let addr = Arc::as_ptr(memory).addr();
+    owners
+        .binary_search_by_key(&addr, |owner| Arc::as_ptr(owner).addr())
+        .expect("every host buffer owner was collected")
 }
 
 /// Device memory of `len` bytes on each chip, freed once no object refers to it; a copy moves every
@@ -267,6 +425,12 @@ impl HbmBuffer {
         })
     }
 
+    /// Device HBM base address in bytes.
+    #[getter]
+    fn addr(&self) -> usize {
+        self.inner.addr()
+    }
+
     /// Size in bytes per chip.
     fn __len__(&self) -> usize {
         self.inner.size()
@@ -296,23 +460,43 @@ impl HbmBuffer {
         })
     }
 
-    /// Copy the bytes on every chip into `host`, chip after chip; return once submitted. It runs
-    /// after the earlier calls and copies that write the bytes, before the later ones.
+    /// Copy the bytes on every chip to host memory, chip after chip; return a new `HostBuffer`
+    /// when `out` is `None`, or a `Submitted` handle once submitted into `out`.
     ///
     /// Raises:
-    ///     ValueError: `len(host)` is not this buffer's `len` times the chip count.
+    ///     ValueError: `len(out)` is not this buffer's `len` times the chip count.
     ///     RuntimeError: The transfer, or a call that writes the bytes, failed before this
-    ///         returns; the `Transfer` raises a later failure.
-    fn to_host(&self, py: Python<'_>, host: &HostBuffer) -> PyResult<Transfer> {
+    ///         returns; the `Submitted` handle raises a later failure.
+    #[pyo3(signature = (out=None))]
+    #[gen_stub(override_return_type(type_repr = "HostBuffer | Submitted"))]
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "HostBuffer | None"))] out: Option<&HostBuffer>,
+    ) -> PyResult<Py<PyAny>> {
+        if let Some(host) = out {
+            return Py::new(py, self.submit_to_host(py, host)?).map(Py::into_any);
+        }
+        let chips = usize::from(Context::lock(&self.context, py).device.topology().chips);
+        let host = HostBuffer::from(prelude::HostBuffer::zero(self.inner.size() * chips));
+        let _ = self.submit_to_host(py, &host)?;
+        Py::new(py, host).map(Py::into_any)
+    }
+}
+
+impl HbmBuffer {
+    fn submit_to_host(&self, py: Python<'_>, host: &HostBuffer) -> PyResult<Submitted> {
         let source = self.inner.alias(..).map_err(Error::from)?;
-        Transfer::new(
+        let memory = Arc::clone(&host.memory);
+        let bytes = host.bytes.clone();
+        Submitted::new(
             py,
             Context::transfer(&self.context, py, async move |device| {
-                let mut memory = host.memory.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
                 Ok::<Running, _>(Box::pin(
                     source
                         .to_host(&mut device.pdma)
-                        .output(memory.slice_mut(host.bytes.clone())?)
+                        .output(memory.slice_mut(bytes)?)
                         .submit(),
                 ))
             })?,
@@ -322,11 +506,11 @@ impl HbmBuffer {
 
 /// Host memory that copies read and write, page-locked where the system provides it; a `slice`
 /// shares it, so one buffer holds the bytes of many copies. The buffer protocol lets `memoryview`,
-/// NumPy and PyTorch read and change its bytes in place once a copy's `Transfer` is done.
+/// NumPy and PyTorch read and change its bytes in place once a copy's `Submitted` handle is done.
 ///
 /// Exporting waits for the copies already submitted on the bytes, and only for those. A later
 /// copy through any view of the same bytes reads or writes them while the export is held, so wait
-/// for that copy's `Transfer` before using the export.
+/// for that copy's `Submitted` handle before using the export.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct HostBuffer {
@@ -398,28 +582,93 @@ impl HostBuffer {
         })
     }
 
-    /// Copy the bytes into `buffer`, chip after chip; return once submitted. It runs after the
-    /// earlier calls and copies on those bytes, before the later ones.
+    /// Copy the bytes to device memory, chip after chip: allocate on `device` and return the new
+    /// `HbmBuffer`, or copy in place into `out` (or a positional `HbmBuffer`) and return a
+    /// `Submitted` handle once submitted.
     ///
     /// Raises:
-    ///     ValueError: The size is not `len(buffer)` times the chip count.
-    ///     RuntimeError: The transfer failed before this returns; the `Transfer` raises a later
-    ///         failure.
-    fn to_hbm(&self, py: Python<'_>, buffer: &HbmBuffer) -> PyResult<Transfer> {
-        let mut target = buffer.inner.alias(..).map_err(Error::from)?;
-        Transfer::new(
-            py,
-            Context::transfer(&buffer.context, py, async move |device| {
-                let memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-                Ok::<Running, _>(Box::pin(
-                    memory
-                        .slice(self.bytes.clone())?
-                        .to_hbm(&mut device.pdma)
-                        .output(&mut target)
-                        .submit(),
-                ))
-            })?,
-        )
+    ///     TypeError: Neither `device` nor `out` is given, both are given, or `device` is neither
+    ///         a `Device` nor an `HbmBuffer`.
+    ///     ValueError: The byte length does not match `len(out)` times the chip count or does not
+    ///         split evenly across `device`'s chips.
+    ///     RuntimeError: The transfer failed before this returns; the `Submitted` handle raises a
+    ///         later failure.
+    #[pyo3(signature = (device=None, *, out=None))]
+    #[gen_stub(override_return_type(type_repr = "HbmBuffer | Submitted"))]
+    fn to_hbm(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "Device | HbmBuffer | None"))] device: Option<
+            &Bound<'_, PyAny>,
+        >,
+        #[gen_stub(override_type(type_repr = "HbmBuffer | None"))] out: Option<&HbmBuffer>,
+    ) -> PyResult<Py<PyAny>> {
+        match (device, out) {
+            (Some(_), Some(_)) => Err(PyTypeError::new_err(
+                "to_hbm() takes either a Device or out=HbmBuffer, not both",
+            )),
+            (None, None) => Err(PyTypeError::new_err(
+                "to_hbm() requires a Device or out=HbmBuffer",
+            )),
+            (None, Some(buffer)) => Py::new(py, self.submit_to_hbm(py, buffer)?).map(Py::into_any),
+            (Some(target), None) => {
+                if let Ok(buffer) = target.cast::<HbmBuffer>() {
+                    return Py::new(py, self.submit_to_hbm(py, &buffer.borrow())?)
+                        .map(Py::into_any);
+                }
+                if let Ok(device) = target.cast::<Device>() {
+                    let context = device.borrow().shared.clone();
+                    let inner = {
+                        let locked = Context::lock(&context, py);
+                        let chips = usize::from(locked.device.topology().chips);
+                        if !self.bytes.len().is_multiple_of(chips) {
+                            return Err(PyValueError::new_err(
+                                "the host bytes do not split evenly across the chips",
+                            ));
+                        }
+                        prelude::HbmBuffer::alloc(&locked.device, self.bytes.len() / chips)
+                            .map_err(Error::from)?
+                    };
+                    let buffer = HbmBuffer { inner, context };
+                    let _ = self.submit_to_hbm(py, &buffer)?;
+                    return Py::new(py, buffer).map(Py::into_any);
+                }
+                Err(PyTypeError::new_err("expected a Device or HbmBuffer"))
+            }
+        }
+    }
+
+    /// Read `size` bytes at `offset` from `path` into this host buffer.
+    ///
+    /// Raises:
+    ///     ValueError: `size` does not match the buffer length.
+    ///     OSError: Opening, seeking, or reading `path` fails.
+    fn read_from_file(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        offset: usize,
+        size: usize,
+    ) -> Result<(), Error> {
+        if size != self.bytes.len() {
+            return Err(PyValueError::new_err(format!(
+                "read size {size} does not match host buffer length {}",
+                self.bytes.len()
+            ))
+            .into());
+        }
+        py.detach(|| -> Result<(), Error> {
+            let mut file = File::open(&path)?;
+            let position = u64::try_from(offset)
+                .map_err(|_| PyValueError::new_err("file offset overflows u64"))?;
+            file.seek(SeekFrom::Start(position))?;
+            let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut bytes = memory
+                .slice_mut(self.bytes.clone())
+                .and_then(|slice| slice.into_bytes())?;
+            file.read_exact(&mut bytes)?;
+            Ok(())
+        })
     }
 
     /// Export the bytes, writable, without a copy, once the copies writing or reading them ended.
@@ -432,6 +681,17 @@ impl HostBuffer {
         view: *mut ffi::Py_buffer,
         flags: c_int,
     ) -> PyResult<()> {
+        let memory = Arc::clone(&slf.get().memory);
+        let range = slf.get().bytes.clone();
+        slf.py()
+            .detach(move || -> Result<(), prelude::Error> {
+                let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = memory
+                    .slice_mut(range)
+                    .and_then(|bytes| bytes.into_bytes())?;
+                Ok(())
+            })
+            .map_err(Error::from)?;
         let (buf, len) = {
             let host = slf.get();
             let mut memory = host.memory.lock().unwrap_or_else(PoisonError::into_inner);
@@ -453,24 +713,45 @@ impl HostBuffer {
     }
 }
 
-/// A submitted copy between a `HostBuffer` and an `HbmBuffer`. It runs to its end whether or not
-/// anyone keeps this or asks it.
+impl HostBuffer {
+    fn submit_to_hbm(&self, py: Python<'_>, buffer: &HbmBuffer) -> PyResult<Submitted> {
+        let mut target = buffer.inner.alias(..).map_err(Error::from)?;
+        let memory = Arc::clone(&self.memory);
+        let bytes = self.bytes.clone();
+        Submitted::new(
+            py,
+            Context::transfer(&buffer.context, py, async move |device| {
+                let memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok::<Running, _>(Box::pin(
+                    memory
+                        .slice(bytes)?
+                        .to_hbm(&mut device.pdma)
+                        .output(&mut target)
+                        .submit(),
+                ))
+            })?,
+        )
+    }
+}
+
+/// A submitted copy between host and HBM memory. It runs to its end whether or not anyone keeps
+/// this handle or asks it.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
-pub(super) struct Transfer(Mutex<State>);
+pub(super) struct Submitted(Mutex<State>);
 
-impl Transfer {
-    /// The transfer of `copy`, which raises here when the copy already failed.
+impl Submitted {
+    /// The handle of `copy`, which raises here when the copy already failed.
     fn new(py: Python<'_>, copy: Running) -> PyResult<Self> {
-        let transfer = Self(Mutex::new(State::Running(copy)));
-        transfer.done(py)?;
-        Ok(transfer)
+        let submitted = Self(Mutex::new(State::Running(copy)));
+        submitted.done(py)?;
+        Ok(submitted)
     }
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl Transfer {
+impl Submitted {
     /// Whether the copy ended, without waiting for it.
     ///
     /// Raises:
@@ -545,27 +826,71 @@ impl State {
     }
 }
 
-/// A host tensor, its contents copied on construction, of dtype `bool`, `uint8`, `int8`, `int16`,
-/// `int32`, `int64`, `float16`, `bfloat16`, `float32`, `float64`, `float8_e4m3fn` or `float8_e5m2`.
-#[gen_stub_pyclass]
-#[pyclass(module = "engine")]
-pub(super) struct HostTensor {
-    pub(super) buffer: prelude::HostBuffer,
-    pub(super) shape: Vec<usize>,
-    pub(super) dtype: Dtype,
+enum TensorTier {
+    Storage(furiosa_opt_engine::Tensor<furiosa_opt_engine::Storage>),
+    Host {
+        buffer: Arc<Mutex<prelude::HostBuffer>>,
+        shape: Vec<usize>,
+        dtype: Dtype,
+    },
+    Hbm {
+        buffer: prelude::HbmBuffer,
+        shape: Vec<usize>,
+        dtype: Dtype,
+        context: Shared,
+    },
 }
+
+/// Three-tier runtime-typed tensor (`Tensor[Storage]`, `Tensor[Host]`, or `Tensor[Hbm]`) of dtype
+/// `bool`, `uint8`, `int8`, `int16`, `int32`, `int64`, `float16`, `bfloat16`, `float32`,
+/// `float64`, `float8_e4m3fn` or `float8_e5m2`.
+#[gen_stub_pyclass]
+#[pyclass(frozen, generic, module = "engine")]
+pub(super) struct Tensor(TensorTier);
 
 #[gen_stub_pymethods]
 #[pymethods]
-impl HostTensor {
-    /// Copy nested Python lists or tuples of numbers as `dtype`, by default int32, the engine's
-    /// index type, when every value is an integer and float32 otherwise.
+impl Tensor {
+    /// Size of each axis.
+    #[getter]
+    fn shape(&self) -> Vec<usize> {
+        match &self.0 {
+            TensorTier::Storage(tensor) => tensor.shape().to_vec(),
+            TensorTier::Host { shape, .. } | TensorTier::Hbm { shape, .. } => shape.clone(),
+        }
+    }
+
+    /// Element type name.
+    #[getter]
+    fn dtype(&self) -> Element {
+        match &self.0 {
+            TensorTier::Storage(tensor) => Element(tensor.dtype()),
+            TensorTier::Host { dtype, .. } | TensorTier::Hbm { dtype, .. } => Element(*dtype),
+        }
+    }
+
+    /// The storage backing an HBM tensor.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `Hbm`.
+    #[getter]
+    fn buffer(&self) -> PyResult<HbmBuffer> {
+        let (buffer, _, _, context) = self.as_hbm()?;
+        Ok(HbmBuffer {
+            inner: buffer.alias(..).map_err(Error::from)?,
+            context: context.clone(),
+        })
+    }
+
+    /// Copy nested Python lists or tuples of numbers into a host tensor as `dtype`, by default
+    /// int32, the engine's index type, when every value is an integer and float32 otherwise.
     ///
     /// Raises:
     ///     ValueError: The nesting is ragged, a value does not fit `dtype`, or `dtype` is
-    ///         `float8_e4m3fn` (use `from_dlpack`).
+    ///         `float8_e4m3fn` or `float8_e5m2` (use `from_dlpack`).
     #[new]
     #[pyo3(signature = (values, *, dtype=None))]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Host]"))]
     fn new(
         #[gen_stub(override_type(type_repr = "list[object] | tuple[object, ...] | float"))]
         values: &Bound<'_, PyAny>,
@@ -634,32 +959,30 @@ impl HostTensor {
             })
             .collect::<PyResult<Vec<_>>>()?
             .concat();
-        Ok(Self {
-            buffer: bytes.into(),
-            shape,
-            dtype,
-        })
+        Ok(Self::from_host_buffer(bytes.into(), shape, dtype))
     }
 
-    /// Return a zero-filled tensor.
+    /// Return a zero-filled host tensor.
     #[staticmethod]
     #[pyo3(signature = (shape, *, dtype))]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Host]"))]
     fn empty(
         #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
         dtype: Element,
     ) -> PyResult<Self> {
         let size = dtype.bytes(&shape)?;
         let Element(dtype) = dtype;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
-        bytes.resize(size, 0);
-        Ok(Self {
-            buffer: bytes.into(),
+        if size > isize::MAX as usize {
+            let mut bytes = Vec::<u8>::new();
+            bytes
+                .try_reserve_exact(size)
+                .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
+        }
+        Ok(Self::from_host_buffer(
+            prelude::HostBuffer::zero(size),
             shape,
             dtype,
-        })
+        ))
     }
 
     /// Copy any host tensor that exports DLPack (NumPy, PyTorch, JAX); a strided source is
@@ -668,6 +991,7 @@ impl HostTensor {
     /// Raises:
     ///     ValueError: The tensor is not on the host or its dtype is unsupported.
     #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Host]"))]
     pub(crate) fn from_dlpack(
         #[gen_stub(override_type(type_repr = "object"))] value: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
@@ -712,104 +1036,39 @@ impl HostTensor {
         }
     }
 
-    /// Size of each axis.
-    #[getter]
-    fn shape(&self) -> Vec<usize> {
-        self.shape.clone()
-    }
-
-    /// Element type name.
-    #[getter]
-    fn dtype(&self) -> Element {
-        Element(self.dtype)
-    }
-
-    /// Overwrite the contents with raw little-endian `bytes`.
+    /// Build a stored tensor from `dtype`, `shape`, and raw little-endian bytes of a C-contiguous
+    /// buffer such as `bytes`, `bytearray`, or `memoryview`.
     ///
     /// Raises:
-    ///     ValueError: `len(bytes)` differs from the tensor size.
-    fn write(
-        &mut self,
-        #[gen_stub(override_type(type_repr = "bytes"))] bytes: &[u8],
-    ) -> PyResult<()> {
-        if bytes.len() != self.buffer.len() {
-            return Err(PyValueError::new_err("host bytes do not match tensor size"));
-        }
-        self.buffer.copy_from_slice(bytes);
-        Ok(())
+    ///     TypeError: `data` is not a C-contiguous buffer.
+    ///     ValueError: `dtype` is unsupported or the byte length does not match `dtype` and
+    ///         `shape`.
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Storage]"))]
+    fn from_bytes(
+        dtype: Element,
+        #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
+        #[gen_stub(override_type(type_repr = "typing_extensions.Buffer", imports = ("typing_extensions",)))]
+        data: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let view = PyMemoryView::from(data)?.call_method1("cast", ("B",))?;
+        let buffer = PyBuffer::<u8>::get(&view)?;
+        let mut bytes = vec![0u8; buffer.item_count()];
+        buffer.copy_to_slice(data.py(), &mut bytes)?;
+        let tensor = furiosa_opt_engine::Tensor::<furiosa_opt_engine::Storage>::from_bytes(
+            dtype.0, shape, bytes,
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(Self::from_storage(tensor))
     }
 
-    /// Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
-    #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
-    fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        if self.dtype == Dtype::BF16 {
-            return self
-                .buffer
-                .chunks_exact(2)
-                .map(|bytes| bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32())
-                .collect::<Vec<_>>()
-                .into_pyarray(py)
-                .call_method1("reshape", (self.shape(),))
-                .map(Bound::unbind);
-        }
-        py.import("numpy")?
-            .call_method1(
-                "frombuffer",
-                (PyByteArray::new(py, &self.buffer), self.dtype().name()?),
-            )?
-            .call_method1("reshape", (self.shape(),))
-            .map(Bound::unbind)
-    }
-
-    /// Copy to new device memory, one copy on each chip; the copy ends before this returns,
-    /// while earlier calls may still run on the device.
-    ///
-    /// Args:
-    ///     device: Destination device.
-    ///
-    /// Raises:
-    ///     RuntimeError: The transfer fails.
-    fn to_hbm(&self, py: Python<'_>, device: &Device) -> PyResult<HbmTensor> {
-        let chips = usize::from(Context::lock(&device.shared, py).device.topology().chips);
-        let copies;
-        let source = match chips {
-            1 => &self.buffer,
-            chips => {
-                copies = prelude::HostBuffer::from(self.buffer.repeat(chips));
-                &copies
-            }
-        };
-        let inner = Context::transfer(&device.shared, py, async move |device| {
-            source.to_hbm(&mut device.pdma).await
-        })?;
-        let buffer = HbmBuffer {
-            inner,
-            context: device.shared.clone(),
-        };
-        HbmTensor::new(&buffer, self.shape(), self.dtype())
-    }
-}
-
-/// Dense row-major elements in a `HbmBuffer`, the same on each chip; a call's launches may write it
-/// after the call returns, and later calls, `to_host` and `wait` wait for them.
-#[gen_stub_pyclass]
-#[pyclass(frozen, module = "engine")]
-pub(super) struct HbmTensor {
-    pub(super) buffer: prelude::HbmBuffer,
-    pub(super) shape: Vec<usize>,
-    pub(super) dtype: Dtype,
-    pub(super) context: Shared,
-}
-
-#[gen_stub_pymethods]
-#[pymethods]
-impl HbmTensor {
-    /// View `buffer` as a tensor of `shape` and `dtype` on each chip.
+    /// View `buffer` as an HBM tensor of `shape` and `dtype` on each chip.
     ///
     /// Raises:
     ///     ValueError: The buffer is too small for `shape` and `dtype`.
-    #[new]
-    fn new(
+    #[staticmethod]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
+    fn from_buffer(
         buffer: &HbmBuffer,
         #[gen_stub(override_type(type_repr = "list[int]"))] shape: Vec<usize>,
         dtype: Element,
@@ -818,79 +1077,172 @@ impl HbmTensor {
         if bytes > buffer.inner.size() {
             return Err(PyValueError::new_err("tensor exceeds device storage"));
         }
-        Ok(Self {
+        Ok(Self(TensorTier::Hbm {
             buffer: buffer.inner.alias(..bytes).map_err(Error::from)?,
             shape,
             dtype: dtype.0,
             context: buffer.context.clone(),
-        })
+        }))
     }
 
-    /// Size of each axis.
-    #[getter]
-    fn shape(&self) -> Vec<usize> {
-        self.shape.clone()
-    }
-
-    /// Element type name.
-    #[getter]
-    fn dtype(&self) -> Element {
-        Element(self.dtype)
-    }
-
-    /// The storage backing the tensor.
-    #[getter]
-    fn buffer(&self) -> Result<HbmBuffer, Error> {
-        Ok(HbmBuffer {
-            inner: self.buffer.alias(..)?,
-            context: self.context.clone(),
-        })
-    }
-
-    /// Wait for the calls submitted before this one that write the tensor, without copying it.
+    /// Overwrite a host tensor's contents with raw little-endian `bytes`.
     ///
     /// Raises:
-    ///     RuntimeError: One of them failed.
-    fn wait(&self, py: Python<'_>) -> Result<(), Error> {
-        let ready = self.buffer.ready();
-        Context::transfer(&self.context, py, async move |_| ready.await)
-    }
-
-    /// Copy the first chip's elements to host memory; the copy waits for the calls submitted
-    /// before it that write these bytes.
-    ///
-    /// Raises:
-    ///     RuntimeError: The transfer fails, or a call that writes the tensor failed.
-    fn to_host(&self, py: Python<'_>) -> Result<HostTensor, Error> {
-        let source = self.buffer.alias(..)?;
-        let mut host = vec![0; source.size()];
-        if !host.is_empty() {
-            let bytes = &mut host;
-            Context::transfer(&self.context, py, async move |device| {
-                source
-                    .slice(0, ..)?
-                    .to_host(&mut device.pdma)
-                    .output(bytes)
-                    .await
-            })?;
+    ///     TypeError: This tensor is not in `Host`.
+    ///     ValueError: `len(bytes)` differs from the tensor size.
+    fn write(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "bytes"))] bytes: &[u8],
+    ) -> PyResult<()> {
+        let (buffer, _, _) = self.as_host()?;
+        let written = py.detach(|| -> Result<bool, prelude::Error> {
+            let mut memory = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            if bytes.len() != memory.len() {
+                return Ok(false);
+            }
+            memory
+                .slice_mut(..)
+                .and_then(|slice| slice.into_bytes())?
+                .copy_from_slice(bytes);
+            Ok(true)
+        });
+        match written.map_err(Error::from)? {
+            true => Ok(()),
+            false => Err(PyValueError::new_err("host bytes do not match tensor size")),
         }
-        Ok(HostTensor {
-            buffer: host.into(),
-            shape: self.shape(),
-            dtype: self.dtype,
-        })
     }
 
-    /// The rows `start:stop` of the leading axis, sharing storage.
+    /// Return a host snapshot; NumPy observes BF16 values as lossless F32 values.
     ///
     /// Raises:
+    ///     TypeError: This tensor is not in `Host`.
+    #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.generic]", imports = ("numpy", "numpy.typing")))]
+    fn numpy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (_, shape, dtype) = self.as_host()?;
+        let bytes = self.read_host_bytes(py)?;
+        if dtype == Dtype::BF16 {
+            return bytes
+                .chunks_exact(2)
+                .map(|chunk| bf16::from_bits(u16::from_le_bytes([chunk[0], chunk[1]])).to_f32())
+                .collect::<Vec<_>>()
+                .into_pyarray(py)
+                .call_method1("reshape", (shape.to_vec(),))
+                .map(Bound::unbind);
+        }
+        py.import("numpy")?
+            .call_method1(
+                "frombuffer",
+                (PyByteArray::new(py, &bytes), Element(dtype).name()?),
+            )?
+            .call_method1("reshape", (shape.to_vec(),))
+            .map(Bound::unbind)
+    }
+
+    /// Wait for the calls submitted before this one that write an HBM tensor, without copying it.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `Hbm`.
+    ///     RuntimeError: One of them failed.
+    fn wait(&self, py: Python<'_>) -> PyResult<()> {
+        let (buffer, _, _, context) = self.as_hbm()?;
+        let ready = buffer.ready();
+        Context::transfer(context, py, async move |_| ready.await).map_err(PyErr::from)
+    }
+
+    /// Copy from `Storage` or the first chip of `Hbm` to host memory; return a new `Tensor[Host]`
+    /// when `out` is `None`, or a `Submitted` handle once submitted into `out`.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is already in `Host`, `out` is given on a `Storage` tensor, or
+    ///         `out` is not in `Host`.
+    ///     ValueError: `out` has another shape or dtype, or a `Storage` tensor has no values.
+    ///     OSError: Reading a `Storage` tensor fails.
+    ///     RuntimeError: The transfer fails, or a call that writes an `Hbm` tensor failed.
+    #[pyo3(signature = (out=None))]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Host] | Submitted"))]
+    fn to_host(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "Tensor[Host] | None"))] out: Option<&Tensor>,
+    ) -> PyResult<Py<PyAny>> {
+        match &self.0 {
+            TensorTier::Storage(inner) => {
+                if out.is_some() {
+                    return Err(PyTypeError::new_err(
+                        "to_host() on a Storage tensor does not accept out",
+                    ));
+                }
+                Py::new(py, Self::storage_to_host(inner, py)?).map(Py::into_any)
+            }
+            TensorTier::Hbm {
+                buffer,
+                shape,
+                dtype,
+                context,
+            } => {
+                if let Some(host) = out {
+                    return Py::new(
+                        py,
+                        Self::submit_to_host(py, buffer, shape, *dtype, context, host)?,
+                    )
+                    .map(Py::into_any);
+                }
+                let host = Self::from_host_buffer(
+                    prelude::HostBuffer::zero(buffer.size()),
+                    shape.clone(),
+                    *dtype,
+                );
+                let _ = Self::submit_to_host(py, buffer, shape, *dtype, context, &host)?;
+                Py::new(py, host).map(Py::into_any)
+            }
+            TensorTier::Host { .. } => Err(PyTypeError::new_err("tensor is already in Host")),
+        }
+    }
+
+    /// Copy to device memory, replicated on each chip: allocate on `device` and return the new
+    /// `Tensor[Hbm]`, or copy in place into `out` (or a positional `Tensor[Hbm]`) and return a
+    /// `Submitted` handle once submitted.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is already in `Hbm`, neither `device` nor `out` is given, both
+    ///         are given, or the target is neither a `Device` nor a `Tensor[Hbm]`.
+    ///     ValueError: `out` has another shape or dtype, or a `Storage` tensor has no values.
+    ///     OSError: Reading a `Storage` tensor fails.
+    ///     RuntimeError: The transfer fails.
+    #[pyo3(signature = (device=None, *, out=None))]
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm] | Submitted"))]
+    fn to_hbm(
+        &self,
+        py: Python<'_>,
+        #[gen_stub(override_type(type_repr = "Device | Tensor[Hbm] | None"))] device: Option<
+            &Bound<'_, PyAny>,
+        >,
+        #[gen_stub(override_type(type_repr = "Tensor[Hbm] | None"))] out: Option<&Tensor>,
+    ) -> PyResult<Py<PyAny>> {
+        match &self.0 {
+            TensorTier::Hbm { .. } => Err(PyTypeError::new_err("tensor is already in Hbm")),
+            TensorTier::Storage(inner) => Self::storage_to_host(inner, py)?.to_hbm(py, device, out),
+            TensorTier::Host {
+                buffer,
+                shape,
+                dtype,
+            } => Self::host_to_hbm(py, buffer, shape, *dtype, device, out),
+        }
+    }
+
+    /// The rows `start:stop` of an HBM tensor's leading axis, sharing storage.
+    ///
+    /// Raises:
+    ///     TypeError: This tensor is not in `Hbm`.
     ///     ValueError: The tensor has no axes, or the slice steps by other than one row.
+    #[gen_stub(override_return_type(type_repr = "Tensor[Hbm]"))]
     fn __getitem__(
         &self,
         #[gen_stub(override_type(type_repr = "slice"))] rows: &Bound<'_, PySlice>,
     ) -> PyResult<Self> {
-        let leading = *self
-            .shape
+        let (buffer, shape, dtype, context) = self.as_hbm()?;
+        let leading = *shape
             .first()
             .ok_or_else(|| PyValueError::new_err("row is out of bounds"))?;
         let rows = rows.indices(isize::try_from(leading)?)?;
@@ -898,18 +1250,239 @@ impl HbmTensor {
             return Err(PyValueError::new_err("a row slice steps by one row"));
         }
         let start = usize::try_from(rows.start)?;
-        let row = Element(self.dtype).bytes(&self.shape[1..])?;
-        let mut shape = self.shape.clone();
-        shape[0] = rows.slicelength;
-        Ok(Self {
-            buffer: self
-                .buffer
+        let row = Element(dtype).bytes(&shape[1..])?;
+        let mut sliced = shape.to_vec();
+        sliced[0] = rows.slicelength;
+        Ok(Self(TensorTier::Hbm {
+            buffer: buffer
                 .alias(start * row..(start + rows.slicelength) * row)
                 .map_err(Error::from)?,
+            shape: sliced,
+            dtype,
+            context: context.clone(),
+        }))
+    }
+}
+
+impl Tensor {
+    pub(super) fn from_storage(
+        tensor: furiosa_opt_engine::Tensor<furiosa_opt_engine::Storage>,
+    ) -> Self {
+        Self(TensorTier::Storage(tensor))
+    }
+
+    pub(super) fn as_storage(
+        &self,
+    ) -> PyResult<&furiosa_opt_engine::Tensor<furiosa_opt_engine::Storage>> {
+        match &self.0 {
+            TensorTier::Storage(tensor) => Ok(tensor),
+            _ => Err(PyTypeError::new_err("expected a Storage Tensor")),
+        }
+    }
+
+    pub(super) fn from_host_buffer(
+        buffer: prelude::HostBuffer,
+        shape: Vec<usize>,
+        dtype: Dtype,
+    ) -> Self {
+        Self(TensorTier::Host {
+            buffer: Arc::new(Mutex::new(buffer)),
             shape,
-            dtype: self.dtype,
-            context: self.context.clone(),
+            dtype,
         })
+    }
+
+    pub(super) fn as_host(&self) -> PyResult<(&Arc<Mutex<prelude::HostBuffer>>, &[usize], Dtype)> {
+        match &self.0 {
+            TensorTier::Host {
+                buffer,
+                shape,
+                dtype,
+            } => Ok((buffer, shape, *dtype)),
+            _ => Err(PyTypeError::new_err("expected a Host Tensor")),
+        }
+    }
+
+    pub(super) fn read_host_bytes(&self, py: Python<'_>) -> PyResult<Vec<u8>> {
+        let (buffer, _, _) = self.as_host()?;
+        let bytes = py.detach(|| -> Result<Vec<u8>, prelude::Error> {
+            let memory = buffer.lock().unwrap_or_else(PoisonError::into_inner);
+            let slice = memory.slice(..)?;
+            Ok(slice.bytes()?.to_vec())
+        });
+        bytes.map_err(|error| Error::from(error).into())
+    }
+
+    pub(super) fn as_hbm(&self) -> PyResult<(&prelude::HbmBuffer, &[usize], Dtype, &Shared)> {
+        match &self.0 {
+            TensorTier::Hbm {
+                buffer,
+                shape,
+                dtype,
+                context,
+            } => Ok((buffer, shape, *dtype, context)),
+            _ => Err(PyTypeError::new_err("expected an HBM Tensor")),
+        }
+    }
+
+    pub(super) fn on(
+        &self,
+        context: &Shared,
+    ) -> Result<furiosa_opt_engine::Tensor<furiosa_opt_engine::Hbm>, Error> {
+        let (buffer, shape, dtype, device) = self.as_hbm()?;
+        if !Arc::ptr_eq(device, context) {
+            return Err(PyValueError::new_err("a batch tensor lies on another device").into());
+        }
+        Ok(furiosa_opt_engine::Tensor::<furiosa_opt_engine::Hbm>::new(
+            buffer.alias(..)?,
+            shape.to_vec(),
+            dtype,
+        ))
+    }
+
+    pub(super) fn from_engine(
+        tensor: furiosa_opt_engine::Tensor<furiosa_opt_engine::Hbm>,
+        context: &Shared,
+    ) -> Self {
+        let shape = tensor.shape().to_vec();
+        let dtype = tensor.dtype();
+        Self(TensorTier::Hbm {
+            buffer: tensor.into_buffer(),
+            shape,
+            dtype,
+            context: context.clone(),
+        })
+    }
+
+    fn storage_to_host(
+        inner: &furiosa_opt_engine::Tensor<furiosa_opt_engine::Storage>,
+        py: Python<'_>,
+    ) -> PyResult<Self> {
+        let shape = inner.shape().to_vec();
+        let dtype = inner.dtype();
+        let host = py.detach(|| inner.to_host()).map_err(Error::from)?;
+        let buffer =
+            Arc::try_unwrap(host.into_buffer()).expect("newly allocated host tensor is unique");
+        Ok(Self::from_host_buffer(buffer, shape, dtype))
+    }
+
+    fn host_to_hbm(
+        py: Python<'_>,
+        buffer: &Arc<Mutex<prelude::HostBuffer>>,
+        shape: &[usize],
+        dtype: Dtype,
+        device: Option<&Bound<'_, PyAny>>,
+        out: Option<&Tensor>,
+    ) -> PyResult<Py<PyAny>> {
+        match (device, out) {
+            (Some(_), Some(_)) => Err(PyTypeError::new_err(
+                "to_hbm() takes either a Device or out=Tensor[Hbm], not both",
+            )),
+            (None, None) => Err(PyTypeError::new_err(
+                "to_hbm() requires a Device or out=Tensor[Hbm]",
+            )),
+            (None, Some(target)) => {
+                Py::new(py, Self::submit_to_hbm(py, buffer, shape, dtype, target)?)
+                    .map(Py::into_any)
+            }
+            (Some(target), None) => {
+                if let Ok(tensor) = target.cast::<Tensor>() {
+                    return Py::new(
+                        py,
+                        Self::submit_to_hbm(py, buffer, shape, dtype, tensor.get())?,
+                    )
+                    .map(Py::into_any);
+                }
+                if let Ok(device) = target.cast::<Device>() {
+                    let context = device.borrow().shared.clone();
+                    let size = buffer.lock().unwrap_or_else(PoisonError::into_inner).len();
+                    let inner =
+                        prelude::HbmBuffer::alloc(&Context::lock(&context, py).device, size)
+                            .map_err(Error::from)?;
+                    let hbm_buffer = HbmBuffer { inner, context };
+                    let hbm = Self::from_buffer(&hbm_buffer, shape.to_vec(), Element(dtype))?;
+                    let _ = Self::submit_to_hbm(py, buffer, shape, dtype, &hbm)?;
+                    return Py::new(py, hbm).map(Py::into_any);
+                }
+                Err(PyTypeError::new_err("expected a Device or HBM Tensor"))
+            }
+        }
+    }
+
+    fn submit_to_hbm(
+        py: Python<'_>,
+        source: &Arc<Mutex<prelude::HostBuffer>>,
+        shape: &[usize],
+        dtype: Dtype,
+        target: &Tensor,
+    ) -> PyResult<Submitted> {
+        let (target_buffer, target_shape, target_dtype, target_context) = target.as_hbm()?;
+        if target_shape != shape || target_dtype != dtype {
+            return Err(PyValueError::new_err(
+                "host tensor shape or dtype does not match device tensor",
+            ));
+        }
+        let mut dest = target_buffer.alias(..).map_err(Error::from)?;
+        if dest.size() == 0 {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let memory = Arc::clone(source);
+        Submitted::new(
+            py,
+            Context::transfer(target_context, py, async move |device| {
+                let memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+                let chips = usize::from(device.topology().chips);
+                let copy: Running = if chips == 1 {
+                    Box::pin(
+                        memory
+                            .slice(..)?
+                            .to_hbm(&mut device.pdma)
+                            .output(&mut dest)
+                            .submit(),
+                    )
+                } else {
+                    let slice = memory.slice(..)?;
+                    let bytes = slice.bytes()?;
+                    let copies = prelude::HostBuffer::from(bytes.repeat(chips).as_slice());
+                    Box::pin(copies.to_hbm(&mut device.pdma).output(&mut dest).submit())
+                };
+                Ok(copy)
+            })?,
+        )
+    }
+
+    fn submit_to_host(
+        py: Python<'_>,
+        source_buffer: &prelude::HbmBuffer,
+        shape: &[usize],
+        dtype: Dtype,
+        context: &Shared,
+        target: &Tensor,
+    ) -> PyResult<Submitted> {
+        let (host_buffer, host_shape, host_dtype) = target.as_host()?;
+        if host_shape != shape || host_dtype != dtype {
+            return Err(PyValueError::new_err(
+                "host tensor shape or dtype does not match device tensor",
+            ));
+        }
+        let source = source_buffer.alias(..).map_err(Error::from)?;
+        if source.size() == 0 {
+            return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
+        }
+        let memory = Arc::clone(host_buffer);
+        Submitted::new(
+            py,
+            Context::transfer(context, py, async move |device| {
+                let mut memory = memory.lock().unwrap_or_else(PoisonError::into_inner);
+                Ok::<Running, _>(Box::pin(
+                    source
+                        .slice(0, ..)?
+                        .to_host(&mut device.pdma)
+                        .output(memory.slice_mut(..)?)
+                        .submit(),
+                ))
+            })?,
+        )
     }
 }
 
@@ -1027,11 +1600,11 @@ mod dlpack {
 }
 
 impl dlpack::Tensor {
-    /// Copy the elements in logical order into a new `HostTensor`.
+    /// Copy the elements in logical order into a new host `Tensor`.
     ///
     /// # Safety
     /// `self` points at live exporter memory described by its shape and strides.
-    unsafe fn to_host(&self) -> PyResult<HostTensor> {
+    unsafe fn to_host(&self) -> PyResult<Tensor> {
         const CPU: i32 = 1;
         if self.device[0] != CPU {
             return Err(PyValueError::new_err("from_dlpack requires host memory"));
@@ -1050,11 +1623,7 @@ impl dlpack::Tensor {
         let length = element.bytes(&shape)?;
         let Element(dtype) = element;
         if length == 0 {
-            return Ok(HostTensor {
-                buffer: Vec::<u8>::new().into(),
-                shape,
-                dtype,
-            });
+            return Ok(Tensor::from_host_buffer(Vec::new().into(), shape, dtype));
         }
         let width = dtype.size();
         let base = unsafe { self.data.add(self.offset as usize) };
@@ -1095,11 +1664,7 @@ impl dlpack::Tensor {
                 .copied()
                 .collect()
         };
-        Ok(HostTensor {
-            buffer: bytes.into(),
-            shape,
-            dtype,
-        })
+        Ok(Tensor::from_host_buffer(bytes.into(), shape, dtype))
     }
 }
 
@@ -1112,14 +1677,12 @@ pub(crate) mod tests {
     use pyo3::types::PyDict;
     use std::ffi::CStr;
 
-    /// Run `code` with `HostTensor`, `HostBuffer` and NumPy (`np`) in scope.
+    /// Run `code` with `Tensor`, `HostBuffer` and NumPy (`np`) in scope.
     fn run(code: &CStr) {
         Python::initialize();
         Python::attach(|py| {
             let scope = PyDict::new(py);
-            scope
-                .set_item("HostTensor", py.get_type::<HostTensor>())
-                .unwrap();
+            scope.set_item("Tensor", py.get_type::<Tensor>()).unwrap();
             scope
                 .set_item("HostBuffer", py.get_type::<HostBuffer>())
                 .unwrap();
@@ -1222,15 +1785,15 @@ pub(crate) mod tests {
     }
 
     /// Dtypes outside the supported element types are refused with `ValueError` by every way of
-    /// making a `HostTensor`.
+    /// making a host `Tensor`.
     #[test]
     fn refuses_unsupported_dtypes() {
         run(c"
 for dtype in ('complex64',):
     for make in (
-        lambda: HostTensor([1], dtype=dtype),
-        lambda: HostTensor.empty([1], dtype=dtype),
-        lambda: HostTensor.from_dlpack(np.zeros(1, dtype=dtype)),
+        lambda: Tensor([1], dtype=dtype),
+        lambda: Tensor.empty([1], dtype=dtype),
+        lambda: Tensor.from_dlpack(np.zeros(1, dtype=dtype)),
     ):
         try:
             make()
@@ -1248,7 +1811,7 @@ for dtype in ('complex64',):
         run(c"
 for dtype in ('bool', 'uint8', 'int8', 'int16', 'int32', 'int64', 'float16', 'float32', 'float64'):
     values = np.array([0, 1, 1], dtype=dtype)
-    for host in (HostTensor(values.tolist(), dtype=dtype), HostTensor.from_dlpack(values)):
+    for host in (Tensor(values.tolist(), dtype=dtype), Tensor.from_dlpack(values)):
         assert host.dtype == dtype
         np.testing.assert_array_equal(host.numpy(), values)
 ");
@@ -1266,9 +1829,9 @@ class Legacy:
         return self.array.__dlpack__()
 
 frozen = np.frombuffer(np.arange(4, dtype=np.int32).tobytes(), dtype=np.int32)
-np.testing.assert_array_equal(HostTensor.from_dlpack(frozen).numpy(), frozen)
+np.testing.assert_array_equal(Tensor.from_dlpack(frozen).numpy(), frozen)
 legacy = Legacy(np.arange(3, dtype=np.int32))
-np.testing.assert_array_equal(HostTensor.from_dlpack(legacy).numpy(), [0, 1, 2])
+np.testing.assert_array_equal(Tensor.from_dlpack(legacy).numpy(), [0, 1, 2])
 ");
     }
 
@@ -1279,7 +1842,7 @@ np.testing.assert_array_equal(HostTensor.from_dlpack(legacy).numpy(), [0, 1, 2])
         run(c"
 import ctypes
 
-class Tensor(ctypes.Structure):
+class DlTensor(ctypes.Structure):
     _fields_ = [
         ('data', ctypes.c_void_p), ('device', ctypes.c_int32 * 2), ('ndim', ctypes.c_int32),
         ('dtype', ctypes.c_uint8 * 2), ('lanes', ctypes.c_uint16),
@@ -1288,7 +1851,7 @@ class Tensor(ctypes.Structure):
     ]
 
 class Managed(ctypes.Structure):
-    _fields_ = [('tensor', Tensor), ('context', ctypes.c_void_p), ('deleter', ctypes.c_void_p)]
+    _fields_ = [('tensor', DlTensor), ('context', ctypes.c_void_p), ('deleter', ctypes.c_void_p)]
 
 capsule = ctypes.pythonapi.PyCapsule_New
 capsule.restype = ctypes.py_object
@@ -1320,7 +1883,7 @@ def axis(tensor):
 def lanes(tensor):
     tensor.lanes = 2
 
-np.testing.assert_array_equal(HostTensor.from_dlpack(Exporter(lambda _: None)).numpy(), [0, 1, 2])
+np.testing.assert_array_equal(Tensor.from_dlpack(Exporter(lambda _: None)).numpy(), [0, 1, 2])
 for edit, reason in (
     (device, 'from_dlpack requires host memory'),
     (rank, 'negative rank'),
@@ -1328,7 +1891,7 @@ for edit, reason in (
     (lanes, 'unsupported tensor dtype'),
 ):
     try:
-        HostTensor.from_dlpack(Exporter(edit))
+        Tensor.from_dlpack(Exporter(edit))
     except ValueError as error:
         assert str(error) == reason, error
     else:
@@ -1341,7 +1904,7 @@ for edit, reason in (
     fn copies_strided_dlpack_in_order() {
         run(c"
 source = np.arange(12, dtype=np.float32).reshape(3, 4).T
-host = HostTensor.from_dlpack(source)
+host = Tensor.from_dlpack(source)
 assert host.shape == [4, 3]
 np.testing.assert_array_equal(host.numpy(), source)
 ");
@@ -1352,11 +1915,11 @@ np.testing.assert_array_equal(host.numpy(), source)
     #[test]
     fn infers_list_shape_and_dtype() {
         run(c"
-listed = HostTensor([[1, 2, 3], (4, 5, 6)])
+listed = Tensor([[1, 2, 3], (4, 5, 6)])
 assert listed.shape == [2, 3] and listed.dtype == 'int32'
 np.testing.assert_array_equal(listed.numpy(), [[1, 2, 3], [4, 5, 6]])
-assert HostTensor([1, 2.5]).dtype == 'float32'
-halves = HostTensor([1.0, -2.0], dtype='bfloat16').numpy()
+assert Tensor([1, 2.5]).dtype == 'float32'
+halves = Tensor([1.0, -2.0], dtype='bfloat16').numpy()
 assert halves.dtype == np.float32
 np.testing.assert_array_equal(halves, [1.0, -2.0])
 ");
@@ -1383,13 +1946,13 @@ for values, dtype, reason in (
     ([1.0], 'float8_e5m2', dlpack),
 ):
     try:
-        HostTensor(values, dtype=dtype)
+        Tensor(values, dtype=dtype)
     except ValueError as error:
         assert str(error) == reason, (values, dtype, error)
     else:
         raise AssertionError(f'{values} as {dtype} must be refused')
 for values, dtype in (([255], 'uint8'), ([-128], 'int8'), ([2**15 - 1], 'int16')):
-    assert HostTensor(values, dtype=dtype).numpy().tolist() == values
+    assert Tensor(values, dtype=dtype).numpy().tolist() == values
 ");
     }
 
@@ -1398,17 +1961,17 @@ for values, dtype in (([255], 'uint8'), ([-128], 'int8'), ([2**15 - 1], 'int16')
     #[test]
     fn refuses_shapes_whose_size_overflows() {
         run(c"
-empty = HostTensor.empty([2, 3], dtype='float32')
+empty = Tensor.empty([2, 3], dtype='float32')
 assert empty.shape == [2, 3] and empty.dtype == 'float32'
 np.testing.assert_array_equal(empty.numpy(), np.zeros((2, 3), dtype=np.float32))
 try:
-    HostTensor.empty([2**62], dtype='float32')
+    Tensor.empty([2**62], dtype='float32')
 except ValueError as error:
     assert str(error) == 'tensor size overflows', error
 else:
     raise AssertionError('a shape of 2**64 bytes must be refused')
 try:
-    HostTensor.empty([2**61], dtype='float32')
+    Tensor.empty([2**61], dtype='float32')
 except MemoryError as error:
     reason = \"memory allocation failed because the computed capacity exceeded the collection's maximum\"
     assert str(error) == reason, error
@@ -1424,7 +1987,7 @@ else:
         run_on_device(
             c"
 buffer = engine.HbmBuffer(device, 16)
-host = engine.HostTensor([1, 2, 3])
+host = engine.Tensor([1, 2, 3])
 for transfer in (
     lambda: engine.HostBuffer(8).to_hbm(buffer),
     lambda: buffer.to_host(engine.HostBuffer(8)),
@@ -1455,7 +2018,7 @@ assert host.numpy().tolist() == [1, 2, 3]
             assert!(
                 !Bound::new(
                     py,
-                    Transfer::new(py, Box::pin(std::future::pending())).unwrap(),
+                    Submitted::new(py, Box::pin(std::future::pending())).unwrap(),
                 )
                 .unwrap()
                 .call_method0("done")
@@ -1473,7 +2036,7 @@ assert host.numpy().tolist() == [1, 2, 3]
         Python::initialize();
         Python::attach(|py| {
             let mut polled = false;
-            let failing = Transfer::new(
+            let failing = Submitted::new(
                 py,
                 Box::pin(std::future::poll_fn(move |context| {
                     context.waker().wake_by_ref();
@@ -1484,7 +2047,7 @@ assert host.numpy().tolist() == [1, 2, 3]
                     }
                 })),
             )
-            .and_then(|transfer| Bound::new(py, transfer))
+            .and_then(|submitted| Bound::new(py, submitted))
             .unwrap();
             for ask in ["wait", "done", "wait"] {
                 let failure = failing.call_method0(ask).unwrap_err();
@@ -1510,9 +2073,9 @@ import struct
 
 buffer = engine.HbmBuffer(device, 16)
 engine.HostBuffer(struct.pack('<4i', 4, 3, 2, 1)).to_hbm(buffer)
-assert engine.HbmTensor(buffer, [4], 'int32').to_host().numpy().tolist() == [4, 3, 2, 1]
+assert engine.Tensor.from_buffer(buffer, [4], 'int32').to_host().numpy().tolist() == [4, 3, 2, 1]
 try:
-    engine.HbmTensor(buffer, [5], 'int32')
+    engine.Tensor.from_buffer(buffer, [5], 'int32')
 except ValueError as error:
     assert str(error) == 'tensor exceeds device storage', error
 else:
@@ -1548,10 +2111,10 @@ for offset, size, reason in ((1, 8, aligned), (0, 4, aligned), (8, 16, outside),
     fn slices_consecutive_rows() {
         run_on_device(
             c"
-rows = engine.HostTensor([[0, 1], [2, 3], [4, 5], [6, 7]]).to_hbm(device)
+rows = engine.Tensor([[0, 1], [2, 3], [4, 5], [6, 7]]).to_hbm(device)
 assert rows[1:3].shape == [2, 2]
 assert rows[1:3].to_host().numpy().tolist() == [[2, 3], [4, 5]]
-scalar = engine.HbmTensor(engine.HbmBuffer(device, 8), [], 'int64')
+scalar = engine.Tensor.from_buffer(engine.HbmBuffer(device, 8), [], 'int64')
 for take, reason in (
     (lambda: scalar[0:1], 'row is out of bounds'),
     (lambda: rows[::2], 'a row slice steps by one row'),
@@ -1585,18 +2148,32 @@ for buffer, offset, size in ((host, 0, 0), (host, 24, 16), (host, 2**63, 2**63),
     }
 
     /// Copies through host slices move exactly the slices' bytes, which the slices' buffer protocol
-    /// reads back.
+    /// reads back, across allocating, `out=`, and batched `Device` forms.
     #[test]
     fn copies_through_host_slices() {
         run_on_device(
             c"
 data = engine.HostBuffer(bytes(range(64)))
-buffer = engine.HbmBuffer(device, 32)
-data.slice(8, 32).to_hbm(buffer).wait()
+buffer = data.slice(8, 32).to_hbm(device)
+assert bytes(buffer.to_host()) == bytes(range(8, 40))
 back = engine.HostBuffer(64)
-buffer.slice(8, 16).to_host(back.slice(40, 16)).wait()
+buffer.slice(8, 16).to_host(out=back.slice(40, 16)).wait()
 assert bytes(back) == bytes(40) + bytes(range(16, 32)) + bytes(8)
 assert bytes(back.slice(40, 16)) == bytes(range(16, 32))
+target = engine.HbmBuffer(device, 32)
+data.slice(0, 32).to_hbm(out=target).wait()
+assert bytes(target.to_host()) == bytes(range(32))
+batch_out = engine.HostBuffer(32)
+device.to_hbm([(data.slice(0, 16), target.slice(0, 16)), (data.slice(32, 16), target.slice(16, 16))]).wait()
+device.to_host([(target.slice(0, 16), batch_out.slice(16, 16)), (target.slice(16, 16), batch_out.slice(0, 16))]).wait()
+assert bytes(batch_out) == bytes(range(32, 48)) + bytes(range(16))
+src_tensor = engine.Tensor([10, 20, 30, 40])
+dst_tensor = engine.Tensor.empty([4], dtype='int32')
+hbm_tensor = src_tensor.to_hbm(device)
+hbm_tensor.to_host(out=dst_tensor).wait()
+assert dst_tensor.numpy().tolist() == [10, 20, 30, 40]
+engine.Tensor([40, 30, 20, 10]).to_hbm(out=hbm_tensor).wait()
+assert hbm_tensor.to_host().numpy().tolist() == [40, 30, 20, 10]
 ",
         );
     }

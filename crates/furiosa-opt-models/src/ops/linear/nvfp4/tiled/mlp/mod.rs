@@ -6,9 +6,11 @@ use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 pub use down::Down;
 use furiosa_opt_std::prelude::*;
+use std::collections::VecDeque;
 
 mod compact;
 pub mod down;
@@ -18,28 +20,42 @@ mod restored_compact;
 
 /// The paired gate/up projections and partitioned down projection of a gated MLP.
 #[derive(DeviceSend, crate::load::Load)]
-pub struct Mlp<H: AxisName, I: AxisName> {
-    pub gate_proj: Panels<H, I>,
-    pub up_proj: Panels<H, I>,
-    pub down_proj: Down<I, H>,
+pub struct Mlp<H: AxisName, I: AxisName, X: Memory = Hbm> {
+    pub gate_proj: Panels<H, I, X>,
+    pub up_proj: Panels<H, I, X>,
+    pub down_proj: Down<I, H, X>,
 }
-impl<H: AxisName, I: AxisName, const N: usize> View<N> for Mlp<H, I> {
-    type Storage = <(Panels<H, I>, (Panels<H, I>, Down<I, H>)) as View<N>>::Storage;
+impl<H: AxisName, I: AxisName, X: Memory, const N: usize> View<N> for Mlp<H, I, X>
+where
+    Panels<H, I, X>: View<N, Layer = Panels<H, I, X>>,
+    Down<I, H, X>: View<N, Layer = Down<I, H, X>>,
+{
+    type Storage = <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::Storage;
     type Layer = Self;
+    const IN_PLACE: bool =
+        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::IN_PLACE;
     fn view(storage: &Self::Storage, layer: usize) -> Self {
         let (gate_proj, (up_proj, down_proj)) =
-            <(Panels<H, I>, (Panels<H, I>, Down<I, H>)) as View<N>>::view(storage, layer);
+            <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::view(storage, layer);
         Self {
             gate_proj,
             up_proj,
             down_proj,
         }
     }
-    fn stack(layers: [Self; N], cx: &mut crate::load::Context<'_>) -> Self::Storage {
-        <(Panels<H, I>, (Panels<H, I>, Down<I, H>)) as View<N>>::stack(
+    fn stack(
+        layers: [Self; N],
+        cx: &mut crate::load::Context<'_>,
+    ) -> Result<Self::Storage, crate::load::LoadError> {
+        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::stack(
             layers.map(|layer| (layer.gate_proj, (layer.up_proj, layer.down_proj))),
             cx,
         )
+    }
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::collect_backings(
+            storage, backings,
+        );
     }
 }
 
@@ -338,8 +354,8 @@ mod tests {
         let mut device = crate::tests::open(fused.topology());
         let (weight, weight_scale, scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
-            Panels::<Hidden, Intermediate>::reorder::<1, _>,
-            Panels::<Hidden, Intermediate>::reorder::<16, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<1, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<16, _>,
         )
         .await;
         let gate = Panels {
@@ -347,14 +363,14 @@ mod tests {
         };
         let (weight, weight_scale, mut scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
             &mut device,
-            Panels::<Hidden, Intermediate>::reorder::<1, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<1, _>,
             |scales| {
                 // Independent gate/up block factors expose accidental sharing of paired VRF scales.
                 let scales = scales
                     .iter()
                     .map(|scale| f8e4m3::from_f32(2.5 - scale.to_f32()))
                     .collect::<Vec<_>>();
-                Panels::<Hidden, Intermediate>::reorder::<16, _>(&scales)
+                <Panels<Hidden, Intermediate>>::reorder::<16, _>(&scales)
             },
         )
         .await;
@@ -365,8 +381,8 @@ mod tests {
         };
         let (weight, weight_scale, scales) = fixtures::weights_with::<Intermediate, Hidden, _, _>(
             &mut device,
-            mlp::Down::<Intermediate, Hidden>::reorder::<1, _>,
-            mlp::Down::<Intermediate, Hidden>::reorder::<16, _>,
+            <mlp::Down<Intermediate, Hidden>>::reorder::<1, _>,
+            <mlp::Down<Intermediate, Hidden>>::reorder::<16, _>,
             // Select terms from both intermediate-feature clusters for each output.
             |out, term| ((out % 16 + 8 * (term % 2)) % 16) * 896 + term * 128 + out % 128,
         )
@@ -389,7 +405,7 @@ mod tests {
                 key: crate::load::Named(projection(&mut device).await),
                 value: crate::load::Named(projection(&mut device).await),
             };
-            let norm = Norm::new(Weight::new(
+            let norm = Norm::<crate::tensor::memory::Hbm>::new(Weight::new(
                 fixtures::upload::<bf16, m![Hidden]>(
                     &mut device.pdma,
                     vec![bf16::from_f32(1.0); 4096],
@@ -439,8 +455,8 @@ mod tests {
     async fn projection<O: AxisName>(device: &mut Device) -> QkvProjection<Hidden, O> {
         let (weight, weight_scale, scales) = fixtures::weights::<Hidden, O, _, _>(
             device,
-            QkvProjection::<Hidden, O>::reorder::<1, _>,
-            QkvProjection::<Hidden, O>::reorder::<16, _>,
+            <QkvProjection<Hidden, O>>::reorder::<1, _>,
+            <QkvProjection<Hidden, O>>::reorder::<16, _>,
         )
         .await;
         QkvProjection {
@@ -559,8 +575,8 @@ mod tests {
         let (weight, weight_scale, scales) = dense_weights::<Hidden, Intermediate, _, _>(
             &mut device,
             0,
-            Panels::<Hidden, Intermediate>::reorder::<1, _>,
-            Panels::<Hidden, Intermediate>::reorder::<16, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<1, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<16, _>,
         )
         .await;
         let gate_proj = Panels {
@@ -569,8 +585,8 @@ mod tests {
         let (weight, weight_scale, scales) = dense_weights::<Hidden, Intermediate, _, _>(
             &mut device,
             1,
-            Panels::<Hidden, Intermediate>::reorder::<1, _>,
-            Panels::<Hidden, Intermediate>::reorder::<16, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<1, _>,
+            <Panels<Hidden, Intermediate>>::reorder::<16, _>,
         )
         .await;
         let up_proj = Panels {
@@ -579,8 +595,8 @@ mod tests {
         let (weight, weight_scale, scales) = dense_weights::<Intermediate, Hidden, _, _>(
             &mut device,
             2,
-            mlp::Down::<Intermediate, Hidden>::reorder::<1, _>,
-            mlp::Down::<Intermediate, Hidden>::reorder::<16, _>,
+            <mlp::Down<Intermediate, Hidden>>::reorder::<1, _>,
+            <mlp::Down<Intermediate, Hidden>>::reorder::<16, _>,
         )
         .await;
         let mlp = mlp::Mlp {

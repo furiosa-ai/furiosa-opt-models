@@ -8,12 +8,15 @@ use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{self, Cache, Keep, Request, Rows};
-use furiosa_opt_engine::{Checkpoint, Decoder, Load, LoadError, Quantization};
+use furiosa_opt_engine::decoder::{
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
+};
+use furiosa_opt_engine::{
+    Checkpoint, Decoder, Hbm, Load, LoadError, Quantization, Storage, Tensor,
+};
 use furiosa_opt_models::load::Context;
-use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
-use furiosa_opt_models::models::decoder::{form, launch};
+use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::ops::linear::query::matrix::Width;
 use furiosa_opt_models::tensor::form::fp8::Granularity;
 use furiosa_opt_std::prelude::*;
@@ -63,9 +66,6 @@ type Intermediate = <Size as Geometry>::Intermediate;
 type Queries = <Size as Geometry>::Queries;
 /// The features of the key or of the value heads.
 type Pairs = Width<KvHeads, Head>;
-
-/// The Qwen3-0.6B causal line whose projections hold form `F`.
-type Line<F> = launch::Model<Size, F>;
 
 /// A channel-scaled projection of `In`-wide rows to `Out` features, in HBM.
 type Projection<In, Out> =
@@ -167,29 +167,33 @@ fn joined(parts: [&[u8]; 3]) -> Vec<u8> {
         .collect()
 }
 
-/// One request a call: the token at `position` appended after the `position` cached ones.
-async fn request(device: &mut Device, token: i32, position: usize) -> Request {
-    let ids = HostBufferSlice::from(&token.to_le_bytes()[..])
+/// One sequence a call: the token at `position` appended after the `position` cached ones.
+async fn batch(device: &mut Device, token: i32, position: usize) -> Batch {
+    let buffer = HostBufferSlice::from(&token.to_le_bytes()[..])
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    Request {
-        rows: vec![BLOCKS.to_vec()],
-        cached: position,
-        tokens: Rows::new(&ids, 0..1).unwrap(),
-        keep: Keep::Last,
-        adapter: None,
-        positions: None,
-        mask: None,
-        overrides: Vec::new(),
+    Batch {
+        input: Input::Ids(Tensor::<Hbm>::new(buffer, vec![1], Dtype::I32)),
+        position: Position::Sequential,
+        sequences: vec![Sequence {
+            len: 1,
+            history: History {
+                tokens: position,
+                groups: vec![cache::Slot::Paged(BLOCKS.to_vec())],
+            },
+            mask: Mask::Causal,
+            keep: Keep::Last,
+            adapter: None,
+        }],
     }
 }
 
 /// The I32 token of a one-row output, read back once its call completed.
-async fn token(device: &mut Device, tokens: decoder::HbmTensor) -> i32 {
+async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
     let mut host = [0; 4];
     tokens
-        .buffer
+        .buffer()
         .to_host(&mut device.pdma)
         .output(&mut host[..])
         .await
@@ -270,28 +274,20 @@ fn continues_the_prompt_quantized_at_load() {
     let checkpoint = checkpoint();
     let mut device = device();
     for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
-        let model = Decoder::new(
+        let model = Decoder::<Storage>::open(
             &checkpoint,
             decoder::Options::new().quantization(quantization),
         )
+        .unwrap()
+        .to_hbm(&mut device)
         .unwrap();
-        let weights = model.load(&mut device, &checkpoint).unwrap();
         runtime().block_on(async {
             let cache = Cache::new(&mut device, &model.limits().cache, 4).unwrap();
             let (mut selected, mut continued) = (0, Vec::new());
             for position in 0..QWEN.len() + CONTINUATION.len() - 1 {
                 let input = QWEN.get(position).copied().unwrap_or(selected);
-                let request = request(&mut device, input, position).await;
-                let tokens = model
-                    .forward(
-                        &mut device,
-                        &weights,
-                        &cache,
-                        std::slice::from_ref(&request),
-                        &[],
-                    )
-                    .await
-                    .unwrap();
+                let call = batch(&mut device, input, position).await;
+                let tokens = model.forward(&mut device, &cache, &call).await.unwrap();
                 selected = token(&mut device, tokens).await;
                 if position + 1 >= QWEN.len() {
                     continued.push(selected);
@@ -317,15 +313,16 @@ fn selects_the_line_of_the_quantization_from_the_config() {
     };
     let online = |quantization| decoder::Options::new().quantization(quantization);
     let precision = |options: decoder::Options, checkpoint: &Checkpoint| {
-        let selected = Decoder::new(checkpoint, options).unwrap();
+        let selected = Decoder::<Storage>::open(checkpoint, options).unwrap();
         (selected.size(), selected.precision())
     };
-    let refusal = |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::new(
-        checkpoint, options,
-    ) {
-        Err(LoadError::InvalidData { name, .. }) => name,
-        other => panic!("{:?} is not `InvalidData`", other.map(drop)),
-    };
+    let refusal =
+        |options: decoder::Options, checkpoint: &Checkpoint| match Decoder::<Storage>::open(
+            checkpoint, options,
+        ) {
+            Err(LoadError::InvalidData { name, .. }) => name,
+            other => panic!("{:?} is not `InvalidData`", other.map(drop)),
+        };
     for stored in [
         Checkpoint::new(directory.path(), Some(config.clone())).unwrap(),
         declaring(serde_json::Value::Null),
@@ -334,12 +331,12 @@ fn selects_the_line_of_the_quantization_from_the_config() {
             precision(decoder::Options::new(), &stored),
             ("0.6B", Dtype::BF16)
         );
-        assert_eq!(Line::<form::Affine>::scope(&stored).unwrap(), "");
-        assert!(Line::<form::ChannelScaled>::scope(&stored).is_err());
         for granularity in [Granularity::Tensor, Granularity::Channel] {
             let quantized = stored.quantized(granularity).unwrap();
-            assert!(Line::<form::Affine>::scope(&quantized).is_err());
-            assert_eq!(Line::<form::ChannelScaled>::scope(&quantized).unwrap(), "");
+            assert_eq!(
+                precision(decoder::Options::new(), &quantized),
+                ("0.6B", Dtype::F8_E4M3)
+            );
         }
         for quantization in [Quantization::Fp8PerTensor, Quantization::Fp8PerChannel] {
             assert_eq!(

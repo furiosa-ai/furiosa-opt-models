@@ -41,4 +41,4 @@ furiosa = "furiosa_opt_sglang:register"
 module-root = ""
 
 [tool.uv.sources]
-furiosa-opt-engine = { path = "../../crates/furiosa-opt-engine" }
+furiosa-opt-engine = { path = "../../crates/furiosa-opt-python" }

@@ -2,14 +2,14 @@
 //! The catalog tree uses PR #457's resident QKV, tiled MLP and input-partitioned O kernels.
 
 use crate::load::{Checkpoint, Context, Load, LoadError, Named};
+use crate::models::Family;
 use crate::models::config::{Exclusion, Exclusions, Scheme, compiled, decoder, scaling::Spectrum};
 use crate::models::decoder::{
     attention::{self, Geometry, Head, KvHeads, qwen3},
     form, launch,
 };
-use crate::models::{Class, Family, Implements};
 use crate::modules::attention::Projection;
-use crate::modules::generic::collection::Stack;
+use crate::modules::generic::collection::{Stack, View};
 use crate::ops::attention::full;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
 use crate::ops::linear::nvfp4::tiled::{mlp::Mlp, output::Output, qkv::QkvProjection};
@@ -46,12 +46,15 @@ impl Mode for Invariant {
 
 /// The served causal model: a native catalog tree and validated, unused cache calibration.
 #[derive(DeviceSend, Load)]
-pub struct ForCausalLM<M: Mode = Adaptive> {
+pub struct ForCausalLM<M: Mode = Adaptive, X: Memory = Hbm>
+where
+    Layer<X>: View<DEPTH>,
+{
     #[load(rename = "")]
     pub model: attention::ForCausalLM<
         Size,
-        launch::Over<Size, Body, form::Nvfp4BlockScaled<W4A16>>,
-        qwen3::LmHead<Size, Hbm>,
+        launch::Over<Size, Body<X>, form::Nvfp4BlockScaled<W4A16>, X>,
+        qwen3::LmHead<Size, X>,
         form::Nvfp4BlockScaled<W4A16>,
     >,
     #[load(rename = "", with = calibration)]
@@ -60,31 +63,56 @@ pub struct ForCausalLM<M: Mode = Adaptive> {
 }
 
 /// Source: <https://github.com/huggingface/transformers/blob/v4.55.0/src/transformers/models/llama/modeling_llama.py>.
-pub type Catalog = attention::Qwen2ForCausalLM<
+pub type Catalog<Mem = Hbm> = attention::Qwen2ForCausalLM<
     Named<
         "embed_tokens",
-        Embedding<Vocabulary, Hidden, Chip, Weight<m![Vocabulary, Hidden], Chip>>,
+        Embedding<
+            Vocabulary,
+            Hidden,
+            Chip,
+            Weight<
+                m![Vocabulary, Hidden],
+                Chip,
+                <Mem as Memory>::Tensor<bf16, Chip, m![Vocabulary, Hidden]>,
+            >,
+        >,
     >,
-    Qkv,
+    Qkv<Mem>,
     Rotary<Head, Head, bf16>,
     Scatter,
     Gather,
     full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
-    Named<"o_proj", Output<QWidth, Hidden>>,
-    Mlp<Hidden, Intermediate>,
-    Norm,
+    Named<"o_proj", Output<QWidth, Hidden, Mem>>,
+    Mlp<Hidden, Intermediate, Mem>,
+    Norm<Mem>,
     Add,
-    qwen3::LmHead<Size, Hbm>,
+    qwen3::LmHead<Size, Mem>,
     DEPTH,
     Stack,
 >;
-pub type Body = Catalog::Body;
-pub type Qkv = Projection<
-    Named<"q_proj", QkvProjection<Hidden, QWidth>>,
-    Named<"k_proj", QkvProjection<Hidden, KvWidth>>,
-    Named<"v_proj", QkvProjection<Hidden, KvWidth>>,
+pub type Layer<X = Hbm> = attention::Qwen2Layer<
+    Qkv<X>,
+    Rotary<Head, Head, bf16>,
+    Scatter,
+    Gather,
+    full::Attention<PhantomData<(KvHeads, Groups, Head)>, F32<SCALE>>,
+    Named<"o_proj", Output<QWidth, Hidden, X>>,
+    Mlp<Hidden, Intermediate, X>,
+    Norm<X>,
+    Add,
 >;
-pub type Norm = RmsNorm<Hidden, EPSILON, Chip>;
+pub type Body<Mem = Hbm> = Catalog<Mem>::Body;
+pub type Qkv<X = Hbm> = Projection<
+    Named<"q_proj", QkvProjection<Hidden, QWidth, X>>,
+    Named<"k_proj", QkvProjection<Hidden, KvWidth, X>>,
+    Named<"v_proj", QkvProjection<Hidden, KvWidth, X>>,
+>;
+pub type Norm<X = Hbm> = RmsNorm<
+    Hidden,
+    EPSILON,
+    Chip,
+    Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
+>;
 
 /// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
 pub struct Size;
@@ -101,7 +129,7 @@ const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
 
 impl Geometry for Size {
     const SIZE: &'static str = "8B";
-    const FAMILY: &'static str = "llama";
+    const MODEL_TYPE: &'static str = "llama";
     type Queries = QWidth;
     type Hidden = Hidden;
     type Intermediate = Intermediate;
@@ -171,26 +199,6 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
         Ok(Self)
     }
 }
-impl<M: Mode> Implements for ForCausalLM<M> {
-    const SIZE: &'static str = "8B";
-    const CLASS: Class = Class {
-        family: "llama",
-        name: "ForCausalLM",
-    };
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        Size::parse(source.config()).map_err(|error| {
-            let name = "config.json".into();
-            let reason = error.to_string();
-            match error.kind() {
-                io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })?;
-        use crate::models::decoder::Form;
-        <form::Nvfp4BlockScaled<W4A16> as Form>::REQUIREMENT.admits(source)?;
-        Ok("")
-    }
-}
 
 /// Validate both calibrated cache scales of every layer. BF16 KV uses neither scale.
 #[derive(DeviceSend, Load)]
@@ -239,13 +247,6 @@ mod tests {
         }"#,
         )
         .unwrap()
-    }
-
-    #[test]
-    fn admits_the_pinned_modelopt_checkpoint() {
-        let source = Checkpoint::new(tempfile::tempdir().unwrap().path(), Some(config())).unwrap();
-        assert_eq!(ForCausalLM::<Adaptive>::scope(&source).unwrap(), "");
-        assert_eq!(ForCausalLM::<Invariant>::scope(&source).unwrap(), "");
     }
 
     #[test]

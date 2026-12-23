@@ -101,24 +101,20 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("weight", "", |cx| {
-                cx.rule(
-                    |cx| Folded::<C, T, B>::coefficients(from, cx),
-                    |cx, host| {
-                        <&mut Coefficients<Lifted, C1024, K7, C, T> as Load<_>>::load(
-                            cx,
-                            (&mut into.weight, host),
-                        )
-                        .map(drop)
-                    },
-                )
+                if let Some(host) = cx.optional(|cx| Folded::<C, T, B>::coefficients(from, cx))? {
+                    <&mut Coefficients<Lifted, C1024, K7, C, T> as Load<_>>::load(
+                        cx,
+                        (&mut into.weight, host),
+                    )?;
+                }
+                Ok(())
             })?;
             cx.field("bias", "decoder.conv_pre.bias", |cx| {
-                cx.rule(
-                    |cx| Folded::<C, T, B>::bias(from, cx),
-                    |cx, host| <&mut B as Load<_>>::load(cx, (&mut into.bias, host)).map(drop),
-                )
+                if let Some(host) = cx.optional(|cx| Folded::<C, T, B>::bias(from, cx))? {
+                    <&mut B as Load<_>>::load(cx, (&mut into.bias, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }

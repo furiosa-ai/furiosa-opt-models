@@ -57,8 +57,6 @@ jobs:
             sglang:
               - 'integrations/furiosa-opt-sglang/**'
             shared:
-              - 'crates/furiosa-opt-engine/python/**'
-              - 'crates/furiosa-opt-engine/pyproject.toml'
               - 'integrations/*.py'
               - 'pyproject.toml'
               - 'uv.lock'
@@ -99,8 +97,6 @@ jobs:
               - '!uv.lock'
               - '!crates/furiosa-opt-engine/Cargo.toml'
               - '!crates/furiosa-opt-engine/README.md'
-              - '!crates/furiosa-opt-engine/pyproject.toml'
-              - '!crates/furiosa-opt-engine/python/**'
               - '!crates/furiosa-opt-engine/src/**'
               - '!crates/furiosa-opt-engine/tests/**'
               - '!crates/furiosa-opt-python/**'

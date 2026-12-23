@@ -526,7 +526,7 @@ mod tests {
 #[cfg(test)]
 mod update_tests {
     use super::{Grouped, Layout, Linear};
-    use crate::load::{Checkpoint, Context, Failed, Load, LoadError, Update};
+    use crate::load::{self, Checkpoint, Context, Load, LoadError};
     use crate::tensor::memory::residency::{Path, Residency, Visit};
     use crate::tensor::memory::{Hbm, Memory};
     use furiosa_opt_std::prelude::*;
@@ -624,17 +624,8 @@ mod update_tests {
         source
     }
 
-    fn loaded<'a>(
-        result: Result<Update<'a, Tied<Storage>>, Failed<'a, Tied<Storage>>>,
-    ) -> Update<'a, Tied<Storage>> {
-        match result {
-            Ok(update) => update,
-            Err(Failed::Refused(_, error) | Failed::Poisoned(error)) => panic!("{error}"),
-        }
-    }
-
-    /// Checkpoint updates retain the existing shared allocation, consume matching tied copies,
-    /// wait for a missing target, and refuse malformed data before the affected write.
+    /// Checkpoint overwrites retain the existing shared allocation, consume matching tied copies,
+    /// refuse a tied copy whose target is absent, and refuse malformed data before the affected write.
     #[test]
     fn strict_updates_compare_tied_copies_and_keep_existing_storage() {
         let mut tree =
@@ -654,11 +645,11 @@ mod update_tests {
                     .all(|&value| value == bf16::from_f32(expected))
             );
         };
-        loaded(
-            Update::<Tied<Storage>>::new(&mut tree, None)
-                .load(&chunk(&[("target.weight", 2.0), ("tied.weight", 2.0)])),
+        load::overwrite::<Tied<Storage>>(
+            &mut tree,
+            &chunk(&[("target.weight", 2.0), ("tied.weight", 2.0)]),
+            None,
         )
-        .finish()
         .unwrap();
         assert_value(2.0);
         let mut after = Observe::default();
@@ -666,14 +657,18 @@ mod update_tests {
         assert!(after.0.iter().all(|owner| Arc::ptr_eq(owner, &existing)));
 
         let before = existing.writes.load(Ordering::Relaxed);
-        let update = loaded(
-            Update::<Tied<Storage>>::new(&mut tree, None).load(&chunk(&[("tied.weight", 3.0)])),
-        );
+        assert!(matches!(
+            load::overwrite::<Tied<Storage>>(&mut tree, &chunk(&[("tied.weight", 3.0)]), None),
+            Err(LoadError::Missing(names)) if names == ["target.weight"]
+        ));
         assert_eq!(existing.writes.load(Ordering::Relaxed), before);
         assert_value(2.0);
-        loaded(update.load(&chunk(&[("target.weight", 3.0)])))
-            .finish()
-            .unwrap();
+        load::overwrite::<Tied<Storage>>(
+            &mut tree,
+            &chunk(&[("target.weight", 3.0), ("tied.weight", 3.0)]),
+            None,
+        )
+        .unwrap();
         assert_value(3.0);
 
         for (dtype, shape, reason) in [
@@ -698,34 +693,33 @@ mod update_tests {
                 )
                 .unwrap();
             let before = existing.writes.load(Ordering::Relaxed);
-            match Update::<Tied<Storage>>::new(&mut tree, None).load(&invalid) {
-                Err(Failed::Refused(
-                    _,
-                    LoadError::InvalidData {
-                        name,
-                        reason: actual,
-                    },
-                )) => {
+            match load::overwrite::<Tied<Storage>>(&mut tree, &invalid, None) {
+                Err(LoadError::InvalidData {
+                    name,
+                    reason: actual,
+                }) => {
                     assert_eq!(name, "target.weight");
                     assert_eq!(actual, reason);
                 }
-                Err(Failed::Refused(_, error) | Failed::Poisoned(error)) => panic!("{error}"),
-                Ok(_) => panic!("malformed data must not update the existing projection"),
+                Err(error) => panic!("{error}"),
+                Ok(()) => panic!("malformed data must not update the existing projection"),
             }
             assert_eq!(existing.writes.load(Ordering::Relaxed), before);
             assert_value(3.0);
         }
 
         let before = existing.writes.load(Ordering::Relaxed);
-        match Update::<Tied<Storage>>::new(&mut tree, None)
-            .load(&chunk(&[("target.weight", 3.0), ("tied.weight", 4.0)]))
-        {
-            Err(Failed::Refused(_, LoadError::InvalidData { name, reason })) => {
+        match load::overwrite::<Tied<Storage>>(
+            &mut tree,
+            &chunk(&[("target.weight", 3.0), ("tied.weight", 4.0)]),
+            None,
+        ) {
+            Err(LoadError::InvalidData { name, reason }) => {
                 assert_eq!(name, "tied.weight");
                 assert_eq!(reason, "tied copy differs from target.weight");
             }
-            Err(Failed::Refused(_, error) | Failed::Poisoned(error)) => panic!("{error}"),
-            Ok(_) => panic!("a conflicting stored tie must be refused"),
+            Err(error) => panic!("{error}"),
+            Ok(()) => panic!("a conflicting stored tie must be refused"),
         }
         assert_eq!(
             existing.writes.load(Ordering::Relaxed),

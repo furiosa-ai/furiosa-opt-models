@@ -51,6 +51,20 @@ where
     }
 }
 
+impl<'a, 's, const NAME: &'static str, T: Load<(&'a T, &'s Checkpoint)>>
+    Load<(&'a Named<NAME, T>, &'s Checkpoint)> for Named<NAME, T>
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Named<NAME, T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            cx.field(NAME, NAME, |cx| T::load(cx, (&old.0, from)))
+                .map(Named)
+        })
+    }
+}
+
 impl<'a, const NAME: &'static str, T: Load<&'a U>, U> Load<&'a Named<NAME, U>> for Named<NAME, T> {
     fn load(context: &mut Context<'_>, from: &'a Named<NAME, U>) -> Result<Self, LoadError> {
         context

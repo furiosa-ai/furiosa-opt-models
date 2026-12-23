@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::fs::File;
 use std::io;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,64 +22,71 @@ use safetensors::tensor::TensorView;
 
 use super::{Context, Load, LoadError};
 use crate::tensor::form::fp8::Granularity;
+use crate::tensor::memory::{Storage, Tensor};
 
 /// Tensors by name and the config of one model or pipeline. A tree loads from it into HBM tensor
 /// by tensor; an empty one gathers the chunks of an update.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Checkpoint {
     pub(super) config: serde_json::Value,
-    pub(super) tensors: BTreeMap<String, Stored>,
+    pub(super) tensors: BTreeMap<String, Tensor<Storage>>,
     /// The folder the checkpoint was opened from, which holds its tokenizer; empty in memory.
     pub(super) directory: PathBuf,
     /// How a load quantizes the projections the checkpoint stores in BF16, if it does.
     pub(super) quantization: Option<Granularity>,
 }
 
-/// A tensor's dtype, shape, and where its little-endian bytes are: a range of a mapped file or of a
-/// buffer, or nowhere for a tensor declared without values.
-#[derive(Clone)]
-pub(super) struct Stored {
-    dtype: Dtype,
-    shape: Vec<usize>,
-    bytes: Option<(Bytes, Range<usize>)>,
-}
-
-/// The bytes a stored tensor's range indexes: a mapped file or a buffer.
-type Bytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
-
 impl Checkpoint {
     /// The checkpoint of a model's or a pipeline's `directory`, its tensors mapped, and `config`,
     /// or the directory's own when it is `None`. A name in two files is refused.
     pub fn new(directory: impl AsRef<Path>, config: Option<serde_json::Value>) -> io::Result<Self> {
-        Self::open(directory.as_ref(), config, |path| {
+        Self::open_with(directory.as_ref(), config, |path| {
             // SAFETY: nothing writes the checkpoint's files while it is open.
             let mapping = Arc::new(unsafe { Mmap::map(&File::open(path)?)? });
             let file = SafeTensors::deserialize(&mapping[..])
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
             let mapped = file.tensors().into_iter().map(|(name, view)| {
                 let start = view.data().as_ptr().addr() - mapping.as_ptr().addr();
-                let stored = Stored {
-                    dtype: view.dtype(),
-                    shape: view.shape().to_vec(),
-                    bytes: Some((mapping.clone(), start..start + view.data().len())),
-                };
+                let stored = Tensor::<Storage>::from_mapped(
+                    view.dtype(),
+                    view.shape().to_vec(),
+                    mapping.clone(),
+                    start..start + view.data().len(),
+                );
                 (name, stored)
             });
             Ok(mapped.collect())
         })
     }
 
+    /// Opens a model or pipeline checkpoint from `directory`, delegating to [`Self::new`].
+    pub fn open(
+        directory: impl AsRef<Path>,
+        config: Option<serde_json::Value>,
+    ) -> io::Result<Self> {
+        Self::new(directory, config)
+    }
+
+    /// An in-memory checkpoint built from validated stored [`Tensor`]s, with no config.
+    pub fn from_tensors(tensors: BTreeMap<String, Tensor<Storage>>) -> Self {
+        Self {
+            tensors,
+            ..Self::default()
+        }
+    }
+
     /// This checkpoint with every tensor's bytes copied into host memory, where neither the page
     /// cache's eviction nor a later change to its files reaches them.
     pub fn read(&self) -> Self {
-        let read = |(name, stored): (&String, &Stored)| {
+        let read = |(name, stored): (&String, &Tensor<Storage>)| {
             let bytes = stored.view(name).data().to_vec();
             let range = 0..bytes.len();
-            let stored = Stored {
-                dtype: stored.dtype,
-                shape: stored.shape.clone(),
-                bytes: Some((Arc::new(bytes), range)),
-            };
+            let stored = Tensor::<Storage>::from_mapped(
+                stored.dtype(),
+                stored.shape().to_vec(),
+                Arc::new(bytes),
+                range,
+            );
             (name.clone(), stored)
         };
         Self {
@@ -97,7 +103,7 @@ impl Checkpoint {
     #[cfg(any(test, feature = "test-support"))]
     pub fn declared(directory: impl AsRef<Path>) -> io::Result<Self> {
         use std::io::Read;
-        Self::open(directory.as_ref(), None, |path| {
+        Self::open_with(directory.as_ref(), None, |path| {
             let mut file = File::open(path)?;
             let mut length = [0; 8];
             file.read_exact(&mut length)?;
@@ -107,11 +113,7 @@ impl Checkpoint {
             let header: safetensors::tensor::Metadata = serde_json::from_slice(&header)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             let declared = header.tensors().into_iter().map(|(name, info)| {
-                let stored = Stored {
-                    dtype: info.dtype,
-                    shape: info.shape.clone(),
-                    bytes: None,
-                };
+                let stored = Tensor::<Storage>::declared(info.dtype, info.shape.clone());
                 (name, stored)
             });
             Ok(declared.collect())
@@ -172,9 +174,14 @@ impl Checkpoint {
         self.tensors.get(name).map(|stored| stored.view(name))
     }
 
+    /// Cloned handle to stored tensor `name`, sharing its backing bytes.
+    pub fn tensor(&self, name: &str) -> Option<Tensor<Storage>> {
+        self.tensors.get(name).cloned()
+    }
+
     /// Tensor `name`'s header entry, its dtype and shape, read without its values.
     pub(crate) fn header(&self, name: &str) -> Option<(Dtype, &[usize])> {
-        (self.tensors.get(name)).map(|stored| (stored.dtype, stored.shape.as_slice()))
+        (self.tensors.get(name)).map(|stored| (stored.dtype(), stored.shape()))
     }
 
     /// The names of every tensor, in order.
@@ -322,11 +329,7 @@ impl Checkpoint {
             return Err(invalid("already in the checkpoint".into()));
         }
         let range = 0..data.len();
-        let stored = Stored {
-            dtype,
-            shape: shape.to_vec(),
-            bytes: Some((Arc::new(data), range)),
-        };
+        let stored = Tensor::<Storage>::from_mapped(dtype, shape.to_vec(), Arc::new(data), range);
         self.tensors.insert(name.into(), stored);
         Ok(())
     }
@@ -340,10 +343,10 @@ impl Checkpoint {
     /// The checkpoint of a model's or a pipeline's `directory`, the tensors `read` finds in each of
     /// its files, and `config`, or the directory's own when it is `None`. A name in two files, and
     /// a file `read` refuses as invalid data, are refused naming the file.
-    fn open(
+    fn open_with(
         directory: &Path,
         config: Option<serde_json::Value>,
-        read: impl Fn(&Path) -> io::Result<Vec<(String, Stored)>>,
+        read: impl Fn(&Path) -> io::Result<Vec<(String, Tensor<Storage>)>>,
     ) -> io::Result<Self> {
         /// Every folder below `root/relative` but hidden ones, each before the folders in it.
         fn folders(root: &Path, relative: &Path) -> io::Result<Vec<PathBuf>> {
@@ -457,31 +460,14 @@ impl Checkpoint {
     }
 }
 
-impl Stored {
-    /// The tensor stored as `name`, with its values; a tensor declared without values has none to
-    /// read.
-    pub(super) fn view(&self, name: &str) -> TensorView<'_> {
-        let Some((bytes, range)) = &self.bytes else {
-            panic!(
-                "{name} is declared without values: its checkpoint holds names, dtypes and shapes"
-            );
-        };
-        let view = TensorView::new(
-            self.dtype,
-            self.shape.clone(),
-            &(**bytes).as_ref()[range.clone()],
-        );
-        view.expect("checked when stored")
-    }
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use std::future::IntoFuture;
 
     use super::*;
     use crate::load::Load;
-    use crate::tensor::memory::Memory;
+    use crate::tensor::memory::{Hbm, Host, Memory, Tensor};
+    use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::*;
 
     axes![V = 8, H = 4];
@@ -540,10 +526,7 @@ pub(super) mod tests {
                 }
             };
             context.checkpoint(from, |cx| {
-                cx.rule(
-                    |cx| cx.overwrite::<Value<D, C, S>>(from, write),
-                    |_, ()| Ok(()),
-                )
+                cx.optional(|cx| cx.overwrite::<Value<D, C, S>>(from, write))
             })?;
             Ok(into)
         }
@@ -641,10 +624,6 @@ pub(super) mod tests {
             Some(LoadError::InvalidData { name, reason }) => (name, reason),
             other => panic!("{other:?} is not `InvalidData`"),
         }
-    }
-
-    pub(in crate::load) fn device() -> Device {
-        crate::tests::open(Topology { chips: 1, pes: 8 })
     }
 
     /// The values of an HBM leaf, read back laid out as `E`.
@@ -1053,5 +1032,153 @@ pub(super) mod tests {
             let (found, _) = message.split_once(" at line ").unwrap();
             assert_eq!((error.classify(), found), (category, reason), "{source}");
         }
+    }
+
+    /// `Tensor<Storage>` validates byte lengths, copies into a `Tensor<Host>`, round-trips through
+    /// `Checkpoint::from_tensors` / `tensor` / `open`, and refuses `to_host` when header-only.
+    #[test]
+    fn storage_tensor_validates_bytes_and_stages_to_host() {
+        let raw = bf16s(4, 1.5);
+        let tensor = Tensor::<Storage>::from_bytes(Dtype::BF16, vec![2, 2], raw.clone()).unwrap();
+        assert_eq!(tensor.dtype(), Dtype::BF16);
+        assert_eq!(tensor.shape(), &[2, 2]);
+        assert_eq!(tensor.bytes(), Some(raw.as_slice()));
+        let host = tensor.to_host().unwrap();
+        assert_eq!(host.dtype(), Dtype::BF16);
+        assert_eq!(host.shape(), &[2, 2]);
+        assert_eq!(&host.buffer()[..], raw.as_slice());
+
+        let bad = Tensor::<Storage>::from_bytes(Dtype::BF16, vec![2, 2], vec![0; 3]).unwrap_err();
+        assert_eq!(bad.kind(), io::ErrorKind::InvalidData);
+
+        let mut map = BTreeMap::new();
+        map.insert("w".into(), tensor);
+        let checkpoint = Checkpoint::from_tensors(map);
+        let fetched = checkpoint.tensor("w").unwrap();
+        assert_eq!(fetched.bytes(), Some(raw.as_slice()));
+        assert!(checkpoint.tensor("missing").is_none());
+
+        let files = causal(2.0);
+        let opened = Checkpoint::open(files.path(), None).unwrap();
+        let weight = opened.tensor("model.embed_tokens.weight").unwrap();
+        assert_eq!(weight.dtype(), Dtype::BF16);
+        assert_eq!(weight.shape(), EMBED);
+        assert_eq!(weight.bytes(), Some(bf16s(32, 2.0).as_slice()));
+
+        let declared = Checkpoint::declared(files.path()).unwrap();
+        let header_only = declared.tensor("model.embed_tokens.weight").unwrap();
+        assert_eq!(header_only.dtype(), Dtype::BF16);
+        assert_eq!(header_only.shape(), EMBED);
+        assert!(header_only.bytes().is_none());
+        assert_eq!(
+            header_only.to_host().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    /// `Storage` validates headers, config, and ties without reading weight bytes, clones in O(1),
+    /// and materializes into `Host` on demand.
+    #[test]
+    fn storage_memory_validates_lazily_and_materializes_to_host() {
+        let files = causal(2.0);
+        let declared = Checkpoint::declared(files.path()).unwrap();
+        let _: Causal<Storage> = load(&declared).unwrap();
+
+        let bad_shape = checkpoint(&[("weight", Dtype::BF16, &[8, 5], bf16s(40, 0.0))]);
+        assert_eq!(
+            invalid(load::<Embedding<Storage>>(&bad_shape).err()),
+            (
+                "weight".into(),
+                "shape [8, 5], the leaf holds [8, 4]".into(),
+            )
+        );
+        let bad_dtype = checkpoint(&[("weight", Dtype::I32, EMBED, vec![0; 128])]);
+        assert_eq!(
+            invalid(load::<Embedding<Storage>>(&bad_dtype).err()),
+            ("weight".into(), "stored as I32, the leaf holds BF16".into())
+        );
+        let bad_config = [(
+            "model.embed_tokens.weight",
+            Dtype::BF16,
+            EMBED,
+            bf16s(32, 0.0),
+        )];
+        let bad_config = directory(serde_json::json!({"rms_norm_eps": "small"}), &[&bad_config]);
+        let bad_config = Checkpoint::new(bad_config.path(), None).unwrap();
+        assert_eq!(
+            invalid(load::<Causal<Storage>>(&bad_config).err()),
+            (
+                "config.json:rms_norm_eps".into(),
+                r#""small" is not a number"#.into(),
+            )
+        );
+        let mismatched = [
+            (
+                "model.embed_tokens.weight",
+                Dtype::BF16,
+                EMBED,
+                bf16s(32, 1.0),
+            ),
+            ("lm_head.weight", Dtype::BF16, EMBED, bf16s(32, 2.0)),
+        ];
+        let mismatched = directory(serde_json::json!({"rms_norm_eps": 0.5}), &[&mismatched]);
+        let mismatched = Checkpoint::new(mismatched.path(), None).unwrap();
+        assert_eq!(
+            invalid(load::<Causal<Storage>>(&mismatched).err()),
+            (
+                "lm_head.weight".into(),
+                "tied copy differs from model.embed_tokens.weight".into(),
+            )
+        );
+
+        let opened = Checkpoint::new(files.path(), None).unwrap();
+        let storage: Causal<Storage> = load(&opened).unwrap();
+        let cloned: Causal<Storage> = Causal::load(&mut Context::new(None), &storage).unwrap();
+        let staged: Causal<Host> = Causal::load(&mut Context::new(None), &cloned).unwrap();
+        assert_eq!(
+            (*staged.model.embed_tokens.weight).clone().into_vec(),
+            vec![bf16::from_f32(2.0); 32],
+        );
+        assert_eq!(
+            (*staged.lm_head.weight).clone().into_vec(),
+            vec![bf16::from_f32(2.0); 32],
+        );
+        assert_eq!(
+            (*staged.model.epsilon).clone().into_vec(),
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
+
+        let four = vec![bf16::from_f32(4.0); 32];
+        let build = || Ok(HostTensor::<bf16, m![V, H]>::from_vec(four.clone()));
+        let from_fn: <Storage as Memory>::Tensor<bf16, m![1], m![V, H]> = Load::load(
+            &mut Context::new(None),
+            &build as &dyn Fn() -> Result<HostTensor<bf16, m![V, H]>, LoadError>,
+        )
+        .unwrap();
+        assert_eq!(from_fn.read().unwrap().into_vec(), four);
+    }
+
+    /// `Causal<Storage>` streams its validated leaves into `Causal<Hbm>` one leaf at a time.
+    #[test]
+    fn storage_memory_streams_to_hbm() {
+        let _lease = DEVICE.blocking_lock();
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let files = causal(2.5);
+        let opened = Checkpoint::new(files.path(), None).unwrap();
+        let storage: Causal<Storage> = load(&opened).unwrap();
+        let on_hbm: Causal<Hbm> = Causal::load(&mut Context::new(&mut device), &storage).unwrap();
+        let back: Causal<Host> = Causal::load(&mut Context::new(&mut device), &on_hbm).unwrap();
+        assert_eq!(
+            (*back.model.embed_tokens.weight).clone().into_vec(),
+            vec![bf16::from_f32(2.5); 32],
+        );
+        assert_eq!(
+            (*back.lm_head.weight).clone().into_vec(),
+            vec![bf16::from_f32(2.5); 32],
+        );
+        assert_eq!(
+            (*back.model.epsilon).clone().into_vec(),
+            [0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        );
     }
 }

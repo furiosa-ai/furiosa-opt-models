@@ -18,7 +18,6 @@
 //!   `q - STRIDE l`), and two windows of the input one block apart cover an output block's reach.
 //!   Banded reduces the input channels into one output channel; depthwise filters each channel
 //!   alone with one filter, the channels passing through the packet.
-use crate::tensor::image;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
@@ -26,10 +25,10 @@ use furiosa_opt_std::prelude::*;
 
 use crate::Op;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
+use crate::ops::image::{self, Grid, Image};
 use crate::ops::linear;
 use crate::specialize::convolution::{Group, Narrow, Outputs, Slabs, Strategy};
 use crate::tensor::form::Weight;
-use crate::tensor::image::{Grid, Image};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, parallel::Chip};
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
@@ -180,20 +179,17 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("weight", "", |cx| {
-                cx.rule(
-                    |cx| {
-                        Convolution::<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>::coefficients(
-                            from, cx,
-                        )
-                    },
-                    |cx, host| {
-                        <&mut Coefficients<In, Out, Tap, X, T> as Load<_>>::load(
-                            cx,
-                            (&mut into.weight, host),
-                        )
-                        .map(drop)
-                    },
-                )
+                if let Some(host) = cx.optional(|cx| {
+                    Convolution::<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>::coefficients(
+                        from, cx,
+                    )
+                })? {
+                    <&mut Coefficients<In, Out, Tap, X, T> as Load<_>>::load(
+                        cx,
+                        (&mut into.weight, host),
+                    )?;
+                }
+                Ok(())
             })?;
             cx.field("bias", "bias", |cx| {
                 <&mut B as Load<_>>::load(cx, (&mut into.bias, from))
@@ -362,15 +358,13 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("weight", "", |cx| {
-                cx.rule(
-                    |cx| Convolution::<Band<C, X, T>>::band(from, cx),
-                    |cx, host| {
-                        <&mut Band<C, X, T> as Load<_>>::load(cx, (&mut into.weight, host))
-                            .map(drop)
-                    },
-                )
+                if let Some(host) =
+                    cx.optional(|cx| Convolution::<Band<C, X, T>>::band(from, cx))?
+                {
+                    <&mut Band<C, X, T> as Load<_>>::load(cx, (&mut into.weight, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }

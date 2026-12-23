@@ -27,6 +27,7 @@ enum Shared {
 impl Context<'_> {
     /// Runs `visit` with `targets` (relative to the current name) leaving their leaves for the
     /// tied fields `visit` reads after them; what no tied field took is dropped after it.
+    #[doc(hidden)]
     pub fn ties<R>(&mut self, targets: &[&str], visit: impl FnOnce(&mut Self) -> R) -> R {
         let base = self.name();
         let count = self.ties.targets.len();
@@ -44,6 +45,7 @@ impl Context<'_> {
     }
 
     /// Refuses a config whose `key` says otherwise than `tied`, the tying the struct's type fixes.
+    #[doc(hidden)]
     pub fn tying(&mut self, source: &Checkpoint, key: &str, tied: bool) -> Result<(), LoadError> {
         let (name, value) = self.config_value(source, key)?;
         let invalid = |reason: String| LoadError::InvalidData { name, reason };
@@ -58,6 +60,7 @@ impl Context<'_> {
     /// a tied field it is a second owner of the target's storage, which `split` makes, when the
     /// target left one; otherwise `convert` builds it, and a leaf of a tie target leaves a second
     /// owner for the tied fields read after it.
+    #[doc(hidden)]
     pub fn leaf<L: 'static>(
         &mut self,
         source: &Checkpoint,
@@ -68,8 +71,9 @@ impl Context<'_> {
         self.share(convert, split)
     }
 
-    /// The leaf of type `L` at the current position, as [`Context::leaf`] makes it, for a leaf
+    /// The leaf of type `L` at the current position, as `Context::leaf` makes it, for a leaf
     /// whose value is built on host: the caller compared the stored copy of a tied field first.
+    #[doc(hidden)]
     pub fn share<L: 'static>(
         &mut self,
         convert: impl FnOnce(&mut Self) -> Result<L, LoadError>,
@@ -99,6 +103,7 @@ impl Context<'_> {
     /// The leaf of type `L` at the current position written in place by `write`, as a leaf type's
     /// update makes it, except in a tied field whose target's write in this traversal reached it,
     /// the storage the two share.
+    #[doc(hidden)]
     pub fn overwrite<L: 'static>(
         &mut self,
         source: &Checkpoint,
@@ -121,7 +126,7 @@ impl Context<'_> {
 
     /// In a tied field, records the target's name and the stored copy under the field's own
     /// name, refusing a copy that differs from the target; a config leaf has neither.
-    pub fn compare(&mut self, source: &Checkpoint) -> Result<(), LoadError> {
+    pub(crate) fn compare(&mut self, source: &Checkpoint) -> Result<(), LoadError> {
         let name = self.name();
         let Some((target, own)) = self
             .cursor
@@ -154,7 +159,7 @@ impl Context<'_> {
 
     /// Two owners of the storage of `leaf`, an HBM leaf at the current position, for the tied
     /// fields of its type.
-    pub fn owners<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+    pub(crate) fn owners<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &self,
         leaf: HbmTensor<D, C, S>,
     ) -> Result<(HbmTensor<D, C, S>, HbmTensor<D, C, S>), LoadError> {

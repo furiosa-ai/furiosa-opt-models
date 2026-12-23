@@ -1,5 +1,5 @@
 //! Registry selection for the pinned NVFP4 checkpoint, without opening a device.
-use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, decoder};
+use furiosa_opt_engine::{Checkpoint, Decoder, LoadError, Storage, decoder};
 use safetensors::Dtype;
 use serde_json::{Value, json};
 
@@ -36,7 +36,7 @@ fn source(config: Value) -> Checkpoint {
 #[test]
 fn selects_nvfp4_with_bf16_cache_from_config_alone() {
     let source = source(config());
-    let selected = Decoder::new(&source, decoder::Options::new()).unwrap();
+    let selected = Decoder::<Storage>::open(&source, decoder::Options::new()).unwrap();
     assert_eq!(
         (selected.architecture(), selected.size(), selected.chips()),
         ("LlamaForCausalLM", "8B", 1)
@@ -62,7 +62,7 @@ fn refuses_unsupported_cache_and_adapter_choices() {
             "the LlamaForCausalLM 8B implementation takes no adapter",
         ),
     ] {
-        match Decoder::new(&source, options)
+        match Decoder::<Storage>::open(&source, options)
             .err()
             .expect("unsupported load choice")
         {
@@ -79,7 +79,7 @@ fn incompatible_nvfp4_does_not_fall_back_to_bf16() {
     // One invalid geometry pins registry selection; the model parser owns field coverage.
     let mut document = config();
     document["intermediate_size"] = json!(12288);
-    match Decoder::new(&source(document), decoder::Options::new())
+    match Decoder::<Storage>::open(&source(document), decoder::Options::new())
         .err()
         .expect("no compatible implementation")
     {

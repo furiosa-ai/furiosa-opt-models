@@ -21,7 +21,6 @@
 
 use serde::de::DeserializeOwned;
 
-use crate::load::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::{Broadcast, HbmTensor, Symbol, m};
 use std::io;
 
@@ -50,24 +49,4 @@ pub trait Family: Sized {
     fn parse(document: &serde_json::Value) -> io::Result<Self> {
         config::parse::<Self::Hf>(document)?.try_into()
     }
-}
-
-/// The class of a type that implements an architecture: its family's module and its name there,
-/// such as `qwen3` and `ForCausalLM`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Class {
-    pub family: &'static str,
-    pub name: &'static str,
-}
-
-/// A type that implements an upstream architecture at one size.
-pub trait Implements {
-    /// The size, as the hub spells it.
-    const SIZE: &'static str;
-
-    /// The type's class, which every size of the type shares within a family.
-    const CLASS: Class;
-
-    /// The scope a checkpoint is read at, or why the type does not serve it.
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError>;
 }

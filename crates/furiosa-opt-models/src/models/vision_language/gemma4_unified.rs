@@ -15,10 +15,9 @@
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 
-use crate::encoder::{self, Coordinate};
-use crate::load::{Checkpoint, Load, LoadError, Named};
+use super::media::{self, Coordinate};
+use crate::load::{Load, Named};
 use crate::models::config::{self, Constant, Literal};
-use crate::models::{Class, Implements};
 use crate::modules::language::ConditionedEmbedding;
 use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
@@ -49,7 +48,7 @@ pub type Frames<R> = HbmTensor<bf16, Chip, m![R, Samples]>;
 pub type Rows<R> = HbmTensor<bf16, Chip, m![R, Text]>;
 
 /// The byte offset of each patch's row in the factorized position table for one coordinate:
-/// [`offset`](encoder::Vision::offset) of its x, or of its y.
+/// [`offset`](media::Vision::offset) of its x, or of its y.
 pub type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
 
 /// The factorized position table as stored, `[positions, coordinates, features]`: a table of rows
@@ -116,57 +115,6 @@ pub struct Embedders<Vision, Image, Audio> {
     pub vision_embedder: Vision,
     pub embed_vision: Image,
     pub embed_audio: Audio,
-}
-
-/// The embedders read a checkpoint under `model`, the size whose text width they project into, if
-/// its config declares their widths and no load quantizes their BF16 projections.
-impl<Vision, Image, Audio> Implements for Embedders<Vision, Image, Audio> {
-    const SIZE: &'static str = "12B";
-    const CLASS: Class = Class {
-        family: "gemma4_unified",
-        name: "Encoder",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        if source.quantization().is_some() {
-            return Err(LoadError::Unsupported {
-                name: "quantization".into(),
-                reason: "the media encoder's projections stay BF16".into(),
-            });
-        }
-        let widths = || {
-            let Hf {
-                model_type: Literal,
-                text_config:
-                    TextHf {
-                        hidden_size: config::Size { .. },
-                    },
-                vision_config:
-                    VisionHf {
-                        mm_embed_dim: config::Size { .. },
-                        mm_posemb_size: config::Size { .. },
-                        patch_size: Constant,
-                        pooling_kernel_size: Constant,
-                        rms_norm_eps: vision,
-                    },
-                audio_config:
-                    AudioHf {
-                        audio_embed_dim: config::Size { .. },
-                        rms_norm_eps: audio,
-                    },
-            } = config::parse(source.config())?;
-            let compiled = f64::from(f32::from_bits(EPSILON as u32));
-            config::compiled("vision_config.rms_norm_eps", vision as f32 as f64, compiled)?;
-            config::compiled("audio_config.rms_norm_eps", audio as f32 as f64, compiled)
-        };
-        widths().map(|_| "model").map_err(|error| {
-            let (name, reason) = ("config.json".into(), error.to_string());
-            match error.kind() {
-                std::io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })
-    }
 }
 
 /// The config values the embedders' widths are fixed to: the text width, the vision embedding
@@ -268,12 +216,12 @@ where
 
 /// Launches of 512 or 2304 rows; a patch's operand is the byte offset of the [`Table`] row its
 /// coordinate reads.
-impl encoder::Encoder for Encoder<Hbm> {
+impl media::Encoder for Encoder<Hbm> {
     type Text = Text;
     type View<'a> = Encoder<&'a Hbm>;
 }
 
-impl encoder::Vision for Encoder<Hbm> {
+impl media::Vision for Encoder<Hbm> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Patch = Patch;
@@ -286,7 +234,7 @@ impl encoder::Vision for Encoder<Hbm> {
     }
 }
 
-impl encoder::Audio for Encoder<Hbm> {
+impl media::Audio for Encoder<Hbm> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Samples = Samples;
@@ -299,42 +247,29 @@ type VisionState = (((((), ()), ()), ()), ());
 /// A [`MultimodalEmbedder`]'s state: its norm's and the identity's, then its projection's.
 type ProjectionState = (((), ()), ());
 
-#[cfg(test)]
-mod tests {
-    use super::Encoder;
-    use crate::load::{Checkpoint, LoadError};
-    use crate::models::Implements;
-    use crate::tensor::form::fp8::Granularity;
-    use crate::tensor::memory::Hbm;
-
-    /// The encoder reads a checkpoint of its widths under `model`, and refuses one of other widths
-    /// and a load that quantizes it.
-    #[test]
-    fn reads_a_config_of_its_widths() {
-        let empty = tempfile::tempdir().unwrap();
-        let config = |hidden: usize| {
-            let config = serde_json::json!({
-                "model_type": "gemma4_unified",
-                "text_config": {"hidden_size": hidden},
-                "vision_config": {
-                    "mm_embed_dim": 3840, "mm_posemb_size": 1120, "patch_size": 16,
-                    "pooling_kernel_size": 3, "rms_norm_eps": 1e-6,
-                },
-                "audio_config": {"audio_embed_dim": 640, "rms_norm_eps": 1e-6},
-            });
-            Checkpoint::new(empty.path(), Some(config)).unwrap()
-        };
-        let scope = <Encoder<Hbm> as Implements>::scope;
-        assert_eq!(scope(&config(3840)).unwrap(), "model");
-        let other = scope(&config(2560));
-        assert!(
-            matches!(&other, Err(LoadError::Unsupported { name, .. }) if name == "config.json"),
-            "{other:?}"
-        );
-        let quantized = scope(&config(3840).quantized(Granularity::Tensor).unwrap());
-        assert!(
-            matches!(&quantized, Err(LoadError::Unsupported { name, .. }) if name == "quantization"),
-            "{quantized:?}"
-        );
-    }
+/// Parse a checkpoint config, refusing widths or norm epsilons the embedders do not compile.
+pub fn parse_config(document: &serde_json::Value) -> std::io::Result<()> {
+    let Hf {
+        model_type: Literal,
+        text_config: TextHf {
+            hidden_size: config::Size { .. },
+        },
+        vision_config:
+            VisionHf {
+                mm_embed_dim: config::Size { .. },
+                mm_posemb_size: config::Size { .. },
+                patch_size: Constant,
+                pooling_kernel_size: Constant,
+                rms_norm_eps: vision,
+            },
+        audio_config:
+            AudioHf {
+                audio_embed_dim: config::Size { .. },
+                rms_norm_eps: audio,
+            },
+    } = config::parse(document)?;
+    let compiled = f64::from(f32::from_bits(EPSILON as u32));
+    config::compiled("vision_config.rms_norm_eps", vision as f32 as f64, compiled)?;
+    config::compiled("audio_config.rms_norm_eps", audio as f32 as f64, compiled)?;
+    Ok(())
 }

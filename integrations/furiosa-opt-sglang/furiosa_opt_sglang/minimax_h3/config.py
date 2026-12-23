@@ -12,6 +12,8 @@ from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
+from furiosa_opt_engine.diffusion.minimax_h3 import COMPONENTS, REVISION
+
 if TYPE_CHECKING:
     from .pipeline import FuriosaMiniMaxH3Pipeline
 
@@ -66,9 +68,7 @@ class FuriosaMiniMaxH3PipelineConfig(MiniMaxH3PipelineConfig):
 
 def normalize_and_validate_options(server_args: ServerArgs) -> None:
     """Normalize H3 startup options, pin their revision, and reject unsupported execution."""
-    import furiosa_opt_engine as engine
-
-    engine_components = frozenset(engine.minimax_h3.Pipeline.names)
+    engine_components = frozenset(COMPONENTS)
     if not current_platform.is_cpu():
         raise ValueError("Furiosa MiniMax H3 requires one SGLang CPU control worker")
     if server_args.num_gpus != 1 or server_args.dp_size != 1 or server_args.nnodes != 1:
@@ -95,10 +95,9 @@ def normalize_and_validate_options(server_args: ServerArgs) -> None:
             "Furiosa MiniMax H3 selects its fixed FL2VA profile through model_path; "
             f"omit redundant selectors: {', '.join(selectors)}"
         )
-    revision = engine.minimax_h3.Pipeline.revision
-    if server_args.revision not in (None, revision):
-        raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={revision}")
-    server_args.revision = revision
+    if server_args.revision not in (None, REVISION):
+        raise NotImplementedError(f"Furiosa MiniMax H3 requires revision={REVISION}")
+    server_args.revision = REVISION
 
     overridden = [
         f"{option}.{component}"

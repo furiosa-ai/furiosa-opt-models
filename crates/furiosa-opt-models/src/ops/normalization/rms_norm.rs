@@ -175,6 +175,24 @@ impl<'t, 's, Width: AxisName, const EPSILON: usize, Chips: M, T>
     }
 }
 
+/// The ones are no update target and alias the old leaf unchanged.
+impl<'a, 's, Width: AxisName, const EPSILON: usize, Chips: M, T>
+    Load<(&'a UnitRmsNorm<Width, EPSILON, Chips, T>, &'s Checkpoint)>
+    for UnitRmsNorm<Width, EPSILON, Chips, T>
+where
+    T: Load<&'a T>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a UnitRmsNorm<Width, EPSILON, Chips, T>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            cx.field("weight", "weight", |cx| T::load(cx, old.0.weight().held()))
+                .map(|ones| Self(RmsNorm::new(Weight::new(ones))))
+        })
+    }
+}
+
 impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
     Op<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
 where

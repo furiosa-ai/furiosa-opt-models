@@ -511,8 +511,8 @@ class Platform(SRTPlatform):
         )
         try:
             if loads is None:
-                import furiosa_opt_engine as engine
                 from furiosa_opt_sglang.checkpoint import configured
+                from furiosa_opt_sglang.encoder import EncoderModel
                 from furiosa_opt_sglang.encoder_adapter import require_adapter
 
                 overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
@@ -520,7 +520,7 @@ class Platform(SRTPlatform):
                 architectures = getattr(hf_config, "architectures", ()) or ()
                 _ = require_adapter(architectures)
                 # The encoder reads no weight the language model's quantization covers.
-                _ = engine.Encoder(checkpoint)
+                _ = EncoderModel.open(checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         if loads is not None:

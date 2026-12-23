@@ -110,7 +110,7 @@ plugins:
   - mkdocstrings:
       handlers:
         python:
-          paths: [crates/furiosa-opt-engine/python]
+          paths: [crates/furiosa-opt-python/python]
           options:
             heading_level: 3
             show_root_heading: true
@@ -134,7 +134,7 @@ nav:
   - User guide:
       - serving/index.md
       - serving/diffusion.md
-      - engine/python.md
+      - engine/usage.md
       - concepts.md
       - reference/troubleshooting.md
   - Models:

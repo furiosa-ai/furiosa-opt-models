@@ -2,7 +2,7 @@
 //! and the norm and the splits of the condition it reads.
 
 use crate::Module;
-use crate::tensor::image::{Rows, Vector};
+use crate::ops::image::{Rows, Vector};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 

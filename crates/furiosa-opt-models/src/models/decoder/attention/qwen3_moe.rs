@@ -192,7 +192,7 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 impl Geometry for Size<"30B-A3B"> {
     const SIZE: &'static str = "30B-A3B";
-    const FAMILY: &'static str = "qwen3_moe";
+    const MODEL_TYPE: &'static str = "qwen3_moe";
     type Queries = QueryWidth<Queries<32>>;
     type Hidden = Hidden;
     type Intermediate = Intermediate;
@@ -210,7 +210,7 @@ impl Geometry for Size<"30B-A3B"> {
 
 impl Geometry for Size<"235B-A22B"> {
     const SIZE: &'static str = "235B-A22B";
-    const FAMILY: &'static str = "qwen3_moe";
+    const MODEL_TYPE: &'static str = "qwen3_moe";
     type Queries = QueryWidth<Queries<64>>;
     type Hidden = geometry::Hidden<4096>;
     type Intermediate = swiglu::Intermediate<1536>;

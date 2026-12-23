@@ -1,8 +1,11 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+
 use furiosa_opt_std::prelude::*;
 
-use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::tensor::memory::Memory;
+use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::tensor::memory::residency::{Leaves, Path, Residency, Visit};
+use crate::tensor::memory::{Memory, Source};
 
 /// A layer collection owning one backing per parameter kind.
 #[derive(DeviceSend)]
@@ -21,9 +24,13 @@ pub trait View<const N: usize>: Sized {
     type Storage;
     /// What [`View::view`] builds: `Self`, or `Self` with owned leaves when its leaves borrow.
     type Layer;
+    /// Whether [`View::view`] aliases storage in place rather than copying layer bytes out.
+    const IN_PLACE: bool = false;
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer;
-    /// The storage whose layers `layers` are, as [`Context::layers`] loaded them.
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage;
+    /// The storage whose layers `layers` are, as a stacking load produced them.
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError>;
+    /// Collects existing contiguous HBM backings in deterministic storage traversal order.
+    fn collect_backings(_storage: &Self::Storage, _backings: &mut VecDeque<HbmBuffer>) {}
 }
 
 impl<L: View<N>, const N: usize> Stacked<L, N> {
@@ -40,8 +47,10 @@ impl<'a, L: View<N> + Load<&'a Checkpoint>, const N: usize> Load<&'a Checkpoint>
         context.checkpoint(from, |cx| {
             cx.layers(
                 |cx| L::load(cx, from),
-                |layers, cx| Self {
-                    storage: L::stack(layers, cx),
+                |layers, cx| {
+                    Ok(Self {
+                        storage: L::stack(layers, cx)?,
+                    })
                 },
             )
         })
@@ -55,6 +64,100 @@ where
 {
     fn load(context: &mut Context<'_>, from: &'a Stacked<B, N>) -> Result<Self, LoadError> {
         L::Storage::load(context, &from.storage).map(|storage| Self { storage })
+    }
+}
+
+/// Persistent replacement on a stacked layer collection: untouched HBM leaves alias their existing
+/// contiguous backing zero-copy, while modified leaves repack into a fresh contiguous backing.
+impl<'a, 's, L, const N: usize> Load<(&'a Stacked<L, N>, &'s Checkpoint)> for Stacked<L, N>
+where
+    L: View<N, Layer = L> + for<'l> Load<(&'l L, &'s Checkpoint)>,
+    L::Storage: Load<&'a L::Storage>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Stacked<L, N>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        const { assert!(N > 0, "a stack holds a layer") };
+        context.checkpoint(from, |cx| {
+            if !cx.has_under(from) {
+                return L::Storage::load(cx, &old.storage).map(|storage| Self { storage });
+            }
+            let mut children = Children::default();
+            let built = (0..N)
+                .map(|layer| {
+                    let prior = L::view(&old.storage, layer);
+                    let replaced = cx.field("", &layer.to_string(), |cx| {
+                        <L as Load<(&L, &'s Checkpoint)>>::load(cx, (&prior, from))
+                    });
+                    children.ask(replaced)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let layers: [L; N] = children
+                .node(built.into_iter().collect::<Option<Vec<L>>>())?
+                .try_into()
+                .ok()
+                .expect("one layer per index");
+            let mut backings = VecDeque::new();
+            L::collect_backings(&old.storage, &mut backings);
+            let storage = cx.replace_stack(backings, |cx| L::stack(layers, cx))?;
+            Ok(Self { storage })
+        })
+    }
+}
+
+/// In-place update on a stacked layer collection: HBM layer views write directly into their
+/// existing backing slices, while host stacks repack updated layers into storage.
+impl<'t, 's, L, const N: usize> Load<(&'t mut Stacked<L, N>, &'s Checkpoint)>
+    for &'t mut Stacked<L, N>
+where
+    L: View<N, Layer = L>,
+    for<'u> &'u mut L: Load<(&'u mut L, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Stacked<L, N>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        const { assert!(N > 0, "a stack holds a layer") };
+        context.checkpoint(from, |cx| {
+            if !cx.has_under(from) {
+                return Ok(());
+            }
+            let layers = (0..N)
+                .map(|layer| {
+                    let mut view = L::view(&into.storage, layer);
+                    cx.field("", &layer.to_string(), |cx| {
+                        <&mut L as Load<(&mut L, &'s Checkpoint)>>::load(cx, (&mut view, from))
+                            .map(|_| ())
+                    })?;
+                    Ok(view)
+                })
+                .collect::<Result<Vec<_>, LoadError>>()?;
+            if !L::IN_PLACE {
+                let layers: [L; N] = layers.try_into().ok().expect("one layer per index");
+                into.storage = L::stack(layers, cx)?;
+            }
+            Ok(())
+        })?;
+        Ok(into)
+    }
+}
+
+/// In-place copy of stacked storage.
+impl<'t, L: View<N>, const N: usize> Load<(&'t mut Stacked<L, N>, Stacked<L, N>)>
+    for &'t mut Stacked<L, N>
+where
+    for<'u> &'u mut L::Storage: Load<(&'u mut L::Storage, L::Storage)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Stacked<L, N>, Stacked<L, N>),
+    ) -> Result<Self, LoadError> {
+        <&mut L::Storage as Load<(&mut L::Storage, L::Storage)>>::load(
+            context,
+            (&mut into.storage, from.storage),
+        )?;
+        Ok(into)
     }
 }
 
@@ -151,6 +254,50 @@ where
     }
 }
 
+/// Persistent replacement delegates to the kind's collection without adding a segment.
+impl<'a, 's, K: Kind<L, N>, L, const N: usize> Load<(&'a Collected<K, L, N>, &'s Checkpoint)>
+    for Collected<K, L, N>
+where
+    K::Of: Load<(&'a K::Of, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (old, from): (&'a Collected<K, L, N>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        K::Of::load(context, (&old.0, from)).map(Self)
+    }
+}
+
+/// In-place update delegates to the kind's collection without adding a segment.
+impl<'t, 's, K: Kind<L, N>, L, const N: usize> Load<(&'t mut Collected<K, L, N>, &'s Checkpoint)>
+    for &'t mut Collected<K, L, N>
+where
+    for<'u> &'u mut K::Of: Load<(&'u mut K::Of, &'s Checkpoint)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Collected<K, L, N>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        <&mut K::Of as Load<(&mut K::Of, &'s Checkpoint)>>::load(context, (&mut into.0, from))?;
+        Ok(into)
+    }
+}
+
+/// In-place copy delegates to the kind's collection.
+impl<'t, K: Kind<L, N>, L, const N: usize> Load<(&'t mut Collected<K, L, N>, Collected<K, L, N>)>
+    for &'t mut Collected<K, L, N>
+where
+    for<'u> &'u mut K::Of: Load<(&'u mut K::Of, K::Of)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut Collected<K, L, N>, Collected<K, L, N>),
+    ) -> Result<Self, LoadError> {
+        <&mut K::Of as Load<(&mut K::Of, K::Of)>>::load(context, (&mut into.0, from.0))?;
+        Ok(into)
+    }
+}
+
 /// The layers apply as their kind's collection applies them.
 impl<X, Env, S, K, L, const N: usize> super::Collection<X, Env, S> for Collected<K, L, N>
 where
@@ -186,6 +333,7 @@ pub type Tensor<D, C, S, const N: usize> = HbmTensor<D, C, m![{ Symbol<Depth<N>>
 impl<D: MaterializableScalar, C: M, S: M, const N: usize> View<N> for HbmTensor<D, C, S> {
     type Storage = Tensor<D, C, S, N>;
     type Layer = Self;
+    const IN_PLACE: bool = true;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self {
         // SAFETY: parameters are read-only; the selected outer-axis tile retains one layer's order.
@@ -198,10 +346,17 @@ impl<D: MaterializableScalar, C: M, S: M, const N: usize> View<N> for HbmTensor<
         }
     }
 
-    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
-        let first = layers.into_iter().next().expect("a stack holds a layer");
-        Tensor::try_from(context.widen(first.into_buffer()))
-            .expect("a stacking load places every layer of a leaf in one backing")
+    fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        Ok(
+            Tensor::try_from(context.stack_layers::<D, C, S, N>(layers)?)
+                .expect("a stacking load places every layer of a leaf in one backing"),
+        )
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        // SAFETY: parameters are read-only; the alias retains a handle to the full stacked backing.
+        let aliased = unsafe { storage.view().alias::<C, m![{ Symbol<Depth<N>> }, { S }]>() };
+        backings.push_back(aliased.into_buffer());
     }
 }
 
@@ -209,13 +364,136 @@ impl<D: MaterializableScalar, C: M, S: M, const N: usize> View<N> for HbmTensor<
 impl<'a, D: MaterializableScalar, C: M, S: M, const N: usize> View<N> for &'a HbmTensor<D, C, S> {
     type Storage = &'a Tensor<D, C, S, N>;
     type Layer = HbmTensor<D, C, S>;
+    const IN_PLACE: bool = true;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
         <HbmTensor<D, C, S> as View<N>>::view(storage, layer)
     }
 
-    fn stack(_: [Self; N], _: &mut Context<'_>) -> Self::Storage {
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
         unreachable!("a borrowed leaf borrows a loaded tree; no checkpoint load stacks it")
+    }
+
+    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+        <HbmTensor<D, C, S> as View<N>>::collect_backings(storage, backings);
+    }
+}
+
+/// Host storage holding every chip's `N` layers contiguously, matching [`Tensor`]'s HBM layout.
+pub type HostStacked<D, C, S, const N: usize> =
+    Arc<HostTensor<D, m![{ C }, { m![{ Symbol<Depth<N>> }, { S }] }]>>;
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> View<N>
+    for Arc<HostTensor<D, m![{ C }, { S }]>>
+{
+    type Storage = HostStacked<D, C, S, N>;
+    type Layer = Self;
+
+    fn view(storage: &Self::Storage, layer: usize) -> Self {
+        assert!(
+            layer < N,
+            "layer index {layer} out of bounds for stack of {N}"
+        );
+        let bytes = D::size_in_bytes_from_length(S::SIZE);
+        let source = (**storage).clone().into_buffer();
+        let mut slice = HostBuffer::zero(C::SIZE * bytes);
+        for chip in 0..C::SIZE {
+            let src = (chip * N + layer) * bytes;
+            let dst = chip * bytes;
+            slice[dst..dst + bytes].copy_from_slice(&source[src..src + bytes]);
+        }
+        Arc::new(HostTensor::try_from(slice).expect("layer host buffer matches layer layout"))
+    }
+
+    fn stack(layers: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        let bytes = D::size_in_bytes_from_length(S::SIZE);
+        let mut stacked = HostBuffer::zero(C::SIZE * N * bytes);
+        for (layer, tensor) in layers.into_iter().enumerate() {
+            let source = Arc::unwrap_or_clone(tensor).into_buffer();
+            for chip in 0..C::SIZE {
+                let src = chip * bytes;
+                let dst = (chip * N + layer) * bytes;
+                stacked[dst..dst + bytes].copy_from_slice(&source[src..src + bytes]);
+            }
+        }
+        Ok(Arc::new(
+            HostTensor::try_from(stacked).expect("stacked host buffer matches stacked layout"),
+        ))
+    }
+}
+
+/// A borrowed host leaf borrows its stacked backing and views each layer from it.
+impl<'a, D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> View<N>
+    for &'a Arc<HostTensor<D, m![{ C }, { S }]>>
+{
+    type Storage = &'a HostStacked<D, C, S, N>;
+    type Layer = Arc<HostTensor<D, m![{ C }, { S }]>>;
+
+    fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
+        <Arc<HostTensor<D, m![{ C }, { S }]>> as View<N>>::view(storage, layer)
+    }
+
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        unreachable!("a borrowed leaf borrows a loaded tree; no checkpoint load stacks it")
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> View<N>
+    for Source<D, C, S>
+{
+    type Storage = [Source<D, C, S>; N];
+    type Layer = Self;
+
+    fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
+        storage[layer].clone()
+    }
+
+    fn stack(layers: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        Ok(layers)
+    }
+}
+
+impl<'a, D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> View<N>
+    for &'a Source<D, C, S>
+{
+    type Storage = &'a [Source<D, C, S>; N];
+    type Layer = Source<D, C, S>;
+
+    fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
+        storage[layer].clone()
+    }
+
+    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
+        unreachable!("a borrowed leaf borrows a loaded tree; no checkpoint load stacks it")
+    }
+}
+
+impl<'a, D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
+    Load<&'a [Source<D, C, S>; N]> for HostStacked<D, C, S, N>
+{
+    fn load(context: &mut Context<'_>, from: &'a [Source<D, C, S>; N]) -> Result<Self, LoadError> {
+        let layers = from
+            .iter()
+            .map(|source| source.read().map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()?;
+        let layers: [Arc<HostTensor<D, m![{ C }, { S }]>>; N] =
+            layers.try_into().ok().expect("one host tensor per layer");
+        <Arc<HostTensor<D, m![{ C }, { S }]>> as View<N>>::stack(layers, context)
+    }
+}
+
+impl<'a, D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>
+    Load<&'a [Source<D, C, S>; N]> for Tensor<D, C, S, N>
+{
+    fn load(context: &mut Context<'_>, from: &'a [Source<D, C, S>; N]) -> Result<Self, LoadError> {
+        let mut iter = from.iter();
+        context.layers(
+            |cx| {
+                let layer = iter.next().expect("one source per layer");
+                HbmTensor::<D, C, S>::load(cx, layer)
+            },
+            <HbmTensor<D, C, S> as View<N>>::stack,
+        )
     }
 }
 
@@ -233,8 +511,11 @@ mod tests {
     use crate::ops::normalization::{RmsNorm, RowMajor, Spread};
     use crate::ops::swiglu::{GateUp, Intermediate, Mlp};
     use crate::tensor::form::Weight;
-    use crate::tensor::memory::{Hbm, Memory};
-    use crate::tensor::{axis::Sixteen, parallel::Chip};
+    use crate::tensor::memory::{Hbm, Host, Memory};
+    use crate::tensor::{
+        axis::Sixteen,
+        parallel::{Chip, Shard},
+    };
     use crate::tests::DEVICE;
     use crate::{Module, Rolled};
     use furiosa_opt_std::runtime::launch;
@@ -252,13 +533,18 @@ mod tests {
     impl<const N: usize> View<N> for Layer {
         type Storage = <RmsNorm<Features> as View<N>>::Storage;
         type Layer = Self;
+        const IN_PLACE: bool = <RmsNorm<Features> as View<N>>::IN_PLACE;
 
         fn view(storage: &Self::Storage, layer: usize) -> Self {
             Self(<RmsNorm<Features> as View<N>>::view(storage, layer))
         }
 
-        fn stack(layers: [Self; N], context: &mut Context<'_>) -> Self::Storage {
+        fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
             <RmsNorm<Features> as View<N>>::stack(layers.map(|Layer(norm)| norm), context)
+        }
+
+        fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
+            <RmsNorm<Features> as View<N>>::collect_backings(storage, backings);
         }
     }
 
@@ -345,11 +631,11 @@ mod tests {
             Leaf(storage.0[layer * bytes..][..bytes].to_vec(), PhantomData)
         }
 
-        fn stack(layers: [Self; N], _: &mut Context<'_>) -> Self {
-            Leaf(
+        fn stack(layers: [Self; N], _: &mut Context<'_>) -> Result<Self, LoadError> {
+            Ok(Leaf(
                 layers.into_iter().flat_map(|layer| layer.0).collect(),
                 PhantomData,
-            )
+            ))
         }
     }
 
@@ -361,7 +647,7 @@ mod tests {
             <Leaf<D, C, S> as View<N>>::view(storage, layer)
         }
 
-        fn stack(_: [Self; N], _: &mut Context<'_>) -> Self::Storage {
+        fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
             unreachable!("a borrowed leaf is not loaded from a checkpoint")
         }
     }
@@ -525,6 +811,112 @@ mod tests {
             );
             let view = borrowed.body.layers.0.layer(l);
             assert_eq!(read(view, &mut device).await, want, "borrowed {l}");
+        }
+    }
+
+    type ShardedLayer<X> = (
+        Named<"split", <X as Memory>::Tensor<bf16, m![F / 16], m![F % 16]>>,
+        Named<"copies", <X as Memory>::Tensor<bf16, m![{ Symbol<Shard<2>> }], m![F]>>,
+    );
+
+    /// A stacked host tree loads from a checkpoint without a device, views each layer across chips,
+    /// and round-trips byte-for-byte through HBM.
+    #[tokio::test(flavor = "current_thread")]
+    async fn host_stack_loads_and_round_trips_through_hbm() {
+        let model = Model::<Host>::load(&mut Context::new(None), &checkpoint(&tensors())).unwrap();
+        let layer_bytes = |layer: <LayerOf<Host> as View<2>>::Layer| {
+            let (norm, mlp) = layer;
+            let (gate_up, _) = mlp.0.into_parts();
+            (
+                (*norm.0).clone().into_buffer().to_vec(),
+                (*gate_up.affine.weight).clone().into_buffer().to_vec(),
+            )
+        };
+        assert_ne!(
+            layer_bytes(model.body.layers.0.layer(0)),
+            layer_bytes(model.body.layers.0.layer(1)),
+        );
+
+        let entries = [
+            ("0.split".to_string(), vec![F::SIZE], values(F::SIZE, 10.0)),
+            ("0.copies".to_string(), vec![F::SIZE], values(F::SIZE, 20.0)),
+            ("1.split".to_string(), vec![F::SIZE], values(F::SIZE, 30.0)),
+            ("1.copies".to_string(), vec![F::SIZE], values(F::SIZE, 40.0)),
+        ];
+        let staged: Stacked<ShardedLayer<Host>, 2> =
+            Stacked::load(&mut Context::new(None), &checkpoint(&entries)).unwrap();
+        let borrowed: Stacked<ShardedLayer<&Host>, 2> =
+            Load::load(&mut Context::new(None), &staged).unwrap();
+        for l in 0..2 {
+            let split_want = entries[2 * l].2.as_slice();
+            let copy_want = [&entries[2 * l + 1].2[..], &entries[2 * l + 1].2[..]].concat();
+            let (split, copies) = staged.layer(l);
+            assert_eq!(&*(*split.0).clone().into_buffer(), split_want, "split {l}");
+            assert_eq!(
+                &*(*copies.0).clone().into_buffer(),
+                copy_want.as_slice(),
+                "copies {l}",
+            );
+            let (lent_split, lent_copies) = borrowed.layer(l);
+            assert_eq!(&*(*lent_split.0).clone().into_buffer(), split_want);
+            assert_eq!(
+                &*(*lent_copies.0).clone().into_buffer(),
+                copy_want.as_slice(),
+            );
+        }
+
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 2, pes: 8 });
+        let on_hbm: Stacked<ShardedLayer<Hbm>, 2> =
+            Load::load(&mut Context::new(&mut device), &staged).unwrap();
+        for l in 0..2 {
+            let (hbm_split, hbm_copies) = on_hbm.layer(l);
+            let got_split = hbm_split
+                .0
+                .to_host::<m![{ m![F / 16] }, { m![F % 16] }]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_buffer();
+            let got_copies = hbm_copies
+                .0
+                .to_host::<m![{ m![{ Symbol<Shard<2>> }] }, { m![F] }]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_buffer();
+            let (host_split, host_copies) = staged.layer(l);
+            assert_eq!(
+                &*got_split,
+                &*(*host_split.0).clone().into_buffer(),
+                "hbm split {l}",
+            );
+            assert_eq!(
+                &*got_copies,
+                &*(*host_copies.0).clone().into_buffer(),
+                "hbm copies {l}",
+            );
+        }
+
+        let round_trip: Stacked<ShardedLayer<Host>, 2> =
+            Load::load(&mut Context::new(&mut device), &on_hbm).unwrap();
+        assert_eq!(
+            &*(*round_trip.storage.0).clone().into_buffer(),
+            &*(*staged.storage.0).clone().into_buffer(),
+        );
+        assert_eq!(
+            &*(*round_trip.storage.1).clone().into_buffer(),
+            &*(*staged.storage.1).clone().into_buffer(),
+        );
+        for l in 0..2 {
+            let (got_split, got_copies) = round_trip.layer(l);
+            let (want_split, want_copies) = staged.layer(l);
+            assert_eq!(
+                &*(*got_split.0).clone().into_buffer(),
+                &*(*want_split.0).clone().into_buffer(),
+            );
+            assert_eq!(
+                &*(*got_copies.0).clone().into_buffer(),
+                &*(*want_copies.0).clone().into_buffer(),
+            );
         }
     }
 

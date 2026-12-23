@@ -76,12 +76,13 @@ where
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("band", "", |cx| {
-                cx.rule(
-                    |cx| Convolution::<Band<C, X, T>>::band(from, cx),
-                    |cx, host| <&mut T as Load<_>>::load(cx, (&mut into.band, host)).map(drop),
-                )
+                if let Some(host) =
+                    cx.optional(|cx| Convolution::<Band<C, X, T>>::band(from, cx))?
+                {
+                    <&mut T as Load<_>>::load(cx, (&mut into.band, host))?;
+                }
+                Ok(())
             })
-            .map(drop)
         })?;
         Ok(into)
     }

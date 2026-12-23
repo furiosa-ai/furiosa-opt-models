@@ -15,7 +15,7 @@
 //! Numerics: `lora_A x` rounds to BF16, the selection keeps or zeroes it exactly, `lora_B` of it
 //! rounds to BF16, and its sum with the projection's BF16 output rounds once.
 
-use std::{collections::BTreeMap, marker::PhantomData};
+use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use furiosa_opt_std::prelude::*;
 use safetensors::Dtype;
@@ -25,8 +25,8 @@ use serde_json::Value;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::linear::Affine;
 use crate::ops::pointwise::{add::Add, multiply::Multiply};
+use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
-use crate::tensor::{live::Live, memory::Memory};
 
 /// The rank a term holds for each module it adapts: an adapter of a lower rank is zero-padded, and
 /// a contraction part holds at least 32 inputs (`specialize::contraction`).
@@ -425,22 +425,17 @@ impl Stored {
 
 /// Host memory, where a load builds an adapter's every term before it uploads any: each leaf laid
 /// out as HBM lays it out.
-pub struct Staged;
-
-impl Memory for Staged {
-    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> =
-        HostTensor<D, m![{ C }, { S }]>;
-}
+pub type Staged = crate::tensor::memory::Host;
 
 /// A one-chip leaf of BF16 values laid out as `S`, on host.
-type Host<S> = HostTensor<bf16, m![{ m![1] }, { S }]>;
+type Host<S> = Arc<HostTensor<bf16, m![{ m![1] }, { S }]>>;
 
 impl<In: AxisName, Out: AxisName, K: AxisName> Term<Host<m![K, In]>, Host<m![Out, K]>> {
     /// A term built on host from `lora_A` `[K, In]` and `lora_B` `[Out, K]` values.
     fn host(a: Vec<bf16>, b: Vec<bf16>) -> Self {
         Term {
-            lora_a: Affine::new(HostTensor::from_vec(a), ()),
-            lora_b: Affine::new(HostTensor::from_vec(b), ()),
+            lora_a: Affine::new(Arc::new(HostTensor::from_vec(a)), ()),
+            lora_b: Affine::new(Arc::new(HostTensor::from_vec(b)), ()),
         }
     }
 }
@@ -528,16 +523,24 @@ impl<'h, T: Load<&'h U>, U> Load<&'h GateUp<U>> for GateUp<T> {
     }
 }
 
-/// A term built on host, in HBM of the context's device.
-impl<'h, A: Load<HA>, B: Load<HB>, HA: Clone, HB: Clone> Load<&'h Term<HA, HB>> for Term<A, B> {
+/// A term transferred leaf-by-leaf between memory tiers.
+impl<'h, A: Load<&'h HA>, B: Load<&'h HB>, HA, HB> Load<&'h Term<HA, HB>> for Term<A, B> {
     fn load(context: &mut Context<'_>, host: &'h Term<HA, HB>) -> Result<Self, LoadError> {
-        let a = context.field("lora_a", "", |cx| A::load(cx, host.lora_a.weight.clone()))?;
-        let b = context.field("lora_b", "", |cx| B::load(cx, host.lora_b.weight.clone()))?;
+        let a = context.field("lora_a", "", |cx| A::load(cx, &host.lora_a.weight))?;
+        let b = context.field("lora_b", "", |cx| B::load(cx, &host.lora_b.weight))?;
         Ok(Term {
             lora_a: Affine::new(a, ()),
             lora_b: Affine::new(b, ()),
         })
     }
+}
+
+/// Validate and stage a PEFT LoRA checkpoint's terms in host memory without opening a device.
+pub fn stage<H>(checkpoint: &Checkpoint) -> Result<H, LoadError>
+where
+    H: for<'c> Load<&'c Checkpoint>,
+{
+    H::load(&mut Context::new(None), &scaled(checkpoint)?)
 }
 
 /// The tree `T` of a PEFT LoRA checkpoint's terms in HBM of `device`, built as `H` in [`Staged`]
@@ -549,7 +552,7 @@ where
     H: for<'c> Load<&'c Checkpoint>,
     T: for<'h> Load<&'h H>,
 {
-    let staged = H::load(&mut Context::new(None), &scaled(checkpoint)?)?;
+    let staged = stage::<H>(checkpoint)?;
     T::load(&mut Context::new(device), &staged)
 }
 
@@ -750,7 +753,10 @@ mod tests {
         };
         let refusal = |tensors: &[(&str, Dtype, [usize; 2])]| stage(tensors).map(drop).err();
         let Named(Named(Named(term))) = stage(&factors([4, Inputs::SIZE], Dtype::F32)).unwrap();
-        let (staged_a, staged_b) = (term.lora_a.weight.into_vec(), term.lora_b.weight.into_vec());
+        let (staged_a, staged_b) = (
+            (*term.lora_a.weight).clone().into_vec(),
+            (*term.lora_b.weight).clone().into_vec(),
+        );
         let stored = |at: usize| at as f32 / 64.0;
         for (at, value) in staged_a.iter().enumerate() {
             let expected = if at < 4 * Inputs::SIZE {
