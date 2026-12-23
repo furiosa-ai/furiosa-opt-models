@@ -12,7 +12,7 @@
 use super::model::Checkpoint;
 use super::tensor::{Device, HbmBuffer, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_engine::{AsyncModule, decoder};
+use furiosa_opt_engine::decoder;
 use furiosa_opt_models::tensor::memory::Dtype;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
@@ -79,17 +79,12 @@ pub(super) fn forward_causal(
     batch: &Batch,
 ) -> Result<Tensor, Error> {
     let batch = prepare_batch(context, cache, batch)?;
-    let output = py.detach(|| {
+    let rows = py.detach(|| {
         let model = model.read().unwrap_or_else(PoisonError::into_inner);
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, (), &cache.inner, &batch))
+        runtime.block_on(model.forward(device, &cache.inner, &batch))
     })?;
-    let rows = match output {
-        decoder::causal::Output::Tokens(rows)
-        | decoder::causal::Output::Logits(rows)
-        | decoder::causal::Output::Scored { tokens: rows, .. } => rows,
-    };
     Ok(Tensor::from_engine(rows, context))
 }
 
@@ -105,7 +100,7 @@ pub(super) fn forward_classifier(
         let model = model.read().unwrap_or_else(PoisonError::into_inner);
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
         let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, (), &cache.inner, &batch))
+        runtime.block_on(model.forward(device, &cache.inner, &batch))
     })?;
     Ok(Tensor::from_engine(rows, context))
 }

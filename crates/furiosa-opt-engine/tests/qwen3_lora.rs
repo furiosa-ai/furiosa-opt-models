@@ -11,9 +11,7 @@ use furiosa_opt_engine::decoder::{
     self, Adapter, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Rows,
     Sequence, cache,
 };
-use furiosa_opt_engine::{
-    AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling,
-};
+use furiosa_opt_engine::{Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::qwen3;
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -294,10 +292,7 @@ fn adapted_rows_match_merged_weights() {
             &[(0, None), (1, Some(&adapters[0])), (2, Some(&adapters[1]))],
         )
         .await;
-        let rows = model
-            .forward(&mut device, (), &cache, &call)
-            .await
-            .unwrap();
+        let rows = model.forward(&mut device, &cache, &call).await.unwrap();
         let mixed = hidden(&mut device, rows).await;
         // Prompt `index` alone through `model`, with `adapter` in the only slot of its call.
         let alone = async |device: &mut Device,
@@ -306,7 +301,7 @@ fn adapted_rows_match_merged_weights() {
                            adapter: Option<&Adapter>| {
             let cache = Cache::new(device, &Base::limits(Tiling::Adaptive).cache, 4).unwrap();
             let call = batch(device, &[(index, adapter)]).await;
-            let rows = model.forward(device, (), &cache, &call).await.unwrap();
+            let rows = model.forward(device, &cache, &call).await.unwrap();
             hidden(device, rows).await
         };
         // The rows of prompt `index` among the mixed call's, which returns them in request order.

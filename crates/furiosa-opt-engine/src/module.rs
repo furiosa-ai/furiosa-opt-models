@@ -1,5 +1,5 @@
 //! Run modules of loaded trees on the device: a `Function` binds a borrowed tree to the compiled
-//! entry that runs it, and its `forward` launches that entry.
+//! entry that runs it, and `prepare` builds a launch for that entry.
 //!
 //! - The entries: `entry::one` and `entry::four`, which run any module on one or four chips.
 //! - A call returns once the runtime accepted its launch. A refusal at submission is the call's
@@ -7,27 +7,8 @@
 //! - Nothing loads an entry before a call, and loading a tree binds none; a binary that loads
 //!   through the registry still compiles every listed decoder's kernels, which a load may return.
 
-use std::io;
-
-use furiosa_opt_models::Module;
 use furiosa_opt_std::prelude::{Device, DeviceFn, DeviceSend, launch};
-use furiosa_opt_std::runtime::{DeviceOutput, Launch, Prepared};
-
-/// A computation the host runs by launching device work: `Module`'s arguments, and a result the
-/// call returns once the runtime accepted the launches.
-pub trait AsyncModule<I, E, S> {
-    /// The result; a read of its device values waits for the launches that write them.
-    type Output;
-
-    /// Launches the computation of `input` under `env` on `state`.
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: E,
-        state: S,
-        input: I,
-    ) -> impl Future<Output = io::Result<Self::Output>> + Send;
-}
+use furiosa_opt_std::runtime::{Launch, Prepared};
 
 /// A borrowed tree and the entry that runs it on the device.
 pub(crate) struct Function<M, F> {
@@ -53,31 +34,6 @@ impl<M, F> Function<M, F> {
         (&'d mut Device, &'m M, E, S, I): DeviceSend,
     {
         launch(self.entry, (device, &self.module, env, state, input))
-    }
-}
-
-impl<M, F, I, E, S, O> AsyncModule<I, E, S> for Function<M, F>
-where
-    M: DeviceSend + Module<I, E, S, Output = O> + Sync,
-    I: DeviceSend + Send,
-    E: DeviceSend + Send,
-    S: DeviceSend + Send,
-    O: DeviceOutput,
-    F: Copy + Sync + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
-{
-    type Output = O;
-
-    async fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> io::Result<O> {
-        // The output takes new memory before the launch, as a launch into returned storage does,
-        // so the call returns it at acceptance instead of at completion.
-        let mut output = O::alloc(device).map_err(io::Error::other)?;
-        self.prepare(device, env, state, input)
-            .output(&mut output)
-            .submit()
-            .accepted()
-            .map(drop)
-            .map_err(io::Error::other)?;
-        Ok(output)
     }
 }
 
@@ -129,7 +85,7 @@ pub(crate) mod entry {
 
 #[cfg(test)]
 mod tests {
-    use super::{AsyncModule, Function, entry};
+    use super::{Function, entry};
     use crate::residency::Completion;
     use furiosa_opt_models::Module;
     use furiosa_opt_std::prelude::*;
@@ -256,9 +212,12 @@ mod tests {
                     .into_vec(),
                 expected
             );
-            let output = function
-                .forward(&mut device, (), &mut (), &input)
-                .await
+            let mut output = Rows::alloc(&mut device).unwrap();
+            function
+                .prepare(&mut device, (), &mut (), &input)
+                .output(&mut output)
+                .submit()
+                .accepted()
                 .unwrap();
             assert_eq!(
                 output

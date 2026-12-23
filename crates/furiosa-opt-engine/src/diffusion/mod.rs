@@ -1,10 +1,9 @@
 //! Model-agnostic diffusion root types and pipeline execution adapters.
 
-use crate::Tensor;
 use crate::load;
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
 use crate::residency::{SharedDevice, block_on};
-use crate::transfer::{Hbm, Host, Storage};
+use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_std::Placement;
 use std::collections::BTreeMap;
@@ -287,8 +286,7 @@ impl AudioVae {
 #[cfg(test)]
 mod tests {
     use super::{AudioVae, Config, Denoiser, Diffusion, Input, Latent, Output, Text, VideoVae};
-    use crate::Tensor;
-    use crate::transfer::{Hbm, Host, Storage};
+    use crate::{Hbm, Host, Storage, Tensor};
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use serde_json::json;
     use std::fmt::Debug;

@@ -10,7 +10,6 @@
 //! - A `Served` decoder loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
-use crate::transfer::Transfer;
 use crate::{Checkpoint, Hbm, Host, Load, LoadError, Storage};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::modules::lora;
@@ -261,15 +260,6 @@ impl Adapter<Storage> {
 impl Adapter<Host> {
     /// Upload this adapter's host-staged terms into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Adapter<Hbm>, LoadError> {
-        Transfer::transfer(self, device, Hbm)
-    }
-}
-
-impl Transfer<Hbm> for Adapter<Host> {
-    type Output = Adapter<Hbm>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Hbm) -> Result<Adapter<Hbm>, LoadError> {
         let loaded = self.backing.host().to_hbm(device)?;
         Ok(Adapter {
             backing: AdapterBacking::Hbm(loaded),
@@ -303,7 +293,11 @@ impl Adapter<Hbm> {
 
     /// Download this adapter's HBM terms into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Adapter<Host>, LoadError> {
-        Transfer::transfer(self, device, Host)
+        let loaded = self.backing.hbm().to_host(device)?;
+        Ok(Adapter {
+            backing: AdapterBacking::Host(loaded),
+            _tier: PhantomData,
+        })
     }
 
     /// The tree of a decoder whose adapters are `A`s; refused as an adapter of another model.
@@ -318,19 +312,6 @@ impl Adapter<Hbm> {
                     "an adapter was loaded for another model",
                 )
             })
-    }
-}
-
-impl Transfer<Host> for Adapter<Hbm> {
-    type Output = Adapter<Host>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Host) -> Result<Adapter<Host>, LoadError> {
-        let loaded = self.backing.hbm().to_host(device)?;
-        Ok(Adapter {
-            backing: AdapterBacking::Host(loaded),
-            _tier: PhantomData,
-        })
     }
 }
 

@@ -8,7 +8,7 @@ use super::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, Output};
 use super::encoder::{Clip, Image};
 use super::tensor::{Device, Element, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_engine::{self as engine, AsyncModule};
+use furiosa_opt_engine as engine;
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1019,7 +1019,9 @@ impl Vision {
             .iter()
             .map(|image| image.on(context))
             .collect::<Result<Vec<_>, Error>>()?;
-        forward_encoder(py, inner, context, images)
+        forward_encoder(py, inner, context, images, |model, cx, images| {
+            cx.runtime.block_on(model.forward(&mut cx.device, images))
+        })
     }
 
     /// Alias for `forward(images)`.
@@ -1147,7 +1149,9 @@ impl Audio {
             .iter()
             .map(|clip| clip.on(context))
             .collect::<Result<Vec<_>, Error>>()?;
-        forward_encoder(py, inner, context, clips)
+        forward_encoder(py, inner, context, clips, |model, cx, clips| {
+            cx.runtime.block_on(model.forward(&mut cx.device, clips))
+        })
     }
 
     /// Alias for `forward(clips)`.
@@ -1215,18 +1219,16 @@ fn forward_encoder<M, I>(
     inner: &RwLock<M>,
     context: &Shared,
     inputs: Vec<I>,
+    run: impl FnOnce(&M, &mut Context, &[I]) -> std::io::Result<Vec<engine::Tensor<engine::Hbm>>> + Send,
 ) -> Result<Vec<Tensor>, Error>
 where
-    M: Send
-        + Sync
-        + for<'a> AsyncModule<&'a [I], (), (), Output = Vec<engine::Tensor<engine::Hbm>>>,
+    M: Send + Sync,
     I: Send + Sync,
 {
     let rows = py.detach(|| {
         let model = inner.read().unwrap_or_else(PoisonError::into_inner);
         let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
-        let Context { device, runtime } = &mut *shared;
-        runtime.block_on(model.forward(device, (), (), inputs.as_slice()))
+        run(&model, &mut shared, inputs.as_slice())
     })?;
     Ok(rows
         .into_iter()

@@ -1,11 +1,9 @@
 //! Three-tier decoder roots: [`CausalLM`] serves token generation and [`Classifier`] serves
-//! sequence scoring, each validating config in `Storage`, staging weights in `Host`, and
-//! implementing [`AsyncModule`] in `Hbm`.
+//! sequence scoring, each validating config in `Storage`, staging weights in `Host`, and serving
+//! `forward` calls in `Hbm`.
 
-use super::{Batch, Cache, Config, Decoder, Options, Output, causal};
-use crate::Tensor;
-use crate::module::AsyncModule;
-use crate::transfer::{Hbm, Host, Storage, Transfer};
+use super::{Batch, Cache, Config, Decoder, Options, Output};
+use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_models::load::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::Device;
 use std::io;
@@ -63,7 +61,10 @@ impl CausalLM<Storage> {
 impl CausalLM<Host> {
     /// Upload this causal language model's host-staged weights into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<CausalLM<Hbm>, LoadError> {
-        Transfer::transfer(self, device, Hbm)
+        Ok(CausalLM {
+            decoder: self.decoder.to_hbm(device)?,
+            config: self.config.clone(),
+        })
     }
 
     /// Build a new host causal language model replacing leaves present in `delta` and sharing
@@ -81,22 +82,13 @@ impl CausalLM<Host> {
     }
 }
 
-impl Transfer<Hbm> for CausalLM<Host> {
-    type Output = CausalLM<Hbm>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Hbm) -> Result<CausalLM<Hbm>, LoadError> {
-        Ok(CausalLM {
-            decoder: self.decoder.to_hbm(device)?,
-            config: self.config.clone(),
-        })
-    }
-}
-
 impl CausalLM<Hbm> {
     /// Download this causal language model's HBM weights into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<CausalLM<Host>, LoadError> {
-        Transfer::transfer(self, device, Host)
+        Ok(CausalLM {
+            decoder: self.decoder.to_host(device)?,
+            config: self.config.clone(),
+        })
     }
 
     /// Build a new HBM causal language model replacing leaves present in `delta` and aliasing
@@ -116,34 +108,15 @@ impl CausalLM<Hbm> {
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
         self.decoder.overwrite(device, delta)
     }
-}
 
-impl Transfer<Host> for CausalLM<Hbm> {
-    type Output = CausalLM<Host>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Host) -> Result<CausalLM<Host>, LoadError> {
-        Ok(CausalLM {
-            decoder: self.decoder.to_host(device)?,
-            config: self.config.clone(),
-        })
-    }
-}
-
-impl<'b, 'c> AsyncModule<&'b Batch, (), &'c Cache> for CausalLM<Hbm> {
-    type Output = causal::Output;
-
-    async fn forward(
+    /// Run a flat [`Batch`] on `cache`, returning the kept rows' token IDs.
+    pub async fn forward(
         &self,
         device: &mut Device,
-        (): (),
-        cache: &'c Cache,
-        batch: &'b Batch,
-    ) -> io::Result<causal::Output> {
-        self.decoder
-            .forward(device, cache, batch)
-            .await
-            .map(causal::Output::Tokens)
+        cache: &Cache,
+        batch: &Batch,
+    ) -> io::Result<Tensor<Hbm>> {
+        self.decoder.forward(device, cache, batch).await
     }
 }
 
@@ -248,7 +221,10 @@ impl Classifier<Storage> {
 impl Classifier<Host> {
     /// Upload this sequence classifier's host-staged weights into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Classifier<Hbm>, LoadError> {
-        Transfer::transfer(self, device, Hbm)
+        Ok(Classifier {
+            decoder: self.decoder.to_hbm(device)?,
+            config: self.config.clone(),
+        })
     }
 
     /// Build a new host sequence classifier replacing leaves present in `delta` and sharing
@@ -266,22 +242,13 @@ impl Classifier<Host> {
     }
 }
 
-impl Transfer<Hbm> for Classifier<Host> {
-    type Output = Classifier<Hbm>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Hbm) -> Result<Classifier<Hbm>, LoadError> {
-        Ok(Classifier {
-            decoder: self.decoder.to_hbm(device)?,
-            config: self.config.clone(),
-        })
-    }
-}
-
 impl Classifier<Hbm> {
     /// Download this sequence classifier's HBM weights into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Classifier<Host>, LoadError> {
-        Transfer::transfer(self, device, Host)
+        Ok(Classifier {
+            decoder: self.decoder.to_host(device)?,
+            config: self.config.clone(),
+        })
     }
 
     /// Build a new HBM sequence classifier replacing leaves present in `delta` and aliasing
@@ -301,29 +268,13 @@ impl Classifier<Hbm> {
     pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
         self.decoder.overwrite(device, delta)
     }
-}
 
-impl Transfer<Host> for Classifier<Hbm> {
-    type Output = Classifier<Host>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Host) -> Result<Classifier<Host>, LoadError> {
-        Ok(Classifier {
-            decoder: self.decoder.to_host(device)?,
-            config: self.config.clone(),
-        })
-    }
-}
-
-impl<'b, 'c> AsyncModule<&'b Batch, (), &'c Cache> for Classifier<Hbm> {
-    type Output = Tensor<Hbm>;
-
-    async fn forward(
+    /// Run a flat [`Batch`] on `cache`, returning each kept row's scores.
+    pub async fn forward(
         &self,
         device: &mut Device,
-        (): (),
-        cache: &'c Cache,
-        batch: &'b Batch,
+        cache: &Cache,
+        batch: &Batch,
     ) -> io::Result<Tensor<Hbm>> {
         self.decoder.forward(device, cache, batch).await
     }
@@ -333,7 +284,7 @@ impl<'b, 'c> AsyncModule<&'b Batch, (), &'c Cache> for Classifier<Hbm> {
 mod tests {
     use super::{CausalLM, Classifier};
     use crate::decoder::{Decoder, Options};
-    use crate::transfer::{Hbm, Host, Storage};
+    use crate::{Hbm, Host, Storage};
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use serde_json::{Value, json};
 

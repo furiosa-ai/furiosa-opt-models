@@ -192,10 +192,10 @@ impl<T> HbmWeights<T> {
 #[cfg(test)]
 mod tests {
     use super::{Quantization, resolve_architecture};
+    use crate::Storage;
     use crate::decoder::{self, Decoder};
     use crate::encoder::{self, Audio, Vision};
     use crate::registry::{Class, Implementation, Pipeline};
-    use crate::transfer::Storage;
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use furiosa_opt_std::prelude::Placement;
     use serde_json::json;

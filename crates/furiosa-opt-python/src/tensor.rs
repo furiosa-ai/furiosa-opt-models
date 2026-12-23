@@ -241,14 +241,12 @@ impl Device {
     }
 
     /// Copy each `(source, host)` pair on this device in one batch; return once submitted.
-    /// Accepts `bulk=True` as a reserved hint for a separate bulk transfer lane.
     ///
     /// Raises:
     ///     ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
     ///         or two destinations overlap in the same `HostBuffer`.
     ///     RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
     ///         the `Submitted` handle raises a later failure.
-    #[pyo3(signature = (pairs, *, bulk=false))]
     fn to_host(
         &self,
         py: Python<'_>,
@@ -257,9 +255,7 @@ impl Device {
             imports = ("collections.abc",)
         ))]
         pairs: Vec<(PyRef<'_, HbmBuffer>, PyRef<'_, HostBuffer>)>,
-        bulk: bool,
     ) -> PyResult<Submitted> {
-        let _ = bulk;
         if pairs.is_empty() {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
         }
@@ -321,13 +317,11 @@ impl Device {
     }
 
     /// Copy each `(host, target)` pair on this device in one batch; return once submitted.
-    /// Accepts `bulk=True` as a reserved hint for a separate bulk transfer lane.
     ///
     /// Raises:
     ///     ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.
     ///     RuntimeError: A transfer failed before this returns; the `Submitted` handle raises a
     ///         later failure.
-    #[pyo3(signature = (pairs, *, bulk=false))]
     fn to_hbm(
         &self,
         py: Python<'_>,
@@ -336,9 +330,7 @@ impl Device {
             imports = ("collections.abc",)
         ))]
         pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, HbmBuffer>)>,
-        bulk: bool,
     ) -> PyResult<Submitted> {
-        let _ = bulk;
         if pairs.is_empty() {
             return Submitted::new(py, Box::pin(std::future::ready(Ok(()))));
         }

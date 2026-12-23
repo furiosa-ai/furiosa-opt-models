@@ -8,7 +8,7 @@ For API details, see [Python reference](../reference/python.md) and [Model compo
 | 1. Checkpoint | A directory's mapped tensors or in-memory tensors, and config | Malformed input refused before reading weights | SDK |
 | 2. Registry | Upstream architecture and config to a `Storage`-tier root | Exact chip count and cache spec known before HBM allocation | 1, 3 |
 | 3. Models | Numerical ops, reusable modules, sized models, `Load` | Compile-time shapes, dtypes, and mappings | 1, SDK |
-| 4. Engine | Rust serving roots, memory-tier transitions, `AsyncModule`, `Transfer`, `Cache` | Inputs and tiers checked before a launch | 2, 3, 5 |
+| 4. Engine | Rust serving roots, memory-tier transitions (`to_host` / `to_hbm`), inherent `forward`, `Cache` | Inputs and tiers checked before a launch | 2, 3, 5 |
 | 5. Runtime memory | Device allocations, pinned host arenas, and views | Freed with last view | Runtime |
 | 6. Python surface | 1:1 PyO3 bindings, wheel packaging, and generated stubs | Deterministic tier and runtime checks | 4, 5 |
 
@@ -19,7 +19,7 @@ No layer reaches back up.
 | Owner | Owns | Leaves to others |
 | --- | --- | --- |
 | `furiosa-opt-models` | Leaf ops (`ops/`), reusable modules (`modules/`), sized models (`models/`), tensor vocabulary (`tensor/`), `Checkpoint` and `Load` (`load/`) | Registry, request batching, cache pools, serving |
-| `furiosa-opt-engine` | Registry, three memory tiers (`Storage`, `Host`, `Hbm`), `AsyncModule`, `Transfer`, `Cache`, per-kind execution contracts | Python bindings, scheduling, block allocation, sampling, TeaCache/CFG policy |
+| `furiosa-opt-engine` | Registry, three memory tiers (`Storage`, `Host`, `Hbm`), `to_host` / `to_hbm` transitions, `Cache`, per-kind execution contracts | Python bindings, scheduling, block allocation, sampling, TeaCache/CFG policy |
 | `furiosa-opt-python` | 1:1 PyO3 projection, wheel packaging, generated `.pyi` stubs | New abstractions beyond the FFI boundary |
 | Integrations | Framework adapters (vLLM, SGLang) | Mathematics and device lifecycle |
 | Framework | Scheduling, cache block assignment, sampling | Models and engine |
@@ -31,7 +31,7 @@ Every public type in `furiosa-opt-engine` serves standalone Rust frontends, C-AB
 Device kernels and host serving share one `(input, env, state)` calling convention, each built bottom-up and meeting at the `#[device]` launch boundary:
 
 - **Device kernels (`furiosa-opt-models`, `Module<I, E, S>`):** stateless leaf `Op<I>`s in `ops/` (no `env`/`state`; scheduler targets) compose via combinators in `modules/` (broadcasting read-only `env`, splitting per-layer `state`) into checkpoint-bound model trees in `models/`.
-- **Host serving (`furiosa-opt-engine`, `AsyncModule<I, E, S>`):** crate-internal `Function` wraps one compiled launch; component views compose launches on a device; top-level roots register in `registry`, manage tiers and `Cache`, and take self-contained call inputs (`E = ()`).
+- **Host serving (`furiosa-opt-engine`):** crate-internal `Function` wraps one compiled launch; component views compose launches on a device; top-level roots register in `registry`, manage tiers and `Cache`, and expose inherent `forward` methods taking self-contained call inputs.
 
 Four orthogonal terms classify models across code, registry, and docs:
 
@@ -73,7 +73,7 @@ Numerical functions over device tensors, their weight trees, and typed checkpoin
 Executes `furiosa-opt-models` trees from the host, one device launch at a time, across three memory tiers.
 
 - **Three tiers (`Storage` / `Host` / `Hbm`):** `Storage` holds a validated load plan with zero bytes loaded; `Host` holds kernel-laid-out shared weights and is not callable; `Hbm` executes calls on a device. Separate `Weights` wrappers are removed so model trees share one ownership model.
-- **Tier transfer (`Transfer<To>`):** complements `Load` at the engine layer by moving already kernel-laid-out tensors and models losslessly between `Host` and `Hbm`.
+- **Tier transitions (`to_host` / `to_hbm`):** inherent methods on tensors and model roots complement `Load` by moving already kernel-laid-out values losslessly between `Host` and `Hbm`.
 - **Weight updates (`replace` vs. `overwrite`):** `replace` builds a new handle while aliasing untouched leaves zero-copy, never mutating in-flight models; `overwrite` mutates existing backings in place with zero extra HBM, refusing aliased handles and poisoning the handle on post-admission failure.
 - **Async execution and `Tensor<Hbm>`-only `Batch`:** decoder calls take a flat `Batch` of `Tensor<Hbm>` inputs with per-sequence history and LoRA adapter bindings, checking rules on host and uploading only compact request metadata so one launch derives per-layer attention context on device. Buffer dependencies order subsequent launches without host stalls; in-place `out=` and batched transfers return `Submitted` for non-blocking polling.
 - **Private cache packing:** `Cache` exposes semantic pools, groups, layer buffers, and block slices for offload and RDMA while keeping physical lane packing private.

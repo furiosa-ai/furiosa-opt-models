@@ -148,7 +148,7 @@ Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so
 ## On the host
 
 The engine runs a loaded tree through a `Function`, which binds a borrowed tree to its compiled entry.
-A `Function` is an `AsyncModule`, the host counterpart of `Module`: its call returns once the device accepted the launch, and its output stays a device tensor.
+A `Function` is the host counterpart of `Module`: its `forward` call returns once the device accepted the launch, and its output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
 [Architecture](../design/architecture.md#4-engine-host-composition) states the engine's guarantees.
 

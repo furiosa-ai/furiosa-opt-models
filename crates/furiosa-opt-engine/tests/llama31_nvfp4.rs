@@ -2,7 +2,7 @@
 use furiosa_opt_engine::decoder::{
     self, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
 };
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Storage, Tensor, Tiling};
+use furiosa_opt_engine::{Checkpoint, Decoder, Hbm, Storage, Tensor, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::nvfp4::ForCausalLM;
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 use safetensors::Dtype;
@@ -118,7 +118,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
                 )
                 .await;
                 let output: Tensor<Hbm> = model
-                    .forward(&mut device, (), &cache, &call)
+                    .forward(&mut device, &cache, &call)
                     .await
                     .unwrap()
                     .try_into()
@@ -135,7 +135,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
                 )
                 .await;
                 let output: Tensor<Hbm> = model
-                    .forward(&mut device, (), &cache, &call)
+                    .forward(&mut device, &cache, &call)
                     .await
                     .unwrap()
                     .try_into()

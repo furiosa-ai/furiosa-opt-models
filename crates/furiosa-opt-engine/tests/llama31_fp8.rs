@@ -2,7 +2,7 @@
 use furiosa_opt_engine::decoder::{
     Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
 };
-use furiosa_opt_engine::{AsyncModule, Checkpoint, Hbm, Tensor, Tiling};
+use furiosa_opt_engine::{Checkpoint, Hbm, Tensor, Tiling};
 use furiosa_opt_models::models::decoder::attention::llama::fp8::ForCausalLM;
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use safetensors::Dtype;
@@ -93,10 +93,7 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
                             adapter: None,
                         }],
                     };
-                    let output = model
-                        .forward(&mut device, (), &cache, &batch)
-                        .await
-                        .unwrap();
+                    let output = model.forward(&mut device, &cache, &batch).await.unwrap();
                     let mut bytes = [0; 4];
                     output
                         .buffer()

@@ -70,7 +70,8 @@ macro_rules! define_encoder {
         impl $name<Host> {
             #[doc = concat!("Upload this ", $modality, " encoder's host weights into HBM of `device`.")]
             pub fn to_hbm(&self, device: &mut Device) -> Result<$name<Hbm>, LoadError> {
-                Transfer::transfer(self, device, Hbm)
+                let loaded = self.backing.host().to_hbm(device)?;
+                Ok(self.with_backing(super::Backing::Hbm(crate::load::HbmWeights::new(loaded))))
             }
 
             #[doc = concat!("Build a new host ", $modality, " encoder replacing leaves in `delta` zero-copy.")]
@@ -85,20 +86,11 @@ macro_rules! define_encoder {
             }
         }
 
-        impl Transfer<Hbm> for $name<Host> {
-            type Output = $name<Hbm>;
-            type Error = LoadError;
-
-            fn transfer(&self, device: &mut Device, _: Hbm) -> Result<$name<Hbm>, LoadError> {
-                let loaded = self.backing.host().to_hbm(device)?;
-                Ok(self.with_backing(super::Backing::Hbm(crate::load::HbmWeights::new(loaded))))
-            }
-        }
-
         impl $name<Hbm> {
             #[doc = concat!("Download this ", $modality, " encoder's HBM weights into host memory.")]
             pub fn to_host(&self, device: &mut Device) -> Result<$name<Host>, LoadError> {
-                Transfer::transfer(self, device, Host)
+                let loaded = self.backing.hbm().check_load()?.to_host(device)?;
+                Ok(self.with_backing(super::Backing::Host(loaded)))
             }
 
             #[doc = concat!("Build a new HBM ", $modality, " encoder replacing leaves in `delta` zero-copy.")]
@@ -124,27 +116,12 @@ macro_rules! define_encoder {
                     .hbm_mut()
                     .overwrite(|loaded| loaded.overwrite(device, delta))
             }
-        }
 
-        impl Transfer<Host> for $name<Hbm> {
-            type Output = $name<Host>;
-            type Error = LoadError;
-
-            fn transfer(&self, device: &mut Device, _: Host) -> Result<$name<Host>, LoadError> {
-                let loaded = self.backing.hbm().check_load()?.to_host(device)?;
-                Ok(self.with_backing(super::Backing::Host(loaded)))
-            }
-        }
-
-        impl<'a> AsyncModule<&'a [$input], (), ()> for $name<Hbm> {
-            type Output = Vec<Tensor<Hbm>>;
-
-            async fn forward(
+            #[doc = concat!("Embed `", stringify!($param), "` into rows of the language model's width.")]
+            pub async fn forward(
                 &self,
                 device: &mut Device,
-                (): (),
-                (): (),
-                $param: &'a [$input],
+                $param: &[$input],
             ) -> io::Result<Vec<Tensor<Hbm>>> {
                 self.backing.hbm().check_io()?.embed(device, $param).await
             }
@@ -399,7 +376,7 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
 #[cfg(test)]
 mod tests {
     use super::{Audio, Config, Options, Vision};
-    use crate::transfer::{Hbm, Host, Storage};
+    use crate::{Hbm, Host, Storage};
     use furiosa_opt_models::load::{Checkpoint, LoadError};
     use serde_json::json;
 

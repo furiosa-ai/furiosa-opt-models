@@ -10,7 +10,7 @@
 //! - `Decoder<Storage>` validates a checkpoint's config and `Options` without a device; `to_host`
 //!   stages kernel-layout weights in host memory as `Decoder<Host>`, and `to_hbm` loads weights
 //!   into HBM as `Decoder<Hbm>`, which runs calls against those weights.
-//! - An `Instance` pairs a typed `Model` with a tiling for direct Rust `AsyncModule` calls.
+//! - An `Instance` pairs a typed `Model` with a tiling for direct Rust `forward` calls.
 //! - A call may run its requests with LoRA adapters: the caller's list of them, which a request
 //!   names an adapter of by its index (`adapter`); the batch keeps the list it checked.
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
@@ -29,8 +29,7 @@ pub use kinds::{CausalLM, Classifier, classifier};
 
 use crate::load::{self, Quantization};
 use crate::registry::{Class, Implementation};
-use crate::transfer::Transfer;
-use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
+use crate::{Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::qwen3::{LmHead, fp8};
@@ -264,7 +263,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for Tensor<Hbm> {
 
 /// A decoder root a framework serves: what its calls hold and return, the views it keeps of its
 /// cache, the adapters its calls run with, and the launches of one call; an `Instance` of it
-/// serves requests on a cache, with adapters or without, as an `AsyncModule`.
+/// serves requests on a cache, with adapters or without.
 pub trait Model: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
@@ -338,18 +337,15 @@ impl<D> Instance<D> {
     }
 }
 
-/// Appends each sequence's tokens to the cache and returns the rows it keeps, by sequence and then
-/// position, once the device accepted the launches tiled as the instance says; an invalid batch
-/// fails before any launch.
-impl<'b, 'c, D: Model> AsyncModule<&'b Batch, (), &'c Cache> for Instance<D> {
-    type Output = D::Output;
-
-    async fn forward(
+impl<D: Model> Instance<D> {
+    /// Appends each sequence's tokens to the cache and returns the rows it keeps, by sequence and
+    /// then position, once the device accepted the launches tiled as the instance says; an invalid
+    /// batch fails before any launch.
+    pub async fn forward(
         &self,
         device: &mut Device,
-        (): (),
-        cache: &'c Cache,
-        batch: &'b Batch,
+        cache: &Cache,
+        batch: &Batch,
     ) -> io::Result<D::Output> {
         let limits = D::limits(self.tiling);
         let plan = Plan::new(device, batch, &limits, cache)?;
@@ -1108,7 +1104,8 @@ impl<M> Decoder<M> {
 impl Decoder<Host> {
     /// Upload this decoder's host-staged weights into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
-        Transfer::transfer(self, device, Hbm)
+        let loaded = self.backing.host().to_hbm(device)?;
+        Ok(self.with_backing(Backing::Hbm(load::HbmWeights::new(loaded))))
     }
 
     /// Build a new host decoder replacing leaves present in `delta` and sharing untouched leaves
@@ -1128,20 +1125,11 @@ impl Decoder<Host> {
     }
 }
 
-impl Transfer<Hbm> for Decoder<Host> {
-    type Output = Decoder<Hbm>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Hbm) -> Result<Decoder<Hbm>, LoadError> {
-        let loaded = self.backing.host().to_hbm(device)?;
-        Ok(self.with_backing(Backing::Hbm(load::HbmWeights::new(loaded))))
-    }
-}
-
 impl Decoder<Hbm> {
     /// Download this decoder's HBM weights into host memory.
     pub fn to_host(&self, device: &mut Device) -> Result<Decoder<Host>, LoadError> {
-        Transfer::transfer(self, device, Host)
+        let loaded = self.backing.hbm().check_load()?.to_host(device)?;
+        Ok(self.with_backing(Backing::Host(loaded)))
     }
 
     /// Build a new HBM decoder replacing leaves present in `delta` and aliasing untouched leaves
@@ -1168,40 +1156,14 @@ impl Decoder<Hbm> {
     }
 
     /// Run a flat [`Batch`] on `cache`, deduplicating adapters across sequences before launch.
-    pub fn forward<'a>(
-        &'a self,
-        device: &'a mut Device,
-        cache: &'a Cache,
-        batch: &'a Batch,
-    ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>> {
-        Box::pin(async move {
-            let loaded = self.backing.hbm().check_io()?;
-            loaded.forward(device, cache, batch).await
-        })
-    }
-}
-
-impl Transfer<Host> for Decoder<Hbm> {
-    type Output = Decoder<Host>;
-    type Error = LoadError;
-
-    fn transfer(&self, device: &mut Device, _: Host) -> Result<Decoder<Host>, LoadError> {
-        let loaded = self.backing.hbm().check_load()?.to_host(device)?;
-        Ok(self.with_backing(Backing::Host(loaded)))
-    }
-}
-
-impl<'b, 'c> AsyncModule<&'b Batch, (), &'c Cache> for Decoder<Hbm> {
-    type Output = Tensor<Hbm>;
-
-    async fn forward(
+    pub async fn forward(
         &self,
         device: &mut Device,
-        (): (),
-        cache: &'c Cache,
-        batch: &'b Batch,
+        cache: &Cache,
+        batch: &Batch,
     ) -> io::Result<Tensor<Hbm>> {
-        self.forward(device, cache, batch).await
+        let loaded = self.backing.hbm().check_io()?;
+        loaded.forward(device, cache, batch).await
     }
 }
 

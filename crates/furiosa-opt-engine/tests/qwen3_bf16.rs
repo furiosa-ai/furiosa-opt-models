@@ -14,9 +14,7 @@ use std::process::{Command, Stdio};
 use furiosa_opt_engine::decoder::{
     self, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
 };
-use furiosa_opt_engine::{
-    AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling,
-};
+use furiosa_opt_engine::{Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling};
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -369,7 +367,7 @@ fn a_call_of_requests_returns_each_alone() {
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
                 let row: Tensor<Hbm> = body
-                    .forward(&mut device, (), &cache, &call)
+                    .forward(&mut device, &cache, &call)
                     .await
                     .unwrap()
                     .try_into()
@@ -389,7 +387,7 @@ fn a_call_of_requests_returns_each_alone() {
                 let token = &tokens[position..=position];
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
-                body.forward(&mut device, (), &cache, &call).await.unwrap();
+                body.forward(&mut device, &cache, &call).await.unwrap();
             }
             let rows = &tokens[*cached..cached + appended];
             let keep = Keep::Range(kept.start, kept.end);
@@ -397,7 +395,7 @@ fn a_call_of_requests_returns_each_alone() {
         }
         let call = batch(&mut device, &entries).await;
         let rows: Tensor<Hbm> = body
-            .forward(&mut device, (), &cache, &call)
+            .forward(&mut device, &cache, &call)
             .await
             .unwrap()
             .try_into()
@@ -417,7 +415,7 @@ fn a_call_of_requests_returns_each_alone() {
             let token = &tokens[next..=next];
             let call = batch(&mut device, &[(&blocks[..], (next, token), Keep::Last)]).await;
             let row: Tensor<Hbm> = body
-                .forward(&mut device, (), &cache, &call)
+                .forward(&mut device, &cache, &call)
                 .await
                 .unwrap()
                 .try_into()
@@ -506,7 +504,7 @@ fn qwen3_model_returns_the_body_rows() {
         let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
         let rows: Tensor<Hbm> = body
-            .forward(&mut device, (), &cache, &call)
+            .forward(&mut device, &cache, &call)
             .await
             .unwrap()
             .try_into()

@@ -645,15 +645,9 @@ class Device:
         Raises:
             RuntimeError: The device failed.
         """
-    def to_host(
-        self,
-        pairs: collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]],
-        *,
-        bulk: builtins.bool = False,
-    ) -> Submitted:
+    def to_host(self, pairs: collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]]) -> Submitted:
         r"""
         Copy each `(source, host)` pair on this device in one batch; return once submitted.
-        Accepts `bulk=True` as a reserved hint for a separate bulk transfer lane.
 
         Raises:
             ValueError: A buffer lies on another device, a pair has unequal chip and host lengths,
@@ -661,15 +655,9 @@ class Device:
             RuntimeError: A transfer, or a call that writes the bytes, failed before this returns;
                 the `Submitted` handle raises a later failure.
         """
-    def to_hbm(
-        self,
-        pairs: collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]],
-        *,
-        bulk: builtins.bool = False,
-    ) -> Submitted:
+    def to_hbm(self, pairs: collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]]) -> Submitted:
         r"""
         Copy each `(host, target)` pair on this device in one batch; return once submitted.
-        Accepts `bulk=True` as a reserved hint for a separate bulk transfer lane.
 
         Raises:
             ValueError: A buffer lies on another device, or a pair has unequal host and chip lengths.

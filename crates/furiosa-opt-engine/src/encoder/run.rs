@@ -1,7 +1,7 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image, LoadedHbm, LoadedHost, Served};
 use crate::decoder::Rows;
-use crate::{AsyncModule, Function, Hbm, Tensor, entry};
+use crate::{Function, Hbm, Tensor, entry};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError};
 use furiosa_opt_models::models::vision_language::media as encoder_model;
@@ -512,13 +512,17 @@ where
         Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
     let input = (&patches, &x, &y, &mut rows);
     Function::new(&model, entry::one)
-        .forward(
+        .prepare(
             device,
             (),
             &mut <E as encoder_model::Vision>::VisionState::default(),
             input,
         )
-        .await?;
+        .output(&mut ())
+        .submit()
+        .accepted()
+        .map(drop)
+        .map_err(io::Error::other)?;
     launch.rows()
 }
 
@@ -538,13 +542,17 @@ where
     let model: E::View<'_> =
         Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
     Function::new(&model, entry::one)
-        .forward(
+        .prepare(
             device,
             (),
             &mut <E as encoder_model::Audio>::AudioState::default(),
             (&frames, &mut rows),
         )
-        .await?;
+        .output(&mut ())
+        .submit()
+        .accepted()
+        .map(drop)
+        .map_err(io::Error::other)?;
     launch.rows()
 }
 

@@ -59,8 +59,8 @@ class Session:
 def decoder(model: Model, loaded: object, copy: object) -> Decoder:
     device = SimpleNamespace(synchronize=lambda: None)
     return Decoder(
-        cast(engine.Decoder[engine.Storage], cast(object, model)),
-        cast(engine.Decoder[engine.Hbm], loaded),
+        cast("engine.Decoder[engine.Storage]", cast(object, model)),
+        cast("engine.Decoder[engine.Hbm]", loaded),
         {},
         cast(engine.Checkpoint, copy),
         cast(Location, cast(object, Files(model))),

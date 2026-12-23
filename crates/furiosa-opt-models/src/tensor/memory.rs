@@ -6,8 +6,8 @@
 //!   [`Host`] keeps shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`); [`Hbm`] keeps
 //!   every leaf in device memory; `&X` borrows the leaves of a tree in `X`. Kernels run on
 //!   `T<&Hbm>`.
-//! - A [`Tensor`] carries a runtime [`Dtype`] and shape in a [`Tier`] ([`Storage`], [`Host`], or
-//!   [`Hbm`]).
+//! - A [`Tensor`] carries a runtime [`Dtype`] and shape in one of the three memory tiers
+//!   ([`Storage`], [`Host`], or [`Hbm`]).
 //! - [`residency`] maps and visits trees over other memory backends. An optional residency
 //!   backend can retain prepared host sources alongside device copies that may be evicted and
 //!   reloaded. That backend owns the retention and lifecycle policy; [`Memory`] itself supplies
@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io;
+use std::marker::PhantomData;
 use std::ops::{Range, RangeBounds};
 use std::sync::Arc;
 
@@ -32,25 +33,6 @@ pub mod residency;
 /// Where every leaf of a tree lives.
 pub trait Memory {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static>;
-}
-
-/// Backing buffer for a runtime-typed [`Tensor`] in one memory tier.
-pub trait Tier {
-    type Buffer;
-}
-
-/// Little-endian bytes of a stored tensor: a slice of a mapped file or buffer, or absent when
-/// declared from headers alone.
-#[derive(Clone)]
-pub struct Stored(Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>)>);
-
-impl fmt::Debug for Stored {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("Stored")
-            .field(&self.0.as_ref().map(|(_, range)| range.len()))
-            .finish()
-    }
 }
 
 /// Validated lazy recipe for one leaf tensor, holding no materialized weight bytes.
@@ -96,10 +78,6 @@ impl Memory for Storage {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Source<D, C, S>;
 }
 
-impl Tier for Storage {
-    type Buffer = Stored;
-}
-
 /// Host memory: each leaf is a shared, kernel-laid-out host tensor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Host;
@@ -107,10 +85,6 @@ pub struct Host;
 impl Memory for Host {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> =
         Arc<HostTensor<D, m![{ C }, { S }]>>;
-}
-
-impl Tier for Host {
-    type Buffer = Arc<HostBuffer>;
 }
 
 /// Device memory.
@@ -121,75 +95,80 @@ impl Memory for Hbm {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = HbmTensor<D, C, S>;
 }
 
-impl Tier for Hbm {
-    type Buffer = HbmBuffer;
-}
-
 impl<'a, X: Memory> Memory for &'a X {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = &'a X::Tensor<D, C, S>;
 }
 
-/// A runtime-typed tensor in tier `M`: its backing buffer, logical shape, and element dtype.
-pub struct Tensor<M: Tier> {
-    buffer: M::Buffer,
-    shape: Vec<usize>,
-    dtype: Dtype,
+enum TensorBacking {
+    Storage(Option<(Arc<dyn AsRef<[u8]> + Send + Sync>, Range<usize>)>),
+    Host(Arc<HostBuffer>),
+    Hbm(HbmBuffer),
 }
 
-impl<M: Tier> fmt::Debug for Tensor<M>
-where
-    M::Buffer: fmt::Debug,
-{
+impl fmt::Debug for TensorBacking {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(bytes) => formatter
+                .debug_tuple("Storage")
+                .field(&bytes.as_ref().map(|(_, range)| range.len()))
+                .finish(),
+            Self::Host(buffer) => formatter.debug_tuple("Host").field(&buffer.len()).finish(),
+            Self::Hbm(buffer) => formatter.debug_tuple("Hbm").field(buffer).finish(),
+        }
+    }
+}
+
+impl Clone for TensorBacking {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Storage(bytes) => Self::Storage(bytes.clone()),
+            Self::Host(buffer) => Self::Host(Arc::clone(buffer)),
+            Self::Hbm(buffer) => Self::Hbm(
+                buffer
+                    .alias(..)
+                    .unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
+            ),
+        }
+    }
+}
+
+/// A runtime-typed tensor in tier `M`: its backing buffer, logical shape, and element dtype.
+pub struct Tensor<M = Hbm> {
+    backing: TensorBacking,
+    shape: Vec<usize>,
+    dtype: Dtype,
+    _tier: PhantomData<fn() -> M>,
+}
+
+impl<M> fmt::Debug for Tensor<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Tensor")
-            .field("buffer", &self.buffer)
+            .field("backing", &self.backing)
             .field("shape", &self.shape)
             .field("dtype", &self.dtype)
             .finish()
     }
 }
 
-impl<M: Tier> Tensor<M> {
+impl<M> Clone for Tensor<M> {
+    fn clone(&self) -> Self {
+        Self {
+            backing: self.backing.clone(),
+            shape: self.shape.clone(),
+            dtype: self.dtype,
+            _tier: PhantomData,
+        }
+    }
+}
+
+impl<M> Tensor<M> {
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
     pub fn dtype(&self) -> Dtype {
         self.dtype
-    }
-}
-
-impl Clone for Tensor<Storage> {
-    fn clone(&self) -> Self {
-        Self {
-            buffer: self.buffer.clone(),
-            shape: self.shape.clone(),
-            dtype: self.dtype,
-        }
-    }
-}
-
-impl Clone for Tensor<Host> {
-    fn clone(&self) -> Self {
-        Self {
-            buffer: self.buffer.clone(),
-            shape: self.shape.clone(),
-            dtype: self.dtype,
-        }
-    }
-}
-
-impl Clone for Tensor<Hbm> {
-    fn clone(&self) -> Self {
-        Self {
-            buffer: self
-                .buffer
-                .alias(..)
-                .unwrap_or_else(|_| unreachable!("a buffer aliases itself")),
-            shape: self.shape.clone(),
-            dtype: self.dtype,
-        }
     }
 }
 
@@ -204,10 +183,12 @@ impl Tensor<Storage> {
 
     /// Little-endian bytes, or `None` for a header-only declared tensor.
     pub fn bytes(&self) -> Option<&[u8]> {
-        self.buffer
-            .0
-            .as_ref()
-            .map(|(bytes, range)| &(**bytes).as_ref()[range.clone()])
+        match &self.backing {
+            TensorBacking::Storage(bytes) => bytes
+                .as_ref()
+                .map(|(bytes, range)| &(**bytes).as_ref()[range.clone()]),
+            _ => unreachable!("Tensor<Storage> holds Storage backing"),
+        }
     }
 
     /// Copies bytes into a page-locked [`HostBuffer`], refusing a header-only declared tensor.
@@ -234,18 +215,20 @@ impl Tensor<Storage> {
         range: Range<usize>,
     ) -> Self {
         Self {
-            buffer: Stored(Some((bytes, range))),
+            backing: TensorBacking::Storage(Some((bytes, range))),
             shape,
             dtype,
+            _tier: PhantomData,
         }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn declared(dtype: Dtype, shape: Vec<usize>) -> Self {
         Self {
-            buffer: Stored(None),
+            backing: TensorBacking::Storage(None),
             shape,
             dtype,
+            _tier: PhantomData,
         }
     }
 
@@ -263,27 +246,35 @@ impl Tensor<Storage> {
 impl Tensor<Host> {
     pub fn new(buffer: Arc<HostBuffer>, shape: Vec<usize>, dtype: Dtype) -> Self {
         Self {
-            buffer,
+            backing: TensorBacking::Host(buffer),
             shape,
             dtype,
+            _tier: PhantomData,
         }
     }
 
     pub fn buffer(&self) -> &Arc<HostBuffer> {
-        &self.buffer
+        match &self.backing {
+            TensorBacking::Host(buffer) => buffer,
+            _ => unreachable!("Tensor<Host> holds Host backing"),
+        }
     }
 
     pub fn into_buffer(self) -> Arc<HostBuffer> {
-        self.buffer
+        match self.backing {
+            TensorBacking::Host(buffer) => buffer,
+            _ => unreachable!("Tensor<Host> holds Host backing"),
+        }
     }
 
     /// Uploads this host tensor into HBM of `device`, replicating across chips when needed.
     pub fn to_hbm(&self, device: &mut Device) -> io::Result<Tensor<Hbm>> {
+        let buffer = self.buffer();
         let copies;
         let source: &HostBuffer = match usize::from(device.topology().chips) {
-            1 => &self.buffer,
+            1 => buffer,
             chips => {
-                let slice = self.buffer.slice(..).map_err(io::Error::other)?;
+                let slice = buffer.slice(..).map_err(io::Error::other)?;
                 let bytes = slice.bytes().map_err(io::Error::other)?;
                 copies = HostBuffer::from(bytes.repeat(chips));
                 &copies
@@ -300,23 +291,30 @@ impl Tensor<Host> {
 impl Tensor<Hbm> {
     pub fn new(buffer: HbmBuffer, shape: Vec<usize>, dtype: Dtype) -> Self {
         Self {
-            buffer,
+            backing: TensorBacking::Hbm(buffer),
             shape,
             dtype,
+            _tier: PhantomData,
         }
     }
 
     pub fn buffer(&self) -> &HbmBuffer {
-        &self.buffer
+        match &self.backing {
+            TensorBacking::Hbm(buffer) => buffer,
+            _ => unreachable!("Tensor<Hbm> holds Hbm backing"),
+        }
     }
 
     pub fn into_buffer(self) -> HbmBuffer {
-        self.buffer
+        match self.backing {
+            TensorBacking::Hbm(buffer) => buffer,
+            _ => unreachable!("Tensor<Hbm> holds Hbm backing"),
+        }
     }
 
     /// Downloads this HBM tensor's first-chip elements into host memory.
     pub fn to_host(&self, device: &mut Device) -> io::Result<Tensor<Host>> {
-        let source = self.buffer.alias(..).map_err(io::Error::other)?;
+        let source = self.buffer().alias(..).map_err(io::Error::other)?;
         let mut host = vec![0u8; source.size()];
         if !host.is_empty() {
             futures_executor::block_on(task::unconstrained(async {
