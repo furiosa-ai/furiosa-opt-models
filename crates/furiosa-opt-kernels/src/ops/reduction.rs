@@ -211,12 +211,25 @@ type Index<Hidden, V> = m![V % ({ Block<Hidden, V> }) / ({ PassRows<Hidden, V> }
 type Lanes<Rows> = m![{ Layout<Rows>::Lanes } # 8];
 type Half<Rows> = m![{ Layout<Rows>::Lanes } # 8 % 4];
 type Times<Rows> = m![{ Groups<Rows> }, { Layout<Rows>::Lanes } # 8 / 4];
-type Batch<Rows> = m![{ Groups<Rows> } % 8];
+#[derive(Clone, Debug)]
+struct BatchSize<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BatchSize<Rows> {
+    const NAME: Ident = Ident::new("BatchSize");
+
+    const SIZE: usize = if Rows::SIZE <= 64 {
+        <Groups<Rows> as M>::SIZE
+    } else {
+        8
+    };
+}
+
+type Batch<Rows> = m![{ Groups<Rows> } % ({ Symbol<BatchSize<Rows>> })];
 
 /// Takes every logit difference of at least 2^-100 in magnitude past -2^26, where the exponential
 /// is 0: a smaller nonzero difference needs logits below 2^-76.
 const SCALE: f32 = 1.0e38;
-type Batches<Rows> = m![{ Groups<Rows> } / 8];
+type Batches<Rows> = m![{ Groups<Rows> } / ({ Symbol<BatchSize<Rows>> })];
 
 /// Each row's `Count` summaries in every slice of `Slices`.
 type Summaries<Chips, D, V, Count, Slices, Rows> = DmTensor<
@@ -610,12 +623,12 @@ impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
                 .vector_reinterpret::<i32>()
                 .vector_fxp(FxpBinaryOp::AddFxpSat, &ranks)
                 .vector_narrow_split::<
-                    m![{ Batch<Rows> }, { Count }, { Layout<Rows>::Lanes } / 4],
+                    m![{ Batch<Rows> }, { Count }, { Layout<Rows>::Lanes } # 8 / 4],
                     Half<Rows>,
                 >()
                 .vector_intra_slice_reduce::<
                     V,
-                    m![{ Batch<Rows> }, { Layout<Rows>::Lanes } / 4],
+                    m![{ Batch<Rows> }, { Layout<Rows>::Lanes } # 8 / 4],
                     Half<Rows>,
                 >(IntraSliceReduceOpI32::Max)
                 .vector_widen_concat::<Batch<Rows>, Lanes<Rows>>()

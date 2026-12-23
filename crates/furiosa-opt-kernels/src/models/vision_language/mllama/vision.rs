@@ -122,7 +122,21 @@ impl Module<(&Pixels, &Aspect)> for Embedding {
     }
 }
 
-pub type Norm = LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, Scalar>;
+/// Layer normalization over image rows that come in no whole norm tile.
+#[derive(DeviceSend)]
+pub struct Norm(pub LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, Scalar>);
+
+impl<R: AxisName> Module<&HbmTensor<bf16, m![1], m![R, VisionWidth]>> for Norm {
+    type Output = HbmTensor<bf16, m![1], m![R, VisionWidth]>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: &HbmTensor<bf16, m![1], m![R, VisionWidth]>,
+    ) -> Self::Output {
+        todo!("NPU layer normalization of rows that come in no whole norm tile")
+    }
+}
 
 pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 

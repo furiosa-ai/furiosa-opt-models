@@ -105,6 +105,61 @@ pub type Norm<X = Hbm> = RmsNorm<
     Weight<m![Hidden], Chip, <X as Memory>::Tensor<bf16, Chip, m![Hidden]>>,
 >;
 
+impl Layer<Layered<DEPTH, Hbm>> {
+    pub fn layer(&self, index: usize) -> Layer<Hbm> {
+        slice_layer(self, index)
+    }
+}
+
+impl Layer<Layered<DEPTH, &Hbm>> {
+    pub fn layer(&self, index: usize) -> Layer<Hbm> {
+        slice_layer(self, index)
+    }
+}
+
+/// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
+pub struct Size;
+type Original = super::Size<"8B">;
+pub type Hidden = <Original as Geometry>::Hidden;
+pub type Intermediate = <Original as Geometry>::Intermediate;
+pub type Vocabulary = <Original as Geometry>::Vocabulary;
+pub type Groups = <Original as Geometry>::Groups;
+pub type QWidth = <Original as Geometry>::Queries;
+axes![KvWidth = 1024, QueryHeads = 32];
+pub const DEPTH: usize = 32;
+pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
+const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
+
+impl Geometry for Size {
+    const SIZE: &'static str = "8B";
+    const MODEL_TYPE: &'static str = "llama";
+    type Queries = QWidth;
+    type Hidden = Hidden;
+    type Intermediate = Intermediate;
+    type Vocabulary = Vocabulary;
+    type KvHeads = KvHeads;
+    type Groups = Groups;
+    type Head = Head;
+    type Layers<L> = [L; DEPTH];
+    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
+    const LAYERS: usize = DEPTH;
+    const EPSILON: usize = EPSILON;
+    const TIED_EMBEDDINGS: bool = false;
+}
+
+impl Decode for Size {
+    type Rows = <Original as Decode>::Rows;
+    type Windows = <Original as Decode>::Windows;
+    type Capacity = <Original as Decode>::Capacity;
+    type Reach = <Original as Decode>::Reach;
+    type Sequences = <Original as Decode>::Sequences;
+    type Slots = <Original as Decode>::Slots;
+}
+
+/// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Calibration;
+
 fn slice_weights<I: AxisName, O: AxisName, W: M + 'static, B: M + 'static, X: StackedMemory>(
     from: &tiled::Weights<I, O, W, B, Layered<DEPTH, X>>,
     index: usize,
@@ -169,58 +224,3 @@ fn slice_layer<X: StackedMemory>(stack: &Layer<Layered<DEPTH, X>>, index: usize)
         mlp_add: Add,
     }
 }
-
-impl Layer<Layered<DEPTH, Hbm>> {
-    pub fn layer(&self, index: usize) -> Layer<Hbm> {
-        slice_layer(self, index)
-    }
-}
-
-impl Layer<Layered<DEPTH, &Hbm>> {
-    pub fn layer(&self, index: usize) -> Layer<Hbm> {
-        slice_layer(self, index)
-    }
-}
-
-/// The 8B geometry with Llama 3.1's scaled rotary spectrum and position table.
-pub struct Size;
-type Original = super::Size<"8B">;
-pub type Hidden = <Original as Geometry>::Hidden;
-pub type Intermediate = <Original as Geometry>::Intermediate;
-pub type Vocabulary = <Original as Geometry>::Vocabulary;
-pub type Groups = <Original as Geometry>::Groups;
-pub type QWidth = <Original as Geometry>::Queries;
-axes![KvWidth = 1024, QueryHeads = 32];
-pub const DEPTH: usize = 32;
-pub const EPSILON: usize = 1e-5_f32.to_bits() as usize;
-const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);
-
-impl Geometry for Size {
-    const SIZE: &'static str = "8B";
-    const MODEL_TYPE: &'static str = "llama";
-    type Queries = QWidth;
-    type Hidden = Hidden;
-    type Intermediate = Intermediate;
-    type Vocabulary = Vocabulary;
-    type KvHeads = KvHeads;
-    type Groups = Groups;
-    type Head = Head;
-    type Layers<L> = [L; DEPTH];
-    type Norm<W: AxisName, X: Memory> = <Original as Geometry>::Norm<W, X>;
-    const LAYERS: usize = DEPTH;
-    const EPSILON: usize = EPSILON;
-    const TIED_EMBEDDINGS: bool = false;
-}
-
-impl Decode for Size {
-    type Rows = <Original as Decode>::Rows;
-    type Windows = <Original as Decode>::Windows;
-    type Capacity = <Original as Decode>::Capacity;
-    type Reach = <Original as Decode>::Reach;
-    type Sequences = <Original as Decode>::Sequences;
-    type Slots = <Original as Decode>::Slots;
-}
-
-/// Marker for validated, unused cache calibration. BF16 KV uses neither scale.
-#[derive(Clone, Copy, Default, DeviceSend)]
-pub struct Calibration;
