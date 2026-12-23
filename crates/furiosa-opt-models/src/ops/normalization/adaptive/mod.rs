@@ -14,6 +14,8 @@ use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
+pub(crate) use live::AddNorm;
+
 pub(crate) mod blocks;
 pub(crate) mod live;
 pub(crate) mod rows;

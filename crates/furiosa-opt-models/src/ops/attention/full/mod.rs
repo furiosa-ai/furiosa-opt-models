@@ -25,8 +25,10 @@ use rayon::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
-pub use grouped::Joined;
-pub use pack::{PackInputs, PackKeys, PackPlan};
+pub use grouped::{Joined, PackedValues};
+pub(crate) use heads::tiles::StageNorm;
+pub(crate) use pack::{DirectPlan, DirectRun};
+pub use pack::{PackInputs, PackKeys, PackPlan, SCRATCH_TAIL};
 
 mod grouped;
 pub mod head;
@@ -567,7 +569,7 @@ impl<K> Default for Keys<K> {
 }
 
 #[derive(Clone, Debug)]
-struct KeyRows<Spans>(PhantomData<Spans>);
+pub(crate) struct KeyRows<Spans>(PhantomData<Spans>);
 
 impl<Spans: AxisName> AxisName for KeyRows<Spans> {
     const NAME: Ident = Ident::new("Keys");
@@ -2151,9 +2153,59 @@ pub(crate) mod heads {
         }
 
         /// The head norm's operands.
-        struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
+        pub(crate) struct Normalize<Width: AxisName, Head: AxisName, Chips: M> {
             weight: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![Head]>,
             epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
+        }
+
+        /// Input marker staging head-norm gain and epsilon into VRF for DM-resident strip fusion.
+        pub(crate) struct StageNorm<Width>(PhantomData<fn() -> Width>);
+
+        impl<Width> StageNorm<Width> {
+            pub(crate) const fn new() -> Self {
+                Self(PhantomData)
+            }
+        }
+
+        /// Stage gain and epsilon into VRF once for DM-resident strip fusion with rotary.
+        impl<
+            Width: AxisName,
+            Head: AxisName,
+            Chips: M,
+            Parameter,
+            Epsilon,
+            const EPSILON: usize,
+            Rotated,
+        > crate::Op<StageNorm<Width>>
+            for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+        where
+            Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+            Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
+        {
+            type Output = Normalize<Width, Head, Chips>;
+
+            fn forward(&self, device: &mut Device, _: StageNorm<Width>) -> Self::Output {
+                type WeightDm<W, H, C> = DmTensor<f32, C, Half<W, H>, Slices<W, H>, m![H]>;
+                type EpsDm<W, H, C> = DmTensor<f32, C, Half<W, H>, Slices<W, H>, m![1 # 8]>;
+                let weight: &HbmTensor<f32, Chips, m![Head]> = self.weight.borrow();
+                let epsilon: &HbmTensor<f32, Chips, m![1]> = self.epsilon.borrow();
+                let weight: WeightDm<Width, Head, Chips> = weight.to_dm(&mut device.tdma);
+                let weight = device
+                    .sub
+                    .begin(weight.view())
+                    .fetch::<m![Head / 8], m![Head % 8]>()
+                    .collect::<m![Head / 8], m![Head % 8]>()
+                    .to_vrf();
+                let epsilon: EpsDm<Width, Head, Chips> =
+                    epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+                let epsilon = device
+                    .sub
+                    .begin(epsilon.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                Normalize { weight, epsilon }
+            }
         }
 
         impl<Width: AxisName, Head: AxisName, Chips: M, Q: M> Pass<Width, Head, Chips, Q>

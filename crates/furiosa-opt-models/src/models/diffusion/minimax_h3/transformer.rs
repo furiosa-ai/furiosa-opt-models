@@ -22,7 +22,6 @@ use crate::ops::pointwise::{SwiGlu, add::Add, gated};
 use crate::ops::swiglu::GateUp;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::form::{Weight, grouped};
-use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
@@ -56,84 +55,38 @@ pub type Block<W = Width, A = Attended, F = Expanded, T = Time, X = Hbm, Tiles =
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> = attention::Full<
-    LiveNormalizedQkv<
-        attention::NormalizedQkv<
-            Named<
-                "qkv_proj",
-                Gathered<
-                    full::Joined<
-                        full::Projection<
-                            GroupedLinear<W, full::Joint<Local<A>>, X>,
-                            flash::Head,
-                            Rotated,
-                            { full::QkvSource::Sharded },
-                        >,
+    attention::NormalizedQkv<
+        Named<
+            "qkv_proj",
+            Gathered<
+                full::Joined<
+                    full::Projection<
+                        GroupedLinear<W, full::Joint<Local<A>>, X>,
+                        flash::Head,
+                        Rotated,
+                        { full::QkvSource::Sharded },
                     >,
-                    Placement,
-                    Tiles,
                 >,
+                Placement,
+                Tiles,
             >,
-            Named<"q_norm", HeadNorm<Rotated, X>>,
-            Named<"k_norm", HeadNorm<Rotated, X>>,
         >,
+        Named<"q_norm", HeadNorm<Rotated, X>>,
+        Named<"k_norm", HeadNorm<Rotated, X>>,
     >,
     Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
     Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Placement>>,
 >;
 
-/// Lift a [`attention::NormalizedQkv`] composition over the shared live interval returned by its projection.
-/// The existing projection, gain loading, residency tree and three child state slots are reused.
-/// Both normalization children must preserve their input interval. Their tile-padding contracts
-/// still apply; this wrapper neither initializes nor exposes the allocation tail.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(M))]
-pub struct LiveNormalizedQkv<M>(
-    #[load(rename = "")]
-    #[residency(transparent)]
-    pub M,
-);
-
-impl<'s, X, Q, K, V, NQ, NK, PS, QS, KS, P, QN, KN, Env: Copy, R: AxisName>
-    Module<&X, Env, &'s mut (PS, QS, KS)> for LiveNormalizedQkv<attention::NormalizedQkv<P, QN, KN>>
-where
-    P: for<'x> Module<&'x X, Env, &'s mut PS, Output = Live<(Q, K, V), R>>,
-    QN: for<'x> Module<Live<&'x Q, R>, Env, &'s mut QS, Output = Live<NQ, R>>,
-    KN: for<'x> Module<Live<&'x K, R>, Env, &'s mut KS, Output = Live<NK, R>>,
-{
-    type Output = Live<(NQ, NK, V), R>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, query_norm, key_norm): &'s mut (PS, QS, KS),
-        input: &X,
-    ) -> Self::Output {
-        let projected = self
-            .0
-            .projection
-            .forward(&mut *device, env, projection, input);
-        let interval = projected.with(());
-        let (query, key, value) = projected.into_value();
-        let query = self
-            .0
-            .query_norm
-            .forward(&mut *device, env, query_norm, interval.with(&query));
-        let key = self
-            .0
-            .key_norm
-            .forward(device, env, key_norm, interval.with(&key));
-        interval.with((query.into_value(), key.into_value(), value))
-    }
-}
-
-/// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
+/// Replicated K-grouped gate/up and down matrices, with fused in-DM `bf16(silu(gate) * up)`.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = feedforward::Mlp<
-    Prefix<Named<"fc1", GroupedLinear<W, GateUp<F>, X>>>,
-    Prefix<SwiGlu>,
-    Prefix<Named<"fc2", GroupedLinear<F, W, X>>>,
+pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = Prefix<
+    feedforward::Mlp<
+        Named<"fc1", GroupedLinear<W, GateUp<F>, X>>,
+        SwiGlu,
+        Named<"fc2", GroupedLinear<F, W, X>>,
+    >,
 >;
 
 /// A quarter of every one of the eighteen modulation chunks on each chip.

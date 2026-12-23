@@ -672,8 +672,8 @@ const ROW_TILES: [RowTile; 22] = [
         output: 28672,
         half: 128,
         parts: 64,
-        kept: 448,
-        passes: 4,
+        kept: 256,
+        passes: 7,
     },
     RowTile {
         input: 7168,
@@ -696,8 +696,8 @@ const ROW_TILES: [RowTile; 22] = [
         output: 5376,
         half: 128,
         parts: 128,
-        kept: 168,
-        passes: 2,
+        kept: 112,
+        passes: 3,
     },
     RowTile {
         input: 5120,
