@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 from integrations.conftest import INVENTORY, Device
+from integrations.vllm_test_support import shutdown
 from test_draft_model import ACCEPTED, DRAFTED, counter
 from test_lora import MODEL, assert_peft_greedy, generate
 
@@ -58,7 +59,7 @@ def llm(request: pytest.FixtureRequest) -> Generator["LLM"]:
             yield llm
         finally:
             if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
+                shutdown(llm)
             llm = None
             _ = gc.collect()
 

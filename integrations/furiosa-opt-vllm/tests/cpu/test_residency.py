@@ -51,6 +51,9 @@ class Session:
     def reset(self) -> None:
         self.resets += 1
 
+    def synchronize(self) -> None:
+        pass
+
 
 def decoder(model: Model, weights: object, copy: object) -> Decoder:
     device = SimpleNamespace(synchronize=lambda: None)

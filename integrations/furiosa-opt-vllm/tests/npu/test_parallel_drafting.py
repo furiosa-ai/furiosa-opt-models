@@ -11,7 +11,7 @@ import pytest
 import torch
 from integrations.conftest import INVENTORY, Device, Session
 from integrations.reference import CausalReference, GreedyCache, Reference
-from integrations.vllm_test_support import leased_llm
+from integrations.vllm_test_support import leased_llm, shutdown
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
@@ -19,6 +19,7 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
+import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, speculative
 from furiosa_opt_vllm.decoder import Decoder
@@ -73,6 +74,7 @@ def reference() -> CausalReference:
 
 # The long prompt's known tokens are three rows past a Qwen3-0.6B call, so the first step takes two
 # calls whatever the count, and its masks follow the known tokens in the second.
+@pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
 @pytest.mark.parametrize(
     ("count", "disjoint"),
     [(4, False), (18, False), (4, True)],
@@ -90,6 +92,15 @@ def test_proposes_parallel_drafts(
         pytest.skip("separate draft placement needs two installed NPU chips")
     with Device.open(2 if disjoint else 1) as devices, devices.bind():
         _propose_parallel_drafts(config, reference, count, disjoint, devices.chips)
+
+
+def _target_forward(target: Decoder) -> None:
+    """Run a real target call while the disjoint draft worker has a submitted proposal."""
+    assert target.weights is not None
+    cache = engine.decoder.Cache(target.model.cache, target.device, 1)
+    tokens = engine.HostTensor([13], dtype="int32").to_hbm(target.device)
+    output = target.model.forward(target.weights, cache, [engine.decoder.Request([[0]], 0, tokens)])
+    assert output.to_host().numpy().shape == (1,)
 
 
 def _propose_parallel_drafts(
@@ -157,6 +168,7 @@ def _propose_parallel_drafts(
     # Later drafts a drafter that ignored the mask would propose and this oracle refuses.
     sequential: list[tuple[str, int, int]] = []
     # A step's tokens reject a request's first draft, or accept all of its drafts and add one.
+    prefetched = False
     for rejected in [(), ("short",), ("long",)]:
         sampled = {
             req_id: [(proposed[req_id][0] + 1) % VOCABULARY]
@@ -164,6 +176,12 @@ def _propose_parallel_drafts(
             else [*proposed[req_id], 13]
             for req_id in prompts
         }
+        if disjoint and not prefetched:
+            # The first target tokens start an async draft on the separate chip. A real target
+            # forward runs before the next propose collects that job.
+            drafting.prefetch(runner.input_batch, sampled, count)
+            _target_forward(target)
+            prefetched = True
         for req_id, tokens in sampled.items():
             runner.extend(runner.requests[req_id], tokens)
         drafts = drafting.propose(runner.input_batch, list(sampled.values()), count)
@@ -253,7 +271,7 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
             assert after_level_two == expected
         finally:
             if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
+                shutdown(llm)
             llm = None
             _ = gc.collect()
 

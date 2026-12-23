@@ -55,6 +55,9 @@ def drafter(runner: Runner) -> Drafter | None:
 
 def synchronize(runner: Runner) -> None:
     """Wait for the calls of the target and its draft model to end."""
+    if isinstance(runner.selection, Speculation):
+        # The draft worker may still have calls to submit.
+        runner.selection.synchronize()
     decoder(runner).device.synchronize()
     if (draft := drafter(runner)) is not None:
         draft.decoder.device.synchronize()

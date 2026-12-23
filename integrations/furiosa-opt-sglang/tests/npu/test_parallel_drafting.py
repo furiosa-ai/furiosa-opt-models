@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from integrations.conftest import INVENTORY, Device
 
+from furiosa_opt_engine.speculative import DraftRequest
+
 TARGET = "Qwen/Qwen3-1.7B"
 DRAFT = "amd/PARD-Qwen3-0.6B"
 
@@ -118,6 +120,16 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
 
     checked: list[tuple[Decoding, tuple[int, ...]]] = []
 
+    def run_target_call() -> None:
+        """Run a real target call while the disjoint draft worker has a submitted proposal."""
+        assert target.weights is not None
+        cache = engine.decoder.Cache(target.model.cache, device, 1)
+        tokens = engine.HostTensor([13], dtype="int32").to_hbm(device)
+        output = target.model.forward(
+            target.weights, cache, [engine.decoder.Request([[0]], 0, tokens)]
+        )
+        assert output.to_host().numpy().shape == (1,)
+
     def check(requests: tuple[Decoding, ...], proposals: tuple[tuple[int, ...], ...]) -> None:
         for request, tokens in zip(requests, proposals, strict=True):
             assert len(tokens) == request.drafts, (request.rid, tokens)
@@ -131,10 +143,25 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         (proposals[0][0], (proposals[0][1] + 1) % draft._decoder.vocabulary),
         (*proposals[1], 13),
     )
-    requests = tuple(
+    next_requests = tuple(
         Decoding(request.rid, (*request.tokens, *added), request.drafts, request.blocks)
         for request, added in zip(requests, committed, strict=True)
     )
+    if disjoint:
+        draft.prefetch(
+            tuple(
+                DraftRequest(
+                    request.rid,
+                    request.tokens,
+                    len(request.tokens) - 1,
+                    (request.blocks,),
+                    request.drafts,
+                ).with_accepted(added)
+                for request, added in zip(requests, committed, strict=True)
+            )
+        )
+        run_target_call()
+    requests = next_requests
     check(requests, draft.propose(requests))
 
     # A request ID can return with different blocks; forget must force a full cache rebuild.
