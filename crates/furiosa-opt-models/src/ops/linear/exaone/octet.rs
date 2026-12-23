@@ -79,6 +79,8 @@ type Selected<Q, N> = DmTensor<f32, Chips, C<Q>, m![Q/2,N/Q #(512/Q)], m![Words]
 struct Scale<Q: AxisName, N: AxisName>(
     DmTensor<f32, Chips, C<Q>, m![Q / 2, (512 / Q)], m![N/Q,Part,1#2]>,
 );
+struct Factor<Q: AxisName, S: M, const P: usize>(VrfTensor<f32, Chips, C<Q>, S, m![1#8]>);
+
 impl<Q: AxisName, N: AxisName> Scale<Q, N> {
     const WIDE_DECODE: bool = Q::SIZE == 16 && matches!(N::SIZE, 16 | 32 | 128 | 192);
     fn read(
@@ -111,11 +113,7 @@ impl<Q: AxisName, N: AxisName> Scale<Q, N> {
         // the gate, up and down factors in the first word of pairs 0–2.
         Self(unsafe { packed.reshape() })
     }
-    fn get<S: M, const P: usize>(
-        &self,
-        device: &mut Device,
-        tile: usize,
-    ) -> VrfTensor<f32, Chips, C<Q>, S, m![1#8]> {
+    fn get<S: M, const P: usize>(&self, device: &mut Device, tile: usize) -> Factor<Q, S, P> {
         let v = device
             .sub
             .begin(
@@ -128,7 +126,7 @@ impl<Q: AxisName, N: AxisName> Scale<Q, N> {
             .collect::<m![1], m![1#8]>()
             .to_vrf::<m![1#8]>();
         // SAFETY: every slice in the selected ring owns the same factor.
-        unsafe { v.reshape() }
+        Factor(unsafe { v.reshape() })
     }
     fn pair<S: M, const P: usize>(
         &self,
@@ -206,13 +204,16 @@ pub(super) type TailGate<Q, H> = (Option<Gate<Q, H>>, Option<WidePair<Q, H>>);
 // The final activation slab is still pending at the wide prefill
 // loop boundary. Keep its rounded gate and FP32 up sums so that sub
 // can reduce them while main restores the packed down weights.
+type PendingSlab<Q, H, R> = (
+    Rounded<Q, Slab<R>, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
+    PartialDot<Q, Slab<R>, H>,
+);
 type PendingDown<Q, H, R> = (
     Rounded<Q, R, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
     Codes<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>,
     Blocks<Q, L, DownSlices<Q, H>, 512, DownRows<Q, H>>,
     WideBlocks<Q, H>,
-    Rounded<Q, Slab<R>, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
-    PartialDot<Q, Slab<R>, H>,
+    PendingSlab<Q, H, R>,
 );
 type RowInput<Q, H, R> =
     DmTensor<bf16, Chips, C<Q>, m![Q / 2, H / (H / (512 / Q))], m![R, H % (H / (512 / Q))]>;
@@ -232,6 +233,7 @@ pub(super) enum Source<
     Indexed(
         &'a super::Tokens<Inputs, H>,
         &'a HbmTensor<i32, Chips, m![A, G]>,
+        &'a Pairs, // number of short steps
     ),
     Sorted(&'a Rows<H, G, A>),
 }
@@ -318,14 +320,10 @@ impl<H: AxisName> Experts<H> {
         // While main contracts gate, sub finishes the previous up dot.
         // Keep the activation product on sub as well. The up contraction
         // then hides the gate transpose and reduction.
-        type State<Q, H, R> = (
-            Rounded<Q, Slab<R>, L, Reduced<Q, Slab<R>>, Activated<Q, Slab<R>>>,
-            PartialDot<Q, Slab<R>, H>,
-        );
         let mut project_slab = |d: &mut Device,
                                 x: &Activation<Q, Slab<R>, H, WideSlices<Q, H>, 1536>,
                                 i: usize,
-                                prev: Option<State<Q, H, R>>| {
+                                prev: Option<PendingSlab<Q, H, R>>| {
             let gate = partial_dot::<Q, Slab<R>, H>(d, &gw, x);
             if let Some((previous_gate, previous_up)) = prev {
                 let previous_up = finish_dot::<Q, Slab<R>, H, UP>(d, previous_up, &global_up);
@@ -392,7 +390,7 @@ impl<H: AxisName> Experts<H> {
             &self.gate_proj,
             &select::<Q, _>(scale_offsets, tile + 1),
         );
-        (act, dc, ds, next_scales, g, u)
+        (act, dc, ds, next_scales, (g, u))
     }
     /// Issue the gate read before restoring down. Delay the up read until
     /// the first down dot has been issued, so the first activation broadcast
@@ -407,9 +405,10 @@ impl<H: AxisName> Experts<H> {
         tile: usize,
         mid: PendingDown<Q, H, R>,
         result: &mut DownOutput<Q, Single, R, H>,
+        has_tail: bool,
         advance: impl FnOnce(&mut Device, WideBlocks<Q, H>) -> Next,
     ) -> (Next, WideGate<Q, H>) {
-        let (mut act, dc, ds, next_scales, g, u) = mid;
+        let (mut act, dc, ds, next_scales, (g, u)) = mid;
         let gate = advance(device, next_scales);
         // Cast the down coefficients at commit so the Cast Engine is
         // available to round the final up slab during the restore.
@@ -463,7 +462,7 @@ impl<H: AxisName> Experts<H> {
                 // At the end of the 64-row pass, chain() appended
                 // offsets for the first tail. Its gate and up projections
                 // have the same layout as the preceding wide steps.
-                if (PREFETCH || R::SIZE == 64) && i == 0 {
+                if (PREFETCH || has_tail) && i == 0 {
                     load_up(d);
                 }
             },
@@ -928,10 +927,8 @@ impl<H: AxisName> Experts<H> {
         // k large groups require at least 64*k - 31 routes. At most
         // (8192+128*31)/64 = 190 groups occupy 12 of 13 steps. Moving tails
         // into vacant slots cannot increase these step counts.
-        // Single tails occupy at most 128 groups (8 steps). At 1,024
-        // inputs the planner may also split the last partial step of
-        // pairs. It does so only when all the short groups fit in the
-        // existing step budget, at most ceil((128+15)/16) = 9 steps.
+        // Split r pairs only if the padding of pairs + tails covers r.
+        // Then tails + 2r <= round_up(tails + r, 16) <= 144 (nine steps).
         // With 64 prefill rows, each expert needs one route for its
         // first group and 16 more per additional group. This bounds
         // the total at 128 + (64*8-128)/16 = 152 groups (10 steps).
@@ -942,7 +939,7 @@ impl<H: AxisName> Experts<H> {
         let (sorted, shared_rows, indexed) = match source {
             Source::Sorted(rows) => (Some(rows), None, None),
             Source::Shared(x) => (None, Some(x), None),
-            Source::Indexed(x, ids) => (None, None, Some((x, ids))),
+            Source::Indexed(x, ids, tail) => (None, None, Some((x, ids, tail))),
         };
         let group_ids = |ids: &HbmTensor<i32, Chips, m![A, G]>, tile: usize| {
             // SAFETY: these Q consecutive groups are inside the lookup
@@ -958,7 +955,7 @@ impl<H: AxisName> Experts<H> {
             step
         };
         let gather = |d: &mut Device, tile: usize| -> Option<RowInput<Q, H, R>> {
-            if let Some((x, ids)) = indexed {
+            if let Some((x, ids, _)) = indexed {
                 let step = group_ids(ids, tile);
                 Some(
                     x.gather::<m![Inputs], m![H]>()
@@ -1057,6 +1054,7 @@ impl<H: AxisName> Experts<H> {
                     return (shared, successor(device));
                 }
             }
+            let (x, ids, tail) = indexed.expect("long prefill requires indexed rows");
             let read = |d: &mut Device,
                         bank: &Projection<H, L>,
                         step: usize,
@@ -1082,7 +1080,6 @@ impl<H: AxisName> Experts<H> {
             };
 
             let run = |device: &mut Device, tile: usize, ready: WidePair<Q, H>| {
-                let (x, ids) = indexed.unwrap();
                 let get_input =
                     |d: &mut Device, k: usize, input: &mut RowInput<Q, H, HalfGroup>| {
                         let part: HbmTensor<i32, Chips, m![Q, HalfGroup]> = if const { R::SIZE == 32 }
@@ -1123,6 +1120,7 @@ impl<H: AxisName> Experts<H> {
                     tile,
                     mid,
                     &mut result,
+                    false,
                     |d, blocks| read(d, &self.gate_proj, tile + 1, Some(blocks)),
                 );
                 store::<Q, R, H, N, G, A>(device, position(tile), result, output);
@@ -1134,6 +1132,7 @@ impl<H: AxisName> Experts<H> {
                 mid = run(device, i + 1, next);
             }
             let mut result = DownOutput::new();
+            let has_tail = R::SIZE == 64 && tail.extent::<m![A / Q]>() != 0;
             let ((regular, wide), up) = self.finish_long::<Q, R, _, false, _>(
                 device,
                 &codes,
@@ -1142,12 +1141,23 @@ impl<H: AxisName> Experts<H> {
                 steps - 1,
                 mid,
                 &mut result,
+                has_tail,
                 |d, blocks| {
                     if const { R::SIZE == 64 } {
-                        (None, Some(read(d, &self.gate_proj, steps, Some(blocks))))
-                    } else {
+                        let mut packed = DmTensor::new();
+                        if has_tail {
+                            packed = self::codes::<Q, H, L, WideSlices<Q, H>, 1536, GateRows<Q>>(
+                                d,
+                                &self.gate_proj,
+                                &select::<Q, _>(&codes, steps),
+                            );
+                        }
+                        (None, Some((blocks, packed)))
+                    } else if const { R::SIZE > G::SIZE } {
                         // A 512-input tail runs in the ordinary 16-row layout.
                         (Some(self.prepare_group(d, &codes, &scales, steps)), None)
+                    } else {
+                        (None, None)
                     }
                 },
             );
@@ -1623,7 +1633,7 @@ fn scale_dot<'l, const UNIT: Tu, Q: AxisName, R: AxisName, T: M, LocalRows: M, c
         m![{Layout<R>::Lanes}#8],
         { stage::VeOrder::InterFirst },
     >,
-    global: &VrfTensor<f32, Chips, C<Q>, T, m![1#8]>,
+    global: &Factor<Q, T, P>,
 ) -> VectorFinalTensor<
     'l,
     UNIT,
@@ -1640,7 +1650,7 @@ fn scale_dot<'l, const UNIT: Tu, Q: AxisName, R: AxisName, T: M, LocalRows: M, c
             m![{LocalRows}, { Layout<R>::Groups }, { Layout<R>::Lanes } # 8 / 4],
             m![{ Layout<R>::Lanes } # 8 % 4],
         >()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), global);
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &global.0);
     if P == GATE {
         // Mul0 applied the reciprocal. Mul1 finishes the gate.
         stream
@@ -1802,7 +1812,7 @@ fn partial_dot<Q: AxisName, R: AxisName, H: AxisName>(
 fn finish_dot<Q: AxisName, R: AxisName, H: AxisName, const P: usize>(
     d: &mut Device,
     y: PartialDot<Q, R, H>,
-    global: &VrfTensor<f32, Chips, C<Q>, Reduced<Q, R>, m![1#8]>,
+    global: &Factor<Q, Reduced<Q, R>, P>,
 ) -> Rounded<Q, R, L, Reduced<Q, R>, Activated<Q, R>> {
     let sums = d
         .sub

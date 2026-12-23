@@ -1138,19 +1138,15 @@ pub(crate) fn qkv_bands<
     (queries, keys, values)
 }
 
+const fn packed_down<O: AxisName, Total: AxisName>() -> bool {
+    O::SIZE == 512 && Total::SIZE >= 512
+}
+
 /// Keep the dense or shared activation in the same register tile for both
 /// projections. Multiply the two rounded outputs directly in their slices.
 /// For long shared-expert prompts, overlap the down weight read with the
 /// last gate tile, then feed the product to paired down in 32-by-64 strips.
-pub(crate) fn gated<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    D: AxisName,
-    Chips: M,
-    Total: AxisName,
-    const LONG_SHARED: bool,
->(
+pub(crate) fn gated_down<I: AxisName, O: AxisName, R: AxisName, Chips: M, Total: AxisName>(
     device: &mut Device,
     gate_weight: &HbmTensor<bf16, Chips, m![O, I]>,
     up_weight: &HbmTensor<bf16, Chips, m![O, I]>,
@@ -1162,9 +1158,8 @@ pub(crate) fn gated<
         assert!(
             Total::SIZE >= RowBlock::<R>::SIZE && Total::SIZE.is_multiple_of(RowBlock::<R>::SIZE)
         );
-        if LONG_SHARED {
-            assert!(RowBlock::<R>::SIZE == RowBlock::<D>::SIZE);
-            assert!(Chunked::<O, I, D>::SIZE == 64);
+        if packed_down::<O, Total>() {
+            assert!(Chunked::<O, I, R>::SIZE == 64);
         }
     }
     let mut output = HbmTensor::new();
@@ -1177,14 +1172,14 @@ pub(crate) fn gated<
     <_ as Source<I, O, R, Chips>>::to_dm(input, device, 0, &mut staged);
     let gate = gate_weight.tile::<Chunked<I, O, R>>(device, 0);
     let up = up_weight.tile::<Chunked<I, O, R>>(device, 0);
-    let mut down = Weight::<O, I, D, Chips>::new();
+    let mut down = Weight::<O, I, R, Chips>::new();
     #[unroll]
     for block in 0..Total::SIZE / RowBlock::<R>::SIZE {
         let mut next = InDm::<I, O, R, Chips, Lines<I, O, R>>::new();
         if block + 1 < Total::SIZE / RowBlock::<R>::SIZE {
             <_ as Source<I, O, R, Chips>>::to_dm(input, device, block + 1, &mut next);
-        } else if const { LONG_SHARED } {
-            down = down_weight.tile::<Chunked<O, I, D>>(device, 0);
+        } else if const { packed_down::<O, Total>() } {
+            down = down_weight.tile::<Chunked<O, I, R>>(device, 0);
         }
         let register = fill::<I, O, R, Chips, _>(device, staged.view());
         staged = next;
@@ -1215,7 +1210,7 @@ pub(crate) fn gated<
             .cast::<bf16, m![O%8 # 16]>()
             .commit_trim::<m![O % 8]>()
             .commit();
-        if const { LONG_SHARED } {
+        if const { packed_down::<O, Total>() } {
             // Each down-projection slice consumes 64 features at a time.
             // Write 32 rows together to match the following paired read.
             let strip: DmTensor<
@@ -1234,16 +1229,16 @@ pub(crate) fn gated<
             <_ as Sink<bf16, I, O, R, Chips>>::store(&mut output, device, &product, (block, 0));
         }
     }
-    if const { LONG_SHARED } {
-        paired_down::<O, I, D, Chips, Total>(device, &down, |device, block| {
+    if const { packed_down::<O, Total>() } {
+        paired_down::<O, I, R, Chips, Total>(device, &down, |device, block| {
             packed.view().tile::<
                 m![Total / ({B<R>})], 1,
                 m![Total / ({B<R>}) = 1 # (Total / ({B<R>})), {B<R>} / 32, O / 64, {B<R>} % 32, O % 64],
             >(block).to_dm(&mut device.tdma)
         })
     } else {
-        let down = down_weight.tile::<Chunked<O, I, D>>(device, 0);
-        prefetched::<O, I, D, Chips, Total>(device, &down, &output)
+        let down = down_weight.tile::<Chunked<O, I, R>>(device, 0);
+        prefetched::<O, I, R, Chips, Total>(device, &down, &output)
     }
 }
 

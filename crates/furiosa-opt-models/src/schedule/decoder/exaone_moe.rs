@@ -768,25 +768,13 @@ impl<W: AxisName, L: AxisName, R: AxisName> Op<&Rows<R>> for Mlp<W, L> {
         if const { (L::SIZE == LocalShared::SIZE || L::SIZE == DenseLocal::SIZE) && R::SIZE >= 128 }
         {
             type Tile = crate::tensor::axis::Rows<128>;
-            let up = self.up_proj.weight.tensor();
-            let down_weight = self.down_proj.weight.tensor();
-            return if const { L::SIZE == LocalShared::SIZE && R::SIZE >= 512 } {
-                linear::rows::gated::<Hidden, L, Tile, Tile, Chips, R, true>(
-                    device,
-                    weight,
-                    up,
-                    down_weight,
-                    rows,
-                )
-            } else {
-                linear::rows::gated::<Hidden, L, Tile, Tile, Chips, R, false>(
-                    device,
-                    weight,
-                    up,
-                    down_weight,
-                    rows,
-                )
-            };
+            return linear::rows::gated_down::<Hidden, L, Tile, Chips, R>(
+                device,
+                weight,
+                self.up_proj.weight.tensor(),
+                self.down_proj.weight.tensor(),
+                rows,
+            );
         }
         let gate: Rows<R, L> = if const { R::SIZE <= 64 } {
             Contraction::<Hidden, L>::silu::<R, _, _>(device, weight, rows.view())

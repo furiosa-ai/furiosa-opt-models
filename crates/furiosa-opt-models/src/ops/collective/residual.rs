@@ -238,7 +238,6 @@ fn quarters<R: AxisName, T: AxisName, W: AxisName>(
             owned
         });
         // Gather the four quarters straight into replicated HBM.
-        // SAFETY: each invocation replaces one different half.
         part.view().to_hbm_view(
             &mut device.tdma,
             output
