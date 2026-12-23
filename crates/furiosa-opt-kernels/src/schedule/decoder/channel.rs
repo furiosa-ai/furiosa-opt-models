@@ -543,9 +543,15 @@ impl<'m, 'i, 'a, 's, 'b>
             (panel, output)
         };
         let slice = |index| {
-            qwen3::layer::<S, TokenScaled, bf16, Hbm, Width, { <S as Geometry>::EPSILON }, LAYERS>(
-                layers, index,
-            )
+            qwen3::layer::<
+                S,
+                TokenScaled,
+                bf16,
+                crate::tensor::memory::Hbm,
+                Width,
+                { <S as Geometry>::EPSILON },
+                LAYERS,
+            >(layers, index)
         };
         let PreNorm {
             self_attn: attention,
