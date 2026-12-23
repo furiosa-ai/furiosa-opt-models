@@ -3383,3 +3383,771 @@ impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
         (query.with(value), key)
     }
 }
+
+use crate::ops::pointwise::Flat;
+#[derive(Clone, Debug)]
+struct RotaryVrf<RowTile, Width>(PhantomData<(RowTile, Width)>);
+
+impl<RowTile: M + 'static, Width: M + 'static> AxisName for RotaryVrf<RowTile, Width> {
+    const NAME: Ident = Ident::new("RotaryVrf");
+    const SIZE: usize = {
+        let mut step = RowTile::SIZE;
+        while step * Width::SIZE * 8 + 1024 > 8192 || !RowTile::SIZE.is_multiple_of(step) {
+            step /= 2;
+            assert!(step > 0, "single rotary row coefficients exceed VRF");
+        }
+        step
+    };
+}
+
+/// Row-element mapping exposing its enclosing row-tile axis for `Rotation` HBM slicing.
+pub trait RowAxis: M + 'static {
+    type Tile: AxisName;
+}
+
+impl<R: AxisName> RowAxis for Symbol<R> {
+    type Tile = R;
+}
+
+impl<L: RowAxis, F: Count + 'static> RowAxis for Modulo<L, F> {
+    type Tile = L::Tile;
+}
+
+impl<L: RowAxis, F: Count + 'static> RowAxis for Stride<L, F> {
+    type Tile = L::Tile;
+}
+
+impl<L: RowAxis, R: RowAxis> RowAxis for Pair<L, R> {
+    type Tile = L::Tile;
+}
+
+/// Padding slice axis for `m![Head / Part # 256]` cross-slice rotary layouts.
+#[derive(Clone, Debug)]
+pub struct SlicePad<Head, Part>(PhantomData<(Head, Part)>);
+
+impl<Head: AxisName, Part: Count + 'static> AxisName for SlicePad<Head, Part> {
+    const NAME: Ident = Ident::new("SlicePad");
+    const SIZE: usize = {
+        let slices = Head::SIZE / Part::SIZE;
+        assert!(slices > 0 && 256usize.is_multiple_of(slices));
+        256 / slices
+    };
+}
+
+/// Compile-time slice mapping for cross-slice `Rotary`, deriving its half-swap `SwitchConfig`.
+pub trait HeadSlice<Head: AxisName, Part: Count + 'static>: M {
+    type WithHalf: M;
+    type OutHalf: M;
+    const SLICE0: usize;
+    const SWITCH_CONFIG: SwitchConfig = SwitchConfig::Broadcast1 {
+        slice1: 2,
+        slice0: Self::SLICE0,
+    };
+}
+
+impl<Head: AxisName, Part: Count + 'static, const N: usize> !HeadSlice<Head, Part>
+    for Broadcast<N>
+{
+}
+
+impl<Head: AxisName, Part: Count + 'static, Inner: AxisName> !HeadSlice<Head, Part>
+    for Symbol<Inner>
+{
+}
+
+impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part> for Stride<Symbol<Head>, Part> {
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part })];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part })];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static> HeadSlice<Head, Part>
+    for Padding<Stride<Symbol<Head>, Part>, Broadcast<256>>
+{
+    type WithHalf = m![
+        1 # ({ Symbol<SlicePad<Head, Part>> }),
+        Half,
+        { Symbol<Row<Head>> } / ({ Part })
+    ];
+    type OutHalf = m![
+        1 # ({ Symbol<SlicePad<Head, Part>> }),
+        OutputHalf,
+        { Symbol<Row<Head>> } / ({ Part })
+    ];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static, const N: usize> HeadSlice<Head, Part>
+    for Pair<Stride<Symbol<Head>, Part>, Broadcast<N>>
+{
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), { Broadcast<N> }];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * N;
+}
+
+impl<Head: AxisName, Part: Count + 'static, Inner: AxisName> HeadSlice<Head, Part>
+    for Pair<Stride<Symbol<Head>, Part>, Symbol<Inner>>
+{
+    type WithHalf = m![Half, { Symbol<Row<Head>> } / ({ Part }), Inner];
+    type OutHalf = m![OutputHalf, { Symbol<Row<Head>> } / ({ Part }), Inner];
+    const SLICE0: usize = Head::SIZE / 2 / Part::SIZE * Inner::SIZE;
+}
+
+impl<Head: AxisName, Part: Count + 'static, Outer: M, Inner: HeadSlice<Head, Part>>
+    HeadSlice<Head, Part> for Pair<Outer, Inner>
+{
+    type WithHalf = Pair<Outer, Inner::WithHalf>;
+    type OutHalf = Pair<Outer, Inner::OutHalf>;
+    const SLICE0: usize = Inner::SLICE0;
+}
+
+fn rotate_intra<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    low_table: &CoefficientRows<Cap, Head, Chips>,
+    high_table: &CoefficientRows<Cap, Head, Chips>,
+    row_tile: usize,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
+    const {
+        assert!(
+            Cap::SIZE.is_multiple_of(RowElem::Tile::SIZE),
+            "intra-slice Rotary table capacity must divide by row tile"
+        );
+        assert!(
+            RowElem::Tile::SIZE.is_multiple_of(RowElem::SIZE),
+            "intra-slice Rotary row tile must divide by per-slice rows"
+        );
+        assert!(
+            Head::SIZE > 0 && Head::SIZE.is_multiple_of(32),
+            "intra-slice Rotary requires Head divisible by 32"
+        );
+    }
+    type TileAxis<RowElem> = Symbol<<RowElem as RowAxis>::Tile>;
+    type FlatRows<RowElem> = Symbol<Flat<RowElem>>;
+    type Step<RowElem, Head> = Symbol<RotaryVrf<RowElem, m![Head]>>;
+    type Tiles<RowElem, Head> = m![{ FlatRows<RowElem> } / ({ Step<RowElem, Head> })];
+    type CapTiles<Cap, RowElem> = m![Cap / ({ TileAxis<RowElem> })];
+    type Chunk<RowElem, Head> = m![{ FlatRows<RowElem> } % ({ Step<RowElem, Head> })];
+
+    let load_table = |device: &mut Device,
+                      table: &CoefficientRows<Cap, Head, Chips>|
+     -> DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > {
+        // SAFETY: `Cap` divides by `RowElem::Tile` and each head splits into two equal halves.
+        let raw: DmTensor<bf16, Chips, C, S, m![{ RowElem }, OutputHalf, { Symbol<Row<Head>> }]> =
+            unsafe {
+                table.view().reshape::<Chips, m![
+                    { CapTiles<Cap, RowElem> },
+                    { TileAxis<RowElem> },
+                    OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>()
+            }
+            .tile::<CapTiles<Cap, RowElem>, 1, m![
+                { CapTiles<Cap, RowElem> } = 1 # ({ CapTiles<Cap, RowElem> }),
+                { TileAxis<RowElem> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(row_tile)
+            .to_dm(&mut device.tdma);
+        // SAFETY: flattening preserves contiguous row order across equal-sized VRF chunks.
+        unsafe { raw.reshape() }
+    };
+    let low_dm = load_table(device, low_table);
+    let high_dm = load_table(device, high_table);
+
+    let stage_chunk = |device: &mut Device,
+                       rows: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >|
+     -> VrfTensor<
+        f32,
+        Chips,
+        C,
+        S,
+        m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > {
+        device
+            .sub
+            .begin(rows)
+            .fetch::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .to_vrf()
+    };
+
+    // SAFETY: flattening preserves contiguous row order and splits each head into halves.
+    let halves = unsafe {
+        input.view().reshape::<
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }],
+        >()
+    };
+    let mut output: DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > = DmTensor::new();
+
+    let run_sub = |device: &mut Device,
+                   output: &mut DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >,
+                   sub: usize| {
+        let stage_sub = |device: &mut Device,
+                         table: &DmTensor<
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+        >| {
+            let rows = table
+                .view()
+                .tile::<Tiles<RowElem, Head>, 1, m![
+                    { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
+                    { Chunk<RowElem, Head> },
+                    OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(sub)
+                .unpad::<m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }]>();
+            stage_chunk(device, rows)
+        };
+        let low = stage_sub(device, &low_dm);
+        let high = stage_sub(device, &high_dm);
+        let in_tile = halves
+            .clone()
+            .tile::<Tiles<RowElem, Head>, 1, m![
+                { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
+                { Chunk<RowElem, Head> },
+                Half,
+                { Symbol<Row<Head>> }
+            ]>(sub)
+            .unpad::<m![{ Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }]>();
+        device
+            .main
+            .begin_interleaved::<OutputHalf, _, _, _, _, _>(in_tile.clone(), in_tile)
+            .fetch::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_unzip::<
+                Half,
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+            >()
+            .vector_narrow_split::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 4],
+                m![{ Symbol<Row<Head>> } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+            .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+            .commit_view(output.view_mut().tile::<Tiles<RowElem, Head>, 1, m![
+                { Tiles<RowElem, Head> } = 1 #{!} ({ Tiles<RowElem, Head> }),
+                { Chunk<RowElem, Head> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(sub));
+    };
+
+    if const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE <= 4 } {
+        #[unroll]
+        for sub in 0..const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE } {
+            run_sub(device, &mut output, sub);
+        }
+    } else {
+        for sub in 0..const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE } {
+            run_sub(device, &mut output, sub);
+        }
+    }
+    // SAFETY: inverse of the row flattening and half split above.
+    unsafe { output.reshape() }
+}
+
+/// Intra-slice rotary over any `(Chips, C, S, RowElem)` when `Head` resides contiguously in
+/// `Elem`: zero switch and zero `StoS`.
+impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, R: AxisName>
+    crate::Op<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        &'b Rotation<Head, Chips, R>,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+            &'b Rotation<Head, Chips, R>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                RowElem::Tile::SIZE == R::SIZE,
+                "intra-slice Rotary row count must match Rotation rows"
+            );
+        }
+        rotate_intra(device, input, &rotation.low, &rotation.high, 0)
+    }
+}
+
+/// Indexed intra-slice rotary slicing `Rotation` directly via HBM tile views (zero `dram -> dram`).
+impl<'a, 'b, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
+    crate::Op<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        &'b Rotation<Head, Chips, Cap>,
+        usize,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation, index): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+            &'b Rotation<Head, Chips, Cap>,
+            usize,
+        ),
+    ) -> Self::Output {
+        let tile = index % const { Cap::SIZE / RowElem::Tile::SIZE };
+        rotate_intra(device, input, &rotation.low, &rotation.high, tile)
+    }
+}
+
+fn rotate_intra_dm<Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis>(
+    device: &mut Device,
+    input: &DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    low_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
+    high_dm: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
+) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
+    const {
+        assert!(
+            Head::SIZE > 0 && Head::SIZE.is_multiple_of(32),
+            "intra-slice Rotary requires Head divisible by 32"
+        );
+    }
+    type FlatRows<RowElem> = Symbol<Flat<RowElem>>;
+    type Step<RowElem, Head> = Symbol<RotaryVrf<RowElem, m![Head]>>;
+    type Tiles<RowElem, Head> = m![{ FlatRows<RowElem> } / ({ Step<RowElem, Head> })];
+    type Chunk<RowElem, Head> = m![{ FlatRows<RowElem> } % ({ Step<RowElem, Head> })];
+
+    let low_dm = unsafe {
+        low_dm.reshape::<
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+        >()
+    };
+    let high_dm = unsafe {
+        high_dm.reshape::<
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+        >()
+    };
+    let stage_chunk = |device: &mut Device,
+                       rows: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >|
+     -> VrfTensor<
+        f32,
+        Chips,
+        C,
+        S,
+        m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > {
+        device
+            .sub
+            .begin(rows)
+            .fetch::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .to_vrf()
+    };
+    let halves = unsafe {
+        input.view().reshape::<
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }],
+        >()
+    };
+    let mut output: DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    > = DmTensor::new();
+    let run_sub = |device: &mut Device,
+                   output: &mut DmTensor<
+        bf16,
+        Chips,
+        C,
+        S,
+        m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+    >,
+                   sub: usize| {
+        let stage_sub = |device: &mut Device,
+                         table: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowElem, Head> }, { Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }],
+        >| {
+            let rows = table
+                .tile::<Tiles<RowElem, Head>, 1, m![
+                    { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
+                    { Chunk<RowElem, Head> },
+                    OutputHalf,
+                    { Symbol<Row<Head>> }
+                ]>(sub)
+                .unpad::<m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> }]>();
+            stage_chunk(device, rows)
+        };
+        let low = stage_sub(device, low_dm.clone());
+        let high = stage_sub(device, high_dm.clone());
+        let in_tile = halves
+            .clone()
+            .tile::<Tiles<RowElem, Head>, 1, m![
+                { Tiles<RowElem, Head> } = 1 # ({ Tiles<RowElem, Head> }),
+                { Chunk<RowElem, Head> },
+                Half,
+                { Symbol<Row<Head>> }
+            ]>(sub)
+            .unpad::<m![{ Chunk<RowElem, Head> }, Half, { Symbol<Row<Head>> }]>();
+        device
+            .main
+            .begin_interleaved::<OutputHalf, _, _, _, _, _>(in_tile.clone(), in_tile)
+            .fetch::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 16],
+                m![{ Symbol<Row<Head>> } % 16],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, Half, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_unzip::<
+                Half,
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+            >()
+            .vector_narrow_split::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 4],
+                m![{ Symbol<Row<Head>> } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<
+                m![{ Chunk<RowElem, Head> }, OutputHalf, { Symbol<Row<Head>> } / 8],
+                m![{ Symbol<Row<Head>> } % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+            .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+            .commit_view(output.view_mut().tile::<Tiles<RowElem, Head>, 1, m![
+                { Tiles<RowElem, Head> } = 1 #{!} ({ Tiles<RowElem, Head> }),
+                { Chunk<RowElem, Head> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(sub));
+    };
+    if const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE <= 4 } {
+        #[unroll]
+        for sub in 0..const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE } {
+            run_sub(device, &mut output, sub);
+        }
+    } else {
+        for sub in 0..const { RowElem::SIZE / RotaryVrf::<RowElem, m![Head]>::SIZE } {
+            run_sub(device, &mut output, sub);
+        }
+    }
+    unsafe { output.reshape() }
+}
+
+impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, CCoeff: M, S: M, SCoeff: M, RowElem: RowAxis>
+    crate::Op<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        &'c DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, low_dm, high_dm): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+            &'b DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+            &'c DmTensor<bf16, Chips, CCoeff, SCoeff, m![{ RowElem }, Head]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                C::SIZE == CCoeff::SIZE && S::SIZE == SCoeff::SIZE,
+                "preloaded Rotary coefficient cluster/slice counts must match input"
+            );
+        }
+        let low = unsafe {
+            low_dm
+                .view()
+                .reshape::<Chips, C, S, m![{ RowElem }, Head]>()
+        };
+        let high = unsafe {
+            high_dm
+                .view()
+                .reshape::<Chips, C, S, m![{ RowElem }, Head]>()
+        };
+        rotate_intra_dm(device, input, low, high)
+    }
+}
+
+/// Indexed intra-slice rotary over separate low/high HBM coefficient tables.
+impl<'a, 'b, 'c, Head: AxisName, Chips: M, C: M, S: M, RowElem: RowAxis, Cap: AxisName>
+    crate::Op<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+        &'b CoefficientRows<Cap, Head, Chips>,
+        &'c CoefficientRows<Cap, Head, Chips>,
+        usize,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, low, high, index): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]>,
+            &'b CoefficientRows<Cap, Head, Chips>,
+            &'c CoefficientRows<Cap, Head, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        let tile = index % const { Cap::SIZE / RowElem::Tile::SIZE };
+        rotate_intra(device, input, low, high, tile)
+    }
+}
+
+/// Cross-slice rotary when `Head` is partitioned across slices, deriving its half-swap
+/// `SwitchConfig::Broadcast1` from `S` at compile time.
+impl<
+    'a,
+    'b,
+    Head: AxisName,
+    Chips: M,
+    C: M,
+    S: HeadSlice<Head, Part>,
+    RowTile: M + 'static,
+    Part: Count + 'static,
+    R: AxisName,
+>
+    crate::Op<(
+        &'a DmTensor<bf16, Chips, C, S, m![{ RowTile }, Head % ({ Part })]>,
+        &'b Rotation<Head, Chips, R>,
+    )> for Rotary<Head, Head, bf16, Chips>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Head % ({ Part })]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            &'a DmTensor<bf16, Chips, C, S, m![{ RowTile }, Head % ({ Part })]>,
+            &'b Rotation<Head, Chips, R>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                RowTile::SIZE == R::SIZE,
+                "cross-slice Rotary row count must match Rotation rows"
+            );
+            assert!(
+                Part::SIZE > 0
+                    && Part::SIZE.is_multiple_of(8)
+                    && Row::<Head>::SIZE.is_multiple_of(Part::SIZE),
+                "cross-slice Rotary requires Part dividing Head / 2 in multiples of 8"
+            );
+            assert!(
+                S::SLICE0.is_power_of_two(),
+                "cross-slice Rotary requires power-of-two half stride"
+            );
+        }
+        type FlatRows<RowTile> = Symbol<Flat<RowTile>>;
+        type Step<RowTile, Part> = Symbol<RotaryVrf<RowTile, Part>>;
+        type Tiles<RowTile, Part> = m![{ FlatRows<RowTile> } / ({ Step<RowTile, Part> })];
+        type Chunk<RowTile, Part> = m![{ FlatRows<RowTile> } % ({ Step<RowTile, Part> })];
+
+        let stage = |device: &mut Device,
+                     table: &CoefficientRows<R, Head, Chips>,
+                     tile: usize|
+         -> VrfTensor<
+            f32,
+            Chips,
+            C,
+            S::OutHalf,
+            m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+        > {
+            // SAFETY: RowTile::SIZE == R::SIZE and each head splits into two equal halves.
+            let rows: DmTensor<
+                bf16,
+                Chips,
+                C,
+                S::OutHalf,
+                m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+            > = unsafe {
+                table.view().reshape::<
+                    Chips,
+                    m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, OutputHalf, { Symbol<Row<Head>> }],
+                >()
+            }
+            .tile::<Tiles<RowTile, Part>, 1, m![
+                { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                { Chunk<RowTile, Part> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(tile)
+            .to_dm(&mut device.tdma);
+            device
+                .sub
+                .begin(rows.view())
+                .fetch::<
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
+                    m![{ Symbol<Row<Head>> } % 8],
+                >()
+                .fetch_cast::<f32>()
+                .collect::<
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
+                    m![{ Symbol<Row<Head>> } % 8],
+                >()
+                .to_vrf()
+        };
+
+        // SAFETY: relabels Head / Part into [Half, Row<Head> / Part] without moving coordinates.
+        let halves = unsafe {
+            input.view().reshape::<
+                Chips,
+                C,
+                S::WithHalf,
+                m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+            >()
+        };
+        let mut output: DmTensor<
+            bf16,
+            Chips,
+            C,
+            S::OutHalf,
+            m![{ Tiles<RowTile, Part> }, { Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })],
+        > = DmTensor::new();
+        for tile in 0..const { RowTile::SIZE / RotaryVrf::<RowTile, Part>::SIZE } {
+            let low = stage(device, &rotation.low, tile);
+            let high = stage(device, &rotation.high, tile);
+            let in_tile = halves
+                .clone()
+                .tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                    { Chunk<RowTile, Part> },
+                    { Symbol<Row<Head>> } % ({ Part })
+                ]>(tile)
+                .unpad::<m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part })]>();
+            device
+                .main
+                .begin(in_tile)
+                .fetch::<
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
+                    m![{ Symbol<Row<Head>> } % 8],
+                >()
+                .fetch_cast::<f32>()
+                .switch::<
+                    S::OutHalf,
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8, Half],
+                >(S::SWITCH_CONFIG)
+                .collect::<
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8, Half],
+                    m![{ Symbol<Row<Head>> } % 8],
+                >()
+                .vector_init()
+                .vector_intra_slice_unzip::<
+                    Half,
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
+                >()
+                .vector_narrow_split::<
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 4],
+                    m![{ Symbol<Row<Head>> } % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
+                .vector_fp_zip(FpBinaryOp::AddF)
+                .vector_widen_concat::<
+                    m![{ Chunk<RowTile, Part> }, { Symbol<Row<Head>> } % ({ Part }) / 8],
+                    m![{ Symbol<Row<Head>> } % 8],
+                >()
+                .vector_final()
+                .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+                .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+                .commit_view(output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
+                    { Chunk<RowTile, Part> },
+                    { Symbol<Row<Head>> } % ({ Part })
+                ]>(tile));
+        }
+        // SAFETY: inverse of the Head / Part relabel and row flattening above.
+        unsafe { output.reshape() }
+    }
+}

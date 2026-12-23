@@ -1,8 +1,10 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
+use crate::Op;
 use crate::load::Load;
 use crate::ops::normalization::Chunk;
+use crate::ops::vector::{Silu as _, Zip as _};
 use crate::specialize::pointwise;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -12,6 +14,7 @@ pub mod abs;
 pub mod activation;
 pub mod add;
 mod arithmetic;
+pub mod binary;
 pub mod cast;
 pub mod clamp;
 pub mod gated;
@@ -22,10 +25,29 @@ pub mod rescale;
 pub mod softplus;
 pub mod subtract;
 pub mod sum;
+pub mod unary;
+
+pub use binary::{Divide, Multiply, Subtract};
+pub use cast::Convert;
+pub use unary::{Exp, Sigmoid, Silu, Softplus};
+
+use crate::ops::method::{Direct, Main, Sub};
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
-pub struct SwiGlu;
+#[derive(Clone, Copy, Debug, DeviceSend, Load, Residency)]
+pub struct SwiGlu<Exec = Direct<Main>>(PhantomData<Exec>);
+
+impl<Exec> Default for SwiGlu<Exec> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl SwiGlu<Direct<Main>> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
 
 /// Flattened logical element count, independent of the input's named axes.
 #[derive(Clone, Debug)]
@@ -79,24 +101,90 @@ type Elements<S> = m![{ Width<S> } % ({ Segment<S> })];
 type Rows<D, S, Chips = m![1]> = DmTensor<D, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 type Registers<S, Chips = m![1]> = VrfTensor<f32, Chips, m![1 # 2], Slices<S>, Elements<S>>;
 
-/// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
+/// Largest multiple-of-8 chunk of `E` whose FP32 VRF footprint fits in 6 KiB (leaving 2 KiB for VRF cache).
+#[derive(Clone, Debug)]
+struct SwiGluVrf<E>(PhantomData<E>);
+
+impl<E: M + 'static> AxisName for SwiGluVrf<E> {
+    const NAME: Ident = Ident::new("SwiGluVrf");
+    const SIZE: usize = {
+        let mut step = E::SIZE;
+        while step > 1536 || !E::SIZE.is_multiple_of(step) || !step.is_multiple_of(8) {
+            if step <= 8 {
+                break;
+            }
+            step -= 8;
+        }
+        step
+    };
+}
+
+/// Scalars widened to FP32 for arithmetic and rounded once at commit.
 pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
+    const ZERO: Self;
+
     fn narrow<S: M + 'static, Chips: M>(
         device: &mut Device,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips>;
+
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output>;
+
+    fn commit_view<
+        'l,
+        'o,
+        const T: Tu,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Output: M,
+    >(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
+    );
 }
 
 impl Float for f32 {
+    const ZERO: Self = 0.0;
+
     fn narrow<S: M + 'static, Chips: M>(
         _: &mut Device,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips> {
         input
     }
+
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
+        stream.commit_trim::<Packet>().commit()
+    }
+
+    fn commit_view<
+        'l,
+        'o,
+        const T: Tu,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Output: M,
+    >(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
+    ) {
+        stream.commit_trim::<Packet>().commit_view(dst);
+    }
 }
 
 impl Float for bf16 {
+    const ZERO: Self = bf16::from_bits(0);
+
     fn narrow<S: M + 'static, Chips: M>(
         device: &mut Device,
         input: Rows<f32, S, Chips>,
@@ -109,6 +197,35 @@ impl Float for bf16 {
             .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
             .commit_trim::<m![{ Width<S> } % 8]>()
             .commit()
+    }
+
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
+        stream
+            .cast::<bf16, m![{ Packet } # 16]>()
+            .commit_trim::<Packet>()
+            .commit()
+    }
+
+    fn commit_view<
+        'l,
+        'o,
+        const T: Tu,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Output: M,
+    >(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
+    ) {
+        stream
+            .cast::<bf16, m![{ Packet } # 16]>()
+            .commit_trim::<Packet>()
+            .commit_view(dst);
     }
 }
 
@@ -442,5 +559,174 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+fn swiglu_vrf<D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
+    device: &mut Device,
+    gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
+    up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
+) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
+    const {
+        assert!(
+            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+            "SwiGlu requires a positive multiple of 8 elements per slice"
+        );
+    }
+    type Elements<E> = m![{ Symbol<Flat<E>> }];
+    type Step<E> = Symbol<SwiGluVrf<E>>;
+    type Chunks<E> = m![{ Symbol<Flat<E>> } / ({ Step<E> })];
+    type Chunk<E> = m![{ Symbol<Flat<E>> } % ({ Step<E> })];
+
+    if const {
+        SwiGluVrf::<Elem>::SIZE <= 1536
+            && Elem::SIZE.is_multiple_of(SwiGluVrf::<Elem>::SIZE)
+            && SwiGluVrf::<Elem>::SIZE.is_multiple_of(8)
+            && Elem::SIZE / SwiGluVrf::<Elem>::SIZE <= 4
+    } {
+        // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+        let gate = unsafe {
+            gate.view()
+                .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>()
+        };
+        let up = unsafe {
+            up.view()
+                .reshape::<Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]>()
+        };
+        let mut out: DmTensor<D, Chips, Cluster, Slice, m![{ Chunks<Elem> }, { Chunk<Elem> }]> =
+            DmTensor::new();
+        #[unroll]
+        for c in 0..const { Elem::SIZE / SwiGluVrf::<Elem>::SIZE } {
+            let up_c = up
+                .clone()
+                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
+                .unpad::<m![{ Chunk<Elem> }]>();
+            let gate_c = gate
+                .clone()
+                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 # ({ Chunks<Elem> }), { Chunk<Elem> }]>(c)
+                .unpad::<m![{ Chunk<Elem> }]>();
+            let up_vrf: VrfTensor<f32, Chips, Cluster, Slice, m![{ Chunk<Elem> }]> = device
+                .sub
+                .begin(up_c)
+                .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                .to_vrf();
+            let dst = out
+                .view_mut()
+                .tile::<Chunks<Elem>, 1, m![{ Chunks<Elem> } = 1 #{!} ({ Chunks<Elem> }), { Chunk<Elem> }]>(c);
+            D::commit_view(
+                device
+                    .main
+                    .begin(gate_c)
+                    .fetch::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![{ Chunk<Elem> } / 4], m![{ Chunk<Elem> } % 4]>()
+                    .vector_silu()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+                    .vector_widen_concat::<m![{ Chunk<Elem> } / 8], m![{ Chunk<Elem> } % 8]>()
+                    .vector_final(),
+                dst,
+            );
+            drop(up_vrf);
+        }
+        // SAFETY: inverse of the local flattening above.
+        return unsafe { out.reshape() };
+    }
+    let _ = PhantomData::<Elements<Elem>>;
+    swiglu(&mut device.main, gate, up)
+}
+
+fn swiglu<const T: Tu, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>(
+    tu: &mut TuContext<T>,
+    gate: &DmTensor<D, Chips, Cluster, Slice, Elem>,
+    up: &DmTensor<D, Chips, Cluster, Slice, Elem>,
+) -> DmTensor<D, Chips, Cluster, Slice, Elem> {
+    const {
+        assert!(
+            Elem::SIZE > 0 && Elem::SIZE.is_multiple_of(8),
+            "SwiGlu requires a positive multiple of 8 elements per slice"
+        );
+    }
+    type Elements<E> = m![{ Symbol<Flat<E>> }];
+    use add::Term;
+    // SAFETY: flattening preserves cluster/slice ownership and contiguous element order.
+    let gate = unsafe {
+        gate.view()
+            .reshape::<Chips, Cluster, Slice, Elements<Elem>>()
+    };
+    let up = unsafe { up.view().reshape::<Chips, Cluster, Slice, Elements<Elem>>() };
+    let activated: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
+        tu.begin(gate)
+            .fetch::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Elements<Elem> } / 4], m![{ Elements<Elem> } % 4]>()
+            .vector_silu()
+            .vector_widen_concat::<m![{ Elements<Elem> } / 8], m![{ Elements<Elem> } % 8]>()
+            .vector_final(),
+    );
+    let product: DmTensor<D, Chips, Cluster, Slice, Elements<Elem>> = D::commit(
+        tu.begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up)
+            .fetch::<m![{ Elements<Elem> } / 8, Term], m![{ Elements<Elem> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elements<Elem> } / 8, Term], m![{ Elements<Elem> } % 8]>()
+            .vector_init()
+            .vector_zip::<
+                Term,
+                m![{ Elements<Elem> } / 8],
+                m![{ Elements<Elem> } / 4],
+                m![{ Elements<Elem> } % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final(),
+    );
+    // SAFETY: inverse of the local flattening above.
+    unsafe { product.reshape() }
+}
+
+/// `silu(gate) * up` in FP32 over any common DM layout, streaming `[Elements / 8, Term]` so wide
+/// per-slice tiles never overflow VRF.
+impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+    Op<(
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )> for SwiGlu<Direct<Main>>
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (gate, up): (
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+            &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        swiglu_vrf(device, gate, up)
+    }
+}
+
+impl<'a, 'b, D: Float, Chips: M, Cluster: M, Slice: M, Elem: M + 'static>
+    Op<(
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )> for SwiGlu<Direct<Sub>>
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (gate, up): (
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+            &'b DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        swiglu(&mut device.sub, gate, up)
     }
 }

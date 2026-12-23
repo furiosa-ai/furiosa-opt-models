@@ -34,18 +34,18 @@ pub(super) fn prepare<H: AxisName, I: AxisName, R: AxisName, const W: usize>(
     let p1 = pair::<H, I, R, W>(device, &g1, &u1, &l1);
     let g3 = gate.load(device, 3);
     let u3 = up.load(device, 3);
-    let s1 = Add.forward(device, (p0.view(), p1.view()));
+    let s1 = Add::new().forward(device, (p0.view(), p1.view()));
     let l3 = tile::lanes(device, &input, 3);
     let p2 = pair::<H, I, R, W>(device, &g2, &u2, &l2);
     let d1 = down.stage(device, 1);
-    let s2 = Add.forward(device, (s1.view(), p2.view()));
+    let s2 = Add::new().forward(device, (s1.view(), p2.view()));
     let g3 = single::<H, I, R, W>(device, &g3, &l3);
     let g = term(device, &s2, 0);
-    let g = Add.forward(device, (g.view(), g3.view()));
+    let g = Add::new().forward(device, (g.view(), g3.view()));
     let g = finish(device, &gate.weights.contract, &g);
     let u3 = single::<H, I, R, W>(device, &u3, &l3);
     let u = term(device, &s2, 1);
-    let u = Add.forward(device, (u.view(), u3.view()));
+    let u = Add::new().forward(device, (u.view(), u3.view()));
     let u = finish(device, &up.weights.contract, &u);
     product::compact::<I, R, W>(device, &g, &u, product);
     (d0, d1)

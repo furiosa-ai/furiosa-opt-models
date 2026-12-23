@@ -594,7 +594,7 @@ impl<'x, 't, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
     ) -> Self::Output {
         let first = Op::forward(&Gather, &mut *device, (self.table, first));
         let second = Op::forward(&Gather, &mut *device, (self.table, second));
-        Op::forward(&Add, device, (&first, &second))
+        Op::forward(&Add::new(), device, (&first, &second))
     }
 }
 

@@ -8,6 +8,7 @@
 #![feature(associated_type_defaults)]
 #![feature(adt_const_params, unsized_const_params)]
 #![feature(const_trait_impl)]
+#![feature(const_type_name)]
 #![feature(negative_impls, with_negative_coherence)]
 #![cfg_attr(test, feature(float_erf))]
 #![register_tool(furiosa_opt)]
@@ -18,6 +19,7 @@ extern crate self as furiosa_opt_models;
 
 pub mod encoder;
 pub mod load;
+pub mod manual;
 mod module;
 pub use module::{Begin, Module, Op};
 pub(crate) use modules::generic::Order;

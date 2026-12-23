@@ -25,6 +25,7 @@ pub(super) mod plan;
 axes![
     Column = 16,
     Time = 64,
+    HalfTime = 32,
     Depth = 5,
     Quads = 16,
     Quad = 4,
@@ -37,9 +38,12 @@ axes![
 pub(super) type ColumnSlices<Inner> = m![Column / 4, Column % 2, Column % 4 / 2, { Inner }];
 
 /// Wide item slots: every launch's.
-type Columns = Rows<SLOTS>;
+pub(in super::super) type Columns = Rows<SLOTS>;
 /// Wide rows: every launch's.
 type Decodes = Rows<DECODES>;
+
+pub type Partials<KvHeads, Groups, Head> = HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Head]>;
+pub type Scales<KvHeads, Groups> = HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Lane]>;
 
 /// Items a merge combines into one row.
 #[derive(Clone, Debug)]
@@ -171,6 +175,25 @@ impl<Waves: AxisName> Tables<Waves> {
         }
     }
 
+    /// Wave `wave`'s `half`-th 32-slot slice of `entries`.
+    fn half(
+        table: &HbmTensor<i32, Chip, m![Waves, Time, Column]>,
+        wave: usize,
+        half: usize,
+    ) -> HbmTensor<i32, Chip, m![HalfTime, Column]> {
+        // SAFETY: each 32-slot half of a wave's entries is contiguous and read-only.
+        unsafe {
+            let row: HbmTensor<i32, Chip, m![Time, Column]> = table
+                .view()
+                .tile::<m![Waves], 1, m![Waves = 1 # Waves, Time, Column]>(wave)
+                .alias();
+            row.view()
+                .reshape::<Chip, m![Time / 32, HalfTime, Column]>()
+                .tile::<m![Time / 32], 1, m![Time / 32 = 1 # 2, HalfTime, Column]>(half)
+                .alias()
+        }
+    }
+
     /// Waves `2 pair` and `2 pair + 1`'s rows of `table`.
     fn pair<Cells: M>(
         table: &HbmTensor<i32, Chip, m![Waves, { Cells }]>,
@@ -192,7 +215,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
     /// An item tensor on the token slices of a cluster's 16 columns, `E` its elements.
     pub(super) type WideDm<D: Scalar, E: M> = Self::ItemDm<ColumnSlices<m![Block]>, D, E>;
     type WideVrf<D: MaterializableScalar, E: M> = Self::ItemVrf<ColumnSlices<m![Block]>, D, E>;
-    type WideInDm = Self::WideDm<bf16, m![Time, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
+    type WideHalfInDm =
+        Self::WideDm<bf16, m![HalfTime, KeyValue, KvHeads % ({ Local<KvHeads> }), Head]>;
     type WideKeys = Self::WideDm<i32, m![Time]>;
     /// A column's limit on each of its token slices.
     type WideLimit = Self::WideDm<i32, m![1 # 8]>;
@@ -215,6 +239,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         Self::WideDm<bf16, m![Waves % 2, { Self::WideRows }, Head]>;
     /// What a merge keeps of a wave: each item's f32 output, mass and largest score.
     type WideKept = Self::Kept<ColumnSlices<m![Block]>, Self::WideRows>;
+    type WidePart = Self::Part<ColumnSlices<m![Block]>, Self::WideRows>;
     type WideLocal = Self::WideDm<f32, m![KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8]>;
     /// Each item's f32 output and log-sum-exp, a slot an item, as a merge reads them; a
     /// log-sum-exp's register is stored whole, its lanes named, as a transfer moves whole flits.

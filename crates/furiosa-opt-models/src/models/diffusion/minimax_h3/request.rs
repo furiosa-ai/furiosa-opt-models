@@ -411,7 +411,7 @@ mod device_tests {
         // gate/up halves of 128 features, without changing physical layout or initialized rows.
         let normalized: PackedRows<Local, GateUp<Intermediate<128>>, Chips> =
             unsafe { normalized.into_value().reshape() };
-        let product = SwiGlu.forward(&mut *device, &call.prefix().with(&normalized));
+        let product = SwiGlu::new().forward(&mut *device, &call.prefix().with(&normalized));
         full::PackKeys::<K>::default().write(
             device,
             call.keys().source_work().with(source),

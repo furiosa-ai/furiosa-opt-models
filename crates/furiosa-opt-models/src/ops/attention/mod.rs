@@ -20,14 +20,16 @@ pub mod flash;
 pub mod full;
 pub mod gqa;
 pub mod latent;
+pub mod mask;
 mod output;
 mod producer;
+mod rotary;
 pub mod single;
-/// The softmax pieces attention composes from its scores.
-mod softmax {
-    pub(super) mod merge;
-}
+pub mod softmax;
 mod split;
+
+pub use mask::Causal;
+pub use softmax::{ClearEmpty, ShiftExp};
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.
@@ -130,6 +132,14 @@ impl<
 /// Width constructors a model module names its attention widths with; head counts, head width
 /// and window envelope are the model's own.
 pub mod geometry {
+    #[derive(Clone, Debug)]
+    pub struct Intermediate<const N: usize>;
+
+    impl<const N: usize> furiosa_opt_std::prelude::AxisName for Intermediate<N> {
+        const NAME: furiosa_opt_std::prelude::Ident =
+            furiosa_opt_std::prelude::Ident::new("Intermediate");
+        const SIZE: usize = N;
+    }
 
     use furiosa_opt_std::prelude::*;
 

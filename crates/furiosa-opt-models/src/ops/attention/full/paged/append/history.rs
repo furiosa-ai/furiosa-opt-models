@@ -245,7 +245,8 @@ impl<P: Panel> AxisName for ScoreWindows<P> {
     const NAME: Ident = match Self::SIZE {
         1 => Ident::new("ScoreWindow"),
         2 => Ident::new("ScoreWindows2"),
-        _ => Ident::new("ScoreWindows4"),
+        4 => Ident::new("ScoreWindows4"),
+        _ => Ident::new("ScoreWindows8"),
     };
     const SIZE: usize = {
         let keys = <P::Keys as AxisName>::SIZE;
@@ -261,8 +262,8 @@ impl<P: Panel> AxisName for ScoreWindows<P> {
         );
         let count = keys / window;
         assert!(
-            count == 1 || count == 2 || count == 4,
-            "score window count must be 1, 2, or 4"
+            count == 1 || count == 2 || count == 4 || count == 8,
+            "score window count must be 1, 2, 4, or 8"
         );
         count
     };
@@ -358,7 +359,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
 
 /// Each tile row's total over a `P`-wide block of probabilities, one contraction against ones: a
 /// vector-engine sum takes a pass of four lanes a cycle per tile.
-struct Totals<P>(PhantomData<P>);
+pub(crate) struct Totals<P>(pub(crate) PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName> Op<&Keyed<KvHeads, Groups, P, T>>
     for Totals<P>
@@ -558,11 +559,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
                 >()
         };
         let mut keys = Staged::<KvHeads, Head, Wide>::new();
-        let mut values =
-            DmTensor::<bf16, Chip, Cluster<KvHeads>, Runs<KvHeads>, m![Cache % 16, Head]>::new();
         rows.clone()
             .tile::<m![KeyValue], 1, m![Span1024, Cache % Block, KeyValue = 1 # 2, Head]>(0)
             .to_dm_view(&mut context.tdma, keys.view_mut());
+        let probabilities = Op::forward(
+            &Probabilities::<Wide>(PhantomData),
+            &mut *context,
+            (attention, &keys, query, &*running),
+        );
+        // Extract and transpose values after probabilities so they do not coexist with score buffers.
+        let mut values =
+            DmTensor::<bf16, Chip, Cluster<KvHeads>, Runs<KvHeads>, m![Cache % 16, Head]>::new();
         rows.tile::<m![KeyValue], 1, m![Span1024, Cache % Block, KeyValue = 1 # 2, Head]>(1)
             .to_dm_view(&mut context.tdma, values.view_mut());
         let mut transposed = DmTensor::<
@@ -607,13 +614,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
                 .collect::<m![Head % 8, Head % 16 / 8, Span1024, Cache / 16], m![Cache % 16]>()
                 .to_trf()
         };
-        // The values transpose under the first window's key fill; the first value fill follows the
-        // softmax, whose key fills hold the register file until then.
-        let probabilities = Op::forward(
-            &Probabilities::<Wide>(PhantomData),
-            &mut *context,
-            (attention, &keys, query, &*running),
-        );
         let mut value = fill_dims(
             context,
             transposed

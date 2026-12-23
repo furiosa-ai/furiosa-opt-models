@@ -3,6 +3,7 @@
 use super::residual::Residual;
 use super::residual::Sum;
 use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use crate::{Fork, Module, Then};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
@@ -104,3 +105,43 @@ pub type Moe<Routed, Shared, Add> = Sum<Fork<(Routed, Shared)>, Add>;
 
 /// Computes `x + feedforward(norm(x))`.
 pub type Layer<Norm, FeedForward, Add> = Residual<Norm, FeedForward, Add>;
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Gate, Up, Act, Down))]
+pub struct GatedMlp<Gate, Up, Act, Down> {
+    #[load(rename = "gate_proj")]
+    pub gate: Gate,
+    #[load(rename = "up_proj")]
+    pub up: Up,
+    #[load(rename = "")]
+    pub act: Act,
+    #[load(rename = "down_proj")]
+    pub down: Down,
+}
+
+impl<X, Gate, Up, Act, Down> !crate::Op<&X> for GatedMlp<Gate, Up, Act, Down> {}
+
+impl<'s, X, G, U, H, O, GateState, UpState, ActState, DownState, Gate, Up, Act, Down, Env: Copy>
+    Module<&X, Env, &'s mut (GateState, UpState, ActState, DownState)>
+    for GatedMlp<Gate, Up, Act, Down>
+where
+    Gate: for<'x> Module<&'x X, Env, &'s mut GateState, Output = G>,
+    Up: for<'x> Module<&'x X, Env, &'s mut UpState, Output = U>,
+    Act: for<'g, 'u> Module<(&'g G, &'u U), Env, &'s mut ActState, Output = H>,
+    Down: for<'h> Module<&'h H, Env, &'s mut DownState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (gate_s, up_s, act_s, down_s): &'s mut (GateState, UpState, ActState, DownState),
+        input: &X,
+    ) -> O {
+        let gate = self.gate.forward(&mut *device, env, gate_s, input);
+        let up = self.up.forward(&mut *device, env, up_s, input);
+        let hidden = self.act.forward(&mut *device, env, act_s, (&gate, &up));
+        self.down.forward(device, env, down_s, &hidden)
+    }
+}

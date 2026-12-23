@@ -333,7 +333,7 @@ mod tests {
         let live = Live::<(), Span>::read(rows);
         let tile = live.with(input.fill(&mut *device, live));
         let normalized = Op::forward(norm, &mut *device, &tile);
-        let sum = Op::forward(&Add, &mut *device, (&normalized, &tile));
+        let sum = Op::forward(&Add::new(), &mut *device, (&normalized, &tile));
         output.spill(&mut *device, sum.value(), live);
     }
 

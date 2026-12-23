@@ -214,7 +214,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         round: usize,
     ) -> DmTensor<f32, ChipMap<N>, Cluster, Slice, E> {
         let (low, high) = Self::exchange(device, input, round);
-        Add.forward(device, (low.view(), high.view()))
+        Add::new().forward(device, (low.view(), high.view()))
     }
 
     /// The pairwise sums of round `round`.

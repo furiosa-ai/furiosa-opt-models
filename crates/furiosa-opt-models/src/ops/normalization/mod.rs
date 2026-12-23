@@ -5,8 +5,11 @@ pub use adaptive::{AdaptiveRms, FinalNorm, Shift};
 pub use gain::{Centered, Epsilon};
 pub use group_norm::GroupNorm;
 pub use layer_norm::LayerNorm;
+pub use moments::{InvNorm, SquareSum};
 pub use normalize::Normalize;
-pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
+pub use rms_norm::{
+    EPSILON, InDm, IntraGain, Learned, Rms, RmsNorm, Scaled, SliceReduce, UnitRmsNorm,
+};
 pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
 
@@ -18,9 +21,10 @@ pub(crate) mod adaptive;
 mod gain;
 mod group_norm;
 mod layer_norm;
+pub mod moments;
 mod normalize;
 pub mod panels;
-mod rms_norm;
+pub mod rms_norm;
 mod rows;
 pub(crate) mod span;
 

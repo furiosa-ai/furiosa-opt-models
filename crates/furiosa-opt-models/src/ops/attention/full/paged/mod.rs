@@ -12,7 +12,6 @@
 
 use crate::Module;
 use crate::ops::attention;
-use crate::ops::attention::gqa::Attended;
 use crate::tensor::{live::Live, parallel::Chip};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HbmBuffer;
@@ -22,15 +21,19 @@ use std::marker::PhantomData;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::FIELDS;
 use crate::tensor::cache::{Blocks, Layer};
+use gqa::items::GroupTile;
 use gqa::items::SINKS;
 use gqa::items::Shape;
-use gqa::items::{GroupTile, Tiled};
-pub use gqa::items::{Items, Plan, Tiling, Waves};
+pub use gqa::items::{Items, Plan, Tiling, Waves, WidePartials, WideScales};
+pub use state::KvState;
+pub use step::PagedAttend;
 
 pub(crate) use {Physical as OPhysical, Slot as OSlot};
 
 mod append;
 pub mod chunks;
+pub mod state;
+pub mod step;
 mod gqa {
     use super::*;
     use crate::ops::index::gather::{Gather, Prefix, Read};
@@ -283,8 +286,8 @@ where
     }
 }
 
-/// Every live row's query attends its visible keys, as the 5-tuple form does with no boundary,
-/// into attended rows it returns.
+/// Every live row's query attends its visible keys with no boundary callback, returning attended
+/// rows; single-chip-scoped on `Chip` because `Work` and `Context` hold single-chip metadata.
 impl<
     'a,
     Reach: AxisName,
@@ -296,39 +299,67 @@ impl<
     Waves: AxisName,
     W: AxisName,
     L: AxisName,
-    Env: Copy,
 >
-    Module<
-        (
-            &Rows<Reach, Heads, Groups, Head>,
-            Retained<'a, Reach, Heads, Head>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-        ),
-        Env,
-        &mut (),
-    > for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    crate::Op<(
+        &Rows<Reach, Heads, Groups, Head>,
+        &Retained<'a, Reach, Heads, Head>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
 {
     type Output = Rows<Reach, Heads, Groups, Head>;
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
+        (query, history, work): (
+            &Rows<Reach, Heads, Groups, Head>,
+            &Retained<'a, Reach, Heads, Head>,
+            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+        ),
+    ) -> Self::Output {
+        let mut attended = Rows::new();
+        Module::forward(
+            self,
+            context,
+            (),
+            &mut (),
+            (query, history, work, (&(), &mut ()), &mut attended),
+        );
+        attended
+    }
+}
+
+/// Owned `Retained` variant of the zero-callback paged attention `Op`.
+impl<
+    'a,
+    Reach: AxisName,
+    Sequences: AxisName,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Scale: Copy + Into<f32>,
+    Waves: AxisName,
+    W: AxisName,
+    L: AxisName,
+>
+    crate::Op<(
+        &Rows<Reach, Heads, Groups, Head>,
+        Retained<'a, Reach, Heads, Head>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+{
+    type Output = Rows<Reach, Heads, Groups, Head>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
         (query, history, work): (
             &Rows<Reach, Heads, Groups, Head>,
             Retained<'a, Reach, Heads, Head>,
             &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
         ),
     ) -> Self::Output {
-        let mut attended = Rows::new();
-        self.forward(
-            context,
-            env,
-            &mut (),
-            (query, &history, work, (&(), &mut ()), &mut attended),
-        );
-        attended
+        crate::Op::forward(self, context, (query, &history, work))
     }
 }
 
@@ -352,73 +383,6 @@ type TileMajor<R, Heads, Groups, Head> = HbmTensor<
 impl<R: AxisName> AxisName for Sinked<R> {
     const NAME: Ident = Ident::new("Rows");
     const SIZE: usize = R::SIZE + SINKS;
-}
-
-/// The heads of each live row of `R`, as the catalog's projection leaves them, attend as items over
-/// the pool the layer's cache stage wrote them to.
-impl<
-    R: AxisName,
-    Sequences: AxisName,
-    Heads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Scale: Copy + Into<f32>,
-    Waves: AxisName,
-    W: AxisName,
-    Env: Copy,
->
-    Module<
-        (
-            &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-            Layer<&Blocks<Heads, Head>>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-        ),
-        Env,
-        &mut (),
-    > for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
-{
-    type Output = Live<Attended<R, Heads, Groups, Head>, R>;
-
-    fn forward(
-        &self,
-        context: &mut Device,
-        env: Env,
-        _: &mut (),
-        (query, pool, work): (
-            &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-            Layer<&Blocks<Heads, Head>>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-        ),
-    ) -> Self::Output {
-        let attention = attention::Attention {
-            heads: self.heads,
-            scale: self.scale.into(),
-        };
-        let mut rows = TileMajor::<R, Heads, Groups, Head>::new();
-        query
-            .value()
-            .view()
-            .to_hbm_view(&mut context.tdma, rows.view_mut());
-        // SAFETY: each row's group tiles in turn are item rows; the rows past `R` are the sinks,
-        // which the items only write.
-        let rows: Rows<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head> =
-            unsafe { rows.reshape() };
-        let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
-        attention.forward(
-            &mut *context,
-            env,
-            &mut (),
-            (
-                &rows,
-                (&work.work.items, work.shape, (&Gather, pool)),
-                &mut attended,
-                (&(), &mut ()),
-            ),
-        );
-        // SAFETY: the same rows, the sinks after them as padding.
-        let attended: TileMajor<R, Heads, Groups, Head> = unsafe { attended.reshape() };
-        query.with(attended.to_dm(&mut context.tdma))
-    }
 }
 
 #[cfg(test)]

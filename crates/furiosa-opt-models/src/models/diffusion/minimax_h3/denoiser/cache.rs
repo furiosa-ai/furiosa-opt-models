@@ -147,7 +147,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     ) -> Self::Output {
         let call = inputs.blocks.read();
         let operands = call.prefix().with(source);
-        crate::Op::forward(&AddRows, device, &operands).into_value()
+        crate::Op::forward(&AddRows::new(), device, &operands).into_value()
     }
 }
 

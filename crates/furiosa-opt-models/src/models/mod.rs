@@ -33,6 +33,7 @@ pub mod decoder;
 pub mod diffusion;
 pub mod encoder;
 pub mod encoder_decoder;
+pub mod qwen3;
 pub mod vision_language;
 
 /// One FP32 value: a norm's epsilon, an attention scale or a learned gate.

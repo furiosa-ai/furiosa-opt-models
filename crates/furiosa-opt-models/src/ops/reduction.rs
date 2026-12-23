@@ -12,6 +12,9 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 
+pub(crate) use super::reduction_ops::prefix_scan_i32;
+pub use super::reduction_ops::{Max, PrefixSum, Sum};
+
 /// Max-reduce nonnegative weights into zero-initialized output bins.
 /// An index of -1 excludes that row; other indices must be in 0..Bins::SIZE.
 #[derive(DeviceSend)]

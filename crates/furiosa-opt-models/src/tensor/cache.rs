@@ -77,6 +77,20 @@ impl<Heads: AxisName, Dimension: AxisName, D: Scalar, Chips: M>
     }
 }
 
+/// Multi-layer KV cache blocks paired with the launch's token write slots.
+#[derive(DeviceSend)]
+pub struct Cache<
+    Heads: AxisName,
+    Dimension: AxisName,
+    Reach: AxisName,
+    const L: usize,
+    D: Scalar = bf16,
+    Chips: M = Chip,
+> {
+    pub blocks: [Blocks<Heads, Dimension, D, Chips>; L],
+    pub slots: HbmTensor<i32, Chips, m![Reach]>,
+}
+
 #[cfg(test)]
 impl<Heads: AxisName, Dimension: AxisName> Blocks<Heads, Dimension> {
     pub(crate) async fn write(

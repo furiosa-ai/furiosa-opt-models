@@ -1,0 +1,376 @@
+//! Explicit quantization leaves (`Magnitude`, `Scale<F>`, `Encode<F>`) with format-pinned laws.
+
+use core::marker::PhantomData;
+
+use furiosa_opt_std::prelude::*;
+
+use crate::Op;
+use crate::ops::method::{Direct, Main, Sub};
+use crate::ops::pointwise::{Flat, cast::Finite};
+use crate::ops::scaled::{Fp8Block, Fp8Channel, NvFp4, ScaleFormat};
+use crate::ops::transfer::{AxisFactor, ConstMapping};
+
+/// Bitmask clearing the IEEE-754 FP32 sign bit.
+const MAGNITUDE: f32 = f32::from_bits(0x7fff_ffff);
+
+/// Explicit arithmetic rule computing FP32 scales from FP32 magnitude `amax`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScaleRule {
+    MulReciprocal(f32),
+    DivMax(f32),
+}
+
+/// Explicit format-specific scale law tying normalization rule and floor to [`ScaleFormat`].
+pub trait QuantLaw: ScaleFormat {
+    const FLOOR: f32;
+    const RULE: ScaleRule;
+}
+
+impl QuantLaw for Fp8Block {
+    const FLOOR: f32 = 1e-10 * (1.0 / <f8e4m3 as Finite>::LARGEST);
+    const RULE: ScaleRule = ScaleRule::MulReciprocal(1.0 / <f8e4m3 as Finite>::LARGEST);
+}
+
+impl QuantLaw for Fp8Channel {
+    const FLOOR: f32 = 1.0 / (<f8e4m3 as Finite>::LARGEST * 512.0);
+    const RULE: ScaleRule = ScaleRule::DivMax(<f8e4m3 as Finite>::LARGEST);
+}
+
+impl QuantLaw for NvFp4 {
+    const FLOOR: f32 = 1e-10 * (1.0 / <f4e2m1 as Finite>::LARGEST);
+    const RULE: ScaleRule = ScaleRule::MulReciprocal(1.0 / <f4e2m1 as Finite>::LARGEST);
+}
+
+/// Divides BF16 inputs by a caller-supplied VRF scale and casts to `F::Code` without recomputing
+/// scales or performing implicit transfers.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct Encode<F: ScaleFormat, Dst, Exec = Direct<Main>>(PhantomData<fn() -> (F, Dst, Exec)>);
+impl<F: ScaleFormat, Dst, Exec> Encode<F, Dst, Exec> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Maximum absolute value `max_a |x[*, a]|` in FP32 over axis `A`.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct Magnitude<A, Dst, Exec = Direct<Main>>(PhantomData<fn() -> (A, Dst, Exec)>);
+impl<A, Dst, Exec> Magnitude<A, Dst, Exec> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Applies format `F`'s explicit scale law `max(amax * RECIPROCAL, FLOOR)` in FP32.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct Scale<F: ScaleFormat, Dst, Exec = Direct<Main>>(PhantomData<fn() -> (F, Dst, Exec)>);
+impl<F: ScaleFormat, Dst, Exec> Scale<F, Dst, Exec> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+type Dm<D, X, C, S, E> = DmTensor<D, X, C, S, E>;
+
+struct FetchWidth<E>(PhantomData<fn() -> E>);
+impl<E> Clone for FetchWidth<E> {
+    fn clone(&self) -> Self {
+        Self(PhantomData)
+    }
+}
+impl<E> core::fmt::Debug for FetchWidth<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FetchWidth")
+    }
+}
+impl<E: M + 'static> AxisName for FetchWidth<E> {
+    const NAME: Ident = Ident::new("FetchWidth");
+    const SIZE: usize = if E::SIZE.is_multiple_of(16) { 16 } else { 8 };
+}
+
+fn encode_nd<X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    input: DmTensorView<'_, bf16, X, C, S, Pair<Lead, Inner>>,
+    scale: &VrfTensor<f32, X, C, S, V>,
+) -> Dm<f8e4m3, X, C, S, Pair<Lead, Inner>> {
+    const { assert!(Inner::SIZE >= 8 && Inner::SIZE.is_multiple_of(8)) };
+    main.begin(input)
+        .fetch::<
+            m![{ Lead }, { Inner } / ({ Symbol<FetchWidth<Inner>> })],
+            m![{ Inner } % ({ Symbol<FetchWidth<Inner>> })],
+        >()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Lead }, { Inner } / 4], m![{ Inner } % 4]>()
+        .vector_fp_div(scale)
+        .vector_widen_concat::<m![{ Lead }, { Inner } / 8], m![{ Inner } % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![{ Inner } % 8 # 32]>()
+        .commit_trim::<m![{ Inner } % 8]>()
+        .commit()
+}
+
+fn magnitude_nd<A: AxisName, X: M, C: M, S: M, Lead: M, K: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    input: DmTensorView<'_, bf16, X, C, S, Pair<Lead, K>>,
+) -> Dm<f32, X, C, S, m![{ Lead }, 1 # 8]> {
+    const { assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8)) };
+    main.begin(input)
+        .fetch::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
+        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit()
+}
+
+fn magnitude_compact<A: AxisName, X: M, C: M, S: M, Lead: M, K: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    input: DmTensorView<'_, bf16, X, C, S, Pair<Lead, K>>,
+) -> Dm<f32, X, C, S, Lead> {
+    const {
+        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(8));
+        assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
+    }
+    main.begin(input)
+        .fetch::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
+        .vector_intra_slice_reduce::<A, Lead, m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
+        .commit_trim::<m![{ Lead } % 2]>()
+        .commit()
+}
+
+impl<'a, A: AxisName, X: M, C: M, S: M> Op<&'a Dm<bf16, X, C, S, Symbol<A>>>
+    for Magnitude<A, Dm<f32, X, C, S, m![1 # 8]>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, S, m![1 # 8]>;
+    fn forward(&self, d: &mut Device, x: &'a Dm<bf16, X, C, S, Symbol<A>>) -> Self::Output {
+        // SAFETY: unit leading axis preserves slice ownership and element order.
+        let view = unsafe { x.view().reshape::<X, C, S, m![1, A]>() };
+        // SAFETY: inverse of the unit leading axis above.
+        unsafe { magnitude_nd::<A, X, C, S, m![1], Symbol<A>>(&mut d.main, view).reshape() }
+    }
+}
+
+impl<'a, A: AxisName, X: M, C: M, S: M, Lead: M> Op<&'a Dm<bf16, X, C, S, Pair<Lead, Symbol<A>>>>
+    for Magnitude<A, Dm<f32, X, C, S, m![{ Lead }, 1 # 8]>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, S, m![{ Lead }, 1 # 8]>;
+    fn forward(
+        &self,
+        d: &mut Device,
+        x: &'a Dm<bf16, X, C, S, Pair<Lead, Symbol<A>>>,
+    ) -> Self::Output {
+        magnitude_nd::<A, _, _, _, _, _>(&mut d.main, x.view())
+    }
+}
+
+impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
+    Op<&'a Dm<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>>
+    for Magnitude<A, Dm<f32, X, C, S, m![{ Lead }, 1 # 8]>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, S, m![{ Lead }, 1 # 8]>;
+    fn forward(
+        &self,
+        d: &mut Device,
+        x: &'a Dm<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>,
+    ) -> Self::Output {
+        magnitude_nd::<A, _, _, _, _, _>(&mut d.main, x.view())
+    }
+}
+
+impl<'a, A: AxisName, X: M, C: M, S: M, Lead: M> Op<&'a Dm<bf16, X, C, S, Pair<Lead, Symbol<A>>>>
+    for Magnitude<A, Dm<f32, X, C, S, Lead>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, S, Lead>;
+    fn forward(
+        &self,
+        d: &mut Device,
+        x: &'a Dm<bf16, X, C, S, Pair<Lead, Symbol<A>>>,
+    ) -> Self::Output {
+        magnitude_compact::<A, _, _, _, _, _>(&mut d.main, x.view())
+    }
+}
+
+impl<'a, A: AxisName, P: Count, X: M, C: M, S: M, Lead: M>
+    Op<&'a Dm<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>>
+    for Magnitude<A, Dm<f32, X, C, S, Lead>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, S, Lead>;
+    fn forward(
+        &self,
+        d: &mut Device,
+        x: &'a Dm<bf16, X, C, S, Pair<Lead, Modulo<Symbol<A>, P>>>,
+    ) -> Self::Output {
+        magnitude_compact::<A, _, _, _, _, _>(&mut d.main, x.view())
+    }
+}
+
+impl<'a, F: QuantLaw, X: M, C: M, S: M, E: M + 'static> Op<&'a Dm<f32, X, C, S, E>>
+    for Scale<F, Dm<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, S, E>;
+    fn forward(&self, d: &mut Device, amax: &'a Dm<f32, X, C, S, E>) -> Self::Output {
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        type FlatE<E> = m![{ Symbol<Flat<E>> }];
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let flat = unsafe { amax.view().reshape::<X, C, S, FlatE<E>>() };
+        let narrow = d
+            .main
+            .begin(flat)
+            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>();
+        let scaled: Dm<f32, X, C, S, FlatE<E>> = match const { F::RULE } {
+            ScaleRule::MulReciprocal(recip) => narrow
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), recip)
+                .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+                .vector_clip(ClipBinaryOpF32::Max, F::FLOOR)
+                .vector_final()
+                .commit_trim::<m![{ FlatE<E> } % 8]>()
+                .commit(),
+            ScaleRule::DivMax(max_val) => narrow
+                .vector_fp_div(max_val)
+                .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+                .vector_clip(ClipBinaryOpF32::Max, F::FLOOR)
+                .vector_final()
+                .commit_trim::<m![{ FlatE<E> } % 8]>()
+                .commit(),
+        };
+        // SAFETY: inverse of the local flattening above.
+        unsafe { scaled.reshape() }
+    }
+}
+
+impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, A: AxisName, V: M>
+    Op<(
+        &'a Dm<bf16, X, C, S, Symbol<A>>,
+        &'b VrfTensor<f32, X, C, S, V>,
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Symbol<A>>, Direct<Main>>
+{
+    type Output = Dm<f8e4m3, X, C, S, Symbol<A>>;
+    fn forward(
+        &self,
+        d: &mut Device,
+        (x, scale): (
+            &'a Dm<bf16, X, C, S, Symbol<A>>,
+            &'b VrfTensor<f32, X, C, S, V>,
+        ),
+    ) -> Self::Output {
+        // SAFETY: unit leading axis preserves slice ownership and element order.
+        let view = unsafe { x.view().reshape::<X, C, S, m![1, A]>() };
+        // SAFETY: inverse of the unit leading axis above.
+        unsafe { encode_nd::<X, C, S, m![1], Symbol<A>, V>(&mut d.main, view, scale).reshape() }
+    }
+}
+
+impl<'a, 'b, F: QuantLaw<Code = f8e4m3>, X: M, C: M, S: M, Lead: M, Inner: M + 'static, V: M>
+    Op<(
+        &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
+        &'b VrfTensor<f32, X, C, S, V>,
+    )> for Encode<F, Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>, Direct<Main>>
+{
+    type Output = Dm<f8e4m3, X, C, S, Pair<Lead, Inner>>;
+    fn forward(
+        &self,
+        d: &mut Device,
+        (x, scale): (
+            &'a Dm<bf16, X, C, S, Pair<Lead, Inner>>,
+            &'b VrfTensor<f32, X, C, S, V>,
+        ),
+    ) -> Self::Output {
+        encode_nd(&mut d.main, x.view(), scale)
+    }
+}
+
+fn scale_from_bf16<
+    const T: Tu,
+    F: QuantLaw,
+    X: M,
+    C: M,
+    SrcS: ConstMapping,
+    DstS: ConstMapping,
+    Lead: M,
+    K: AxisFactor,
+>(
+    tu: &mut TuContext<T>,
+    input: DmTensorView<'_, bf16, X, C, SrcS, Pair<Lead, K>>,
+) -> Dm<f32, X, C, DstS, Lead> {
+    const {
+        assert!(K::SIZE > 0 && K::SIZE.is_multiple_of(16));
+        assert!(Lead::SIZE > 0 && Lead::SIZE.is_multiple_of(8));
+    }
+    let recip = const {
+        match F::RULE {
+            ScaleRule::MulReciprocal(r) => r,
+            ScaleRule::DivMax(m) => 1.0 / m,
+        }
+    };
+    let reduced = tu
+        .begin(input)
+        .fetch::<m![{ Lead }, { K } / 16], m![{ K } % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Lead }, { K } / 8], m![{ K } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, MAGNITUDE)
+        .vector_narrow_split::<m![{ Lead }, { K } / 4], m![{ K } % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), recip)
+        .vector_intra_slice_reduce::<<K as AxisFactor>::Axis, Lead, m![1 # 4]>(
+            IntraSliceReduceOpF32::Max,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, F::FLOOR);
+    if const { SrcS::MAP.eq(DstS::MAP) } {
+        let out: Dm<f32, X, C, SrcS, Lead> = reduced
+            .vector_final()
+            .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
+            .commit_trim::<m![{ Lead } % 2]>()
+            .commit();
+        unsafe { out.reshape() }
+    } else {
+        reduced
+            .vector_inter_slice_reduce::<DstS, Lead>(InterSliceReduceOpF32::Max)
+            .vector_final()
+            .transpose::<m![{ Lead } / 2], m![{ Lead } % 2 # 8]>()
+            .commit_trim::<m![{ Lead } % 2]>()
+            .commit()
+    }
+}
+
+impl<'a, F: QuantLaw, X: M, C: M, SrcS: ConstMapping, DstS: ConstMapping, Lead: M, K: AxisFactor>
+    Op<&'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>>
+    for Scale<F, Dm<f32, X, C, DstS, Lead>, Direct<Main>>
+{
+    type Output = Dm<f32, X, C, DstS, Lead>;
+    fn forward(&self, d: &mut Device, x: &'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>) -> Self::Output {
+        scale_from_bf16::<{ Tu::Main }, F, _, _, _, _, _, _>(&mut d.main, x.view())
+    }
+}
+
+impl<'a, F: QuantLaw, X: M, C: M, SrcS: ConstMapping, DstS: ConstMapping, Lead: M, K: AxisFactor>
+    Op<&'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>>
+    for Scale<F, Dm<f32, X, C, DstS, Lead>, Direct<Sub>>
+{
+    type Output = Dm<f32, X, C, DstS, Lead>;
+    fn forward(&self, d: &mut Device, x: &'a Dm<bf16, X, C, SrcS, Pair<Lead, K>>) -> Self::Output {
+        scale_from_bf16::<{ Tu::Sub }, F, _, _, _, _, _, _>(&mut d.sub, x.view())
+    }
+}

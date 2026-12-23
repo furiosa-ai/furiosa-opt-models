@@ -19,6 +19,7 @@ use furiosa_opt_std::runtime::HbmBuffer;
 
 pub use plan::{Plan, Tiling};
 use std::io;
+pub use wide::{Partials as WidePartials, Scales as WideScales};
 
 mod attend;
 mod packed;
@@ -90,6 +91,20 @@ pub(crate) struct Shape {
     wide: wide::Shape,
 }
 
+impl Shape {
+    pub(crate) fn packed_waves(self) -> usize {
+        self.packed.waves
+    }
+
+    pub(crate) fn wide_waves(self) -> usize {
+        self.wide.waves
+    }
+
+    pub(crate) fn wide_merges(self) -> usize {
+        self.wide.merges
+    }
+}
+
 impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
     Items<KvHeads, G, Head, Waves>
 {
@@ -141,6 +156,72 @@ type Local<KvHeads> = Symbol<LocalHeads<KvHeads>>;
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// The cluster of each KV head, the first one only for a single head.
     type ItemCluster = m![KvHeads / ({ Local<KvHeads> }) # 2];
+
+    pub(crate) fn attend_packed_step<Waves: AxisName, Rows: AxisName>(
+        &self,
+        context: &mut Device,
+        query: &HeadRows<Rows, KvHeads, Groups, Head>,
+        items: &Items<KvHeads, Groups, Head, Waves>,
+        shape: Shape,
+        pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        wave: usize,
+        attended: &mut HeadRows<Rows, KvHeads, Groups, Head>,
+    ) {
+        self.attend_packed_wave(
+            context,
+            query,
+            &items.packed,
+            shape.packed,
+            pool,
+            wave,
+            attended,
+        );
+    }
+
+    pub(crate) fn attend_wide_step<Waves: AxisName, Rows: AxisName>(
+        &self,
+        context: &mut Device,
+        query: &HeadRows<Rows, KvHeads, Groups, Head>,
+        items: &Items<KvHeads, Groups, Head, Waves>,
+        shape: Shape,
+        pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        wave: usize,
+        attended: &mut HeadRows<Rows, KvHeads, Groups, Head>,
+        kept: &mut (
+            WidePartials<KvHeads, Groups, Head>,
+            WideScales<KvHeads, Groups>,
+        ),
+    ) {
+        self.attend_wide_wave(
+            context,
+            query,
+            &items.wide,
+            shape.wide,
+            pool,
+            wave,
+            attended,
+            kept,
+        );
+    }
+
+    pub(crate) fn merge_wide_step<Waves: AxisName, Rows: AxisName>(
+        &self,
+        context: &mut Device,
+        items: &Items<KvHeads, Groups, Head, Waves>,
+        kept: (
+            &WidePartials<KvHeads, Groups, Head>,
+            &WideScales<KvHeads, Groups>,
+        ),
+        tile: usize,
+        attended: &mut HeadRows<Rows, KvHeads, Groups, Head>,
+    ) {
+        self.forward(
+            context,
+            (),
+            &mut (),
+            (&items.wide, kept, tile, attended.view_mut()),
+        );
+    }
 }
 
 /// Attends each decode row of `items` over its history in `pool` into `attended`, a group tile `Q`

@@ -1,5 +1,5 @@
 use super::Attention;
-use super::append::{self, Keys512, Keys1024, Keys2048, SingleTile, TileGroup, TilePair};
+use super::append::{self, Keys512, Keys1024, SingleTile, TileGroup, TilePair};
 use crate::Module;
 use crate::ops::index::gather::Gather;
 use crate::tensor::cache::Block;
@@ -33,24 +33,21 @@ impl<W: AxisName> Chunks<W> {
     const TABLE: usize = Self::SIZE * Cache::SIZE / Block::SIZE;
     const KEYS: usize = Self::SIZE * Cache::SIZE;
     /// A chunk's shape word: each query domain's record count (pairs, four-tile groups, single
-    /// tiles), then each history run's block count (double, wide, early, rest, half, narrow,
-    /// partial).
-    const SHAPE: [usize; 10] = [
+    /// tiles), then each history run's block count (wide, early, rest, half, narrow, partial).
+    const SHAPE: [usize; 9] = [
         DOMAINS[0],
         DOMAINS[1],
         DOMAINS[2],
-        Self::KEYS / Keys2048::SIZE + 1,
-        2,
+        Self::KEYS / Keys1024::SIZE + 1,
         2,
         Self::KEYS / Keys1024::SIZE + 1,
         2,
         4,
         2,
     ];
-    /// A chunk's begins words: the first block of each run that does not start at block 0 (wide,
-    /// rest, half, narrow, partial).
-    const BEGINS: [usize; 5] = [
-        Self::KEYS / Keys1024::SIZE + 1,
+    /// A chunk's begins words: the first block of each run that does not start at block 0 (rest,
+    /// half, narrow, partial).
+    const BEGINS: [usize; 4] = [
         2,
         Self::KEYS / Keys512::SIZE + 1,
         Self::SIZE + 1,
@@ -301,26 +298,21 @@ impl<W: AxisName> Plan<W> {
                 for (slot, record) in slots.zip(records) {
                     row[1 + begins + slot] = record;
                 }
-                // A width's blocks lie between the next wider width's whole blocks and `h`; a
-                // pair's are 1024 keys wide, as its owners hold no 2048-key block.
+                // A width's blocks lie between the next wider width's whole blocks and `h`.
                 let below = |keys: usize, wider: usize| {
                     let begin = h / wider * wider / keys;
                     (begin, h / keys - begin)
                 };
                 let first = (h / Keys1024::SIZE).min(1);
                 let panels = h / Cache::SIZE;
-                let (wide, rest) = (
-                    below(Keys1024::SIZE, Keys2048::SIZE),
-                    (first, h / Keys1024::SIZE - first),
-                );
+                let rest = (first, h / Keys1024::SIZE - first);
                 let (half, narrow) = (
                     below(Keys512::SIZE, Keys1024::SIZE),
                     below(Cache::SIZE, Keys512::SIZE),
                 );
                 let partial = (panels, h.div_ceil(Cache::SIZE) - panels);
                 let runs = [
-                    h / Keys2048::SIZE,
-                    wide.1,
+                    h / Keys1024::SIZE,
                     first,
                     rest.1,
                     half.1,
@@ -329,7 +321,7 @@ impl<W: AxisName> Plan<W> {
                 ];
                 let counts = domains.iter().map(Vec::len).chain(runs).collect::<Vec<_>>();
                 row[0] = pack(&Chunks::<W>::SHAPE, &counts)[0];
-                let starts = [wide.0, rest.0, half.0, narrow.0, partial.0];
+                let starts = [rest.0, half.0, narrow.0, partial.0];
                 row[1..1 + begins].copy_from_slice(&pack(&Chunks::<W>::BEGINS, &starts));
             }
             Ok(table)
@@ -480,53 +472,45 @@ impl<W: AxisName> Runs<W> {
         const { Field::new(&Chunks::<W>::SHAPE, D::COUNT) }.unpack(self.shape)
     }
 
-    /// A four-tile group's or single tile's 2048-key blocks.
-    pub(crate) fn double(&self) -> Run {
-        Run::first(const { Field::new(&Chunks::<W>::SHAPE, 3) }.unpack(self.shape))
-    }
-
-    /// A four-tile group's or single tile's 1024-key block after its 2048-key blocks.
+    /// A four-tile group's or single tile's 1024-key blocks.
     pub(crate) fn wide(&self) -> Run {
-        self.after(
-            const { Field::new(&Chunks::<W>::SHAPE, 4) }.unpack(self.shape),
-            const { Field::new(&Chunks::<W>::BEGINS, 0) },
-        )
+        Run::first(const { Field::new(&Chunks::<W>::SHAPE, 3) }.unpack(self.shape))
     }
 
     /// A pair's first 1024-key block, which its early gather writes.
     pub(crate) fn early(&self) -> Run {
-        Run::first(const { Field::new(&Chunks::<W>::SHAPE, 5) }.unpack(self.shape))
+        Run::first(const { Field::new(&Chunks::<W>::SHAPE, 4) }.unpack(self.shape))
     }
 
     /// A pair's 1024-key blocks after its first.
     pub(crate) fn rest(&self) -> Run {
         self.after(
-            const { Field::new(&Chunks::<W>::SHAPE, 6) }.unpack(self.shape),
-            const { Field::new(&Chunks::<W>::BEGINS, 1) },
+            const { Field::new(&Chunks::<W>::SHAPE, 5) }.unpack(self.shape),
+            const { Field::new(&Chunks::<W>::BEGINS, 0) },
         )
     }
 
     /// The 512-key block below the last 1024-key block.
     pub(crate) fn half(&self) -> Run {
         self.after(
-            const { Field::new(&Chunks::<W>::SHAPE, 7) }.unpack(self.shape),
-            const { Field::new(&Chunks::<W>::BEGINS, 2) },
+            const { Field::new(&Chunks::<W>::SHAPE, 6) }.unpack(self.shape),
+            const { Field::new(&Chunks::<W>::BEGINS, 1) },
         )
     }
 
     /// The whole 128-key panels below the last 512-key block.
     pub(crate) fn narrow(&self) -> Run {
         self.after(
-            const { Field::new(&Chunks::<W>::SHAPE, 8) }.unpack(self.shape),
-            const { Field::new(&Chunks::<W>::BEGINS, 3) },
+            const { Field::new(&Chunks::<W>::SHAPE, 7) }.unpack(self.shape),
+            const { Field::new(&Chunks::<W>::BEGINS, 2) },
         )
     }
 
     /// The partial last 128-key panel, when the history ends inside one.
     pub(crate) fn partial(&self) -> Run {
         self.after(
-            const { Field::new(&Chunks::<W>::SHAPE, 9) }.unpack(self.shape),
-            const { Field::new(&Chunks::<W>::BEGINS, 4) },
+            const { Field::new(&Chunks::<W>::SHAPE, 8) }.unpack(self.shape),
+            const { Field::new(&Chunks::<W>::BEGINS, 3) },
         )
     }
 
@@ -668,62 +652,111 @@ where
         ),
     ) {
         for sequence in 0..live {
-            // SAFETY: each alias reads one immutable metadata element; the host bounds all counts.
-            let (h, start): (Value, Value) = unsafe {
-                (
-                    invocation
-                        .h
-                        .view()
-                        .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences]>(sequence)
-                        .alias(),
-                    invocation
-                        .start
-                        .view()
-                        .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences]>(sequence)
-                        .alias(),
-                )
-            };
-            // SAFETY: each immutable sequence window contains one complete table allocation.
-            let (table, lanes): (append::Table<W>, HbmTensor<i32, Chip, m![Cache]>) = unsafe {
-                (invocation.tables.view().tile::<m![Sequences], 1,
-                    m![Sequences = 1 # Sequences, { Symbol<Chunks<W>> }, Cache / Block]>(sequence)
-                    .alias(),
-                  invocation.lanes.view().tile::<m![Sequences], 1,
-                    m![Sequences = 1 # Sequences, Cache]>(sequence).alias())
-            };
-            // SAFETY: the producer query's head product is contiguous and matches the consumer.
-            let query = unsafe {
-                query
-                    .view()
-                    .reshape::<Chip, m![All, KvHeads, Groups, Head]>()
-                    .alias()
-            };
-            append::Attend.forward(
+            self.attend_sequence(
                 &mut *context,
                 env,
-                &mut (),
-                (
-                    (
-                        append::Input {
-                            attention: self,
-                            query: &query,
-                            key,
-                            value,
-                            start: start.extent::<m![All]>(),
-                            causal: &invocation.causal,
-                            table: &table,
-                            history: &h,
-                            slots: &invocation.slots,
-                            lanes: &lanes,
-                        },
-                        &Epoch::new(&invocation.work, sequence),
-                    ),
-                    pool,
-                    &mut *attended,
-                    ((boundary, &mut *state), keeps),
-                ),
+                (query, key, value),
+                invocation,
+                pool,
+                sequence,
+                &mut *attended,
+                ((boundary, &mut *state), keeps),
             );
         }
+    }
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+    pub(super) fn attend_sequence<
+        All: AxisName,
+        Sequences: AxisName,
+        W: AxisName,
+        H,
+        S,
+        Env: Copy,
+    >(
+        &self,
+        context: &mut Device,
+        env: Env,
+        (query, key, value): (
+            &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
+            &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
+            &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
+        ),
+        invocation: &Invocation<Sequences, W>,
+        pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        sequence: usize,
+        attended: &mut append::Output<KvHeads, Groups, Head, All>,
+        ((boundary, state), keeps): ((&H, &mut S), usize),
+    ) where
+        H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    {
+        // SAFETY: each alias reads one immutable metadata element; the host bounds all counts.
+        let (h, start): (Value, Value) = unsafe {
+            (
+                invocation
+                    .h
+                    .view()
+                    .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences]>(sequence)
+                    .alias(),
+                invocation
+                    .start
+                    .view()
+                    .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences]>(sequence)
+                    .alias(),
+            )
+        };
+        // SAFETY: each immutable sequence window contains one complete table allocation.
+        let (table, lanes): (append::Table<W>, HbmTensor<i32, Chip, m![Cache]>) = unsafe {
+            (
+                invocation
+                    .tables
+                    .view()
+                    .tile::<
+                        m![Sequences],
+                        1,
+                        m![Sequences = 1 # Sequences, { Symbol<Chunks<W>> }, Cache / Block],
+                    >(sequence)
+                    .alias(),
+                invocation
+                    .lanes
+                    .view()
+                    .tile::<m![Sequences], 1, m![Sequences = 1 # Sequences, Cache]>(sequence)
+                    .alias(),
+            )
+        };
+        // SAFETY: the producer query's head product is contiguous and matches the consumer.
+        let query = unsafe {
+            query
+                .view()
+                .reshape::<Chip, m![All, KvHeads, Groups, Head]>()
+                .alias()
+        };
+        append::Attend.forward(
+            context,
+            env,
+            &mut (),
+            (
+                (
+                    append::Input {
+                        attention: self,
+                        query: &query,
+                        key,
+                        value,
+                        start: start.extent::<m![All]>(),
+                        causal: &invocation.causal,
+                        table: &table,
+                        history: &h,
+                        slots: &invocation.slots,
+                        lanes: &lanes,
+                    },
+                    &Epoch::new(&invocation.work, sequence),
+                ),
+                pool,
+                attended,
+                ((boundary, state), keeps),
+            ),
+        );
     }
 }
 
@@ -740,7 +773,7 @@ mod tests {
 
     /// Each chunk's records in the order the domains' bodies attend them, and its history runs, as
     /// the bodies unpack them from `plan`'s work table.
-    fn decode<W: AxisName>(plan: &Plan<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 7])> {
+    fn decode<W: AxisName>(plan: &Plan<W>) -> Vec<(Vec<Decoded>, [[usize; 2]; 6])> {
         let [.., (work, words)] = plan.reads().unwrap();
         let row = Chunks::<W>::ROW;
         assert_eq!(
@@ -798,7 +831,6 @@ mod tests {
                 }
             }
             let runs = [
-                runs.double(),
                 runs.wide(),
                 runs.early(),
                 runs.rest(),
@@ -827,11 +859,11 @@ mod tests {
     /// row `j` of record `record` attends over a history of `h` keys with `runs`.
     fn keys(
         (tiles, words): Decoded,
-        runs: [[usize; 2]; 7],
+        runs: [[usize; 2]; 6],
         (h, j): (usize, usize),
     ) -> Vec<(usize, usize)> {
         let [first, preceding, within, panels, ..] = words;
-        let [double, wide, early, rest, half, narrow, partial] = runs;
+        let [wide, early, rest, half, narrow, partial] = runs;
         let blocks =
             |[begin, count]: [usize; 2], keys: usize| (begin * keys, (begin + count) * keys);
         let tail = (
@@ -840,7 +872,7 @@ mod tests {
         );
         let mut keys = match tiles {
             8 => vec![(0, early[1] * Keys1024::SIZE), blocks(rest, Keys1024::SIZE)],
-            _ => vec![blocks(double, Keys2048::SIZE), blocks(wide, Keys1024::SIZE)],
+            _ => vec![blocks(wide, Keys1024::SIZE)],
         };
         keys.extend([
             blocks(half, Keys512::SIZE),
@@ -870,11 +902,10 @@ mod tests {
         for (chunk, (records, runs)) in decode(plan).into_iter().enumerate() {
             let (q, h) = (plan.q[chunk] as usize, plan.h[chunk] as usize);
             // Each run's blocks of its width in a full history, and the count its body reads.
-            let (doubles, wides) = (keys_of(Keys2048::SIZE), keys_of(Keys1024::SIZE));
+            let wides = keys_of(Keys1024::SIZE);
             let (halves, panels) = (keys_of(Keys512::SIZE), Chunks::<W>::SIZE);
             let bounds = [
-                (doubles, doubles),
-                (wides, 1),
+                (wides, wides),
                 (wides, 1),
                 (wides, wides),
                 (halves, 1),

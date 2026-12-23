@@ -614,7 +614,7 @@ where
         // the first two projections: behind the down's inputs, so the product's store is not.
         let second = down.forward(&mut *device, (), &mut (), Begin(1usize));
         let projected = gate_up.forward(&mut *device, (), adapters.gate_up(), (begun, rows));
-        let product = SwiGlu.forward(&mut *device, (), &mut (), tile.with(projected));
+        let product = SwiGlu::new().forward(&mut *device, (), &mut (), tile.with(projected));
         let product = tile.with(product);
         let staged = down.forward(&mut *device, (), &mut (), Begin((product, ())));
         let landing = down.forward(&mut *device, (), &mut (), tile.with((staged, second)));

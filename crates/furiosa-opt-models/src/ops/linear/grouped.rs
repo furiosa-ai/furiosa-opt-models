@@ -234,7 +234,7 @@ mod tests {
             weights
                 .fc1
                 .forward(&mut *device, (&prefix.with(input), &mut scratch.0));
-            SwiGlu.forward(&mut *device, (&prefix.with(&scratch.0), &mut scratch.1));
+            SwiGlu::new().forward(&mut *device, (&prefix.with(&scratch.0), &mut scratch.1));
             weights
                 .fc2
                 .forward(device, (&prefix.with(&scratch.1), &mut scratch.2));

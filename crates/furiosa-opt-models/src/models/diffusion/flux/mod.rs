@@ -139,7 +139,7 @@ impl<T: AxisName, G: Guidance, Env: Copy> Module<((&Scalar, &G::Input), &Encoded
         let text = self
             .text
             .forward(&mut *device, env, &mut Default::default(), &text.pooled);
-        Add.forward(device, env, &mut (), (&time, &text))
+        Add::new().forward(device, env, &mut (), (&time, &text))
     }
 }
 
@@ -190,7 +190,7 @@ impl Guidance for TimeEmbedding {
 
     fn add(&self, device: &mut Device, (time, input): (Vector, &Scalar)) -> Vector {
         let guidance = self.forward(&mut *device, (), &mut Default::default(), input);
-        Add.forward(device, (), &mut (), (&time, &guidance))
+        Add::new().forward(device, (), &mut (), (&time, &guidance))
     }
 
     fn map<O: for<'x, 's> crate::Module<&'x Scalar, (), &'s mut (), Output = Scalar>>(

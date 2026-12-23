@@ -34,7 +34,10 @@ use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, parallel::Chip};
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 
+pub use causal::CausalConv1d;
+
 pub mod activation;
+pub mod causal;
 pub mod frames;
 pub mod input;
 pub mod output;

@@ -6,6 +6,7 @@ pub(crate) use decode::Matrix;
 pub use experts::Experts;
 pub use rows::panels::Blocked;
 pub(crate) use rows::{LiveProjection, Projection};
+pub use scale::{Encode, Magnitude, QuantLaw, Scale};
 
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -22,6 +23,7 @@ use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Lanes, live::Live};
 
 pub mod affine;
+pub mod contract;
 mod decode;
 pub(crate) mod experts;
 pub(crate) mod fp8;
@@ -32,6 +34,7 @@ pub mod nvfp4;
 mod projection;
 mod quantize;
 pub(crate) mod rows;
+pub mod scale;
 pub(crate) mod split;
 pub(crate) mod stream;
 

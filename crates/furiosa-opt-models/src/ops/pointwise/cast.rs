@@ -20,12 +20,18 @@ impl Finite for f4e2m1 {
 }
 
 /// Convert elements to `D` while retaining every logical and physical axis.
-#[derive(DeviceSend, Load)]
+#[derive(Clone, Copy, Debug, DeviceSend, Load)]
 pub struct Convert<D>(PhantomData<D>);
+
+impl<D> Convert<D> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
 
 impl<D> Default for Convert<D> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self::new()
     }
 }
 
@@ -92,4 +98,118 @@ where
         .commit();
     // SAFETY: conversion preserves each element's physical position; restore its labels.
     unsafe { output.reshape() }
+}
+
+trait CastIn: MaterializableScalar + FetchCast<f32> {
+    const ALIGN: usize;
+
+    fn fetch_f32<'l, X: M, C: M, S: M, E: M + 'static>(
+        main: &'l mut TuContext<{ Tu::Main }>,
+        input: DmTensorView<'l, Self, X, C, S, m![{ Symbol<super::Flat<E>> }]>,
+    ) -> VectorInitTensor<
+        'l,
+        { Tu::Main },
+        f32,
+        X,
+        C,
+        S,
+        m![{ Symbol<super::Flat<E>> } / 8],
+        m![{ Symbol<super::Flat<E>> } % 8],
+    > {
+        main.begin(input)
+            .fetch::<m![{ Symbol<super::Flat<E>> } / 8], m![{ Symbol<super::Flat<E>> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Symbol<super::Flat<E>> } / 8], m![{ Symbol<super::Flat<E>> } % 8]>()
+            .vector_init()
+    }
+}
+
+impl CastIn for bf16 {
+    const ALIGN: usize = 8;
+}
+
+impl CastIn for f32 {
+    const ALIGN: usize = 8;
+}
+
+impl CastIn for f8e4m3 {
+    const ALIGN: usize = 32;
+
+    fn fetch_f32<'l, X: M, C: M, S: M, E: M + 'static>(
+        main: &'l mut TuContext<{ Tu::Main }>,
+        input: DmTensorView<'l, Self, X, C, S, m![{ Symbol<super::Flat<E>> }]>,
+    ) -> VectorInitTensor<
+        'l,
+        { Tu::Main },
+        f32,
+        X,
+        C,
+        S,
+        m![{ Symbol<super::Flat<E>> } / 8],
+        m![{ Symbol<super::Flat<E>> } % 8],
+    > {
+        main.begin(input)
+            .fetch::<m![{ Symbol<super::Flat<E>> } / 32], m![{ Symbol<super::Flat<E>> } % 32]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Symbol<super::Flat<E>> } / 8], m![{ Symbol<super::Flat<E>> } % 8]>()
+            .vector_init()
+    }
+}
+
+trait CastOut: MaterializableScalar {
+    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+    ) -> DmTensor<Self, X, C, S, Output>;
+}
+
+impl CastOut for f32 {
+    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+    ) -> DmTensor<Self, X, C, S, Output> {
+        stream.commit_trim::<Packet>().commit()
+    }
+}
+
+impl CastOut for bf16 {
+    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+    ) -> DmTensor<Self, X, C, S, Output> {
+        stream
+            .cast::<bf16, m![{ Packet } # 16]>()
+            .commit_trim::<Packet>()
+            .commit()
+    }
+}
+
+impl CastOut for f8e4m3 {
+    fn commit_f32<'l, X: M, C: M, S: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, { Tu::Main }, f32, X, C, S, Time, Packet>,
+    ) -> DmTensor<Self, X, C, S, Output> {
+        stream
+            .cast::<f8e4m3, m![{ Packet } # 32]>()
+            .commit_trim::<Packet>()
+            .commit()
+    }
+}
+
+impl<'a, In: CastIn, Out: CastOut, X: M, C: M, S: M, E: M + 'static>
+    Op<&'a DmTensor<In, X, C, S, E>> for Convert<Out>
+{
+    type Output = DmTensor<Out, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<In, X, C, S, E>) -> Self::Output {
+        const {
+            assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(In::ALIGN));
+        }
+        type FlatE<E> = m![{ Symbol<super::Flat<E>> }];
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let out: DmTensor<Out, X, C, S, FlatE<E>> = Out::commit_f32(
+            In::fetch_f32::<X, C, S, E>(&mut device.main, flat)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final(),
+        );
+        // SAFETY: inverse of the local flattening above.
+        unsafe { out.reshape() }
+    }
 }

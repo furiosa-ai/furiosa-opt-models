@@ -20,6 +20,7 @@ mod fresh;
 mod history;
 mod panel;
 mod state;
+mod wide_causal;
 
 axes![Rows = 128];
 // Query tiles that share each history block's fills, and the one tile of a chunk's remainder.
@@ -619,7 +620,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
 }
 const _: () = assert!(TileGroup::SIZE == Span512::SIZE && SingleTile::SIZE == Span128::SIZE);
 axes![Span512 = 4, Keys512 = 512, Span1024 = 8, Keys1024 = 1024];
-axes![Span2048 = 16, Keys2048 = 2048];
 // What a four-tile group's causal block's tiles see: the keys and panels before their own end,
 // and the tiles from a panel's own on.
 axes![
@@ -645,14 +645,14 @@ impl Panel for Half {
     type Span = Span512;
     type Keys = Keys512;
     type Count<W: AxisName> = Whole<W, 512>;
-    type Window = Half;
+    type Window = Narrow;
 }
 pub(crate) struct Wide;
 impl Panel for Wide {
     type Span = Span1024;
     type Keys = Keys1024;
     type Count<W: AxisName> = Whole<W, 1024>;
-    type Window = Half;
+    type Window = Narrow;
 }
 pub(crate) struct Narrow;
 impl Panel for Narrow {
@@ -661,17 +661,8 @@ impl Panel for Narrow {
     type Count<W: AxisName> = Chunks<W>;
     type Window = Narrow;
 }
-pub(crate) struct Double;
-impl Panel for Double {
-    type Span = Span2048;
-    type Keys = Keys2048;
-    type Count<W: AxisName> = Whole<W, 2048>;
-    type Window = Half;
-}
 const _: () = assert!(
-    Keys2048::SIZE == Span2048::SIZE * Cache::SIZE
-        && Keys512::SIZE == Span512::SIZE * Cache::SIZE
-        && Keys1024::SIZE == Span1024::SIZE * Cache::SIZE
+    Keys512::SIZE == Span512::SIZE * Cache::SIZE && Keys1024::SIZE == Span1024::SIZE * Cache::SIZE
 );
 
 /// The whole `KEYS`-wide blocks of `W` windows of history.
@@ -681,8 +672,7 @@ pub(crate) struct Whole<W, const KEYS: usize>(PhantomData<W>);
 impl<W: AxisName, const KEYS: usize> AxisName for Whole<W, KEYS> {
     const NAME: Ident = match KEYS {
         512 => Ident::new("Count512"),
-        1024 => Ident::new("Count1024"),
-        _ => Ident::new("Count2048"),
+        _ => Ident::new("Count1024"),
     };
     const SIZE: usize = Chunks::<W>::SIZE * Cache::SIZE / KEYS;
 }
@@ -991,22 +981,6 @@ where
             );
         }
         T::within::<All, W>(context, input, record, &queries, (&mut carry, &mut running));
-        let double = runs.double();
-        for b in 0..double.count() {
-            Module::forward(
-                &history::FoldBlock::<Double>(PhantomData),
-                &mut *context,
-                env,
-                &mut (),
-                (
-                    input.attention,
-                    (input.table, pool),
-                    double.begin() + b,
-                    &queries,
-                    (&mut carry, &mut running),
-                ),
-            );
-        }
         Module::forward(
             &Fold,
             &mut *context,
@@ -1116,94 +1090,22 @@ where
             ((&H, &mut S), usize),
         ),
     ) {
-        let mut queries = Halved::<KvHeads, Groups, bf16, m![Head]>::new();
-        let mut carry = Halved::<KvHeads, Groups, f32, m![Head]>::new();
-        let mut running = Halved::<KvHeads, Groups, f32, m![1 # 8]>::new();
-        // Group 0's own panels are group 1's preceding block, so their fill layouts are kept.
-        let mut kept = (DmTensor::new(), DmTensor::new());
-        let mut own = (DmTensor::new(), DmTensor::new());
-        // Both groups' causal masks are the same tiles: group 1 reads the one group 0 writes.
-        let mask = {
-            let (key, mut source) = Module::forward(
-                &ToDm::<0>,
-                &mut *context,
-                env,
-                &mut (),
-                (input, &mut kept, record, &mut queries),
-            );
-            Module::forward(
-                &CausalBlock::<TileGroup>(PhantomData),
-                &mut *context,
-                env,
-                &mut (),
-                (
-                    input,
-                    (key, &mut source),
-                    &Paired::<_, 0>(&queries),
-                    (
-                        &mut Paired::<_, 0>(&mut carry),
-                        &mut Paired::<_, 0>(&mut running),
-                    ),
-                    (|| record.guest(), boundary, keeps),
-                ),
-            )
-        };
-        {
-            let (key, mut source) = Module::forward(
-                &ToDm::<1>,
-                &mut *context,
-                env,
-                &mut (),
-                (input, &mut own, record, &mut queries),
-            );
-            let queries = Paired::<_, 1>(&queries);
-            let scores = <TileGroup as Group<KvHeads, Groups, Head>>::scores(
-                input.attention,
-                context,
-                (&mut source, key),
-                &queries,
-            );
-            <TileGroup as Group<KvHeads, Groups, Head>>::seed(
-                context,
-                (&scores, &mask),
-                &mut source,
-                (
-                    &mut Paired::<_, 1>(&mut carry),
-                    &mut Paired::<_, 1>(&mut running),
-                ),
-            );
+        let row = input.start + record.first() * 128;
+        let (queries, mut carry, mut running) =
+            wide_causal::attend_pair_fresh(&mut *context, input, row);
+        for _ in 0..keeps {
+            for _ in 0..record.guest() {
+                Module::forward(boundary.0, &mut *context, env, &mut (), &mut *boundary.1);
+            }
         }
-        // The first 1024-key block is written under group 1's preceding block, not after it; with
-        // less history the gather's prefix reads only committed rows, which no block then uses.
-        let early = Module::forward(
-            &history::Gathered::<Wide>(PhantomData),
-            &mut *context,
-            env,
-            &mut (),
-            ((input.table, pool, input.history), 0),
-        );
-        Module::forward(
-            &Preceding::<Half, TileGroup>(PhantomData),
-            &mut *context,
-            env,
-            &mut (),
-            (
-                input.attention,
-                &mut Reuse::<KvHeads, Head, _>(&kept),
-                &Paired::<_, 1>(&queries),
-                (
-                    &mut Paired::<_, 1>(&mut carry),
-                    &mut Paired::<_, 1>(&mut running),
-                ),
-            ),
-        );
-        // SAFETY: the groups' tiles, in order, are the pair's tiles.
-        let (queries, mut carry, mut running): (
-            history::Group<KvHeads, Groups, Head, TilePair>,
-            state::Carry<KvHeads, Groups, Head, TilePair>,
-            state::Running<KvHeads, Groups, TilePair>,
-        ) = unsafe { (queries.reshape(), carry.reshape(), running.reshape()) };
         for _ in 0..runs.early().count() {
+            let early = Module::forward(
+                &history::Gathered::<Wide>(PhantomData),
+                &mut *context,
+                env,
+                &mut (),
+                ((input.table, pool, input.history), 0),
+            );
             Module::forward(
                 &history::FoldWide,
                 &mut *context,
@@ -1767,6 +1669,88 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             ),
         );
         Reuse::<KvHeads, Head, P>(&*self.kept).value(context, s)
+    }
+}
+
+/// Fresh panels loaded and relaid one panel at a time without retaining a cross-group copy.
+struct Stream<
+    'a,
+    'b,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    All: AxisName,
+    W: AxisName,
+> {
+    input: &'a Input<'b, KvHeads, Groups, Head, All, W>,
+    start: usize,
+    record: Record,
+    tile: usize,
+}
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName, P: Panel>
+    Source<KvHeads, Groups, Head, P> for Stream<'_, '_, KvHeads, Groups, Head, All, W>
+{
+    fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
+        let staged: DmTensor<
+            bf16,
+            Chip,
+            Cluster<KvHeads>,
+            fresh::KeyStage<KvHeads>,
+            m![Cache % 2, Head],
+        > = Cache::rows(self.input.key, self.start + s * 128).to_dm(&mut context.tdma);
+        let mut switched: DmTensor<
+            bf16,
+            Chip,
+            Cluster<KvHeads>,
+            fresh::Switched<KvHeads, Head>,
+            m![Cache % 8, Head % 32],
+        > = DmTensor::new();
+        Op::forward(
+            &fresh::SwitchKeys,
+            &mut *context,
+            (staged.view(), switched.view_mut()),
+        );
+        Op::forward(
+            &fresh::RegisterKeys::<Groups>(PhantomData),
+            context,
+            switched.view(),
+        )
+    }
+    fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
+        let values = Cache::rows(self.input.value, self.start + s * 128);
+        let mut staged = fresh::Staged::<KvHeads, Head>::new();
+        Op::forward(
+            &fresh::StageValues,
+            &mut *context,
+            (values.clone(), staged.view_mut()),
+        );
+        for _ in 0..self.record.cut(self.tile + s) {
+            Op::forward(
+                &fresh::Cut,
+                &mut *context,
+                (
+                    (values.clone(), (self.input.causal, self.record.last())),
+                    staged.view_mut(),
+                ),
+            );
+        }
+        let mut transposed: DmTensor<
+            bf16,
+            Chip,
+            Cluster<KvHeads>,
+            fresh::ValueSlice<KvHeads, Head>,
+            m![Head % 16, Cache % 16],
+        > = DmTensor::new();
+        Op::forward(
+            &fresh::TransposeValues,
+            &mut *context,
+            (staged.view(), transposed.view_mut()),
+        );
+        Op::forward(
+            &fresh::RegisterValues::<Groups>(PhantomData),
+            context,
+            transposed.view(),
+        )
     }
 }
 

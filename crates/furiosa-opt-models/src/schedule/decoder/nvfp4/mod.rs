@@ -194,7 +194,8 @@ impl<M: Mode> ForCausalLM<M> {
                         entry,
                     );
                 let residual = tile.with(hidden.fill(&mut *device, tile));
-                let residual = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
+                let residual =
+                    Op::forward(&Add::new(), &mut *device, (&residual, &tile.with(output)));
                 let normalized = Op::forward(&gain, &mut *device, &residual);
                 let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
                     device,
@@ -211,7 +212,8 @@ impl<M: Mode> ForCausalLM<M> {
                         rows: tile.rows(),
                     },
                 );
-                let output = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
+                let output =
+                    Op::forward(&Add::new(), &mut *device, (&residual, &tile.with(output)));
                 hidden.spill(&mut *device, output.value(), tile);
                 if index + 1 < DEPTH {
                     let rows = Op::forward(&gain, &mut *device, &output);

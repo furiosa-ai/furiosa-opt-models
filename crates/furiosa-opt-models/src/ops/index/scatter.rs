@@ -337,6 +337,12 @@ impl<Width: AxisName, Rows: AxisName, Env, Chips: M + 'static>
 #[derive(Default, DeviceSend, Load, Residency)]
 pub struct Scatter;
 
+impl Scatter {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
 /// The offsets and count are owned or borrowed, so a count every layer shares stays one operand.
 impl<
     Width: AxisName,

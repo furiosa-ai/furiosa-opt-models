@@ -392,8 +392,8 @@ impl<const N: usize> View<N> for Add {
     type Storage = ();
     type Layer = Self;
 
-    fn view(_: &(), _: usize) -> Self {
-        Add
+    fn view(_: &Self::Storage, _: usize) -> Self::Layer {
+        Add::new()
     }
 
     fn stack(_: [Self; N], _: &mut Context<'_>) {}

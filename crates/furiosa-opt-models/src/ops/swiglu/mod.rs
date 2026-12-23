@@ -145,7 +145,7 @@ where
         input: &'x HbmTensor<bf16, X, m![R, H]>,
     ) -> O {
         let projected = self.gate_up.forward(&mut *device, env, &mut (), input);
-        let product = Module::forward(&SwiGlu, &mut *device, env, &mut (), &projected);
+        let product = Module::forward(&SwiGlu::new(), &mut *device, env, &mut (), &projected);
         self.down.forward(device, env, &mut (), &product)
     }
 }
@@ -183,7 +183,13 @@ where
         let projected = self
             .gate_up
             .forward(&mut *device, (), &mut (), (begun, rows));
-        let product = Module::forward(&SwiGlu, &mut *device, (), &mut (), tile.with(projected));
+        let product = Module::forward(
+            &SwiGlu::new(),
+            &mut *device,
+            (),
+            &mut (),
+            tile.with(projected),
+        );
         let staged = self
             .down
             .forward(&mut *device, (), &mut (), Begin(tile.with(product)));
@@ -204,7 +210,7 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chips, m![R, I]> {
         let mut output = HbmTensor::new();
-        Op::forward(&SwiGlu, device, (input, &mut output));
+        Op::forward(&SwiGlu::new(), device, (input, &mut output));
         output
     }
 }
@@ -452,7 +458,7 @@ mod tests {
         device: &mut Device,
         input: &HbmTensor<bf16, Chip, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chip, m![R, I]> {
-        Op::forward(&SwiGlu, device, input)
+        Op::forward(&SwiGlu::new(), device, input)
     }
     #[device(chip = 1)]
     fn mlp_rows<H: AxisName, I: AxisName, R: AxisName>(

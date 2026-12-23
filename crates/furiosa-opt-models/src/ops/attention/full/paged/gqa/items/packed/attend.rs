@@ -185,7 +185,7 @@ where
                 .to_vrf();
             self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _>(
                 context,
-                ((&heads, &limit), (keys, in_dm)),
+                ((&heads, &limit), (keys.view(), in_dm)),
                 (shape.units, shape.depth),
                 (wave, rounded),
             );
@@ -202,7 +202,6 @@ where
             // through every other module.
             let keys: Self::PackedKeys = items.keys.to_dm(&mut context.tdma);
             to_dm(context, (&mut lanes, 0));
-            let mut in_dm = history(context, 0);
             let chain =
                 |context: &mut Device,
                  lanes: &Self::PackedLanes<Waves>,
@@ -210,30 +209,26 @@ where
                  (wave, rounded): (usize, &mut Self::PackedRounded<Waves>)| {
                     attend(context, (shape, &keys), ((lanes, in_dm), wave), rounded)
                 };
-            // Two waves a trip into alternating buffers, each under the other's chain; a history
-            // issues once the last arrives, behind the next pair's queries or this pair's rows.
             for pair in 0..rest / 2 {
-                let next = history(context, 2 * pair + 1);
+                let in_dm = history(context, 2 * pair);
                 chain(context, &lanes, &in_dm, (2 * pair, &mut rounded));
                 to_dm(context, (&mut lanes, pair + 1));
-                in_dm = history(context, 2 * pair + 2);
+                let next = history(context, 2 * pair + 1);
                 chain(context, &lanes, &next, (2 * pair + 1, &mut rounded));
                 store(context, pair, &rounded, attended.view_mut());
             }
-            // The weight queues behind the last wave's history and the stores issued before it: a
-            // store behind the weight would hold the chain that rounds into the stored rows.
             for _ in 0..rest % 2 {
-                let other = history(context, rest);
+                let in_dm = history(context, rest - 1);
                 chain(context, &lanes, &in_dm, (rest - 1, &mut rounded));
+                let other = history(context, rest);
                 for _ in 0..guests {
                     boundary.forward(&mut *context, env, &mut (), &mut *state);
                 }
                 chain(context, &lanes, &other, (rest, &mut rounded));
                 store(context, rest / 2, &rounded, attended.view_mut());
             }
-            // A last wave alone: its pair's second wave is past the last, so it stores its own
-            // rows.
             for _ in 0..1 - rest % 2 {
+                let in_dm = history(context, rest);
                 for _ in 0..guests {
                     boundary.forward(&mut *context, env, &mut (), &mut *state);
                 }
@@ -241,5 +236,102 @@ where
                 last(context, rest, &rounded, attended.view_mut());
             }
         }
+    }
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
+    pub(in super::super) fn attend_packed_wave<Rows: AxisName>(
+        &self,
+        context: &mut Device,
+        query: &HeadRows<Rows, KvHeads, Groups, Head>,
+        items: &Packed<KvHeads, Head>,
+        shape: Shape,
+        pool: (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        wave: usize,
+        attended: &mut HeadRows<Rows, KvHeads, Groups, Head>,
+    ) {
+        let keys: Self::PackedKeys = items.keys.to_dm(&mut context.tdma);
+        let rows = Tables::wave(&items.tables.queries, wave);
+        let queries: DmTensor<
+            bf16,
+            Chip,
+            Self::ItemCluster,
+            m![Column, KvHeads % ({ Local<KvHeads> }) # 4],
+            m![Pack, Groups, Head],
+        > = query
+            .gather::<m![Rows], m![KvHeads, Groups, Head]>()
+            .by_byte_offsets(&rows)
+            .to_dm(&mut context.tdma);
+        let limit_dm: Self::PackedDm<i32, m![Pack, 1 # 8]> =
+            Tables::wave(&items.limits, wave).to_dm(&mut context.tdma);
+        let entries = Tables::wave(&items.tables.entries, wave);
+        let lengths = Tables::wave(&items.tables.lengths, wave);
+        let in_dm: Self::PackedDm<
+            bf16,
+            m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
+        > = pool.0.forward(
+            &mut *context,
+            (),
+            &mut (),
+            Prefix {
+                read: Read {
+                    pool: pool.1,
+                    indices: &entries,
+                    output: PhantomData,
+                },
+                lengths: &lengths,
+                offset: 0,
+                sparse: PhantomData::<m![Round]>,
+            },
+        );
+        // SAFETY: a slice's block rounds of four tokens each are its 64 slots in order.
+        let in_dm: Self::PackedInDm = unsafe { in_dm.reshape() };
+        let heads: Self::PackedDm<bf16, m![{ Self::PackedRows }, Head]> = context
+            .main
+            .begin(queries.view())
+            .fetch::<m![Pack, Groups, Head / 16], m![Head % 16]>()
+            .switch::<
+                m![Column, Block / 4],
+                m![Pack, Groups, Head / 16, KvHeads % ({ Local<KvHeads> })],
+            >(SwitchConfig::CustomBroadcast { ring_size: 4 })
+            .collect::<
+                m![Pack, Groups, Head / 16, KvHeads % ({ Local<KvHeads> })],
+                m![Head % 16],
+            >()
+            .commit_trim::<m![Head % 16]>()
+            .commit();
+        let limit: Self::PackedVrf<i32, m![Pack, 1 # 8]> = context
+            .sub
+            .begin(limit_dm.view())
+            .fetch::<m![Pack], m![1 # 8]>()
+            .collect::<m![Pack], m![1 # 8]>()
+            .to_vrf();
+        let mut rounded = <Self::PackedRounded<Waves>>::new();
+        self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _>(
+            context,
+            ((&heads, &limit), (keys.view(), &in_dm)),
+            (shape.units, shape.depth),
+            (0, &mut rounded),
+        );
+        // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
+        let leads: DmTensorView<
+            '_,
+            bf16,
+            Chip,
+            Self::ItemCluster,
+            m![Column, 1 # 4],
+            m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
+        > = unsafe { rounded.view().reshape() };
+        let lead = leads.tile::<
+            m![Waves % 2],
+            1,
+            m![1 # 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
+        >(0);
+        let outputs = Tables::wave(&items.tables.outputs, wave);
+        attended
+            .view_mut()
+            .scatter::<m![Rows], m![KvHeads, Groups, Head]>()
+            .by_byte_offsets(outputs.view())
+            .from_dm_view(&mut context.tdma, lead);
     }
 }
