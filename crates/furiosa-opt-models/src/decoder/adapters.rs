@@ -11,7 +11,7 @@
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
 use crate::Hbm;
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
 use crate::tensor::{Dtype, Host, Storage, alias};
 use furiosa_opt_kernels::modules::lora::RANK;
 use furiosa_opt_std::prelude::*;
@@ -197,7 +197,7 @@ fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
 
 pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, LoadError>
 where
-    T: Transfer<In<Hbm> = T>,
+    T: Tree<In<Hbm> = T>,
     T::In<Storage>: Load,
 {
     let source = scaled(checkpoint)?;
@@ -280,7 +280,7 @@ impl AdapterBacking {
 
 struct TypedServed<T>(PhantomData<fn() -> T>);
 
-struct TypedHost<T: Transfer> {
+struct TypedHost<T: Tree> {
     tree: T::In<Host>,
 }
 
@@ -292,7 +292,7 @@ struct OpaqueHbm<A>(A);
 
 impl<T> ServedAdapter for TypedServed<T>
 where
-    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+    T: Tree<In<Hbm> = T> + Send + Sync + 'static,
     T::In<Storage>: Load,
     T::In<Host>: Send + Sync + 'static,
 {
@@ -315,7 +315,7 @@ where
 
 impl<T> LoadedHostAdapter for TypedHost<T>
 where
-    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+    T: Tree<In<Hbm> = T> + Send + Sync + 'static,
     T::In<Host>: Send + Sync + 'static,
 {
     fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn LoadedHbmAdapter>, LoadError> {
@@ -326,7 +326,7 @@ where
 
 impl<T> LoadedHbmAdapter for TypedHbm<T>
 where
-    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+    T: Tree<In<Hbm> = T> + Send + Sync + 'static,
     T::In<Host>: Send + Sync + 'static,
 {
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
@@ -392,7 +392,7 @@ pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter<Hbm>, LoadError
 impl Adapter<Storage> {
     pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, LoadError>
     where
-        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+        T: Tree<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Storage>: Load,
         T::In<Host>: Send + Sync + 'static,
     {
@@ -449,7 +449,7 @@ impl Adapter<Hbm> {
 
     pub(super) fn from_typed<T>(tree: T) -> Self
     where
-        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+        T: Tree<In<Hbm> = T> + Send + Sync + 'static,
         T::In<Host>: Send + Sync + 'static,
     {
         Self {
@@ -554,7 +554,7 @@ mod tests {
         }
     }
 
-    impl Transfer for MockTree {
+    impl Tree for MockTree {
         type In<X: Memory> = Self;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

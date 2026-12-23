@@ -12,7 +12,7 @@ mod implements;
 
 pub use implements::Class;
 
-use crate::checkpoint::{Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{Checkpoint, Load, LoadError, Tree};
 use crate::decoder;
 use crate::diffusion::minimax_h3;
 use crate::encoder;
@@ -685,7 +685,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Cosmos3OmniDiffusersPipeline", &[]),
     ("Cosmos3OmniPipeline", &[]),
     ("Cosmos3SoundPipeline", &[]),
-    ("Cosmos3TransferPipeline", &[]),
+    ("Cosmos3TreePipeline", &[]),
     ("Cosmos3VisualPipeline", &[]),
     ("CosyVoice3Model", &[]),
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/covo_audio/covo_audio_code2wav.py>.
@@ -919,7 +919,7 @@ impl Implementation {
     /// The decoder implementation for canonical HBM type `D`.
     const fn of<D>(descriptor: implements::Descriptor) -> Self
     where
-        D: Transfer<In<Hbm> = D> + decoder::Model + 'static,
+        D: Tree<In<Hbm> = D> + decoder::Model + 'static,
         D::In<Storage>: Load,
         D::In<Delta>: Load,
         D::In<Host>: Send + Sync + 'static,
@@ -930,11 +930,11 @@ impl Implementation {
     /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
     const fn tiled<A, F>(descriptor: implements::Descriptor) -> Self
     where
-        A: Transfer<In<Hbm> = A> + decoder::Model + 'static,
+        A: Tree<In<Hbm> = A> + decoder::Model + 'static,
         A::In<Storage>: Load,
         A::In<Delta>: Load,
         A::In<Host>: Send + Sync + 'static,
-        F: Transfer<In<Hbm> = F> + decoder::Model + 'static,
+        F: Tree<In<Hbm> = F> + decoder::Model + 'static,
         F::In<Storage>: Load,
         F::In<Delta>: Load,
         F::In<Host>: Send + Sync + 'static,
@@ -965,7 +965,7 @@ impl Implementation {
     /// A media encoder implementation that embeds vision and audio rows.
     const fn encoder<E>(descriptor: implements::Descriptor) -> Self
     where
-        E: Transfer<In<Hbm> = E> + encoder::Embed<encoder::Image> + encoder::Embed<encoder::Clip>,
+        E: Tree<In<Hbm> = E> + encoder::Embed<encoder::Image> + encoder::Embed<encoder::Clip>,
         E::In<Storage>: Load,
         E::In<Delta>: Load,
         E::In<Host>: Send + Sync + 'static,
@@ -1191,7 +1191,7 @@ impl Implementation {
 mod tests {
     use super::{ARCHITECTURES, Class, Implementation, Kind, Tiling, implements::Descriptor};
     use crate::checkpoint::{
-        Checkpoint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+        Checkpoint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
     };
     use crate::decoder::{Limits, Model, Output, Plan, Rows};
     use furiosa_opt_kernels::tensor::memory::Memory;
@@ -1235,7 +1235,7 @@ mod tests {
         }
     }
 
-    impl<const LARGE: bool> Transfer for Fixture<LARGE> {
+    impl<const LARGE: bool> Tree for Fixture<LARGE> {
         type In<X: Memory> = Self;
 
         fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

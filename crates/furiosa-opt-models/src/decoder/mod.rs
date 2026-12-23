@@ -27,7 +27,7 @@ pub use batch::{Plan, Rows, Staged, Table};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
 pub use kinds::{CausalLM, Classifier, classifier};
 
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
 use crate::forward;
 use crate::load::{self, Quantization};
 use crate::registry::{Class, Implementation};
@@ -359,7 +359,7 @@ pub(crate) trait Served: Send + Sync {
     ) -> Result<Box<dyn Loaded>, LoadError>;
 }
 
-struct LoadedHostDecoder<D: Transfer> {
+struct LoadedHostDecoder<D: Tree> {
     decoder: D::In<Host>,
     tiling: Tiling,
     scope: &'static str,
@@ -379,7 +379,7 @@ fn adapter_loader<D: Model>() -> Option<adapters::Loader> {
 
 impl<D> LoadedHost for LoadedHostDecoder<D>
 where
-    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D: Model + Tree<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
@@ -426,7 +426,7 @@ where
 
 impl<D> Loaded for LoadedDecoder<D>
 where
-    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D: Model + Tree<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
@@ -516,7 +516,7 @@ impl<D> Stateless<D> {
 
 impl<D> Served for Stateless<D>
 where
-    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D: Model + Tree<In<Hbm> = D> + 'static,
     D::In<Storage>: Load,
     D::In<Delta>: Load,
     D::In<Host>: Send + Sync + 'static,
@@ -1177,9 +1177,9 @@ pub trait Adapting<S: Geometry + Decode + 'static> {
 /// Dense BF16 projections add each adapter's update of the rows it selects.
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
 where
-    launch::Adapter<S, Hbm>: Transfer<In<Hbm> = launch::Adapter<S, Hbm>> + Send + Sync + 'static,
-    <launch::Adapter<S, Hbm> as Transfer>::In<Storage>: Load,
-    <launch::Adapter<S, Hbm> as Transfer>::In<Host>: Send + Sync + 'static,
+    launch::Adapter<S, Hbm>: Tree<In<Hbm> = launch::Adapter<S, Hbm>> + Send + Sync + 'static,
+    <launch::Adapter<S, Hbm> as Tree>::In<Storage>: Load,
+    <launch::Adapter<S, Hbm> as Tree>::In<Host>: Send + Sync + 'static,
     <S as Geometry>::Layers<launch::Terms<S, Hbm>>: AsRef<[launch::Terms<S, Hbm>]>,
 {
     type Adapter = launch::Adapter<S, Hbm>;

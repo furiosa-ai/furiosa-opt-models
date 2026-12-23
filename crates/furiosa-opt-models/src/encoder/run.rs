@@ -1,6 +1,6 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image, LoadedHbm, LoadedHost, Served};
-use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
 use crate::decoder::Rows;
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias};
 use crate::{Hbm, entry};
@@ -28,7 +28,7 @@ pub(crate) trait Embed<I>: encoder_model::Encoder + Send + Sync + 'static {
 /// Construct a stateless modality backend for canonical HBM encoder `E`.
 pub(crate) fn serve<E, I>() -> Box<dyn Served<I>>
 where
-    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E: Embed<I> + Tree<In<Hbm> = E>,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
@@ -42,7 +42,7 @@ where
 
 struct Stateless<E, I>(PhantomData<fn() -> (E, I)>);
 
-struct HostTree<E: Transfer, I> {
+struct HostTree<E: Tree, I> {
     encoder: E::In<Host>,
     scope: &'static str,
     _marker: PhantomData<fn() -> I>,
@@ -56,7 +56,7 @@ struct HbmTree<E, I> {
 
 impl<E, I> Served<I> for Stateless<E, I>
 where
-    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E: Embed<I> + Tree<In<Hbm> = E>,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
@@ -102,7 +102,7 @@ where
 
 impl<E, I> LoadedHost<I> for HostTree<E, I>
 where
-    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E: Embed<I> + Tree<In<Hbm> = E>,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
     I: 'static,
@@ -129,7 +129,7 @@ where
 
 impl<E, I> LoadedHbm<I> for HbmTree<E, I>
 where
-    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E: Embed<I> + Tree<In<Hbm> = E>,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
     I: 'static,
@@ -256,12 +256,7 @@ where
 
 impl<E> Embed<Image> for E
 where
-    E: encoder_model::Encoder
-        + encoder_model::Vision
-        + Transfer<In<Hbm> = E>
-        + Send
-        + Sync
-        + 'static,
+    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Send + Sync + 'static,
     for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
         + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
 {
@@ -289,12 +284,7 @@ where
 
 impl<E> Embed<Clip> for E
 where
-    E: encoder_model::Encoder
-        + encoder_model::Audio
-        + Transfer<In<Hbm> = E>
-        + Send
-        + Sync
-        + 'static,
+    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Send + Sync + 'static,
     for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
         + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
 {
@@ -361,7 +351,7 @@ struct VisionCall<'a, E> {
 
 impl<E> Modality for VisionCall<'_, E>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
     for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
         + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
 {
@@ -409,7 +399,7 @@ struct AudioCall<'a, E>(&'a E);
 
 impl<E> Modality for AudioCall<'_, E>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
     for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
         + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
 {
@@ -439,7 +429,7 @@ async fn embed_vision<E>(
     images: &[Image],
 ) -> io::Result<Vec<Tensor<Hbm>>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
     for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
         + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
 {
@@ -459,7 +449,7 @@ async fn embed_audio<E>(
     clips: &[Clip],
 ) -> io::Result<Vec<Tensor<Hbm>>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
     for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
         + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
 {
@@ -478,7 +468,7 @@ async fn embed_patches<E, R>(
     )],
 ) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Hbm>: EmbedsVision<E, R>,
 {
@@ -521,7 +511,7 @@ async fn embed_frames<E, R>(
     items: &[&Rows<bf16, Symbol<<E as encoder_model::Audio>::Samples>>],
 ) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
+    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
     for<'a> E::In<&'a Hbm>: EmbedsAudio<E, R>,
 {
