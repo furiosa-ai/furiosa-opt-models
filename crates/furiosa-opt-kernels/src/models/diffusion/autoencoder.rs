@@ -4,6 +4,8 @@
 //! - A size is the sample size it compiles; its [`Geometry`] holds the sample's extent. Every size
 //!   has the one encoder and decoder of RGB pixels and four latent channels.
 
+use crate::Module;
+use crate::load::Load;
 use crate::models::Family;
 pub use crate::models::Scalar;
 use crate::modules::gaussian::{self, Sample};
@@ -18,7 +20,7 @@ use crate::ops::{
     normalization::GroupNorm,
     pointwise::{activation::Silu, add::Add},
 };
-use crate::{Identity, Sequential, Then};
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -50,7 +52,7 @@ pub type Projected<I, O, L, Channels0, Channels1, Channels2, G, const E: usize, 
     >;
 
 /// Encoder body followed by the checkpoint's 1×1 moment projection.
-pub type Encoder<I, L, Channels0, Channels1, Channels2, G, const N: usize> = Then<
+pub type Encoder<I, L, Channels0, Channels1, Channels2, G, const N: usize> = ProjectedEncoder<
     EncoderBody<I, L, Channels0, Channels1, Channels2, G, N>,
     Convolution<Spatial<Moments<L>, Moments<L>, Point>, Bias<Moments<L>, m![1]>>,
 >;
@@ -78,8 +80,9 @@ type Down<C, G, const N: usize> = VaeStage<
 /// holds one norm.
 pub type Residual<I, O, G, A = Add> = residual::Residual<
     (),
-    Then<
-        Then<Norm<I, G>, Silu>,
+    ResidualBranch<
+        Norm<I, G>,
+        Silu,
         convolution::Branch<
             Convolution<Spatial<I, O, Kernel>, Bias<O, m![1]>>,
             Norm<O, G>,
@@ -123,7 +126,7 @@ pub type Head<I, O, G> =
 pub type Posterior = gaussian::Diagonal<Mode, Sample>;
 
 /// Decoder body preceded by the checkpoint's 1×1 latent projection.
-pub type Decoder<O, L, Channels0, Channels1, Channels2, G, const N: usize> = Then<
+pub type Decoder<O, L, Channels0, Channels1, Channels2, G, const N: usize> = ProjectedDecoder<
     Convolution<Spatial<L, L, Point>, Bias<L, m![1]>>,
     DecoderBody<O, L, Channels0, Channels1, Channels2, G, N>,
 >;
@@ -133,14 +136,14 @@ pub type DecoderBody<O, L, Channels0, Channels1, Channels2, G, const N: usize> =
     Convolution<Spatial<L, Channels2, Kernel>, Bias<Channels2, m![1]>>,
     Residual<Channels2, Channels2, G>,
     Attention<Channels2, G>,
-    Then<Stack<Channels2, G, N>, Up<Channels2>>,
-    Then<Stack<Channels2, G, N>, Up<Channels2>>,
-    Then<Transition<Channels2, Channels1, G, N>, Up<Channels1>>,
+    convolution::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
+    convolution::Stage<Stack<Channels2, G, N>, Up<Channels2>>,
+    convolution::Stage<Transition<Channels2, Channels1, G, N>, Up<Channels1>>,
     Transition<Channels1, Channels0, G, N>,
     Head<Channels0, O, G>,
 >;
 
-type Up<C> = Then<Upsample, Convolution<Spatial<C, C, Kernel>, Bias<C, m![1]>>>;
+type Up<C> = UpsampleConv<Upsample, Convolution<Spatial<C, C, Kernel>, Bias<C, m![1]>>>;
 
 pub type Transition<I, O, G, const N: usize> =
     convolution::Stack<Projection<I, O, G>, Residual<O, O, G>, N>;
@@ -148,9 +151,9 @@ pub type Transition<I, O, G, const N: usize> =
 /// Autoencoder using moments and latents directly, with no 1×1 latent projections.
 pub type Unprojected<I, O, L, Channels0, Channels1, Channels2, G, const E: usize, const D: usize> =
     AutoencoderKL<
-        Sequential<EncoderBody<I, L, Channels0, Channels1, Channels2, G, E>, Identity>,
+        UnprojectedEncoder<EncoderBody<I, L, Channels0, Channels1, Channels2, G, E>>,
         Posterior,
-        Sequential<Identity, DecoderBody<O, L, Channels0, Channels1, Channels2, G, D>>,
+        UnprojectedDecoder<DecoderBody<O, L, Channels0, Channels1, Channels2, G, D>>,
     >;
 
 /// Channel count of a spatial image or latent tensor.
@@ -339,38 +342,515 @@ where
     type Hf = Config;
 }
 
+/// Encoder body followed by a 1×1 moment projection.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Body, Projection))]
+pub struct ProjectedEncoder<Body, Projection> {
+    #[load(rename = "")]
+    pub body: Body,
+    #[load(rename = "")]
+    pub projection: Projection,
+}
+
+impl<I, Body, Projection> !crate::Op<I> for ProjectedEncoder<Body, Projection> {}
+
+impl<'s, I, Y, O, BodyState, ProjectionState, Body, Projection, Env: Copy>
+    Module<I, Env, &'s mut (BodyState, ProjectionState)> for ProjectedEncoder<Body, Projection>
+where
+    Body: Module<I, Env, &'s mut BodyState, Output = Y>,
+    Projection: for<'y> Module<&'y Y, Env, &'s mut ProjectionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (body, projection): &'s mut (BodyState, ProjectionState),
+        input: I,
+    ) -> O {
+        let hidden = self.body.forward(&mut *device, env, body, input);
+        self.projection.forward(device, env, projection, &hidden)
+    }
+}
+
+/// 1×1 latent projection followed by a decoder body.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Projection, Body))]
+pub struct ProjectedDecoder<Projection, Body> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub body: Body,
+}
+
+impl<I, Projection, Body> !crate::Op<I> for ProjectedDecoder<Projection, Body> {}
+
+impl<'s, I, Y, O, ProjectionState, BodyState, Projection, Body, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, BodyState)> for ProjectedDecoder<Projection, Body>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
+    Body: for<'y> Module<&'y Y, Env, &'s mut BodyState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, body): &'s mut (ProjectionState, BodyState),
+        input: I,
+    ) -> O {
+        let hidden = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        self.body.forward(device, env, body, &hidden)
+    }
+}
+
+/// Encoder body without a 1×1 moment projection.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Body))]
+pub struct UnprojectedEncoder<Body>(#[load(rename = "")] pub Body);
+
+impl<I, Body> !crate::Op<I> for UnprojectedEncoder<Body> {}
+
+impl<'s, I, O, BodyState, Body, Env: Copy> Module<I, Env, &'s mut (BodyState, ())>
+    for UnprojectedEncoder<Body>
+where
+    Body: Module<I, Env, &'s mut BodyState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (body, ()): &'s mut (BodyState, ()),
+        input: I,
+    ) -> O {
+        self.0.forward(device, env, body, input)
+    }
+}
+
+/// Decoder body without a 1×1 latent projection.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Body))]
+pub struct UnprojectedDecoder<Body>(#[load(rename = "")] pub Body);
+
+impl<I, Body> !crate::Op<I> for UnprojectedDecoder<Body> {}
+
+impl<'s, I, O, BodyState, Body, Env: Copy> Module<I, Env, &'s mut ((), BodyState)>
+    for UnprojectedDecoder<Body>
+where
+    Body: Module<I, Env, &'s mut BodyState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((), body): &'s mut ((), BodyState),
+        input: I,
+    ) -> O {
+        self.0.forward(device, env, body, input)
+    }
+}
+
+/// Leading normalization and activation feeding a convolutional residual branch.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Norm, Activation, Branch))]
+pub struct ResidualBranch<Norm, Activation, Branch> {
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub branch: Branch,
+}
+
+impl<I, Norm, Activation, Branch> !crate::Op<I> for ResidualBranch<Norm, Activation, Branch> {}
+
+impl<'s, I, Y, Z, O, NormState, ActivationState, BranchState, Norm, Activation, Branch, Env: Copy>
+    Module<I, Env, &'s mut ((NormState, ActivationState), BranchState)>
+    for ResidualBranch<Norm, Activation, Branch>
+where
+    Norm: Module<I, Env, &'s mut NormState, Output = Y>,
+    Activation: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = Z>,
+    Branch: for<'z> Module<&'z Z, Env, &'s mut BranchState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((norm, activation), branch): &'s mut ((NormState, ActivationState), BranchState),
+        input: I,
+    ) -> O {
+        let hidden = self.norm.forward(&mut *device, env, norm, input);
+        let hidden = self
+            .activation
+            .forward(&mut *device, env, activation, &hidden);
+        self.branch.forward(device, env, branch, &hidden)
+    }
+}
+
+/// Spatial upsampling followed by a refinement convolution.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Upsample, Convolution))]
+pub struct UpsampleConv<Upsample, Convolution> {
+    #[load(rename = "")]
+    pub upsample: Upsample,
+    #[load(rename = "")]
+    pub convolution: Convolution,
+}
+
+impl<I, Upsample, Convolution> !crate::Op<I> for UpsampleConv<Upsample, Convolution> {}
+
+impl<'s, I, Y, O, UpsampleState, ConvolutionState, Upsample, Convolution, Env: Copy>
+    Module<I, Env, &'s mut (UpsampleState, ConvolutionState)>
+    for UpsampleConv<Upsample, Convolution>
+where
+    Upsample: Module<I, Env, &'s mut UpsampleState, Output = Y>,
+    Convolution: for<'y> Module<&'y Y, Env, &'s mut ConvolutionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (upsample, convolution): &'s mut (UpsampleState, ConvolutionState),
+        input: I,
+    ) -> O {
+        let hidden = self.upsample.forward(&mut *device, env, upsample, input);
+        self.convolution.forward(device, env, convolution, &hidden)
+    }
+}
+
+/// Lends flattened spatial rows by reference to full self-attention.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Attention))]
+pub struct SpatialAttention<Attention>(#[load(rename = "")] pub Attention);
+
+impl<X, Attention> !crate::Op<X> for SpatialAttention<Attention> {}
+
+impl<'s, X, O, AttentionState, Attention, Env: Copy> Module<X, Env, &'s mut ((), AttentionState)>
+    for SpatialAttention<Attention>
+where
+    Attention: for<'x> Module<&'x X, Env, &'s mut AttentionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((), attention): &'s mut ((), AttentionState),
+        input: X,
+    ) -> O {
+        self.0.forward(device, env, attention, &input)
+    }
+}
+
 /// Normalized spatial attention with a residual sum.
 pub(crate) type VaeAttention<Norm, Qkv, Attend, Project, Add, Flatten = (), Restore = ()> =
-    convolution::Attention<Norm, Flatten, Then<Identity, Full<Qkv, Attend, Project>>, Restore, Add>;
+    convolution::Attention<
+        Norm,
+        Flatten,
+        SpatialAttention<Full<Qkv, Attend, Project>>,
+        Restore,
+        Add,
+    >;
 
 /// Two residual blocks surrounding one attention block.
-pub type VaeMiddle<Residual, Attention> = Sequential<Residual, Sequential<Attention, Residual>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Residual, Attention))]
+pub struct VaeMiddle<Residual, Attention> {
+    #[load(rename = "")]
+    pub first: Residual,
+    #[load(rename = "")]
+    pub attention: Attention,
+    #[load(rename = "")]
+    pub second: Residual,
+}
+
+impl<I, Residual, Attention> !crate::Op<I> for VaeMiddle<Residual, Attention> {}
+
+impl<'s, I, Y, Z, O, FirstState, AttentionState, SecondState, Residual, Attention, Env: Copy>
+    Module<I, Env, &'s mut (FirstState, (AttentionState, SecondState))>
+    for VaeMiddle<Residual, Attention>
+where
+    Residual: Module<I, Env, &'s mut FirstState, Output = Y>
+        + Module<Z, Env, &'s mut SecondState, Output = O>,
+    Attention: Module<Y, Env, &'s mut AttentionState, Output = Z>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (first, (attention, second)): &'s mut (FirstState, (AttentionState, SecondState)),
+        input: I,
+    ) -> O {
+        let hidden = self.first.forward(&mut *device, env, first, input);
+        let hidden = self.attention.forward(&mut *device, env, attention, hidden);
+        self.second.forward(device, env, second, hidden)
+    }
+}
 
 /// Normalization and activation followed by the output convolution.
-pub(crate) type VaeHead<Norm, Activation, Convolution> = Then<Norm, Then<Activation, Convolution>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Norm, Activation, Convolution))]
+pub struct VaeHead<Norm, Activation, Convolution> {
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub convolution: Convolution,
+}
+
+impl<I, Norm, Activation, Convolution> !crate::Op<I> for VaeHead<Norm, Activation, Convolution> {}
+
+impl<
+    's,
+    I,
+    Y,
+    Z,
+    O,
+    NormState,
+    ActivationState,
+    ConvolutionState,
+    Norm,
+    Activation,
+    Convolution,
+    Env: Copy,
+> Module<I, Env, &'s mut (NormState, (ActivationState, ConvolutionState))>
+    for VaeHead<Norm, Activation, Convolution>
+where
+    Norm: Module<I, Env, &'s mut NormState, Output = Y>,
+    Activation: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = Z>,
+    Convolution: for<'z> Module<&'z Z, Env, &'s mut ConvolutionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (norm, (activation, convolution)): &'s mut (NormState, (ActivationState, ConvolutionState)),
+        input: I,
+    ) -> O {
+        let hidden = self.norm.forward(&mut *device, env, norm, input);
+        let hidden = self
+            .activation
+            .forward(&mut *device, env, activation, &hidden);
+        self.convolution.forward(device, env, convolution, &hidden)
+    }
+}
 
 /// The first residual may change channels; each resampler owns its spatial or temporal history.
 pub(crate) type VaeStage<First, Residual, Resample, const REPEATS: usize> =
-    Then<convolution::Stack<First, Residual, REPEATS>, Resample>;
+    convolution::Stage<convolution::Stack<First, Residual, REPEATS>, Resample>;
 
 /// Four resolution levels retain distinct channel, extent and history types; each stage takes the
 /// output of the stage before it, and the head reads the middle's.
-pub(crate) type VaeEncoder<Stem, Down0, Down1, Down2, Last, Residual, Attention, Head> = Sequential<
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Stem, Down0, Down1, Down2, Last, Residual, Attention, Head))]
+pub struct VaeEncoder<Stem, Down0, Down1, Down2, Last, Residual, Attention, Head> {
+    #[load(rename = "")]
+    pub stem: Stem,
+    #[load(rename = "")]
+    pub down0: Down0,
+    #[load(rename = "")]
+    pub down1: Down1,
+    #[load(rename = "")]
+    pub down2: Down2,
+    #[load(rename = "")]
+    pub last: Last,
+    #[load(rename = "")]
+    pub middle: VaeMiddle<Residual, Attention>,
+    #[load(rename = "")]
+    pub head: Head,
+}
+
+impl<I, Stem, Down0, Down1, Down2, Last, Residual, Attention, Head> !crate::Op<I>
+    for VaeEncoder<Stem, Down0, Down1, Down2, Last, Residual, Attention, Head>
+{
+}
+
+impl<
+    's,
+    I,
+    Y0,
+    Y1,
+    Y2,
+    Y3,
+    Y4,
+    Y5,
+    O,
+    StemState,
+    Down0State,
+    Down1State,
+    Down2State,
+    LastState,
+    MiddleState,
+    HeadState,
     Stem,
-    Sequential<
-        Sequential<Down0, Sequential<Down1, Sequential<Down2, Last>>>,
-        Then<VaeMiddle<Residual, Attention>, Head>,
-    >,
->;
+    Down0,
+    Down1,
+    Down2,
+    Last,
+    Residual,
+    Attention,
+    Head,
+    Env: Copy,
+>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            StemState,
+            (
+                (Down0State, (Down1State, (Down2State, LastState))),
+                (MiddleState, HeadState),
+            ),
+        ),
+    > for VaeEncoder<Stem, Down0, Down1, Down2, Last, Residual, Attention, Head>
+where
+    Stem: Module<I, Env, &'s mut StemState, Output = Y0>,
+    Down0: Module<Y0, Env, &'s mut Down0State, Output = Y1>,
+    Down1: Module<Y1, Env, &'s mut Down1State, Output = Y2>,
+    Down2: Module<Y2, Env, &'s mut Down2State, Output = Y3>,
+    Last: Module<Y3, Env, &'s mut LastState, Output = Y4>,
+    VaeMiddle<Residual, Attention>: Module<Y4, Env, &'s mut MiddleState, Output = Y5>,
+    Head: for<'y> Module<&'y Y5, Env, &'s mut HeadState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (stem, ((down0, (down1, (down2, last))), (middle, head))): &'s mut (
+            StemState,
+            (
+                (Down0State, (Down1State, (Down2State, LastState))),
+                (MiddleState, HeadState),
+            ),
+        ),
+        input: I,
+    ) -> O {
+        let hidden = self.stem.forward(&mut *device, env, stem, input);
+        let hidden = self.down0.forward(&mut *device, env, down0, hidden);
+        let hidden = self.down1.forward(&mut *device, env, down1, hidden);
+        let hidden = self.down2.forward(&mut *device, env, down2, hidden);
+        let hidden = self.last.forward(&mut *device, env, last, hidden);
+        let hidden = self.middle.forward(&mut *device, env, middle, hidden);
+        self.head.forward(device, env, head, &hidden)
+    }
+}
 
 /// Latent stem and middle blocks followed by four decoding stages and an output head.
-pub(crate) type VaeDecoder<Stem, Residual, Attention, Up3, Up2, Up1, Last, Head> = Sequential<
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Stem, Residual, Attention, Up3, Up2, Up1, Last, Head))]
+pub struct VaeDecoder<Stem, Residual, Attention, Up3, Up2, Up1, Last, Head> {
+    #[load(rename = "")]
+    pub stem: Stem,
+    #[load(rename = "")]
+    pub middle: VaeMiddle<Residual, Attention>,
+    #[load(rename = "")]
+    pub up3: Up3,
+    #[load(rename = "")]
+    pub up2: Up2,
+    #[load(rename = "")]
+    pub up1: Up1,
+    #[load(rename = "")]
+    pub last: Last,
+    #[load(rename = "")]
+    pub head: Head,
+}
+
+impl<I, Stem, Residual, Attention, Up3, Up2, Up1, Last, Head> !crate::Op<I>
+    for VaeDecoder<Stem, Residual, Attention, Up3, Up2, Up1, Last, Head>
+{
+}
+
+impl<
+    's,
+    I,
+    Y0,
+    Y1,
+    Y2,
+    Y3,
+    Y4,
+    Y5,
+    O,
+    StemState,
+    MiddleState,
+    Up3State,
+    Up2State,
+    Up1State,
+    LastState,
+    HeadState,
     Stem,
-    Sequential<
-        VaeMiddle<Residual, Attention>,
-        Then<Sequential<Up3, Sequential<Up2, Sequential<Up1, Last>>>, Head>,
-    >,
->;
+    Residual,
+    Attention,
+    Up3,
+    Up2,
+    Up1,
+    Last,
+    Head,
+    Env: Copy,
+>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            StemState,
+            (
+                MiddleState,
+                ((Up3State, (Up2State, (Up1State, LastState))), HeadState),
+            ),
+        ),
+    > for VaeDecoder<Stem, Residual, Attention, Up3, Up2, Up1, Last, Head>
+where
+    Stem: Module<I, Env, &'s mut StemState, Output = Y0>,
+    VaeMiddle<Residual, Attention>: Module<Y0, Env, &'s mut MiddleState, Output = Y1>,
+    Up3: Module<Y1, Env, &'s mut Up3State, Output = Y2>,
+    Up2: Module<Y2, Env, &'s mut Up2State, Output = Y3>,
+    Up1: Module<Y3, Env, &'s mut Up1State, Output = Y4>,
+    Last: Module<Y4, Env, &'s mut LastState, Output = Y5>,
+    Head: for<'y> Module<&'y Y5, Env, &'s mut HeadState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (stem, (middle, ((up3, (up2, (up1, last))), head))): &'s mut (
+            StemState,
+            (
+                MiddleState,
+                ((Up3State, (Up2State, (Up1State, LastState))), HeadState),
+            ),
+        ),
+        input: I,
+    ) -> O {
+        let hidden = self.stem.forward(&mut *device, env, stem, input);
+        let hidden = self.middle.forward(&mut *device, env, middle, hidden);
+        let hidden = self.up3.forward(&mut *device, env, up3, hidden);
+        let hidden = self.up2.forward(&mut *device, env, up2, hidden);
+        let hidden = self.up1.forward(&mut *device, env, up1, hidden);
+        let hidden = self.last.forward(&mut *device, env, last, hidden);
+        self.head.forward(device, env, head, &hidden)
+    }
+}
 
 /// Source: Diffusers `src/diffusers/models/autoencoders/autoencoder_kl.py`.
 /// Encoder features parameterize a posterior whose latent is passed to the decoder.

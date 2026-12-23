@@ -2,6 +2,7 @@
 //! over a [`Size`], as `Transformer2DModel<Size<"XL-2-256">, f32, Parallel<1>, X>`.
 //!
 //! - The size fixes every value its compiled transformer holds.
+use crate::Module;
 use crate::models::{Family, Scalar};
 use crate::modules::diffusion::{AdaptiveNorm, SplitGates, SplitModulation};
 use crate::modules::vision::{Patch, SinCos};
@@ -17,7 +18,6 @@ use crate::ops::{
         gated,
     },
 };
-use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::borrow::Borrow;
@@ -93,11 +93,97 @@ pub type Layer = diffusion::Adaptive<
     gated::Add,
 >;
 
-type Modulation<Packed, Split> =
-    Then<Conditioning, Then<Silu, Then<Linear<Hidden, Packed>, Split>>>;
+/// Conditioning, activation, linear projection and split into adaptive modulation parameters.
+#[derive(DeviceSend)]
+pub struct Modulation<Packed: AxisName, Split> {
+    pub conditioning: Conditioning,
+    pub activation: Silu,
+    pub projection: Linear<Hidden, Packed>,
+    pub split: Split,
+}
+
+impl<I, Packed: AxisName, Split> !crate::Op<I> for Modulation<Packed, Split> {}
+
+impl<
+    's,
+    I,
+    C,
+    A,
+    P,
+    O,
+    ConditioningState,
+    ActivationState,
+    ProjectionState,
+    SplitState,
+    Packed: AxisName,
+    Split,
+    Env: Copy,
+>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            ConditioningState,
+            (ActivationState, (ProjectionState, SplitState)),
+        ),
+    > for Modulation<Packed, Split>
+where
+    Conditioning: Module<I, Env, &'s mut ConditioningState, Output = C>,
+    Silu: for<'c> Module<&'c C, Env, &'s mut ActivationState, Output = A>,
+    Linear<Hidden, Packed>: for<'a> Module<&'a A, Env, &'s mut ProjectionState, Output = P>,
+    Split: for<'p> Module<&'p P, Env, &'s mut SplitState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (conditioning, (activation, (projection, split))): &'s mut (
+            ConditioningState,
+            (ActivationState, (ProjectionState, SplitState)),
+        ),
+        input: I,
+    ) -> O {
+        let embedded = self
+            .conditioning
+            .forward(&mut *device, env, conditioning, input);
+        let activated = self
+            .activation
+            .forward(&mut *device, env, activation, &embedded);
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, &activated);
+        self.split.forward(device, env, split, &projected)
+    }
+}
+
+/// Sinusoidal timestep embedding followed by its hidden-width feed-forward projection.
+#[derive(DeviceSend)]
+pub struct TimeEmbedding {
+    pub time: diffusion::Time<Width<256>>,
+    pub mlp: Mlp<Width<256>, Hidden, Hidden, Silu>,
+}
+
+impl<I> !crate::Op<I> for TimeEmbedding {}
+
+impl<'s, 'x, Env: Copy> Module<&'x Scalar, Env, &'s mut ((), ((), ((), ())))> for TimeEmbedding {
+    type Output = Vector<Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (time, mlp): &'s mut ((), ((), ((), ()))),
+        input: &'x Scalar,
+    ) -> Vector<Hidden> {
+        let embedded = self.time.forward(&mut *device, env, time, input);
+        self.mlp.forward(device, env, mlp, &embedded)
+    }
+}
 
 pub type Conditioning = language::ConditionedEmbedding<
-    Then<diffusion::Time<Width<256>>, Mlp<Width<256>, Hidden, Hidden, Silu>>,
+    TimeEmbedding,
     Lookup<HbmTensor<f32, m![1], m![Classes, {Symbol<Hidden>}]>>,
     Add,
 >;

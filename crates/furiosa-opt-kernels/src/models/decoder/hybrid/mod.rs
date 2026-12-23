@@ -1,13 +1,89 @@
 //! Decoders that interleave attention with state-space or linear-attention mixers.
 
 use super::attention::Qwen2Layer;
+use crate::load::Load;
 use crate::modules::{
     attention, feedforward, language, mixing, recurrent, residual, sharing, speculative,
     transformer,
 };
-use crate::{Either, Fork, Interleave};
+use crate::{Either, Interleave, Module};
+use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod bamba;
+
+#[derive(DeviceSend, Load)]
+pub struct ParallelMixer<Attention, Recurrent, Merge> {
+    #[load(rename = "")]
+    pub attention: Attention,
+    #[load(rename = "")]
+    pub recurrent: Recurrent,
+    #[load(rename = "")]
+    pub merge: Merge,
+}
+
+impl<
+    'x,
+    's,
+    X,
+    A,
+    R,
+    O,
+    AttentionState,
+    RecurrentState,
+    MergeState,
+    Attention,
+    Recurrent,
+    Merge,
+    Env: Copy,
+> Module<&'x X, Env, &'s mut ((AttentionState, RecurrentState), MergeState)>
+    for ParallelMixer<Attention, Recurrent, Merge>
+where
+    Attention: Module<&'x X, Env, &'s mut AttentionState, Output = A>,
+    Recurrent: Module<&'x X, Env, &'s mut RecurrentState, Output = R>,
+    Merge: for<'a, 'r> Module<(&'a A, &'r R), Env, &'s mut MergeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((attention, recurrent), merge): &'s mut ((AttentionState, RecurrentState), MergeState),
+        input: &'x X,
+    ) -> O {
+        let attended = self.attention.forward(&mut *device, env, attention, input);
+        let mixed = self.recurrent.forward(&mut *device, env, recurrent, input);
+        self.merge.forward(device, env, merge, (&attended, &mixed))
+    }
+}
+
+#[derive(Clone, DeviceSend, Load)]
+pub struct BatchHead<Head> {
+    #[load(rename = "")]
+    pub head: Head,
+}
+
+impl<'s, I, O, HeadState, Head, const N: usize, Env: Copy>
+    Module<[I; N], Env, &'s mut [HeadState; N]> for BatchHead<Head>
+where
+    Head: Module<I, Env, &'s mut HeadState, Output = O>,
+{
+    type Output = [O; N];
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &'s mut [HeadState; N],
+        inputs: [I; N],
+    ) -> [O; N] {
+        let mut slots = state.iter_mut();
+        inputs.map(|input| {
+            let slot = slots.next().expect("one slot for each input");
+            self.head.forward(&mut *device, env, slot, input)
+        })
+    }
+}
 
 /// Source: vLLM `vllm/model_executor/models/bailing_moe_v3.py`.
 pub type BailingMoeV3ForCausalLM<
@@ -89,19 +165,17 @@ pub type FalconH1ForCausalLM<
 > = language::Decoder<
     Embedding,
     [transformer::PreNorm<
-        residual::Sum<
-            Fork<(
-                attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
-                recurrent::Mamba<
-                    InputProjection,
-                    Convolution,
-                    Selection,
-                    Time,
-                    Recurrence,
-                    OutputGate,
-                    OutputProjection,
-                >,
-            )>,
+        ParallelMixer<
+            attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
+            recurrent::Mamba<
+                InputProjection,
+                Convolution,
+                Selection,
+                Time,
+                Recurrence,
+                OutputGate,
+                OutputProjection,
+            >,
             Add,
         >,
         Mlp,
@@ -671,7 +745,7 @@ pub type JambaForSequenceClassification<
             ORDER,
         >,
     >,
-    crate::Each<language::SequenceHead<Pool, Score>>,
+    BatchHead<language::SequenceHead<Pool, Score>>,
 >;
 
 /// Source: vLLM `vllm/models/kimi_k3/nvidia/dspark_mla.py`.
@@ -882,7 +956,7 @@ pub type Lfm2BidirectionalModel<
         >,
         Norm,
     >,
-    crate::Each<Pool>,
+    BatchHead<Pool>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/lfm2.py`.
@@ -1012,7 +1086,7 @@ pub type ColBERTLfm2Model<
         SECOND_LAYERS,
         ORDER,
     >,
-    crate::Each<MultiVector>,
+    BatchHead<MultiVector>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/olmo_hybrid.py`.

@@ -9,17 +9,18 @@
 //! [`TOKENS`] rows are pixel patches. Tile extraction, stitching and blending are caller work.
 
 use super::embeddings::Chips;
-use crate::load::Named;
-use crate::modules::{attention, feedforward, residual::Residual as ResidualBlock};
+use super::transformer::Unpositioned;
+use crate::load::{Load, Named};
+use crate::modules::{attention, feedforward};
 use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
 use crate::ops::index::scatter::{RegisterShape, Registers, Run};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::form::{Weight, rounded::Bf16Rounded};
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use crate::tensor::scalar::F32;
-use crate::{First, Layers, Rolled, Sequential, Then};
+use crate::{Layers, Module, Rolled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -32,53 +33,199 @@ pub mod qkv;
 pub mod rotation;
 pub mod tiling;
 
+/// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Embedding, Layers, Norm, Head))]
+pub struct VideoDecoder<Embedding, Layers, Norm, Head> {
+    #[load(rename = "")]
+    pub embedding: Embedding,
+    #[load(rename = "decoder.transformer_blocks")]
+    pub layers: Layers,
+    #[load(rename = "decoder.norm_out")]
+    pub norm: Norm,
+    #[load(rename = "decoder.proj_out")]
+    pub head: Head,
+}
+
+impl<I, Embedding, Layers, Norm, Head> !crate::Op<I>
+    for VideoDecoder<Embedding, Layers, Norm, Head>
+{
+}
+
+impl<
+    's,
+    I,
+    E,
+    L,
+    N,
+    O,
+    EmbeddingState,
+    LayersState,
+    NormState,
+    HeadState,
+    Embedding,
+    Layers,
+    Norm,
+    Head,
+    Env: Copy,
+> Module<I, Env, &'s mut ((EmbeddingState, LayersState), (NormState, HeadState))>
+    for VideoDecoder<Embedding, Layers, Norm, Head>
+where
+    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = E>,
+    Layers: Module<E, Env, &'s mut LayersState, Output = L>,
+    Norm: for<'l> Module<&'l L, Env, &'s mut NormState, Output = N>,
+    Head: for<'n> Module<&'n N, Env, &'s mut HeadState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((embedding, layers), (norm, head)): &'s mut (
+            (EmbeddingState, LayersState),
+            (NormState, HeadState),
+        ),
+        input: I,
+    ) -> O {
+        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
+        let hidden = self.layers.forward(&mut *device, env, layers, hidden);
+        let hidden = self.norm.forward(&mut *device, env, norm, &hidden);
+        self.head.forward(device, env, head, &hidden)
+    }
+}
+
+/// Folds the input projection, then overwrites learned registers and the zero class row.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Input, Registers))]
+pub struct VideoEmbedding<Input, Registers> {
+    #[load(rename = "")]
+    pub input: Input,
+    #[load(rename = "decoder.register_tokens")]
+    pub registers: Registers,
+}
+
+impl<I, Input, Registers> !crate::Op<I> for VideoEmbedding<Input, Registers> {}
+
+impl<'s, I, Y, O, InputState, RegistersState, Input, Registers, Env: Copy>
+    Module<I, Env, &'s mut (InputState, RegistersState)> for VideoEmbedding<Input, Registers>
+where
+    Input: Module<I, Env, &'s mut InputState, Output = Y>,
+    Registers: Module<Y, Env, &'s mut RegistersState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (input_state, registers): &'s mut (InputState, RegistersState),
+        input: I,
+    ) -> O {
+        let embedded = self.input.forward(&mut *device, env, input_state, input);
+        self.registers.forward(device, env, registers, embedded)
+    }
+}
+
+/// Pre-norm attention and feed-forward residuals with learned branch scales.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Attention, FeedForward, Norm, Scale))]
+pub struct VideoLayer<Attention, FeedForward, Norm, Scale> {
+    pub norm1: Norm,
+    pub attn: Attention,
+    pub scale1: Scale,
+    pub norm2: Norm,
+    pub ff: FeedForward,
+    pub scale2: Scale,
+}
+
+impl<X, Attention, FeedForward, Norm, Scale> !crate::Op<X>
+    for VideoLayer<Attention, FeedForward, Norm, Scale>
+{
+}
+
+impl<
+    's,
+    X,
+    N1,
+    A,
+    H,
+    N2,
+    F,
+    O,
+    AttentionState,
+    FeedForwardState,
+    Attention,
+    FeedForward,
+    Norm,
+    Scale,
+    Env: Copy,
+> Module<X, Env, &'s mut (AttentionState, FeedForwardState)>
+    for VideoLayer<Attention, FeedForward, Norm, Scale>
+where
+    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = N1>
+        + for<'d, 'h> Module<&'h H, Env, &'d mut (), Output = N2>,
+    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
+    Scale: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = H>
+        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (attention, feedforward): &'s mut (AttentionState, FeedForwardState),
+        input: X,
+    ) -> O {
+        let normalized = self.norm1.forward(&mut *device, env, &mut (), &input);
+        let branch = self.attn.forward(&mut *device, env, attention, &normalized);
+        let hidden = self
+            .scale1
+            .forward(&mut *device, env, &mut (), (&input, &branch));
+        let normalized = self.norm2.forward(&mut *device, env, &mut (), &hidden);
+        let branch = self.ff.forward(&mut *device, env, feedforward, &normalized);
+        self.scale2
+            .forward(device, env, &mut (), (&hidden, &branch))
+    }
+}
+
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/vae.py
 /// The upstream video-decoder component contract, bound to one latent tile per chip.
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
 /// `X` chooses retained storage; `&X` borrows those same leaves for execution.
-pub type Decoder<C = Chips, X = Hbm> = Then<
-    Sequential<
-        Embedding<C, X>,
-        Named<"decoder.transformer_blocks", Layers<[Layer<C, X>; DEPTH], Rolled>>,
-    >,
-    Then<Named<"decoder.norm_out", FinalNorm<C, X>>, Named<"decoder.proj_out", Head<C, X>>>,
+pub type Decoder<C = Chips, X = Hbm> = VideoDecoder<
+    Embedding<C, X>,
+    Layers<[Layer<C, X>; DEPTH], Rolled>,
+    FinalNorm<C, X>,
+    Head<C, X>,
 >;
 
 /// Fold the input projection, then overwrite four learned registers and the zero class row.
-pub type Embedding<C = Chips, X = Hbm> = Sequential<
+pub type Embedding<C = Chips, X = Hbm> = VideoEmbedding<
     input::Input<C, X>,
-    Named<
-        "decoder.register_tokens",
-        Registers<
-            Hidden,
-            TOKENS,
-            REGISTER_ROWS,
-            C,
-            Bf16Rounded<C, RegisterRows, <X as Memory>::Tensor<f32, C, RegisterRows>>,
-            { RegisterShape::Batched(LEARNED_REGISTERS) },
-        >,
+    Registers<
+        Hidden,
+        TOKENS,
+        REGISTER_ROWS,
+        C,
+        Bf16Rounded<C, RegisterRows, <X as Memory>::Tensor<f32, C, RegisterRows>>,
+        { RegisterShape::Batched(LEARNED_REGISTERS) },
     >,
 >;
 
 type RegisterRows = m![{ Symbol<Run<REGISTER_ROWS>> }, Hidden];
 
 /// One FP32 pre-norm transformer layer, with independent attention and MLP scales.
-pub type Layer<C = Chips, X = Hbm> = Sequential<
-    ResidualBlock<
-        Named<"norm1", Norm<C, X>>,
-        Named<"attn", Attention<C, X>>,
-        Named<"scale1", Add<C, X>>,
-    >,
-    ResidualBlock<Named<"norm2", Norm<C, X>>, Named<"ff", Mlp<C, X>>, Named<"scale2", Add<C, X>>>,
->;
+pub type Layer<C = Chips, X = Hbm> = VideoLayer<Attention<C, X>, Mlp<C, X>, Norm<C, X>, Add<C, X>>;
 
 /// Empty child states for attention and the feed-forward network, in layer order.
 pub type LayerState = ((((), ((), (), ())), ()), ((), ((), ())));
 
 /// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
 pub type Attention<C = Chips, X = Hbm> = attention::Full<
-    Sequential<
-        First,
+    Unpositioned<
         attention::NormalizedQkv<
             Named<"to_qkv", qkv::Projection<C, X>>,
             UnitDivision<HeadWidth, EPSILON>,

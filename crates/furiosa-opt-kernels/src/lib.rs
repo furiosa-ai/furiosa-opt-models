@@ -20,10 +20,7 @@ pub mod load;
 mod module;
 pub use module::{Begin, Module, Op};
 pub(crate) use modules::generic::Order;
-pub use modules::generic::{
-    Branch, Each, First, Fork, Identity, Interleave, Layers, Repeat, Rolled, Sequential, Then,
-    Unrolled,
-};
+pub use modules::generic::{Branch, Interleave, Layers, Repeat, Rolled, Unrolled};
 pub(crate) use modules::generic::{Collection, Either};
 
 pub mod models;

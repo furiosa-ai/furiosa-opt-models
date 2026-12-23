@@ -1,7 +1,7 @@
 //! Class-conditioned DDIM generation; noise and the complete timestep schedule are caller inputs.
 use super::{Channels, Columns, Height, IN_CHANNELS, OUT_CHANNELS, SAMPLE_SIZE};
+use crate::Module;
 use crate::models::Scalar;
-use crate::{First, Identity, Then};
 use crate::{
     models::diffusion::autoencoder,
     modules::diffusion::{self, ddim},
@@ -12,10 +12,38 @@ use crate::{
 };
 use furiosa_opt_std::prelude::*;
 
+/// Passes the caller's class conditioning directly to the denoiser.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct PassCondition;
+
+impl<X> !crate::Op<X> for PassCondition {}
+
+impl<X, Env> Module<X, Env, &mut ()> for PassCondition {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+        input
+    }
+}
+
+/// Selects the initial noise sample, ignoring the class conditioning.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct SelectNoise;
+
+impl<X> !crate::Op<X> for SelectNoise {}
+
+impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for SelectNoise {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (noise, _): (X, Y)) -> X {
+        noise
+    }
+}
+
 /// Class-conditioned DDIM integration followed by latent decoding.
 pub type Model = diffusion::Pipeline<
-    Identity,
-    First,
+    PassCondition,
+    SelectNoise,
     diffusion::Sampler<diffusion::Guider<super::Model, Combination>, Update>,
     Decode,
 >;
@@ -27,7 +55,36 @@ pub type Combination = guidance::Combine<PredictionShape, SampleShape>;
 pub type Update = ddim::Update<SampleShape, Training>;
 
 /// Reverses latent scaling, decodes RGB, and clips pixels to [0, 1].
-pub type Decode = Then<Scale<guidance::Factor>, Then<Decoder, Denormalize>>;
+#[derive(DeviceSend)]
+pub struct Decode {
+    pub scale: Scale<guidance::Factor>,
+    pub decoder: Decoder,
+    pub denormalize: Denormalize,
+}
+
+impl<I> !crate::Op<I> for Decode {}
+
+impl<'s, I, S, D, O, ScaleState, DecoderState, DenormalizeState, Env: Copy>
+    Module<I, Env, &'s mut (ScaleState, (DecoderState, DenormalizeState))> for Decode
+where
+    Scale<guidance::Factor>: Module<I, Env, &'s mut ScaleState, Output = S>,
+    Decoder: for<'a> Module<&'a S, Env, &'s mut DecoderState, Output = D>,
+    Denormalize: for<'d> Module<&'d D, Env, &'s mut DenormalizeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (scale, (decoder, denormalize)): &'s mut (ScaleState, (DecoderState, DenormalizeState)),
+        input: I,
+    ) -> O {
+        let scaled = self.scale.forward(&mut *device, env, scale, input);
+        let decoded = self.decoder.forward(&mut *device, env, decoder, &scaled);
+        self.denormalize.forward(device, env, denormalize, &decoded)
+    }
+}
 
 /// Three-stage convolutional decoder with a projected four-channel latent.
 pub type Decoder = autoencoder::Decoder<

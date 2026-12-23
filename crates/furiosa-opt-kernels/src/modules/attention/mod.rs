@@ -393,6 +393,22 @@ mod tests {
         }
     }
 
+    struct Unpositioned;
+
+    impl<E> Module<((i32, i32), &()), E, &mut ()> for Unpositioned {
+        type Output = (i32, i32);
+
+        fn forward(
+            &self,
+            _: &mut Device,
+            _: E,
+            _: &mut (),
+            (qk, _): ((i32, i32), &()),
+        ) -> (i32, i32) {
+            qk
+        }
+    }
+
     /// The query, key and value projections each read and write only their own slot.
     #[test]
     fn projects_each_on_its_own_slot() {
@@ -449,7 +465,7 @@ mod tests {
                     key: Accumulate(2),
                     value: Accumulate(3),
                 },
-                positions: crate::First,
+                positions: Unpositioned,
             },
             cache: KeyValue {
                 write: Place,

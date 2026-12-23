@@ -5,7 +5,7 @@
 //!   projection forms are [`decoder::Projections`]; every default is the served 12B checkpoint,
 //!   whose axes this module declares.
 
-use crate::Sequential;
+use crate::load::Load;
 use crate::models::Family;
 use crate::models::config::decoder::Language;
 use crate::models::config::{
@@ -27,7 +27,7 @@ use crate::ops::pointwise::add;
 use crate::ops::pointwise::multiply;
 use crate::tensor::cache::Blocks;
 use crate::tensor::scalar::Value;
-use crate::{Branch, Then};
+use crate::{Branch, Module};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData, num::NonZeroUsize};
@@ -71,8 +71,37 @@ pub type Body<
     const O: &'static [Branch] = ORDER,
 > = Model<G, P, S, F, O>::Body;
 
+#[derive(DeviceSend, Load)]
+pub struct ScaledEmbedding<Table, Scale> {
+    #[load(rename = "")]
+    pub table: Table,
+    #[load(rename = "")]
+    pub scale: Scale,
+}
+
+impl<'s, I, Embedded, O, TableState, ScaleState, Table, Scale, Env: Copy>
+    Module<I, Env, &'s mut (TableState, ScaleState)> for ScaledEmbedding<Table, Scale>
+where
+    Table: Module<I, Env, &'s mut TableState, Output = Embedded>,
+    Scale: for<'e> Module<&'e Embedded, Env, &'s mut ScaleState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (table, scale): &'s mut (TableState, ScaleState),
+        input: I,
+    ) -> O {
+        let embedded = self.table.forward(&mut *device, env, table, input);
+        self.scale.forward(device, env, scale, &embedded)
+    }
+}
+
 /// Token lookup scaled by the factor its configuration fixes.
-pub type Embedding<Vocabulary, Hidden> = Then<embedding::Embedding<Vocabulary, Hidden>, Scale>;
+pub type Embedding<Vocabulary, Hidden> =
+    ScaledEmbedding<embedding::Embedding<Vocabulary, Hidden>, Scale>;
 
 type Scale = multiply::Scale<HbmTensor<f32, Chip, m![1 # 8]>>;
 
@@ -110,9 +139,64 @@ pub type Qkv<Hidden, Queries, A, P> = attention::Projection<
     >,
 >;
 
+#[derive(DeviceSend, Load)]
+pub struct SoftcappedHead<Projection, Scale> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub reciprocal: Scale,
+    #[load(rename = "")]
+    pub cap: Scale,
+}
+
+impl<
+    's,
+    I,
+    Logits,
+    Scaled,
+    Capped,
+    O,
+    ProjectionState,
+    ReciprocalState,
+    TanhState,
+    CapState,
+    Projection,
+    Scale,
+    Env: Copy,
+> Module<I, Env, &'s mut (((ProjectionState, ReciprocalState), TanhState), CapState)>
+    for SoftcappedHead<Projection, Scale>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Logits>,
+    Scale: for<'l> Module<&'l Logits, Env, &'s mut ReciprocalState, Output = Scaled>
+        + for<'c> Module<&'c Capped, Env, &'s mut CapState, Output = O>,
+    Tanh: for<'x> Module<&'x Scaled, Env, &'s mut TanhState, Output = Capped>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (((projection, reciprocal), tanh), cap): &'s mut (
+            ((ProjectionState, ReciprocalState), TanhState),
+            CapState,
+        ),
+        input: I,
+    ) -> O {
+        let logits = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        let scaled = self
+            .reciprocal
+            .forward(&mut *device, env, reciprocal, &logits);
+        let capped = Tanh.forward(&mut *device, env, tanh, &scaled);
+        self.cap.forward(device, env, cap, &capped)
+    }
+}
+
 /// Tied vocabulary projection whose logits `z` become `c * tanh(z / c)`.
 pub type Head<Vocabulary, Hidden> =
-    Then<Then<Then<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>, Tanh>, Scale>;
+    SoftcappedHead<Affine<HbmTensor<bf16, Chip, m![Vocabulary, Hidden]>, ()>, Scale>;
 
 /// Token id, semantic attention context and writable sliding/full layer-cache arrays.
 pub type Context<
@@ -458,6 +542,184 @@ impl<G: Shape, P: Forms, const S: usize, const F: usize, const O: &'static [Bran
     }
 }
 
+#[derive(DeviceSend, Load)]
+pub struct PositionedPatch<Patch, Position> {
+    #[load(rename = "")]
+    pub patch: Patch,
+    #[load(rename = "")]
+    pub position: Position,
+}
+
+impl<'s, I, Patched, O, PatchState, PositionState, Patch, Position, Env: Copy>
+    Module<I, Env, &'s mut (PatchState, PositionState)> for PositionedPatch<Patch, Position>
+where
+    Patch: Module<I, Env, &'s mut PatchState, Output = Patched>,
+    Position: for<'p> Module<&'p Patched, Env, &'s mut PositionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (patch, position): &'s mut (PatchState, PositionState),
+        input: I,
+    ) -> O {
+        let patched = self.patch.forward(&mut *device, env, patch, input);
+        self.position.forward(device, env, position, &patched)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct VisionQkv<Qkv, QueryNorm, KeyNorm, ValueNorm, Position> {
+    #[load(rename = "")]
+    pub qkv: Qkv,
+    #[load(rename = "")]
+    pub query_norm: QueryNorm,
+    #[load(rename = "")]
+    pub key_norm: KeyNorm,
+    #[load(rename = "")]
+    pub value_norm: ValueNorm,
+    #[load(rename = "")]
+    pub position: Position,
+}
+
+impl<
+    's,
+    I,
+    Q,
+    K,
+    V,
+    Nq,
+    Nk,
+    Nv,
+    O,
+    QkvState,
+    QueryNormState,
+    KeyNormState,
+    ValueNormState,
+    PositionState,
+    Qkv,
+    QueryNorm,
+    KeyNorm,
+    ValueNorm,
+    Position,
+    Env: Copy,
+>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            (QkvState, (QueryNormState, KeyNormState, ValueNormState)),
+            PositionState,
+        ),
+    > for VisionQkv<Qkv, QueryNorm, KeyNorm, ValueNorm, Position>
+where
+    Qkv: Module<I, Env, &'s mut QkvState, Output = (Q, K, V)>,
+    QueryNorm: Module<Q, Env, &'s mut QueryNormState, Output = Nq>,
+    KeyNorm: Module<K, Env, &'s mut KeyNormState, Output = Nk>,
+    ValueNorm: Module<V, Env, &'s mut ValueNormState, Output = Nv>,
+    Position: for<'p> Module<&'p (Nq, Nk, Nv), Env, &'s mut PositionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((qkv, (query_norm, key_norm, value_norm)), position): &'s mut (
+            (QkvState, (QueryNormState, KeyNormState, ValueNormState)),
+            PositionState,
+        ),
+        input: I,
+    ) -> O {
+        let (query, key, value) = self.qkv.forward(&mut *device, env, qkv, input);
+        let query = self
+            .query_norm
+            .forward(&mut *device, env, query_norm, query);
+        let key = self.key_norm.forward(&mut *device, env, key_norm, key);
+        let value = self
+            .value_norm
+            .forward(&mut *device, env, value_norm, value);
+        self.position
+            .forward(device, env, position, &(query, key, value))
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct VisionHead<Pool, Select, Standardize> {
+    #[load(rename = "")]
+    pub pool: Pool,
+    #[load(rename = "")]
+    pub select: Select,
+    #[load(rename = "")]
+    pub standardize: Standardize,
+}
+
+impl<
+    's,
+    I,
+    Pooled,
+    Selected,
+    O,
+    PoolState,
+    SelectState,
+    StandardizeState,
+    Pool,
+    Select,
+    Standardize,
+    Env: Copy,
+> Module<I, Env, &'s mut (PoolState, (SelectState, StandardizeState))>
+    for VisionHead<Pool, Select, Standardize>
+where
+    Pool: Module<I, Env, &'s mut PoolState, Output = Pooled>,
+    Select: for<'p> Module<&'p Pooled, Env, &'s mut SelectState, Output = Selected>,
+    Standardize: for<'x> Module<&'x Selected, Env, &'s mut StandardizeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (pool, (select, standardize)): &'s mut (PoolState, (SelectState, StandardizeState)),
+        input: I,
+    ) -> O {
+        let pooled = self.pool.forward(&mut *device, env, pool, input);
+        let selected = self.select.forward(&mut *device, env, select, &pooled);
+        self.standardize
+            .forward(device, env, standardize, &selected)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct ScaledLayer<Layer, Scale> {
+    #[load(rename = "")]
+    pub layer: Layer,
+    #[load(rename = "")]
+    pub scale: Scale,
+}
+
+impl<'s, I, Hidden, O, LayerState, ScaleState, Layer, Scale, Env: Copy>
+    Module<I, Env, &'s mut (LayerState, ScaleState)> for ScaledLayer<Layer, Scale>
+where
+    Layer: Module<I, Env, &'s mut LayerState, Output = Hidden>,
+    Scale: for<'h> Module<&'h Hidden, Env, &'s mut ScaleState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (layer, scale): &'s mut (LayerState, ScaleState),
+        input: I,
+    ) -> O {
+        let hidden = self.layer.forward(&mut *device, env, layer, input);
+        self.scale.forward(device, env, scale, &hidden)
+    }
+}
+
 /// Source: Transformers `src/transformers/models/gemma4/modeling_gemma4.py`, line 1985.
 pub(super) type Vision<
     Patch,
@@ -477,18 +739,14 @@ pub(super) type Vision<
     Standardize,
     const DEPTH: usize,
 > = language::Encoder<
-    Then<Patch, PatchPosition>,
+    PositionedPatch<Patch, PatchPosition>,
     [transformer::SandwichNorm<
-        attention::Full<
-            Then<Sequential<Qkv, (QueryNorm, KeyNorm, ValueNorm)>, Position>,
-            Attend,
-            Project,
-        >,
+        attention::Full<VisionQkv<Qkv, QueryNorm, KeyNorm, ValueNorm, Position>, Attend, Project>,
         Mlp,
         Norm,
         Add,
     >; DEPTH],
-    Then<Pool, Then<Select, Standardize>>,
+    VisionHead<Pool, Select, Standardize>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/gemma4_mm.py`.
@@ -554,7 +812,7 @@ pub type Gemma4ForConditionalGeneration<
         ProjectMedia,
         MergeMedia,
     >,
-    [Then<
+    [ScaledLayer<
         transformer::SandwichNorm<
             attention::Cached<
                 SlidingQkv,
@@ -570,7 +828,7 @@ pub type Gemma4ForConditionalGeneration<
         >,
         Scale,
     >; SLIDING_LAYERS],
-    [Then<
+    [ScaledLayer<
         transformer::SandwichNorm<
             attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
             Mlp,
@@ -609,7 +867,7 @@ pub type Gemma4ForCausalLM<
     const ORDER: &'static [crate::Branch],
 > = language::Hybrid<
     Embedding,
-    [crate::Then<
+    [ScaledLayer<
         transformer::SandwichNorm<
             attention::Cached<
                 SlidingQkv,
@@ -625,7 +883,7 @@ pub type Gemma4ForCausalLM<
         >,
         Scale,
     >; SLIDING_LAYERS],
-    [crate::Then<
+    [ScaledLayer<
         transformer::SandwichNorm<
             attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
             Mlp,

@@ -3,6 +3,7 @@
 //!
 //! - A size's [`Geometry`] is what its checkpoints declare beyond the transformer all sizes share:
 //!   `"dev"` embeds learned guidance, `"schnell"` does not.
+use crate::load::Load;
 use crate::models::{Family, Scalar};
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
 use crate::modules::{attention, diffusion, feedforward};
@@ -19,14 +20,14 @@ use crate::ops::{
     },
     rotary,
 };
-use crate::{Identity, Module, Sequential, Then};
+use crate::tensor::memory::residency::Residency;
+use crate::{Layers, Module, Unrolled};
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 pub use super::dit::Width;
-use crate::{Each, Layers, Unrolled};
 
 pub mod pipeline;
 
@@ -142,7 +143,34 @@ impl<T: AxisName, G: Guidance, Env: Copy> Module<((&Scalar, &G::Input), &Encoded
     }
 }
 
-pub type TimeEmbedding = Then<diffusion::Time<Width<256>>, Mlp<Width<256>, Width<3072>, Silu>>;
+/// Sinusoidal time or guidance embedding followed by its feed-forward projection.
+#[derive(DeviceSend)]
+pub struct TimeEmbedding {
+    pub time: diffusion::Time<Width<256>>,
+    pub mlp: Mlp<Width<256>, Width<3072>, Silu>,
+}
+
+impl<I> !crate::Op<I> for TimeEmbedding {}
+
+impl<'s, I, E, O, TimeState, MlpState, Env: Copy> Module<I, Env, &'s mut (TimeState, MlpState)>
+    for TimeEmbedding
+where
+    diffusion::Time<Width<256>>: Module<I, Env, &'s mut TimeState, Output = E>,
+    Mlp<Width<256>, Width<3072>, Silu>: for<'e> Module<&'e E, Env, &'s mut MlpState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (time, mlp): &'s mut (TimeState, MlpState),
+        input: I,
+    ) -> O {
+        let embedded = self.time.forward(&mut *device, env, time, input);
+        self.mlp.forward(device, env, mlp, &embedded)
+    }
+}
 
 type Mlp<I, O, A> = feedforward::Mlp<Linear<I, Width<3072>>, A, Linear<Width<3072>, O>>;
 
@@ -234,7 +262,42 @@ type Dual<I, T> = diffusion::Dual<
     >,
 >;
 
-type Modulation<O, Split> = Then<Silu, Then<Linear<Width<3072>, O>, Split>>;
+/// Activates the conditioning vector, projects it and splits its modulation parameters.
+#[derive(DeviceSend)]
+pub struct Modulation<O: AxisName, Split> {
+    pub activation: Silu,
+    pub projection: Linear<Width<3072>, O>,
+    pub split: Split,
+}
+
+impl<I, O: AxisName, Split> !crate::Op<I> for Modulation<O, Split> {}
+
+impl<'s, I, A, P, Out, ActivationState, ProjectionState, SplitState, O: AxisName, Split, Env: Copy>
+    Module<I, Env, &'s mut (ActivationState, (ProjectionState, SplitState))>
+    for Modulation<O, Split>
+where
+    Silu: Module<I, Env, &'s mut ActivationState, Output = A>,
+    Linear<Width<3072>, O>: for<'a> Module<&'a A, Env, &'s mut ProjectionState, Output = P>,
+    Split: for<'p> Module<&'p P, Env, &'s mut SplitState, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (activation, (projection, split)): &'s mut (ActivationState, (ProjectionState, SplitState)),
+        input: I,
+    ) -> Out {
+        let activated = self
+            .activation
+            .forward(&mut *device, env, activation, input);
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, &activated);
+        self.split.forward(device, env, split, &projected)
+    }
+}
 
 pub type FeedForward =
     feedforward::Mlp<Linear<Width<3072>, Width<12288>>, NewGelu, Linear<Width<12288>, Width<3072>>>;
@@ -268,11 +331,79 @@ impl<A: AxisName, B: AxisName, Env: Copy> Module<(&Qkv<A>, &Qkv<B>), Env, &mut (
 
 type Attend = Attention<PhantomData<Heads>, Scalar>;
 
+/// Projects QKV from hidden rows and applies joint rotary positions to the projected triple.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Qkv, Position))]
+pub struct PositionedQkv<Qkv, Position> {
+    #[load(rename = "")]
+    pub qkv: Qkv,
+    #[load(rename = "")]
+    pub position: Position,
+}
+
+impl<I, Qkv, Position> !crate::Op<I> for PositionedQkv<Qkv, Position> {}
+
+impl<'s, X, P, Y, O, QkvState, PositionState, Qkv, Position, Env: Copy>
+    Module<(X, P), Env, &'s mut ((QkvState, ()), PositionState)> for PositionedQkv<Qkv, Position>
+where
+    Qkv: Module<X, Env, &'s mut QkvState, Output = Y>,
+    Position: Module<(Y, P), Env, &'s mut PositionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((qkv, ()), position): &'s mut ((QkvState, ()), PositionState),
+        (input, positions): (X, P),
+    ) -> O {
+        let projected = self.qkv.forward(&mut *device, env, qkv, input);
+        self.position
+            .forward(device, env, position, (projected, positions))
+    }
+}
+
+/// Up-projects hidden rows and applies the single-stream feed-forward activation.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Projection, Activation))]
+pub struct ActivatedUp<Projection, Activation> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub activation: Activation,
+}
+
+impl<I, Projection, Activation> !crate::Op<I> for ActivatedUp<Projection, Activation> {}
+
+impl<'s, I, Y, O, ProjectionState, ActivationState, Projection, Activation, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, ActivationState)>
+    for ActivatedUp<Projection, Activation>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
+    Activation: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, activation): &'s mut (ProjectionState, ActivationState),
+        input: I,
+    ) -> O {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        self.activation.forward(device, env, activation, &projected)
+    }
+}
+
 type Single = diffusion::Single<
     Modulation<Width<9216>, SplitGate<Width<3072>>>,
     AdaptiveNorm,
-    attention::Full<Sequential<(Projection, Identity), rotary::Adjacent<Head>>, Attend, ()>,
-    Then<Linear<Width<3072>, Width<12288>>, NewGelu>,
+    attention::Full<PositionedQkv<Projection, rotary::Adjacent<Head>>, Attend, ()>,
+    ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
     sequence::Columns<Width<15360>>,
     Linear<Width<15360>, Width<3072>>,
     gated::Add,
@@ -549,17 +680,14 @@ pub type Flux2Transformer2DModel<
                 SingleModulation,
                 SingleNorm,
                 attention::Full<
-                    Sequential<
-                        (
-                            attention::NormalizedQkv<SingleQkv, SingleQueryNorm, SingleKeyNorm>,
-                            crate::Identity,
-                        ),
+                    PositionedQkv<
+                        attention::NormalizedQkv<SingleQkv, SingleQueryNorm, SingleKeyNorm>,
                         Position,
                     >,
                     SingleAttend,
                     (),
                 >,
-                crate::Then<SingleUp, SingleActivation>,
+                ActivatedUp<SingleUp, SingleActivation>,
                 SingleJoin,
                 SingleProjection,
                 SingleGate,
@@ -568,13 +696,41 @@ pub type Flux2Transformer2DModel<
         >,
         SplitTokens,
     >,
-    Sequential<diffusion::Head<OutputModulation, OutputNorm, OutputProjection>, Restore>,
+    super::RestoredHead<diffusion::Head<OutputModulation, OutputNorm, OutputProjection>, Restore>,
 >;
+
+/// Encodes each conditioning branch independently using the shared encoder.
+#[derive(Clone, DeviceSend)]
+pub struct ConditionBatch<Encoder>(pub Encoder);
+
+impl<I, Encoder> !crate::Op<I> for ConditionBatch<Encoder> {}
+
+impl<'s, I, O, Encoder, EncoderState, const N: usize, Env: Copy>
+    Module<[I; N], Env, &'s mut [EncoderState; N]> for ConditionBatch<Encoder>
+where
+    Encoder: Module<I, Env, &'s mut EncoderState, Output = O>,
+{
+    type Output = [O; N];
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &'s mut [EncoderState; N],
+        inputs: [I; N],
+    ) -> [O; N] {
+        let mut slots = state.iter_mut();
+        inputs.map(|input| {
+            let slot = slots.next().expect("one slot for each input");
+            self.0.forward(&mut *device, env, slot, input)
+        })
+    }
+}
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/flux/pipeline_flux.py`.
 /// CLIP pooled features, T5 token features and rotary phases condition the denoiser.
 pub type FluxPipeline<Clip, T5, Rotary, Prepare, Predict, Update, Decode> = diffusion::Pipeline<
-    Each<encode::Model<Clip, T5, Rotary>>,
+    ConditionBatch<encode::Model<Clip, T5, Rotary>>,
     Prepare,
     diffusion::Sampler<Predict, Update>,
     Decode,

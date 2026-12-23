@@ -6,9 +6,12 @@
 //! - Every size normalizes its queries and keys head by head, over 128-feature heads.
 //! - [`Model`] and [`Body`] are the catalog's composition, over the [`Qwen3Moe`] template.
 
-use crate::models::decoder::attention::{Chunks, Geometry, mixtral::DbrxForCausalLM};
+use crate::models::decoder::ProjectedHeads;
+use crate::models::decoder::attention::{
+    Chunks, Geometry,
+    mixtral::{DbrxForCausalLM, NormalizedRouter, RowHead},
+};
 use crate::models::{Family, config};
-use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};
@@ -27,10 +30,8 @@ use crate::ops::{
 };
 use crate::specialize::attention::Strategy;
 use crate::tensor::form::Weight;
-use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
-use crate::tensor::{axis::Single, scalar::F32};
-use crate::{Identity, Sequential, Then};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -80,7 +81,7 @@ type Qkv<H, Q, K> = attention::Projection<
     Projection<H, KvWidth<K>, K>,
 >;
 
-type Projection<H, Width, Count> = Sequential<Linear<H, Width>, Reshape<m![Count, Head]>>;
+type Projection<H, Width, Count> = ProjectedHeads<Linear<H, Width>, m![Count, Head]>;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
@@ -90,10 +91,8 @@ type Attend<Q, K> = Attention<
     { Strategy::Windows },
 >;
 
-type Router<H, const E: usize, const S: usize> = Sequential<
-    Then<Then<Reshape<m![Single, H]>, Gate<H, E>>, TopK<ExpertCount<E>, Selected<S>>>,
-    (Identity, Normalize),
->;
+type Router<H, const E: usize, const S: usize> =
+    NormalizedRouter<H, Gate<H, E>, TopK<ExpertCount<E>, Selected<S>>>;
 
 type Gate<H, const E: usize> = Affine<
     HbmTensor<bf16, m![1], m![{Symbol<ExpertCount<E>>}, H]>,
@@ -105,8 +104,7 @@ type ExpertMlp<H, I, const E: usize> =
 
 type Norm<H> = RmsNorm<H, EPSILON>;
 
-type HeadProjection<H, V> =
-    Sequential<Then<Reshape<m![Single, H]>, HeadMatrix<H, V>>, Reshape<m![V]>>;
+type HeadProjection<H, V> = RowHead<H, V, HeadMatrix<H, V>>;
 
 type HeadMatrix<H, V> =
     Affine<HbmTensor<bf16, m![1], m![V, H]>, [HbmTensor<bf16, m![1], m![V]>; 0]>;

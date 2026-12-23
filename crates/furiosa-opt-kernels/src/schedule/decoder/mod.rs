@@ -28,7 +28,6 @@
 
 use crate::Begin;
 use crate::Module;
-use crate::load::Named;
 use crate::models::decoder::Form;
 use crate::models::decoder::attention::qwen3::{self, LmHead, QueryHeads, fp8};
 use crate::models::decoder::attention::{
@@ -38,9 +37,9 @@ use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
 use crate::modules::generic::collection::View;
-use crate::modules::language::{Backbone, Call, Classifier, Selected};
+use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
-use crate::modules::residual::Residual;
+use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
 use crate::ops::index::{gather::Gather, scatter::Scatter};
@@ -59,7 +58,6 @@ use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::Chip;
-use crate::{Sequential, Then};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -108,7 +106,7 @@ type QueryRows<Z> =
 type KeyRows<Z> = HbmTensor<bf16, Chip, m![{ Symbol<Reach<Z>> }, KvHeads, Head]>;
 type Norm<Z> = <Z as Geometry>::Norm<Width<Z>, Hbm>;
 /// The final norm, where the head starts.
-type FinalNorm<Z> = Named<"norm", Norm<Z>>;
+type FinalNorm<Z> = Norm<Z>;
 /// A norm's gain staged for a tile's rows.
 type Gain<Z> = <Stage as crate::Op<&'static Norm<Z>>>::Output;
 /// A launch's call as its layers read it: the context its rotary table prepares and its token IDs.
@@ -418,7 +416,11 @@ where
     type Exchanging = Staged<DX, Z>;
 
     fn front(&self, device: &mut Device, tile: Live<(), Capacity<Z>>) -> Self::Begun {
-        let Sequential(Residual(norm, attention, _), _) = self;
+        let PreNorm {
+            input_layernorm: norm,
+            self_attn: attention,
+            ..
+        } = self;
         let Attention {
             qkv:
                 Positioned {
@@ -431,9 +433,9 @@ where
                     ..
                 },
             ..
-        } = &attention.0;
+        } = attention;
         let value = value.forward(&mut *device, tile, &mut (), Begin(()));
-        let gain = crate::Op::forward(&Stage, &mut *device, &norm.0);
+        let gain = crate::Op::forward(&Stage, &mut *device, norm);
         let key = key.forward(&mut *device, tile, &mut (), Begin(()));
         let query = query.forward(&mut *device, tile, &mut (), Begin(Begin(())));
         let query_norm = query_norm.forward(&mut *device, tile, &mut (), Begin(()));
@@ -454,7 +456,10 @@ where
         tile: Live<(), Capacity<Z>>,
         front: Self::Begun,
     ) -> Self::Front {
-        let Sequential(Residual(_, attention, _), _) = self;
+        let PreNorm {
+            self_attn: attention,
+            ..
+        } = self;
         let Attention {
             qkv:
                 Positioned {
@@ -466,7 +471,7 @@ where
                     ..
                 },
             ..
-        } = &attention.0;
+        } = attention;
         let Front {
             gain,
             value,
@@ -494,12 +499,15 @@ where
         (stored, adapters): (&mut Stored<Z>, &mut T),
         (projecting, last): (&mut OL, usize),
     ) {
-        let Sequential(Residual(_, attention, _), _) = self;
+        let PreNorm {
+            self_attn: attention,
+            ..
+        } = self;
         let Attention {
             qkv: Positioned { positions, .. },
             output,
             ..
-        } = &attention.0;
+        } = attention;
         let Front {
             gain,
             value,
@@ -586,11 +594,17 @@ where
         input: Live<&Rows<Z>, Capacity<Z>>,
         adapters: &mut T,
     ) -> Self::Staged {
-        let Sequential(Residual(_, attention, sum), Residual(norm, mlp, _)) = self;
-        let Attention { output, .. } = &attention.0;
-        let (gate_up, down) = mlp.0.parts();
+        let PreNorm {
+            self_attn: attention,
+            attention_add: sum,
+            post_attention_layernorm: norm,
+            mlp,
+            ..
+        } = self;
+        let Attention { output, .. } = attention;
+        let (gate_up, down) = mlp.parts();
         let tile = input.with(());
-        let gain = crate::Op::forward(&Stage, &mut *device, &norm.0);
+        let gain = crate::Op::forward(&Stage, &mut *device, norm);
         let rows = attended.with(&attended.value().0);
         let begun = output.forward(
             &mut *device,
@@ -624,8 +638,8 @@ where
     }
 
     fn exchange(&self, device: &mut Device, staged: Self::Staged, first: &DF) -> Self::Exchanging {
-        let Sequential(_, Residual(_, mlp, _)) = self;
-        let (_, down) = mlp.0.parts();
+        let PreNorm { mlp, .. } = self;
+        let (_, down) = mlp.parts();
         let Staged { ready, attended } = staged;
         let tile = attended.with(());
         let ready = down.forward(device, (), &mut (), Begin(tile.with((ready, first))));
@@ -638,8 +652,10 @@ where
         exchanging: Self::Exchanging,
         adapters: &mut T,
     ) -> RowTile<Z> {
-        let Sequential(_, Residual(_, mlp, sum)) = self;
-        let (_, down) = mlp.0.parts();
+        let PreNorm {
+            mlp, mlp_add: sum, ..
+        } = self;
+        let (_, down) = mlp.parts();
         let Staged { ready, attended } = exchanging;
         let tile = attended.with(());
         let fed = tile.with(down.forward(&mut *device, (), adapters.down(), tile.with(ready)));
@@ -884,7 +900,10 @@ where
         };
         let ((embedded, (blocks, slots)), ()) = body;
         let range = blocks.tokens.len() / DEPTH;
-        let Then(Backbone { embedding, body }, norm) = &model.body;
+        let language::Normalized {
+            body: Backbone { embedding, body },
+            norm,
+        } = &model.body;
         let launch = embedding::Launch {
             ids: call.tokens,
             count: live,
@@ -898,13 +917,17 @@ where
                       layer: &Catalog<P, Z>,
                       mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
                       places: &mut Places<Z>| {
-            let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
+            let PreNorm {
+                self_attn: attention,
+                mlp,
+                ..
+            } = layer;
             let Attention {
                 cache: stage,
                 attend,
                 ..
-            } = &attention.0;
-            let (_, down) = mlp.0.parts();
+            } = attention;
+            let (_, down) = mlp.parts();
             let context = &call.context.0;
             let operands = (&context.write, &context.read);
             let deferred = stage.forward(
@@ -935,9 +958,11 @@ where
         let mut adapters = slots[0].1;
         // Every layer's output projection lands in one place, during the last tile's last period
         // of the layer before, once that layer's own has been read there.
-        let Sequential(Residual(_, attention, _), _) = &first;
+        let PreNorm {
+            self_attn: attention,
+            ..
+        } = &first;
         let mut projecting = attention
-            .0
             .output
             .forward(&mut *device, (), &mut (), Begin(()));
         // Of the launch's tiles, the last lands what each layer's attention reads once all stored.

@@ -1,14 +1,62 @@
 //! Encoder families and the catalog of unsized encoder compositions.
 
+use crate::load::Load;
 use crate::modules::{attention, language, residual, transformer};
-use crate::{Either, Identity, Layers, Sequential};
+use crate::tensor::memory::residency::Residency;
+use crate::{Either, Layers, Module};
 use bert::BertBody;
+use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod bert;
 pub mod bge_m3;
 pub mod clip;
 pub mod contrastive;
 pub mod vision;
+
+/// Passes projected queries and keys through unchanged when attention uses no position transform.
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+pub struct Unpositioned;
+
+impl<I> !crate::Op<I> for Unpositioned {}
+
+impl<Q, K, Env> Module<((Q, K), &()), Env, &mut ()> for Unpositioned {
+    type Output = (Q, K);
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (qk, _): ((Q, K), &())) -> (Q, K) {
+        qk
+    }
+}
+
+/// Pre-norm transformer layer whose attention branch may omit its input normalization.
+pub struct OptionalPreNorm<Attention, Mlp, Norm, Add> {
+    pub attention:
+        Either<residual::Residual<(), Attention, Add>, residual::Residual<Norm, Attention, Add>>,
+    pub mlp: residual::Residual<Norm, Mlp, Add>,
+}
+
+impl<I, Attention, Mlp, Norm, Add> !crate::Op<I> for OptionalPreNorm<Attention, Mlp, Norm, Add> {}
+
+impl<'s, X, H, O, AttentionState, MlpState, Attention, Mlp, Norm, Add, Env: Copy>
+    Module<X, Env, &'s mut (AttentionState, MlpState)>
+    for OptionalPreNorm<Attention, Mlp, Norm, Add>
+where
+    Either<residual::Residual<(), Attention, Add>, residual::Residual<Norm, Attention, Add>>:
+        Module<X, Env, &'s mut AttentionState, Output = H>,
+    residual::Residual<Norm, Mlp, Add>: Module<H, Env, &'s mut MlpState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (attention, mlp): &'s mut (AttentionState, MlpState),
+        input: X,
+    ) -> O {
+        let hidden = self.attention.forward(&mut *device, env, attention, input);
+        self.mlp.forward(device, env, mlp, hidden)
+    }
+}
 
 pub(super) type NormalizedEncoder<
     Embedding,
@@ -54,13 +102,11 @@ type ModernBertBody<Embedding, Qkv, Position, Attend, Project, Mlp, Norm, Add, c
         language::Backbone<
             Embedding,
             Layers<
-                [Sequential<
-                    residual::Residual<
-                        Either<Identity, Norm>,
-                        attention::Full<Sequential<(Qkv, Identity), Position>, Attend, Project>,
-                        Add,
-                    >,
-                    residual::Residual<Norm, Mlp, Add>,
+                [OptionalPreNorm<
+                    attention::Full<attention::Positioned<Qkv, Position>, Attend, Project>,
+                    Mlp,
+                    Norm,
+                    Add,
                 >; DEPTH],
             >,
         >,
@@ -150,7 +196,7 @@ pub type NomicBertModel<
         Embedding,
         Layers<
             [transformer::PostNorm<
-                attention::Full<Sequential<(Qkv, Identity), Position>, Attend, Project>,
+                attention::Full<attention::Positioned<Qkv, Position>, Attend, Project>,
                 Mlp,
                 Norm,
                 Norm,

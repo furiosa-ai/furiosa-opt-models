@@ -8,7 +8,8 @@
 //!   for an axis `R`.
 //! - [`attention`] holds the attention decoder families declared by their Hugging Face classes.
 
-use crate::load::{Checkpoint, LoadError};
+use crate::Module;
+use crate::load::{Checkpoint, Load, LoadError};
 use crate::models::Family;
 use crate::models::config::{self, Scheme, scaling::Spectrum};
 use crate::modules::feedforward::glu::Glu;
@@ -26,11 +27,10 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::Single,
-    memory::{Hbm, Memory},
+    memory::{Hbm, Memory, residency::Residency},
     parallel::{Parallel, Parallelism as Placement},
     scalar::F32,
 };
-use crate::{Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use std::fmt::Debug;
 use std::{io, marker::PhantomData};
@@ -100,9 +100,40 @@ impl<const N: usize> Envelope for axis::Rows<N> {
     type Head<G: Shape, P: Placement> = Greedy<<G as Shape>::Hidden, <G as Shape>::Compiled>;
 }
 
+/// Projects each chip's part of the vocabulary and gathers the parts on every chip of `P`.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Projection))]
+pub struct GatheredLogits<Projection, P = Parallel<1>> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    placement: PhantomData<P>,
+}
+
+impl<'s, I, O, ProjectionState, GatherState, Projection, P, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, GatherState)> for GatheredLogits<Projection, P>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState>,
+    AllGather<P>: Module<Projection::Output, Env, &'s mut GatherState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, gather): &'s mut (ProjectionState, GatherState),
+        input: I,
+    ) -> O {
+        let partial = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        AllGather::<P>::default().forward(device, env, gather, partial)
+    }
+}
+
 /// Each row's scores of the `Vocabulary` tokens: each chip of `P` projects its part, and the parts
 /// gather on every chip.
-pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = Sequential<
+pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = GatheredLogits<
     linear::Affine<
         HbmTensor<
             bf16,
@@ -111,7 +142,7 @@ pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = Sequential<
         >,
         (),
     >,
-    AllGather<P>,
+    P,
 >;
 
 /// A homogeneous decoder group loaded with one shared rotary coefficient table.
@@ -915,19 +946,80 @@ impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Dow
     type Down = Down;
 }
 
+/// Projects rows and views their contiguous features as `View`.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Projection))]
+pub struct ProjectedHeads<Projection, View> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    view: PhantomData<View>,
+}
+
+impl<'s, I, O, ProjectionState, ReshapeState, Projection, View, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, ReshapeState)> for ProjectedHeads<Projection, View>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState>,
+    Reshape<View>: Module<Projection::Output, Env, &'s mut ReshapeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, reshape): &'s mut (ProjectionState, ReshapeState),
+        input: I,
+    ) -> O {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        Reshape::<View>::default().forward(device, env, reshape, projected)
+    }
+}
+
 /// `Hidden` rows projected in form `F` to `Width` features of scalar `D`, each chip of placement
 /// `P` holding its part of them, read as `View`.
-pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = Sequential<
+pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = ProjectedHeads<
     Projection<F, Hidden, <P as Placement>::Local<Width>, D, <P as Placement>::Chip, X>,
-    Reshape<View>,
+    View,
 >;
 
 /// `Count` heads of `Head` coordinates, as the projection of [`Heads`] reads its features.
 pub type HeadView<Count, Head> = m![Count, Head];
 
+/// Projected heads followed by per-head normalization.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Heads, Norm))]
+pub struct HeadNorm<Heads, Norm> {
+    #[load(rename = "")]
+    pub heads: Heads,
+    #[load(rename = "")]
+    pub norm: Norm,
+}
+
+impl<'s, I, Y, Z, HeadsState, NormState, Heads, Norm, Env: Copy>
+    Module<I, Env, &'s mut (HeadsState, NormState)> for HeadNorm<Heads, Norm>
+where
+    Heads: Module<I, Env, &'s mut HeadsState, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (heads, norm): &'s mut (HeadsState, NormState),
+        input: I,
+    ) -> Z {
+        let projected = self.heads.forward(&mut *device, env, heads, input);
+        self.norm.forward(device, env, norm, &projected)
+    }
+}
+
 /// [`Heads`] of `Count` heads of `Head` coordinates followed by their norm.
 pub type NormalizedHeads<F, Hidden, Width, Count, Head, Norm> =
-    Then<Heads<F, Hidden, Width, HeadView<Count, Head>>, Norm>;
+    HeadNorm<Heads<F, Hidden, Width, HeadView<Count, Head>>, Norm>;
 
 /// The op that positions group `A`'s queries and keys of scalar `D` on chips `Chips`.
 pub type Position<A, D = bf16, Chips = Chip> =

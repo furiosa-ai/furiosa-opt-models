@@ -133,13 +133,31 @@ mod tests {
     use crate::tensor::live::BlockPrefix;
     use crate::tensor::parallel::Shard;
     use crate::tensor::scalar::Value;
-    use crate::{Module, Then};
+    use crate::{Module, Op};
     use furiosa_opt_std::{prelude::*, runtime::launch};
+
+    #[derive(DeviceSend)]
+    struct AbsDiff(Subtract, Abs);
+
+    impl<D: super::Float, S: M + 'static, Chips: M>
+        Op<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
+    {
+        type Output = super::Rows<D, S, Chips>;
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            input: &(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>),
+        ) -> Self::Output {
+            let difference = Op::forward(&self.0, &mut *device, input);
+            Op::forward(&self.1, device, &difference)
+        }
+    }
 
     // Four blocks, each containing three complete original 224-slice x 512-element windows.
     axes![Capacity = 256, Block = 64];
     type Input = Part<Capacity, ReferenceFeatures>;
-    type Distance = (Sum<Then<Subtract, Abs>>, Sum<Abs>);
+    type Distance = (Sum<AbsDiff>, Sum<Abs>);
 
     #[device(chip = 4)]
     fn magnitudes(
@@ -151,7 +169,7 @@ mod tests {
         let prefix = BlockPrefix::<(), Capacity, Block>::read(blocks);
         let operands = prefix.with((left, right));
         let norm = prefix.with(right);
-        distance.forward(device, (), &mut (((), ()), ()), (&operands, &norm))
+        distance.forward(device, (), &mut ((), ()), (&operands, &norm))
     }
 
     /// Each chip's prefix L1 norm and rounded-difference distance agree with independent FP64
@@ -163,7 +181,7 @@ mod tests {
         let mut device = crate::tests::open(magnitudes.topology());
         let elements = Capacity::SIZE * ReferenceFeatures::SIZE;
         let (left, right) = rounding_terms(elements);
-        let distance = (Sum(Then(Subtract, Abs)), Sum(Abs));
+        let distance = (Sum(AbsDiff(Subtract, Abs)), Sum(Abs));
         for rows in [0, 64, 128, 192, Capacity::SIZE] {
             let prefix = BlockPrefix::<(), Capacity, Block>::try_over(rows).unwrap();
             let active = prefix.rows() * ReferenceFeatures::SIZE;

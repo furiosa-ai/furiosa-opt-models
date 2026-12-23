@@ -6,8 +6,9 @@
 //! - The published size's head reads its embedding's table, and its residual rows stay in FP32.
 //! - [`Model`] is the catalog's composition, over the [`Mamba2ForCausalLM`] template.
 
-use super::mamba::{Body, Head};
-use crate::Then;
+use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
+use crate::Module;
+use crate::load::Load;
 use crate::models::decoder::recurrent::Geometry;
 use crate::models::{Family, Scalar};
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
@@ -19,7 +20,7 @@ use crate::ops::{
     embedding::Lookup,
     linear::Affine,
     normalization::Rms,
-    pointwise::{add::Add, cast::Convert as Cast, clamp::Clamp, softplus::Softplus},
+    pointwise::{add::Add, clamp::Clamp, softplus::Softplus},
     recurrent::SelectiveScan,
 };
 use crate::tensor::form::Weight;
@@ -65,6 +66,49 @@ pub type Model<
 /// HF's default `time_step_limit`, which clamps no time step.
 pub const TIME_STEP_LIMIT: [f32; 2] = [0.0, f32::INFINITY];
 
+#[derive(DeviceSend, Load)]
+pub struct ClampedTimeStep<Projection, const LOWER: usize, const UPPER: usize> {
+    #[load(rename = "")]
+    pub projection: Projection,
+}
+
+impl<
+    's,
+    I,
+    A,
+    B,
+    O,
+    ProjectionState,
+    SoftplusState,
+    ClampState,
+    Projection,
+    Env: Copy,
+    const LOWER: usize,
+    const UPPER: usize,
+> Module<I, Env, &'s mut (ProjectionState, (SoftplusState, ClampState))>
+    for ClampedTimeStep<Projection, LOWER, UPPER>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = A>,
+    Softplus: for<'a> Module<&'a A, Env, &'s mut SoftplusState, Output = B>,
+    Clamp<F32<LOWER>, F32<UPPER>>: for<'b> Module<&'b B, Env, &'s mut ClampState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, (softplus, clamp)): &'s mut (ProjectionState, (SoftplusState, ClampState)),
+        input: I,
+    ) -> O {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        let activated = Softplus.forward(&mut *device, env, softplus, &projected);
+        Clamp::<F32<LOWER>, F32<UPPER>>::default().forward(device, env, clamp, &activated)
+    }
+}
+
 pub type Decoder<
     Vocabulary,
     Width,
@@ -80,7 +124,7 @@ pub type Decoder<
     const LOWER: usize = { TIME_STEP_LIMIT[0].to_bits() as usize },
     const UPPER: usize = { TIME_STEP_LIMIT[1].to_bits() as usize },
 > = Body<
-    Then<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Cast<f32>>,
+    CastEmbedding<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>>,
     [Layer<
         Width,
         Intermediate,
@@ -112,23 +156,20 @@ type Layer<
     const UPPER: usize,
 > = residual::Residual<
     (),
-    Then<
-        Then<Cast<bf16>, Norm<Width>>,
-        Then<
-            Mixer<
-                Width,
-                Intermediate,
-                Kernel,
-                State,
-                Groups,
-                Heads,
-                BIAS,
-                CONVOLUTION_BIAS,
-                Order,
-                LOWER,
-                UPPER,
-            >,
-            Cast<f32>,
+    ResidualBranch<
+        Norm<Width>,
+        Mixer<
+            Width,
+            Intermediate,
+            Kernel,
+            State,
+            Groups,
+            Heads,
+            BIAS,
+            CONVOLUTION_BIAS,
+            Order,
+            LOWER,
+            UPPER,
         >,
     >,
     Add,
@@ -155,7 +196,7 @@ pub type Mixer<
         HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
     >,
-    Then<Linear<Width, Heads, 1>, Then<Softplus, Clamp<F32<LOWER>, F32<UPPER>>>>,
+    ClampedTimeStep<Linear<Width, Heads, 1>, LOWER, UPPER>,
     Convolution<
         HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }]>;

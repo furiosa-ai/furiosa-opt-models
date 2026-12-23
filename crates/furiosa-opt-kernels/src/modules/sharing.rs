@@ -1,10 +1,48 @@
 //! Sharing across layers: the original input later layers see.
 
-use crate::{Branch, Module, Order, Sequential, Then};
+use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
+use crate::{Branch, Module, Order};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Joins the hidden value with the original input, projects it and runs the layer on it.
-pub type Conditioned<Join, Projection, Compute> = Sequential<Then<Join, Projection>, Compute>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Join, Projection, Compute))]
+pub struct Conditioned<Join, Projection, Compute> {
+    #[load(rename = "")]
+    pub join: Join,
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub compute: Compute,
+}
+
+impl<X, Join, Projection, Compute> !crate::Op<X> for Conditioned<Join, Projection, Compute> {}
+
+impl<'s, X, Y, Z, O, JoinState, ProjectionState, ComputeState, Join, Projection, Compute, Env: Copy>
+    Module<X, Env, &'s mut ((JoinState, ProjectionState), ComputeState)>
+    for Conditioned<Join, Projection, Compute>
+where
+    Join: Module<X, Env, &'s mut JoinState, Output = Y>,
+    Projection: for<'y> Module<&'y Y, Env, &'s mut ProjectionState, Output = Z>,
+    Compute: Module<Z, Env, &'s mut ComputeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((join, projection), compute): &'s mut ((JoinState, ProjectionState), ComputeState),
+        input: X,
+    ) -> O {
+        let joined = self.join.forward(&mut *device, env, join, input);
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, &joined);
+        self.compute.forward(device, env, compute, projected)
+    }
+}
 
 /// Attention sees the original stream as well as the current hidden value.
 #[derive(DeviceSend)]

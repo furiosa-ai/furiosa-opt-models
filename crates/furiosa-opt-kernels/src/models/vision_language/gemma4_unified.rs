@@ -16,16 +16,15 @@ use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 
 use super::media::{self, Coordinate};
-use crate::load::{Load, Named};
+use crate::Module;
+use crate::load::Load;
 use crate::models::config::{self, Constant, Literal};
-use crate::modules::language::ConditionedEmbedding;
 use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
 use crate::ops::pointwise::add::Add;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
-use crate::{Identity, Module, Sequential, Then};
 
 axes![
     Patch = 6912,
@@ -87,22 +86,76 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 /// `pos_norm(patch_ln2(patch_dense(patch_ln1(patch))) + pos[x, 0] + pos[y, 1])`, every sum rounded
 /// to BF16 as Transformers' BF16 forward rounds it; its input is the patches and their x and y
 /// offsets.
-pub type VisionEmbedder<Wide, Norm, Dense, Position> = Then<
-    ConditionedEmbedding<
-        Then<Then<Named<"patch_ln1", Wide>, Named<"patch_dense", Dense>>, Named<"patch_ln2", Norm>>,
-        Named<"pos_embedding", Factorized<Position>>,
-        Add,
-    >,
-    Named<"pos_norm", Norm>,
->;
+#[derive(DeviceSend, Load)]
+pub struct VisionEmbedder<Wide, Norm, Dense, Position> {
+    pub patch_ln1: Wide,
+    pub patch_dense: Dense,
+    pub patch_ln2: Norm,
+    pub pos_embedding: Factorized<Position>,
+    pub pos_norm: Norm,
+}
+
+impl<I, Wide, Norm, Dense, Position> !crate::Op<I> for VisionEmbedder<Wide, Norm, Dense, Position> {}
+
+impl<'x, P, X, Y, Ln1, DenseOut, Ln2, Pos, Sum, Out, Wide, Norm, Dense, Position, Env: Copy>
+    Module<(&'x P, (&'x X, &'x Y)), Env, &mut ()> for VisionEmbedder<Wide, Norm, Dense, Position>
+where
+    Wide: for<'s> Module<&'x P, Env, &'s mut (), Output = Ln1>,
+    Dense: for<'a, 's> Module<&'a Ln1, Env, &'s mut (), Output = DenseOut>,
+    Norm: for<'a, 's> Module<&'a DenseOut, Env, &'s mut (), Output = Ln2>
+        + for<'a, 's> Module<&'a Sum, Env, &'s mut (), Output = Out>,
+    Factorized<Position>: for<'s> Module<(&'x X, &'x Y), Env, &'s mut (), Output = Pos>,
+    Add: for<'a, 'b, 's> Module<(&'a Ln2, &'b Pos), Env, &'s mut (), Output = Sum>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        (patches, positions): (&'x P, (&'x X, &'x Y)),
+    ) -> Out {
+        let hidden = self.patch_ln1.forward(&mut *device, env, &mut (), patches);
+        let hidden = self
+            .patch_dense
+            .forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.patch_ln2.forward(&mut *device, env, &mut (), &hidden);
+        let positions = self
+            .pos_embedding
+            .forward(&mut *device, env, &mut (), positions);
+        let hidden = Add.forward(&mut *device, env, &mut (), (&hidden, &positions));
+        self.pos_norm.forward(device, env, &mut (), &hidden)
+    }
+}
 
 /// `Gemma4UnifiedMultimodalEmbedder`: rows normalized by a unit-gain RMS norm, whose checkpoint
 /// stores no weight, and projected into the caller's rows of the text width; its input is the rows
-/// and that destination, which the pair passes on.
-pub type MultimodalEmbedder<Norm, Projection> = Sequential<
-    (Named<"embedding_pre_projection_norm", Norm>, Identity),
-    Named<"embedding_projection", Projection>,
->;
+/// and that destination.
+#[derive(DeviceSend, Load)]
+pub struct MultimodalEmbedder<Norm, Projection> {
+    pub embedding_pre_projection_norm: Norm,
+    pub embedding_projection: Projection,
+}
+
+impl<I, Norm, Projection> !crate::Op<I> for MultimodalEmbedder<Norm, Projection> {}
+
+impl<X, Dest, Y, O, Norm, Projection, Env: Copy> Module<(X, Dest), Env, &mut ()>
+    for MultimodalEmbedder<Norm, Projection>
+where
+    Norm: for<'s> Module<X, Env, &'s mut (), Output = Y>,
+    Projection: for<'s> Module<(Y, Dest), Env, &'s mut (), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), (input, output): (X, Dest)) -> O {
+        let normalized =
+            self.embedding_pre_projection_norm
+                .forward(&mut *device, env, &mut (), input);
+        self.embedding_projection
+            .forward(device, env, &mut (), (normalized, output))
+    }
+}
 
 /// A patch's row of the embedding width, between the two embedders.
 type Embedded<R> = HbmTensor<bf16, Chip, m![R, Embed]>;
@@ -226,7 +279,7 @@ impl media::Vision for Encoder<Hbm> {
     type LargeRows = LargeRows;
     type Patch = Patch;
     type Positions = Positions;
-    type VisionState = (VisionState, ProjectionState);
+    type VisionState = ((), ());
 
     fn offset(position: usize, coordinate: Coordinate) -> i32 {
         ((Coordinates::SIZE * position + coordinate.index()) * Embed::SIZE * size_of::<bf16>())
@@ -238,14 +291,8 @@ impl media::Audio for Encoder<Hbm> {
     type SmallRows = SmallRows;
     type LargeRows = LargeRows;
     type Samples = Samples;
-    type AudioState = ProjectionState;
+    type AudioState = ();
 }
-
-/// A [`VisionEmbedder`]'s state: its patch path's and its position table's, then its last norm's.
-type VisionState = (((((), ()), ()), ()), ());
-
-/// A [`MultimodalEmbedder`]'s state: its norm's and the identity's, then its projection's.
-type ProjectionState = (((), ()), ());
 
 /// Parse a checkpoint config, refusing widths or norm epsilons the embedders do not compile.
 pub fn parse_config(document: &serde_json::Value) -> std::io::Result<()> {

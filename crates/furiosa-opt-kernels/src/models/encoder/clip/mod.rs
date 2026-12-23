@@ -1,5 +1,6 @@
 //! Text encoding with caller-owned visibility, intermediate features and a pooling readout.
-use super::NormalizedEncoder;
+use super::{NormalizedEncoder, Unpositioned};
+use crate::Module;
 use crate::models::Family;
 use crate::models::config;
 pub use crate::models::{Ids, Scalar};
@@ -14,7 +15,7 @@ use crate::ops::{
         add::Add,
     },
 };
-use crate::{First, Identity, Module, Then};
+use crate::tensor::axis::Single;
 use furiosa_opt_std::prelude::*;
 pub use pool::Pool;
 use serde::Deserialize;
@@ -23,9 +24,29 @@ use std::{io, marker::PhantomData, num::NonZeroUsize};
 /// Pooled text features, with or without a learned output projection.
 pub enum Model<Body, Project> {
     /// Selected hidden row without projection.
-    Encoder(Encoder<Body, Identity>),
+    Encoder(Encoder<Body, Unprojected>),
     /// Selected hidden row projected into the shared embedding space.
     Projection(Encoder<Body, Project>),
+}
+
+/// Leaves pooled text features unprojected.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct Unprojected;
+
+impl<I> !crate::Op<I> for Unprojected {}
+
+impl<Width: AxisName, Env> Module<Rows<Width, Single>, Env, &mut ()> for Unprojected {
+    type Output = Rows<Width, Single>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Env,
+        _: &mut (),
+        input: Rows<Width, Single>,
+    ) -> Self::Output {
+        input
+    }
 }
 
 /// Both pooling variants at one text checkpoint geometry.
@@ -59,8 +80,33 @@ pub type Text<
 > = Body<
     Embeddings<Vocabulary, Positions, Width>,
     [Layer<Width, Intermediate, Heads, A>; LAYERS],
-    Then<Identity, Norm<Width>>,
+    FinalNorm<Width>,
 >;
+
+/// Final layer normalization consuming owned text feature rows.
+#[derive(DeviceSend)]
+pub struct FinalNorm<Width: AxisName>(pub Norm<Width>);
+
+impl<I, Width: AxisName> !crate::Op<I> for FinalNorm<Width> {}
+
+impl<Width: AxisName, Count: AxisName, Env: Copy> Module<Rows<Width, Count>, Env, &mut ()>
+    for FinalNorm<Width>
+where
+    Norm<Width>:
+        for<'x, 's> Module<&'x Rows<Width, Count>, Env, &'s mut (), Output = Rows<Width, Count>>,
+{
+    type Output = Rows<Width, Count>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        input: Rows<Width, Count>,
+    ) -> Self::Output {
+        self.0.forward(device, env, &mut (), &input)
+    }
+}
 
 /// Embedding, encoder layers and final normalization with caller-owned feature captures.
 pub type Body<Embedding, Layers, Norm> = transformer::Encoder<Embedding, Layers, Norm>;
@@ -142,7 +188,7 @@ pub type Embeddings<Vocabulary, Positions, Width> = language::ConditionedEmbeddi
 
 pub type Layer<Width, Intermediate, Heads, Activation> = transformer::PreNorm<
     attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
+        attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
         Attention<PhantomData<Heads>, Scalar>,
         Linear<Width, Width>,
     >,

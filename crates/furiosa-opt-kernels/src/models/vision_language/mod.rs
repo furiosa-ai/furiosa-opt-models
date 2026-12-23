@@ -1,11 +1,13 @@
 //! Vision-language families and the catalog of multimodal compositions.
 
 use super::decoder::attention::MuseGlimmerBody;
+use crate::load::Load;
 use crate::modules::{
     attention, feedforward, language, mixing, multimodal, recurrent, residual, speculative,
     transformer,
 };
-use crate::{Branch, Each, Either, Fork, Identity, Interleave, Layers, Sequential, Then};
+use crate::{Branch, Either, Interleave, Layers, Module};
+use furiosa_opt_std::prelude::{Device, DeviceSend};
 use mllama::CrossLanguage;
 
 pub mod gemma4_unified;
@@ -169,6 +171,116 @@ pub type VibeVoiceAsrForConditionalGeneration<
     DEPTH,
 >;
 
+/// Three-stage convolutional audio frontend followed by flattening, projection, position encoding,
+/// and packing.
+#[derive(Clone, DeviceSend, Load)]
+pub struct AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack> {
+    #[load(rename = "")]
+    pub conv0: Conv0,
+    #[load(rename = "")]
+    pub conv1: Conv1,
+    #[load(rename = "")]
+    pub conv2: Conv2,
+    #[load(rename = "")]
+    pub gelu: Gelu,
+    #[load(rename = "")]
+    pub flatten: Flatten,
+    #[load(rename = "")]
+    pub projection: InputProjection,
+    #[load(rename = "")]
+    pub position: Position,
+    #[load(rename = "")]
+    pub pack: Pack,
+}
+
+impl<I, Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack> !crate::Op<I>
+    for AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack>
+{
+}
+
+impl<
+    I,
+    C0,
+    A0,
+    C1,
+    A1,
+    C2,
+    A2,
+    Flat,
+    Proj,
+    Pos,
+    Out,
+    Conv0,
+    Conv1,
+    Conv2,
+    Gelu,
+    Flatten,
+    InputProjection,
+    Position,
+    Pack,
+    Env: Copy,
+> Module<I, Env, &mut ()>
+    for AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack>
+where
+    Conv0: for<'s> Module<I, Env, &'s mut (), Output = C0>,
+    Gelu: for<'x, 's> Module<&'x C0, Env, &'s mut (), Output = A0>
+        + for<'x, 's> Module<&'x C1, Env, &'s mut (), Output = A1>
+        + for<'x, 's> Module<&'x C2, Env, &'s mut (), Output = A2>,
+    Conv1: for<'x, 's> Module<&'x A0, Env, &'s mut (), Output = C1>,
+    Conv2: for<'x, 's> Module<&'x A1, Env, &'s mut (), Output = C2>,
+    Flatten: for<'x, 's> Module<&'x A2, Env, &'s mut (), Output = Flat>,
+    InputProjection: for<'x, 's> Module<&'x Flat, Env, &'s mut (), Output = Proj>,
+    Position: for<'x, 's> Module<&'x Proj, Env, &'s mut (), Output = Pos>,
+    Pack: for<'x, 's> Module<&'x Pos, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let hidden = self.conv0.forward(&mut *device, env, &mut (), input);
+        let hidden = self.gelu.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.conv1.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.gelu.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.conv2.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.gelu.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.flatten.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.projection.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.position.forward(&mut *device, env, &mut (), &hidden);
+        self.pack.forward(device, env, &mut (), &hidden)
+    }
+}
+
+/// Final normalization followed by a two-layer audio output projection.
+#[derive(Clone, DeviceSend, Load)]
+pub struct AudioHead<Norm, Up, Activation, Down> {
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub mlp: feedforward::Mlp<Up, Activation, Down>,
+}
+
+impl<I, Norm, Up, Activation, Down> !crate::Op<I> for AudioHead<Norm, Up, Activation, Down> {}
+
+impl<'s, I, NormOut, Out, NormState, MlpState, Norm, Up, Activation, Down, Env: Copy>
+    Module<I, Env, &'s mut (NormState, MlpState)> for AudioHead<Norm, Up, Activation, Down>
+where
+    Norm: Module<I, Env, &'s mut NormState, Output = NormOut>,
+    feedforward::Mlp<Up, Activation, Down>:
+        for<'x> Module<&'x NormOut, Env, &'s mut MlpState, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (norm, mlp): &'s mut (NormState, MlpState),
+        input: I,
+    ) -> Out {
+        let normalized = self.norm.forward(&mut *device, env, norm, input);
+        self.mlp.forward(device, env, mlp, &normalized)
+    }
+}
+
 /// Source: vLLM `vllm/model_executor/models/qwen3_omni_moe_thinker.py`, line 339.
 pub(crate) type Qwen3OmniAudioEncoder<
     Conv0,
@@ -190,24 +302,9 @@ pub(crate) type Qwen3OmniAudioEncoder<
     OutputDown,
     const DEPTH: usize,
 > = language::Encoder<
-    Then<
-        Conv0,
-        Then<
-            Gelu,
-            Then<
-                Conv1,
-                Then<
-                    Gelu,
-                    Then<
-                        Conv2,
-                        Then<Gelu, Then<Flatten, Then<InputProjection, Then<Position, Pack>>>>,
-                    >,
-                >,
-            >,
-        >,
-    >,
+    AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack>,
     [transformer::PreNorm<attention::Full<Qkv, Attend, Project>, Mlp, Norm, Add>; DEPTH],
-    Then<Norm, feedforward::Mlp<OutputUp, Activation, OutputDown>>,
+    AudioHead<Norm, OutputUp, Activation, OutputDown>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/qwen3_asr_forced_aligner.py`.
@@ -619,6 +716,38 @@ pub type Dots3NoteForCausalLM<
     Head,
 >;
 
+/// Embeds multimodal input while forwarding token indices to a multi-stream body.
+#[derive(Clone, DeviceSend, Load)]
+pub struct StreamMultimodal<Embedding, Body> {
+    #[load(rename = "")]
+    pub embedding: Embedding,
+    #[load(rename = "")]
+    pub body: Body,
+}
+
+impl<I, Embedding, Body> !crate::Op<I> for StreamMultimodal<Embedding, Body> {}
+
+impl<'s, Media, Tokens, Hidden, Out, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
+    Module<(Media, Tokens), Env, &'s mut (EmbeddingState, BodyState)>
+    for StreamMultimodal<Embedding, Body>
+where
+    Embedding: Module<Media, Env, &'s mut EmbeddingState, Output = Hidden>,
+    Body: Module<(Hidden, Tokens), Env, &'s mut BodyState, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (embedding, body): &'s mut (EmbeddingState, BodyState),
+        (media, tokens): (Media, Tokens),
+    ) -> Out {
+        let hidden = self.embedding.forward(&mut *device, env, embedding, media);
+        self.body.forward(device, env, body, (hidden, tokens))
+    }
+}
+
 /// Source: vLLM `vllm/model_executor/models/gemma3n_mm.py`.
 /// The input is the tokens with the media, then the tokens again for the layers' token embeddings.
 pub type Gemma3nForConditionalGeneration<
@@ -647,16 +776,13 @@ pub type Gemma3nForConditionalGeneration<
     const ORDER: &'static [Branch],
 > = language::Readout<
     language::Normalized<
-        Sequential<
-            (
-                multimodal::InputEmbedding<
-                    Embedding,
-                    (AudioEncoder, VisionEncoder),
-                    ProjectMedia,
-                    MergeMedia,
-                >,
-                Identity,
-            ),
+        StreamMultimodal<
+            multimodal::InputEmbedding<
+                Embedding,
+                (AudioEncoder, VisionEncoder),
+                ProjectMedia,
+                MergeMedia,
+            >,
             mixing::StreamBody<
                 Expand,
                 Interleave<
@@ -1095,6 +1221,71 @@ pub type MiniMaxM3SparseForConditionalGeneration<
     Head,
 >;
 
+/// Projects rows and normalizes the projection output.
+#[derive(Clone, DeviceSend, Load)]
+pub struct NormalizedProjection<Projection, Norm> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub norm: Norm,
+}
+
+impl<I, Projection, Norm> !crate::Op<I> for NormalizedProjection<Projection, Norm> {}
+
+impl<'s, I, Projected, Out, ProjectionState, NormState, Projection, Norm, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, NormState)> for NormalizedProjection<Projection, Norm>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Projected>,
+    Norm: for<'x> Module<&'x Projected, Env, &'s mut NormState, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, norm): &'s mut (ProjectionState, NormState),
+        input: I,
+    ) -> Out {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        self.norm.forward(device, env, norm, &projected)
+    }
+}
+
+/// Projects the same source input into cross-attention keys and values.
+#[derive(Clone, DeviceSend, Load)]
+pub struct CrossKeyValue<Key, Value> {
+    #[load(rename = "")]
+    pub key: Key,
+    #[load(rename = "")]
+    pub value: Value,
+}
+
+impl<I, Key, Value> !crate::Op<I> for CrossKeyValue<Key, Value> {}
+
+impl<'x, 's, X, K, V, KeyState, ValueState, Key, Value, Env: Copy>
+    Module<&'x X, Env, &'s mut (KeyState, ValueState)> for CrossKeyValue<Key, Value>
+where
+    Key: Module<&'x X, Env, &'s mut KeyState, Output = K>,
+    Value: Module<&'x X, Env, &'s mut ValueState, Output = V>,
+{
+    type Output = (K, V);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (key, value): &'s mut (KeyState, ValueState),
+        input: &'x X,
+    ) -> (K, V) {
+        let key = self.key.forward(&mut *device, env, key, input);
+        let value = self.value.forward(device, env, value, input);
+        (key, value)
+    }
+}
+
 /// Cross attention keeps query/source positions, visibility and residual row masks distinct.
 /// Source: <https://github.com/sgl-project/sglang/blob/v0.5.19/python/sglang/srt/models/moss_vl.py#L604>.
 pub type MossVLForConditionalGeneration<
@@ -1139,9 +1330,12 @@ pub type MossVLForConditionalGeneration<
     >,
     attention::PositionedCross<
         attention::Cross<
-            attention::PositionedProjection<Then<CrossQuery, CrossQueryNorm>, CrossQueryPosition>,
+            attention::PositionedProjection<
+                NormalizedProjection<CrossQuery, CrossQueryNorm>,
+                CrossQueryPosition,
+            >,
             attention::PositionedKeyValue<
-                Fork<(Then<CrossKey, CrossKeyNorm>, CrossValue)>,
+                CrossKeyValue<NormalizedProjection<CrossKey, CrossKeyNorm>, CrossValue>,
                 CrossKeyPosition,
             >,
             CrossWrite,
@@ -1192,7 +1386,7 @@ pub type MuseGlimmerForConditionalGeneration<
     const ORDER: &'static [Branch],
 > = language::CausalLm<
     multimodal::InputEmbedding<
-        Then<Embedding, EmbeddingNorm>,
+        language::Normalized<Embedding, EmbeddingNorm>,
         (VisionEncoder, VideoEncoder),
         ProjectMedia,
         MergeMedia,
@@ -1321,6 +1515,62 @@ pub type VoxtralRealtimeGeneration<
     DEPTH,
 >;
 
+/// Normalizes, shuffles spatial patches, and projects them with a two-layer MLP.
+#[derive(Clone, DeviceSend, Load)]
+pub struct PatchMerger<Norm, Shuffle, Up, Gelu, Down> {
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub shuffle: Shuffle,
+    #[load(rename = "")]
+    pub mlp: feedforward::Mlp<Up, Gelu, Down>,
+}
+
+impl<I, Norm, Shuffle, Up, Gelu, Down> !crate::Op<I>
+    for PatchMerger<Norm, Shuffle, Up, Gelu, Down>
+{
+}
+
+impl<
+    's,
+    I,
+    NormOut,
+    Shuffled,
+    Out,
+    NormState,
+    ShuffleState,
+    MlpState,
+    Norm,
+    Shuffle,
+    Up,
+    Gelu,
+    Down,
+    Env: Copy,
+> Module<I, Env, &'s mut (NormState, ShuffleState, MlpState)>
+    for PatchMerger<Norm, Shuffle, Up, Gelu, Down>
+where
+    Norm: Module<I, Env, &'s mut NormState, Output = NormOut>,
+    Shuffle: for<'x> Module<&'x NormOut, Env, &'s mut ShuffleState, Output = Shuffled>,
+    feedforward::Mlp<Up, Gelu, Down>:
+        for<'x> Module<&'x Shuffled, Env, &'s mut MlpState, Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (norm, shuffle, mlp): &'s mut (NormState, ShuffleState, MlpState),
+        input: I,
+    ) -> Out {
+        let normalized = self.norm.forward(&mut *device, env, norm, input);
+        let shuffled = self
+            .shuffle
+            .forward(&mut *device, env, shuffle, &normalized);
+        self.mlp.forward(device, env, mlp, &shuffled)
+    }
+}
+
 /// Source: vLLM `vllm/model_executor/models/qwen2_vl.py`, line 522.
 type Qwen2Vision<
     Patch,
@@ -1338,9 +1588,13 @@ type Qwen2Vision<
     const DEPTH: usize,
 > = language::Encoder<
     Patch,
-    [transformer::PreNorm<attention::Full<Then<Qkv, Position>, Attend, Project>, Mlp, Norm, Add>;
-        DEPTH],
-    Then<Norm, Then<Shuffle, feedforward::Mlp<Up, Gelu, Down>>>,
+    [transformer::PreNorm<
+        attention::Full<attention::Positioned<Qkv, Position>, Attend, Project>,
+        Mlp,
+        Norm,
+        Add,
+    >; DEPTH],
+    PatchMerger<Norm, Shuffle, Up, Gelu, Down>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/jina_vl.py`.
@@ -1479,6 +1733,38 @@ pub type MammothModa2ARForConditionalGeneration<
     Heads,
 >;
 
+/// Runs token and function heads on the same borrowed hidden rows.
+#[derive(Clone, DeviceSend, Load)]
+pub struct DualHead<Tokens, Function> {
+    #[load(rename = "")]
+    pub tokens: Tokens,
+    #[load(rename = "")]
+    pub function: Function,
+}
+
+impl<I, Tokens, Function> !crate::Op<I> for DualHead<Tokens, Function> {}
+
+impl<'x, 's, X, TOut, FOut, TokensState, FunctionState, Tokens, Function, Env: Copy>
+    Module<&'x X, Env, &'s mut (TokensState, FunctionState)> for DualHead<Tokens, Function>
+where
+    Tokens: Module<&'x X, Env, &'s mut TokensState, Output = TOut>,
+    Function: Module<&'x X, Env, &'s mut FunctionState, Output = FOut>,
+{
+    type Output = (TOut, FOut);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (tokens, function): &'s mut (TokensState, FunctionState),
+        input: &'x X,
+    ) -> (TOut, FOut) {
+        let token_out = self.tokens.forward(&mut *device, env, tokens, input);
+        let function_out = self.function.forward(device, env, function, input);
+        (token_out, function_out)
+    }
+}
+
 /// Source: vLLM-Omni
 /// `vllm_omni/model_executor/models/nemotron_voicechat/nemotron_voicechat_thinker.py`.
 pub type NemotronVoiceChatThinkerForConditionalGeneration<
@@ -1507,12 +1793,43 @@ pub type NemotronVoiceChatThinkerForConditionalGeneration<
     Mlp,
     Norm,
     Add,
-    Fork<(TokensHead, FunctionHead)>,
+    DualHead<TokensHead, FunctionHead>,
     ATTENTION_LAYERS,
     RECURRENT_LAYERS,
     FEEDFORWARD_LAYERS,
     ORDER,
 >;
+
+/// Applies one layer-fusion head independently to each collected layer output.
+#[derive(Clone, DeviceSend, Load)]
+pub struct LayerFusions<Fusion> {
+    #[load(rename = "")]
+    pub fusion: Fusion,
+}
+
+impl<I, Fusion> !crate::Op<I> for LayerFusions<Fusion> {}
+
+impl<'s, I, O, FusionState, Fusion, const N: usize, Env: Copy>
+    Module<[I; N], Env, &'s mut [FusionState; N]> for LayerFusions<Fusion>
+where
+    Fusion: Module<I, Env, &'s mut FusionState, Output = O>,
+{
+    type Output = [O; N];
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &'s mut [FusionState; N],
+        inputs: [I; N],
+    ) -> Self::Output {
+        let mut slots = state.iter_mut();
+        inputs.map(|input| {
+            let slot = slots.next().expect("one slot for each input");
+            self.fusion.forward(&mut *device, env, slot, input)
+        })
+    }
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/auk/auk.py`.
 /// Fusion skips the initial embedding, normalizes the last layer, then weights normalized layer
@@ -1532,7 +1849,7 @@ pub type AuKForConditionalGeneration<
         multimodal::InputEmbedding<Tokens, Encoder, Project, Merge>,
         speculative::Collect<transformer::PreNorm<Attention, Mlp, Norm, Add>>,
     >,
-    Each<Fusion>,
+    LayerFusions<Fusion>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/bagel/bagel.py`.

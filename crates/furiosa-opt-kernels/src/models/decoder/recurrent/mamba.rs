@@ -6,6 +6,7 @@
 //! - Every size's head reads its embedding's table, and its residual rows stay in FP32.
 //! - [`Model`] is the catalog's composition, over the [`MambaForCausalLM`] template.
 
+use crate::load::Load;
 pub use crate::models::Ids;
 use crate::models::decoder::recurrent::Geometry;
 use crate::models::{Family, Scalar};
@@ -23,11 +24,12 @@ use crate::ops::{
 };
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
-use crate::{Fork, Layers, Then, Unrolled};
+use crate::{Layers, Module, Unrolled};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io;
+use std::marker::PhantomData;
 
 pub type Model<
     Vocabulary,
@@ -44,6 +46,160 @@ pub type Model<
     Head<Width, Vocabulary>,
 >;
 
+#[derive(DeviceSend, Load)]
+pub struct CastEmbedding<Embedding, Scalar = f32> {
+    #[load(rename = "")]
+    pub lookup: Embedding,
+    scalar: PhantomData<Scalar>,
+}
+
+impl<'s, I, Y, Z, EmbeddingState, CastState, Embedding, Scalar, Env: Copy>
+    Module<I, Env, &'s mut (EmbeddingState, CastState)> for CastEmbedding<Embedding, Scalar>
+where
+    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = Y>,
+    Cast<Scalar>: for<'y> Module<&'y Y, Env, &'s mut CastState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (lookup, cast): &'s mut (EmbeddingState, CastState),
+        input: I,
+    ) -> Z {
+        let embedded = self.lookup.forward(&mut *device, env, lookup, input);
+        Cast::<Scalar>::default().forward(device, env, cast, &embedded)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct ResidualBranch<Norm, Mixer> {
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub mixer: Mixer,
+}
+
+impl<'s, I, A, B, C, O, CastInState, NormState, MixerState, CastOutState, Norm, Mixer, Env: Copy>
+    Module<I, Env, &'s mut ((CastInState, NormState), (MixerState, CastOutState))>
+    for ResidualBranch<Norm, Mixer>
+where
+    Cast<bf16>: Module<I, Env, &'s mut CastInState, Output = A>,
+    Norm: for<'a> Module<&'a A, Env, &'s mut NormState, Output = B>,
+    Mixer: for<'b> Module<&'b B, Env, &'s mut MixerState, Output = C>,
+    Cast<f32>: for<'c> Module<&'c C, Env, &'s mut CastOutState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((cast_in, norm), (mixer, cast_out)): &'s mut (
+            (CastInState, NormState),
+            (MixerState, CastOutState),
+        ),
+        input: I,
+    ) -> O {
+        let hidden = Cast::<bf16>::default().forward(&mut *device, env, cast_in, input);
+        let hidden = self.norm.forward(&mut *device, env, norm, &hidden);
+        let hidden = self.mixer.forward(&mut *device, env, mixer, &hidden);
+        Cast::<f32>::default().forward(device, env, cast_out, &hidden)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct Selection<Rank, B, C> {
+    #[load(rename = "")]
+    pub rank: Rank,
+    #[load(rename = "")]
+    pub b: B,
+    #[load(rename = "")]
+    pub c: C,
+}
+
+impl<'x, 's, X, RankState, BState, CState, Rank, B, C, Env: Copy>
+    Module<&'x X, Env, &'s mut (RankState, BState, CState)> for Selection<Rank, B, C>
+where
+    Rank: Module<&'x X, Env, &'s mut RankState>,
+    B: Module<&'x X, Env, &'s mut BState>,
+    C: Module<&'x X, Env, &'s mut CState>,
+{
+    type Output = (Rank::Output, B::Output, C::Output);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (rank, b, c): &'s mut (RankState, BState, CState),
+        input: &'x X,
+    ) -> Self::Output {
+        let rank = self.rank.forward(&mut *device, env, rank, input);
+        let b = self.b.forward(&mut *device, env, b, input);
+        let c = self.c.forward(device, env, c, input);
+        (rank, b, c)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct TimeStep<Projection> {
+    #[load(rename = "")]
+    pub projection: Projection,
+}
+
+impl<'s, I, Y, Z, ProjectionState, ActivationState, Projection, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, ActivationState)> for TimeStep<Projection>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
+    Softplus: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, activation): &'s mut (ProjectionState, ActivationState),
+        input: I,
+    ) -> Z {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        Softplus.forward(device, env, activation, &projected)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct CastHead<Projection> {
+    #[load(rename = "")]
+    pub projection: Projection,
+}
+
+impl<'s, I, A, B, O, CastInState, ProjectionState, CastOutState, Projection, Env: Copy>
+    Module<I, Env, &'s mut (CastInState, (ProjectionState, CastOutState))> for CastHead<Projection>
+where
+    Cast<bf16>: Module<I, Env, &'s mut CastInState, Output = A>,
+    Projection: for<'a> Module<&'a A, Env, &'s mut ProjectionState, Output = B>,
+    Cast<f32>: for<'b> Module<&'b B, Env, &'s mut CastOutState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (cast_in, (projection, cast_out)): &'s mut (CastInState, (ProjectionState, CastOutState)),
+        input: I,
+    ) -> O {
+        let hidden = Cast::<bf16>::default().forward(&mut *device, env, cast_in, input);
+        let logits = self
+            .projection
+            .forward(&mut *device, env, projection, &hidden);
+        Cast::<f32>::default().forward(device, env, cast_out, &logits)
+    }
+}
+
 pub type Decoder<
     Vocabulary,
     Width,
@@ -55,7 +211,7 @@ pub type Decoder<
     const BIAS: usize = 0,
     const CONVOLUTION_BIAS: usize = 1,
 > = Body<
-    Then<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>, Cast<f32>>,
+    CastEmbedding<Lookup<HbmTensor<bf16, m![1], m![Vocabulary, Width]>>>,
     [Layer<Width, Intermediate, Kernel, State, Rank, BIAS, CONVOLUTION_BIAS>; LAYERS],
     Norm<Width>,
 >;
@@ -76,9 +232,9 @@ type Layer<
     const CONVOLUTION_BIAS: usize,
 > = residual::Residual<
     (),
-    Then<
-        Then<Cast<bf16>, Norm<Width>>,
-        Then<Mixer<Width, Intermediate, Kernel, State, Rank, BIAS, CONVOLUTION_BIAS>, Cast<f32>>,
+    ResidualBranch<
+        Norm<Width>,
+        Mixer<Width, Intermediate, Kernel, State, Rank, BIAS, CONVOLUTION_BIAS>,
     >,
     Add,
 >;
@@ -103,12 +259,8 @@ pub type Mixer<
         HbmTensor<bf16, m![1], m![Intermediate, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![Intermediate]>; CONVOLUTION_BIAS],
     >,
-    Fork<(
-        Linear<Intermediate, Rank>,
-        Linear<Intermediate, State>,
-        Linear<Intermediate, State>,
-    )>,
-    Then<Linear<Rank, Intermediate, 1>, Softplus>,
+    Selection<Linear<Intermediate, Rank>, Linear<Intermediate, State>, Linear<Intermediate, State>>,
+    TimeStep<Linear<Rank, Intermediate, 1>>,
     SelectiveScan<
         HbmTensor<f32, m![1], m![Intermediate, State]>,
         HbmTensor<f32, m![1], m![Intermediate]>,
@@ -120,7 +272,7 @@ pub type Mixer<
 pub type Linear<In, Out, const BIAS: usize = 0, D = bf16> =
     Affine<HbmTensor<D, m![1], m![Out, In]>, [HbmTensor<D, m![1], m![Out]>; BIAS]>;
 
-pub type Head<Width, Vocabulary> = Then<Cast<bf16>, Then<Linear<Width, Vocabulary>, Cast<f32>>>;
+pub type Head<Width, Vocabulary> = CastHead<Linear<Width, Vocabulary>>;
 
 pub type Rows<Width, Count, D = bf16> = HbmTensor<D, m![1], m![Count, Width]>;
 

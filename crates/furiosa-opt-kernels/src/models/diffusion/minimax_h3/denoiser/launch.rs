@@ -1,6 +1,7 @@
 //! Borrowed numerical compositions for the separately launched H3 denoising stages.
 
 use super::super::request;
+use crate::Module;
 use crate::models::diffusion::minimax_h3::{
     denoiser::{self, BlockState},
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
@@ -15,7 +16,6 @@ use crate::ops::{
     },
 };
 use crate::tensor::{axis::Rows, memory::Hbm};
-use crate::{Identity, Module};
 use furiosa_opt_std::prelude::*;
 
 /// Joined text/audio/video hidden rows on the pipeline's four chips.
@@ -141,10 +141,21 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
             time: &self.model.time,
             trim: Trim,
             media: (&self.model.video, &self.model.audio),
-            spans: Identity,
+            spans: PassSpans,
             join: JoinLiveRows,
         }
         .forward(device, &inputs.rows, &mut (((), ()), ()), input)
+    }
+}
+
+/// Leaves projected media spans unchanged before packing them with text rows.
+struct PassSpans;
+
+impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for PassSpans {
+    type Output = (X, Y);
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: (X, Y)) -> (X, Y) {
+        input
     }
 }
 

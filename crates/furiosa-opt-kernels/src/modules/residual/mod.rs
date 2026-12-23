@@ -45,8 +45,7 @@ where
     }
 }
 
-/// Lends the merge the outputs of its parts, a `Fork` of branches over one input or a pair of
-/// modules over a pair of inputs: `Sum<Fork<(A, B)>, Add>` computes `a(x) + b(x)`.
+/// Lends the merge the outputs of its parts, such as a pair of modules over a pair of inputs.
 #[derive(Clone, DeviceSend, Load, Residency)]
 #[residency(children(Parts, Merge))]
 pub struct Sum<Parts, Merge>(pub Parts, pub Merge);
@@ -76,7 +75,6 @@ where
 mod tests {
     use super::*;
     use crate::tests::DEVICE;
-    use crate::{Fork, Then};
     use furiosa_opt_std::prelude::Topology;
     use std::cell::RefCell;
 
@@ -149,8 +147,8 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
-        let graph = Then(Residual((), Scale(3), Plus), Scale(2));
-        let output = graph.forward(device, trace, &mut ((), ()), 7);
+        let summed = Residual((), Scale(3), Plus).forward(&mut *device, trace, &mut (), 7);
+        let output = Scale(2).forward(device, trace, &mut (), &summed);
         assert_eq!(output, 56);
         assert_eq!(*trace.borrow(), [3, 0, 2]);
     }
@@ -160,9 +158,9 @@ mod tests {
     fn merges_parts_in_order() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let graph = Sum(Fork((Scale(2), Scale(3))), Difference);
+        let graph = Sum((Scale(2), Scale(3)), Difference);
         let trace = &RefCell::new(Vec::new());
-        let output = graph.forward(device, trace, &mut (((), ()), ()), &7);
+        let output = graph.forward(device, trace, &mut (((), ()), ()), (&7, &7));
         assert_eq!(output, -7);
         assert_eq!(*trace.borrow(), [2, 3, 0]);
     }

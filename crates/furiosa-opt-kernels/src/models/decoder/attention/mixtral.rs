@@ -5,6 +5,9 @@
 //!   renormalized.
 //! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
 
+use crate::Module;
+use crate::load::Load;
+use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::attention::{Chunks, Geometry, Qwen2ForCausalLM};
 use crate::models::{Family, config};
 use crate::modules::feedforward::moe::Normalize;
@@ -29,7 +32,6 @@ use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
 use crate::tensor::{axis::Single, scalar::F32};
-use crate::{Identity, Sequential, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -59,7 +61,151 @@ type Qkv = attention::Projection<
     Projection<KvWidth, Heads>,
 >;
 
-type Projection<Width, Count> = Sequential<Linear<Hidden, Width>, Reshape<m![Count, Head]>>;
+#[derive(DeviceSend, Load)]
+pub struct TopKRouter<Hidden, Gate, Select> {
+    #[load(rename = "")]
+    pub gate: Gate,
+    #[load(rename = "")]
+    pub select: Select,
+    hidden: PhantomData<Hidden>,
+}
+
+impl<'s, I, Row, Logits, O, ReshapeState, GateState, SelectState, Hidden, Gate, Select, Env: Copy>
+    Module<I, Env, &'s mut ((ReshapeState, GateState), SelectState)>
+    for TopKRouter<Hidden, Gate, Select>
+where
+    Hidden: AxisName,
+    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeState, Output = Row>,
+    Gate: for<'r> Module<&'r Row, Env, &'s mut GateState, Output = Logits>,
+    Select: for<'l> Module<&'l Logits, Env, &'s mut SelectState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((reshape, gate), select): &'s mut ((ReshapeState, GateState), SelectState),
+        input: I,
+    ) -> O {
+        let row =
+            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape, input);
+        let logits = self.gate.forward(&mut *device, env, gate, &row);
+        self.select.forward(device, env, select, &logits)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct NormalizedRouter<Hidden, Gate, Select> {
+    #[load(rename = "")]
+    pub gate: Gate,
+    #[load(rename = "")]
+    pub select: Select,
+    hidden: PhantomData<Hidden>,
+}
+
+impl<
+    's,
+    I,
+    Row,
+    Logits,
+    Indices,
+    Weights,
+    Normalized,
+    ReshapeState,
+    GateState,
+    SelectState,
+    NormalizeState,
+    Hidden,
+    Gate,
+    Select,
+    Env: Copy,
+>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            ((ReshapeState, GateState), SelectState),
+            ((), NormalizeState),
+        ),
+    > for NormalizedRouter<Hidden, Gate, Select>
+where
+    Hidden: AxisName,
+    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeState, Output = Row>,
+    Gate: for<'r> Module<&'r Row, Env, &'s mut GateState, Output = Logits>,
+    Select: for<'l> Module<&'l Logits, Env, &'s mut SelectState, Output = (Indices, Weights)>,
+    Normalize: Module<Weights, Env, &'s mut NormalizeState, Output = Normalized>,
+{
+    type Output = (Indices, Normalized);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (((reshape, gate), select), ((), normalize)): &'s mut (
+            ((ReshapeState, GateState), SelectState),
+            ((), NormalizeState),
+        ),
+        input: I,
+    ) -> (Indices, Normalized) {
+        let row =
+            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape, input);
+        let logits = self.gate.forward(&mut *device, env, gate, &row);
+        let (indices, weights) = self.select.forward(&mut *device, env, select, &logits);
+        let weights = Normalize.forward(device, env, normalize, weights);
+        (indices, weights)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct RowHead<Hidden, Vocabulary, Matrix> {
+    #[load(rename = "")]
+    pub matrix: Matrix,
+    axes: PhantomData<(Hidden, Vocabulary)>,
+}
+
+impl<
+    's,
+    I,
+    Row,
+    Logits,
+    O,
+    ReshapeInState,
+    MatrixState,
+    ReshapeOutState,
+    Hidden,
+    Vocabulary,
+    Matrix,
+    Env: Copy,
+> Module<I, Env, &'s mut ((ReshapeInState, MatrixState), ReshapeOutState)>
+    for RowHead<Hidden, Vocabulary, Matrix>
+where
+    Hidden: AxisName,
+    Vocabulary: AxisName,
+    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeInState, Output = Row>,
+    Matrix: for<'r> Module<&'r Row, Env, &'s mut MatrixState, Output = Logits>,
+    Reshape<m![Vocabulary]>: Module<Logits, Env, &'s mut ReshapeOutState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((reshape_in, matrix), reshape_out): &'s mut (
+            (ReshapeInState, MatrixState),
+            ReshapeOutState,
+        ),
+        input: I,
+    ) -> O {
+        let row =
+            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape_in, input);
+        let logits = self.matrix.forward(&mut *device, env, matrix, &row);
+        Reshape::<m![Vocabulary]>::default().forward(device, env, reshape_out, logits)
+    }
+}
+
+type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
@@ -69,10 +215,7 @@ type Attend = Attention<
     { Strategy::Windows },
 >;
 
-type Router = Sequential<
-    Then<Then<Reshape<m![Single, Hidden]>, Gate>, TopK<ExpertCount, Selected>>,
-    (Identity, Normalize),
->;
+type Router = NormalizedRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 
 type Gate = Affine<
     HbmTensor<bf16, m![1], m![ExpertCount, Hidden]>,

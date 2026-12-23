@@ -248,16 +248,32 @@ mod tests {
     fn gives_each_layer_its_cache() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let layer = || crate::Sequential(Attend, crate::Sequential(Double, Double));
+        struct Layer;
+        impl<'v, 'c, E: Copy> Module<i32, E, &'v mut (&'c mut Vec<i32>, ())> for Layer {
+            type Output = i32;
+
+            fn forward(
+                &self,
+                device: &mut Device,
+                env: E,
+                (cache, _): &'v mut (&'c mut Vec<i32>, ()),
+                x: i32,
+            ) -> i32 {
+                let x = Attend.forward(&mut *device, env, cache, x);
+                let x = Double.forward(&mut *device, env, &mut (), x);
+                Double.forward(device, env, &mut (), x)
+            }
+        }
+
         let layers = Layers {
-            layers: [layer(), layer()],
+            layers: [Layer, Layer],
             kind: Rolled,
         };
         let mut first = [vec![1], vec![2]];
-        let mut state = first.each_mut().map(|cache| (cache, Default::default()));
+        let mut state = first.each_mut().map(|cache| (cache, ()));
         assert_eq!(layers.forward(device, (), &mut state, 1), 40);
         let mut second = [Vec::new(), Vec::new()];
-        let mut state = second.each_mut().map(|cache| (cache, Default::default()));
+        let mut state = second.each_mut().map(|cache| (cache, ()));
         assert_eq!(layers.forward(device, (), &mut state, 1), 16);
         assert_eq!(first, [vec![1, 1], vec![2, 8]]);
         assert_eq!(second, [vec![1], vec![4]]);

@@ -1,6 +1,8 @@
 //! Causal decoding appends self history and either creates or reads immutable encoder memory.
 
 use super::{Embedding, Ids, Linear, Mask, Norm, Positions, Rows, Scalar};
+use crate::Module;
+use crate::models::encoder::Unpositioned;
 use crate::modules::attention::relative;
 use crate::modules::{attention, language, transformer};
 use crate::ops;
@@ -8,7 +10,6 @@ use crate::ops::{
     index::{gather::Gather, scatter::Scatter},
     pointwise::{add::Add, multiply::Scale},
 };
-use crate::{First, Fork, Module, Sequential};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -111,7 +112,7 @@ pub type Layer<Width, KvWidth, Heads, F> = transformer::CrossLayer<
 
 type Attention<Width, KvWidth, Heads> = attention::Cached<
     attention::Projection<Linear<Width, KvWidth>>,
-    First,
+    Unpositioned,
     Scatter,
     Gather,
     ops::attention::Attention<PhantomData<Heads>, Scalar>,
@@ -120,12 +121,55 @@ type Attention<Width, KvWidth, Heads> = attention::Cached<
 
 type CrossAttention<Width, KvWidth, Heads> = attention::Cross<
     Linear<Width, KvWidth>,
-    Fork<(Linear<Width, KvWidth>, Linear<Width, KvWidth>)>,
+    KeyValueProjection<Width, KvWidth>,
     Scatter,
     Gather,
     ops::attention::Attention<PhantomData<Heads>, Scalar>,
     Linear<KvWidth, Width>,
 >;
 
+/// Projects encoded source rows into cross-attention keys and values.
+#[derive(DeviceSend)]
+pub struct KeyValueProjection<Width: AxisName, KvWidth: AxisName> {
+    pub key: Linear<Width, KvWidth>,
+    pub value: Linear<Width, KvWidth>,
+}
+
+impl<I, Width: AxisName, KvWidth: AxisName> !crate::Op<I> for KeyValueProjection<Width, KvWidth> {}
+
+impl<'x, X, Y, Width: AxisName, KvWidth: AxisName, Env: Copy> Module<&'x X, Env, &mut ()>
+    for KeyValueProjection<Width, KvWidth>
+where
+    Linear<Width, KvWidth>: for<'s> Module<&'x X, Env, &'s mut (), Output = Y>,
+{
+    type Output = (Y, Y);
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> (Y, Y) {
+        let key = self.key.forward(&mut *device, env, &mut (), input);
+        let value = self.value.forward(device, env, &mut (), input);
+        (key, value)
+    }
+}
+
 /// Optional tied-embedding scaling followed by the vocabulary projection.
-pub type Head<Vocabulary, Width> = Sequential<Scale, Linear<Width, Vocabulary>>;
+#[derive(DeviceSend)]
+pub struct Head<Vocabulary: AxisName, Width: AxisName> {
+    pub scale: Scale,
+    pub projection: Linear<Width, Vocabulary>,
+}
+
+impl<I, Vocabulary: AxisName, Width: AxisName> !crate::Op<I> for Head<Vocabulary, Width> {}
+
+impl<I, Scaled, Out, Vocabulary: AxisName, Width: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for Head<Vocabulary, Width>
+where
+    Scale: for<'s> Module<I, Env, &'s mut (), Output = Scaled>,
+    Linear<Width, Vocabulary>: for<'s> Module<Scaled, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let scaled = self.scale.forward(&mut *device, env, &mut (), input);
+        self.projection.forward(device, env, &mut (), scaled)
+    }
+}

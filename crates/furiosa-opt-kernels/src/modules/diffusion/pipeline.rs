@@ -141,8 +141,28 @@ mod tests {
     use super::*;
     use crate::modules::diffusion::{Denoiser, Guider, Sampler};
     use crate::tests::DEVICE;
-    use crate::{First, Identity, Layers, Unrolled};
+    use crate::{Layers, Unrolled};
     use furiosa_opt_std::prelude::Topology;
+
+    struct Encode;
+
+    impl<Env> Module<[f64; 2], Env, &mut ()> for Encode {
+        type Output = [f64; 2];
+
+        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: [f64; 2]) -> [f64; 2] {
+            input
+        }
+    }
+
+    struct Prepare;
+
+    impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for Prepare {
+        type Output = X;
+
+        fn forward(&self, _: &mut Device, _: Env, _: &mut (), (noise, _): (X, Y)) -> X {
+            noise
+        }
+    }
 
     struct Latent {
         value: f64,
@@ -350,8 +370,8 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Pipeline {
-            encode: Identity,
-            prepare: First,
+            encode: Encode,
+            prepare: Prepare,
             denoise: Sampler {
                 predict: Guider {
                     predict: Prediction(Denoiser {
@@ -407,7 +427,7 @@ mod tests {
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Chunked {
             condition: Condition,
-            prepare: First,
+            prepare: Prepare,
             denoise: Sampler {
                 predict: Predict,
                 update: Advance,

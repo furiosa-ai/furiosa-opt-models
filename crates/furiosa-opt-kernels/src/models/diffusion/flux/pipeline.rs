@@ -1,11 +1,11 @@
 //! Text-conditioned flow matching with caller-owned noise and sigma schedules.
 use super::{AXES, Head, Width};
+use crate::Module;
 use crate::models::Scalar;
 use crate::models::diffusion::flux::FluxPipeline;
 use crate::ops::index::sequence::Sum;
 use crate::ops::index::table::Offset;
 use crate::ops::rotary::Axial;
-use crate::{First, Identity, Module, Sequential, Then};
 use crate::{
     models::{diffusion::autoencoder, encoder::clip, encoder_decoder::t5},
     modules::diffusion::{self, flow_match},
@@ -114,10 +114,24 @@ pub mod encode {
         }
     }
 
+    /// Returns the selected CLIP pooling row without applying a projection.
+    #[derive(Clone, Copy, Default, DeviceSend)]
+    pub struct UnprojectedPool;
+
+    impl<X> !crate::Op<X> for UnprojectedPool {}
+
+    impl<X, Env> Module<X, Env, &mut ()> for UnprojectedPool {
+        type Output = X;
+
+        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+            input
+        }
+    }
+
     /// Unprojected pooled text features from the smaller text tower.
     pub type Clip = clip::Encoder<
         clip::Text<Width<49408>, Tokens<77>, Width<768>, Width<3072>, Width<12>, 12>,
-        Identity,
+        UnprojectedPool,
     >;
 
     /// Token-level text features from the gated feed-forward tower.
@@ -172,7 +186,28 @@ pub mod encode {
 }
 
 /// Packs each 2×2 latent patch into one feature row.
-pub type Prepare = Then<First, Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>>;
+#[derive(DeviceSend)]
+pub struct Prepare(pub Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>);
+
+impl<I> !crate::Op<I> for Prepare {}
+
+impl<'s, N, C, O, PackState, Env: Copy> Module<(N, C), Env, &'s mut ((), PackState)> for Prepare
+where
+    Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>:
+        for<'n> Module<&'n N, Env, &'s mut PackState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((), pack): &'s mut ((), PackState),
+        (noise, _): (N, C),
+    ) -> O {
+        self.0.forward(device, env, pack, &noise)
+    }
+}
 
 /// Latent velocity prediction with learned guidance scaled to training units.
 pub mod predict {
@@ -268,14 +303,54 @@ pub mod predict {
 pub type Update = flow_match::Update<SampleShape>;
 
 /// Unpacks patches, reverses latent scaling/shift, and decodes clipped RGB pixels.
-pub type Decode = Then<
-    Unpatch<autoencoder::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>,
-    Then<Rescale, Then<Decoder, Denormalize>>,
->;
+#[derive(DeviceSend)]
+pub struct Decode {
+    pub unpatch:
+        Unpatch<autoencoder::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>,
+    pub rescale: Rescale,
+    pub decoder: Decoder,
+    pub denormalize: Denormalize,
+}
+
+impl<I> !crate::Op<I> for Decode {}
+
+impl<'s, I, U, R, D, O, UnpatchState, RescaleState, DecoderState, DenormalizeState, Env: Copy>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            UnpatchState,
+            (RescaleState, (DecoderState, DenormalizeState)),
+        ),
+    > for Decode
+where
+    Unpatch<autoencoder::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>:
+        Module<I, Env, &'s mut UnpatchState, Output = U>,
+    Rescale: for<'u> Module<&'u U, Env, &'s mut RescaleState, Output = R>,
+    Decoder: for<'r> Module<&'r R, Env, &'s mut DecoderState, Output = D>,
+    Denormalize: for<'d> Module<&'d D, Env, &'s mut DenormalizeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (unpatch, (rescale, (decoder, denormalize))): &'s mut (
+            UnpatchState,
+            (RescaleState, (DecoderState, DenormalizeState)),
+        ),
+        input: I,
+    ) -> O {
+        let unpacked = self.unpatch.forward(&mut *device, env, unpatch, input);
+        let rescaled = self.rescale.forward(&mut *device, env, rescale, &unpacked);
+        let decoded = self.decoder.forward(&mut *device, env, decoder, &rescaled);
+        self.denormalize.forward(device, env, denormalize, &decoded)
+    }
+}
 
 /// Convolutional decoder of an unprojected sixteen-channel latent.
-pub type Decoder = Sequential<
-    Identity,
+pub type Decoder = autoencoder::UnprojectedDecoder<
     autoencoder::DecoderBody<
         autoencoder::Channels<3>,
         autoencoder::Channels<16>,

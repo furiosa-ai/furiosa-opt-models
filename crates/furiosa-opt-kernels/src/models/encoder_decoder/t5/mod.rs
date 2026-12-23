@@ -8,8 +8,10 @@
 //! - Every size has heads of 64 features, 32 relative-position buckets reaching 128 positions
 //!   and a 1e-6 norm epsilon.
 
+use crate::Module;
 use crate::models::Family;
 use crate::models::encoder::NormalizedEncoder;
+use crate::models::encoder::Unpositioned;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::attention::relative;
 use crate::modules::multimodal;
@@ -25,7 +27,6 @@ use crate::ops::{
     normalization::Rms,
     pointwise::{add::Add, multiply::Multiply},
 };
-use crate::{First, Module};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -483,7 +484,7 @@ pub type Embedding<Vocabulary, Width> = Lookup<HbmTensor<f32, m![1], m![Vocabula
 
 type Layer<Width, KvWidth, Heads, F> = transformer::PreNorm<
     attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, First>,
+        attention::Positioned<attention::Projection<Linear<Width, KvWidth>>, Unpositioned>,
         Attention<PhantomData<Heads>, Scalar>,
         Linear<KvWidth, Width>,
     >,

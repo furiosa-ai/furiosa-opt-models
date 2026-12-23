@@ -27,7 +27,7 @@ use crate::ops::{
     },
     rotary,
 };
-use crate::{Branch, Fork, Interleave, Then};
+use crate::{Branch, Interleave};
 use std::marker::PhantomData;
 
 /// Catalog composition specialized to the checkpoint's text and vision sizes.
@@ -133,13 +133,13 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>, (), &mut ()> for Body {
             let attention = (Default::default(), cache, Default::default());
             (attention, Default::default())
         });
-        let hidden = self.first().text().forward(
+        let hidden = self.body.text().forward(
             &mut *device,
             (&step.positions, &()),
             &mut ((), text),
             &*tokens,
         );
-        self.second().forward(device, env, &mut (), &hidden)
+        self.norm.forward(device, env, &mut (), &hidden)
     }
 }
 
@@ -190,21 +190,80 @@ pub type Norm = Rms<HbmTensor<bf16, m![1], m![Hidden]>, Scalar>;
 pub type CrossLayer = GatedCross<CrossAttention, Mlp, Norm, Scalar, RowScale, gated::Add>;
 
 /// Normalized text queries attending to cached projected image keys and values.
-pub type CrossAttention = attention::Cross<
-    Query,
-    Fork<(Key, Linear<Hidden, KvWidth>)>,
-    Scatter,
-    (),
-    Attend,
-    Linear<Hidden, Hidden>,
->;
+pub type CrossAttention =
+    attention::Cross<Query, CrossKeyValue, Scatter, (), Attend, Linear<Hidden, Hidden>>;
+
+/// Projects image features into normalized cross-attention keys and values.
+#[derive(DeviceSend)]
+pub struct CrossKeyValue {
+    pub key: Key,
+    pub value: Linear<Hidden, KvWidth>,
+}
+
+impl<I> !crate::Op<I> for CrossKeyValue {}
+
+impl<'x, X, K, V, Env: Copy> Module<&'x X, Env, &mut ()> for CrossKeyValue
+where
+    Key: for<'s> Module<&'x X, Env, &'s mut (), Output = K>,
+    Linear<Hidden, KvWidth>: for<'s> Module<&'x X, Env, &'s mut (), Output = V>,
+{
+    type Output = (K, V);
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> (K, V) {
+        let key = self.key.forward(&mut *device, env, &mut (), input);
+        let value = self.value.forward(device, env, &mut (), input);
+        (key, value)
+    }
+}
+
+/// Projects hidden rows and applies untiled per-head RMS normalization.
+#[derive(DeviceSend)]
+pub struct NormalizedProjection<Out: AxisName> {
+    pub linear: Linear<Hidden, Out>,
+    pub norm: full::Untiled<Head>,
+}
+
+impl<I, Out: AxisName> !crate::Op<I> for NormalizedProjection<Out> {}
+
+impl<I, Projected, Res, Out: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for NormalizedProjection<Out>
+where
+    Linear<Hidden, Out>: for<'s> Module<I, Env, &'s mut (), Output = Projected>,
+    full::Untiled<Head>: for<'x, 's> Module<&'x Projected, Env, &'s mut (), Output = Res>,
+{
+    type Output = Res;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Res {
+        let projected = self.linear.forward(&mut *device, env, &mut (), input);
+        self.norm.forward(device, env, &mut (), &projected)
+    }
+}
 
 // A decoded row and the image rows come in no whole norm tile.
-type Query = Then<Linear<Hidden, Hidden>, full::Untiled<Head>>;
-type Key = Then<Linear<Hidden, KvWidth>, full::Untiled<Head>>;
+type Query = NormalizedProjection<Hidden>;
+type Key = NormalizedProjection<KvWidth>;
 
 /// Bias-free vocabulary projection returned as F32 scores.
-pub type Logits = Then<Linear<Hidden, Vocabulary>, Convert<f32>>;
+#[derive(DeviceSend)]
+pub struct Logits {
+    pub linear: Linear<Hidden, Vocabulary>,
+    pub cast: Convert<f32>,
+}
+
+impl<I> !crate::Op<I> for Logits {}
+
+impl<I, Projected, Out, Env: Copy> Module<I, Env, &mut ()> for Logits
+where
+    Linear<Hidden, Vocabulary>: for<'s> Module<I, Env, &'s mut (), Output = Projected>,
+    Convert<f32>: for<'x, 's> Module<&'x Projected, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let projected = self.linear.forward(&mut *device, env, &mut (), input);
+        self.cast.forward(device, env, &mut (), &projected)
+    }
+}
 
 /// Query-major BF16 feature rows.
 pub type Rows<W, Q> = HbmTensor<bf16, m![1], m![Q, W]>;

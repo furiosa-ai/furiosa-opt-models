@@ -1,19 +1,89 @@
 //! The gated MLP: `down(activation(gate(x)) * up(x))`, three linears around an activation and a
 //! product.
 
-use crate::load::Named;
-use crate::modules::residual::Sum;
-use crate::{Fork, Then};
+use crate::Module;
+use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
+use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
 /// `up_proj` and `down_proj`.
-pub type Glu<Gate, Activation, Up, Multiply, Down> = Sum<
-    Fork<(
-        Then<Named<"gate_proj", Gate>, Activation>,
-        Named<"up_proj", Up>,
-    )>,
-    Then<Multiply, Named<"down_proj", Down>>,
->;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Gate, Activation, Up, Multiply, Down))]
+pub struct Glu<Gate, Activation, Up, Multiply, Down> {
+    pub gate_proj: Gate,
+    #[load(rename = "")]
+    pub activation: Activation,
+    pub up_proj: Up,
+    #[load(rename = "")]
+    pub multiply: Multiply,
+    pub down_proj: Down,
+}
+
+impl<X, Gate, Activation, Up, Multiply, Down> !crate::Op<X>
+    for Glu<Gate, Activation, Up, Multiply, Down>
+{
+}
+
+impl<
+    's,
+    'x,
+    X,
+    G,
+    A,
+    U,
+    P,
+    O,
+    GateState,
+    ActivationState,
+    UpState,
+    MultiplyState,
+    DownState,
+    Gate,
+    Activation,
+    Up,
+    Multiply,
+    Down,
+    Env: Copy,
+>
+    Module<
+        &'x X,
+        Env,
+        &'s mut (
+            ((GateState, ActivationState), UpState),
+            (MultiplyState, DownState),
+        ),
+    > for Glu<Gate, Activation, Up, Multiply, Down>
+where
+    Gate: Module<&'x X, Env, &'s mut GateState, Output = G>,
+    Activation: for<'g> Module<&'g G, Env, &'s mut ActivationState, Output = A>,
+    Up: Module<&'x X, Env, &'s mut UpState, Output = U>,
+    Multiply: for<'y> Module<(&'y A, &'y U), Env, &'s mut MultiplyState, Output = P>,
+    Down: for<'p> Module<&'p P, Env, &'s mut DownState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (((gate_state, activation_state), up_state), (multiply_state, down_state)): &'s mut (
+            ((GateState, ActivationState), UpState),
+            (MultiplyState, DownState),
+        ),
+        input: &'x X,
+    ) -> O {
+        let gate = self.gate_proj.forward(&mut *device, env, gate_state, input);
+        let gate = self
+            .activation
+            .forward(&mut *device, env, activation_state, &gate);
+        let up = self.up_proj.forward(&mut *device, env, up_state, input);
+        let prod = self
+            .multiply
+            .forward(&mut *device, env, multiply_state, (&gate, &up));
+        self.down_proj.forward(device, env, down_state, &prod)
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -182,13 +252,13 @@ pub(crate) mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let [gate, up, down] = weights(H::SIZE, I::SIZE);
-        let mlp: Bf16<H, I> = Sum(
-            Fork((
-                Then(Named(projection(&mut device, gate).await), Silu),
-                Named(projection(&mut device, up).await),
-            )),
-            Then(Multiply, Named(projection(&mut device, down).await)),
-        );
+        let mlp: Bf16<H, I> = Glu {
+            gate_proj: projection(&mut device, gate).await,
+            activation: Silu,
+            up_proj: projection(&mut device, up).await,
+            multiply: Multiply,
+            down_proj: projection(&mut device, down).await,
+        };
         let inputs = inputs(R::SIZE, H::SIZE);
         let expected = oracle(&inputs, H::SIZE, I::SIZE);
         let input = HostTensor::<bf16, m![R, H]>::from_vec(inputs)

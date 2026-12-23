@@ -3,7 +3,7 @@ use super::bert;
 use crate::models::Family;
 use crate::models::config::{Constant, Literal, flattened};
 use crate::{
-    Then,
+    Module,
     modules::language,
     ops::{
         index::gather::Gather,
@@ -35,7 +35,30 @@ pub type Dense = language::Pooler<Cast<f32>, language::SequenceHead<Gather, Norm
 pub type Sparse<W, V> = language::Pooler<Weights<W>, ScatterMax<V>>;
 
 /// Nonnegative sparse weight for every encoded token.
-pub type Weights<W> = language::Readout<Then<Cast<f32>, Linear<W, Single>>, Relu>;
+pub type Weights<W> = language::Readout<Projection<W, Single>, Relu>;
+
+/// Casts hidden rows to F32 and applies a linear projection.
+#[derive(DeviceSend)]
+pub struct Projection<W: AxisName, O: AxisName> {
+    pub cast: Cast<f32>,
+    pub linear: Linear<W, O>,
+}
+
+impl<I, W: AxisName, O: AxisName> !crate::Op<I> for Projection<W, O> {}
+
+impl<I, CastOut, Out, W: AxisName, O: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for Projection<W, O>
+where
+    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
+    Linear<W, O>: for<'x, 's> Module<&'x CastOut, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, env, &mut (), input);
+        self.linear.forward(device, env, &mut (), &cast)
+    }
+}
 
 pub type Linear<W, O> = Affine<HbmTensor<f32, m![1], m![O, W]>, [HbmTensor<f32, m![1], m![O]>; 1]>;
 
@@ -43,7 +66,7 @@ pub type Linear<W, O> = Affine<HbmTensor<f32, m![1], m![O, W]>, [HbmTensor<f32, 
 pub type Head<W, V> = language::RetrievalHead<Dense, Tokens<W>, Sparse<W, V>>;
 
 /// ColBERT token projections normalized independently per row.
-pub type Tokens<W> = language::Pooler<Then<Cast<f32>, Linear<W, W>>, Normalize>;
+pub type Tokens<W> = language::Pooler<Projection<W, W>, Normalize>;
 
 /// XLM-RoBERTa encoder configuration and retrieval output choice.
 #[derive(Clone)]

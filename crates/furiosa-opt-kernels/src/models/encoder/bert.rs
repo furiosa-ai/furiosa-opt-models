@@ -1,5 +1,7 @@
 //! Bidirectional token encoding with separately callable, rowwise prediction heads.
 
+use super::Unpositioned;
+use crate::Module;
 use crate::models::Family;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::{attention, feedforward, language, transformer};
@@ -15,7 +17,6 @@ use crate::ops::{
         cast::Convert as Cast,
     },
 };
-use crate::{First, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, io, marker::PhantomData, num::NonZeroUsize};
@@ -135,7 +136,7 @@ pub type Norm<Width, D = bf16> = LayerNorm<HbmTensor<D, m![1], m![Width]>, Scala
 
 pub type Layer<Width, Intermediate, Heads> = transformer::PostNorm<
     attention::Full<
-        attention::Positioned<attention::Projection<Linear<Width, Width>>, First>,
+        attention::Positioned<attention::Projection<Linear<Width, Width>>, Unpositioned>,
         Attention<PhantomData<Heads>, Scalar>,
         Linear<Width, Width>,
     >,
@@ -152,24 +153,110 @@ pub type Linear<In, Out, D = bf16> =
 pub type Selected<Head> = language::SequenceHead<Gather, Head>;
 
 /// F32 dense projection and tanh applied to selected rows.
-pub type Pooler<Width> = Then<Cast<f32>, Then<Linear<Width, Width, f32>, Tanh>>;
+#[derive(DeviceSend)]
+pub struct Pooler<Width: AxisName> {
+    pub cast: Cast<f32>,
+    pub dense: Linear<Width, Width, f32>,
+    pub activation: Tanh,
+}
+
+impl<I, Width: AxisName> !crate::Op<I> for Pooler<Width> {}
+
+impl<I, CastOut, DenseOut, Out, Width: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for Pooler<Width>
+where
+    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
+    Linear<Width, Width, f32>: for<'x, 's> Module<&'x CastOut, Env, &'s mut (), Output = DenseOut>,
+    Tanh: for<'x, 's> Module<&'x DenseOut, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, env, &mut (), input);
+        let dense = self.dense.forward(&mut *device, env, &mut (), &cast);
+        self.activation.forward(device, env, &mut (), &dense)
+    }
+}
 
 /// Pooled rows projected to sequence-label logits.
-pub type Classifier<Width, Labels> = Then<Pooler<Width>, Linear<Width, Labels, f32>>;
+#[derive(DeviceSend)]
+pub struct Classifier<Width: AxisName, Labels: AxisName> {
+    pub pooler: Pooler<Width>,
+    pub head: Linear<Width, Labels, f32>,
+}
+
+impl<I, Width: AxisName, Labels: AxisName> !crate::Op<I> for Classifier<Width, Labels> {}
+
+impl<I, Pooled, Out, Width: AxisName, Labels: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for Classifier<Width, Labels>
+where
+    Pooler<Width>: for<'s> Module<I, Env, &'s mut (), Output = Pooled>,
+    Linear<Width, Labels, f32>: for<'x, 's> Module<&'x Pooled, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let pooled = self.pooler.forward(&mut *device, env, &mut (), input);
+        self.head.forward(device, env, &mut (), &pooled)
+    }
+}
 
 /// Every token row projected to F32 label logits.
-pub type TokenClassifier<Width, Labels> = Then<Cast<f32>, Linear<Width, Labels, f32>>;
+#[derive(DeviceSend)]
+pub struct TokenClassifier<Width: AxisName, Labels: AxisName> {
+    pub cast: Cast<f32>,
+    pub head: Linear<Width, Labels, f32>,
+}
+
+impl<I, Width: AxisName, Labels: AxisName> !crate::Op<I> for TokenClassifier<Width, Labels> {}
+
+impl<I, CastOut, Out, Width: AxisName, Labels: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for TokenClassifier<Width, Labels>
+where
+    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
+    Linear<Width, Labels, f32>: for<'x, 's> Module<&'x CastOut, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, env, &mut (), input);
+        self.head.forward(device, env, &mut (), &cast)
+    }
+}
 
 /// Dense GELU and normalization followed by vocabulary logits for each token.
-pub type MaskedHead<Width, Vocabulary> = Then<
-    Cast<f32>,
-    language::MaskedHead<
+#[derive(DeviceSend)]
+pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
+    pub cast: Cast<f32>,
+    pub head: language::MaskedHead<
         Linear<Width, Width, f32>,
         Gelu,
         Norm<Width, f32>,
         Linear<Width, Vocabulary, f32>,
     >,
->;
+}
+
+impl<I, Width: AxisName, Vocabulary: AxisName> !crate::Op<I> for MaskedHead<Width, Vocabulary> {}
+
+impl<I, CastOut, Out, Width: AxisName, Vocabulary: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for MaskedHead<Width, Vocabulary>
+where
+    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
+    language::MaskedHead<
+        Linear<Width, Width, f32>,
+        Gelu,
+        Norm<Width, f32>,
+        Linear<Width, Vocabulary, f32>,
+    >: for<'x, 's> Module<&'x CastOut, Env, &'s mut ((), ((), ((), ()))), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, env, &mut (), input);
+        self.head
+            .forward(device, env, &mut ((), ((), ((), ()))), &cast)
+    }
+}
 
 /// Row-major token features, with BF16 storage by default.
 pub type Rows<Width, Count, D = bf16> = HbmTensor<D, m![1], m![Count, Width]>;

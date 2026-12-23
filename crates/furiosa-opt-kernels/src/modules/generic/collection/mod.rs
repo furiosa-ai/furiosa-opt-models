@@ -1014,6 +1014,7 @@ mod tests {
 #[cfg(test)]
 mod residency_tests {
     use super::{Array, Collected};
+    use crate::Layers;
     use crate::load::{Checkpoint, Context, Load, LoadError, Named};
     use crate::modules::residual::Residual;
     use crate::ops::linear::Linear;
@@ -1024,10 +1025,13 @@ mod residency_tests {
     use crate::tensor::memory::residency::{Leaves, Path, Residency, Visit};
     use crate::tensor::memory::{Hbm, Memory};
     use crate::tensor::parallel::Shard;
-    use crate::{Layers, Sequential, Then};
     use furiosa_opt_std::prelude::*;
     use safetensors::Dtype;
     use std::{convert::Infallible, marker::PhantomData, sync::Arc};
+
+    #[derive(Load, Residency)]
+    #[residency(children(A, B))]
+    struct Pair<A, B>(A, B);
 
     axes![Width = 128, Wide = 512];
     type Chips = m![{ Symbol<Shard<4>> }];
@@ -1038,8 +1042,8 @@ mod residency_tests {
     type Up<X> = Projection<Width, Wide, X>;
     type Down<X> = Projection<Wide, Width, X>;
     type Block<X> =
-        Residual<Named<"norm", Norm<X>>, Then<Named<"up", Up<X>>, Named<"down", Down<X>>>, Add>;
-    type Network<X> = Sequential<Named<"input", Norm<X>>, Layers<Collected<Array, Block<X>, 2>>>;
+        Residual<Named<"norm", Norm<X>>, Pair<Named<"up", Up<X>>, Named<"down", Down<X>>>, Add>;
+    type Network<X> = Pair<Named<"input", Norm<X>>, Layers<Collected<Array, Block<X>, 2>>>;
 
     #[derive(Load, Residency)]
     #[residency(memory(X))]

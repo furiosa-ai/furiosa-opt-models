@@ -11,7 +11,6 @@ use super::embeddings::{Chips, EPSILON, Time, Width};
 use super::packing::{DEFAULT_GATHER_TILES, GATHER_BODY, GATHER_HEAD};
 use crate::load::{Load, Named};
 use crate::modules::parallel::{Exchanged, Gathered};
-use crate::modules::residual::Residual;
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::flash;
 use crate::ops::attention::{Attention, full, geometry};
@@ -26,7 +25,7 @@ use crate::tensor::live::Live;
 use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 use crate::tensor::parallel::Parallelism;
 use crate::tensor::scalar::F32;
-use crate::{Collection, First, Layers, Module, Sequential, Then};
+use crate::{Collection, Layers, Module};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -185,10 +184,134 @@ where
     }
 }
 
+/// Refiner layer stack followed by its final normalization.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Blocks, FinalNorm))]
+pub struct RefinerStack<Blocks, FinalNorm>(pub Blocks, pub FinalNorm);
+
+impl<I, Blocks, FinalNorm> !crate::Op<I> for RefinerStack<Blocks, FinalNorm> {}
+
+impl<'s, I, Y, Z, BlocksState, FinalNormState, Blocks, FinalNorm, Env: Copy>
+    Module<I, Env, &'s mut (BlocksState, FinalNormState)> for RefinerStack<Blocks, FinalNorm>
+where
+    Blocks: Module<I, Env, &'s mut BlocksState, Output = Y>,
+    FinalNorm: for<'y> Module<&'y Y, Env, &'s mut FinalNormState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (blocks, final_norm): &'s mut (BlocksState, FinalNormState),
+        input: I,
+    ) -> Z {
+        let hidden = self.0.forward(&mut *device, env, blocks, input);
+        self.1.forward(device, env, final_norm, &hidden)
+    }
+}
+
+/// Pre-norm attention and feed-forward residuals with `norm1`/`attn`/`norm2`/`mlp` weights.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Attention, FeedForward, Norm, Add))]
+pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
+    pub norm1: Norm,
+    pub attn: Attention,
+    #[load(rename = "")]
+    pub attention_add: Add,
+    pub norm2: Norm,
+    pub mlp: FeedForward,
+    #[load(rename = "")]
+    pub mlp_add: Add,
+}
+
+impl<X, Attention, FeedForward, Norm, Add> !crate::Op<X>
+    for RefinerBlock<Attention, FeedForward, Norm, Add>
+{
+}
+
+impl<
+    's,
+    X,
+    N1,
+    A,
+    H,
+    N2,
+    F,
+    O,
+    AttentionState,
+    FeedForwardState,
+    Attention,
+    FeedForward,
+    Norm,
+    Add,
+    Env: Copy,
+> Module<X, Env, &'s mut (AttentionState, FeedForwardState)>
+    for RefinerBlock<Attention, FeedForward, Norm, Add>
+where
+    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = N1>
+        + for<'d, 'h> Module<&'h H, Env, &'d mut (), Output = N2>,
+    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
+    Add: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = H>
+        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (attention, feedforward): &'s mut (AttentionState, FeedForwardState),
+        input: X,
+    ) -> O {
+        let normalized = self.norm1.forward(&mut *device, env, &mut (), &input);
+        let branch = self.attn.forward(&mut *device, env, attention, &normalized);
+        let hidden = self
+            .attention_add
+            .forward(&mut *device, env, &mut (), (&input, &branch));
+        let normalized = self.norm2.forward(&mut *device, env, &mut (), &hidden);
+        let branch = self
+            .mlp
+            .forward(&mut *device, env, feedforward, &normalized);
+        self.mlp_add
+            .forward(device, env, &mut (), (&hidden, &branch))
+    }
+}
+
+/// Drops unused attention positions before delegating to the QKV projection.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Qkv))]
+pub struct Unpositioned<Qkv>(
+    #[load(rename = "")]
+    #[residency(transparent)]
+    pub Qkv,
+);
+
+impl<I, Qkv> !crate::Op<I> for Unpositioned<Qkv> {}
+
+impl<'s, X, P, O, QkvState, Qkv, Env: Copy> Module<(X, P), Env, &'s mut ((), QkvState)>
+    for Unpositioned<Qkv>
+where
+    Qkv: Module<X, Env, &'s mut QkvState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((), qkv): &'s mut ((), QkvState),
+        (input, _): (X, P),
+    ) -> O {
+        self.0.forward(device, env, qkv, input)
+    }
+}
+
 /// Two checkpoint-named pre-norm text layers, followed by the final RMS norm.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> = Then<
+pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> = RefinerStack<
     Named<"blocks", Layers<[RefinerLayer<W, A, F, X, P>; REFINER_DEPTH], UnrolledRange>>,
     Named<"final_norm", Norm<W, X, P>>,
 >;
@@ -196,17 +319,14 @@ pub type Refiner<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> 
 /// Refiner layers use H3's `norm1`/`attn`/`norm2`/`mlp` names and no modulation or rotary.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> = Sequential<
-    Residual<Named<"norm1", Norm<W, X, P>>, Named<"attn", RefinerAttention<W, A, X, P>>, Add>,
-    Residual<Named<"norm2", Norm<W, X, P>>, Named<"mlp", RefinerFeedForward<W, F, X, P>>, Add>,
->;
+pub type RefinerLayer<W = Width, A = Attended, F = Expanded, X = Hbm, P = Placement> =
+    RefinerBlock<RefinerAttention<W, A, X, P>, RefinerFeedForward<W, F, X, P>, Norm<W, X, P>, Add>;
 
 /// Every chip refines the same text with all heads; no inter-chip gather or exchange is needed.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
 pub type RefinerAttention<W = Width, A = Attended, X = Hbm, P = Placement> = attention::Full<
-    Sequential<
-        First,
+    Unpositioned<
         attention::NormalizedQkv<
             Named<
                 "qkv_proj",

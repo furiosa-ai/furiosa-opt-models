@@ -24,7 +24,7 @@ Each argument has one role:
 | `input` | The data flowing through, and destinations the caller owns behind `&mut` | Per call |
 
 - A module owns its weights, never its state, so one loaded tree serves any number of requests.
-- A composite's state is its children's states: `&mut (AState, BState)` for `Sequential<A, B>`, `&mut [LayerState; N]` for `N` layers. A stateless module takes `&mut ()`.
+- A composite's state is its children's states: `&mut (BodyState, HeadState)` for `Readout<Body, Head>`, `&mut [LayerState; N]` for `N` layers. A stateless module takes `&mut ()`.
 - A composite passes `env` on as a generic `E`, so only the module that reads a fact names its type. Qwen3's base model, for example, prepares each call's attention context once and passes it to every layer as `env`.
 - The tree below one `#[device]` entry fuses into one kernel.
 
@@ -33,7 +33,7 @@ Each argument has one role:
 | Kind | Location | Examples |
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
-| Generic combinator | `modules/generic/`, re-exported at the crate root | `Sequential`, `Then`, `Layers` |
+| Generic combinator | `modules/generic/`, re-exported at the crate root | `Layers`, `Interleave`, `Repeat` |
 | Relation | `modules/` | `Attention`, `Residual` |
 | Model definition | `models/` | `mistral::Model`, `qwen3::Catalog` |
 
@@ -42,14 +42,25 @@ Each argument has one role:
 - Combinators and relations hold no model constants; they take their children as type parameters.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
-A combinator gives each child its part of the input and threads the outputs forward.
-`Sequential` passes its first child's output to the second by value, and `Then` lends it; a mismatch fails to compile at that pair:
+A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
+A relation is a composite whose children have named roles: [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs) computes `x + branch(norm(x))` from a norm, a branch and an add:
 
 ```rust
---8<-- "crates/furiosa-opt-kernels/src/modules/generic/sequential.rs:sequential"
-```
+impl<X, Y, Z, O, S, Norm, Branch, Add, Env: Copy> Module<X, Env, S> for Residual<Norm, Branch, Add>
+where
+    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = Y>,
+    Branch: for<'y> Module<&'y Y, Env, S, Output = Z>,
+    Add: for<'d, 'x, 'z> Module<(&'x X, &'z Z), Env, &'d mut (), Output = O>,
+{
+    type Output = O;
 
-A relation is a combinator whose children have roles: [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs) computes `x + branch(norm(x))` from a norm, a branch and an add.
+    fn forward(&self, device: &mut Device, env: Env, state: S, input: X) -> O {
+        let normalized = self.0.forward(&mut *device, env, &mut (), &input);
+        let branch = self.1.forward(&mut *device, env, state, &normalized);
+        self.2.forward(device, env, &mut (), (&input, &branch))
+    }
+}
+```
 
 ## Variant selection
 

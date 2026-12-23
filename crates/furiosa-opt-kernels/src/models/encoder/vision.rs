@@ -1,4 +1,5 @@
 //! CLIP and SigLIP image encoders with independently callable feature readouts.
+use crate::Module;
 use crate::models;
 use crate::models::{Scalar, config};
 use crate::modules::vision::Patch;
@@ -19,7 +20,6 @@ use crate::ops::{
     },
 };
 use crate::tensor::axis::Single;
-use crate::{Identity, Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -56,12 +56,63 @@ pub type ClipBody<C, H, W, P, D, I, A, const N: usize> = Body<
         Patch<C, D, P, P, f32, ()>,
         Prefix<D>,
         Rows<D, Tokens<H, W, P>>,
-        Then<Identity, Norm<D>>,
+        RowNorm<D>,
         Add,
     >,
     [Layer<D, I, A, QuickGelu>; N],
-    Identity,
+    NoNorm,
 >;
+
+/// Leaves patch rows unchanged when an image tower has no class token.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct NoPrefix;
+
+impl<I> !crate::Op<I> for NoPrefix {}
+
+impl<X, Env> Module<X, Env, &mut ()> for NoPrefix {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+        input
+    }
+}
+
+/// Leaves image feature rows unnormalized where a tower omits normalization.
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct NoNorm;
+
+impl<I> !crate::Op<I> for NoNorm {}
+
+impl<X, Env> Module<X, Env, &mut ()> for NoNorm {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+        input
+    }
+}
+
+/// Layer normalization consuming owned image feature rows.
+#[derive(DeviceSend)]
+pub struct RowNorm<D: AxisName>(pub Norm<D>);
+
+impl<I, D: AxisName> !crate::Op<I> for RowNorm<D> {}
+
+impl<D: AxisName, R: AxisName, Env: Copy> Module<Rows<D, R>, Env, &mut ()> for RowNorm<D>
+where
+    Norm<D>: for<'x, 's> Module<&'x Rows<D, R>, Env, &'s mut (), Output = Rows<D, R>>,
+{
+    type Output = Rows<D, R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        input: Rows<D, R>,
+    ) -> Self::Output {
+        self.0.forward(device, env, &mut (), &input)
+    }
+}
 
 type Body<E, L, N> = transformer::Encoder<E, L, N>;
 
@@ -122,13 +173,53 @@ pub type Linear<I, O, const B: usize = 1> = Coefficients<f32, I, O, B>;
 type Mlp<W, I, A> = feedforward::Mlp<Linear<W, I>, A, Linear<I, W>>;
 
 /// Class-token row selection followed by normalization.
-pub type ClipHead<D> = Then<Class, Norm<D>>;
+#[derive(DeviceSend)]
+pub struct ClipHead<D: AxisName> {
+    pub select: language::SelectRow<Gather, Offset>,
+    pub norm: Norm<D>,
+}
 
-type Class = language::SelectRow<Gather, Offset>;
+impl<I, D: AxisName> !crate::Op<I> for ClipHead<D> {}
+
+impl<I, Selected, Out, D: AxisName, Env: Copy> Module<I, Env, &mut ()> for ClipHead<D>
+where
+    language::SelectRow<Gather, Offset>: for<'s> Module<I, Env, &'s mut (), Output = Selected>,
+    Norm<D>: for<'x, 's> Module<&'x Selected, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let selected = self.select.forward(&mut *device, env, &mut (), input);
+        self.norm.forward(device, env, &mut (), &selected)
+    }
+}
+
+/// Class-token pooling and normalization followed by linear projection.
+#[derive(DeviceSend)]
+pub struct ProjectedHead<D: AxisName, O: AxisName> {
+    pub head: ClipHead<D>,
+    pub projection: Linear<D, O, 0>,
+}
+
+impl<I, D: AxisName, O: AxisName> !crate::Op<I> for ProjectedHead<D, O> {}
+
+impl<I, Pooled, Out, D: AxisName, O: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for ProjectedHead<D, O>
+where
+    ClipHead<D>: for<'s> Module<I, Env, &'s mut (), Output = Pooled>,
+    Linear<D, O, 0>: for<'x, 's> Module<&'x Pooled, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let pooled = self.head.forward(&mut *device, env, &mut (), input);
+        self.projection.forward(device, env, &mut (), &pooled)
+    }
+}
 
 /// CLIP token features paired with a projected class-token vector.
 pub type Projected<C, H, W, P, D, I, A, O, const N: usize> =
-    language::FeatureHead<ClipBody<C, H, W, P, D, I, A, N>, Then<ClipHead<D>, Linear<D, O, 0>>>;
+    language::FeatureHead<ClipBody<C, H, W, P, D, I, A, N>, ProjectedHead<D, O>>;
 
 /// SigLIP patch features paired with their attention-pooled vector.
 pub type Siglip<C, H, W, P, D, I, A, const N: usize> =
@@ -136,9 +227,9 @@ pub type Siglip<C, H, W, P, D, I, A, const N: usize> =
 
 /// SigLIP patch encoding with no class token and a final normalization.
 pub type SiglipBody<C, H, W, P, D, I, A, const N: usize> = Body<
-    vision::Embedding<Patch<C, D, P, P>, Identity, Rows<D, Patches<H, W, P>>, Identity, Add>,
+    vision::Embedding<Patch<C, D, P, P>, NoPrefix, Rows<D, Patches<H, W, P>>, NoNorm, Add>,
     [Layer<D, I, A, NewGelu>; N],
-    Then<Identity, Norm<D>>,
+    RowNorm<D>,
 >;
 
 /// Learned-probe attention pooling followed by a residual feed-forward layer.

@@ -6,13 +6,13 @@
 
 use super::super::{request, transformer};
 use super::launch::EmbeddedTime;
+use crate::Module;
 use crate::models::diffusion::minimax_h3::embeddings::{Chips, Time, Width};
 use crate::ops::{
     index::{packed::Table, scatter::Store},
     pointwise::{abs::Abs, add::Add as AddRows, subtract::Subtract as SubtractRows, sum::Sum},
 };
 use crate::tensor::memory::Hbm;
-use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
 
 pub use super::launch::Hidden;
@@ -99,12 +99,31 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 #[derive(DeviceSend)]
 pub struct L1;
 
+#[derive(DeviceSend)]
+struct AbsDiff;
+
+impl<I> crate::Op<I> for AbsDiff
+where
+    SubtractRows: crate::Op<I>,
+    Abs: for<'y> crate::Op<
+            &'y <SubtractRows as crate::Op<I>>::Output,
+            Output = <SubtractRows as crate::Op<I>>::Output,
+        >,
+{
+    type Output = <SubtractRows as crate::Op<I>>::Output;
+
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        let difference = crate::Op::forward(&SubtractRows, &mut *device, input);
+        crate::Op::forward(&Abs, device, &difference)
+    }
+}
+
 /// Only lane zero of each FP32 eight-lane total is defined, independently on each chip.
 pub type Totals = (
     crate::ops::pointwise::sum::Total<Chips>,
     crate::ops::pointwise::sum::Total<Chips>,
 );
-type Magnitudes = (Sum<Then<SubtractRows, Abs>>, Sum<Abs>);
+type Magnitudes = (Sum<AbsDiff>, Sum<Abs>);
 pub type Operands<'a, R> = (&'a Hidden<R>, &'a Hidden<R>);
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
@@ -124,8 +143,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
         // unread, and the BF16 Subtract -> Abs boundary stays inside the existing Sum child.
         let distance = call.prefix().with((left, right));
         let norm_rows = call.prefix().with(right);
-        let magnitudes: Magnitudes = (Sum(Then(SubtractRows, Abs)), Sum(Abs));
-        magnitudes.forward(device, (), &mut (((), ()), ()), (&distance, &norm_rows))
+        let magnitudes: Magnitudes = (Sum(AbsDiff), Sum(Abs));
+        magnitudes.forward(device, (), &mut ((), ()), (&distance, &norm_rows))
     }
 }
 

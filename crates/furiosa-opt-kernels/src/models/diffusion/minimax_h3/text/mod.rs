@@ -8,7 +8,8 @@
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
 use super::config::TextEncoder;
-use crate::load::Named;
+use crate::Module;
+use crate::load::{Load, Named};
 use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
 use crate::modules::{attention, language::Backbone, transformer};
@@ -22,10 +23,10 @@ use crate::ops::{
 use crate::tensor::{
     form::Weight,
     mapping::Reshape,
-    memory::{Hbm, Memory},
+    memory::{Hbm, Memory, residency::Residency},
     parallel::{Parallel, Parallelism},
 };
-use crate::{Layers, Rolled, Sequential};
+use crate::{Layers, Rolled};
 use furiosa_opt_std::prelude::*;
 
 pub mod launch;
@@ -94,7 +95,41 @@ type Norm<W, P, X> = RmsNorm<
     Chips<P>,
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
-type BlockedHeads<Width, Count, P, X> = Sequential<
+/// Projects blocked hidden rows and reshapes the local width into attention heads.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Projection))]
+pub struct BlockedHeadProjection<Projection, View> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub reshape: Reshape<View>,
+}
+
+impl<I, Projection, View> !crate::Op<I> for BlockedHeadProjection<Projection, View> {}
+
+impl<'s, I, Y, O, ProjectionState, ViewState, Projection, View, Env: Copy>
+    Module<I, Env, &'s mut (ProjectionState, ViewState)> for BlockedHeadProjection<Projection, View>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
+    Reshape<View>: Module<Y, Env, &'s mut ViewState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, reshape): &'s mut (ProjectionState, ViewState),
+        input: I,
+    ) -> O {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        self.reshape.forward(device, env, reshape, projected)
+    }
+}
+
+type BlockedHeads<Width, Count, P, X> = BlockedHeadProjection<
     Blocked<
         decoder::Projection<
             ShardedAffine<Hidden, Width>,
@@ -106,7 +141,7 @@ type BlockedHeads<Width, Count, P, X> = Sequential<
         >,
         NormChunk<Head>,
     >,
-    Reshape<decoder::HeadView<Local<P, Count>, Head>>,
+    decoder::HeadView<Local<P, Count>, Head>,
 >;
 type Heads<Width, Count, P, X> = decoder::Heads<
     ShardedAffine<Hidden, Width>,

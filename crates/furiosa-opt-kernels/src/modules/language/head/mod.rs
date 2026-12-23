@@ -2,6 +2,7 @@
 
 pub use readout::Selected;
 
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::embedding::{Embedding, Table};
 use crate::ops::index::gather::{self, Rows};
@@ -13,9 +14,9 @@ use crate::ops::normalization::span::Span;
 use crate::ops::normalization::{Blocked, Spread};
 use crate::ops::reduction::{self, Argmax};
 use crate::tensor::live::Live;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::{axis::Tile, parallel::Chip};
-use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
@@ -24,7 +25,9 @@ mod readout;
 
 /// Applies a head to borrowed body output and returns only the head output; the body and the head
 /// read under the names their family gives them.
-pub type Readout<Body, Head> = Then<Body, Head>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Body, Head))]
+pub struct Readout<Body, Head>(pub Body, pub Head);
 
 impl<Body, Head> Readout<Body, Head> {
     /// The body whose output the head reads, so a family names it through its catalog binding.
@@ -39,6 +42,26 @@ impl<Body, Head> Readout<Body, Head> {
 
     pub const fn head(&self) -> &Head {
         &self.1
+    }
+}
+
+impl<'s, I, Y, Z, BodyState, HeadState, Body, Head, Env: Copy>
+    Module<I, Env, &'s mut (BodyState, HeadState)> for Readout<Body, Head>
+where
+    Body: Module<I, Env, &'s mut BodyState, Output = Y>,
+    Head: for<'y> Module<&'y Y, Env, &'s mut HeadState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (body, head): &'s mut (BodyState, HeadState),
+        input: I,
+    ) -> Z {
+        let hidden = self.0.forward(&mut *device, env, body, input);
+        self.1.forward(device, env, head, &hidden)
     }
 }
 
@@ -143,7 +166,34 @@ where
 }
 
 /// Pools hidden rows using the supplied operand, then computes sequence scores.
-pub type SequenceHead<Pool, Score> = Then<Pool, Score>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Pool, Score))]
+pub struct SequenceHead<Pool, Score> {
+    #[load(rename = "")]
+    pub pool: Pool,
+    #[load(rename = "")]
+    pub score: Score,
+}
+
+impl<'s, I, Y, Z, PoolState, ScoreState, Pool, Score, Env: Copy>
+    Module<I, Env, &'s mut (PoolState, ScoreState)> for SequenceHead<Pool, Score>
+where
+    Pool: Module<I, Env, &'s mut PoolState, Output = Y>,
+    Score: for<'y> Module<&'y Y, Env, &'s mut ScoreState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (pool, score): &'s mut (PoolState, ScoreState),
+        input: I,
+    ) -> Z {
+        let pooled = self.pool.forward(&mut *device, env, pool, input);
+        self.score.forward(device, env, score, &pooled)
+    }
+}
 
 /// Produces dense, token and sparse retrieval outputs, each with its own operand.
 #[derive(Clone, DeviceSend)]
@@ -201,8 +251,65 @@ where
 }
 
 /// Projects hidden features, applies an activation and normalization, then computes logits.
-pub type MaskedHead<Projection, Activation, Norm, Head> =
-    Then<Projection, Then<Activation, Then<Norm, Head>>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Projection, Activation, Norm, Head))]
+pub struct MaskedHead<Projection, Activation, Norm, Head> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub head: Head,
+}
+
+impl<
+    's,
+    I,
+    P,
+    A,
+    N,
+    O,
+    ProjectionState,
+    ActivationState,
+    NormState,
+    HeadState,
+    Projection,
+    Activation,
+    Norm,
+    Head,
+    Env: Copy,
+> Module<I, Env, &'s mut (ProjectionState, (ActivationState, (NormState, HeadState)))>
+    for MaskedHead<Projection, Activation, Norm, Head>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = P>,
+    Activation: for<'p> Module<&'p P, Env, &'s mut ActivationState, Output = A>,
+    Norm: for<'a> Module<&'a A, Env, &'s mut NormState, Output = N>,
+    Head: for<'n> Module<&'n N, Env, &'s mut HeadState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (projection, (activation, (norm, head))): &'s mut (
+            ProjectionState,
+            (ActivationState, (NormState, HeadState)),
+        ),
+        input: I,
+    ) -> O {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        let activated = self
+            .activation
+            .forward(&mut *device, env, activation, &projected);
+        let normalized = self.norm.forward(&mut *device, env, norm, &activated);
+        self.head.forward(device, env, head, &normalized)
+    }
+}
 
 /// Projects hidden features to token logits and pools them with the supplied sparse operand.
 #[derive(DeviceSend)]

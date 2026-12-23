@@ -2,8 +2,22 @@
 //! feed-forward.
 
 use super::Modulated;
-use crate::{First, Module};
+use crate::Module;
+use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
+
+/// Leaves the updated image stream unchanged when a dual-stream layer has no extra stage.
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+pub struct DropExtra;
+
+impl<X, Extra, Env> Module<(X, Extra), Env, &mut ()> for DropExtra {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (hidden, _): (X, Extra)) -> X {
+        hidden
+    }
+}
 
 /// One stream's modulation, norms, feed-forward and gate in a dual-stream layer.
 #[derive(DeviceSend)]
@@ -16,7 +30,7 @@ pub struct Stream<Modulation, Norm, FeedForward, Gate> {
 
 /// Updates two streams through one joint attention, then a modulated feed-forward per stream.
 #[derive(DeviceSend)]
-pub struct Dual<Left, Right, Attention, Extra = First> {
+pub struct Dual<Left, Right, Attention, Extra = DropExtra> {
     pub streams: (Left, Right),
     pub attention: Attention,
     pub extra: Extra,
@@ -149,8 +163,15 @@ where
 
 /// The final joint layer reads text keys and values but does not update the text stream.
 #[derive(DeviceSend)]
-pub struct JointFinal<Modulation, ImageNorm, TextNorm, Attention, FeedForward, Gate, Extra = First>
-{
+pub struct JointFinal<
+    Modulation,
+    ImageNorm,
+    TextNorm,
+    Attention,
+    FeedForward,
+    Gate,
+    Extra = DropExtra,
+> {
     pub modulation: Modulation,
     pub image_norms: [ImageNorm; 2],
     pub text_norm: TextNorm,

@@ -1,5 +1,6 @@
 //! CLIP and SigLIP retrieval: independent normalized encoders followed by pairwise logits.
 use super::{clip, vision};
+use crate::Module;
 use crate::models::Family;
 use crate::models::config::flattened;
 use crate::modules::contrastive::{DotProduct, Factor};
@@ -10,13 +11,63 @@ use crate::ops::{
     normalization::Normalize,
     pointwise::activation::NewGelu,
 };
-use crate::{Each, Then};
 use furiosa_opt_std::prelude::*;
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, io};
 
 /// Independent text and image encoders followed by pairwise scaled logits plus `Bias`.
-pub type Model<Text, Image, Bias> = FeatureHead<(Each<Text>, Each<Image>), DotProduct<Bias>>;
+pub type Model<Text, Image, Bias> = FeatureHead<Towers<Text, Image>, DotProduct<Bias>>;
+
+/// Independent text and image towers applied to each input in their batches.
+#[derive(Clone, DeviceSend)]
+pub struct Towers<Text, Image> {
+    pub text: Text,
+    pub image: Image,
+}
+
+impl<I, Text, Image> !crate::Op<I> for Towers<Text, Image> {}
+
+impl<
+    's,
+    TInput,
+    IInput,
+    TOut,
+    IOut,
+    TState,
+    IState,
+    Text,
+    Image,
+    const T: usize,
+    const I: usize,
+    Env: Copy,
+> Module<([TInput; T], [IInput; I]), Env, &'s mut ([TState; T], [IState; I])>
+    for Towers<Text, Image>
+where
+    Text: Module<TInput, Env, &'s mut TState, Output = TOut>,
+    Image: Module<IInput, Env, &'s mut IState, Output = IOut>,
+{
+    type Output = ([TOut; T], [IOut; I]);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (text_states, image_states): &'s mut ([TState; T], [IState; I]),
+        (texts, images): ([TInput; T], [IInput; I]),
+    ) -> Self::Output {
+        let mut text_slots = text_states.iter_mut();
+        let texts = texts.map(|input| {
+            let slot = text_slots.next().expect("one slot for each text input");
+            self.text.forward(&mut *device, env, slot, input)
+        });
+        let mut image_slots = image_states.iter_mut();
+        let images = images.map(|input| {
+            let slot = image_slots.next().expect("one slot for each image input");
+            self.image.forward(&mut *device, env, slot, input)
+        });
+        (texts, images)
+    }
+}
 
 /// Retrieval composition selected from the CLIP or SigLIP checkpoint family.
 pub enum Loaded<
@@ -95,18 +146,36 @@ pub type Linear<I, O, const B: usize> = Coefficients<f32, I, O, B>;
 
 /// CLIP class-token features projected and normalized per image.
 pub type ClipImage<C, H, W, P, D, I, A, O, const N: usize> = Readout<
-    Readout<vision::ClipBody<C, H, W, P, D, I, A, N>, Then<vision::ClipHead<D>, Linear<D, O, 0>>>,
+    Readout<vision::ClipBody<C, H, W, P, D, I, A, N>, vision::ProjectedHead<D, O>>,
     Normalize,
 >;
 
+/// Final text row selection followed by linear projection.
+#[derive(DeviceSend)]
+pub struct SiglipTextHead<W: AxisName, O: AxisName> {
+    pub select: SelectRow<Gather, Offset>,
+    pub projection: Linear<W, O, 1>,
+}
+
+impl<I, W: AxisName, O: AxisName> !crate::Op<I> for SiglipTextHead<W, O> {}
+
+impl<I, Selected, Out, W: AxisName, O: AxisName, Env: Copy> Module<I, Env, &mut ()>
+    for SiglipTextHead<W, O>
+where
+    SelectRow<Gather, Offset>: for<'s> Module<I, Env, &'s mut (), Output = Selected>,
+    Linear<W, O, 1>: for<'x, 's> Module<&'x Selected, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let selected = self.select.forward(&mut *device, env, &mut (), input);
+        self.projection.forward(device, env, &mut (), &selected)
+    }
+}
+
 /// SigLIP's final text row projected and normalized per input.
-pub type SiglipText<V, P, W, I, H, O, const N: usize> = Readout<
-    Readout<
-        clip::Text<V, P, W, I, H, N, NewGelu>,
-        Then<SelectRow<Gather, Offset>, Linear<W, O, 1>>,
-    >,
-    Normalize,
->;
+pub type SiglipText<V, P, W, I, H, O, const N: usize> =
+    Readout<Readout<clip::Text<V, P, W, I, H, N, NewGelu>, SiglipTextHead<W, O>>, Normalize>;
 
 /// Attention-pooled SigLIP image features normalized per image.
 pub type SiglipImage<C, H, W, P, D, I, A, const N: usize> = Readout<

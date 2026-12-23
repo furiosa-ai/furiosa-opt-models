@@ -8,7 +8,9 @@
 //!   unscaled.
 
 use super::CrossDecoder;
+use crate::Module;
 use crate::models::Family;
+use crate::models::encoder::Unpositioned;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::{attention, feedforward, language, multimodal, transformer};
 use crate::ops::attention::Attention;
@@ -23,7 +25,6 @@ use crate::ops::{
     normalization::LayerNorm,
     pointwise::{activation::Gelu, add::Add, multiply::Scale},
 };
-use crate::{First, Fork, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -58,16 +59,36 @@ pub type Encoder<M, W, S, I, H, A, const N: usize> = encoder::Encoder<
     Norm<W>,
 >;
 
-type Frontend<M, W> = Then<
-    Then<
-        Then<
-            Then<Convolution<Temporal<M, W, Kernel>, Bias<W, m![1]>>, Gelu>,
-            Convolution<Temporal<W, W, Kernel>, Bias<W, m![1]>, 2>,
-        >,
-        Gelu,
-    >,
-    Transpose,
->;
+/// Two temporal convolutions with GELU activations, transposed to frame-major rows.
+#[derive(DeviceSend)]
+pub struct Frontend<M: AxisName, W: AxisName> {
+    pub conv1: Convolution<Temporal<M, W, Kernel>, Bias<W, m![1]>>,
+    pub conv2: Convolution<Temporal<W, W, Kernel>, Bias<W, m![1]>, 2>,
+}
+
+impl<I, M: AxisName, W: AxisName> !crate::Op<I> for Frontend<M, W> {}
+
+impl<I, Conv1Out, Act1Out, Conv2Out, Act2Out, Out, M: AxisName, W: AxisName, Env: Copy>
+    Module<I, Env, &mut ()> for Frontend<M, W>
+where
+    Convolution<Temporal<M, W, Kernel>, Bias<W, m![1]>>:
+        for<'s> Module<I, Env, &'s mut (), Output = Conv1Out>,
+    Gelu: for<'x, 's> Module<&'x Conv1Out, Env, &'s mut (), Output = Act1Out>
+        + for<'x, 's> Module<&'x Conv2Out, Env, &'s mut (), Output = Act2Out>,
+    Convolution<Temporal<W, W, Kernel>, Bias<W, m![1]>, 2>:
+        for<'x, 's> Module<&'x Act1Out, Env, &'s mut (), Output = Conv2Out>,
+    Transpose: for<'x, 's> Module<&'x Act2Out, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let hidden = self.conv1.forward(&mut *device, env, &mut (), input);
+        let hidden = Gelu.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.conv2.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = Gelu.forward(&mut *device, env, &mut (), &hidden);
+        Transpose.forward(device, env, &mut (), &hidden)
+    }
+}
 
 type Embedding<Count, Width> = Lookup<HbmTensor<f32, m![1], m![Count, Width]>>;
 
@@ -80,7 +101,27 @@ type EncoderLayer<W, I, H, A> = transformer::PreNorm<
 
 pub type Projection<W> = attention::Projection<Query<W>, Linear<W, W, 0>, Linear<W, W>>;
 
-type Query<W> = Then<Linear<W, W>, Scale>;
+/// Scaled query projection.
+#[derive(DeviceSend)]
+pub struct Query<W: AxisName> {
+    pub projection: Linear<W, W>,
+    pub scale: Scale,
+}
+
+impl<I, W: AxisName> !crate::Op<I> for Query<W> {}
+
+impl<I, Projected, Out, W: AxisName, Env: Copy> Module<I, Env, &mut ()> for Query<W>
+where
+    Linear<W, W>: for<'s> Module<I, Env, &'s mut (), Output = Projected>,
+    Scale: for<'x, 's> Module<&'x Projected, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let projected = self.projection.forward(&mut *device, env, &mut (), input);
+        self.scale.forward(device, env, &mut (), &projected)
+    }
+}
 
 /// F32 feature projection with zero or one bias vector.
 pub type Linear<In, Out, const BIAS: usize = 1> =
@@ -112,16 +153,33 @@ type DecoderLayer<W, I, H, A> =
     transformer::CrossLayer<SelfAttention<W, H>, CrossAttention<W, H>, Mlp<W, I, A>, Norm<W>, Add>;
 
 type SelfAttention<W, H> =
-    attention::Cached<Projection<W>, First, Scatter, Gather, Attend<H>, Linear<W, W>>;
+    attention::Cached<Projection<W>, Unpositioned, Scatter, Gather, Attend<H>, Linear<W, W>>;
 
-type CrossAttention<W, H> = attention::Cross<
-    Query<W>,
-    Fork<(Linear<W, W, 0>, Linear<W, W>)>,
-    Scatter,
-    Gather,
-    Attend<H>,
-    Linear<W, W>,
->;
+type CrossAttention<W, H> =
+    attention::Cross<Query<W>, SourceKeyValue<W>, Scatter, Gather, Attend<H>, Linear<W, W>>;
+
+/// Projects encoded spectrogram frames into cross-attention keys and values.
+#[derive(DeviceSend)]
+pub struct SourceKeyValue<W: AxisName> {
+    pub key: Linear<W, W, 0>,
+    pub value: Linear<W, W>,
+}
+
+impl<I, W: AxisName> !crate::Op<I> for SourceKeyValue<W> {}
+
+impl<'x, X, K, V, W: AxisName, Env: Copy> Module<&'x X, Env, &mut ()> for SourceKeyValue<W>
+where
+    Linear<W, W, 0>: for<'s> Module<&'x X, Env, &'s mut (), Output = K>,
+    Linear<W, W>: for<'s> Module<&'x X, Env, &'s mut (), Output = V>,
+{
+    type Output = (K, V);
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> (K, V) {
+        let key = self.key.forward(&mut *device, env, &mut (), input);
+        let value = self.value.forward(device, env, &mut (), input);
+        (key, value)
+    }
+}
 
 /// Frame- or token-major F32 feature rows.
 pub type Rows<Width, Count> = HbmTensor<f32, m![1], m![Count, Width]>;

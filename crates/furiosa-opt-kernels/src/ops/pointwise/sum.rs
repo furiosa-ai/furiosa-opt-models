@@ -9,9 +9,10 @@ use furiosa_opt_std::prelude::*;
 /// Sum every element produced by `F`, independently on each chip.
 ///
 /// `F` acts on one DM window at a time and returns that window in the source element type.
-/// `Sum(Abs)` is an L1 norm; `Sum(Then(Subtract, Abs))` is an L1 distance with each difference
-/// rounded before taking its magnitude. Each window is reduced in FP32, its sum stored in HBM,
-/// and the window sums reduced in a final pass. Only the first lane of each result is defined.
+/// `Sum(Abs)` is an L1 norm; composing `Subtract` and `Abs` gives an L1 distance with each
+/// difference rounded before taking its magnitude. Each window is reduced in FP32, its sum stored
+/// in HBM, and the window sums reduced in a final pass. Only the first lane of each result is
+/// defined.
 #[derive(Clone, Default, DeviceSend, Load, Residency)]
 #[residency(children(F))]
 pub struct Sum<F>(#[load(rename = "")] pub F);
@@ -253,10 +254,28 @@ mod tests {
     };
     use crate::tensor::axis::{Eight, Single};
     use crate::tensor::parallel::Shard;
-    use crate::{Module, Then};
+    use crate::{Module, Op};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
-    type Distance = (Sum<Then<Subtract, Abs>>, Sum<Abs>);
+    #[derive(DeviceSend)]
+    struct AbsDiff(Subtract, Abs);
+
+    impl<D: super::Float, S: M + 'static, Chips: M>
+        Op<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
+    {
+        type Output = super::Rows<D, S, Chips>;
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            input: &(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>),
+        ) -> Self::Output {
+            let difference = Op::forward(&self.0, &mut *device, input);
+            Op::forward(&self.1, device, &difference)
+        }
+    }
+
+    type Distance = (Sum<AbsDiff>, Sum<Abs>);
     axes![Tail = 520];
 
     #[device(chip = 4)]
@@ -265,7 +284,7 @@ mod tests {
         distance: &Distance,
         (left, right): (&Part<R, F>, &Part<R, F>),
     ) -> (Total<Chips>, Total<Chips>) {
-        distance.forward(device, (), &mut (((), ()), ()), ((left, right), right))
+        distance.forward(device, (), &mut ((), ()), ((left, right), right))
     }
 
     async fn matches<R: AxisName, F: AxisName>((left, right): (Vec<bf16>, Vec<bf16>)) {
@@ -293,7 +312,7 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let distance = (Sum(Then(Subtract, Abs)), Sum(Abs));
+        let distance = (Sum(AbsDiff(Subtract, Abs)), Sum(Abs));
         let (distances, norms) = launch(magnitudes, (&mut device, &distance, (&left, &right)))
             .await
             .unwrap();

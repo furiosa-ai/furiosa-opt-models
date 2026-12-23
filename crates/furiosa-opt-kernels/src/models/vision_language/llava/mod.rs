@@ -8,6 +8,7 @@
 //! - The size's language model is an attention decoder: the size is its [`Geometry`].
 //! - Features are the tower's penultimate layer's patch rows, projected by a biased GELU pair.
 
+use crate::Module;
 use crate::modules::attention;
 use crate::modules::{language as text, multimodal};
 use crate::ops::attention::gqa::Read;
@@ -15,7 +16,6 @@ use crate::ops::embedding;
 use crate::ops::index::{gather::Gather, table::Offset};
 use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
-use crate::{Module, Then};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::io;
@@ -110,7 +110,24 @@ type Tokens = embedding::Embedding<Vocabulary, Hidden>;
 
 type Merge = multimodal::Replace<Selection>;
 
-type Selection = Then<Gather, Reshape<m![Hidden]>>;
+/// Selects an image row by offset and reshapes it to a single hidden vector.
+#[derive(DeviceSend)]
+pub struct Selection;
+
+impl<I> !crate::Op<I> for Selection {}
+
+impl<I, Selected, Out, Env: Copy> Module<I, Env, &mut ()> for Selection
+where
+    Gather: for<'s> Module<I, Env, &'s mut (), Output = Selected>,
+    Reshape<m![Hidden]>: for<'x, 's> Module<&'x Selected, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let selected = Gather.forward(&mut *device, env, &mut (), input);
+        Reshape::<m![Hidden]>::default().forward(device, env, &mut (), &selected)
+    }
+}
 
 /// Language head projection returning one vocabulary row.
 pub type Projection = language::HeadProjection;

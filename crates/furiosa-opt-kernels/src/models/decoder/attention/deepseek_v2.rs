@@ -7,8 +7,9 @@
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 //! - [`Model`] is the catalog's composition, over the [`AXK1ForCausalLM`] template.
 
+use crate::load::Load;
 use crate::models::Family;
-use crate::models::decoder::attention::Geometry;
+use crate::models::decoder::attention::{Geometry, mixtral::TopKRouter};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward, feedforward::glu::Glu};
@@ -31,11 +32,12 @@ use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use crate::tensor::memory::Memory;
-use crate::{Branch, Interleave, Sequential, Then};
+use crate::{Branch, Interleave, Module};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::f32::consts::PI;
 use std::io;
+use std::marker::PhantomData;
 
 pub type Model = AXK1ForCausalLM<
     Embedding,
@@ -60,7 +62,202 @@ pub type Body = Model::Body;
 
 pub type Head = Model::Head;
 
-type Embedding = Then<ByteOffset<bf16, m![Hidden]>, embedding::Embedding<Vocabulary, Hidden>>;
+#[derive(DeviceSend, Load)]
+pub struct OffsetEmbedding<Hidden, Table> {
+    #[load(rename = "")]
+    pub table: Table,
+    hidden: PhantomData<Hidden>,
+}
+
+impl<'s, I, Offset, O, OffsetState, TableState, Hidden, Table, Env: Copy>
+    Module<I, Env, &'s mut (OffsetState, TableState)> for OffsetEmbedding<Hidden, Table>
+where
+    Hidden: AxisName,
+    ByteOffset<bf16, m![Hidden]>: Module<I, Env, &'s mut OffsetState, Output = Offset>,
+    Table: for<'o> Module<&'o Offset, Env, &'s mut TableState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (offset, table): &'s mut (OffsetState, TableState),
+        input: I,
+    ) -> O {
+        let index =
+            ByteOffset::<bf16, m![Hidden]>::default().forward(&mut *device, env, offset, input);
+        self.table.forward(device, env, table, &index)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct SplitQuery<Projection, View, Content, Rotary> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    axes: PhantomData<(View, Content, Rotary)>,
+}
+
+impl<
+    's,
+    I,
+    Projected,
+    Viewed,
+    O,
+    ProjectionState,
+    ReshapeState,
+    SplitState,
+    Projection,
+    View,
+    Content,
+    Rotary,
+    Env: Copy,
+> Module<I, Env, &'s mut ((ProjectionState, ReshapeState), SplitState)>
+    for SplitQuery<Projection, View, Content, Rotary>
+where
+    Projection: Module<I, Env, &'s mut ProjectionState, Output = Projected>,
+    Reshape<View>: Module<Projected, Env, &'s mut ReshapeState, Output = Viewed>,
+    Split<Content, Rotary>: for<'v> Module<&'v Viewed, Env, &'s mut SplitState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((projection, reshape), split): &'s mut ((ProjectionState, ReshapeState), SplitState),
+        input: I,
+    ) -> O {
+        let projected = self
+            .projection
+            .forward(&mut *device, env, projection, input);
+        let viewed = Reshape::<View>::default().forward(&mut *device, env, reshape, projected);
+        Split::<Content, Rotary>(PhantomData).forward(device, env, split, &viewed)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct SplitKeyValue<Hidden, Matrix, Latent, Rotary> {
+    #[load(rename = "")]
+    pub matrix: Matrix,
+    axes: PhantomData<(Hidden, Latent, Rotary)>,
+}
+
+impl<
+    's,
+    I,
+    Row,
+    Combined,
+    O,
+    ReshapeState,
+    MatrixState,
+    SplitState,
+    Hidden,
+    Matrix,
+    Latent,
+    Rotary,
+    Env: Copy,
+> Module<I, Env, &'s mut ((ReshapeState, MatrixState), SplitState)>
+    for SplitKeyValue<Hidden, Matrix, Latent, Rotary>
+where
+    Hidden: AxisName,
+    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeState, Output = Row>,
+    Matrix: for<'r> Module<&'r Row, Env, &'s mut MatrixState, Output = Combined>,
+    Split<Latent, Rotary>: for<'c> Module<&'c Combined, Env, &'s mut SplitState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((reshape, matrix), split): &'s mut ((ReshapeState, MatrixState), SplitState),
+        input: I,
+    ) -> O {
+        let row =
+            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape, input);
+        let combined = self.matrix.forward(&mut *device, env, matrix, &row);
+        Split::<Latent, Rotary>(PhantomData).forward(device, env, split, &combined)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct LatentOutput<Value, Projection> {
+    #[load(rename = "")]
+    pub value: Value,
+    #[load(rename = "")]
+    pub projection: Projection,
+}
+
+impl<'s, I, Expanded, O, ValueState, ProjectionState, Value, Projection, Env: Copy>
+    Module<I, Env, &'s mut (ValueState, ProjectionState)> for LatentOutput<Value, Projection>
+where
+    Value: Module<I, Env, &'s mut ValueState, Output = Expanded>,
+    Projection: for<'e> Module<&'e Expanded, Env, &'s mut ProjectionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (value, projection): &'s mut (ValueState, ProjectionState),
+        input: I,
+    ) -> O {
+        let expanded = self.value.forward(&mut *device, env, value, input);
+        self.projection.forward(device, env, projection, &expanded)
+    }
+}
+
+#[derive(DeviceSend, Load)]
+pub struct RowMlp<Hidden, FeedForward> {
+    #[load(rename = "")]
+    pub feedforward: FeedForward,
+    hidden: PhantomData<Hidden>,
+}
+
+impl<
+    's,
+    I,
+    Row,
+    OutRow,
+    O,
+    ReshapeInState,
+    FeedForwardState,
+    ReshapeOutState,
+    Hidden,
+    FeedForward,
+    Env: Copy,
+> Module<I, Env, &'s mut ((ReshapeInState, FeedForwardState), ReshapeOutState)>
+    for RowMlp<Hidden, FeedForward>
+where
+    Hidden: AxisName,
+    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeInState, Output = Row>,
+    FeedForward: for<'r> Module<&'r Row, Env, &'s mut FeedForwardState, Output = OutRow>,
+    Reshape<m![Hidden]>: Module<OutRow, Env, &'s mut ReshapeOutState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((reshape_in, feedforward), reshape_out): &'s mut (
+            (ReshapeInState, FeedForwardState),
+            ReshapeOutState,
+        ),
+        input: I,
+    ) -> O {
+        let row =
+            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape_in, input);
+        let output = self
+            .feedforward
+            .forward(&mut *device, env, feedforward, &row);
+        Reshape::<m![Hidden]>::default().forward(device, env, reshape_out, output)
+    }
+}
+
+type Embedding = OffsetEmbedding<Hidden, embedding::Embedding<Vocabulary, Hidden>>;
 
 type Projection = attention::LatentProjection<
     Query,
@@ -71,41 +268,31 @@ type Projection = attention::LatentProjection<
     latent::Key<Heads, Content, Value, Latent>,
 >;
 
-type Query = Then<
-    Sequential<
-        Linear<Hidden, QueryWidth>,
-        Reshape<m![Heads,{Symbol<latent::Combined<Content,Rotary>>}]>,
-    >,
-    Split<Content, Rotary>,
+type Query = SplitQuery<
+    Linear<Hidden, QueryWidth>,
+    m![Heads,{Symbol<latent::Combined<Content,Rotary>>}],
+    Content,
+    Rotary,
 >;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-type KeyValue = Then<
-    Then<Reshape<m![Single, Hidden]>, Matrix<Hidden, latent::Combined<Latent, Rotary>>>,
-    Split<Latent, Rotary>,
->;
+type KeyValue =
+    SplitKeyValue<Hidden, Matrix<Hidden, latent::Combined<Latent, Rotary>>, Latent, Rotary>;
 
 type Matrix<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, [HbmTensor<bf16, m![1], m![O]>; 0]>;
 
 type Attend = latent::Attention<Heads, Latent, Rotary, Tokens>;
 
-type Output = Then<latent::Value<Heads, Content, Value, Latent>, Linear<OutputWidth, Hidden>>;
+type Output =
+    LatentOutput<latent::Value<Heads, Content, Value, Latent>, Linear<OutputWidth, Hidden>>;
 
 pub type Attention = attention::Latent<Projection, latent::Scatter, Attend, Output>;
 
-type Mlp<I> = Sequential<
-    Then<
-        Reshape<m![Single, Hidden]>,
-        Glu<Matrix<Hidden, I>, Silu, Matrix<Hidden, I>, Multiply, Matrix<I, Hidden>>,
-    >,
-    Reshape<m![Hidden]>,
->;
+type Mlp<I> =
+    RowMlp<Hidden, Glu<Matrix<Hidden, I>, Silu, Matrix<Hidden, I>, Multiply, Matrix<I, Hidden>>>;
 
-type Router = Then<
-    Then<Reshape<m![Single, Hidden]>, Matrix<Hidden, ExpertCount>>,
-    TopK<ExpertCount, Selected>,
->;
+type Router = TopKRouter<Hidden, Matrix<Hidden, ExpertCount>, TopK<ExpertCount, Selected>>;
 
 type ExpertMlp = feedforward::ExpertMlp<
     Experts<Hidden, ExpertWidth, 64>,

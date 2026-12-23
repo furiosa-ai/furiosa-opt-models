@@ -16,7 +16,6 @@ use serde::Deserialize;
 use super::hybrid::{
     Glm5NextForCausalLM, GraniteMoeHybridForCausalLM, K3DSparkModel, OlmoHybridForCausalLM,
 };
-use crate::Sequential;
 use crate::load::{self, Checkpoint, Load, LoadError};
 use crate::models::config::{
     self,
@@ -28,11 +27,11 @@ use crate::modules::language::{self, Greedy};
 use crate::modules::{
     attention, diffusion, feedforward,
     generic::collection::{Array, Collected},
-    mixing, recurrent, residual, speculative, transformer,
+    mixing, recurrent, speculative, transformer,
 };
 use crate::ops::rotary::{self, PairFrequencies, SplitHalf};
-use crate::tensor::memory::Memory;
-use crate::{Either, First, Fork, Identity, Interleave, Layers, Repeat, Then, Unrolled};
+use crate::tensor::memory::{Memory, residency::Residency};
+use crate::{Either, Interleave, Layers, Module, Repeat, Unrolled};
 use furiosa_opt_std::prelude::*;
 use qwen3::Qwen3ForCausalLM;
 
@@ -44,6 +43,335 @@ pub mod mixtral;
 pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
+
+#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+pub struct NoPosition;
+
+impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for NoPosition {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (heads, _): (X, Y)) -> X {
+        heads
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Embedding, Norm))]
+pub struct NormalizedEmbedding<Embedding, Norm>(pub Embedding, pub Norm);
+
+impl<'s, I, Embedded, O, EmbeddingState, NormState, Embedding, Norm, Env: Copy>
+    Module<I, Env, &'s mut (EmbeddingState, NormState)> for NormalizedEmbedding<Embedding, Norm>
+where
+    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = Embedded>,
+    Norm: for<'e> Module<&'e Embedded, Env, &'s mut NormState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (embedding, norm): &'s mut (EmbeddingState, NormState),
+        input: I,
+    ) -> O {
+        let embedded = self.0.forward(&mut *device, env, embedding, input);
+        self.1.forward(device, env, norm, &embedded)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Text, Audio, Sum))]
+pub struct DualEmbedding<Text, Audio, Sum> {
+    #[load(rename = "")]
+    pub text: Text,
+    #[load(rename = "")]
+    pub audio: Audio,
+    #[load(rename = "")]
+    pub sum: Sum,
+}
+
+impl<'s, T, A, O, TextState, AudioState, SumState, Text, Audio, Sum, Env: Copy>
+    Module<(T, A), Env, &'s mut ((TextState, AudioState), SumState)>
+    for DualEmbedding<Text, Audio, Sum>
+where
+    Text: Module<T, Env, &'s mut TextState>,
+    Audio: Module<A, Env, &'s mut AudioState>,
+    Sum: Module<(Text::Output, Audio::Output), Env, &'s mut SumState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((text_state, audio_state), sum_state): &'s mut ((TextState, AudioState), SumState),
+        (text, audio): (T, A),
+    ) -> O {
+        let text = self.text.forward(&mut *device, env, text_state, text);
+        let audio = self.audio.forward(&mut *device, env, audio_state, audio);
+        self.sum.forward(device, env, sum_state, (text, audio))
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Encoder, Projection))]
+pub struct ProjectedEncoder<Encoder, Projection> {
+    #[load(rename = "")]
+    pub encoder: Encoder,
+    #[load(rename = "")]
+    pub projection: Projection,
+}
+
+impl<'s, I, Encoded, O, EncoderState, ProjectionState, Encoder, Projection, Env: Copy>
+    Module<I, Env, &'s mut (EncoderState, ProjectionState)>
+    for ProjectedEncoder<Encoder, Projection>
+where
+    Encoder: Module<I, Env, &'s mut EncoderState, Output = Encoded>,
+    Projection: for<'e> Module<&'e Encoded, Env, &'s mut ProjectionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (encoder, projection): &'s mut (EncoderState, ProjectionState),
+        input: I,
+    ) -> O {
+        let encoded = self.encoder.forward(&mut *device, env, encoder, input);
+        self.projection.forward(device, env, projection, &encoded)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Embedding, Input))]
+pub struct DepthEmbeddingInput<Embedding, Input> {
+    #[load(rename = "")]
+    pub embedding: Embedding,
+    #[load(rename = "")]
+    pub input: Input,
+}
+
+impl<'s, I, Embedded, O, EmbeddingState, InputState, Embedding, Input, Env: Copy>
+    Module<I, Env, &'s mut (EmbeddingState, InputState)> for DepthEmbeddingInput<Embedding, Input>
+where
+    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = Embedded>,
+    Input: for<'e> Module<&'e Embedded, Env, &'s mut InputState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (embedding, input_state): &'s mut (EmbeddingState, InputState),
+        input: I,
+    ) -> O {
+        let embedded = self.embedding.forward(&mut *device, env, embedding, input);
+        self.input.forward(device, env, input_state, &embedded)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(First, Second))]
+pub struct DualHead<First, Second> {
+    #[load(rename = "")]
+    pub first: First,
+    #[load(rename = "")]
+    pub second: Second,
+}
+
+impl<'x, 's, X, FirstState, SecondState, First, Second, Env: Copy>
+    Module<&'x X, Env, &'s mut (FirstState, SecondState)> for DualHead<First, Second>
+where
+    First: Module<&'x X, Env, &'s mut FirstState>,
+    Second: Module<&'x X, Env, &'s mut SecondState>,
+{
+    type Output = (First::Output, Second::Output);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (first, second): &'s mut (FirstState, SecondState),
+        input: &'x X,
+    ) -> Self::Output {
+        let first = self.first.forward(&mut *device, env, first, input);
+        let second = self.second.forward(device, env, second, input);
+        (first, second)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(First, Second, Merge))]
+pub struct MergedDualHead<First, Second, Merge> {
+    #[load(rename = "")]
+    pub first: First,
+    #[load(rename = "")]
+    pub second: Second,
+    #[load(rename = "")]
+    pub merge: Merge,
+}
+
+impl<'x, 's, X, O, FirstState, SecondState, MergeState, First, Second, Merge, Env: Copy>
+    Module<&'x X, Env, &'s mut ((FirstState, SecondState), MergeState)>
+    for MergedDualHead<First, Second, Merge>
+where
+    First: Module<&'x X, Env, &'s mut FirstState>,
+    Second: Module<&'x X, Env, &'s mut SecondState>,
+    Merge: Module<(First::Output, Second::Output), Env, &'s mut MergeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((first, second), merge): &'s mut ((FirstState, SecondState), MergeState),
+        input: &'x X,
+    ) -> O {
+        let first = self.first.forward(&mut *device, env, first, input);
+        let second = self.second.forward(&mut *device, env, second, input);
+        self.merge.forward(device, env, merge, (first, second))
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Norm, Scale))]
+pub struct ScaledQueryNorm<Norm, Scale>(pub Norm, pub Scale);
+
+impl<'s, I, Normalized, O, NormState, ScaleState, Norm, Scale, Env: Copy>
+    Module<I, Env, &'s mut (NormState, ScaleState)> for ScaledQueryNorm<Norm, Scale>
+where
+    Norm: Module<I, Env, &'s mut NormState, Output = Normalized>,
+    Scale: for<'n> Module<&'n Normalized, Env, &'s mut ScaleState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (norm, scale): &'s mut (NormState, ScaleState),
+        input: I,
+    ) -> O {
+        let normalized = self.0.forward(&mut *device, env, norm, input);
+        self.1.forward(device, env, scale, &normalized)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Gate, Activation))]
+pub struct ActivatedGate<Gate, Activation>(pub Gate, pub Activation);
+
+impl<'s, I, Projected, O, GateState, ActivationState, Gate, Activation, Env: Copy>
+    Module<I, Env, &'s mut (GateState, ActivationState)> for ActivatedGate<Gate, Activation>
+where
+    Gate: Module<I, Env, &'s mut GateState, Output = Projected>,
+    Activation: for<'p> Module<&'p Projected, Env, &'s mut ActivationState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (gate, activation): &'s mut (GateState, ActivationState),
+        input: I,
+    ) -> O {
+        let projected = self.0.forward(&mut *device, env, gate, input);
+        self.1.forward(device, env, activation, &projected)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Attention, Gate, Multiply, Project))]
+pub struct GatedAttention<Attention, Gate, Multiply, Project> {
+    #[load(rename = "")]
+    pub attention: Attention,
+    #[load(rename = "")]
+    pub gate: Gate,
+    #[load(rename = "")]
+    pub multiply: Multiply,
+    #[load(rename = "")]
+    pub project: Project,
+}
+
+impl<
+    'x,
+    's,
+    X,
+    Heads,
+    GateOut,
+    Gated,
+    O,
+    AttentionState,
+    GateState,
+    MultiplyState,
+    ProjectState,
+    Attention,
+    Gate,
+    Multiply,
+    Project,
+    Env: Copy,
+> Module<&'x X, Env, &'s mut (((AttentionState, GateState), MultiplyState), ProjectState)>
+    for GatedAttention<Attention, Gate, Multiply, Project>
+where
+    Attention: Module<&'x X, Env, &'s mut AttentionState, Output = Heads>,
+    Gate: Module<&'x X, Env, &'s mut GateState, Output = GateOut>,
+    Multiply: for<'a> Module<(&'a Heads, &'a GateOut), Env, &'s mut MultiplyState, Output = Gated>,
+    Project: for<'g> Module<&'g Gated, Env, &'s mut ProjectState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (((attention, gate), multiply), project): &'s mut (
+            ((AttentionState, GateState), MultiplyState),
+            ProjectState,
+        ),
+        input: &'x X,
+    ) -> O {
+        let heads = self.attention.forward(&mut *device, env, attention, input);
+        let gate = self.gate.forward(&mut *device, env, gate, input);
+        let gated = self
+            .multiply
+            .forward(&mut *device, env, multiply, (&heads, &gate));
+        self.project.forward(device, env, project, &gated)
+    }
+}
+
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Embedding, Body))]
+pub struct StreamEmbedding<Embedding, Body> {
+    #[load(rename = "")]
+    pub embedding: Embedding,
+    #[load(rename = "")]
+    pub body: Body,
+}
+
+impl<'x, 's, X, Embedded, O, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
+    Module<&'x X, Env, &'s mut ((EmbeddingState, ()), BodyState)>
+    for StreamEmbedding<Embedding, Body>
+where
+    Embedding: Module<&'x X, Env, &'s mut EmbeddingState, Output = Embedded>,
+    Body: Module<(Embedded, &'x X), Env, &'s mut BodyState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((embedding, ()), body): &'s mut ((EmbeddingState, ()), BodyState),
+        input: &'x X,
+    ) -> O {
+        let embedded = self.embedding.forward(&mut *device, env, embedding, input);
+        self.body.forward(device, env, body, (embedded, input))
+    }
+}
 
 /// A published size of an attention decoder: its axes and the config values its type fixes.
 pub trait Geometry {
@@ -585,7 +913,7 @@ pub type PersonaPlexTalkerForConditionalGeneration<
     language::FeatureHead<
         language::Normalized<
             language::Backbone<
-                Sequential<(TextEmbedding, AudioEmbedding), Sum>,
+                DualEmbedding<TextEmbedding, AudioEmbedding, Sum>,
                 Layers<
                     [transformer::PreNorm<
                         attention::Cached<Qkv, Position, Write, Read, Attend, Project>,
@@ -679,7 +1007,10 @@ pub type BreezeForConditionalGeneration<
     const DEPTH: usize,
     const DEPTH_LAYERS: usize,
 > = (
-    (Then<TextEncoder, TextProjection>, ReferenceEncoder),
+    (
+        ProjectedEncoder<TextEncoder, TextProjection>,
+        ReferenceEncoder,
+    ),
     (
         language::FeatureHead<
             language::Normalized<
@@ -706,7 +1037,7 @@ pub type BreezeForConditionalGeneration<
             Head,
         >,
         Qwen2ForCausalLM<
-            Then<DepthEmbedding, DepthInput>,
+            DepthEmbeddingInput<DepthEmbedding, DepthInput>,
             DepthQkv,
             DepthPosition,
             DepthWrite,
@@ -748,7 +1079,7 @@ pub type HiggsAudioV2TalkerForConditionalGeneration<
         Add,
     >; DEPTH],
     FinalNorm,
-    Fork<(TextHead, AudioHead)>,
+    DualHead<TextHead, AudioHead>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/mammoth_moda2/mammoth_moda2.py`.
@@ -776,7 +1107,7 @@ pub type MammothModa2Qwen2ForCausalLM<
         Add,
     >; DEPTH],
     Norm,
-    Sequential<Fork<(TextHead, ImageHead)>, MergeLogits>,
+    MergedDualHead<TextHead, ImageHead, MergeLogits>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/mimo_audio/mimo_audio_llm.py`.
@@ -788,7 +1119,7 @@ pub type MiMoAudioLLMModel<InputDepth, Temporal, OutputDepth> =
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/ming_tts/ming_tts_llm.py`.
 /// Temporal hidden drives continuous acoustic flow, stop prediction and speaker prediction.
 pub type MingLLMModel<Temporal, AcousticVelocity, Stop, Speaker> =
-    (Temporal, (AcousticVelocity, Fork<(Stop, Speaker)>));
+    (Temporal, (AcousticVelocity, DualHead<Stop, Speaker>));
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/voxcpm2/voxcpm2_talker.py`.
 /// Temporal and residual decoders keep separate histories; a local flow predicts the next audio
@@ -902,7 +1233,7 @@ pub type HiggsAudioV3TalkerForConditionalGeneration<
     Embedding,
     [transformer::PreNorm<Attention, Mlp, Norm, Add>; DEPTH],
     Norm,
-    Fork<(TextHead, AudioHead)>,
+    DualHead<TextHead, AudioHead>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/gepard/gepard_talker.py`.
@@ -920,7 +1251,7 @@ pub type GepardTalkerForConditionalGeneration<
     Embedding,
     [transformer::PreNorm<Attention, Mlp, Norm, Add>; DEPTH],
     Norm,
-    Fork<(Codes, Stop)>,
+    DualHead<Codes, Stop>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/audio8_tts/audio8_tts_slow_ar.py`.
@@ -1047,21 +1378,17 @@ type GatedSandwichLayer<
     Norm,
     Add,
 > = transformer::SandwichNorm<
-    Then<
-        residual::Sum<
-            Fork<(
-                attention::Cached<
-                    attention::NormalizedQkv<Qkv, Then<QkNorm, QueryScale>, QkNorm>,
-                    Position,
-                    Write,
-                    Read,
-                    Attend,
-                    Concat,
-                >,
-                Then<Gate, Activation>,
-            )>,
-            Multiply,
+    GatedAttention<
+        attention::Cached<
+            attention::NormalizedQkv<Qkv, ScaledQueryNorm<QkNorm, QueryScale>, QkNorm>,
+            Position,
+            Write,
+            Read,
+            Attend,
+            Concat,
         >,
+        ActivatedGate<Gate, Activation>,
+        Multiply,
         Project,
     >,
     Mlp,
@@ -1650,7 +1977,7 @@ pub type Exaone4ForCausalLM<
                 Qkv,
                 QueryNorm,
                 KeyNorm,
-                First,
+                NoPosition,
                 Write,
                 Read,
                 Attend,
@@ -1837,8 +2164,8 @@ pub type Gemma3nForCausalLM<
     const ORDER: &'static [crate::Branch],
 > = language::Readout<
     language::Normalized<
-        Sequential<
-            Fork<(Embedding, Identity)>,
+        StreamEmbedding<
+            Embedding,
             mixing::StreamBody<
                 Expand,
                 Interleave<
@@ -1897,7 +2224,7 @@ pub type Gemma4AssistantForCausalLM<
             Add,
         >; DEPTH],
     >,
-    Fork<(PostProjection, Head)>,
+    DualHead<PostProjection, Head>,
 >;
 
 /// Source: vLLM `vllm/model_executor/models/hrm_text.py`.
@@ -2179,7 +2506,7 @@ pub(crate) type MuseGlimmerBody<
             Qkv,
             QkNorm,
             QueryScale,
-            First,
+            NoPosition,
             Write,
             Read,
             Attend,
@@ -2222,7 +2549,7 @@ pub type MuseGlimmerForCausalLM<
     const NOPE_LAYERS: usize,
     const ORDER: &'static [crate::Branch],
 > = language::CausalLm<
-    Then<Embedding, EmbeddingNorm>,
+    NormalizedEmbedding<Embedding, EmbeddingNorm>,
     MuseGlimmerBody<
         Qkv,
         QkNorm,
@@ -2523,12 +2850,10 @@ fn refusal(error: io::Error) -> LoadError {
 mod tests {
     use super::*;
     use crate::Branch;
-    use crate::Module;
     use crate::models::vision_language::MuseGlimmerForConditionalGeneration;
     use crate::modules::attention::{Attention, Context, KeyValue, NormalizedQkv, Positioned};
-    use crate::modules::language::{Backbone, Normalized};
+    use crate::modules::language::{Backbone, Normalized, Readout};
     use crate::modules::multimodal::InputEmbedding;
-    use crate::modules::residual::Sum;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::{Device, Topology};
 
@@ -2798,12 +3123,12 @@ mod tests {
             1,
             1,
             ORDER,
-        > = Then(
+        > = Readout(
             Normalized::new(
                 Backbone {
                     embedding: Affine(1, 10),
                     body: Interleave {
-                        layers: ([branch_layer(Rotary)], [branch_layer(First)]),
+                        layers: ([branch_layer(Rotary)], [branch_layer(NoPosition)]),
                     },
                 },
                 Affine(7, 5),
@@ -2870,31 +3195,27 @@ mod tests {
         Add,
     > {
         transformer::SandwichNorm::new(
-            Then(
-                Sum(
-                    Fork((
-                        Attention {
-                            qkv: Positioned {
-                                projection: NormalizedQkv {
-                                    projection: Qkv,
-                                    query_norm: Then(Affine(1, 100), Affine(4, 0)),
-                                    key_norm: Affine(1, 100),
-                                },
-                                positions,
-                            },
-                            cache: KeyValue {
-                                write: Write,
-                                read: (),
-                            },
-                            attend: Attend,
-                            output: Affine(1, 0),
+            GatedAttention {
+                attention: Attention {
+                    qkv: Positioned {
+                        projection: NormalizedQkv {
+                            projection: Qkv,
+                            query_norm: ScaledQueryNorm(Affine(1, 100), Affine(4, 0)),
+                            key_norm: Affine(1, 100),
                         },
-                        Then(Affine(1, 5), Affine(2, 0)),
-                    )),
-                    Multiply,
-                ),
-                Affine(1, 7),
-            ),
+                        positions,
+                    },
+                    cache: KeyValue {
+                        write: Write,
+                        read: (),
+                    },
+                    attend: Attend,
+                    output: Affine(1, 0),
+                },
+                gate: ActivatedGate(Affine(1, 5), Affine(2, 0)),
+                multiply: Multiply,
+                project: Affine(1, 7),
+            },
             Affine(7, 3),
             [[Affine(3, 1), Affine(5, 2)], [Affine(11, 4), Affine(13, 6)]],
             [Add, Add],
@@ -2928,12 +3249,12 @@ mod tests {
             1,
             1,
             ORDER,
-        > = Then(
+        > = Readout(
             Normalized::new(
                 Backbone {
-                    embedding: Then(Affine(1, 10), Affine(2, 0)),
+                    embedding: NormalizedEmbedding(Affine(1, 10), Affine(2, 0)),
                     body: Interleave {
-                        layers: ([gated_layer(Rotary)], [gated_layer(First)]),
+                        layers: ([gated_layer(Rotary)], [gated_layer(NoPosition)]),
                     },
                 },
                 Affine(1, -3),
@@ -3001,17 +3322,17 @@ mod tests {
             1,
             1,
             ORDER,
-        > = Then(
+        > = Readout(
             Normalized::new(
                 Backbone {
                     embedding: InputEmbedding {
-                        tokens: Then(Affine(1, 10), Affine(2, 0)),
+                        tokens: Normalized::new(Affine(1, 10), Affine(2, 0)),
                         encoder: ((), ()),
                         projector: (),
                         merge: Merge,
                     },
                     body: Interleave {
-                        layers: ([gated_layer(Rotary)], [gated_layer(First)]),
+                        layers: ([gated_layer(Rotary)], [gated_layer(NoPosition)]),
                     },
                 },
                 Affine(1, -3),

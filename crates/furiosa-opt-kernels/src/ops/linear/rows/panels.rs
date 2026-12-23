@@ -1,14 +1,13 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
-use crate::load::{Load, Named};
+use crate::load::Load;
 use crate::modules::feedforward::glu::Glu;
-use crate::modules::residual::Sum;
 use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
 use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
 use crate::tensor::{form::sharded::Sharded, live::BlockPrefix, memory::residency::Residency};
-use crate::{Fork, Module, Op, Then};
+use crate::{Module, Op};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -314,7 +313,13 @@ where
         _: &mut (),
         input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
-        let Sum(Fork((Then(Named(gate), Silu), Named(up))), Then(Multiply, Named(down))) = self;
+        let Glu {
+            gate_proj: gate,
+            activation: Silu,
+            up_proj: up,
+            multiply: Multiply,
+            down_proj: down,
+        } = self;
         let gated = input.with(swiglu::<I, O, R, T, C, _>(
             device,
             gate.weight.tensor(),

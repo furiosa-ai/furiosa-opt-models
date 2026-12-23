@@ -2,45 +2,13 @@
 //! constants.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 pub use choice::Either;
 pub use collection::{Stacked, View};
-pub use each::Each;
-pub use fork::Fork;
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use furiosa_opt_std::prelude::Device;
 pub use interleave::{Branch, Interleave};
 pub(crate) use layers::Collection;
 pub use layers::{Layers, Repeat, Rolled, Unrolled};
 pub(crate) use order::Order;
-pub use sequential::{Sequential, Then};
-
-/// Returns the input unchanged.
-#[derive(Clone, Default, DeviceSend, Load)]
-pub struct Identity;
-
-/// A combinator, not an op.
-impl<X> !crate::Op<X> for Identity {}
-
-impl<X, Env> Module<X, Env, &mut ()> for Identity {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
-        input
-    }
-}
-
-/// Returns the first element of an input pair.
-#[derive(Clone, Default, DeviceSend, Load, Residency)]
-pub struct First;
-
-impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for First {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (first, _): (X, Y)) -> X {
-        first
-    }
-}
 
 impl<'s, A, B, X, Y, AState, BState, Env: Copy> Module<(X, Y), Env, &'s mut (AState, BState)>
     for (A, B)
@@ -84,13 +52,7 @@ where
     }
 }
 
-mod sequential;
-
-mod fork;
-
 mod choice;
-
-mod each;
 
 mod layers;
 
@@ -175,9 +137,10 @@ mod tests {
     fn threads_each_childs_state() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
-        let pair = (Step, Identity);
+        let trace = &RefCell::new(Vec::new());
+        let pair = (Step, Scale(3));
         let mut state = (vec![10], ());
-        assert_eq!(pair.forward(device, (), &mut state, (1, 7)), (11, 7));
+        assert_eq!(pair.forward(device, trace, &mut state, (1, 7)), (11, 21));
         assert_eq!(state, (vec![10, 1], ()));
     }
 

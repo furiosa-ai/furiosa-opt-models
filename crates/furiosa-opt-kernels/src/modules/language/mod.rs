@@ -7,9 +7,10 @@ pub use head::{
     SelectRow, Selected, SequenceHead, SparseHead,
 };
 
-use crate::load::Named;
+use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
 use crate::tensor::{parallel::Chip, scalar::Value};
-use crate::{Branch, Collection, Interleave, Layers, Module, Then};
+use crate::{Branch, Collection, Interleave, Layers, Module};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -77,11 +78,37 @@ where
 
 /// Normalizes the body's final hidden values before any readout; the norm is its checkpoint's
 /// `norm`.
-pub type Normalized<Body, Norm> = Then<Body, Named<"norm", Norm>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Body, Norm))]
+pub struct Normalized<Body, Norm> {
+    #[load(rename = "")]
+    pub body: Body,
+    pub norm: Norm,
+}
 
 impl<Body, Norm> Normalized<Body, Norm> {
     pub const fn new(body: Body, norm: Norm) -> Self {
-        Then(body, Named(norm))
+        Self { body, norm }
+    }
+}
+
+impl<'s, I, Y, Z, BodyState, NormState, Body, Norm, Env: Copy>
+    Module<I, Env, &'s mut (BodyState, NormState)> for Normalized<Body, Norm>
+where
+    Body: Module<I, Env, &'s mut BodyState, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = Z>,
+{
+    type Output = Z;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (body, norm): &'s mut (BodyState, NormState),
+        input: I,
+    ) -> Z {
+        let hidden = self.body.forward(&mut *device, env, body, input);
+        self.norm.forward(device, env, norm, &hidden)
     }
 }
 

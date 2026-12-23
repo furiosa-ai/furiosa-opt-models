@@ -1,6 +1,6 @@
 use super::View;
 use crate::load::{Context, LoadError, Named};
-use crate::modules::{attention, residual::Residual};
+use crate::modules::{attention, residual::Residual, transformer::PreNorm};
 use crate::ops::attention::Attention;
 use crate::ops::attention::full::{self, head::Replicated};
 use crate::ops::index::{gather::Gather, scatter::Scatter};
@@ -13,7 +13,6 @@ use crate::tensor::form::fp8;
 use crate::tensor::form::{BlockScaled, Weight};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
-use crate::{First, Sequential};
 use furiosa_opt_std::prelude::*;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -139,23 +138,62 @@ impl<const NAME: &'static str, A: View<N>, const N: usize> View<N> for Named<NAM
     }
 }
 
-impl<A: View<N>, B: View<N>, const N: usize> View<N> for Sequential<A, B> {
-    type Storage = (A::Storage, B::Storage);
-    type Layer = Sequential<A::Layer, B::Layer>;
-    const IN_PLACE: bool = A::IN_PLACE && B::IN_PLACE;
+impl<Attention: View<N>, FeedForward: View<N>, Norm: View<N>, Add: View<N>, const N: usize> View<N>
+    for PreNorm<Attention, FeedForward, Norm, Add>
+{
+    type Storage = (
+        (Norm::Storage, Attention::Storage, Add::Storage),
+        (Norm::Storage, FeedForward::Storage, Add::Storage),
+    );
+    type Layer = PreNorm<Attention::Layer, FeedForward::Layer, Norm::Layer, Add::Layer>;
+    const IN_PLACE: bool =
+        Attention::IN_PLACE && FeedForward::IN_PLACE && Norm::IN_PLACE && Add::IN_PLACE;
 
     fn view(storage: &Self::Storage, layer: usize) -> Self::Layer {
-        Sequential(A::view(&storage.0, layer), B::view(&storage.1, layer))
+        let ((input_layernorm, self_attn, attention_add), (post_attention_layernorm, mlp, mlp_add)) =
+            storage;
+        PreNorm {
+            input_layernorm: Norm::view(input_layernorm, layer),
+            self_attn: Attention::view(self_attn, layer),
+            attention_add: Add::view(attention_add, layer),
+            post_attention_layernorm: Norm::view(post_attention_layernorm, layer),
+            mlp: FeedForward::view(mlp, layer),
+            mlp_add: Add::view(mlp_add, layer),
+        }
     }
 
     fn stack(layers: [Self; N], context: &mut Context<'_>) -> Result<Self::Storage, LoadError> {
-        let (a, b) = unzip(layers.map(|Sequential(a, b)| (a, b)));
-        Ok((A::stack(a, context)?, B::stack(b, context)?))
+        let (attention, feedforward) = unzip(layers.map(|layer| {
+            (
+                (layer.input_layernorm, layer.self_attn, layer.attention_add),
+                (layer.post_attention_layernorm, layer.mlp, layer.mlp_add),
+            )
+        }));
+        let (in_norm, self_attn, attn_add) = unzip3(attention);
+        let (post_norm, mlp, mlp_add) = unzip3(feedforward);
+        Ok((
+            (
+                Norm::stack(in_norm, context)?,
+                Attention::stack(self_attn, context)?,
+                Add::stack(attn_add, context)?,
+            ),
+            (
+                Norm::stack(post_norm, context)?,
+                FeedForward::stack(mlp, context)?,
+                Add::stack(mlp_add, context)?,
+            ),
+        ))
     }
 
     fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
-        A::collect_backings(&storage.0, backings);
-        B::collect_backings(&storage.1, backings);
+        let ((input_layernorm, self_attn, attention_add), (post_attention_layernorm, mlp, mlp_add)) =
+            storage;
+        Norm::collect_backings(input_layernorm, backings);
+        Attention::collect_backings(self_attn, backings);
+        Add::collect_backings(attention_add, backings);
+        Norm::collect_backings(post_attention_layernorm, backings);
+        FeedForward::collect_backings(mlp, backings);
+        Add::collect_backings(mlp_add, backings);
     }
 }
 
@@ -187,20 +225,6 @@ impl<Norm: View<N>, Branch: View<N>, Add: View<N>, const N: usize> View<N>
         Norm::collect_backings(&storage.0, backings);
         Branch::collect_backings(&storage.1, backings);
         Add::collect_backings(&storage.2, backings);
-    }
-}
-
-impl<const N: usize> View<N> for First {
-    type Storage = ();
-    type Layer = Self;
-    const IN_PLACE: bool = true;
-
-    fn view(_: &(), _: usize) -> Self {
-        Self
-    }
-
-    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
-        Ok(())
     }
 }
 

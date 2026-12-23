@@ -87,13 +87,14 @@ where
 mod tests {
     use super::*;
     use crate::tests::DEVICE;
-    use crate::{Layers, Rolled, Then, modules::language::Normalized};
+    use crate::{Layers, Rolled, modules::language::Normalized};
 
     struct Id(usize);
     struct Hidden(i32);
     struct Embedding([i32; 2]);
 
     struct Scale(i32);
+    struct ScaledEmbedding(Embedding, Scale);
     struct Layer(i32);
     struct Norm(i32);
 
@@ -110,6 +111,15 @@ mod tests {
 
         fn forward(&self, _: &mut Device, _: Env, _: &mut (), hidden: &Hidden) -> Hidden {
             Hidden(hidden.0 * self.0)
+        }
+    }
+
+    impl<Env: Copy> Module<&Id, Env, &mut ()> for ScaledEmbedding {
+        type Output = Hidden;
+
+        fn forward(&self, device: &mut Device, env: Env, _: &mut (), id: &Id) -> Hidden {
+            let embedded = self.0.forward(&mut *device, env, &mut (), id);
+            self.1.forward(device, env, &mut (), &embedded)
         }
     }
 
@@ -139,7 +149,7 @@ mod tests {
             &mut crate::tests::open(furiosa_opt_std::prelude::Topology { chips: 1, pes: 8 });
         let model = Normalized::new(
             Backbone {
-                embedding: Then(Embedding([7, 13]), Scale(3)),
+                embedding: ScaledEmbedding(Embedding([7, 13]), Scale(3)),
                 body: Layers {
                     layers: [Layer(5), Layer(11)],
                     kind: Rolled,
@@ -147,7 +157,7 @@ mod tests {
             },
             Norm(2),
         );
-        let mut state = ((((), ()), [0, 0]), ());
+        let mut state = (((), [0, 0]), ());
         let Hidden(ids) = model.forward(&mut *device, (), &mut state, &Id(0));
         let Hidden(embedded) =
             model.forward(device, (), &mut state, Embedded { hidden: Hidden(21) });

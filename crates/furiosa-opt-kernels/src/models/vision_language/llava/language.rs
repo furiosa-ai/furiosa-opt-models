@@ -1,5 +1,7 @@
 //! The language decoder uses the checkpoint's Llama namespace and dense projections.
 
+use crate::Module;
+use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::attention::Qwen2Layer;
 use crate::modules::{attention, feedforward::glu::Glu, language};
 use crate::ops::attention::gqa::Read;
@@ -14,7 +16,6 @@ use crate::ops::{attention::geometry, linear::Affine, normalization::RmsNorm};
 use crate::tensor::axis::Single;
 use crate::tensor::cache::Blocks;
 use crate::tensor::mapping::Reshape;
-use crate::{Module, Sequential};
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,7 +42,7 @@ pub(super) type Layer = Qwen2Layer<
     Add,
 >;
 
-type Projection<Width, Count> = Sequential<Linear<Hidden, Width>, Reshape<m![Count, Head]>>;
+type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
@@ -91,8 +92,28 @@ type FeedForward = Glu<
 pub(super) type Norm = RmsNorm<Hidden, { EPSILON.to_bits() as usize }>;
 
 /// Bias-free vocabulary projection with singleton row axes removed.
-pub(super) type HeadProjection =
-    Sequential<crate::Then<Reshape<m![Single, Hidden]>, HeadMatrix>, Reshape<m![Vocabulary]>>;
+#[derive(DeviceSend)]
+pub struct HeadProjection {
+    pub matrix: HeadMatrix,
+}
+
+impl<I> !crate::Op<I> for HeadProjection {}
+
+impl<I, Rows, Logits, Out, Env: Copy> Module<I, Env, &mut ()> for HeadProjection
+where
+    Reshape<m![Single, Hidden]>: for<'s> Module<I, Env, &'s mut (), Output = Rows>,
+    HeadMatrix: for<'x, 's> Module<&'x Rows, Env, &'s mut (), Output = Logits>,
+    Reshape<m![Vocabulary]>: for<'s> Module<Logits, Env, &'s mut (), Output = Out>,
+{
+    type Output = Out;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
+        let rows =
+            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, &mut (), input);
+        let logits = self.matrix.forward(&mut *device, env, &mut (), &rows);
+        Reshape::<m![Vocabulary]>::default().forward(device, env, &mut (), logits)
+    }
+}
 
 type HeadMatrix = Affine<
     HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,

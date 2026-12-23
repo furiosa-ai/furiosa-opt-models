@@ -1,6 +1,8 @@
 //! Tiled image encoding with intermediate features projected into language width.
 use super::*;
+use crate::Module;
 use crate::models::Scalar;
+use crate::models::encoder::Unpositioned;
 use crate::modules::vision;
 use crate::modules::vision::Class;
 use crate::modules::vision::Patch;
@@ -18,7 +20,6 @@ use crate::ops::{
     },
 };
 use crate::tensor::axis::Single;
-use crate::{First, Identity, Module, Then};
 use std::marker::PhantomData;
 
 /// Local and global image features merged with captures and projected into text width.
@@ -73,7 +74,21 @@ impl<Env: Copy> Module<&mut Input, Env, &mut ()> for Model {
     }
 }
 
-type Local = transformer::Encoder<Embedding, [Layer; 32], Then<Identity, Norm>>;
+type Local = transformer::Encoder<Embedding, [Layer; 32], FinalNorm>;
+
+/// Final layer normalization consuming owned local vision feature rows.
+#[derive(DeviceSend)]
+pub struct FinalNorm(pub Norm);
+
+impl<I> !crate::Op<I> for FinalNorm {}
+
+impl<Env: Copy> Module<Features, Env, &mut ()> for FinalNorm {
+    type Output = Features;
+
+    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: Features) -> Features {
+        self.0.forward(device, env, &mut (), &input)
+    }
+}
 
 /// Patch, tile, class, and spatial embedding with normalized padded rows.
 #[derive(DeviceSend)]
@@ -124,7 +139,7 @@ pub type Norm = LayerNorm<HbmTensor<bf16, m![1], m![VisionWidth]>, Scalar>;
 pub type Layer = transformer::PreNorm<Attention, Mlp, Norm, Add>;
 
 type Attention = attention::Full<
-    attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, First>,
+    attention::Positioned<attention::Projection<Linear<VisionWidth, VisionWidth, 0>>, Unpositioned>,
     crate::ops::attention::Attention<PhantomData<VisionHeads>, Scalar>,
     Linear<VisionWidth, VisionWidth, 0>,
 >;

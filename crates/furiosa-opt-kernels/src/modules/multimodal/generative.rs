@@ -97,9 +97,18 @@ where
 mod tests {
     use super::*;
     use crate::tests::DEVICE;
-    use crate::{Either, Identity};
     use furiosa_opt_std::prelude::Topology;
     use std::iter;
+
+    struct Pass;
+
+    impl<Env> Module<f64, Env, &mut ()> for Pass {
+        type Output = f64;
+
+        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: f64) -> f64 {
+            input
+        }
+    }
 
     /// A body whose shared prefix a call that writes (env `&()`) updates and a call that reads
     /// (env `()`) leaves unchanged.
@@ -155,8 +164,8 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let model = Generative {
-            text: Identity,
-            image: Identity,
+            text: Pass,
+            image: Pass,
             body: Shared(2.0),
             heads: (Text, Image),
         };

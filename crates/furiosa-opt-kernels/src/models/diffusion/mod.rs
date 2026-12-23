@@ -10,11 +10,13 @@ use super::vision_language::{
     MammothModa2ARForConditionalGeneration, MiMoV2OmniForCausalLM,
     Qwen3OmniMoeThinkerForConditionalGeneration, StepAudio2ThinkerForConditionalGeneration,
 };
-use crate::load::Named;
+use crate::load::{Load, Named};
 use crate::modules::{
     attention, audio, convolution, diffusion, feedforward, language, residual, transformer,
 };
-use crate::{Each, First, Identity, Layers, Sequential, Then, Unrolled};
+use crate::tensor::memory::residency::Residency;
+use crate::{Layers, Module, Unrolled};
+use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod autoencoder;
 pub mod dit;
@@ -200,11 +202,45 @@ pub type InternVLAA1<Observation, WorldPrediction, ActionVelocity, ImageEncoder,
     (Observation, (WorldPrediction, ActionVelocity)),
 );
 
+/// Activates a condition vector and projects it into the residual channel width.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Activation, Time))]
+pub struct TimeProjection<Activation, Time> {
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub time: Time,
+}
+
+impl<I, Activation, Time> !crate::Op<I> for TimeProjection<Activation, Time> {}
+
+impl<'s, I, Y, O, ActivationState, TimeState, Activation, Time, Env: Copy>
+    Module<I, Env, &'s mut (ActivationState, TimeState)> for TimeProjection<Activation, Time>
+where
+    Activation: Module<I, Env, &'s mut ActivationState, Output = Y>,
+    Time: for<'y> Module<&'y Y, Env, &'s mut TimeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (activation, time): &'s mut (ActivationState, TimeState),
+        input: I,
+    ) -> O {
+        let activated = self
+            .activation
+            .forward(&mut *device, env, activation, input);
+        self.time.forward(device, env, time, &activated)
+    }
+}
+
 /// Two normalized convolutions with time conditioning and a residual shortcut.
 pub(super) type SDXLResnet<Norm, Activation, First, Time, Merge, Second, Shortcut, Add> =
     convolution::Conditioned<
         convolution::Normalized<Norm, Activation, First>,
-        Then<Activation, Time>,
+        TimeProjection<Activation, Time>,
         Merge,
         convolution::Normalized<Norm, Activation, Second>,
         Shortcut,
@@ -212,7 +248,66 @@ pub(super) type SDXLResnet<Norm, Activation, First, Time, Merge, Second, Shortcu
     >;
 
 /// A conditioned residual block, then spatial attention, then another conditioned residual block.
-pub(super) type SDXLMiddle<Resnet, Attention> = Then<Sequential<Resnet, Attention>, Resnet>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Resnet, Attention))]
+pub struct SDXLMiddle<Resnet, Attention> {
+    #[load(rename = "")]
+    pub first: Resnet,
+    #[load(rename = "")]
+    pub attention: Attention,
+    #[load(rename = "")]
+    pub second: Resnet,
+}
+
+impl<I, Resnet, Attention> !crate::Op<I> for SDXLMiddle<Resnet, Attention> {}
+
+impl<'s, I, Y, Z, O, FirstState, AttentionState, SecondState, Resnet, Attention, Env: Copy>
+    Module<I, Env, &'s mut ((FirstState, AttentionState), SecondState)>
+    for SDXLMiddle<Resnet, Attention>
+where
+    Resnet: Module<I, Env, &'s mut FirstState, Output = Y>
+        + for<'z> Module<&'z Z, Env, &'s mut SecondState, Output = O>,
+    Attention: Module<Y, Env, &'s mut AttentionState, Output = Z>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((first, attention), second): &'s mut ((FirstState, AttentionState), SecondState),
+        input: I,
+    ) -> O {
+        let hidden = self.first.forward(&mut *device, env, first, input);
+        let hidden = self.attention.forward(&mut *device, env, attention, hidden);
+        self.second.forward(device, env, second, &hidden)
+    }
+}
+
+/// Lends an owned embedded sample to a borrowed-input U-Net body.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(UNet))]
+pub struct UNetBody<UNet>(#[load(rename = "")] pub UNet);
+
+impl<X, UNet> !crate::Op<X> for UNetBody<UNet> {}
+
+impl<'s, X, O, UNetState, UNet, Env: Copy> Module<X, Env, &'s mut ((), UNetState)>
+    for UNetBody<UNet>
+where
+    UNet: for<'x> Module<&'x X, Env, &'s mut UNetState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((), unet): &'s mut ((), UNetState),
+        input: X,
+    ) -> O {
+        self.0.forward(device, env, unet, &input)
+    }
+}
 
 /// Spatial projection around a stack of self-attention and cross-attention layers.
 pub(super) type SDXLAttention<
@@ -290,8 +385,7 @@ pub type SDXLUNet2DConditionModel<
 > = diffusion::Transformer<
     Embedding,
     Conditioning,
-    Then<
-        Identity,
+    UNetBody<
         convolution::UNet<
             Down<
                 DownNorm,
@@ -428,6 +522,38 @@ pub(super) type Up<N, A, F, T, M, S, P, Add, Join> = convolution::Up<
     Join,
 >;
 
+/// A conditioned residual block followed by spatial cross-attention.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Resnet, Attention))]
+pub struct SDXLCrossBlock<Resnet, Attention> {
+    #[load(rename = "")]
+    pub resnet: Resnet,
+    #[load(rename = "")]
+    pub attention: Attention,
+}
+
+impl<I, Resnet, Attention> !crate::Op<I> for SDXLCrossBlock<Resnet, Attention> {}
+
+impl<'s, I, Y, O, ResnetState, AttentionState, Resnet, Attention, Env: Copy>
+    Module<I, Env, &'s mut (ResnetState, AttentionState)> for SDXLCrossBlock<Resnet, Attention>
+where
+    Resnet: Module<I, Env, &'s mut ResnetState, Output = Y>,
+    Attention: Module<Y, Env, &'s mut AttentionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (resnet, attention): &'s mut (ResnetState, AttentionState),
+        input: I,
+    ) -> O {
+        let hidden = self.resnet.forward(&mut *device, env, resnet, input);
+        self.attention.forward(device, env, attention, hidden)
+    }
+}
+
 type Cross<
     N,
     A,
@@ -445,7 +571,7 @@ type Cross<
     Restore,
     Add,
     const DEPTH: usize,
-> = Sequential<
+> = SDXLCrossBlock<
     SDXLResnet<N, A, F, T, M, S, P, Add>,
     SDXLAttention<
         SpatialNorm,
@@ -614,9 +740,78 @@ pub type SanaTransformer2DModel<
     Head,
 >;
 
+/// Applies a post-normalization to a sublayer's output before gating.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Branch, Norm))]
+pub struct PostNormalized<Branch, Norm> {
+    #[load(rename = "")]
+    pub branch: Branch,
+    #[load(rename = "")]
+    pub norm: Norm,
+}
+
+impl<I, Branch, Norm> !crate::Op<I> for PostNormalized<Branch, Norm> {}
+
+impl<'s, I, Y, O, BranchState, NormState, Branch, Norm, Env: Copy>
+    Module<I, Env, &'s mut (BranchState, NormState)> for PostNormalized<Branch, Norm>
+where
+    Branch: Module<I, Env, &'s mut BranchState, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (branch, norm): &'s mut (BranchState, NormState),
+        input: I,
+    ) -> O {
+        let hidden = self.branch.forward(&mut *device, env, branch, input);
+        self.norm.forward(device, env, norm, &hidden)
+    }
+}
+
+/// Projects the final denoiser head output and restores its spatial geometry.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Head, Restore))]
+pub struct RestoredHead<Head, Restore> {
+    #[load(rename = "")]
+    pub head: Head,
+    #[load(rename = "")]
+    pub restore: Restore,
+}
+
+impl<I, Head, Restore> !crate::Op<I> for RestoredHead<Head, Restore> {}
+
+impl<'s, I, Y, O, HeadState, RestoreState, Head, Restore, Env: Copy>
+    Module<I, Env, &'s mut (HeadState, RestoreState)> for RestoredHead<Head, Restore>
+where
+    Head: Module<I, Env, &'s mut HeadState, Output = Y>,
+    Restore: Module<Y, Env, &'s mut RestoreState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (head, restore): &'s mut (HeadState, RestoreState),
+        input: I,
+    ) -> O {
+        let hidden = self.head.forward(&mut *device, env, head, input);
+        self.restore.forward(device, env, restore, hidden)
+    }
+}
+
 /// A Z-Image refiner and joint block: both sublayers post-normalize before their gate.
-type ZImageBlock<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate> =
-    diffusion::Adaptive<Modulation, Then<Attention, PostNorm>, Then<Mlp, PostNorm>, Norm, TanhGate>;
+type ZImageBlock<Modulation, Attention, Mlp, Norm, PostNorm, TanhGate> = diffusion::Adaptive<
+    Modulation,
+    PostNormalized<Attention, PostNorm>,
+    PostNormalized<Mlp, PostNorm>,
+    Norm,
+    TanhGate,
+>;
 
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/zimage.py`.
 /// Refined image/text embeddings feed layers with scale modulation, post-norm and tanh residual
@@ -658,7 +853,7 @@ pub type ZImageTransformer2DModel<
             Unrolled,
         >,
     >,
-    Sequential<Head, Restore>,
+    RestoredHead<Head, Restore>,
 >;
 
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/causal_wanvideo.py`.
@@ -720,45 +915,324 @@ pub type CausalWanTransformer3DModel<
 >;
 
 /// Input normalization and convolution, the `Stages` of upsampling, then the waveform head.
-pub type BigVGAN<Normalization, Convolution, Stages, Waveform> =
-    language::Readout<Then<Normalization, Then<Convolution, Stages>>, Waveform>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Normalization, Convolution, Stages, Waveform))]
+pub struct BigVGAN<Normalization, Convolution, Stages, Waveform> {
+    #[load(rename = "")]
+    pub normalization: Normalization,
+    #[load(rename = "")]
+    pub convolution: Convolution,
+    #[load(rename = "")]
+    pub stages: Stages,
+    #[load(rename = "")]
+    pub waveform: Waveform,
+}
+
+impl<I, Normalization, Convolution, Stages, Waveform> !crate::Op<I>
+    for BigVGAN<Normalization, Convolution, Stages, Waveform>
+{
+}
+
+impl<
+    's,
+    I,
+    N,
+    C,
+    S,
+    O,
+    NormState,
+    ConvState,
+    StagesState,
+    WaveformState,
+    Normalization,
+    Convolution,
+    Stages,
+    Waveform,
+    Env: Copy,
+> Module<I, Env, &'s mut ((NormState, (ConvState, StagesState)), WaveformState)>
+    for BigVGAN<Normalization, Convolution, Stages, Waveform>
+where
+    Normalization: Module<I, Env, &'s mut NormState, Output = N>,
+    Convolution: for<'n> Module<&'n N, Env, &'s mut ConvState, Output = C>,
+    Stages: for<'c> Module<&'c C, Env, &'s mut StagesState, Output = S>,
+    Waveform: for<'t> Module<&'t S, Env, &'s mut WaveformState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((normalization, (convolution, stages)), waveform): &'s mut (
+            (NormState, (ConvState, StagesState)),
+            WaveformState,
+        ),
+        input: I,
+    ) -> O {
+        let hidden = self
+            .normalization
+            .forward(&mut *device, env, normalization, input);
+        let hidden = self
+            .convolution
+            .forward(&mut *device, env, convolution, &hidden);
+        let hidden = self.stages.forward(&mut *device, env, stages, &hidden);
+        self.waveform.forward(device, env, waveform, &hidden)
+    }
+}
 
 /// Upsampling feeds three residual stacks of different kernel widths, whose outputs are averaged.
-pub type BigVganStage<Upsample, Narrow, Medium, Wide, Average> =
-    Then<Upsample, Then<crate::Fork<(Narrow, crate::Fork<(Medium, Wide)>)>, Average>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Upsample, Narrow, Medium, Wide, Average))]
+pub struct BigVganStage<Upsample, Narrow, Medium, Wide, Average> {
+    #[load(rename = "")]
+    pub upsample: Upsample,
+    #[load(rename = "")]
+    pub narrow: Narrow,
+    #[load(rename = "")]
+    pub medium: Medium,
+    #[load(rename = "")]
+    pub wide: Wide,
+    #[load(rename = "")]
+    pub average: Average,
+}
+
+impl<I, Upsample, Narrow, Medium, Wide, Average> !crate::Op<I>
+    for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
+{
+}
+
+impl<
+    's,
+    I,
+    U,
+    N,
+    M,
+    W,
+    O,
+    UpsampleState,
+    NarrowState,
+    MediumState,
+    WideState,
+    AverageState,
+    Upsample,
+    Narrow,
+    Medium,
+    Wide,
+    Average,
+    Env: Copy,
+>
+    Module<
+        I,
+        Env,
+        &'s mut (
+            UpsampleState,
+            ((NarrowState, (MediumState, WideState)), AverageState),
+        ),
+    > for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
+where
+    Upsample: Module<I, Env, &'s mut UpsampleState, Output = U>,
+    Narrow: for<'u> Module<&'u U, Env, &'s mut NarrowState, Output = N>,
+    Medium: for<'u> Module<&'u U, Env, &'s mut MediumState, Output = M>,
+    Wide: for<'u> Module<&'u U, Env, &'s mut WideState, Output = W>,
+    Average: for<'a> Module<&'a (N, (M, W)), Env, &'s mut AverageState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (upsample, ((narrow, (medium, wide)), average)): &'s mut (
+            UpsampleState,
+            ((NarrowState, (MediumState, WideState)), AverageState),
+        ),
+        input: I,
+    ) -> O {
+        let upsampled = self.upsample.forward(&mut *device, env, upsample, input);
+        let narrow = self.narrow.forward(&mut *device, env, narrow, &upsampled);
+        let medium = self.medium.forward(&mut *device, env, medium, &upsampled);
+        let wide = self.wide.forward(&mut *device, env, wide, &upsampled);
+        self.average
+            .forward(device, env, average, &(narrow, (medium, wide)))
+    }
+}
 
 /// Three residual units of one kernel width at rising dilation, each closed by an undilated
 /// convolution: checkpoint `activations`, dilated `convs1` and undilated `convs2`, unit by unit.
-pub type AmpBlock<Activation, First, Second, Third, Undilated, Add> = Then<
-    AmpUnit<
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Activation, First, Second, Third, Undilated, Add))]
+pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
+    #[load(rename = "")]
+    pub first: AmpUnit<
         Named<"activations.0", Activation>,
         Named<"convs1.0", First>,
         Named<"activations.1", Activation>,
         Named<"convs2.0", Undilated>,
         Add,
     >,
-    Then<
-        AmpUnit<
-            Named<"activations.2", Activation>,
-            Named<"convs1.1", Second>,
-            Named<"activations.3", Activation>,
-            Named<"convs2.1", Undilated>,
-            Add,
-        >,
-        AmpUnit<
-            Named<"activations.4", Activation>,
-            Named<"convs1.2", Third>,
-            Named<"activations.5", Activation>,
-            Named<"convs2.2", Undilated>,
-            Add,
-        >,
+    #[load(rename = "")]
+    pub second: AmpUnit<
+        Named<"activations.2", Activation>,
+        Named<"convs1.1", Second>,
+        Named<"activations.3", Activation>,
+        Named<"convs2.1", Undilated>,
+        Add,
     >,
->;
+    #[load(rename = "")]
+    pub third: AmpUnit<
+        Named<"activations.4", Activation>,
+        Named<"convs1.2", Third>,
+        Named<"activations.5", Activation>,
+        Named<"convs2.2", Undilated>,
+        Add,
+    >,
+}
+
+impl<I, Activation, First, Second, Third, Undilated, Add> !crate::Op<I>
+    for AmpBlock<Activation, First, Second, Third, Undilated, Add>
+{
+}
+
+impl<
+    's,
+    I,
+    Y,
+    Z,
+    O,
+    FirstState,
+    SecondState,
+    ThirdState,
+    Activation,
+    First,
+    Second,
+    Third,
+    Undilated,
+    Add,
+    Env: Copy,
+> Module<I, Env, &'s mut (FirstState, (SecondState, ThirdState))>
+    for AmpBlock<Activation, First, Second, Third, Undilated, Add>
+where
+    AmpUnit<
+        Named<"activations.0", Activation>,
+        Named<"convs1.0", First>,
+        Named<"activations.1", Activation>,
+        Named<"convs2.0", Undilated>,
+        Add,
+    >: Module<I, Env, &'s mut FirstState, Output = Y>,
+    AmpUnit<
+        Named<"activations.2", Activation>,
+        Named<"convs1.1", Second>,
+        Named<"activations.3", Activation>,
+        Named<"convs2.1", Undilated>,
+        Add,
+    >: for<'y> Module<&'y Y, Env, &'s mut SecondState, Output = Z>,
+    AmpUnit<
+        Named<"activations.4", Activation>,
+        Named<"convs1.2", Third>,
+        Named<"activations.5", Activation>,
+        Named<"convs2.2", Undilated>,
+        Add,
+    >: for<'z> Module<&'z Z, Env, &'s mut ThirdState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (first, (second, third)): &'s mut (FirstState, (SecondState, ThirdState)),
+        input: I,
+    ) -> O {
+        let hidden = self.first.forward(&mut *device, env, first, input);
+        let hidden = self.second.forward(&mut *device, env, second, &hidden);
+        self.third.forward(device, env, third, &hidden)
+    }
+}
 
 /// An activation and dilated convolution, then the next activation and an undilated convolution,
 /// added to the input; the two activations differ in their checkpoint names only.
-pub type AmpUnit<Activation, Dilated, Next, Undilated, Add> =
-    residual::Residual<Activation, Then<Dilated, Then<Next, Undilated>>, Add>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Activation, Dilated, Next, Undilated, Add))]
+pub struct AmpUnit<Activation, Dilated, Next, Undilated, Add> {
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub dilated: Dilated,
+    #[load(rename = "")]
+    pub next: Next,
+    #[load(rename = "")]
+    pub undilated: Undilated,
+    #[load(rename = "")]
+    pub add: Add,
+}
+
+impl<X, Activation, Dilated, Next, Undilated, Add> !crate::Op<X>
+    for AmpUnit<Activation, Dilated, Next, Undilated, Add>
+{
+}
+
+impl<
+    's,
+    X,
+    A1,
+    D,
+    A2,
+    U,
+    O,
+    DilatedState,
+    NextState,
+    UndilatedState,
+    Activation,
+    Dilated,
+    Next,
+    Undilated,
+    Add,
+    Env: Copy,
+> Module<X, Env, &'s mut (DilatedState, (NextState, UndilatedState))>
+    for AmpUnit<Activation, Dilated, Next, Undilated, Add>
+where
+    Activation: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = A1>,
+    Dilated: for<'a> Module<&'a A1, Env, &'s mut DilatedState, Output = D>,
+    Next: for<'d> Module<&'d D, Env, &'s mut NextState, Output = A2>,
+    Undilated: for<'a> Module<&'a A2, Env, &'s mut UndilatedState, Output = U>,
+    Add: for<'d, 'x, 'u> Module<(&'x X, &'u U), Env, &'d mut (), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (dilated, (next, undilated)): &'s mut (DilatedState, (NextState, UndilatedState)),
+        input: X,
+    ) -> O {
+        let activated = self.activation.forward(&mut *device, env, &mut (), &input);
+        let hidden = self.dilated.forward(&mut *device, env, dilated, &activated);
+        let activated = self.next.forward(&mut *device, env, next, &hidden);
+        let branch = self
+            .undilated
+            .forward(&mut *device, env, undilated, &activated);
+        self.add.forward(device, env, &mut (), (&input, &branch))
+    }
+}
+
+/// Six BigVGAN upsampling stages chained in sequence.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(S0, S1, S2, S3, S4, S5))]
+pub struct BigVganStages<S0, S1, S2, S3, S4, S5> {
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub stage3: S3,
+    #[load(rename = "")]
+    pub stage4: S4,
+    #[load(rename = "")]
+    pub stage5: S5,
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/qwen2_5_omni/qwen2_5_omni_token2wav.py`.
 /// Mel convolution → six upsampling stages → output activation/convolution; no codebook lookup.
@@ -801,21 +1275,13 @@ pub type Qwen2_5OmniToken2WavBigVGANModel<
 > = BigVGAN<
     MelNormalization,
     MelConvolution,
-    Then<
+    BigVganStages<
         UniformStage<Upsample0, Activation0, Narrow0, Medium0, Wide0, Add, Average>,
-        Then<
-            UniformStage<Upsample1, Activation1, Narrow1, Medium1, Wide1, Add, Average>,
-            Then<
-                UniformStage<Upsample2, Activation2, Narrow2, Medium2, Wide2, Add, Average>,
-                Then<
-                    UniformStage<Upsample3, Activation3, Narrow3, Medium3, Wide3, Add, Average>,
-                    Then<
-                        UniformStage<Upsample4, Activation4, Narrow4, Medium4, Wide4, Add, Average>,
-                        UniformStage<Upsample5, Activation5, Narrow5, Medium5, Wide5, Add, Average>,
-                    >,
-                >,
-            >,
-        >,
+        UniformStage<Upsample1, Activation1, Narrow1, Medium1, Wide1, Add, Average>,
+        UniformStage<Upsample2, Activation2, Narrow2, Medium2, Wide2, Add, Average>,
+        UniformStage<Upsample3, Activation3, Narrow3, Medium3, Wide3, Add, Average>,
+        UniformStage<Upsample4, Activation4, Narrow4, Medium4, Wide4, Add, Average>,
+        UniformStage<Upsample5, Activation5, Narrow5, Medium5, Wide5, Add, Average>,
     >,
     Waveform,
 >;
@@ -829,13 +1295,41 @@ type UniformStage<Upsample, Activation, Narrow, Medium, Wide, Add, Average> = Bi
     Average,
 >;
 
+/// Codebook lookups reduced into one hidden stream.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Codebook, Reduce))]
+pub struct ReducedCodebook<Codebook, Reduce> {
+    #[load(rename = "")]
+    pub codebook: Codebook,
+    #[load(rename = "")]
+    pub reduce: Reduce,
+}
+
 /// Codebook lookups reduce to one hidden stream, which the stages decode to waveform features.
 type CodecDecoder<Codebook, Reduce, Stages, Waveform> =
-    language::Readout<language::Backbone<Sequential<Codebook, Reduce>, Stages>, Waveform>;
+    language::Readout<language::Backbone<ReducedCodebook<Codebook, Reduce>, Stages>, Waveform>;
+
+/// An activation, convolution, activation and pointwise convolution added to the input.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Activation, Convolution, Pointwise, Add))]
+pub struct DacUnit<Activation, Convolution, Pointwise, Add> {
+    #[load(rename = "")]
+    pub first_activation: Activation,
+    #[load(rename = "")]
+    pub convolution: Convolution,
+    #[load(rename = "")]
+    pub second_activation: Activation,
+    #[load(rename = "")]
+    pub pointwise: Pointwise,
+    #[load(rename = "")]
+    pub add: Add,
+}
 
 /// An activation and transposed convolution upsample before `UNITS` residual units of activation,
 /// convolution, activation and pointwise convolution; widths and strides vary by stage.
-type DacStage<
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Activation, Resample, UnitActivation, Convolution, Pointwise, Add))]
+pub struct DacStage<
     Activation,
     Resample,
     UnitActivation,
@@ -843,16 +1337,44 @@ type DacStage<
     Pointwise,
     Add,
     const UNITS: usize,
-> = Sequential<
-    Then<Identity, Then<Activation, Resample>>,
-    Layers<
-        [residual::Residual<
-            UnitActivation,
-            Then<Convolution, Then<UnitActivation, Pointwise>>,
-            Add,
-        >; UNITS],
-    >,
->;
+> {
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub resample: Resample,
+    #[load(rename = "")]
+    pub units: Layers<[DacUnit<UnitActivation, Convolution, Pointwise, Add>; UNITS]>,
+}
+
+/// Input projection followed by a stack of transformer layers.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Projection, Layers))]
+pub struct ProjectedStack<Projection, Layers> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub layers: Layers,
+}
+
+/// Transformer, ConvNeXt upsamplers, input convolution and four DAC stages.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Transformer, Upsamplers, Input, S0, S1, S2, S3))]
+pub struct FishSpeechStages<Transformer, Upsamplers, Input, S0, S1, S2, S3> {
+    #[load(rename = "")]
+    pub transformer: Transformer,
+    #[load(rename = "")]
+    pub upsamplers: Upsamplers,
+    #[load(rename = "")]
+    pub input: Input,
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub stage3: S3,
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/fish_speech/fish_speech_dac_decoder.py`.
 /// Summed codebooks pass a projected transformer and two ConvNeXt upsamplers, then four DAC stages.
@@ -897,68 +1419,26 @@ pub type FishSpeechDACDecoder<
 > = CodecDecoder<
     Codebook,
     Reduce,
-    Sequential<
+    FishSpeechStages<
         language::Readout<
             language::Normalized<
-                Sequential<
-                    Then<Identity, InputProjection>,
+                ProjectedStack<
+                    InputProjection,
                     Layers<[transformer::PreNorm<Attention, Mlp, Norm, Add>; DEPTH]>,
                 >,
                 Norm,
             >,
             OutputProjection,
         >,
-        Sequential<
-            Then<
-                Layers<
-                    [ConvNextStage<
-                        Upsample,
-                        Depthwise,
-                        UpsampleNorm,
-                        Up,
-                        UpsampleActivation,
-                        Down,
-                        Add,
-                        1,
-                    >; 2],
-                >,
-                Input,
-            >,
-            Sequential<
-                DacStage<Activation0, Resample0, UnitActivation0, Convolution0, Pointwise0, Add, 3>,
-                Sequential<
-                    DacStage<
-                        Activation1,
-                        Resample1,
-                        UnitActivation1,
-                        Convolution1,
-                        Pointwise1,
-                        Add,
-                        3,
-                    >,
-                    Sequential<
-                        DacStage<
-                            Activation2,
-                            Resample2,
-                            UnitActivation2,
-                            Convolution2,
-                            Pointwise2,
-                            Add,
-                            3,
-                        >,
-                        DacStage<
-                            Activation3,
-                            Resample3,
-                            UnitActivation3,
-                            Convolution3,
-                            Pointwise3,
-                            Add,
-                            3,
-                        >,
-                    >,
-                >,
-            >,
+        Layers<
+            [ConvNextStage<Upsample, Depthwise, UpsampleNorm, Up, UpsampleActivation, Down, Add, 1>;
+                2],
         >,
+        Input,
+        DacStage<Activation0, Resample0, UnitActivation0, Convolution0, Pointwise0, Add, 3>,
+        DacStage<Activation1, Resample1, UnitActivation1, Convolution1, Pointwise1, Add, 3>,
+        DacStage<Activation2, Resample2, UnitActivation2, Convolution2, Pointwise2, Add, 3>,
+        DacStage<Activation3, Resample3, UnitActivation3, Convolution3, Pointwise3, Add, 3>,
     >,
     Waveform,
 >;
@@ -1107,34 +1587,64 @@ pub type MossTTSCodecDecoder<
 > = CodecDecoder<
     Codebook,
     Reduce,
-    Sequential<
-        Then<MossCodecStage<Embedding0, Attention0, Mlp0, Norm0, Add, Projection0, DEPTH0>, Patch0>,
-        Sequential<
-            Then<
-                MossCodecStage<Embedding1, Attention1, Mlp1, Norm1, Add, Projection1, DEPTH1>,
-                Patch1,
-            >,
-            Sequential<
-                Then<
-                    MossCodecStage<Embedding2, Attention2, Mlp2, Norm2, Add, Projection2, DEPTH2>,
-                    Patch2,
-                >,
-                MossCodecStage<Embedding3, Attention3, Mlp3, Norm3, Add, Projection3, DEPTH3>,
-            >,
-        >,
+    MossCodecStages<
+        MossCodecStage<Embedding0, Attention0, Mlp0, Norm0, Add, Projection0, DEPTH0>,
+        Patch0,
+        MossCodecStage<Embedding1, Attention1, Mlp1, Norm1, Add, Projection1, DEPTH1>,
+        Patch1,
+        MossCodecStage<Embedding2, Attention2, Mlp2, Norm2, Add, Projection2, DEPTH2>,
+        Patch2,
+        MossCodecStage<Embedding3, Attention3, Mlp3, Norm3, Add, Projection3, DEPTH3>,
     >,
     Waveform,
 >;
 
+/// Four Moss codec transformer stages interleaved with patch upsamplers.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(S0, P0, S1, P1, S2, P2, S3))]
+pub struct MossCodecStages<S0, P0, S1, P1, S2, P2, S3> {
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub patch0: P0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub patch1: P1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub patch2: P2,
+    #[load(rename = "")]
+    pub stage3: S3,
+}
+
 /// Input projection, pre-norm layers and output projection, with no final norm.
 type MossCodecStage<Embedding, Attention, Mlp, Norm, Add, Projection, const DEPTH: usize> =
     language::Readout<
-        Sequential<
-            Then<Identity, Embedding>,
-            Layers<[transformer::PreNorm<Attention, Mlp, Norm, Add>; DEPTH]>,
-        >,
+        ProjectedStack<Embedding, Layers<[transformer::PreNorm<Attention, Mlp, Norm, Add>; DEPTH]>>,
         Projection,
     >;
+
+/// Upsampler, projected transformer, input convolution and four SEANet stages.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Upsample, Transformer, Input, S0, S1, S2, S3))]
+pub struct PersonaPlexStages<Upsample, Transformer, Input, S0, S1, S2, S3> {
+    #[load(rename = "")]
+    pub upsample: Upsample,
+    #[load(rename = "")]
+    pub transformer: Transformer,
+    #[load(rename = "")]
+    pub input: Input,
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub stage3: S3,
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/personaplex/personaplex_code2wav.py`.
 /// Upsampled codebook sums pass a projected transformer, then four SEANet stages of one unit each.
@@ -1167,37 +1677,14 @@ pub type PersonaPlexCode2Wav<
 > = CodecDecoder<
     Codebook,
     Reduce,
-    Sequential<
-        Then<Identity, Upsample>,
-        Sequential<
-            Then<MossCodecStage<Embedding, Attention, Mlp, Norm, Add, Projection, DEPTH>, Input>,
-            Sequential<
-                DacStage<Activation, Resample0, Activation, Convolution0, Pointwise0, Add, 1>,
-                Sequential<
-                    DacStage<Activation, Resample1, Activation, Convolution1, Pointwise1, Add, 1>,
-                    Sequential<
-                        DacStage<
-                            Activation,
-                            Resample2,
-                            Activation,
-                            Convolution2,
-                            Pointwise2,
-                            Add,
-                            1,
-                        >,
-                        DacStage<
-                            Activation,
-                            Resample3,
-                            Activation,
-                            Convolution3,
-                            Pointwise3,
-                            Add,
-                            1,
-                        >,
-                    >,
-                >,
-            >,
-        >,
+    PersonaPlexStages<
+        Upsample,
+        MossCodecStage<Embedding, Attention, Mlp, Norm, Add, Projection, DEPTH>,
+        Input,
+        DacStage<Activation, Resample0, Activation, Convolution0, Pointwise0, Add, 1>,
+        DacStage<Activation, Resample1, Activation, Convolution1, Pointwise1, Add, 1>,
+        DacStage<Activation, Resample2, Activation, Convolution2, Pointwise2, Add, 1>,
+        DacStage<Activation, Resample3, Activation, Convolution3, Pointwise3, Add, 1>,
     >,
     Waveform,
 >;
@@ -1561,6 +2048,16 @@ pub type Qwen3OmniStages<
     >,
 >;
 
+/// Codebook reduction followed by a causal pre-convolution before the transformer.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Reduce, PreConvolution))]
+pub struct PreConvolvedReduce<Reduce, PreConvolution> {
+    #[load(rename = "")]
+    pub reduce: Reduce,
+    #[load(rename = "")]
+    pub pre_convolution: PreConvolution,
+}
+
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/qwen3_tts/qwen3_tts_code2wav.py`.
 /// A causal convolution follows the codebook sum; the DAC decoder stages follow it.
 pub type Qwen3TTSCode2Wav<
@@ -1604,7 +2101,7 @@ pub type Qwen3TTSCode2Wav<
     const DEPTH: usize,
 > = FishSpeechDACDecoder<
     Codebook,
-    Then<Reduce, PreConvolution>,
+    PreConvolvedReduce<Reduce, PreConvolution>,
     InputProjection,
     Attention,
     Mlp,
@@ -1642,6 +2139,11 @@ pub type Qwen3TTSCode2Wav<
     DEPTH,
 >;
 
+/// Runs dual-stream layers and returns only the updated image stream.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Layers))]
+pub struct ImageStreamBody<Layers>(#[load(rename = "")] pub Layers);
+
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py`.
 /// The layers update both streams; the head reads the image stream.
 pub type QwenImage21Transformer2DModel<
@@ -1674,7 +2176,7 @@ pub type QwenImage21Transformer2DModel<
 > = diffusion::Transformer<
     Embedding,
     Conditioning,
-    Sequential<
+    ImageStreamBody<
         Layers<
             [diffusion::Dual<
                 diffusion::Stream<ImageModulation, ImageNorm, ImageMlp, ImageGate>,
@@ -1692,7 +2194,6 @@ pub type QwenImage21Transformer2DModel<
             >; DEPTH],
             Unrolled,
         >,
-        First,
     >,
     diffusion::Head<OutputModulation, OutputNorm, OutputProjection>,
 >;
@@ -1740,7 +2241,7 @@ pub type SD3Transformer2DModel<
             Extra,
         >,
     >,
-    Sequential<Head, Restore>,
+    RestoredHead<Head, Restore>,
 >;
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/wan2_2/wan2_2_vace_transformer.py`.
@@ -1840,13 +2341,23 @@ pub type WanVACETransformer3DModel<
     diffusion::Head<OutputModulation, OutputNorm, OutputProjection>,
 >;
 
+/// Code embedding followed by an optional lookahead convolution.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Codes, Lookahead))]
+pub struct LookaheadCodes<Codes, Lookahead> {
+    #[load(rename = "")]
+    pub codes: Codes,
+    #[load(rename = "")]
+    pub lookahead: Lookahead,
+}
+
 /// Source: vLLM-Omni
 /// `vllm_omni/model_executor/models/audex/speech_decoder/modeling_audex_causal_speech_decoder.py`.
 /// Code decomposition/projection → optional lookahead convolution → cached transformer → waveform
 /// patches.
 pub type AudexCode2Wav<Codes, Lookahead, Attention, Mlp, Norm, Add, Waveform, const DEPTH: usize> =
     language::Decoder<
-        Sequential<Codes, Lookahead>,
+        LookaheadCodes<Codes, Lookahead>,
         [transformer::PreNorm<Attention, Mlp, Norm, Add>; DEPTH],
         Norm,
         Waveform,
@@ -1914,6 +2425,30 @@ pub type OmniVoiceGenerator<
     CodeHeads,
 >;
 
+/// RVQ dequantization, projection, input convolution, five DAC blocks and waveform output.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Dequantize, Projection, Input, B0, B1, B2, B3, B4, Waveform))]
+pub struct OmniVoiceStages<Dequantize, Projection, Input, B0, B1, B2, B3, B4, Waveform> {
+    #[load(rename = "")]
+    pub dequantize: Dequantize,
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub input: Input,
+    #[load(rename = "")]
+    pub block0: B0,
+    #[load(rename = "")]
+    pub block1: B1,
+    #[load(rename = "")]
+    pub block2: B2,
+    #[load(rename = "")]
+    pub block3: B3,
+    #[load(rename = "")]
+    pub block4: B4,
+    #[load(rename = "")]
+    pub waveform: Waveform,
+}
+
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/omnivoice/omnivoice_decoder.py`.
 /// RVQ lookup/projection/sum → channel projection → DAC acoustic decoder of five upsampling stages.
 pub type OmniVoiceDecoder<
@@ -1947,75 +2482,29 @@ pub type OmniVoiceDecoder<
     Pointwise4,
     Add,
     Waveform,
-> = Sequential<
+> = OmniVoiceStages<
     Dequantize,
-    Sequential<
-        Projection,
-        Then<
-            Input,
-            Then<
-                DacBlock<Activation0, Resample0, UnitActivation0, Convolution0, Pointwise0, Add>,
-                Then<
-                    DacBlock<
-                        Activation1,
-                        Resample1,
-                        UnitActivation1,
-                        Convolution1,
-                        Pointwise1,
-                        Add,
-                    >,
-                    Then<
-                        DacBlock<
-                            Activation2,
-                            Resample2,
-                            UnitActivation2,
-                            Convolution2,
-                            Pointwise2,
-                            Add,
-                        >,
-                        Then<
-                            DacBlock<
-                                Activation3,
-                                Resample3,
-                                UnitActivation3,
-                                Convolution3,
-                                Pointwise3,
-                                Add,
-                            >,
-                            Then<
-                                DacBlock<
-                                    Activation4,
-                                    Resample4,
-                                    UnitActivation4,
-                                    Convolution4,
-                                    Pointwise4,
-                                    Add,
-                                >,
-                                Waveform,
-                            >,
-                        >,
-                    >,
-                >,
-            >,
-        >,
-    >,
+    Projection,
+    Input,
+    DacBlock<Activation0, Resample0, UnitActivation0, Convolution0, Pointwise0, Add>,
+    DacBlock<Activation1, Resample1, UnitActivation1, Convolution1, Pointwise1, Add>,
+    DacBlock<Activation2, Resample2, UnitActivation2, Convolution2, Pointwise2, Add>,
+    DacBlock<Activation3, Resample3, UnitActivation3, Convolution3, Pointwise3, Add>,
+    DacBlock<Activation4, Resample4, UnitActivation4, Convolution4, Pointwise4, Add>,
+    Waveform,
 >;
 
 /// An activation and transposed convolution upsample before three residual units.
-type DacBlock<Activation, Resample, UnitActivation, Convolution, Pointwise, Add> = Then<
-    Then<Activation, Resample>,
-    Then<
-        DacUnit<UnitActivation, Convolution, Pointwise, Add>,
-        Then<
-            DacUnit<UnitActivation, Convolution, Pointwise, Add>,
-            DacUnit<UnitActivation, Convolution, Pointwise, Add>,
-        >,
-    >,
->;
-
-/// An activation, convolution, activation and pointwise convolution added to the input.
-type DacUnit<Activation, Convolution, Pointwise, Add> =
-    residual::Residual<Activation, Then<Convolution, Then<Activation, Pointwise>>, Add>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Activation, Resample, UnitActivation, Convolution, Pointwise, Add))]
+pub struct DacBlock<Activation, Resample, UnitActivation, Convolution, Pointwise, Add> {
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub resample: Resample,
+    #[load(rename = "")]
+    pub units: [DacUnit<UnitActivation, Convolution, Pointwise, Add>; 3],
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/omnivoice/omnivoice.py`.
 pub type OmniVoiceModel<
@@ -2373,34 +2862,59 @@ pub type NemotronVoiceChatCode2Wav<
 > = language::Pooler<
     language::Backbone<
         Dequantize,
-        Sequential<
+        ConvNextStages<
             ConvNextStage<Upsample0, Depthwise0, Norm0, Up0, Activation, Down0, Add, DEPTH>,
-            Sequential<
-                ConvNextStage<Upsample1, Depthwise1, Norm1, Up1, Activation, Down1, Add, DEPTH>,
-                ConvNextStage<Upsample2, Depthwise2, Norm2, Up2, Activation, Down2, Add, DEPTH>,
-            >,
+            ConvNextStage<Upsample1, Depthwise1, Norm1, Up1, Activation, Down1, Add, DEPTH>,
+            ConvNextStage<Upsample2, Depthwise2, Norm2, Up2, Activation, Down2, Add, DEPTH>,
         >,
     >,
     audio::Waveform<Projection, Spectrum, Inverse, Trim>,
 >;
 
+/// Three ConvNeXt upsampling stages chained in sequence.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(S0, S1, S2))]
+pub struct ConvNextStages<S0, S1, S2> {
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+}
+
 /// Upsampling precedes the causal ConvNeXt stack at each resolution.
-pub(crate) type ConvNextStage<
-    Upsample,
-    Depthwise,
-    Norm,
-    Up,
-    Activation,
-    Down,
-    Add,
-    const DEPTH: usize,
-> = Sequential<
-    Then<Identity, Upsample>,
-    Layers<
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Upsample, Depthwise, Norm, Up, Activation, Down, Add))]
+pub struct ConvNextStage<Upsample, Depthwise, Norm, Up, Activation, Down, Add, const DEPTH: usize> {
+    #[load(rename = "")]
+    pub upsample: Upsample,
+    #[load(rename = "")]
+    pub layers: Layers<
         [convolution::ConvNext<Depthwise, Norm, feedforward::Mlp<Up, Activation, Down>, Add>;
             DEPTH],
     >,
->;
+}
+
+/// Upsampling followed by a transformer layer stack.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Upsample, Layers))]
+pub struct UpsampledLayers<Upsample, Layers> {
+    #[load(rename = "")]
+    pub upsample: Upsample,
+    #[load(rename = "")]
+    pub layers: Layers,
+}
+
+/// Acoustic stage followed by the vocoder transformer stage.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Acoustic, Vocoder))]
+pub struct AcousticVocoder<Acoustic, Vocoder> {
+    #[load(rename = "")]
+    pub acoustic: Acoustic,
+    #[load(rename = "")]
+    pub vocoder: Vocoder,
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/mimo_audio/modeling_audio_tokenizer.py`.
 /// Dequantization → transformer/convolution stages → waveform, with independently passed histories.
@@ -2426,10 +2940,10 @@ pub type MiMoAudioToken2WavModel<
 > = language::Pooler<
     language::Backbone<
         Dequantize,
-        Sequential<
+        AcousticVocoder<
             convolution::Stage<
                 language::Normalized<
-                    Sequential<
+                    UpsampledLayers<
                         Upsample,
                         Layers<[transformer::PreNorm<Attention, Mlp, Norm, Add>; LAYERS]>,
                     >,
@@ -2455,6 +2969,46 @@ pub type MiMoAudioToken2WavModel<
     >,
     audio::Waveform<Projection, Spectrum, Inverse, Trim>,
 >;
+
+/// Four Voxtral encoder stages chained in sequence.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(S0, S1, S2, S3))]
+pub struct VoxtralEncoderStages<S0, S1, S2, S3> {
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub stage3: S3,
+}
+
+/// Decoder projection followed by three upsampling stages and a final transformer stack.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Projection, S0, S1, S2, Final))]
+pub struct VoxtralDecoderStages<Projection, S0, S1, S2, Final> {
+    #[load(rename = "")]
+    pub projection: Projection,
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub final_layers: Final,
+}
+
+/// Normalized audio encoder followed by its row aggregator.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Encoder, Aggregate))]
+pub struct AggregatedEncoder<Encoder, Aggregate> {
+    #[load(rename = "")]
+    pub encoder: Encoder,
+    #[load(rename = "")]
+    pub aggregate: Aggregate,
+}
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/voxtral_tts/voxtral_tts_audio_tokenizer.py`.
 /// Encoding/quantization, decoding and code-to-language embedding are separate functions.
@@ -2484,7 +3038,7 @@ pub type VoxtralTTSAudioTokenizer<
     language::Readout<
         language::Backbone<
             Frames,
-            Sequential<
+            VoxtralEncoderStages<
                 VoxtralCodecStage<
                     EncoderAttention,
                     EncoderMlp,
@@ -2493,34 +3047,23 @@ pub type VoxtralTTSAudioTokenizer<
                     Downsample0,
                     DEPTH,
                 >,
-                Sequential<
-                    VoxtralCodecStage<
-                        EncoderAttention,
-                        EncoderMlp,
-                        EncoderNorm,
-                        Add,
-                        Downsample1,
-                        DEPTH,
-                    >,
-                    Sequential<
-                        VoxtralCodecStage<
-                            EncoderAttention,
-                            EncoderMlp,
-                            EncoderNorm,
-                            Add,
-                            Downsample2,
-                            DEPTH,
-                        >,
-                        VoxtralCodecStage<
-                            EncoderAttention,
-                            EncoderMlp,
-                            EncoderNorm,
-                            Add,
-                            Latent,
-                            DEPTH,
-                        >,
-                    >,
+                VoxtralCodecStage<
+                    EncoderAttention,
+                    EncoderMlp,
+                    EncoderNorm,
+                    Add,
+                    Downsample1,
+                    DEPTH,
                 >,
+                VoxtralCodecStage<
+                    EncoderAttention,
+                    EncoderMlp,
+                    EncoderNorm,
+                    Add,
+                    Downsample2,
+                    DEPTH,
+                >,
+                VoxtralCodecStage<EncoderAttention, EncoderMlp, EncoderNorm, Add, Latent, DEPTH>,
             >,
         >,
         Quantize,
@@ -2529,45 +3072,35 @@ pub type VoxtralTTSAudioTokenizer<
         language::Readout<
             language::Backbone<
                 Dequantize,
-                Sequential<
-                    Then<Identity, DecoderProjection>,
-                    Sequential<
-                        VoxtralCodecStage<
-                            DecoderAttention,
-                            DecoderMlp,
-                            DecoderNorm,
-                            Add,
-                            Upsample0,
-                            DEPTH,
-                        >,
-                        Sequential<
-                            VoxtralCodecStage<
-                                DecoderAttention,
-                                DecoderMlp,
-                                DecoderNorm,
-                                Add,
-                                Upsample1,
-                                DEPTH,
-                            >,
-                            Sequential<
-                                VoxtralCodecStage<
-                                    DecoderAttention,
-                                    DecoderMlp,
-                                    DecoderNorm,
-                                    Add,
-                                    Upsample2,
-                                    DEPTH,
-                                >,
-                                Layers<
-                                    [transformer::PreNorm<
-                                        DecoderAttention,
-                                        DecoderMlp,
-                                        DecoderNorm,
-                                        Add,
-                                    >; DEPTH],
-                                >,
-                            >,
-                        >,
+                VoxtralDecoderStages<
+                    DecoderProjection,
+                    VoxtralCodecStage<
+                        DecoderAttention,
+                        DecoderMlp,
+                        DecoderNorm,
+                        Add,
+                        Upsample0,
+                        DEPTH,
+                    >,
+                    VoxtralCodecStage<
+                        DecoderAttention,
+                        DecoderMlp,
+                        DecoderNorm,
+                        Add,
+                        Upsample1,
+                        DEPTH,
+                    >,
+                    VoxtralCodecStage<
+                        DecoderAttention,
+                        DecoderMlp,
+                        DecoderNorm,
+                        Add,
+                        Upsample2,
+                        DEPTH,
+                    >,
+                    Layers<
+                        [transformer::PreNorm<DecoderAttention, DecoderMlp, DecoderNorm, Add>;
+                            DEPTH],
                     >,
                 >,
             >,
@@ -2583,7 +3116,7 @@ type VoxtralCodecStage<Attention, Mlp, Norm, Add, Resample, const DEPTH: usize> 
 
 /// Source: vLLM-Omni `vllm_omni/model_executor/models/common/ming/audio_vae.py`.
 /// The encoder returns distribution parameters, the decoder takes a latent and ISTFT state;
-/// `Aggregate` is `Identity` for `patch_size` -1, else a [`MingAudioAggregator`] of encoder rows.
+/// `Aggregate` passes rows through for `patch_size` -1, else a [`MingAudioAggregator`] of encoder rows.
 pub type MingAudioVAEModel<
     Frames,
     EncoderAttention,
@@ -2605,7 +3138,7 @@ pub type MingAudioVAEModel<
     language::Readout<
         language::Backbone<
             Frames,
-            Sequential<
+            AggregatedEncoder<
                 language::Normalized<
                     Layers<
                         [transformer::PreNorm<
@@ -2626,7 +3159,7 @@ pub type MingAudioVAEModel<
         language::Normalized<
             language::Backbone<
                 LatentProjection,
-                Sequential<
+                UpsampledLayers<
                     Upsample,
                     Layers<
                         [transformer::PreNorm<
@@ -3261,11 +3794,16 @@ pub type StableDiffusion3Pipeline<
     Decode,
 >;
 
+/// Encodes every supplied reference image independently.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Reference))]
+pub struct ReferenceBatch<Reference>(#[load(rename = "")] pub Reference);
+
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image_edit.py`.
 /// Reference encoding participates in both initial-latent construction and denoiser conditioning.
 pub type QwenImageEditPipeline<Text, Reference, Fuse, Prepare, Denoiser, Guidance, Update, Decode> =
     Guided<
-        residual::Sum<(Text, Each<Reference>), Fuse>,
+        residual::Sum<(Text, ReferenceBatch<Reference>), Fuse>,
         Prepare,
         Denoiser,
         Guidance,
@@ -3370,6 +3908,11 @@ pub type HunyuanVideo15ImageToVideoPipeline<
     Decode,
 >;
 
+/// Projects each conditioning stream independently with the shared projection.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Projection))]
+pub struct BatchProjection<Projection>(#[load(rename = "")] pub Projection);
+
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/stable_audio/pipeline_stable_audio.py`.
 /// Projected text and start/end duration embeddings condition the audio transformer.
 pub type StableAudioPipeline<
@@ -3403,7 +3946,7 @@ pub type StableAudioPipeline<
                     TextAdd,
                     TEXT_DEPTH,
                 >,
-                Each<Projection>,
+                BatchProjection<Projection>,
             >,
             Duration,
         ),
@@ -3572,6 +4115,11 @@ pub type HeliosPipeline<
 pub type OmniVoicePipeline<Text, Reference, Fuse, Mask, Logits, Guidance, Unmask, Codec> =
     Guided<residual::Sum<(Text, Reference), Fuse>, Mask, Logits, Guidance, Unmask, Codec>;
 
+/// Decodes each generated image patch independently.
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Decode))]
+pub struct PatchDecoder<Decode>(#[load(rename = "")] pub Decode);
+
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/nextstep_1_1/pipeline_nextstep_1_1.py`.
 /// Each completed image patch updates the language prefix before the next flow trajectory.
 pub type NextStep11Pipeline<Prefix, Project, Prepare, Velocity, Guidance, Update, Append, Decode> =
@@ -3585,7 +4133,7 @@ pub type NextStep11Pipeline<Prefix, Project, Prepare, Velocity, Guidance, Update
                 Append,
             >,
         >,
-        Each<Decode>,
+        PatchDecoder<Decode>,
     >;
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/bagel/pipeline_bagel.py`.

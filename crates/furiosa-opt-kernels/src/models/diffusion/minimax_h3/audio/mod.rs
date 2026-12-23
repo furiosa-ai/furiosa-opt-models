@@ -13,8 +13,8 @@
 use furiosa_opt_std::prelude::*;
 
 use super::embeddings::Chips;
-use crate::Then;
-use crate::load::Named;
+use crate::Module;
+use crate::load::{Load, Named};
 use crate::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
 use crate::ops::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
@@ -23,7 +23,7 @@ use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};
 use crate::ops::convolution::residual::{Mean, Sum};
 use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
 use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
-use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::memory::{Hbm, Memory, residency::Residency};
 
 // The folded input's output axis must also name the first stage's input axis.
 pub use input::{C1024, K7};
@@ -40,65 +40,132 @@ pub mod input;
 pub type Decoder<C = Chips, X = Hbm> =
     BigVGAN<Lift, input::Input<C, X>, Named<"decoder", Stages<C, X>>, Named<"decoder", Head<C, X>>>;
 
+/// Seven upsampling stages chained in sequence without adding checkpoint segments.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(S0, S1, S2, S3, S4, S5, S6))]
+pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
+    #[load(rename = "")]
+    pub stage0: S0,
+    #[load(rename = "")]
+    pub stage1: S1,
+    #[load(rename = "")]
+    pub stage2: S2,
+    #[load(rename = "")]
+    pub stage3: S3,
+    #[load(rename = "")]
+    pub stage4: S4,
+    #[load(rename = "")]
+    pub stage5: S5,
+    #[load(rename = "")]
+    pub stage6: S6,
+}
+
+impl<I, S0, S1, S2, S3, S4, S5, S6> !crate::Op<I> for StageChain<S0, S1, S2, S3, S4, S5, S6> {}
+
+impl<
+    's,
+    I,
+    Y0,
+    Y1,
+    Y2,
+    Y3,
+    Y4,
+    Y5,
+    O,
+    T0,
+    T1,
+    T2,
+    T3,
+    T4,
+    T5,
+    T6,
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    S6,
+    Env: Copy,
+> Module<I, Env, &'s mut (T0, (T1, (T2, (T3, (T4, (T5, T6))))))>
+    for StageChain<S0, S1, S2, S3, S4, S5, S6>
+where
+    S0: Module<I, Env, &'s mut T0, Output = Y0>,
+    S1: for<'y> Module<&'y Y0, Env, &'s mut T1, Output = Y1>,
+    S2: for<'y> Module<&'y Y1, Env, &'s mut T2, Output = Y2>,
+    S3: for<'y> Module<&'y Y2, Env, &'s mut T3, Output = Y3>,
+    S4: for<'y> Module<&'y Y3, Env, &'s mut T4, Output = Y4>,
+    S5: for<'y> Module<&'y Y4, Env, &'s mut T5, Output = Y5>,
+    S6: for<'y> Module<&'y Y5, Env, &'s mut T6, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (s0, (s1, (s2, (s3, (s4, (s5, s6)))))): &'s mut (T0, (T1, (T2, (T3, (T4, (T5, T6)))))),
+        input: I,
+    ) -> O {
+        let hidden = self.stage0.forward(&mut *device, env, s0, input);
+        let hidden = self.stage1.forward(&mut *device, env, s1, &hidden);
+        let hidden = self.stage2.forward(&mut *device, env, s2, &hidden);
+        let hidden = self.stage3.forward(&mut *device, env, s3, &hidden);
+        let hidden = self.stage4.forward(&mut *device, env, s4, &hidden);
+        let hidden = self.stage5.forward(&mut *device, env, s5, &hidden);
+        self.stage6.forward(device, env, s6, &hidden)
+    }
+}
+
 /// The seven stages at widths 1024 → 512 → 256 → 128 → 64 → 32 → 16 → 8.
 ///
 /// Each stage reads sibling checkpoint paths: `ups.I.0` and `resblocks.(3*I+K)`.
 /// Naming each child directly keeps ordinary tree loading, borrowing and in-place updates;
-/// the nested `Then` and `Fork` nodes add no checkpoint segment. Only the final average repeats
+/// stage containers add no checkpoint segment. Only the final average repeats
 /// its edge samples, preparing the post activation; earlier averages zero their padding rows.
-pub type Stages<C = Chips, X = Hbm> = Then<
+pub type Stages<C = Chips, X = Hbm> = StageChain<
     Stage<
         Named<"ups.0.0", Upsample<C1024, C512, 5, C, X>>,
         Named<"resblocks.0", Block<C512, K3, C, X>>,
         Named<"resblocks.1", Block<C512, K7, C, X>>,
         Named<"resblocks.2", Block<C512, K11, C, X>>,
     >,
-    Then<
-        Stage<
-            Named<"ups.1.0", Upsample<C512, C256, 5, C, X>>,
-            Named<"resblocks.3", Block<C256, K3, C, X>>,
-            Named<"resblocks.4", Block<C256, K7, C, X>>,
-            Named<"resblocks.5", Block<C256, K11, C, X>>,
-        >,
-        Then<
-            Stage<
-                Named<"ups.2.0", Upsample<C256, C128, 2, C, X>>,
-                Named<"resblocks.6", Block<C128, K3, C, X>>,
-                Named<"resblocks.7", Block<C128, K7, C, X>>,
-                Named<"resblocks.8", Block<C128, K11, C, X>>,
-            >,
-            Then<
-                Stage<
-                    Named<"ups.3.0", Upsample<C128, C64, 2, C, X>>,
-                    Named<"resblocks.9", Block<C64, K3, C, X>>,
-                    Named<"resblocks.10", Block<C64, K7, C, X>>,
-                    Named<"resblocks.11", Block<C64, K11, C, X>>,
-                >,
-                Then<
-                    Stage<
-                        Named<"ups.4.0", Upsample<C64, C32, 2, C, X>>,
-                        Named<"resblocks.12", Block<C32, K3, C, X>>,
-                        Named<"resblocks.13", Block<C32, K7, C, X>>,
-                        Named<"resblocks.14", Block<C32, K11, C, X>>,
-                    >,
-                    Then<
-                        Stage<
-                            Named<"ups.5.0", Upsample<C32, C16, 2, C, X>>,
-                            Named<"resblocks.15", Block<C16, K3, C, X>>,
-                            Named<"resblocks.16", Block<C16, K7, C, X>>,
-                            Named<"resblocks.17", Block<C16, K11, C, X>>,
-                        >,
-                        Stage<
-                            Named<"ups.6.0", Upsample<C16, C8, 2, C, X>>,
-                            Named<"resblocks.18", Block<C8, K3, C, X>>,
-                            Named<"resblocks.19", Block<C8, K7, C, X>>,
-                            Named<"resblocks.20", Block<C8, K11, C, X>>,
-                            Edge,
-                        >,
-                    >,
-                >,
-            >,
-        >,
+    Stage<
+        Named<"ups.1.0", Upsample<C512, C256, 5, C, X>>,
+        Named<"resblocks.3", Block<C256, K3, C, X>>,
+        Named<"resblocks.4", Block<C256, K7, C, X>>,
+        Named<"resblocks.5", Block<C256, K11, C, X>>,
+    >,
+    Stage<
+        Named<"ups.2.0", Upsample<C256, C128, 2, C, X>>,
+        Named<"resblocks.6", Block<C128, K3, C, X>>,
+        Named<"resblocks.7", Block<C128, K7, C, X>>,
+        Named<"resblocks.8", Block<C128, K11, C, X>>,
+    >,
+    Stage<
+        Named<"ups.3.0", Upsample<C128, C64, 2, C, X>>,
+        Named<"resblocks.9", Block<C64, K3, C, X>>,
+        Named<"resblocks.10", Block<C64, K7, C, X>>,
+        Named<"resblocks.11", Block<C64, K11, C, X>>,
+    >,
+    Stage<
+        Named<"ups.4.0", Upsample<C64, C32, 2, C, X>>,
+        Named<"resblocks.12", Block<C32, K3, C, X>>,
+        Named<"resblocks.13", Block<C32, K7, C, X>>,
+        Named<"resblocks.14", Block<C32, K11, C, X>>,
+    >,
+    Stage<
+        Named<"ups.5.0", Upsample<C32, C16, 2, C, X>>,
+        Named<"resblocks.15", Block<C16, K3, C, X>>,
+        Named<"resblocks.16", Block<C16, K7, C, X>>,
+        Named<"resblocks.17", Block<C16, K11, C, X>>,
+    >,
+    Stage<
+        Named<"ups.6.0", Upsample<C16, C8, 2, C, X>>,
+        Named<"resblocks.18", Block<C8, K3, C, X>>,
+        Named<"resblocks.19", Block<C8, K7, C, X>>,
+        Named<"resblocks.20", Block<C8, K11, C, X>>,
+        Edge,
     >,
 >;
 
@@ -168,10 +235,42 @@ pub type Activation<Channels, C = Chips, X = Hbm> = AntiAliased<
     <X as Memory>::Tensor<f32, C, m![Channels]>,
 >;
 
+/// Post activation followed by the output waveform convolution.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Activation, Waveform))]
+pub struct WaveformHead<Activation, Waveform> {
+    pub activation_post: Activation,
+    pub conv_post: Waveform,
+}
+
+impl<I, Activation, Waveform> !crate::Op<I> for WaveformHead<Activation, Waveform> {}
+
+impl<'s, I, Y, O, ActivationState, WaveformState, Activation, Waveform, Env: Copy>
+    Module<I, Env, &'s mut (ActivationState, WaveformState)> for WaveformHead<Activation, Waveform>
+where
+    Activation: Module<I, Env, &'s mut ActivationState, Output = Y>,
+    Waveform: for<'y> Module<&'y Y, Env, &'s mut WaveformState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (activation, waveform): &'s mut (ActivationState, WaveformState),
+        input: I,
+    ) -> O {
+        let activated = self
+            .activation_post
+            .forward(&mut *device, env, activation, input);
+        self.conv_post.forward(device, env, waveform, &activated)
+    }
+}
+
 /// Post activation, then the bias-free seven-tap output convolution and waveform clamp.
-pub type Head<C = Chips, X = Hbm> = Then<
-    Named<"activation_post", Activation<C8, C, X>>,
-    Named<"conv_post", Waveform<C8, C, <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>>,
+pub type Head<C = Chips, X = Hbm> = WaveformHead<
+    Activation<C8, C, X>,
+    Waveform<C8, C, <X as Memory>::Tensor<bf16, C, m![Lane, Term, Lag, C8]>>,
 >;
 
 /// Stereo latent rows, 207 live out of 208 allocated rows per channel.

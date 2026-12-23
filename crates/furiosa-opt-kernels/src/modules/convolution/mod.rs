@@ -2,6 +2,7 @@
 //! activation.
 
 use super::residual::Residual;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::convolution::activation::Snake;
 use crate::ops::convolution::frames::{self, Blocked, Doubled, Frames, Phase, Window};
@@ -9,7 +10,6 @@ use crate::ops::convolution::transpose::{ConvolutionTranspose, Half, Quad, UpBan
 use crate::ops::convolution::{Convolution, DownBand, Lag, Lane, Reach, Split, Term};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
-use crate::{Module, Sequential, Then};
 pub use attention::Projection;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -21,11 +21,116 @@ mod attention;
 mod skip;
 
 /// Normalizes and activates hidden features before a convolution.
-pub type Normalized<Norm, Activation, Convolution> = Then<Then<Norm, Activation>, Convolution>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Norm, Activation, Convolution))]
+pub struct Normalized<Norm, Activation, Convolution> {
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub convolution: Convolution,
+}
+
+impl<I, Norm, Activation, Convolution> !crate::Op<I> for Normalized<Norm, Activation, Convolution> {}
+
+impl<
+    's,
+    I,
+    Y,
+    Z,
+    O,
+    NormState,
+    ActivationState,
+    ConvolutionState,
+    Norm,
+    Activation,
+    Convolution,
+    Env: Copy,
+> Module<I, Env, &'s mut ((NormState, ActivationState), ConvolutionState)>
+    for Normalized<Norm, Activation, Convolution>
+where
+    Norm: Module<I, Env, &'s mut NormState, Output = Y>,
+    Activation: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = Z>,
+    Convolution: for<'z> Module<&'z Z, Env, &'s mut ConvolutionState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((norm, activation), convolution): &'s mut ((NormState, ActivationState), ConvolutionState),
+        input: I,
+    ) -> O {
+        let hidden = self.norm.forward(&mut *device, env, norm, input);
+        let hidden = self
+            .activation
+            .forward(&mut *device, env, activation, &hidden);
+        self.convolution.forward(device, env, convolution, &hidden)
+    }
+}
 
 /// A residual block's branch: first layer, norm, activation, then second layer.
-pub type Branch<First, Norm, Activation, Second> =
-    Then<First, Then<Norm, Then<Activation, Second>>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(First, Norm, Activation, Second))]
+pub struct Branch<First, Norm, Activation, Second> {
+    #[load(rename = "")]
+    pub first: First,
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub activation: Activation,
+    #[load(rename = "")]
+    pub second: Second,
+}
+
+impl<I, First, Norm, Activation, Second> !crate::Op<I> for Branch<First, Norm, Activation, Second> {}
+
+impl<
+    's,
+    I,
+    Y,
+    Z,
+    W,
+    O,
+    FirstState,
+    NormState,
+    ActivationState,
+    SecondState,
+    First,
+    Norm,
+    Activation,
+    Second,
+    Env: Copy,
+> Module<I, Env, &'s mut (FirstState, (NormState, (ActivationState, SecondState)))>
+    for Branch<First, Norm, Activation, Second>
+where
+    First: Module<I, Env, &'s mut FirstState, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = Z>,
+    Activation: for<'z> Module<&'z Z, Env, &'s mut ActivationState, Output = W>,
+    Second: for<'w> Module<&'w W, Env, &'s mut SecondState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (first, (norm, (activation, second))): &'s mut (
+            FirstState,
+            (NormState, (ActivationState, SecondState)),
+        ),
+        input: I,
+    ) -> O {
+        let hidden = self.first.forward(&mut *device, env, first, input);
+        let hidden = self.norm.forward(&mut *device, env, norm, &hidden);
+        let hidden = self
+            .activation
+            .forward(&mut *device, env, activation, &hidden);
+        self.second.forward(device, env, second, &hidden)
+    }
+}
 
 /// Attends to projected spatial features, restores their original shape and adds a residual.
 pub type Attention<Norm, Project, Body, Restore, Add> =
@@ -126,17 +231,184 @@ where
 }
 
 /// Downsamples, runs an inner stage and upsamples.
-pub type Scale<Downsample, Inner, Upsample> = Then<Downsample, Then<Inner, Upsample>>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Downsample, Inner, Upsample))]
+pub struct Scale<Downsample, Inner, Upsample> {
+    #[load(rename = "")]
+    pub downsample: Downsample,
+    #[load(rename = "")]
+    pub inner: Inner,
+    #[load(rename = "")]
+    pub upsample: Upsample,
+}
+
+impl<I, Downsample, Inner, Upsample> !crate::Op<I> for Scale<Downsample, Inner, Upsample> {}
+
+impl<
+    's,
+    I,
+    Y,
+    Z,
+    O,
+    DownsampleState,
+    InnerState,
+    UpsampleState,
+    Downsample,
+    Inner,
+    Upsample,
+    Env: Copy,
+> Module<I, Env, &'s mut (DownsampleState, (InnerState, UpsampleState))>
+    for Scale<Downsample, Inner, Upsample>
+where
+    Downsample: Module<I, Env, &'s mut DownsampleState, Output = Y>,
+    Inner: for<'y> Module<&'y Y, Env, &'s mut InnerState, Output = Z>,
+    Upsample: for<'z> Module<&'z Z, Env, &'s mut UpsampleState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (downsample, (inner, upsample)): &'s mut (DownsampleState, (InnerState, UpsampleState)),
+        input: I,
+    ) -> O {
+        let hidden = self
+            .downsample
+            .forward(&mut *device, env, downsample, input);
+        let hidden = self.inner.forward(&mut *device, env, inner, &hidden);
+        self.upsample.forward(device, env, upsample, &hidden)
+    }
+}
 
 /// A resolution stage may change both the tensor type and its spatial or temporal extent.
-pub type Stage<Layers, Resample> = Then<Layers, Resample>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Layers, Resample))]
+pub struct Stage<Layers, Resample> {
+    #[load(rename = "")]
+    pub layers: Layers,
+    #[load(rename = "")]
+    pub resample: Resample,
+}
+
+impl<I, Layers, Resample> !crate::Op<I> for Stage<Layers, Resample> {}
+
+impl<'s, I, Y, O, LayersState, ResampleState, Layers, Resample, Env: Copy>
+    Module<I, Env, &'s mut (LayersState, ResampleState)> for Stage<Layers, Resample>
+where
+    Layers: Module<I, Env, &'s mut LayersState, Output = Y>,
+    Resample: for<'y> Module<&'y Y, Env, &'s mut ResampleState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (layers, resample): &'s mut (LayersState, ResampleState),
+        input: I,
+    ) -> O {
+        let hidden = self.layers.forward(&mut *device, env, layers, input);
+        self.resample.forward(device, env, resample, &hidden)
+    }
+}
 
 /// Adds normalized convolution and feed-forward output to the original hidden input.
-pub type ConvNext<Convolution, Norm, FeedForward, Add> =
-    Residual<(), Then<Convolution, Then<Norm, FeedForward>>, Add>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Convolution, Norm, FeedForward, Add))]
+pub struct ConvNext<Convolution, Norm, FeedForward, Add> {
+    #[load(rename = "")]
+    pub convolution: Convolution,
+    #[load(rename = "")]
+    pub norm: Norm,
+    #[load(rename = "")]
+    pub feedforward: FeedForward,
+    #[load(rename = "")]
+    pub add: Add,
+}
+
+impl<X, Convolution, Norm, FeedForward, Add> !crate::Op<X>
+    for ConvNext<Convolution, Norm, FeedForward, Add>
+{
+}
+
+impl<
+    's,
+    X,
+    Y,
+    Z,
+    W,
+    O,
+    ConvolutionState,
+    NormState,
+    FeedForwardState,
+    Convolution,
+    Norm,
+    FeedForward,
+    Add,
+    Env: Copy,
+> Module<X, Env, &'s mut (ConvolutionState, (NormState, FeedForwardState))>
+    for ConvNext<Convolution, Norm, FeedForward, Add>
+where
+    Convolution: for<'x> Module<&'x X, Env, &'s mut ConvolutionState, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = Z>,
+    FeedForward: for<'z> Module<&'z Z, Env, &'s mut FeedForwardState, Output = W>,
+    Add: for<'d, 'x, 'w> Module<(&'x X, &'w W), Env, &'d mut (), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (convolution, (norm, feedforward)): &'s mut (
+            ConvolutionState,
+            (NormState, FeedForwardState),
+        ),
+        input: X,
+    ) -> O {
+        let hidden = self
+            .convolution
+            .forward(&mut *device, env, convolution, &input);
+        let hidden = self.norm.forward(&mut *device, env, norm, &hidden);
+        let hidden = self
+            .feedforward
+            .forward(&mut *device, env, feedforward, &hidden);
+        self.add.forward(device, env, &mut (), (&input, &hidden))
+    }
+}
 
 /// Applies a channel-changing first layer, then `REPEATS` layers at the new width.
-pub type Stack<First, Layer, const REPEATS: usize> = Sequential<First, [Layer; REPEATS]>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(First, Layer))]
+pub struct Stack<First, Layer, const REPEATS: usize> {
+    #[load(rename = "")]
+    pub first: First,
+    #[load(rename = "")]
+    pub layers: [Layer; REPEATS],
+}
+
+impl<X, First, Layer, const REPEATS: usize> !crate::Op<X> for Stack<First, Layer, REPEATS> {}
+
+impl<'s, X, Y, FirstState, LayerState, First, Layer, const REPEATS: usize, Env: Copy>
+    Module<X, Env, &'s mut (FirstState, [LayerState; REPEATS])> for Stack<First, Layer, REPEATS>
+where
+    First: Module<X, Env, &'s mut FirstState, Output = Y>,
+    Layer: Module<Y, Env, &'s mut LayerState, Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        (first, layers): &'s mut (FirstState, [LayerState; REPEATS]),
+        input: X,
+    ) -> Y {
+        let hidden = self.first.forward(&mut *device, env, first, input);
+        self.layers.forward(device, env, layers, hidden)
+    }
+}
 
 /// `down(snake(up(x)))` by two from checkpoint `upsample.filter`, `downsample.lowpass.filter` and
 /// `act`: `input` repeats its edge samples over its padding rows, the result's are zero.

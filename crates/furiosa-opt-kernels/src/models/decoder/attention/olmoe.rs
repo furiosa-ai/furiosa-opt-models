@@ -5,7 +5,13 @@
 //!   row to 8 of 64 SwiGLU experts, weighed by their router probabilities as they are.
 //! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
 
-use crate::models::decoder::attention::{Chunks, Geometry, mixtral::DbrxForCausalLM};
+use crate::Module;
+use crate::load::Load;
+use crate::models::decoder::ProjectedHeads;
+use crate::models::decoder::attention::{
+    Chunks, Geometry,
+    mixtral::{DbrxForCausalLM, RowHead, TopKRouter},
+};
 use crate::models::{Family, config};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
@@ -27,8 +33,7 @@ use crate::specialize::attention::Strategy;
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
-use crate::tensor::{axis::Single, scalar::F32};
-use crate::{Sequential, Then};
+use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
@@ -58,12 +63,56 @@ type Qkv = attention::Projection<
     Projection<KvWidth, Heads>,
 >;
 
+#[derive(DeviceSend, Load)]
+pub struct NormalizedHeads<Linear, Norm, View> {
+    #[load(rename = "")]
+    pub linear: Linear,
+    #[load(rename = "")]
+    pub norm: Norm,
+    view: PhantomData<View>,
+}
+
+impl<
+    's,
+    I,
+    Projected,
+    Normalized,
+    O,
+    LinearState,
+    NormState,
+    ReshapeState,
+    Linear,
+    Norm,
+    View,
+    Env: Copy,
+> Module<I, Env, &'s mut ((LinearState, NormState), ReshapeState)>
+    for NormalizedHeads<Linear, Norm, View>
+where
+    Linear: Module<I, Env, &'s mut LinearState, Output = Projected>,
+    Norm: for<'p> Module<&'p Projected, Env, &'s mut NormState, Output = Normalized>,
+    Reshape<View>: Module<Normalized, Env, &'s mut ReshapeState, Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        ((linear, norm), reshape): &'s mut ((LinearState, NormState), ReshapeState),
+        input: I,
+    ) -> O {
+        let projected = self.linear.forward(&mut *device, env, linear, input);
+        let normalized = self.norm.forward(&mut *device, env, norm, &projected);
+        Reshape::<View>::default().forward(device, env, reshape, normalized)
+    }
+}
+
 type NormalizedProjection<Width, Count> =
-    Sequential<Then<Linear<Hidden, Width>, RmsNorm<Width, EPSILON>>, Reshape<m![Count, Head]>>;
+    NormalizedHeads<Linear<Hidden, Width>, RmsNorm<Width, EPSILON>, m![Count, Head]>;
 
 type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 
-type Projection<Width, Count> = Sequential<Linear<Hidden, Width>, Reshape<m![Count, Head]>>;
+type Projection<Width, Count> = ProjectedHeads<Linear<Hidden, Width>, m![Count, Head]>;
 
 type Attend = Attention<
     PhantomData<(Heads, Groups, Head)>,
@@ -71,7 +120,7 @@ type Attend = Attention<
     { Strategy::Windows },
 >;
 
-type Router = Then<Then<Reshape<m![Single, Hidden]>, Gate>, TopK<ExpertCount, Selected>>;
+type Router = TopKRouter<Hidden, Gate, TopK<ExpertCount, Selected>>;
 
 type Gate = Affine<
     HbmTensor<bf16, m![1], m![ExpertCount, Hidden]>,
@@ -88,8 +137,7 @@ type ExpertMlp = feedforward::ExpertMlp<
 
 type Norm = RmsNorm<Hidden, EPSILON>;
 
-type HeadProjection =
-    Sequential<Then<Reshape<m![Single, Hidden]>, HeadMatrix>, Reshape<m![Vocabulary]>>;
+type HeadProjection = RowHead<Hidden, Vocabulary, HeadMatrix>;
 
 type HeadMatrix = Affine<
     HbmTensor<bf16, m![1], m![Vocabulary, Hidden]>,

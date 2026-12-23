@@ -3,12 +3,13 @@
 
 use super::{Decoder, Tokenwise};
 use crate::Begin;
+use crate::Module;
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, llama::fp8, qwen3::QueryHeads};
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, Positioned, Projection};
-use crate::modules::language::{Backbone, Call};
-use crate::modules::residual::Residual;
+use crate::modules::language::{self, Backbone, Call};
+use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
 use crate::ops::linear::query::{
@@ -23,7 +24,6 @@ use crate::ops::swiglu::spans::fp8::channel as mlp;
 use crate::tensor::cache::{self, Blocks};
 use crate::tensor::live::Live;
 use crate::tensor::live::{Fill, Spill};
-use crate::{Module, Sequential, Then};
 use core::{marker::PhantomData, task::Poll};
 use furiosa_opt_std::prelude::*;
 
@@ -73,12 +73,16 @@ struct Staged {
 }
 
 fn front<const SPLIT_QUERY: bool>(device: &mut Device, layer: &Layer) -> Front {
-    let Sequential(Residual(norm, attention, _), _) = layer;
-    let Projection { query, key, value } = &attention.0.qkv.projection.projection;
+    let PreNorm {
+        input_layernorm: norm,
+        self_attn: attention,
+        ..
+    } = layer;
+    let Projection { query, key, value } = &attention.qkv.projection.projection;
     let value = qkv::prepare(device, &value.0.weight);
     let key = qkv::prepare(device, &key.0.weight);
     let query = qkv::prepare_weight::<_, _, _, SPLIT_QUERY>(device, &query.0.weight);
-    let gain = crate::Op::forward(&Stage, device, &norm.0);
+    let gain = crate::Op::forward(&Stage, device, norm);
     Front {
         gain,
         value,
@@ -132,12 +136,15 @@ fn start(
     (stored, residual): (&mut Stored, &mut Rows),
     projecting: &mut Projecting,
 ) {
-    let Sequential(Residual(_, attention, _), _) = layer;
+    let PreNorm {
+        self_attn: attention,
+        ..
+    } = layer;
     let Attention {
         qkv: Positioned { positions, .. },
         output,
         ..
-    } = &attention.0;
+    } = attention;
     let tile = rows.with(());
     let normalized = front.gain.normalize_span(device, &rows, short_decode(call));
     let mut home = Normalized::<Width, Capacity>::new();
@@ -254,11 +261,17 @@ fn end(
     residual: &Rows,
     resident: &RawRow,
 ) -> Staged {
-    let Sequential(Residual(_, attention, sum), Residual(norm, mlp, _)) = layer;
-    let Attention { output, .. } = &attention.0;
-    let (gate_up, down) = mlp.0.parts();
+    let PreNorm {
+        self_attn: attention,
+        attention_add: sum,
+        post_attention_layernorm: norm,
+        mlp,
+        ..
+    } = layer;
+    let Attention { output, .. } = attention;
+    let (gate_up, down) = mlp.parts();
     let tile = attended.with(());
-    let gain = crate::Op::forward(&Stage, &mut *device, &norm.0);
+    let gain = crate::Op::forward(&Stage, &mut *device, norm);
     let decode = call.context.0.read.items().rows() == call.live.rows();
     let (input, ahead, projected) = if decode {
         output.0.decode_span(
@@ -327,8 +340,10 @@ fn update<F>(
         impl FnOnce(&mut Device, &mut F),
     ),
 ) -> (Live<Owned<Width, Span>, Capacity>, F) {
-    let Sequential(_, Residual(_, mlp, sum)) = layer;
-    let (_, down) = mlp.0.parts();
+    let PreNorm {
+        mlp, mlp_add: sum, ..
+    } = layer;
+    let (_, down) = mlp.parts();
     let Staged {
         product,
         second,
@@ -397,8 +412,11 @@ impl<'l, 'c, 'a, 'p, 's>
             input,
             &first.1,
         );
-        let Sequential(Residual(_, attention, _), _) = next;
-        let query = &attention.0.qkv.projection.projection.query.0.weight;
+        let PreNorm {
+            self_attn: attention,
+            ..
+        } = next;
+        let query = &attention.qkv.projection.projection.query.0.weight;
         let (rows, front) = update(
             device,
             layer,
@@ -467,7 +485,10 @@ impl<'m, 'i, 'a, 's, 'b, Env>
         };
         let (((embedded, (blocks, _)), ()), tokens) = state;
         let range = blocks.tokens.len() / LAYERS;
-        let Then(Backbone { embedding, body }, norm) = &causal.model.body;
+        let language::Normalized {
+            body: Backbone { embedding, body },
+            norm,
+        } = &causal.model.body;
         let launch = embedding::Launch {
             ids: call.tokens,
             count: live,
@@ -476,18 +497,22 @@ impl<'m, 'i, 'a, 's, 'b, Env>
         crate::Op::forward(&embedding.0, &mut *device, launch);
         let layers = &body.layers.0;
         // A layer's attention once every tile stored its rows: the rows attended as items written
-        // to the cache before, the deferred rows after.
+        // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
                       layer: &Layer,
                       mut pool: cache::Layer<&mut Blocks<KvHeads, Head>>,
                       places: &mut Places| {
-            let Sequential(Residual(_, attention, _), Residual(_, mlp, _)) = layer;
-            let (_, down) = mlp.0.parts();
+            let PreNorm {
+                self_attn: attention,
+                mlp,
+                ..
+            } = layer;
+            let (_, down) = mlp.parts();
             let Attention {
                 cache: stage,
                 attend,
                 ..
-            } = &attention.0;
+            } = attention;
             let context = &call.context.0;
             let operands = (&context.write, &context.read);
             let deferred = stage.forward(
@@ -524,12 +549,12 @@ impl<'m, 'i, 'a, 's, 'b, Env>
             stage.forward(&mut *device, (), &mut pool, rows);
             (panel, output)
         };
-        let Sequential(Residual(_, attention, _), _) = layers.layer(0);
+        let PreNorm {
+            self_attn: attention,
+            ..
+        } = layers.layer(0);
         let empty = crate::ops::linear::output::fp8::channel::Stored::<Width, Queries>::empty();
-        let mut projecting = attention
-            .0
-            .output
-            .forward(device, (), &mut (), Begin(empty));
+        let mut projecting = attention.output.forward(device, (), &mut (), Begin(empty));
         run(
             device,
             live,

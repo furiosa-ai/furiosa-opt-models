@@ -4,8 +4,8 @@
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
 use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
 use crate::models::decoder::launch;
-use crate::modules::language::Backbone;
-use crate::modules::residual::Residual;
+use crate::modules::language::{Backbone, Normalized};
+use crate::modules::transformer::PreNorm;
 use crate::ops::attention::full::paged::Retained;
 use crate::ops::embedding;
 use crate::ops::linear::nvfp4::tiled::{heads, mlp};
@@ -17,7 +17,7 @@ use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::parallel::Chip;
-use crate::{Module, Op, Sequential, Then};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 mod prefetch;
@@ -64,7 +64,10 @@ impl<M: Mode> ForCausalLM<M> {
         );
         let (((hidden, (blocks, _)), ()), tokens) = state;
         let range = blocks.tokens.len() / DEPTH;
-        let Then(Backbone { embedding, body }, norm) = &causal.model.body;
+        let Normalized {
+            body: Backbone { embedding, body },
+            norm,
+        } = &causal.model.body;
         Op::forward(
             &embedding.0,
             &mut *device,
@@ -82,13 +85,17 @@ impl<M: Mode> ForCausalLM<M> {
             HbmTensor::<bf16, Chip, m![Reach, KvHeads, Head]>::new(),
         );
         let first = layers.layer(0);
-        let Sequential(Residual(first_norm, attention, _), _) = &first;
+        let PreNorm {
+            input_layernorm: first_norm,
+            self_attn: attention,
+            ..
+        } = &first;
         for index in 0..spans {
             let tile = live.tile::<Span>(index);
             let rows = tile.with(hidden.fill(&mut *device, tile));
             let (gain, projection) = prefetch::Head::<INVARIANT> {
-                norm: &first_norm.0,
-                qkv: &attention.0.qkv.projection,
+                norm: first_norm,
+                qkv: &attention.qkv.projection,
                 enabled: true,
                 rows: tile.rows(),
             }
@@ -107,9 +114,9 @@ impl<M: Mode> ForCausalLM<M> {
             >(
                 device,
                 (
-                    &attention.0.qkv.projection.query.0,
-                    &attention.0.qkv.projection.key.0,
-                    &attention.0.qkv.projection.value.0,
+                    &attention.qkv.projection.query.0,
+                    &attention.qkv.projection.key.0,
+                    &attention.qkv.projection.value.0,
                 ),
                 (&projection.query, &projection.key, &projection.value),
                 rows.value(),
@@ -124,9 +131,17 @@ impl<M: Mode> ForCausalLM<M> {
         for index in 0..DEPTH {
             let layer = layers.layer(index);
             let next = layers.layer((index + 1) % DEPTH);
-            let Sequential(Residual(_, attention, _), Residual(ff_norm, feedforward, _)) = &layer;
-            let Sequential(Residual(next_norm, next_attention, _), _) = &next;
-            let attention = &attention.0;
+            let PreNorm {
+                self_attn: attention,
+                post_attention_layernorm: ff_norm,
+                mlp: feedforward,
+                ..
+            } = &layer;
+            let PreNorm {
+                input_layernorm: next_norm,
+                self_attn: next_attention,
+                ..
+            } = &next;
             let mut pool = cache::Layer {
                 blocks: &mut **blocks,
                 entry: index * range,
@@ -179,8 +194,8 @@ impl<M: Mode> ForCausalLM<M> {
             let attended = unsafe { attended.reshape::<Chip, m![Reach, QWidth]>() };
             for span in 0..spans {
                 let tile = live.tile::<Span>(span);
-                let mlp = &feedforward.0;
-                let gain = Op::forward(&Stage, &mut *device, &ff_norm.0);
+                let mlp = feedforward;
+                let gain = Op::forward(&Stage, &mut *device, ff_norm);
                 let entry = mlp::stage(device, &mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
                 let (output, entry) = attention
                     .output
@@ -205,8 +220,8 @@ impl<M: Mode> ForCausalLM<M> {
                     tile.rows(),
                     entry,
                     prefetch::Head::<INVARIANT> {
-                        norm: &next_norm.0,
-                        qkv: &next_attention.0.qkv.projection,
+                        norm: next_norm,
+                        qkv: &next_attention.qkv.projection,
                         enabled: index + 1 < DEPTH,
                         rows: tile.rows(),
                     },
@@ -215,7 +230,7 @@ impl<M: Mode> ForCausalLM<M> {
                 hidden.spill(&mut *device, output.value(), tile);
                 if index + 1 < DEPTH {
                     let rows = Op::forward(&gain, &mut *device, &output);
-                    let qkv = &next_attention.0.qkv.projection;
+                    let qkv = &next_attention.qkv.projection;
                     heads::project::<
                         Hidden,
                         QWidth,
@@ -243,7 +258,7 @@ impl<M: Mode> ForCausalLM<M> {
         }
         causal
             .lm_head
-            .read_normalized(device, hidden, selected, tokens, &norm.0);
+            .read_normalized(device, hidden, selected, tokens, norm);
     }
 }
 
