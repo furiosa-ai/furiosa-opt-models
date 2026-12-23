@@ -323,13 +323,20 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
         let mut projected = Output::<H, Unit, LongStorage>::new();
         type Slots<H> = DmTensor<bf16, Chips, m![H / 3072], m![Half #256], m![Eight, H % 3072]>;
         let (lookup, halves) = source_offsets::<R, H, Unit, EARLY>(device, ranks, &offsets);
+        let pair_offsets = if const { Width::SIZE == 64 && !EARLY } {
+            halves
+                .as_ref()
+                .expect("wide gather requires half-major offsets")
+        } else {
+            &lookup
+        };
         self.experts
             .fill::<R, Width, LongPairs, Unit, super::octet::Prefill, _, LongStorage, _, EARLY>(
                 device,
                 &np,
                 &tp,
                 &mut carry,
-                Source::Indexed(rows, halves.as_ref().unwrap_or(&lookup)),
+                Source::Indexed(rows, pair_offsets, &ns),
                 &mut projected,
                 |_| (),
                 |_| (),
@@ -340,7 +347,7 @@ impl<H: AxisName> crate::modules::feedforward::exaone::Routed<H> {
                 &ns,
                 &ts,
                 &mut carry,
-                Source::Indexed(rows, &lookup),
+                Source::Indexed(rows, &lookup, &ns),
                 &mut projected,
                 |_| (),
                 |_| (),
