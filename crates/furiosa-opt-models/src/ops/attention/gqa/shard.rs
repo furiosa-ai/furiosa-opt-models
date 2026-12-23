@@ -1,5 +1,6 @@
 use crate::ops::attention::softmax::merge::merge;
 use crate::ops::pointwise::add::Add;
+use crate::ops::vector::Zip;
 use furiosa_opt_std::prelude::*;
 
 type Chip<G> = <G as Partition>::Chip;
@@ -422,21 +423,45 @@ pub(crate) trait Partition: Sized {
         };
         weighted_sum::<Self, Count, Histories, _>(device, &high, &total, &value, a.view_mut());
         weighted_sum::<Self, Count, Histories, _>(device, &low, &total, &value, b.view_mut());
-        // Interleave complete head rows and sum the two FP32 terms in
-        // eight-wide packets, after normalizing each contraction.
-        Add::stream::<
-            f32,
-            m![{ Count }, { Self::Groups }, Summand, { Self::Head } / 8],
-            m![{ Count }, { Self::Groups }, { Self::Head } / 8],
-            m![{ Self::Head } % 8],
-            Summand,
-            _,
-            _,
-            _,
-            _,
-        >(device, (a.view(), b.view()))
-        .commit_trim::<m![{ Self::Head } % 8]>()
-        .commit_view(partial);
+        // A full head fits in the unzip cache up to 256 elements. Wider heads
+        // interleave one eight-element packet at a time.
+        if const { Self::Head::SIZE <= 256 } {
+            Add::stream::<
+                f32,
+                m![{ Count }, { Self::Groups }, Summand, { Self::Head } / 8],
+                m![{ Count }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+                Summand,
+                _,
+                _,
+                _,
+                _,
+            >(device, (a.view(), b.view()))
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(partial);
+        } else {
+            device
+                .main
+                .begin_interleaved::<Summand, _, _, _, _, _>(a.view(), b.view())
+                .fetch::<
+                    m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
+                    m![{ Self::Head } % 8],
+                >()
+                .collect::<
+                    m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand],
+                    m![{ Self::Head } % 8],
+                >()
+                .vector_init()
+                .vector_zip::<
+                    Summand,
+                    m![{ Count }, { Self::Groups }, { Self::Head } / 8],
+                    m![{ Count }, { Self::Groups }, { Self::Head } / 4],
+                    m![{ Self::Head } % 4],
+                >(FpBinaryOp::AddF)
+                .vector_final()
+                .commit_trim::<m![{ Self::Head } % 8]>()
+                .commit_view(partial);
+        }
         value
     }
 
