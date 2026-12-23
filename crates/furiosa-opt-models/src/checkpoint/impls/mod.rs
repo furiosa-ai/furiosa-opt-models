@@ -80,7 +80,7 @@ impl<D: MaterializableScalar + Copy + Send + Sync + 'static, C: M + 'static, S: 
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
     ) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            l.share_source(|l| {
+            l.leaf_source(|l| {
                 let reader = parse(l)?;
                 Ok(Source::new(move || Ok(HostTensor::from_vec(reader()?))))
             })
@@ -516,7 +516,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, E: M + 'static> Ho
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,
     ) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            l.share_source(|l| {
+            l.leaf_source(|l| {
                 let reader = parse(l)?;
                 Ok(Source::new(move || Ok(lay_out::<D, C, S, E>(reader()?))))
             })

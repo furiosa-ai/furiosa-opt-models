@@ -419,7 +419,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Shares a [`Source`] leaf through the tie cache after any stored tied copy was compared.
-    pub(crate) fn share_source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+    fn share_source<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
         &mut self,
         build: impl FnOnce(&mut Self) -> Result<Source<D, C, S>, LoadError>,
     ) -> Result<Source<D, C, S>, LoadError> {
