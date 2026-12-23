@@ -12,7 +12,10 @@ use furiosa_opt_kernels::ops::linear::split::{
     Biased, Embedding, Frequency, Precise, ResidentEmbedding, TimeEmbedding,
 };
 use furiosa_opt_kernels::ops::linear::{Affine, Blocked, Linear, PerHead};
-use furiosa_opt_kernels::ops::swiglu::{self, spans};
+use furiosa_opt_kernels::ops::swiglu::{
+    self,
+    spans::{self, Term},
+};
 use furiosa_opt_kernels::tensor::form::split::{Sides, Stacked};
 use furiosa_opt_kernels::tensor::form::{BlockScaled, Part, Weight, fp8, nvfp4};
 use furiosa_opt_kernels::tensor::memory::{Hbm, Layered, Memory, StackedTensor};
@@ -2292,23 +2295,18 @@ where
 impl<H: AxisName, I: AxisName, X: Memory> Footprint for spans::fp8::GateUpWeights<H, I, X>
 where
     X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>: Footprint,
-    X::Tensor<f32, Chip, m![spans::Term, I]>: Footprint,
+    X::Tensor<f32, Chip, m![Term, I]>: Footprint,
 {
     const SIZE: usize = <X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>> as Footprint>::SIZE
-        + <X::Tensor<f32, Chip, m![spans::Term, I]> as Footprint>::SIZE;
+        + <X::Tensor<f32, Chip, m![Term, I]> as Footprint>::SIZE;
 }
 
 impl<H: AxisName, I: AxisName, X: Memory> LoadProjections<2> for spans::fp8::GateUpWeights<H, I, X>
 where
     (
         X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
-        X::Tensor<f32, Chip, m![spans::Term, I]>,
-    ): PairTarget<
-            f8e4m3,
-            m![{ Chip }, { m![spans::Term, I, H] }],
-            f32,
-            m![{ Chip }, { m![spans::Term, I] }],
-        >,
+        X::Tensor<f32, Chip, m![Term, I]>,
+    ): PairTarget<f8e4m3, m![{ Chip }, { m![Term, I, H] }], f32, m![{ Chip }, { m![Term, I] }]>,
 {
     fn load_projections(
         loader: &mut Loader<'_>,
@@ -2316,7 +2314,7 @@ where
     ) -> Result<Self, LoadError> {
         let (codes, scales) = <(
             X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
-            X::Tensor<f32, Chip, m![spans::Term, I]>,
+            X::Tensor<f32, Chip, m![Term, I]>,
         )>::from_pair(loader, |l| {
             let mut children = Children::default();
             let gate = children.ask(l.field(names[0], names[0], |l| {
@@ -2349,9 +2347,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm>
             )
         })?;
         let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![spans::Term, I]> as Transfer>::map::<From, To, Op>(
-                &from.1, op, p,
-            )
+            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::map::<From, To, Op>(&from.1, op, p)
         })?;
         Ok(spans::fp8::GateUpWeights(codes, scales))
     }
@@ -2371,7 +2367,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm>
             >(&base.0, &patch.0, op, p)
         })?;
         let scales = path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![spans::Term, I]> as Transfer>::zip::<Base, Patch, Out, Op>(
+            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::zip::<Base, Patch, Out, Op>(
                 &base.1, &patch.1, op, p,
             )
         })?;
@@ -2392,7 +2388,7 @@ impl<H: AxisName, I: AxisName> Transfer for spans::fp8::GateUpWeights<H, I, Hbm>
             >(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            <HbmTensor<f32, Chip, m![spans::Term, I]> as Transfer>::overwrite::<Target, Patch, Op>(
+            <HbmTensor<f32, Chip, m![Term, I]> as Transfer>::overwrite::<Target, Patch, Op>(
                 &mut target.1,
                 &patch.1,
                 op,
@@ -2420,7 +2416,7 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
             >(&from.0, op, p)
         })?;
         let scales = path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![spans::Term, I], N> as Transfer>::map::<From, To, Op>(
+            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::map::<From, To, Op>(
                 &from.1, op, p,
             )
         })?;
@@ -2441,15 +2437,11 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
                 Op,
             >(&base.0, &patch.0, op, p)
         })?;
-        let scales =
-            path.push("1", |p| {
-                <StackedTensor<f32, Chip, m![spans::Term, I], N> as Transfer>::zip::<
-                    Base,
-                    Patch,
-                    Out,
-                    Op,
-                >(&base.1, &patch.1, op, p)
-            })?;
+        let scales = path.push("1", |p| {
+            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::zip::<Base, Patch, Out, Op>(
+                &base.1, &patch.1, op, p,
+            )
+        })?;
         Ok(spans::fp8::GateUpWeights(codes, scales))
     }
 
@@ -2467,11 +2459,12 @@ impl<H: AxisName, I: AxisName, const N: usize> Transfer
             >(&mut target.0, &patch.0, op, p)
         })?;
         path.push("1", |p| {
-            <StackedTensor<f32, Chip, m![spans::Term, I], N> as Transfer>::overwrite::<
-                Target,
-                Patch,
-                Op,
-            >(&mut target.1, &patch.1, op, p)
+            <StackedTensor<f32, Chip, m![Term, I], N> as Transfer>::overwrite::<Target, Patch, Op>(
+                &mut target.1,
+                &patch.1,
+                op,
+                p,
+            )
         })
     }
 }
@@ -2677,14 +2670,10 @@ fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
 }
 
 impl<H: AxisName, I: AxisName, W, S> LoadProjections<2>
-    for fp8::Rows<m![H], m![spans::Term, I], W, S, fp8::Channel>
+    for fp8::Rows<m![H], m![Term, I], W, S, fp8::Channel>
 where
-    (W, S): PairTarget<
-            f8e4m3,
-            m![{ Chip }, { m![spans::Term, I, H] }],
-            bf16,
-            m![{ Chip }, { m![spans::Term, I] }],
-        >,
+    (W, S):
+        PairTarget<f8e4m3, m![{ Chip }, { m![Term, I, H] }], bf16, m![{ Chip }, { m![Term, I] }]>,
 {
     fn load_projections(
         loader: &mut Loader<'_>,

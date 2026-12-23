@@ -18,8 +18,8 @@ use rayon::prelude::*;
 
 use super::{HostReader, HostTarget, PairTarget, TripleTarget, ready_bytes, ready_vec};
 use crate::checkpoint::quantization::{
-    Codes, Finite, Scales as OnlineScales, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid,
-    nvfp4_codes, nvfp4_factor, nvfp4_scales,
+    Finite, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor,
+    nvfp4_scales,
 };
 use crate::checkpoint::{
     Checkpoint, Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer,
@@ -283,12 +283,18 @@ where
                     None => {
                         let mut pair = Children::default();
                         let codes = pair.ask(l.field("weight", "weight", |l| {
-                            l.source()
-                                .host::<f8e4m3, m![{ Symbol<Part<Out, N>> }, In], Codes<In, Part<Out, N>, Chips>>(l)
+                            l.source().host::<
+                                f8e4m3,
+                                m![{ Symbol<Part<Out, N>> }, In],
+                                m![{ Chips }, { m![{ Symbol<Part<Out, N>> }, In] }],
+                            >(l)
                         }))?;
                         let scales = pair.ask(l.field("weight_scale", "weight_scale", |l| {
-                            l.source()
-                                .host::<f32, m![{ Symbol<Part<Out, N>> }, 1 # 8], OnlineScales<Part<Out, N>, Chips>>(l)
+                            l.source().host::<
+                                f32,
+                                m![{ Symbol<Part<Out, N>> }, 1 # 8],
+                                m![{ Chips }, { m![{ Symbol<Part<Out, N>> }, 1 # 8] }],
+                            >(l)
                         }))?;
                         pair.node(codes.zip(scales))
                     }

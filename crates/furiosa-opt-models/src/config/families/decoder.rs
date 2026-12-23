@@ -1367,11 +1367,11 @@ pub mod gemma4 {
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
         compiled, scaling::Spectra,
     };
-    use furiosa_opt_kernels::Branch;
     use furiosa_opt_kernels::models::decoder::attention::gemma4::{
         FULL, ORDER, Quantized, SLIDING, Sizes,
     };
     use furiosa_opt_kernels::models::decoder::{Attention, Shape};
+    use furiosa_opt_kernels::modules::generic::Branch;
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
     use furiosa_opt_std::prelude::{AxisName, bf16};
     use serde::Deserialize;

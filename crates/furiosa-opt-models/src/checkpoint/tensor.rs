@@ -82,7 +82,7 @@ impl Checkpoint {
     ) -> Result<Source<D, C, S>, LoadError> {
         if let Some(key) = loader.config_key().map(str::to_owned) {
             let (name, value) = loader.config_number(&key)?;
-            let shape: Vec<usize> = Self::stored(&S::to_value())
+            let shape: Vec<usize> = Self::stored_axes(&S::to_value())
                 .iter()
                 .map(|axis| axis.size)
                 .collect();
@@ -116,7 +116,7 @@ impl Checkpoint {
         value: f64,
         name: &str,
     ) -> Result<HostTensor<D, E>, LoadError> {
-        let shape: Vec<usize> = Self::stored(&S::to_value())
+        let shape: Vec<usize> = Self::stored_axes(&S::to_value())
             .iter()
             .map(|axis| axis.size)
             .collect();
@@ -136,7 +136,7 @@ impl Checkpoint {
             name: name.into(),
             reason,
         };
-        let stored = Self::stored(&S::to_value());
+        let stored = Self::stored_axes(&S::to_value());
         let leaf: Vec<usize> = stored.iter().map(|axis| axis.size).collect();
         let one = |shape: &[usize]| shape.len() <= 1 && shape.iter().product::<usize>() == 1;
         let runs = || {
@@ -192,7 +192,7 @@ impl Checkpoint {
         let from = view.dtype();
         let src = view.data();
         let width = to.size();
-        let (stored, layout) = (Self::stored(&S::to_value()), E::to_value());
+        let (stored, layout) = (Self::stored_axes(&S::to_value()), E::to_value());
         let total = layout.size();
         let image = if total == 0 {
             Vec::new()
@@ -298,13 +298,13 @@ impl Checkpoint {
     /// Whether chip mapping `C` names an axis stored by element mapping `S`.
     pub(crate) fn splits<C: M, S: M>() -> bool {
         let chips = C::to_value().idents();
-        Self::stored(&S::to_value())
+        Self::stored_axes(&S::to_value())
             .iter()
             .any(|axis| chips.contains(&axis.symbol))
     }
 
     /// The axes a checkpoint stores for `element`, outermost first, each whole.
-    pub(super) fn stored(element: &Mapping) -> Vec<AxisTerm> {
+    pub(super) fn stored_axes(element: &Mapping) -> Vec<AxisTerm> {
         let mut axes: Vec<AxisTerm> = Vec::new();
         let mut pending = vec![element];
         while let Some(mapping) = pending.pop() {

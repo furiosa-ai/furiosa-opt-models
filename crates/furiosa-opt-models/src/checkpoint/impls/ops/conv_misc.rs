@@ -16,8 +16,7 @@ use furiosa_opt_kernels::ops::convolution::transpose::{
 use furiosa_opt_kernels::ops::convolution::{Coefficients, Convolution};
 use furiosa_opt_kernels::ops::index::gather::Gather;
 use furiosa_opt_kernels::ops::index::scatter::{RegisterShape, Registers, Scatter};
-use furiosa_opt_kernels::ops::index::table::derive::Derive;
-use furiosa_opt_kernels::ops::index::table::{Grid, Pairs};
+use furiosa_opt_kernels::ops::index::table::{Derive, Grid, Pairs};
 use furiosa_opt_kernels::ops::pointwise::SwiGlu;
 use furiosa_opt_kernels::ops::pointwise::abs::Abs;
 use furiosa_opt_kernels::ops::pointwise::activation::{

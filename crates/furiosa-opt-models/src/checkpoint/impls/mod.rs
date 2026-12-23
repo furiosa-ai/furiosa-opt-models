@@ -10,12 +10,16 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::ops::linear::{Affine, Linear};
 use furiosa_opt_kernels::tensor::form::{Weight, rounded::Bf16Rounded};
+use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_kernels::tensor::scalar::F32;
 use furiosa_opt_std::prelude::{
     AxisName, HostBuffer, HostTensor, M, MaterializableScalar, Pair, bf16, m,
 };
 
-use super::{Children, LoadError, Loader, lay_out};
+use super::{
+    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    lay_out,
+};
 use crate::tensor::Source;
 
 mod decoder;
@@ -233,6 +237,74 @@ impl<In: AxisName, Out: AxisName, Chips: M, T: RawTarget<bf16>> RawTarget<bf16>
             affine: Affine::new(weight, ()),
             shape: PhantomData,
         })
+    }
+}
+
+impl<C: M, S: M, E: M, T: RawTarget<f32>> RawTarget<f32> for Bf16Rounded<C, S, T, E> {
+    fn from_raw(
+        loader: &mut Loader<'_>,
+        mut parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<f32>, LoadError>,
+    ) -> Result<Self, LoadError> {
+        T::from_raw(loader, |l| {
+            let reader = parse(l)?;
+            Ok(Arc::new(move || {
+                Ok(reader()?.into_iter().map(form::round_f32).collect())
+            }))
+        })
+        .map(|tensor| Self(tensor, PhantomData))
+    }
+
+    fn from_raw_const(
+        loader: &mut Loader<'_>,
+        build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<f32>, LoadError>,
+    ) -> Result<Self, LoadError> {
+        T::from_raw_const(loader, |l| {
+            let reader = build(l)?;
+            Ok(Arc::new(move || {
+                Ok(reader()?.into_iter().map(form::round_f32).collect())
+            }))
+        })
+        .map(|tensor| Self(tensor, PhantomData))
+    }
+}
+
+impl<const BITS: usize> Footprint for F32<BITS> {
+    const SIZE: usize = 0;
+}
+
+impl<const BITS: usize> Load for F32<BITS> {
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        loader.strict(|_| Ok(Self))
+    }
+}
+
+impl<const BITS: usize> Transfer for F32<BITS> {
+    type In<X: Memory> = Self;
+
+    fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+        _: &'a Self::In<From>,
+        _: &mut O,
+        _: &mut Path,
+    ) -> Result<Self::In<To>, LoadError> {
+        Ok(Self)
+    }
+
+    fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
+        _: &'a Self::In<Base>,
+        _: &'a Self::In<Patch>,
+        _: &mut O,
+        _: &mut Path,
+    ) -> Result<Self::In<Out>, LoadError> {
+        Ok(Self)
+    }
+
+    fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+        _: &mut Self::In<Target>,
+        _: &'a Self::In<Patch>,
+        _: &mut O,
+        _: &mut Path,
+    ) -> Result<(), LoadError> {
+        Ok(())
     }
 }
 

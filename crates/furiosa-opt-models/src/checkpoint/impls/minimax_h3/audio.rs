@@ -10,7 +10,7 @@ use furiosa_opt_kernels::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVgan
 use furiosa_opt_kernels::ops::convolution::Coefficients;
 use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_kernels::tensor::memory::Memory;
-use furiosa_opt_std::prelude::{AxisName, M, bf16, m};
+use furiosa_opt_std::prelude::*;
 
 use super::super::{HostReader, HostTarget, ready_vec};
 use crate::checkpoint::{

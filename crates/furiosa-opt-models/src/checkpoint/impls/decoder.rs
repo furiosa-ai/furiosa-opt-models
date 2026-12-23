@@ -14,7 +14,10 @@ use furiosa_opt_kernels::models::decoder::{
 use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::ops::attention::gqa::Cache;
 use furiosa_opt_kernels::ops::index::table::BlockIndex;
-use furiosa_opt_kernels::ops::rotary::{self, Coefficients, Component, PairFrequencies, SplitHalf};
+use furiosa_opt_kernels::ops::rotary::{
+    self, Coefficients, Component, PairFrequencies, SplitHalf,
+    group::{InputHalf, OutputHalf},
+};
 use furiosa_opt_kernels::tensor::form::nvfp4::W4A16;
 use furiosa_opt_kernels::tensor::mapping::Packets;
 use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
@@ -805,7 +808,10 @@ impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm>
 // Config-derived SplitHalf rotary table
 
 impl<Head: AxisName, Position: AxisName> Load
-    for SplitHalf<Head, rotary::group::TableIn<Position, rotary::Row<Head>, Storage>>
+    for SplitHalf<
+        Head,
+        Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
+    >
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -839,7 +845,12 @@ impl<Head: AxisName, Position: AxisName> Load
 }
 
 impl<Head: AxisName, Position: AxisName> Load
-    for SplitHalf<Head, rotary::group::TableIn<Position, rotary::Row<Head>, Delta>>
+    for SplitHalf<
+        Head,
+        Option<
+            Source<bf16, Chip, m![Position, { Symbol<rotary::Row<Head>> }, OutputHalf, InputHalf]>,
+        >,
+    >
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| {

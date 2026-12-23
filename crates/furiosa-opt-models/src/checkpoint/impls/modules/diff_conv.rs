@@ -1086,7 +1086,7 @@ impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
     ) -> Result<Self::In<To>, LoadError> {
         let first = path.push("first", |p| First::map::<From, To, O>(&from.first, op, p))?;
         let layers = path.push("layers", |p| {
-            <[Layer; REPEATS]>::map::<From, To, O>(&from.layers, op, p)
+            <[Layer; REPEATS] as Transfer>::map::<From, To, O>(&from.layers, op, p)
         })?;
         Ok(Stack { first, layers })
     }
@@ -1101,7 +1101,12 @@ impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
             First::zip::<Base, Patch, Out, O>(&base.first, &patch.first, op, p)
         })?;
         let layers = path.push("layers", |p| {
-            <[Layer; REPEATS]>::zip::<Base, Patch, Out, O>(&base.layers, &patch.layers, op, p)
+            <[Layer; REPEATS] as Transfer>::zip::<Base, Patch, Out, O>(
+                &base.layers,
+                &patch.layers,
+                op,
+                p,
+            )
         })?;
         Ok(Stack { first, layers })
     }
@@ -1116,7 +1121,7 @@ impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
             First::overwrite::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
         })?;
         path.push("layers", |p| {
-            <[Layer; REPEATS]>::overwrite::<Target, Patch, O>(
+            <[Layer; REPEATS] as Transfer>::overwrite::<Target, Patch, O>(
                 &mut target.layers,
                 &patch.layers,
                 op,

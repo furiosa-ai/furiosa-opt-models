@@ -112,14 +112,14 @@ macro_rules! residency_struct {
     // Named-field struct with optional trailing `PhantomData` marker fields.
     (
         [$($generics:tt)*]
-        $name:path [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
+        $($name:ident)::+ [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
         {
             $( $(@$attr:ident)? $field:ident : $fty:ty ),* $(,)?
         }
         $(+ phantom: $($phantom:ident),+ $(,)?)?
     ) => {
-        impl<$($generics)*> crate::residency::tree::Residency for $name<$($args)*> {
-            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $name<$($proj)*>;
+        impl<$($generics)*> crate::residency::tree::Residency for $($name)::+<$($args)*> {
+            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $($name)::+<$($proj)*>;
 
             fn map<
                 't,
@@ -131,7 +131,7 @@ macro_rules! residency_struct {
                 leaves: &mut L,
                 path: crate::residency::tree::Path<'_>,
             ) -> Result<Self::In<To>, L::Error> {
-                Ok($name {
+                Ok($($name)::+ {
                     $(
                         $field: <$fty as crate::residency::tree::Residency>::map(
                             &tree.$field,
@@ -166,11 +166,11 @@ macro_rules! residency_struct {
     // Single-field transparent newtype tuple struct.
     (
         transparent [$($generics:tt)*]
-        $name:path [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
+        $($name:ident)::+ [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
         ($fty:ty)
     ) => {
-        impl<$($generics)*> crate::residency::tree::Residency for $name<$($args)*> {
-            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $name<$($proj)*>;
+        impl<$($generics)*> crate::residency::tree::Residency for $($name)::+<$($args)*> {
+            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $($name)::+<$($proj)*>;
 
             fn map<
                 't,
@@ -182,7 +182,7 @@ macro_rules! residency_struct {
                 leaves: &mut L,
                 path: crate::residency::tree::Path<'_>,
             ) -> Result<Self::In<To>, L::Error> {
-                Ok($name(<$fty as crate::residency::tree::Residency>::map(
+                Ok($($name)::+ (<$fty as crate::residency::tree::Residency>::map(
                     &tree.0,
                     leaves,
                     path,
@@ -205,12 +205,12 @@ macro_rules! residency_struct {
     // Indexed tuple struct with optional trailing `PhantomData` markers.
     (
         tuple [$($generics:tt)*]
-        $name:path [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
+        $($name:ident)::+ [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
         ( $($index:tt : $fty:ty),+ $(,)? )
         $(+ $($phantom:ident)+)?
     ) => {
-        impl<$($generics)*> crate::residency::tree::Residency for $name<$($args)*> {
-            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $name<$($proj)*>;
+        impl<$($generics)*> crate::residency::tree::Residency for $($name)::+<$($args)*> {
+            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $($name)::+<$($proj)*>;
 
             fn map<
                 't,
@@ -222,7 +222,7 @@ macro_rules! residency_struct {
                 leaves: &mut L,
                 path: crate::residency::tree::Path<'_>,
             ) -> Result<Self::In<To>, L::Error> {
-                Ok($name(
+                Ok($($name)::+ (
                     $(
                         <$fty as crate::residency::tree::Residency>::map(
                             &tree.$index,
@@ -257,7 +257,7 @@ macro_rules! residency_struct {
     // Single-child struct traversed through its public accessor and constructor.
     (
         via [$($generics:tt)*]
-        $name:path [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
+        $($name:ident)::+ [$($args:tt)*] => |$mem:ident| [$($proj:tt)*]
         {
             ty: $fty:ty,
             path: |$path:ident| $next:expr,
@@ -265,8 +265,8 @@ macro_rules! residency_struct {
             build: |$mapped:ident| $build:expr $(,)?
         }
     ) => {
-        impl<$($generics)*> crate::residency::tree::Residency for $name<$($args)*> {
-            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $name<$($proj)*>;
+        impl<$($generics)*> crate::residency::tree::Residency for $($name)::+<$($args)*> {
+            type In<$mem: ::furiosa_opt_kernels::tensor::memory::Memory> = $($name)::+<$($proj)*>;
 
             fn map<
                 't,
