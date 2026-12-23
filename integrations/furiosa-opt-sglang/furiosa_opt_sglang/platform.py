@@ -16,7 +16,16 @@ from typing import (
     final,
 )
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, RootModel, ValidationError
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    ValidationError,
+    model_validator,
+)
+from pydantic_core import PydanticCustomError
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
@@ -26,7 +35,14 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.load import Options
+
 CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
+DraftCacheDtype = Literal["auto", "bf16", "bfloat16", "fp8_e4m3"]
+# A chip or PE index, which no bool or float stands for.
+Index = Annotated[int, Field(strict=True, ge=0)]
+DRAFT_PLACEMENT_ENV = "FURIOSA_DRAFT_PLACEMENT"
 # SGLang's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
 CACHE_DTYPES: Final[Mapping[CacheDtype, str | None]] = MappingProxyType(
@@ -92,7 +108,6 @@ class Requested(Served):
 
 
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
-QUANTIZATION: Final = "loads each checkpoint's own weights and quantizes none; omit --quantization"
 
 
 class Resolved(Served):
@@ -108,8 +123,11 @@ class Resolved(Served):
     attn_dp_size: Literal[1] = Field(description="requires attn_dp_size=1")
     enable_lora: Unset = Field(description=LORA)
     lora_paths: Unset = Field(description=LORA)
-    quantization: Unset = Field(description=QUANTIZATION)
-    quantization_param_path: Unset
+    # Keep SGLang's method string intact; load resolution checks it against the checkpoint.
+    quantization: str | None
+    quantization_param_path: Unset = Field(
+        description="loads no external quantization parameter file; omit --quantization-param-path"
+    )
     enable_hisparse: Unset
     enable_return_hidden_states: Unset
     enable_return_routed_experts: Unset
@@ -126,8 +144,8 @@ class Resolved(Served):
     enable_flexkv: Unset
     enable_unified_cache_external_linker: Unset
     prefill_only_disable_kv_cache: Unset
-    # No encoder output leaves the device for another instance.
-    encoder_only: Unset
+    # The engine runs registered encoder-only media producers; it serves no other EPD role.
+    encoder_only: bool
     language_only: Unset
     # The engine places every weight it loads; SGLang's per-layer embedding offload moves tables of
     # its own model, and its backend and directory options take effect only with it.
@@ -193,6 +211,50 @@ class Speculation(Served):
     speculative_adaptive: Unset
     speculative_ngram_external_corpus_path: Unset
     speculative_ngram_external_sam_budget: Unset
+    speculative_adaptive_config: Unset = Field(
+        default=None, description="does not use an adaptive speculative config"
+    )
+    speculative_accept_threshold_single: Literal[1.0] = Field(
+        default=1.0,
+        description="requires speculative_accept_threshold_single=1.0",
+    )
+    speculative_accept_threshold_acc: Literal[1.0] = Field(
+        default=1.0,
+        description="requires speculative_accept_threshold_acc=1.0",
+    )
+    speculative_use_rejection_sampling: Literal[False] = Field(
+        default=False, description="requires speculative_use_rejection_sampling=false"
+    )
+    speculative_use_block_verification: Literal[False] = Field(
+        default=False, description="requires speculative_use_block_verification=false"
+    )
+    speculative_token_map: None = Field(
+        default=None, description="uses identical target and draft token IDs without a token map"
+    )
+
+
+class DraftPlacement(BaseModel):
+    """Physical chips and the half-open PE range for a draft decoder."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
+
+    chips: tuple[Index, ...]
+    pes: tuple[Index, Index]
+
+    @model_validator(mode="after")
+    def placed(self) -> DraftPlacement:
+        """The engine's placement decides which chips and PEs place a model."""
+        try:
+            _ = self.engine()
+        except (ValueError, OverflowError) as error:
+            raise PydanticCustomError("placement", str(error)) from None
+        return self
+
+    def engine(self) -> engine.Placement:
+        """These chips and PEs as the engine's placement."""
+        import furiosa_opt_engine as engine
+
+        return engine.Placement(list(self.chips), range(*self.pes))
 
 
 class Ngram(Speculation):
@@ -221,6 +283,25 @@ class Standalone(Speculation):
     )
     speculative_draft_model_path: str
     speculative_draft_model_revision: str | None
+    speculative_draft_kv_cache_dtype: DraftCacheDtype | None = Field(
+        default=None,
+        description=(
+            "uses the target KV-cache dtype when unset; supports auto, bf16, bfloat16 "
+            "or fp8_e4m3 for the draft"
+        ),
+    )
+    speculative_draft_load_format: Literal["auto", "safetensors"] | None = Field(
+        default=None, description="loads auto or safetensors draft checkpoints"
+    )
+    # Startup refuses a method other than the draft checkpoint's own (`verify_draft`).
+    speculative_draft_model_quantization: str | None = None
+    speculative_draft_window_size: None = Field(
+        default=None, description="uses the draft model's full attention window"
+    )
+    speculative_draft_sink_size: None = Field(
+        default=None, description="does not add draft attention sink tokens"
+    )
+    draft_placement: DraftPlacement | None = None
 
 
 class Speculations(
@@ -233,10 +314,63 @@ class Speculations(
     @classmethod
     def parse(cls, source: object) -> Ngram | Standalone | None:
         """`source`'s speculative decoding, as its algorithm's options, or none."""
+        algorithm = getattr(source, "speculative_algorithm", None)
+        raw = getattr(source, "_raw_input", None)
+        if algorithm is not None and isinstance(raw, dict):
+            controls = (
+                (
+                    "speculative_attention_mode",
+                    {None, "prefill"},
+                    "uses the engine's draft and verification attention path",
+                ),
+                (
+                    "speculative_draft_attention_backend",
+                    {None},
+                    "uses the engine's draft attention implementation",
+                ),
+            )
+            if algorithm == "STANDALONE":
+                controls += (
+                    (
+                        "speculative_moe_runner_backend",
+                        {None},
+                        "uses the engine's draft model implementation",
+                    ),
+                    (
+                        "speculative_moe_a2a_backend",
+                        {None},
+                        "uses the engine's draft model implementation",
+                    ),
+                    # SGLang 0.5.22 snapshots defaults in raw input; preserve its default backend.
+                    (
+                        "speculative_dsa_topk_backend",
+                        {None, "sgl-kernel"},
+                        "uses the engine's draft model implementation",
+                    ),
+                    (
+                        "speculative_enable_w4a4_mxfp4_megamoe",
+                        {None},
+                        "uses the engine's draft model implementation",
+                    ),
+                )
+            for option, accepted, requirement in controls:
+                if option in raw and raw[option] not in accepted:
+                    raise Refused(option, requirement)
+        raw_placement = os.environ.get(DRAFT_PLACEMENT_ENV)
+        placement = None
+        if raw_placement is not None:
+            try:
+                placement = DraftPlacement.model_validate_json(raw_placement)
+            except ValidationError as error:
+                raise Refused(
+                    DRAFT_PLACEMENT_ENV, f"invalid placement: {error.errors()[0]['msg']}"
+                ) from None
         if getattr(source, "speculative_algorithm", None) is None:
+            if placement is not None:
+                raise Refused(DRAFT_PLACEMENT_ENV, "requires speculative_algorithm=STANDALONE")
             return None
         try:
-            return cls.model_validate(source).root
+            options = cls.model_validate(source).root
         except ValidationError as error:
             match error.errors()[0]:
                 case {"type": "union_tag_invalid", "ctx": {"expected_tags": str() as tags}}:
@@ -251,6 +385,11 @@ class Speculations(
                     ) from None
                 case _:
                     raise
+        if placement is None:
+            return options
+        if isinstance(options, Standalone):
+            return options.model_copy(update={"draft_placement": placement})
+        raise Refused(DRAFT_PLACEMENT_ENV, "requires speculative_algorithm=STANDALONE")
 
 
 class Recurrent(Served):
@@ -314,11 +453,34 @@ class Platform(SRTPlatform):
         raw = requested(server_args)
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
-        speculative = Speculations.parse(server_args) is not None
+        speculation = Speculations.parse(server_args)
+        speculative = speculation is not None
         # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
         # Each data-parallel replica's first chip then lies that many chips past the last one's.
         tensor = cast("int", raw.get("tp_size") or 1)
+        if resolved.encoder_only:
+            if tensor != 1:
+                raise Refused(
+                    "tp_size", "loads the encoder-only model on one chip, which requires tp_size=1"
+                )
+            if resolved.kv_cache_dtype != "auto":
+                raise Refused("kv_cache_dtype", "uses no KV cache in --encoder-only mode")
+            if resolved.enable_deterministic_inference:
+                raise Refused("enable_deterministic_inference", "applies to decoder attention only")
+            if resolved.enable_hierarchical_cache:
+                raise Refused(
+                    "enable_hierarchical_cache", "uses no KV cache in --encoder-only mode"
+                )
+            if speculative:
+                raise Refused(
+                    "speculative_algorithm", "serves no speculative decoding in --encoder-only mode"
+                )
+            # The encoder-only load builds no decoder options, whose check would refuse it.
+            if resolved.quantization is not None:
+                raise Refused(
+                    "quantization", "loads the encoder's own BF16 weights; omit --quantization"
+                )
         server_args.gpu_id_step = tensor
         server_args.tp_size = 1
         # The engine allocates each chip's cache whole, so a model split over chips needs the
@@ -330,21 +492,42 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
-        from furiosa_opt_sglang.checkpoint import configured
-        from furiosa_opt_sglang.load import options
+        from furiosa_opt_sglang.load import options, verify_checkpoint, verify_draft
 
-        overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
-        try:
-            options(
+        hf_config = cast("PretrainedConfig", model_config.hf_config)
+        # A decoder's options refuse a --quantization naming another method than the checkpoint's
+        # under its own option name, so they are built outside the model_path refusal below.
+        loads: Options | None = (
+            None
+            if resolved.encoder_only
+            else options(
                 model_config,
                 tensor,
                 resolved.kv_cache_dtype,
-                deterministic=resolved.enable_deterministic_inference,
-            ).parse(configured(server_args.model_path, server_args.revision, overrides))
+                deterministic=resolved.enable_deterministic_inference
+                or getattr(server_args, "speculative_algorithm", None) is not None,
+                quantization=resolved.quantization,
+            )
+        )
+        try:
+            if loads is None:
+                import furiosa_opt_engine as engine
+                from furiosa_opt_sglang.checkpoint import configured
+                from furiosa_opt_sglang.encoder_adapter import require_adapter
+
+                overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
+                checkpoint = configured(server_args.model_path, server_args.revision, overrides)
+                architectures = getattr(hf_config, "architectures", ()) or ()
+                _ = require_adapter(architectures)
+                # The encoder reads no weight the language model's quantization covers.
+                _ = engine.Encoder(checkpoint)
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
+        if loads is not None:
+            verify_checkpoint(model_config, loads, "model_path")
+        if isinstance(speculation, Standalone):
+            verify_draft(speculation, tensor, trust_remote_code=server_args.trust_remote_code)
         # SGLang leaves the checkpoint's Transformers config untyped.
-        hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type
         quantization_config = getattr(hf_config, "quantization_config", None) or {}
         if (

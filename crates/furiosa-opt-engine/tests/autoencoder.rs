@@ -7,7 +7,7 @@ mod common;
 
 use std::io::ErrorKind;
 
-use furiosa_opt_engine::{LoadError, LoadOptions};
+use furiosa_opt_engine::{Decoder, LoadError, decoder};
 use furiosa_opt_models::models::Family;
 use furiosa_opt_models::models::diffusion::autoencoder;
 
@@ -24,12 +24,13 @@ const SD_VAE_FT_MSE: Published = Published::new(
 /// name yet.
 #[test]
 fn autoencoder_is_refused_until_its_root_exists() {
-    match LoadOptions::new().parse(&SD_VAE_FT_MSE.checkpoint()) {
+    match Decoder::new(&SD_VAE_FT_MSE.checkpoint(), decoder::Options::new()) {
         Err(LoadError::Unsupported { name, reason }) => {
             assert_eq!(name, "AutoencoderKL");
             assert_eq!(reason, "no model type is implemented");
         }
-        other => panic!("{other:?}"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!("expected unsupported architecture"),
     }
 }
 

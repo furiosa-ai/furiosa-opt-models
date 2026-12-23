@@ -4,8 +4,8 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from conftest import refusal
 from integrations.conftest import INVENTORY
+from integrations.vllm_test_support import refusal
 from pydantic import ValidationError
 from transformers import AutoConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -42,8 +42,8 @@ def test_refuses_multimodal(tmp_path: Path) -> None:
     ).save_pretrained(tmp_path)
     checkpoint = engine.Checkpoint(tmp_path)
     with pytest.raises(NotImplementedError, match="a media encoder loads alone"):
-        engine.LoadOptions().parse(checkpoint)
-    engine.LoadOptions().encoder().parse(checkpoint)
+        _ = engine.Decoder(checkpoint)
+    _ = engine.Encoder(checkpoint)
 
 
 @pytest.mark.usefixtures("platform_env")

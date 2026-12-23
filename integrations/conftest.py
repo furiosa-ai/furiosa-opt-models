@@ -250,7 +250,6 @@ class Session:
     PRECISION_WITNESSES: ClassVar[tuple[str, ...]] = (
         "Qwen/Qwen3-0.6B",
         "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic",
-        "nvidia/Llama-3.1-8B-Instruct-NVFP4",
     )
 
     all_models: bool = False
@@ -278,7 +277,7 @@ class Session:
         return list(first.values())
 
     def precision_witnesses(self) -> list[Row]:
-        """All precision witnesses (BF16, FP8, NVFP4) under `--all-models`, else BF16 alone."""
+        """All precision witnesses (BF16, FP8) under `--all-models`, else BF16 alone."""
         ids = self.PRECISION_WITNESSES if self.all_models else self.PRECISION_WITNESSES[:1]
         return [INVENTORY.row(checkpoint) for checkpoint in ids]
 

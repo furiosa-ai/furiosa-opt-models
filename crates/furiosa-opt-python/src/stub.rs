@@ -22,8 +22,8 @@ mod tests {
     use pyo3::prelude::*;
     use std::collections::BTreeSet;
 
-    /// Every class the registered Python module exports has stub information, and the stub
-    /// information describes no other class, without opening a device.
+    /// Every class and function the Python module exports has matching stub information,
+    /// without opening a device.
     #[test]
     fn describes_registered_classes() -> pyo3_stub_gen::Result<()> {
         let info = super::stub_info()?;
@@ -37,6 +37,7 @@ mod tests {
                     .values()
                     .map(|class| class.name)
                     .chain(module.enum_.values().map(|enumeration| enumeration.name))
+                    .chain(module.function.keys().copied())
                     .map(str::to_string)
                     .chain(module.submodules.iter().cloned())
                     .collect::<BTreeSet<_>>();
@@ -51,7 +52,7 @@ mod tests {
                         .extract::<Vec<String>>()?
                         .into_iter()
                         .collect::<BTreeSet<_>>(),
-                    "registered classes in {name}"
+                    "registered exports in {name}"
                 );
             }
             Ok(())

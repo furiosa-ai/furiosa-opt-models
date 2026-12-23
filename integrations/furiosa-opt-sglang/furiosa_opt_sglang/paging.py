@@ -12,8 +12,9 @@ from sglang.srt.runtime_context import get_memory, get_schedule
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
+from furiosa_opt_engine.speculative import cache_memory_budget
 from furiosa_opt_sglang.cache import Allocator, Cache, Pages
-from furiosa_opt_sglang.decoder import RELEASED, Decoder
+from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model
 from furiosa_opt_sglang.speculative import Speculative
 from furiosa_opt_sglang.speculative.standalone import Draft
@@ -38,20 +39,18 @@ class Limits:
 
 def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Cache:
     """Lend the framework a token pool over `pages` of `decoder`'s cache."""
-    if decoder.model is None:
-        raise RuntimeError(RELEASED)
     runner.kv_cache_dtype = pages.dtype
     runner.kv_cache_dtype_str = (
         "fp8_e4m3" if runner.kv_cache_dtype == torch.float8_e4m3fn else "auto"
     )
     device = decoder.device
-    free = device.available - int(device.capacity * (1 - runner.mem_fraction_static))
+    free = cache_memory_budget(device.available, device.capacity, runner.mem_fraction_static)
     match runner.speculative:
         case Speculative(proposer=Draft() as draft):
             pass
         case _:
             draft = None
-    count = decoder.blocks(free, *([draft.decoder] if draft is not None else []))
+    count = cache_blocks(decoder, free, runner.mem_fraction_static, draft)
     # The token pool keeps one dummy block.
     block = decoder.pool.block
     capacity = max(0, count - 1) * block
@@ -59,13 +58,20 @@ def tokens(runner: Runner, limits: Limits, decoder: Decoder, pages: Pages) -> Ca
         raise ValueError(f"max_total_tokens must be in 1..{capacity}")
     runner.max_total_num_tokens = (limits.tokens or capacity) // block * block
     runner.max_running_requests = limits.requests or decoder.rows
-    cache = Cache(decoder.model.cache, pages, runner.max_total_num_tokens)
+    cache = Cache(decoder.model.cache, device, pages, runner.max_total_num_tokens)
     if draft is not None:
         assert cache.storage is not None, "a new token pool holds its storage"
         # The draft caches each request in the blocks the target's table names.
         draft.allocate(cache.storage.blocks)
     runner.token_to_kv_pool = cache
     return cache
+
+
+def cache_blocks(decoder: Decoder, free: int, fraction: float, draft: Draft | None) -> int:
+    """Bound target and draft caches by both devices' memory when placement is disjoint."""
+    if draft is None:
+        return decoder.blocks(free)
+    return draft.capacity(decoder, free, fraction)
 
 
 @final

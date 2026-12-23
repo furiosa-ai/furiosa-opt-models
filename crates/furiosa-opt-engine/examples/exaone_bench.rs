@@ -1,15 +1,14 @@
 //! End-to-end greedy generation on four RNGD chips. The input JSON holds an array
 //! of {batch, prompt, prompt_ids, output_tokens}. Timing includes all transfers.
-use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, Tiling};
-use furiosa_opt_models::models::decoder::attention::exaone_moe::ForCausalLM;
+use furiosa_opt_engine::decoder::{Cache, Keep, Options, Request, Rows};
+use furiosa_opt_engine::{Checkpoint, Decoder, Weights};
 use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, Topology};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, time::Instant};
 
 async fn prefill(
     device: &mut Device,
-    model: &dyn Served,
+    model: (&Decoder, &Weights),
     cache: &Cache,
     blocks: &[Vec<u32>],
     cached: usize,
@@ -49,7 +48,7 @@ async fn upload(device: &mut Device, ids: &[i32]) -> HbmBuffer {
 
 async fn submit(
     device: &mut Device,
-    model: &dyn Served,
+    model: (&Decoder, &Weights),
     cache: &Cache,
     spans: &[Span<'_>],
     tokens: &HbmBuffer,
@@ -69,7 +68,8 @@ async fn submit(
         })
         .collect();
     model
-        .forward(device, cache, &requests, &[])
+        .0
+        .forward(device, model.1, cache, &requests, &[])
         .await
         .unwrap()
         .buffer
@@ -96,7 +96,7 @@ async fn read_ids(device: &mut Device, output: &HbmBuffer, output_rows: usize) -
 
 async fn generate(
     device: &mut Device,
-    model: &dyn Served,
+    model: (&Decoder, &Weights),
     prompts: &[Vec<i32>],
     count: usize,
     chunk: usize,
@@ -107,7 +107,7 @@ async fn generate(
     assert!(count > 0 && length > 0 && prompts.iter().all(|p| p.len() == length));
     let start = Instant::now();
     let pages = (length + count).div_ceil(16);
-    let cache = Cache::new(device, &model.limits().cache, batch * pages).unwrap();
+    let cache = Cache::new(device, &model.0.limits().cache, batch * pages).unwrap();
     let mut generated = vec![Vec::with_capacity(count); batch];
     let mut times = vec![Vec::with_capacity(count); batch];
     // Disjoint blocks, including the first page of every request. No prefix reuse.
@@ -276,13 +276,11 @@ fn main() {
     });
     let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
     let start = Instant::now();
-    let model = Instance::new(
-        Checkpoint::new(PathBuf::from(path), None)
-            .unwrap()
-            .load::<ForCausalLM>(&mut device)
-            .unwrap(),
-        Tiling::Adaptive,
-    );
+    let checkpoint = Checkpoint::new(PathBuf::from(path), None).unwrap();
+    let decoder = Decoder::new(&checkpoint, Options::new().chips(4).unwrap()).unwrap();
+    let weights = decoder.load(&mut device, &checkpoint).unwrap();
+    drop(checkpoint);
+    let model = (&decoder, &weights);
     println!("Checkpoint loaded in {:.2}s", start.elapsed().as_secs_f64());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -312,7 +310,7 @@ fn main() {
         let repetitions = if trace_guard.is_some() { 1 } else { 4 };
         for j in 0..repetitions {
             let mut run =
-                runtime.block_on(generate(&mut device, &model, &prompts, count, chunk, pair));
+                runtime.block_on(generate(&mut device, model, &prompts, count, chunk, pair));
             run["warmup"] = json!(j == 0 && trace_guard.is_none());
             println!(
                 "{}x{}+{count} run {j}: {} tok/s, first token {}",

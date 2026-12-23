@@ -81,6 +81,33 @@ def test_admits_request_without_selection(
     validate_request(manager, request_input, [1, 2])
 
 
+@pytest.mark.parametrize(
+    ("option", "value", "reason"),
+    [
+        ("dimensions", 128, "a score head does not support embedding dimensions"),
+        ("return_pooled_hidden_states", True, "a score head does not return pooled hidden states"),
+    ],
+    ids=["dimensions", "pooled-hidden"],
+)
+def test_refuses_score_head_embedding_options_before_scheduling(
+    manager: TokenizerManager, option: str, value: object, reason: str
+) -> None:
+    """Score-head options are rejected by request validation before a worker pools outputs."""
+    manager.model_config.hf_config.architectures = ["Qwen3ForSequenceClassification"]
+    request = EmbeddingReqInput(input_ids=[1, 2])
+    setattr(request, option, value)
+
+    with pytest.raises(ValueError, match=reason):
+        validate_request(manager, request, [1, 2])
+
+
+def test_admits_embedding_options_for_hidden_model(manager: TokenizerManager) -> None:
+    """The score-head restrictions do not affect models whose embedding rows are hidden states."""
+    request = EmbeddingReqInput(input_ids=[1, 2], dimensions=8, return_pooled_hidden_states=True)
+
+    validate_request(manager, request, [1, 2])
+
+
 @pytest.mark.parametrize("ids", [[1, 32], [-1, 2]], ids=["past", "negative"])
 def test_refuses_token_ids_outside_the_vocabulary(
     manager: TokenizerManager, ids: list[int]

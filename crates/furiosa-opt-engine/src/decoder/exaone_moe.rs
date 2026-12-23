@@ -2,7 +2,7 @@
 //! physical cache addresses for the full history and another for the sliding window.
 //! Both attend through the current token, even in the middle of a prompt chunk.
 
-use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
+use super::{Batch, CacheSpec, Group, Kind, Limits, Model, Output, Pool, Rows};
 use crate::{Tiling, forward_four};
 use furiosa_opt_models::Module;
 use furiosa_opt_models::models::decoder::attention::exaone_moe::{
@@ -23,7 +23,7 @@ use plan::{Layer, Plan, reads};
 
 /// The engine dispatches the prompt and decode widths compiled for the four-chip tree.
 /// A prompt normally keeps only its final row. Earlier chunks may return no rows.
-impl<E, H> Decoder for ForCausalLM<E, H>
+impl<E, H> Model for ForCausalLM<E, H>
 where
     Self: DeviceSend + Send + Sync,
     for<'a, 'b> Self: Module<&'a Input<Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>
@@ -48,7 +48,7 @@ where
     type Layers = Cache;
     type Adapter = Infallible;
 
-    fn limits(&self, _: Tiling) -> Limits {
+    fn limits(_: Tiling) -> Limits {
         Limits {
             window: Windows::SIZE * Span::SIZE,
             rows: 1024,

@@ -135,13 +135,13 @@ impl TryFrom<decoder::Config<Spectrum>> for Size {
                 "expected NVFP4 quantization_config",
             )
         })?;
-        if quantization.scheme != Scheme::Nvfp4
+        if quantization.scheme != Scheme::Nvfp4Bf16
             || !quantization.kv_cache
             || quantization.excluded != Exclusions(vec![Exclusion::Module("lm_head".into())])
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "expected NVFP4 projections, an unquantized lm_head, and checkpoint FP8 cache calibration (served with BF16 KV)",
+                "expected W4A16_NVFP4 projections, an unquantized lm_head, and checkpoint FP8 cache calibration (served with BF16 KV)",
             ));
         }
         let geometry = &config.geometry;
@@ -215,7 +215,8 @@ mod tests {
     use serde_json::{Value, json};
 
     fn config() -> Value {
-        serde_json::from_str(r#"{
+        serde_json::from_str(
+            r#"{
             "architectures": ["LlamaForCausalLM"], "model_type": "llama",
             "hidden_size": 4096, "intermediate_size": 14336, "num_hidden_layers": 32,
             "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
@@ -227,15 +228,17 @@ mod tests {
                 "high_freq_factor": 4.0, "original_max_position_embeddings": 8192
             },
             "quantization_config": {
-                "quant_method": "modelopt", "quant_algo": "NVFP4", "ignore": ["lm_head"],
+                "quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "ignore": ["lm_head"],
                 "config_groups": {"group_0": {
                     "targets": ["Linear"],
                     "weights": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16},
-                    "input_activations": {"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16}
+                    "input_activations": null
                 }},
                 "kv_cache_scheme": {"dynamic": false, "num_bits": 8, "type": "float"}
             }
-        }"#).unwrap()
+        }"#,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -274,7 +277,7 @@ mod tests {
 
     #[test]
     fn requires_nvfp4_projections_and_checkpoint_cache_calibration() {
-        let projections = "expected NVFP4 projections, an unquantized lm_head, and checkpoint FP8 cache calibration (served with BF16 KV)";
+        let projections = "expected W4A16_NVFP4 projections, an unquantized lm_head, and checkpoint FP8 cache calibration (served with BF16 KV)";
         for (path, value, reason) in [
             (
                 "/quantization_config",

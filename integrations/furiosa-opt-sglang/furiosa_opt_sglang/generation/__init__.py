@@ -19,7 +19,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.utils import GenerationBatchResult
 
 import furiosa_opt_engine as engine
-from furiosa_opt_sglang.batch import Batch
+from furiosa_opt_engine.batch import Batch
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation import sequence
 from furiosa_opt_sglang.generation.model import Model
@@ -168,12 +168,12 @@ def device_argmax(
     """The causal model whose device argmax selects the tokens SGLang's sampler would, if any: a
     greedy step without logprobs, penalties, grammar, logit bias or sampling masks."""
     match model:
+        case Model(core=Decoder(weights=None)):
+            raise RuntimeError(RELEASED)
         case Model(
             core=Decoder(model=engine.Decoder(output=engine.decoder.Output.TOKENS) as causal)
         ):
             pass
-        case Model(core=Decoder(model=None)):
-            raise RuntimeError(RELEASED)
         case Model():
             return None
         case _:

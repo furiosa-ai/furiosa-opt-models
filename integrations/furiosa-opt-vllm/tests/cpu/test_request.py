@@ -1,6 +1,8 @@
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -175,6 +177,112 @@ def test_keeps_resent(runner: Runner, later: bool) -> None:
     known = batch.token_ids_cpu[index, : batch.num_tokens_no_spec[index]]
     assert list(map(int, known)) == [1, 2, 7]
     assert batch.req_output_token_ids[index] == [7]
+
+
+@pytest.mark.parametrize(
+    ("resumed", "expected_blocks", "expected_retired"),
+    [
+        (False, ([1, 2],), []),
+        (True, ([7, 8],), ["request"]),
+    ],
+    ids=["decode-appends", "resume-replaces"],
+)
+def test_retires_draft_prefix_when_vllm_replaces_blocks(
+    resumed: bool,
+    expected_blocks: tuple[list[int]],
+    expected_retired: list[str],
+) -> None:
+    """Decode appends preserve draft cache; resume block-table replacement retires it."""
+
+    class InputBatch:
+        def __init__(self) -> None:
+            self.req_id_to_index: dict[str, int] = {"request": 0}
+            self.num_tokens_no_spec: list[int] = [0]
+            self.num_computed_tokens_cpu: list[int] = [0]
+
+        def remove_request(self, req_id: str) -> None:
+            del self.req_id_to_index[req_id]
+
+        def add_request(self, _request: object) -> None:
+            self.req_id_to_index["request"] = 0
+
+        def condense(self) -> None:
+            pass
+
+        def update_req_spec_token_ids(self, _request: object, _drafts: object) -> None:
+            pass
+
+        def refresh_metadata(self) -> None:
+            pass
+
+    class Selection:
+        retired: list[str]
+
+        def __init__(self) -> None:
+            self.retired = []
+
+        def retire(self, req_id: str) -> None:
+            self.retired.append(req_id)
+
+    class RequestState:
+        block_ids: tuple[list[int], ...]
+        num_computed_tokens: int
+        output_token_ids: list[int]
+        num_tokens: int
+
+        def __init__(self) -> None:
+            self.block_ids = ([1],)
+            self.num_computed_tokens = 1
+            self.output_token_ids = []
+            self.num_tokens = 3
+
+    def acknowledge(*_args: object) -> None:
+        pass
+
+    request = RequestState()
+    runner = cast(
+        Runner,
+        cast(
+            object,
+            SimpleNamespace(
+                selection=Selection(),
+                prompt_scores={},
+                issued=(),
+                model=None,
+                draws={},
+                requests={"request": request},
+                selecting={},
+                input_batch=InputBatch(),
+                acknowledge=acknowledge,
+            ),
+        ),
+    )
+    cached = SimpleNamespace(
+        req_ids=["request"],
+        resumed_req_ids={"request"} if resumed else set(),
+        num_output_tokens=[0],
+        num_computed_tokens=[2],
+        new_block_ids=[([7, 8],) if resumed else ([2],)],
+    )
+    scheduler = cast(
+        SchedulerOutput,
+        cast(
+            object,
+            SimpleNamespace(
+                kv_cache_block_copies=[],
+                scheduled_cached_reqs=cached,
+                scheduled_new_reqs=[],
+                finished_req_ids=set(),
+                num_scheduled_tokens={"request": 1},
+                scheduled_spec_decode_tokens={},
+            ),
+        ),
+    )
+
+    update(runner, scheduler)
+
+    assert request.block_ids == expected_blocks
+    assert cast(Selection, cast(object, runner.selection)).retired == expected_retired
 
 
 def test_continues_stream(runner: Runner) -> None:

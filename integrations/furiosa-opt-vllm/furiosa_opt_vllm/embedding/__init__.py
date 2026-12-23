@@ -80,6 +80,12 @@ def configure(runner: Runner) -> None:
                 "classify",
                 "token_classify",
             ):
+                if settings.classifier_from_token:
+                    # The engine converts these tokens' vocabulary rows to a score head, but this
+                    # adapter does not route vLLM's vocabulary-classifier contract to it.
+                    raise NotImplementedError(
+                        "the Furiosa vLLM adapter does not expose classifier_from_token scores"
+                    )
                 if config.head_dtype != torch.float32:
                     raise ValueError(f"a score head computes in float32, not {config.head_dtype}")
                 # The rows vLLM pools are the score head's, one column per label.

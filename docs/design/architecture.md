@@ -6,11 +6,11 @@ For calls, see [Using the engine](../engine/python.md) and [Model composition](.
 | Layer | Owns | Guarantees | Depends on |
 | --- | --- | --- | --- |
 | 1. Checkpoint | A directory's tensors and config | Malformed input refused | SDK |
-| 2. Registry | Config to loaded model | Refusals before a weight is read | 1, 3 |
+| 2. Registry | Config to stateless executable | Refusals before a weight is read | 1, 3 |
 | 3. Models | Module trees and their weights | Compile-time shapes | 1, SDK |
 | 4. Host composition | One launch per `Function`, decoder calls | Requests checked before a launch | 3, 5 |
 | 5. Runtime memory | Device allocations and views | Freed with last view | Runtime |
-| 6. Python surface | Checkpoints, load options, loaded models | Typed, device-resident | 2, 4, 5 |
+| 6. Python surface | Checkpoints, stateless executables, device weights | Typed, device-resident | 2, 4, 5 |
 
 No layer reaches back up.
 
@@ -19,11 +19,11 @@ No layer reaches back up.
 | Owner | Owns | Leaves to others |
 | --- | --- | --- |
 | Models | Module trees, their weights and how they load, the registry | Launches, requests, serving |
-| Engine | Load options, launches, decoder calls and their cache storage, the Python binding | Scheduling, block assignment, sampling |
+| Engine | Stateless executables, weight loading, launches, decoder calls and their cache storage, the Python binding | Scheduling, block assignment, sampling |
 | Integrations | Framework conversions | Mathematics |
 | Framework | Scheduling, cache blocks, sampling | Models, engine |
 
-A loaded model is callable without a serving stack, and one engine serves frameworks that disagree on policy.
+A model executable is callable without a serving stack, and one engine serves frameworks that disagree on policy.
 
 ## 1. Checkpoint
 
@@ -34,11 +34,11 @@ Mapping reads no weight; a load converts and uploads one tensor at a time ([`che
 
 ## 2. Registry
 
-Turns a checkpoint's config into the model it loads as, and loads it.
+Turns a checkpoint's config into the stateless executable that serves it.
 
 - **The registry:** every upstream architecture once, with the concrete types its checkpoints load as, or a refusal ([The model registry](../develop/compose.md#the-model-registry)).
-- **`LoadOptions::parse`:** reads the config and the tensor names only, with no weight or device. It takes the architecture the options name, else the config's, and the one registered type that serves the config, then checks the load's choices: chips, KV cache form and layers.
-- **`LoadOptions::load`:** loads that type strictly into HBM.
+- **`Decoder::new` / `Encoder::new`:** reads the config and the tensor names only, with no weight or device. It takes the architecture the options name, else the config's, and the one registered type that serves the config, then checks the caller's choices: chips, KV cache form and layers.
+- **`Decoder::load` / `Encoder::load`:** loads that type's weights strictly into HBM and returns caller-owned `Weights`.
 - **Refuses early:** an unknown architecture as invalid, and a refused architecture or a choice that no registered type serves as unsupported, before any weight is read.
 
 ## 3. Models crate
@@ -67,15 +67,15 @@ Views retain their allocations, so a row slice remains valid after its source ob
 
 ## 6. Python surface
 
-A framework opens a `Checkpoint`, states its choices in `LoadOptions` and loads once onto a `Device` it opened.
-The load returns a `Decoder` as an object of the model type's class, such as `qwen3.ForCausalLM`, whose `forward` takes the requests and the cache.
-Checking the choices reads no weight and opens no device.
+A framework opens a `Checkpoint`, constructs a stateless `Decoder` (or `Encoder`) directly with its choices and calls `load(checkpoint, device)` on a `Device` it opened.
+The load returns caller-owned `Weights` in HBM; `forward` takes those weights, the cache allocated on that device and the requests.
+Constructing the executable reads no weight and opens no device.
 
 | Rung | Refused | When |
 | --- | --- | --- |
 | Type | Mismatched composition | Engine compile |
-| Construction | Weights for another model | `LoadOptions.load` |
-| Runtime | A request that breaks the call's rules, a tensor on another device | Each call |
+| Construction | Checkpoint weights that do not match the model | `Decoder.load` / `Encoder.load` |
+| Runtime | A request that breaks the call's rules, weights for another model, or a tensor on another device | Each call |
 
 ## Enabling a model family
 
@@ -86,7 +86,7 @@ Compositions exist for the whole catalog, and a family runs once every layer bel
 | `ops/` | One kernel per operation | A leaf operation has no kernel |
 | `modules/`, `models/` | Compositions, sized instances | No sized instance |
 | Registry | The concrete types of each architecture | The architecture is `refused` |
-| Engine | A decoder and a Python class for each model type | Either is missing |
+| Engine | A decoder or encoder root for each model type | The root is missing |
 
 An operation without a kernel is a typed contract whose `forward` is `todo!()`.
 A model that uses it still compiles and loads, and its first launch fails with that operation's device panic.

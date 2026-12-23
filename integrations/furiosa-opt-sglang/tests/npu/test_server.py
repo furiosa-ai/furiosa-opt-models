@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Session
+from integrations.reference import ScoreReference
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -30,6 +31,21 @@ if TYPE_CHECKING:
 
 
 DEFAULT = INVENTORY.row("Qwen/Qwen3-0.6B")
+SERVER_START_TIMEOUT_SECONDS = 180
+# Encoder-only startup also loads its media checkpoint, so allow a longer warm start.
+ENCODER_START_TIMEOUT_SECONDS = 600
+SERVER_LOG_TAIL_BYTES = 16 * 1024
+ENCODERS = [
+    pytest.param(
+        {
+            "id": "unsloth/gemma-4-12b-it-NVFP4",
+            "revision": INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+            "task": "encoder",
+            "flags": ["--encoder-only"],
+        },
+        id="gemma4",
+    )
+]
 TEXT_ALL = INVENTORY.task("text")
 EMBEDDING_ALL = INVENTORY.task("embedding")
 EMBEDDING_WITNESS = INVENTORY.row("Qwen/Qwen3-Embedding-0.6B")
@@ -68,6 +84,9 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     rows = {
         "test_greedy_matches": TEXT_ALL,
         "test_embeddings_match_transformers": EMBEDDING_ALL,
+        "test_classifies": CLASSIFICATION,
+        "test_refuses_embedding_options_for_score_head": CLASSIFICATION,
+        "test_reranks_with_score_head": CLASSIFICATION,
     }.get(metafunc.function.__name__)
     if rows is not None:
         selected = Session.of(metafunc.config).select(rows)
@@ -188,7 +207,9 @@ class Chips:
         self, tmp_path_factory: pytest.TempPathFactory, row: dict[str, Any]
     ) -> Generator[Callable[..., HTTPResponse], None, None]:
         """Serve an inventory row on dynamically leased chips for this scope."""
-        process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
+        cwd = tmp_path_factory.mktemp("sglang")
+        log = cwd / "server.log"
+        process, url, stack = self.start(row, cwd, log)
 
         def send(
             path: str, body: dict[str, object] | None = None, timeout: float = 60
@@ -204,11 +225,30 @@ class Chips:
 
         self._live = Live(process, send, stack)
         try:
-            deadline = time.monotonic() + 180
+            timeout = (
+                ENCODER_START_TIMEOUT_SECONDS
+                if row.get("task") == "encoder"
+                else SERVER_START_TIMEOUT_SECONDS
+            )
+            deadline = time.monotonic() + timeout
             while True:
-                if (code := process.poll()) is not None or time.monotonic() >= deadline:
-                    reason = f"exited with status {code}" if code is not None else "did not start"
-                    pytest.fail(f"SGLang {reason}")
+                exit_code = process.poll()
+                timed_out = time.monotonic() >= deadline
+                if exit_code is not None or timed_out:
+                    with log.open("rb") as server_log:
+                        server_log.seek(0, os.SEEK_END)
+                        log_size = server_log.tell()
+                        server_log.seek(max(0, log_size - SERVER_LOG_TAIL_BYTES))
+                        log_tail = server_log.read().decode("utf-8", errors="replace")
+                    reason = (
+                        f"SGLang exited with code {exit_code}"
+                        if exit_code is not None
+                        else f"SGLang did not become healthy within {timeout}s"
+                    )
+                    omitted = (
+                        "[earlier server log omitted]\n" if log_size > SERVER_LOG_TAIL_BYTES else ""
+                    )
+                    pytest.fail(f"{reason}; server log {log}:\n{omitted}{log_tail}")
                 try:
                     with urlopen(url + "/health", timeout=1) as response:
                         if response.status == 200:
@@ -250,6 +290,7 @@ class Chips:
             device = stack.enter_context(Device.open(chips_for_flags(flags)))
             embedding = row["task"] == "embedding"
             pooling = embedding or row["task"] == "classification"
+            encoder = row["task"] == "encoder"
             port = get_free_port()
             with ExitStack() as io:
                 output = io.enter_context(log.open("w")) if log is not None else None
@@ -267,7 +308,11 @@ class Chips:
                         # checkpoint serves its text model through the config.
                         "--json-model-override-args",
                         json.dumps(
-                            {"is_matryoshka": True} if embedding else {"language_model_only": True}
+                            {}
+                            if encoder
+                            else {"is_matryoshka": True}
+                            if embedding
+                            else {"language_model_only": True}
                         ),
                         *shared(row.get("serve", [])),
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
@@ -321,6 +366,16 @@ def chips() -> Generator[Chips, None, None]:
     held = Chips()
     yield held
     held.stop()
+
+
+@pytest.mark.feature("Disaggregated encoder and encoder caches")
+@pytest.mark.parametrize("row", ENCODERS)
+def test_encoder_only_server_passes_media_health_check(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips, row: dict[str, object]
+) -> None:
+    """SGLang loads each registered engine media producer through its encoder-only service."""
+    with chips.serve(tmp_path_factory, row):
+        pass
 
 
 @final
@@ -402,6 +457,7 @@ def test_replicas_answer_alike(server: Callable[..., HTTPResponse]) -> None:
 
 NGRAM = ("--speculative-algorithm", "NGRAM", "--speculative-ngram-max-bfs-breadth", "1")
 STANDALONE = ("--speculative-algorithm", "STANDALONE", "--speculative-draft-model-path")
+PARALLEL: Final = "amd/PARD-Qwen3-0.6B"
 
 
 SPEC_REPEATED: Final = "Repeat: red blue red blue red blue"
@@ -412,8 +468,11 @@ SPEC_LONG: Final = "Explain briefly. " * 24 + "The capital of France is"
 def speculative_baseline(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
-    """Ordinary greedy answers for the speculative parity requests, computed once per module."""
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
+    """Ordinary greedy answers for the speculative parity requests, computed once per module from
+    the batch-invariant load speculation verifies on."""
+    with chips.serve(
+        tmp_path_factory, DEFAULT | {"flags": ["--enable-deterministic-inference"]}
+    ) as send:
         with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
             length = len(json.load(response)["tokens"])
         # The context holds 128 tokens; the last request's final chains run out of room.
@@ -456,12 +515,33 @@ def test_speculative_parity(
     assert max(item["meta_info"]["spec_accept_length"] for answer in answers for item in answer) > 1
 
 
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_parallel_draft_parity(
+    tmp_path_factory: pytest.TempPathFactory,
+    chips: Chips,
+    speculative_baseline: tuple[list[tuple[list[str], int]], list[list[list[int]]]],
+) -> None:
+    """A parallel draft named by its remote ID and pinned revision is accepted and returns the
+    greedy tokens of ordinary generation."""
+    requests, expected = speculative_baseline
+    revision = ("--speculative-draft-model-revision", INVENTORY.revisions[PARALLEL])
+    flags = [*STANDALONE, PARALLEL, *revision]
+    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
+        answers = []
+        for texts, tokens in requests:
+            body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}
+            with send("/generate", body) as response:
+                answers.append(json.load(response))
+    assert [[item["output_ids"] for item in answer] for answer in answers] == expected
+    assert max(item["meta_info"]["spec_accept_length"] for answer in answers for item in answer) > 1
+
+
 @pytest.mark.parametrize(
     ("row", "draft", "requirement"),
     [
         pytest.param(
             DEFAULT,
-            "mistralai/Mistral-7B-v0.1",
+            "mistralai/Mistral-7B-v0.3",
             "speculative_draft_model_path requires the target's token-to-id mapping",
             id="draft-tokenizer",
         ),
@@ -559,17 +639,6 @@ def test_refuses_scored_requests(
             marks=pytest.mark.feature("FP8 KV cache", when="unsupported"),
             id="fp8-cache",
         ),
-        *(
-            pytest.param(
-                row,
-                "ForSequenceClassification is no served decoder",
-                marks=pytest.mark.feature(
-                    "Classification and rewards from a score head", when="unsupported"
-                ),
-                id="score-head",
-            )
-            for row in CLASSIFICATION
-        ),
         pytest.param(
             DEFAULT | {"flags": ["--tp-size", "2"]},
             "chips: unsupported, every implementation runs on one chip",
@@ -653,7 +722,7 @@ def test_greedy_matches(server: Server, pytestconfig: pytest.Config) -> None:
     from transformers import AutoConfig, AutoTokenizer
 
     checkpoint = server.row["id"]
-    revision = server.row.get("revision")
+    revision = INVENTORY.revisions.get(checkpoint)
     assert isinstance(checkpoint, str)
     assert revision is None or isinstance(revision, str)
     config = AutoConfig.from_pretrained(checkpoint, revision=revision)
@@ -995,13 +1064,10 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
     assert p_values[True] < 1e-3 <= p_values[False]
 
 
-@pytest.mark.parametrize("server", CLASSIFICATION, indirect=True, ids=lambda row: row["id"])
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
-    """Each prompt's label scores equal the checkpoint's score head on its last hidden row, up to
-    each BF16 hidden value's weighted relative precision."""
+    """Compare label scores to the BF16 backbone and FP32 checkpoint projection."""
     import torch
-    from transformers import AutoModelForSequenceClassification
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
@@ -1009,25 +1075,89 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    model = (
-        AutoModelForSequenceClassification.from_pretrained(
-            checkpoint, revision=INVENTORY.revisions.get(checkpoint)
-        )
-        .float()
-        .eval()
-    )
-    weight = model.score.weight
+    reference = ScoreReference.load(checkpoint, INVENTORY.revisions.get(checkpoint))
     with torch.inference_mode():
-        rows = torch.stack(
-            [
-                model.base_model(input_ids=torch.tensor([prompt])).last_hidden_state[0, -1]
-                for prompt in prompts
-            ]
-        )
-        expected = rows @ weight.T
-        bound = rows.abs() @ weight.abs().T * 2**-8
-    assert actual.shape == expected.shape
-    assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
+        rows = torch.stack([tokens[-1] for tokens in reference.rows(prompts)])
+    assert actual.shape == (len(prompts), reference.weight.shape[0])
+    reference.check(actual, rows)
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "reason"),
+    [
+        (
+            "/v1/embeddings",
+            {"model": "checkpoint", "input": PROMPTS, "dimensions": 128},
+            "a score head does not support embedding dimensions",
+        ),
+        (
+            "/encode",
+            {"text": PROMPTS, "return_pooled_hidden_states": True},
+            "a score head does not return pooled hidden states",
+        ),
+    ],
+    ids=["dimensions", "pooled-hidden"],
+)
+@pytest.mark.feature("Classification and rewards from a score head")
+def test_refuses_embedding_options_for_score_head(
+    server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
+) -> None:
+    """Score heads refuse embedding-only request options with HTTP 400 and their specific reason,
+    and the server goes on scoring."""
+    from urllib.error import HTTPError
+
+    if path == "/v1/embeddings":
+        with server("/model_info") as response:
+            body = body | {"model": json.load(response)["model_path"]}
+    with pytest.raises(HTTPError) as error:
+        server(path, body)
+    assert error.value.code == 400
+    refusal = json.load(error.value)
+    # SGLang's OpenAI routes answer with a flat error object; its native routes nest it.
+    message = refusal["message"] if path.startswith("/v1/") else refusal["error"]["message"]
+    assert reason in message
+    with server("/encode", {"text": PROMPTS}) as response:
+        assert response.status == 200
+        assert len(json.load(response)) == len(PROMPTS)
+
+
+@pytest.mark.feature("Reranking")
+def test_reranks_with_score_head(server: Callable[..., HTTPResponse]) -> None:
+    """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""
+    import torch
+    from transformers import AutoTokenizer
+
+    request = {
+        "query": "What is the capital of France?",
+        "documents": ["Tokyo is the capital of Japan.", "Paris is the capital of France."],
+    }
+    with server("/model_info") as response:
+        checkpoint = json.load(response)["model_path"]
+    revision = INVENTORY.revisions.get(checkpoint)
+    with server("/v1/rerank", request) as response:
+        actual = json.load(response)
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
+    reference = ScoreReference.load(checkpoint, revision)
+    encoded = tokenizer(
+        [request["query"]] * len(request["documents"]),
+        request["documents"],
+        padding=True,
+        return_tensors="pt",
+    )
+    sequences = [
+        ids[mask.bool()].tolist()
+        for ids, mask in zip(encoded["input_ids"], encoded["attention_mask"], strict=True)
+    ]
+    with torch.inference_mode():
+        rows = torch.stack([tokens[-1] for tokens in reference.rows(sequences)])
+        expected = reference.scores(rows)[:, 0]
+    scores = torch.empty_like(expected)
+    indices = [result["index"] for result in actual]
+    assert sorted(indices) == list(range(len(request["documents"])))
+    for result in actual:
+        scores[result["index"]] = result["score"]
+    reference.check(scores[:, None], rows)
+    assert actual[0]["index"] == int(expected.argmax())
 
 
 @pytest.mark.parametrize("server", [PROCESSING], indirect=True, ids=lambda row: row["id"])

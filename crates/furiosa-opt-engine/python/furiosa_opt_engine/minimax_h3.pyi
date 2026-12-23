@@ -26,6 +26,7 @@ __all__ = [
     "Transformer",
     "VideoDecoder",
     "VideoDecoding",
+    "normalize_metadata",
 ]
 
 @typing.final
@@ -98,6 +99,7 @@ class Pipeline(Component):
 
     chips: builtins.int
     max_text_tokens: builtins.int
+    revision: builtins.str
     names: tuple[builtins.str, builtins.str, builtins.str, builtins.str]
     @property
     def max_num_seqs(self) -> builtins.int: ...
@@ -109,6 +111,26 @@ class Pipeline(Component):
     def video_vae(self) -> VideoDecoder: ...
     @property
     def audio_vae(self) -> AudioDecoder: ...
+    @staticmethod
+    def check(checkpoint: engine.Checkpoint) -> None:
+        r"""
+        Check registry selection and component documents without reading weights or opening a
+        device.
+
+        Raises:
+            ValueError: The checkpoint names no H3 pipeline or a component document is malformed.
+            NotImplementedError: The selected implementation is not this pipeline.
+        """
+    @staticmethod
+    def load(checkpoint: engine.Checkpoint, device: engine.Device) -> Pipeline:
+        r"""
+        Prepare checked host weights and place the pipeline on `device`.
+
+        Raises:
+            ValueError: As `check` does, or a tensor is missing, unexpected or malformed.
+            NotImplementedError: As `check` does, or `device` is not four full eight-PE chips.
+            RuntimeError: The device fails.
+        """
 
 @typing.final
 class PreparedAudio:
@@ -197,3 +219,5 @@ class VideoDecoding:
         Wait for the currently submitted group; this does not produce or advance final frames.
         """
     def to_host(self) -> numpy.typing.NDArray[numpy.float32]: ...
+
+def normalize_metadata(data: dict) -> dict: ...

@@ -9,8 +9,8 @@ import numpy as np
 import torch
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.batch import Call, Row
 from furiosa_opt_vllm import embedding, generation
-from furiosa_opt_vllm.batch import Call, Row
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.generation import Sampled, Scored, paged
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner
@@ -54,13 +54,7 @@ def forward(
     model: Decoder,
     scheduler: SchedulerOutput,
 ) -> ModelRunnerOutput | None:
-    match model:
-        case Decoder(model=engine.Decoder(output=engine.decoder.Output.TOKENS) as language):
-            pass
-        case Decoder():
-            language = None
-        case _:
-            assert_never(model)
+    language = model.model if model.model.output == engine.decoder.Output.TOKENS else None
     scheduled = dict(scheduler.num_scheduled_tokens)
     greedy = generation.device_argmax(runner, language, scheduled)
     adapters = runner.adapters
@@ -69,7 +63,7 @@ def forward(
         if adapters is not None
         else {}
     )
-    if model.model is None:
+    if model.weights is None:
         raise RuntimeError(RELEASED)
     prompt_slots = model.model.prompt_slots
     pending = dict(scheduled)
@@ -149,24 +143,22 @@ def forward(
         selected = {row: index for index, row in enumerate(call.kept)}
         read: Scored | Sampled | None = None
         hidden: engine.HbmTensor | None = None
-        match model:
-            case Decoder():
-                if model.model is None:
-                    raise RuntimeError(RELEASED)
-                feed = paged.Feed(paged.upload(model, token_ids(input), fed), fed, every, slots)
-                match model.model.output:
-                    case engine.decoder.Output.HIDDEN:
-                        hidden = paged.forward(runner, model.model.forward, call, feed)
-                    case engine.decoder.Output.TOKENS:
-                        if scoring or (final and greedy is None):
-                            raise NotImplementedError(
-                                "sampling and scoring read scores the engine's calls do not return"
-                            )
-                        read = Sampled(paged.forward(runner, model.model.forward, call, feed))
-                    case engine.decoder.Output.SCORES:
-                        raise NotImplementedError("a sequence classifier's calls are not served")
-            case _:
-                assert_never(model)
+        feed = paged.Feed(paged.upload(model, token_ids(input), fed), fed, every, slots)
+        match model.model.output:
+            case engine.decoder.Output.HIDDEN:
+                hidden = paged.forward(runner, model, call, feed)
+            case engine.decoder.Output.TOKENS:
+                if scoring or (final and greedy is None):
+                    raise NotImplementedError(
+                        "sampling and scoring read scores the engine's calls do not return"
+                    )
+                read = Sampled(paged.forward(runner, model, call, feed))
+            case engine.decoder.Output.SCORES:
+                scores = paged.forward(runner, model, call, feed)
+                num_labels = model.num_labels
+                if num_labels is None:
+                    raise RuntimeError("a score output has no label count")
+                read = Scored(torch.as_tensor(scores.to_host().numpy())[:, :num_labels])
         pooling = runner.vllm_config.model_config.pooler_config
         # --8<-- [start:argmax]
         if hidden is None:
