@@ -13,19 +13,19 @@ jobs:
       rust: >-
         ${{ steps.tree.outputs.same == 'true' && 'none' ||
         ((github.event_name != 'pull_request' || steps.roots.outputs.any != 'true' ||
-        steps.roots.outputs.models == 'true' || steps.other.outputs.other == 'true') && 'all' ||
-        (steps.roots.outputs.engine == 'true' && 'engine' ||
+        steps.roots.outputs.kernels == 'true' || steps.other.outputs.other == 'true') && 'all' ||
+        (steps.roots.outputs.models == 'true' && 'models' ||
         (steps.roots.outputs.python == 'true' && 'python' || 'none'))) }}
       vllm: >-
         ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
-        steps.roots.outputs.any != 'true' || steps.roots.outputs.models == 'true' ||
-        steps.roots.outputs.engine == 'true' || steps.roots.outputs.python == 'true' ||
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.kernels == 'true' ||
+        steps.roots.outputs.models == 'true' || steps.roots.outputs.python == 'true' ||
         steps.roots.outputs.shared == 'true' || steps.other.outputs.other == 'true' ||
         steps.roots.outputs.vllm == 'true') }}
       sglang: >-
         ${{ steps.tree.outputs.same != 'true' && (github.event_name != 'pull_request' ||
-        steps.roots.outputs.any != 'true' || steps.roots.outputs.models == 'true' ||
-        steps.roots.outputs.engine == 'true' || steps.roots.outputs.python == 'true' ||
+        steps.roots.outputs.any != 'true' || steps.roots.outputs.kernels == 'true' ||
+        steps.roots.outputs.models == 'true' || steps.roots.outputs.python == 'true' ||
         steps.roots.outputs.shared == 'true' || steps.other.outputs.other == 'true' ||
         steps.roots.outputs.sglang == 'true') }}
     steps:
@@ -64,12 +64,12 @@ jobs:
               - 'docs/serving/index.md'
             python:
               - 'crates/furiosa-opt-python/**'
-            engine:
-              - 'crates/furiosa-opt-engine/Cargo.toml'
-              - 'crates/furiosa-opt-engine/src/**'
-              - 'crates/furiosa-opt-engine/tests/**'
             models:
-              - 'crates/furiosa-opt-models/**'
+              - 'crates/furiosa-opt-models/Cargo.toml'
+              - 'crates/furiosa-opt-models/src/**'
+              - 'crates/furiosa-opt-models/tests/**'
+            kernels:
+              - 'crates/furiosa-opt-kernels/**'
               - 'Cargo.*'
               - 'rust-toolchain.toml'
               - 'clippy.toml'
@@ -95,10 +95,10 @@ jobs:
               - '!docs/**'
               - '!pyproject.toml'
               - '!uv.lock'
-              - '!crates/furiosa-opt-engine/Cargo.toml'
-              - '!crates/furiosa-opt-engine/README.md'
-              - '!crates/furiosa-opt-engine/src/**'
-              - '!crates/furiosa-opt-engine/tests/**'
+              - '!crates/furiosa-opt-models/Cargo.toml'
+              - '!crates/furiosa-opt-models/README.md'
+              - '!crates/furiosa-opt-models/src/**'
+              - '!crates/furiosa-opt-models/tests/**'
               - '!crates/furiosa-opt-python/**'
               - '!integrations/*.py'
               - '!integrations/furiosa-opt-vllm/**'

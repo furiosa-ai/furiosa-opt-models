@@ -21,7 +21,7 @@
 //! Every object on one device holds the same `Shared` context: the opened device and the runtime
 //! that drives it, behind one lock.
 
-use furiosa_opt_models::load::LoadError;
+use furiosa_opt_kernels::load::LoadError;
 use furiosa_opt_std::prelude::Device;
 use furiosa_opt_std::runtime::{DeviceError, ToPlacements};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
@@ -117,7 +117,7 @@ struct Context {
     runtime: Runtime,
 }
 
-impl furiosa_opt_engine::residency::DeviceContext for Context {
+impl furiosa_opt_models::residency::DeviceContext for Context {
     fn device(&mut self) -> &mut Device {
         &mut self.device
     }
@@ -227,7 +227,7 @@ mod tests {
 
     /// The context of a one-chip device, for objects that need a device but run no entry.
     pub(super) fn context() -> Shared {
-        Context::with_device(furiosa_opt_models::tests::open(Topology {
+        Context::with_device(furiosa_opt_kernels::tests::open(Topology {
             chips: 1,
             pes: 8,
         }))

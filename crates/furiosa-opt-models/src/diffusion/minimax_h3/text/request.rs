@@ -1,0 +1,53 @@
+//! Text request storage and the admission budget for the same allocations.
+
+use super::text;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
+use furiosa_opt_std::prelude::*;
+use std::io;
+use text::launch::{HiddenChunk, Tokens};
+
+pub(super) use text::request::Prepared;
+
+pub(super) struct Request {
+    rows: usize,
+    tokens: Tokens,
+    _image: HbmBuffer,
+}
+
+impl Request {
+    pub(super) async fn upload(device: &mut Device, prepared: Prepared) -> io::Result<Self> {
+        let mut storage =
+            HbmBuffer::alloc(device, Prepared::IMAGE_BYTES).map_err(io::Error::other)?;
+        let copies = prepared.image().repeat(Chips::SIZE);
+        let metadata = storage.slice_mut(.., ..).map_err(io::Error::other)?;
+        device
+            .pdma
+            .to_hbm([(HostBufferSlice::from(&copies[..]), metadata)])
+            .await
+            .map_err(io::Error::other)?;
+        let (rows, tokens) = prepared.bind(&storage)?;
+        Ok(Self {
+            rows,
+            tokens,
+            _image: storage,
+        })
+    }
+
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(super) fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+}
+
+/// Reserve the request metadata and the two hidden-row banks as execution does.
+pub(super) fn workspace_bytes(device: &mut Device) -> io::Result<usize> {
+    super::super::memory::measure(device, |device| {
+        let request = HbmBuffer::alloc(device, Prepared::IMAGE_BYTES).map_err(io::Error::other)?;
+        let input = HiddenChunk::alloc(device).map_err(io::Error::other)?;
+        let output = HiddenChunk::alloc(device).map_err(io::Error::other)?;
+        Ok((request, input, output))
+    })
+}

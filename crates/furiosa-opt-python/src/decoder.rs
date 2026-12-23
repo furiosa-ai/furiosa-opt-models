@@ -12,8 +12,8 @@
 use super::model::Checkpoint;
 use super::tensor::{Device, HbmBuffer, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_engine::decoder;
-use furiosa_opt_models::tensor::memory::Dtype;
+use furiosa_opt_kernels::tensor::memory::Dtype;
+use furiosa_opt_models::decoder;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -56,7 +56,7 @@ fn prepare_batch(context: &Shared, cache: &Cache, batch: &Batch) -> Result<decod
 
 pub(super) fn forward(
     py: Python<'_>,
-    model: &RwLock<decoder::Decoder<furiosa_opt_engine::Hbm>>,
+    model: &RwLock<decoder::Decoder<furiosa_opt_models::Hbm>>,
     context: &Shared,
     cache: &Cache,
     batch: &Batch,
@@ -73,7 +73,7 @@ pub(super) fn forward(
 
 pub(super) fn forward_causal(
     py: Python<'_>,
-    model: &RwLock<decoder::CausalLM<furiosa_opt_engine::Hbm>>,
+    model: &RwLock<decoder::CausalLM<furiosa_opt_models::Hbm>>,
     context: &Shared,
     cache: &Cache,
     batch: &Batch,
@@ -90,7 +90,7 @@ pub(super) fn forward_causal(
 
 pub(super) fn forward_classifier(
     py: Python<'_>,
-    model: &RwLock<decoder::Classifier<furiosa_opt_engine::Hbm>>,
+    model: &RwLock<decoder::Classifier<furiosa_opt_models::Hbm>>,
     context: &Shared,
     cache: &Cache,
     batch: &Batch,
@@ -875,7 +875,7 @@ impl AdapterSpec {
 impl AdapterSpec {
     /// The rank an adapter's updates hold at most: a checkpoint of a lower rank is zero-padded.
     #[classattr]
-    const RANK: usize = furiosa_opt_models::modules::lora::RANK;
+    const RANK: usize = furiosa_opt_kernels::modules::lora::RANK;
 
     /// The distinct adapters one call runs with at most.
     #[classattr]

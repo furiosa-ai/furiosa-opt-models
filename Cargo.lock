@@ -499,26 +499,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "furiosa-opt-engine"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "furiosa-opt-models",
- "furiosa-opt-std",
- "futures-executor",
- "rustix",
- "safetensors",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-chrometrace",
- "tracing-core",
- "tracing-subscriber",
- "ureq",
-]
-
-[[package]]
 name = "furiosa-opt-ipc"
 version = "0.9.0+g87fde47c"
 source = "git+https://github.com/furiosa-ai/furiosa-opt-preview?rev=c556f47afbd5b986737cc0127e3005a3d10f5fa8#c556f47afbd5b986737cc0127e3005a3d10f5fa8"
@@ -527,6 +507,36 @@ dependencies = [
  "bytemuck",
  "furiosa-opt-abi",
  "thiserror",
+]
+
+[[package]]
+name = "furiosa-opt-kernels"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "furiosa-opt-kernels-macros",
+ "furiosa-opt-std",
+ "futures-executor",
+ "half",
+ "memmap2",
+ "ndarray",
+ "rayon",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "furiosa-opt-kernels-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -566,36 +576,26 @@ name = "furiosa-opt-models"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
- "furiosa-opt-models-macros",
+ "furiosa-opt-kernels",
  "furiosa-opt-std",
  "futures-executor",
- "half",
- "memmap2",
- "ndarray",
- "rayon",
+ "rustix",
  "safetensors",
- "serde",
  "serde_json",
- "serde_path_to_error",
  "tempfile",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "furiosa-opt-models-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "tracing-chrometrace",
+ "tracing-core",
+ "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]
 name = "furiosa-opt-python"
 version = "0.1.0"
 dependencies = [
- "furiosa-opt-engine",
+ "furiosa-opt-kernels",
  "furiosa-opt-models",
  "furiosa-opt-std",
  "half",

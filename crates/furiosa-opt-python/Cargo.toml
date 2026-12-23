@@ -10,7 +10,7 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-furiosa-opt-engine = { path = "../furiosa-opt-engine" }
+furiosa-opt-kernels = { path = "../furiosa-opt-kernels" }
 furiosa-opt-models = { path = "../furiosa-opt-models" }
 furiosa-opt-std = { workspace = true }
 half = "2"
@@ -24,4 +24,4 @@ tokio = { version = "1", features = ["rt"] }
 tracing = { version = "0.1", features = ["log"] }
 
 [dev-dependencies]
-furiosa-opt-models = { path = "../furiosa-opt-models", features = ["test-support"] }
+furiosa-opt-kernels = { path = "../furiosa-opt-kernels", features = ["test-support"] }

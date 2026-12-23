@@ -143,7 +143,7 @@ The H3 kernel and composition tests use synthetic inputs and run in the normal m
 To run the four-chip attention and exchange case, make four free chips available before starting.
 
 ```bash
-cargo furiosa-opt test -p furiosa-opt-models --release --lib \
+cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
   ops::collective::prefix::tests::attention::compact_live_attention_feeds_whole_exchange_in_one_module_launch \
   -- --exact --test-threads 1
 ```
@@ -151,7 +151,7 @@ cargo furiosa-opt test -p furiosa-opt-models --release --lib \
 Use a host with four free chips and page-locked memory from `/dev/dma_heap/system` to run the full residency group.
 
 ```bash
-cargo furiosa-opt test -p furiosa-opt-engine --release --lib residency:: \
+cargo furiosa-opt test -p furiosa-opt-models --release --lib residency:: \
   -- --test-threads 1
 ```
 

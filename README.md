@@ -52,9 +52,9 @@ The server speaks vLLM's OpenAI-compatible API; [Quickstart](https://developer.f
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/stack-dark.svg"><img src="docs/assets/stack-light.svg" alt="Layer stack: vLLM and SGLang run on the furiosa-opt-vllm and furiosa-opt-sglang plugins, and Furiosa LLM, coming soon, runs on the engine directly. The plugins, the engine and the models make up the furiosa-opt-models repository; the models run on the RNGD accelerator." width="592"></picture></p>
 
 - **Plugins.** [`furiosa-opt-vllm`](integrations/furiosa-opt-vllm/README.md) and [`furiosa-opt-sglang`](integrations/furiosa-opt-sglang/README.md) adapt each framework.
-- **Engine.** [`furiosa-opt-engine`](crates/furiosa-opt-engine/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
+- **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) loads checkpoints, launches model functions and stores the KV cache, behind Python bindings.
 - **Binding.** `furiosa-opt-python` is the engine's Python binding, the extension module the `furiosa_opt_engine` wheel installs.
-- **Models.** [`furiosa-opt-models`](crates/furiosa-opt-models/README.md) holds the model functions, written in Rust.
+- **Kernels.** [`furiosa-opt-kernels`](crates/furiosa-opt-kernels/README.md) holds the model functions, written in Rust.
 - **Docs.** [`docs`](docs/index.md) is the source of the documentation site.
 
 ## License

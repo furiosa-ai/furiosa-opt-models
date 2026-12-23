@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/furiosa-opt-engine",
+    "crates/furiosa-opt-kernels",
+    "crates/furiosa-opt-kernels/macros",
     "crates/furiosa-opt-models",
-    "crates/furiosa-opt-models/macros",
     "crates/furiosa-opt-python",
 ]
 
@@ -13,6 +13,6 @@ members = [
 [workspace.dependencies]
 furiosa-opt-std = { git = "https://github.com/furiosa-ai/furiosa-opt-preview", rev = "c556f47afbd5b986737cc0127e3005a3d10f5fa8" }
 
-# The engine's monomorphized debug info overflows the linker's 4 GiB debug sections.
-[profile.dev.package.furiosa-opt-engine]
+# The models crate's monomorphized debug info overflows the linker's 4 GiB debug sections.
+[profile.dev.package.furiosa-opt-models]
 debug = false

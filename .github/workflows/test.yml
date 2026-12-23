@@ -5,7 +5,7 @@ on:
     inputs:
       ref: {type: string, required: true}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
-      rust: {description: 'Rust NPU scope (`all`, `engine`, `python`, or `none`).', type: string, default: all}
+      rust: {description: 'Rust NPU scope (`all`, `models`, `python`, or `none`).', type: string, default: all}
       run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
       run-sglang: {description: Run SGLang CPU and NPU tests., type: boolean, default: true}
       image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
@@ -170,7 +170,7 @@ jobs:
           filter=()
           case "$RUST_SCOPE" in
             all) ;;
-            engine) filter=(-E 'package(furiosa-opt-engine) | package(furiosa-opt-python)') ;;
+            models) filter=(-E 'package(furiosa-opt-models) | package(furiosa-opt-python)') ;;
             python) filter=(-E 'package(furiosa-opt-python)') ;;
             *) echo "::error::Invalid rust scope '$RUST_SCOPE'." >&2; exit 1 ;;
           esac

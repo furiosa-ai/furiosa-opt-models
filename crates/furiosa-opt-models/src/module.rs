@@ -1,63 +1,232 @@
-//! The `Module` trait every model piece implements, `Op`, the module of device and input alone, and
-//! `Begin`, the input of a module's first phase.
+//! Run modules of loaded trees on the device: a `Function` binds a borrowed tree to the compiled
+//! entry that runs it, and `prepare` builds a launch for that entry.
+//!
+//! - The entries: `entry::one` and `entry::four`, which run any module on one or four chips.
+//! - A call returns once the runtime accepted its launch. A refusal at submission is the call's
+//!   error; a failure after that surfaces where a result is read, which waits for the launch.
+//! - Nothing loads an entry before a call, and loading a tree binds none; a binary that loads
+//!   through the registry still compiles every listed decoder's kernels, which a load may return.
 
-use furiosa_opt_std::prelude::Device;
+use furiosa_opt_std::prelude::{Device, DeviceFn, DeviceSend, launch};
+use furiosa_opt_std::runtime::{Launch, Prepared};
 
-// --8<-- [start:module]
-/// A parameterized computation on the device, over the call's shared reader, the state it borrows
-/// and its input operands.
-pub trait Module<I, E, S> {
-    /// Result of the computation for this input type.
-    type Output;
-
-    /// Computes the output from the reader, the state and the input.
-    fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> Self::Output;
+/// A borrowed tree and the entry that runs it on the device.
+pub(crate) struct Function<M, F> {
+    module: M,
+    entry: F,
 }
 
-/// An op: a leaf operation of `ops/`, made of VISA code and other ops; it reads no env and holds
-/// no state. A generic wrapper module declares `!Op`; the blanket impl below otherwise overlaps it.
-pub trait Op<I> {
-    /// Result of the computation for this input type.
-    type Output;
-
-    /// Computes the output from the input.
-    fn forward(&self, device: &mut Device, input: I) -> Self::Output;
-}
-
-/// A module's input taken up to its first boundary, where it returns its state; given back, the
-/// state runs the next step, and the state types refuse any other order at compile time.
-pub struct Begin<T>(pub T);
-
-/// Every op is a module: it ignores the env and holds the empty state.
-impl<T: Op<I>, I, E> Module<I, E, &mut ()> for T {
-    type Output = T::Output;
-
-    fn forward(&self, device: &mut Device, _: E, _: &mut (), input: I) -> T::Output {
-        Op::forward(self, device, input)
+impl<M, F> Function<M, F> {
+    /// `module` run by `entry`.
+    pub(crate) fn new(module: M, entry: F) -> Self {
+        Self { module, entry }
     }
-}
-// --8<-- [end:module]
 
-impl<I, E, S, M: Module<I, E, S> + ?Sized> Module<I, E, S> for &M {
-    type Output = M::Output;
-
-    fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> Self::Output {
-        (**self).forward(device, env, state, input)
+    pub(crate) fn prepare<'d, 'm, I, E, S>(
+        &'m self,
+        device: &'d mut Device,
+        env: E,
+        state: S,
+        input: I,
+    ) -> Prepared<Launch<F, (&'d mut Device, &'m M, E, S, I)>>
+    where
+        F: Copy + DeviceFn<(&'d mut Device, &'m M, E, S, I)>,
+        (&'d mut Device, &'m M, E, S, I): DeviceSend,
+    {
+        launch(self.entry, (device, &self.module, env, state, input))
     }
 }
 
-/// A borrowed op is a module, not an op.
-impl<I, T: ?Sized> !Op<I> for &T {}
+pub(crate) mod entry {
+    use furiosa_opt_kernels::Module;
+    use furiosa_opt_std::prelude::{Device, DeviceSend, device};
+    use furiosa_opt_std::runtime::DeviceOutput;
 
-/// The unit module never reads a borrowed input, so a composition can take `()` for an absent part.
-impl<X: ?Sized, E, S> !Module<&X, E, S> for () {}
+    // --8<-- [start:entry]
+    /// Runs a module on one chip, on the env, state and input its launch passes.
+    #[device(chip = 1)]
+    pub(crate) fn one<M, I, E, S, O>(
+        device: &mut Device,
+        module: &M,
+        env: E,
+        state: S,
+        input: I,
+    ) -> O
+    where
+        M: DeviceSend + Module<I, E, S, Output = O>,
+        I: DeviceSend,
+        E: DeviceSend,
+        S: DeviceSend,
+        O: DeviceOutput,
+    {
+        module.forward(device, env, state, input)
+    }
+    // --8<-- [end:entry]
 
-/// Nor is it an op on one, which the blanket impl would make such a module.
-impl<X: ?Sized> !Op<&X> for () {}
+    /// Runs a module on four chips, on the env, state and input its launch passes.
+    #[device(chip = 4)]
+    pub(crate) fn four<M, I, E, S, O>(
+        device: &mut Device,
+        module: &M,
+        env: E,
+        state: S,
+        input: I,
+    ) -> O
+    where
+        M: DeviceSend + Module<I, E, S, Output = O>,
+        I: DeviceSend,
+        E: DeviceSend,
+        S: DeviceSend,
+        O: DeviceOutput,
+    {
+        module.forward(device, env, state, input)
+    }
+}
 
-/// No work: a host's boundary where no other module issues.
-impl<E> Module<&mut (), E, &mut ()> for () {
-    type Output = ();
+#[cfg(test)]
+mod tests {
+    use super::{Function, entry};
+    use crate::residency::Completion;
+    use furiosa_opt_kernels::Module;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::DeviceOutput;
 
-    fn forward(&self, _: &mut Device, _: E, _: &mut (), _: &mut ()) {}
+    type Scalar = HbmTensor<f32, m![1], m![1]>;
+    axes![Width = 8];
+    type Rows = HbmTensor<f32, m![1], m![Width]>;
+
+    /// Returns a copy of its input; its call also reads an env and borrows a state.
+    #[derive(DeviceSend)]
+    struct Echo;
+
+    impl<'a> Module<&'a Scalar, &'a Scalar, &'a mut Scalar> for Echo {
+        type Output = Scalar;
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            _: &'a Scalar,
+            _: &'a mut Scalar,
+            input: &'a Scalar,
+        ) -> Scalar {
+            input.to_hbm(&mut device.tdma)
+        }
+    }
+
+    #[derive(DeviceSend)]
+    struct RowEcho;
+
+    impl<'x, 's> Module<&'x Rows, (), &'s mut ()> for RowEcho {
+        type Output = Rows;
+
+        fn forward(&self, device: &mut Device, _: (), _: &'s mut (), input: &'x Rows) -> Rows {
+            input.to_hbm(&mut device.tdma)
+        }
+    }
+
+    /// The same module contract on two chips.
+    #[device(chip = 2)]
+    fn two<M, I, E, S, O>(device: &mut Device, module: &M, env: E, state: S, input: I) -> O
+    where
+        M: DeviceSend + Module<I, E, S, Output = O>,
+        I: DeviceSend,
+        E: DeviceSend,
+        S: DeviceSend,
+        O: DeviceOutput,
+    {
+        module.forward(device, env, state, input)
+    }
+
+    /// A function keeps the topology of the entry it launches.
+    #[test]
+    fn topology_follows_entry() {
+        fn topology<F>(_: Function<Echo, F>) -> Topology
+        where
+            F: DeviceFn<
+                    (
+                        &'static mut Device,
+                        &'static Echo,
+                        &'static Scalar,
+                        &'static mut Scalar,
+                        &'static Scalar,
+                    ),
+                    Output = Scalar,
+                >,
+        {
+            F::TOPOLOGY
+        }
+
+        assert_eq!(
+            topology(Function::new(Echo, entry::one)),
+            Topology { chips: 1, pes: 8 }
+        );
+        assert_eq!(
+            topology(Function::new(Echo, two)),
+            Topology { chips: 2, pes: 8 }
+        );
+        assert_eq!(
+            topology(Function::new(Echo, entry::four)),
+            Topology { chips: 4, pes: 8 }
+        );
+    }
+
+    /// A completion survives dropping the returned output, and a later call still produces correct
+    /// rows. Ordinary acceptance-only calls preserve their existing result behavior.
+    #[test]
+    fn tracks_accepted_work_independently_of_output() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
+            let expected: Vec<f32> = (0..Width::SIZE).map(|at| at as f32 - 3.0).collect();
+            let input: Rows = HostTensor::<f32, m![Width]>::from_vec(expected.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let function = Function::new(RowEcho, entry::one);
+            let submit = |device: &mut Device| {
+                let mut output = Rows::alloc(device).unwrap();
+                let accepted = function
+                    .prepare(device, (), &mut (), &input)
+                    .output(&mut output)
+                    .submit()
+                    .accepted()
+                    .unwrap();
+                (output, Completion::new(accepted))
+            };
+            let (output, work) = submit(&mut device);
+            drop(output);
+            work.ended().await.unwrap();
+            assert_eq!(work.result(), Some(Ok(())));
+            assert_eq!(work.wait(), Ok(()));
+
+            let (output, work) = submit(&mut device);
+            work.ended().await.unwrap();
+            assert_eq!(
+                output
+                    .to_host::<m![Width]>(&mut device.pdma)
+                    .await
+                    .unwrap()
+                    .into_vec(),
+                expected
+            );
+            let mut output = Rows::alloc(&mut device).unwrap();
+            function
+                .prepare(&mut device, (), &mut (), &input)
+                .output(&mut output)
+                .submit()
+                .accepted()
+                .unwrap();
+            assert_eq!(
+                output
+                    .to_host::<m![Width]>(&mut device.pdma)
+                    .await
+                    .unwrap()
+                    .into_vec(),
+                expected
+            );
+        });
+    }
 }

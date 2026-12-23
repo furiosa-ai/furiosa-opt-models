@@ -8,7 +8,7 @@ use super::decoder::{self, AdapterSpec, Batch, Cache, CacheSpec, Output};
 use super::encoder::{Clip, Image};
 use super::tensor::{Device, Element, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_engine as engine;
+use furiosa_opt_models as engine;
 use furiosa_opt_std::prelude::Device as NpuDevice;
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;

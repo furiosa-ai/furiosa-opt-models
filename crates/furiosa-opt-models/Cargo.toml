@@ -3,7 +3,7 @@ name = "furiosa-opt-models"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Model functions for FuriosaAI NPUs"
+description = "Serving-framework backend for FuriosaAI NPUs"
 repository = "https://github.com/furiosa-ai/furiosa-opt-models"
 homepage = "https://developer.furiosa.ai/furiosa-opt-models/"
 readme = "README.md"
@@ -12,27 +12,22 @@ readme = "README.md"
 
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
-furiosa-opt-std = { workspace = true }
-furiosa-opt-models-macros = { path = "macros", version = "0.1.0" }
 futures-executor = "0.3"
-half = "2"
-memmap2 = "0.9"
-ndarray = "0.15"
-rayon = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
-serde_path_to_error = "0.1"
 safetensors = "=0.4.5"
-tokio = { version = "1", features = ["rt"] }
-tracing = "0.1"
+furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0" }
+furiosa-opt-std = { workspace = true }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+# Unused in code: the features the tests' tempfile and tracing enable, so the stub and the wheel
+# reuse the test build.
+rustix = "1"
+tracing-core = "0.1"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["sync"] }
+furiosa-opt-kernels = { path = "../furiosa-opt-kernels", features = ["test-support"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
-
-[features]
-# Test helpers shared with downstream crates: editable checkpoints and gated device opening.
-test-support = []
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(backend, values("npu"))'] }
+tracing = "0.1"
+tracing-chrometrace = "0.2"
+tracing-subscriber = { version = "0.3", features = ["registry"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }

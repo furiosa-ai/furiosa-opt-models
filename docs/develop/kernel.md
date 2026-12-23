@@ -6,9 +6,9 @@ Kernels are written in the Virtual ISA (VISA) of the [furiosa-opt SDK](https://g
 
 ## Define the operation
 
-Leaf operations live in `crates/furiosa-opt-models/src/ops/`.
+Leaf operations live in `crates/furiosa-opt-kernels/src/ops/`.
 They are the only modules that touch hardware ([Four kinds of module](compose.md#four-kinds-of-module)).
-[`ops/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/ops/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
+[`ops/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
 Declare a new file in its group with `pub mod <name>;`.
 
 An operation computes one mathematical function, such as a linear, a softmax or an add.
@@ -34,7 +34,7 @@ Give one computation one operation: what varies between its callers is a type or
 `Add` has one impl per operand layout, and the input type picks the one that runs:
 
 ```rust
---8<-- "crates/furiosa-opt-models/src/ops/pointwise/add.rs:add"
+--8<-- "crates/furiosa-opt-kernels/src/ops/pointwise/add.rs:add"
 ```
 
 - HBM tensors reuse the elementwise kernel of `ops/pointwise/mod.rs`, which `Multiply` shares.
@@ -51,7 +51,7 @@ An operation without a kernel is a typed contract whose `forward` is `todo!()`, 
 To list these operations, search the crate:
 
 ```bash
-grep -rn 'todo!(' crates/furiosa-opt-models/src
+grep -rn 'todo!(' crates/furiosa-opt-kernels/src
 ```
 
 - `todo!()` type-checks as any output, so a family that uses the operation still compiles and loads.
@@ -64,11 +64,11 @@ Keep the impl's signature, which the compositions that use the operation compile
 ## Test the kernel on the chip
 
 A leaf's `forward` compiles into the `#[device]` entry that launches it, so a test launches the operation through an entry too.
-Write the test in a `#[cfg(test)] mod tests` of the operation's file, following `adds_elementwise` in [`ops/pointwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/ops/pointwise/add.rs).
+Write the test in a `#[cfg(test)] mod tests` of the operation's file, following `adds_elementwise` in [`ops/pointwise/add.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/pointwise/add.rs).
 Its entry, `summed`, moves the operands from HBM into the DM rows `Add` takes and writes the sum back to an HBM output that the host can read:
 
-```rust title="crates/furiosa-opt-models/src/ops/pointwise/add.rs"
---8<-- "crates/furiosa-opt-models/src/ops/pointwise/add.rs:summed"
+```rust title="crates/furiosa-opt-kernels/src/ops/pointwise/add.rs"
+--8<-- "crates/furiosa-opt-kernels/src/ops/pointwise/add.rs:summed"
 ```
 
 The test body runs on the host:
@@ -85,7 +85,7 @@ Hold `crate::tests::DEVICE` while a test uses the chip, as that test does, becau
 To run the test, use an RNGD device with `cargo-furiosa-opt` on your `PATH` ([Installation](../getting-started/installation.md#install-the-compiler)) and name the test's path:
 
 ```bash
-cargo furiosa-opt test -p furiosa-opt-models --release --lib \
+cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
   ops::pointwise::add::tests::adds_elementwise -- --test-threads 1
 ```
 
