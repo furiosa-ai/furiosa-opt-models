@@ -1651,6 +1651,65 @@ struct Load<
     record: Record,
     tile: usize,
 }
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName, P: Panel>
+    Source<KvHeads, Groups, Head, P> for Load<'_, '_, KvHeads, Groups, Head, All, W, P>
+{
+    fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
+        let staged: DmTensor<
+            bf16,
+            Chip,
+            Cluster<KvHeads>,
+            fresh::KeyStage<KvHeads>,
+            m![Cache % 2, Head],
+        > = Cache::rows(self.input.key, self.start + s * 128).to_dm(&mut context.tdma);
+        Module::forward(
+            &fresh::SwitchKeys,
+            &mut *context,
+            (
+                staged.view(),
+                self.kept
+                    .0
+                    .view_mut()
+                    .tile::<Panels<P>, 1, m![{ KeptSlot<P> }, Cache % 8, Head % 32]>(s),
+            ),
+        );
+        Reuse::<KvHeads, Head, P>(&*self.kept).key(context, s)
+    }
+    fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
+        let values = Cache::rows(self.input.value, self.start + s * 128);
+        let mut staged = fresh::Staged::<KvHeads, Head>::new();
+        Module::forward(
+            &fresh::StageValues,
+            &mut *context,
+            (values.clone(), staged.view_mut()),
+        );
+        // Rows past the chunk's last may hold any bits, and a key's zero probability times NaN is
+        // NaN; only the chunk's last tile holds such rows.
+        for _ in 0..self.record.cut(self.tile + s) {
+            Module::forward(
+                &fresh::Cut,
+                &mut *context,
+                (
+                    (values.clone(), (self.input.causal, self.record.last())),
+                    staged.view_mut(),
+                ),
+            );
+        }
+        Module::forward(
+            &fresh::TransposeValues,
+            &mut *context,
+            (
+                staged.view(),
+                self.kept
+                    .1
+                    .view_mut()
+                    .tile::<Panels<P>, 1, m![{ KeptSlot<P> }, Head % 16, Cache % 16]>(s),
+            ),
+        );
+        Reuse::<KvHeads, Head, P>(&*self.kept).value(context, s)
+    }
+}
+
 /// Panels another group's block already relaid, filled straight from their kept layouts.
 struct Reuse<'a, KvHeads: AxisName, Head: AxisName, P: Panel>(&'a Kept<KvHeads, Head, P>);
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHeads, Groups, Head, P>

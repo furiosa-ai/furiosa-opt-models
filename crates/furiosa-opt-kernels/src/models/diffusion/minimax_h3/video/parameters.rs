@@ -111,3 +111,9 @@ where
 
 /// A feature scale represented as one row for the public gated residual add.
 pub type Gate = m![Single, Hidden];
+
+pub(super) fn split(value: f32) -> [bf16; 2] {
+    let high = bf16::from_f32(value);
+    let low = bf16::from_f32(value - high.to_f32());
+    [high, low]
+}

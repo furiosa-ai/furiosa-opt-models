@@ -128,3 +128,41 @@ const ASPECT_RATIOS: [[usize; 2]; 8] = [
     [3, 1],
     [4, 1],
 ];
+
+pub(crate) type CrossLanguage<
+    Vision,
+    Embedding,
+    Attention,
+    Cross,
+    Mlp,
+    Norm,
+    Gate,
+    Mask,
+    Add,
+    Head,
+    const TEXT_LAYERS: usize,
+    const CROSS_LAYERS: usize,
+    const ORDER: &'static [Branch],
+> = multimodal::EncoderDecoder<
+    Vision,
+    language::Readout<
+        language::Normalized<
+            language::Backbone<
+                Embedding,
+                Interleave<
+                    (
+                        [Attention; TEXT_LAYERS],
+                        [GatedCross<Cross, Mlp, Norm, Gate, Mask, Add>; CROSS_LAYERS],
+                    ),
+                    ORDER,
+                >,
+            >,
+            Norm,
+        >,
+        Head,
+    >,
+>;
+
+pub(crate) type GatedCross<Attention, Mlp, Norm, Gate, Mask, Add> = transformer::Gated<
+    transformer::PreNorm<Attention, Mlp, Norm, residual::Gated<Gate, Tanh, Mask, Add>>,
+>;

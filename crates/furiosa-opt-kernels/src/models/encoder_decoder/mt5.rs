@@ -4,7 +4,7 @@
 //! - mT5 reads no tying from its config: its published checkpoints hold a head of their own, and
 //!   its decoder's rows are never scaled before it.
 
-use super::t5::{Defaults, FORMS, Geometry, Heads};
+use super::t5::{FORMS, Geometry, Heads};
 use crate::ops::attention::geometry::{self, QueryWidth};
 use crate::ops::swiglu;
 use furiosa_opt_std::prelude::*;
@@ -58,17 +58,3 @@ impl Geometry for Size<"large"> {
     const FEED_FORWARD: &'static str = FORMS[1];
     const TIED_EMBEDDINGS: bool = false;
 }
-
-/// `MT5Config`'s defaults: mT5-small's geometry, with a gated GELU feed-forward.
-const DEFAULTS: Defaults = Defaults {
-    vocab_size: 250112,
-    d_model: 512,
-    d_kv: 64,
-    d_ff: 1024,
-    num_layers: 8,
-    num_heads: 6,
-    relative_attention_num_buckets: 32,
-    relative_attention_max_distance: 128,
-    layer_norm_epsilon: 1e-6,
-    feed_forward_proj: FORMS[1],
-};

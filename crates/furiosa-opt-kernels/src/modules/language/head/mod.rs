@@ -3,7 +3,7 @@
 pub use readout::Selected;
 
 use crate::Module;
-use crate::ops::embedding::{Embedding, Table};
+use crate::ops::embedding::Embedding;
 use crate::ops::index::gather::{self, Rows};
 use crate::ops::index::scatter::Store;
 use crate::ops::linear::affine::{self, COLUMNS};
@@ -360,6 +360,48 @@ impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
 
     fn forward(&self, device: &mut Device, context: &mut affine::Context<'_, X, H, R>) {
         self.0.forward(device, context);
+    }
+}
+
+/// A function of each row, applied to the live rows of a call one tile of up to sixteen rows a
+/// trip, for a call of at least one row; result rows past the live count are unspecified.
+#[derive(DeviceSend)]
+pub struct RowWise<F>(pub F);
+
+type RowTile<R> = Symbol<Tile<R, 16>>;
+
+impl<F, D, W, R, S> Module<&mut Rows<'_, D, W, R>> for RowWise<F>
+where
+    D: MaterializableScalar,
+    W: AxisName,
+    R: AxisName,
+    S: AxisName,
+    F: for<'x> Module<
+            &'x HbmTensor<D, Chip, m![{ RowTile<R> }, W]>,
+            Output = HbmTensor<f32, Chip, m![{ RowTile<R> }, S]>,
+        >,
+{
+    type Output = HbmTensor<f32, Chip, m![R, S]>;
+
+    fn forward(&self, device: &mut Device, input: &mut Rows<'_, D, W, R>) -> Self::Output {
+        let live = input.live();
+        let tiles = live.count::<Tile<R, 16>>();
+        let mut output: HbmTensor<f32, Chip, m![R, S]> = HbmTensor::new();
+        let mut apply = |device: &mut Device, tile: usize| {
+            let rows = gather::Copy::<W, Tile<R, 16>, D>::default()
+                .forward(&mut *device, ((input.source(), live), tile));
+            let result = self.0.forward(&mut *device, &rows);
+            Store.forward(device, (&result, (&mut output, tile)));
+        };
+        // A launch has a live row, so its first tile runs outside any runtime condition, where a
+        // not yet implemented function's panic still lowers.
+        apply(device, 0);
+        for trip in 0..const { <m![R / ({ RowTile<R> })] as M>::SIZE - 1 } {
+            if trip + 1 < tiles {
+                apply(device, trip + 1);
+            }
+        }
+        output
     }
 }
 

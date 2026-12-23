@@ -242,3 +242,77 @@ pub mod full {
 
     pub type Group = decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows>;
 }
+
+#[derive(DeviceSend)]
+pub struct ScaledLayer<Layer, Scale> {
+    pub layer: Layer,
+    pub scale: Scale,
+}
+
+impl<Args, Hidden, O, Layer, Scale> Module<Args> for ScaledLayer<Layer, Scale>
+where
+    Layer: Module<Args, Output = Hidden>,
+    Scale: for<'h> Module<&'h Hidden, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let hidden = self.layer.forward(&mut *device, args);
+        self.scale.forward(device, &hidden)
+    }
+}
+
+/// Source: vLLM `vllm/model_executor/models/gemma4.py`.
+/// The dense decoder: sliding and full attention layers, each normalized before and after both
+/// branches and scaled by its `layer_scalar`; per-layer inputs, shared KV and experts are absent.
+pub type Gemma4ForCausalLM<
+    Embedding,
+    SlidingQkv,
+    SlidingPosition,
+    SlidingAttend,
+    SlidingProject,
+    FullQkv,
+    FullPosition,
+    FullAttend,
+    FullProject,
+    Write,
+    Read,
+    Mlp,
+    Norm,
+    Add,
+    Scale,
+    Head,
+    const SLIDING_LAYERS: usize,
+    const FULL_LAYERS: usize,
+    const ORDER: &'static [Branch],
+> = language::Hybrid<
+    Embedding,
+    [ScaledLayer<
+        transformer::SandwichNorm<
+            attention::Cached<
+                SlidingQkv,
+                SlidingPosition,
+                Write,
+                Read,
+                SlidingAttend,
+                SlidingProject,
+            >,
+            Mlp,
+            Norm,
+            Add,
+        >,
+        Scale,
+    >; SLIDING_LAYERS],
+    [ScaledLayer<
+        transformer::SandwichNorm<
+            attention::Cached<FullQkv, FullPosition, Write, Read, FullAttend, FullProject>,
+            Mlp,
+            Norm,
+            Add,
+        >,
+        Scale,
+    >; FULL_LAYERS],
+    Norm,
+    Head,
+    ORDER,
+>;

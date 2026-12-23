@@ -542,7 +542,7 @@ pub mod form {
             from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::key(from, index)
+            Self::key::<Hidden, Heads, Head, X, N>(from, index)
         }
 
         fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
@@ -625,7 +625,7 @@ pub mod form {
             from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            (Self::query(&from.0, index), ())
+            (Self::query::<Hidden, Heads, Head, X, N>(&from.0, index), ())
         }
 
         fn value<
@@ -638,7 +638,7 @@ pub mod form {
             from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::key(from, index)
+            Self::key::<Hidden, Heads, Head, X, N>(from, index)
         }
 
         fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
@@ -733,7 +733,7 @@ pub mod form {
             from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Key<Hidden, Heads, Head, Hbm> {
-            Self::query(from, index)
+            Self::query::<Hidden, Heads, Head, X, N>(from, index)
         }
 
         fn value<
@@ -746,7 +746,7 @@ pub mod form {
             from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
             index: usize,
         ) -> Self::Value<Hidden, Heads, Head, Hbm> {
-            Self::query(from, index)
+            Self::query::<Hidden, Heads, Head, X, N>(from, index)
         }
 
         fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(

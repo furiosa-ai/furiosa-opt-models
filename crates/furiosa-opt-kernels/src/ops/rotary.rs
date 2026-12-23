@@ -595,6 +595,7 @@ mod tests {
     use crate::tensor::axis::{Rows, Single};
     use crate::tensor::live::Live;
     use crate::tests::DEVICE;
+    use std::f32::consts::FRAC_PI_2;
     use std::iter;
 
     mod live_heads {

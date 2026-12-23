@@ -11,7 +11,8 @@ use std::marker::PhantomData;
 use std::ops::RangeBounds;
 
 use furiosa_opt_std::prelude::{
-    AxisName, DeviceSend, HbmBuffer, HbmTensor, Ident, M, MaterializableScalar, Scalar, Symbol, m,
+    AxisName, Broadcast, DeviceSend, HbmBuffer, HbmTensor, Ident, M, MaterializableScalar, Padding,
+    PaddingKind, Pair, Resize, Scalar, Symbol, m,
 };
 
 /// Where every leaf of a tree lives.

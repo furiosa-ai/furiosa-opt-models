@@ -283,6 +283,9 @@ pub enum Head {
     TokenClassification,
 }
 
+pub(super) type BertBody<Embedding, Attention, Mlp, Norm, Add, const DEPTH: usize> =
+    Encoder<Embedding, [transformer::PostNorm<Attention, Mlp, Norm, Norm, Add>; DEPTH]>;
+
 /// Source: vLLM `vllm/model_executor/models/bert.py`.
 pub type BertModel<Embedding, Qkv, Attend, Project, Mlp, Norm, Add, Pool, const DEPTH: usize> =
     language::Pooler<
