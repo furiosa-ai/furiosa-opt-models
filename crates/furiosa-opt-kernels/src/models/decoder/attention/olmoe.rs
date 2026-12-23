@@ -1,5 +1,5 @@
-//! OLMoE, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature OLMoE does not serve.
+//! OLMoE, by published size: a size's [`Geometry`] declares its dimensions and catalog
+//! composition.
 //!
 //! - Every size normalizes its queries and keys over their whole projection width, and routes each
 //!   row to 8 of 64 SwiGLU experts, weighed by their router probabilities as they are.

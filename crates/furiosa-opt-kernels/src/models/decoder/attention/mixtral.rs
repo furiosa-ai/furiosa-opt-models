@@ -1,5 +1,5 @@
-//! Mixtral, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature Mixtral does not serve.
+//! Mixtral, by published size: a size's [`Geometry`] declares its dimensions and catalog
+//! composition.
 //!
 //! - Every size routes each row to 2 of 8 SwiGLU experts, the row's top two router probabilities
 //!   renormalized.

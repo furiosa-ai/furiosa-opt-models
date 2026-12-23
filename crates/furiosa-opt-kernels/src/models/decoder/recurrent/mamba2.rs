@@ -1,5 +1,5 @@
-//! Mamba2, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature Mamba2 does not serve.
+//! Mamba2, by published size: a size's [`Geometry`] declares its dimensions and catalog
+//! composition.
 //!
 //! - Every size's mixer is twice as wide as its rows, in heads of 64 features scanned over one
 //!   group's 128-feature state, after a 4-tap causal convolution; no time step is clamped.

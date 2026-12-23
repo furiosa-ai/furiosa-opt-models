@@ -1,5 +1,5 @@
-//! Bamba, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature Bamba does not serve.
+//! Bamba, by published size: a size's [`Geometry`] declares its dimensions and catalog
+//! composition.
 //!
 //! - Every size interleaves attention layers at [`ATTENTION_LAYERS`] with Mamba2 mixer layers in
 //!   checkpoint order ([`ORDER`]); its attention rotates the first half of each head's features.

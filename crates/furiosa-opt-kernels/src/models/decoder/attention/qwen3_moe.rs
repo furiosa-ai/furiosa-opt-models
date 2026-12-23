@@ -1,5 +1,5 @@
-//! Qwen3 MoE, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature Qwen3 MoE does not serve.
+//! Qwen3 MoE, by published size: a size's [`Geometry`] declares its dimensions and catalog
+//! composition.
 //!
 //! - Every layer is sparse: a size's `Intermediate` is its experts' width, and every size routes
 //!   each row to 8 of 128 SwiGLU experts, the row's top eight router probabilities renormalized.

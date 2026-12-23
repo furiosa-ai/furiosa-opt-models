@@ -1,5 +1,5 @@
-//! DeepSeek-V2, by published size: a size's [`Geometry`] is what its checkpoints declare, and its
-//! [`Config`] refuses a value the size does not hold or a feature DeepSeek-V2 does not serve.
+//! DeepSeek-V2, by published size: a size's [`Geometry`] declares its dimensions and
+//! catalog composition.
 //!
 //! - Every size's attention is latent: keys and values are read from one compressed row a token
 //!   ([`Latent`]) and a shared rotated key ([`Rotary`]), rotated by the compiled [`Yarn`].
