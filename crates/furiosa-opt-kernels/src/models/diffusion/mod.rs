@@ -1327,7 +1327,7 @@ pub struct DacUnit<Activation, Convolution, Pointwise, Add> {
 
 /// An activation and transposed convolution upsample before `UNITS` residual units of activation,
 /// convolution, activation and pointwise convolution; widths and strides vary by stage.
-#[derive(Clone, DeviceSend, Load, Residency)]
+#[derive(DeviceSend, Load, Residency)]
 #[residency(children(Activation, Resample, UnitActivation, Convolution, Pointwise, Add))]
 pub struct DacStage<
     Activation,
@@ -2884,7 +2884,7 @@ pub struct ConvNextStages<S0, S1, S2> {
 }
 
 /// Upsampling precedes the causal ConvNeXt stack at each resolution.
-#[derive(Clone, DeviceSend, Load, Residency)]
+#[derive(DeviceSend, Load, Residency)]
 #[residency(children(Upsample, Depthwise, Norm, Up, Activation, Down, Add))]
 pub struct ConvNextStage<Upsample, Depthwise, Norm, Up, Activation, Down, Add, const DEPTH: usize> {
     #[load(rename = "")]
