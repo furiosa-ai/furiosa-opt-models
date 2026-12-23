@@ -2,23 +2,20 @@
 
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
 use crate::Module;
-use crate::load::Load;
 use crate::modules::feedforward::glu::Glu;
 use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
 use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
-use crate::tensor::{form::sharded::Sharded, live::BlockPrefix, memory::residency::Residency};
+use crate::tensor::{form::sharded::Sharded, live::BlockPrefix};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// Store projected panel rows in contiguous feature blocks of width `Block`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(L))]
+#[derive(DeviceSend)]
 pub struct Blocked<L, Block> {
-    #[load(rename = "")]
-    operation: L,
-    block: PhantomData<fn() -> Block>,
+    pub operation: L,
+    pub block: PhantomData<fn() -> Block>,
 }
 
 type Block<T> = Symbol<RowBlock<T>>;

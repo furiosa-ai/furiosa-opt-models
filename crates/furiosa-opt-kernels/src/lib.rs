@@ -15,13 +15,9 @@
 
 extern crate self as furiosa_opt_kernels;
 
-pub mod load;
 mod module;
 pub(crate) use module::Begin;
-pub use module::Module;
-pub(crate) use modules::generic::Order;
-pub use modules::generic::{Branch, Interleave, Layers, Repeat, Rolled, Unrolled};
-pub(crate) use modules::generic::{Collection, Either};
+pub use module::{Module, Named};
 
 pub mod models;
 pub mod modules;
@@ -44,10 +40,6 @@ pub mod tests {
     use furiosa_opt_std::prelude::{DeviceSend, device};
     #[cfg(test)]
     use furiosa_opt_std::runtime::DeviceOutput;
-    #[cfg(test)]
-    use std::path::PathBuf;
-    #[cfg(test)]
-    use std::process::{Command, Stdio};
     #[cfg(test)]
     use tokio::sync::Mutex;
 
@@ -107,23 +99,5 @@ pub mod tests {
         O: DeviceOutput,
     {
         module.forward(device, args)
-    }
-
-    /// The hub cache's directory of the files of checkpoint `repo` at `revision` that `include`
-    /// matches, fetched there once.
-    #[cfg(test)]
-    pub(crate) fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
-        let mut command = Command::new("uvx");
-        command.args(["--from", "huggingface-hub", "hf", "download"]);
-        command.args([repo, "--revision", revision, "--quiet"]);
-        for pattern in include {
-            command.args(["--include", pattern]);
-        }
-        let output = command
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("uvx fetches the test checkpoint");
-        assert!(output.status.success(), "the {repo} download failed");
-        String::from_utf8(output.stdout).unwrap().trim().into()
     }
 }

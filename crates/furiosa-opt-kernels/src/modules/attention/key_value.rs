@@ -3,7 +3,6 @@
 
 use super::Context;
 use crate::Module;
-use crate::load::{self, Checkpoint, Load, LoadError};
 use crate::modules::language::Selected;
 use crate::ops::index::table::{self, BlockIndex, Derive, Extents, Fields, Logical};
 use crate::ops::linear::query::Tile;
@@ -36,7 +35,7 @@ pub struct History<Segments: AxisName, Blocks: AxisName, Selected: AxisName, Chi
 }
 
 /// One attention geometry's context of a one-row step, prepared from the step's compact history.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Preparation<Rows: AxisName, Geometry, Chips: M + 'static = Chip, X: Memory = Hbm> {
     pub derive: Derive<Rows, Chips, X>,
     pub geometry: Geometry,
@@ -173,180 +172,20 @@ pub struct Paging<
     Layer = (),
 > {
     /// The frequency of each coordinate, on every row.
-    frequencies: X::Tensor<f32, Chips, m![Rows, Rotated]>,
+    pub frequencies: X::Tensor<f32, Chips, m![Rows, Rotated]>,
     /// The phases and signs that turn each row's angles into its rotation.
-    coefficients: Coefficients<Rotated, Chips, X::Tensor<f32, Chips, m![Rotated]>>,
+    pub coefficients: Coefficients<Rotated, Chips, X::Tensor<f32, Chips, m![Rotated]>>,
     /// Longest visible history in tokens.
-    window: X::Tensor<i32, Chips, m![1]>,
+    pub window: X::Tensor<i32, Chips, m![1]>,
     /// Window `w`'s first token, negated: `-512 w` on every row.
-    starts: X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
+    pub starts: X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
     /// Window `w`'s first table row in bytes: `128 w` on every row.
-    rows: X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
+    pub rows: X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>,
     /// Zero on every row: a past-live row's history length.
-    zeros: X::Tensor<i32, Chips, m![Rows]>,
+    pub zeros: X::Tensor<i32, Chips, m![Rows]>,
     /// The middle of each window slot, `t + 1/2`, on every row.
-    slots: X::Tensor<f32, Chips, m![Rows, Cache]>,
-    shape: PhantomData<fn() -> (Heads, Head, D, Layer)>,
-}
-
-/// The constants of rows that turn at `frequencies` and attend at most `positions` positions,
-/// within the compiled `Windows`: values no checkpoint stores, alike on every row and a copy on
-/// each chip of `Chips`.
-impl<
-    'f,
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    X: Memory,
-    Chips: M + 'static,
-    Rotated: AxisName,
-    Layer,
-> Load<(&'f PairFrequencies<Rotated>, usize)>
-    for Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
-where
-    X::Tensor<f32, Chips, m![Rows, Rotated]>:
-        Load<HostTensor<f32, m![{ Chips }, { m![Rows, Rotated] }]>>,
-    X::Tensor<f32, Chips, m![Rotated]>: Load<HostTensor<f32, m![{ Chips }, { m![Rotated] }]>>,
-    X::Tensor<i32, Chips, m![1]>: Load<HostTensor<i32, m![{ Chips }, { m![1] }]>>,
-    X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>:
-        Load<HostTensor<i32, m![{ Chips }, { m![Windows, { Packets<Rows> }] }]>>,
-    X::Tensor<i32, Chips, m![Rows]>: Load<HostTensor<i32, m![{ Chips }, { m![Rows] }]>>,
-    X::Tensor<f32, Chips, m![Rows, Cache]>:
-        Load<HostTensor<f32, m![{ Chips }, { m![Rows, Cache] }]>>,
-{
-    fn load(
-        cx: &mut load::Context<'_>,
-        (frequencies, positions): (&'f PairFrequencies<Rotated>, usize),
-    ) -> Result<Self, LoadError> {
-        let window = positions.min(Windows::SIZE * Cache::SIZE);
-        if window == 0 || window >= 1 << 24 {
-            return Err(LoadError::InvalidData {
-                name: cx.path(),
-                reason: format!("{positions} positions are no paged context extent"),
-            });
-        }
-        let lanes = <Packets<Rows> as M>::SIZE;
-        let windows = |value: &dyn Fn(usize) -> i32| -> Vec<i32> {
-            let values = (0..Windows::SIZE * lanes).map(|at| {
-                if at % lanes < Rows::SIZE {
-                    value(at / lanes)
-                } else {
-                    0
-                }
-            });
-            values.collect::<Vec<_>>().repeat(Chips::SIZE)
-        };
-        let coefficients = cx.field("coefficients", "coefficients", |cx| {
-            Load::load(cx, frequencies)
-        })?;
-        let frequencies = frequencies.coordinates().repeat(Rows::SIZE * Chips::SIZE);
-        let window = vec![window as i32; Chips::SIZE];
-        let block = (BlockIndex::SIZE * size_of::<i32>()) as i32;
-        let zeros = vec![0; Rows::SIZE * Chips::SIZE];
-        let slots =
-            (0..Chips::SIZE * Rows::SIZE * Cache::SIZE).map(|at| (at % Cache::SIZE) as f32 + 0.5);
-        Ok(Self {
-            frequencies: cx.field("frequencies", "frequencies", |cx| {
-                Load::load(cx, HostTensor::from_vec(frequencies))
-            })?,
-            coefficients,
-            window: cx.field("window", "window", |cx| {
-                Load::load(cx, HostTensor::from_vec(window))
-            })?,
-            starts: cx.field("starts", "starts", |cx| {
-                let starts = windows(&|w| -((w * Cache::SIZE) as i32));
-                Load::load(cx, HostTensor::from_vec(starts))
-            })?,
-            rows: cx.field("rows", "rows", |cx| {
-                Load::load(cx, HostTensor::from_vec(windows(&|w| w as i32 * block)))
-            })?,
-            zeros: cx.field("zeros", "zeros", |cx| {
-                Load::load(cx, HostTensor::from_vec(zeros))
-            })?,
-            slots: cx.field("slots", "slots", |cx| {
-                Load::load(cx, HostTensor::from_vec(slots))
-            })?,
-            shape: PhantomData,
-        })
-    }
-}
-
-/// The constants are no update target.
-impl<
-    't,
-    's,
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    X: Memory,
-    Chips: M + 'static,
-    Rotated: AxisName,
-    Layer,
->
-    Load<(
-        &'t mut Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>,
-        &'s Checkpoint,
-    )> for &'t mut Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, from): (
-            &'t mut Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |_| Ok(()))?;
-        Ok(into)
-    }
-}
-
-impl<
-    'a,
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    X: Memory,
-    Y: Memory,
-    Chips: M + 'static,
-    Rotated: AxisName,
-    Layer,
-> Load<&'a Paging<Heads, Head, Rows, Windows, D, Y, Chips, Rotated, Layer>>
-    for Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
-where
-    X::Tensor<f32, Chips, m![Rows, Rotated]>: Load<&'a Y::Tensor<f32, Chips, m![Rows, Rotated]>>,
-    X::Tensor<f32, Chips, m![Rotated]>: Load<&'a Y::Tensor<f32, Chips, m![Rotated]>>,
-    X::Tensor<i32, Chips, m![1]>: Load<&'a Y::Tensor<i32, Chips, m![1]>>,
-    X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>:
-        Load<&'a Y::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>>,
-    X::Tensor<i32, Chips, m![Rows]>: Load<&'a Y::Tensor<i32, Chips, m![Rows]>>,
-    X::Tensor<f32, Chips, m![Rows, Cache]>: Load<&'a Y::Tensor<f32, Chips, m![Rows, Cache]>>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        from: &'a Paging<Heads, Head, Rows, Windows, D, Y, Chips, Rotated, Layer>,
-    ) -> Result<Self, LoadError> {
-        let coefficients = context.field("coefficients", "coefficients", |cx| {
-            Load::load(cx, &from.coefficients)
-        })?;
-        Ok(Self {
-            frequencies: context.field("frequencies", "frequencies", |cx| {
-                Load::load(cx, &from.frequencies)
-            })?,
-            coefficients,
-            window: context.field("window", "window", |cx| Load::load(cx, &from.window))?,
-            starts: context.field("starts", "starts", |cx| Load::load(cx, &from.starts))?,
-            rows: context.field("rows", "rows", |cx| Load::load(cx, &from.rows))?,
-            zeros: context.field("zeros", "zeros", |cx| Load::load(cx, &from.zeros))?,
-            slots: context.field("slots", "slots", |cx| Load::load(cx, &from.slots))?,
-            shape: PhantomData,
-        })
-    }
+    pub slots: X::Tensor<f32, Chips, m![Rows, Cache]>,
+    pub shape: PhantomData<fn() -> (Heads, Head, D, Layer)>,
 }
 
 /// The multi-row paged context of a step: the derive recipe's logical rows, then this geometry's
@@ -578,212 +417,5 @@ where
                 rest: extents.rest,
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::config::scaling::Spectrum;
-    use crate::models::decoder::attention::LayerType;
-    use crate::models::decoder::attention::{self, Chunks, KvHeads, qwen3};
-    use crate::specialize::attention::Decode;
-    use crate::tensor::axis::Eight;
-    use crate::tensor::parallel::{Parallelism, Replicated};
-    use crate::tests::DEVICE;
-
-    axes![Windows = 72, Heads = 8, Head = 128];
-
-    type Constants<C> = Paging<Heads, Head, Eight, Windows, bf16, Hbm, C>;
-
-    /// Qwen3-0.6B's rotation and paged-read constants.
-    type Table = Paging<KvHeads, attention::Head, <qwen3::Size<"0.6B"> as Decode>::Rows, Chunks>;
-
-    struct Host;
-
-    struct Leaf<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
-        HostTensor<D, m![{ C }, { S }]>,
-    );
-
-    impl Memory for Host {
-        type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = Leaf<D, C, S>;
-    }
-
-    impl<D: MaterializableScalar, C: M + 'static, S: M + 'static>
-        Load<HostTensor<D, m![{ C }, { S }]>> for Leaf<D, C, S>
-    {
-        fn load(
-            _: &mut load::Context<'_>,
-            from: HostTensor<D, m![{ C }, { S }]>,
-        ) -> Result<Self, LoadError> {
-            Ok(Self(from))
-        }
-    }
-
-    struct Layer<const NAME: &'static str>;
-
-    impl<const NAME: &'static str> LayerType for Layer<NAME> {
-        const NAME: Option<&'static str> = Some(NAME);
-    }
-
-    /// Scoped layer types bind their own window and the frequencies of their rotated coordinates.
-    #[test]
-    fn binds_layer_constants() {
-        axes![Sliding = 256, Full = 512, Rotated = 128];
-        type SlidingPaging = Paging<
-            Heads,
-            Sliding,
-            Eight,
-            Windows,
-            bf16,
-            Host,
-            Chip,
-            Sliding,
-            Layer<"sliding_attention">,
-        >;
-        type FullPaging =
-            Paging<Heads, Full, Eight, Windows, bf16, Host, Chip, Rotated, Layer<"full_attention">>;
-        let sliding = serde_json::json!({"rope_type": "default", "rope_theta": 1e4});
-        let full = serde_json::json!({
-            "rope_type": "proportional", "rope_theta": 1e6, "partial_rotary_factor": 0.25,
-        });
-        let config = serde_json::json!({"text_config": {
-            "rope_parameters": {"sliding_attention": sliding, "full_attention": full},
-            "sliding_window": 1024, "max_position_embeddings": 262144,
-            "head_dim": 256, "global_head_dim": 512,
-        }});
-        let empty = tempfile::tempdir().unwrap();
-        let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
-        let mut cx = load::Context::new(None);
-        let (sliding_paging, full_paging): (SlidingPaging, FullPaging) = cx
-            .config("text_config", |cx| {
-                cx.field("rotary_emb", "rotary_emb", |cx| {
-                    Ok::<_, LoadError>((
-                        <SlidingPaging as Load<_>>::load(cx, &checkpoint)?,
-                        <FullPaging as Load<_>>::load(cx, &checkpoint)?,
-                    ))
-                })
-            })
-            .unwrap();
-        let sliding: Spectrum =
-            serde_json::from_value(serde_json::json!({"rope_parameters": sliding})).unwrap();
-        let full: Spectrum =
-            serde_json::from_value(serde_json::json!({"rope_parameters": full})).unwrap();
-        assert_eq!(sliding_paging.window.0.into_vec(), [1024]);
-        assert_eq!(full_paging.window.0.into_vec(), [36864]);
-        assert_eq!(
-            sliding_paging.frequencies.0.into_vec(),
-            sliding
-                .bind::<Sliding, Sliding>()
-                .unwrap()
-                .coordinates()
-                .repeat(Eight::SIZE),
-        );
-        assert_eq!(
-            full_paging.frequencies.0.into_vec(),
-            full.bind::<Full, Rotated>()
-                .unwrap()
-                .coordinates()
-                .repeat(Eight::SIZE),
-        );
-    }
-
-    /// Each chip's copy of every constant of `paging`, as bytes, in field order.
-    async fn copies<C: M + 'static>(
-        device: &mut Device,
-        paging: &Constants<C>,
-    ) -> Vec<Vec<Vec<u8>>> {
-        async fn chips<D: MaterializableScalar, C: M, S: M>(
-            device: &mut Device,
-            leaf: &HbmTensor<D, C, S>,
-        ) -> Vec<Vec<u8>> {
-            let values = leaf.to_host::<m![{ C }, { S }]>(&mut device.pdma).await;
-            let values = values.unwrap().into_vec();
-            values
-                .chunks_exact(values.len() / C::SIZE)
-                .map(D::to_buf)
-                .collect()
-        }
-        let [low_phase, low_sign, high_phase, high_sign, amplitude] =
-            paging.coefficients.constants();
-        vec![
-            chips(device, &paging.frequencies).await,
-            chips(device, low_phase).await,
-            chips(device, low_sign).await,
-            chips(device, high_phase).await,
-            chips(device, high_sign).await,
-            chips(device, amplitude).await,
-            chips(device, &paging.window).await,
-            chips(device, &paging.starts).await,
-            chips(device, &paging.rows).await,
-            chips(device, &paging.zeros).await,
-            chips(device, &paging.slots).await,
-        ]
-    }
-
-    /// A load of the paged read form's constants from a config on two chips gives each chip the
-    /// constants a one-chip load computes.
-    #[tokio::test(flavor = "current_thread")]
-    async fn copies_the_paged_constants_to_every_chip() {
-        type Two = <Replicated<2> as Parallelism>::Chip;
-        let _lease = DEVICE.lock().await;
-        let empty = tempfile::tempdir().unwrap();
-        let config =
-            serde_json::json!({"rope_theta": 1_000_000.0, "max_position_embeddings": 40960});
-        let checkpoint = Checkpoint::new(empty.path(), Some(config)).unwrap();
-        let one = {
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let paging: Constants<Chip> = checkpoint.load(&mut device).unwrap();
-            copies(&mut device, &paging).await
-        };
-        let two = {
-            let mut device = crate::tests::open(Topology { chips: 2, pes: 8 });
-            let paging: Constants<Two> = checkpoint.load(&mut device).unwrap();
-            copies(&mut device, &paging).await
-        };
-        for (field, (one, two)) in one.iter().zip(&two).enumerate() {
-            assert_eq!(two.len(), 2, "field {field}: a copy a chip");
-            assert!(two.iter().all(|copy| copy == &one[0]), "field {field}");
-        }
-    }
-
-    /// The constants refuse a config whose `rope_theta` is absent, no number or not positive, or
-    /// whose trained context is absent or holds no position, each under `config.json` by its reason.
-    #[test]
-    fn refuses_configs_without_a_rotation_or_a_context() {
-        use serde_json::json;
-        let directory = tempfile::tempdir().unwrap();
-        let refusal = |config: &serde_json::Value| {
-            let source = Checkpoint::new(directory.path(), Some(config.clone())).unwrap();
-            match <Table as Load<&Checkpoint>>::load(&mut load::Context::new(None), &source) {
-                Err(LoadError::InvalidData { name, reason }) => (name, reason),
-                other => panic!("{config}: {:?}", other.err()),
-            }
-        };
-        let cases = [
-            (
-                json!({"max_position_embeddings": 40960}),
-                "missing field `rope_theta`",
-            ),
-            (
-                json!({"rope_theta": 1e6}),
-                "missing field `max_position_embeddings`",
-            ),
-            (
-                json!({"rope_theta": "1e6", "max_position_embeddings": 40960}),
-                r#"rope_theta: invalid type: string "1e6", expected f32"#,
-            ),
-            (
-                json!({"rope_theta": 0, "max_position_embeddings": 40960}),
-                "rope_theta: found 0, expected a positive finite value",
-            ),
-            (
-                json!({"rope_theta": 1e6, "max_position_embeddings": 0}),
-                "max_position_embeddings: invalid value: integer `0`, expected a nonzero usize",
-            ),
-        ];
-        let refused: Vec<_> = cases.iter().map(|(config, _)| refusal(config)).collect();
-        let named = |(_, reason): &(_, &str)| ("config.json".to_owned(), reason.to_string());
-        assert_eq!(refused, cases.iter().map(named).collect::<Vec<_>>());
     }
 }

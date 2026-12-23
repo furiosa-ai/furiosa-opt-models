@@ -4,23 +4,18 @@ pub use encoder::Encoder;
 
 use super::residual::Residual;
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod encoder;
 
 /// Adds each branch to the residual after normalizing that branch's input.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Attention, FeedForward, Norm, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct PreNorm<Attention, FeedForward, Norm, Add> {
     pub input_layernorm: Norm,
     pub self_attn: Attention,
-    #[load(rename = "")]
     pub attention_add: Add,
     pub post_attention_layernorm: Norm,
     pub mlp: FeedForward,
-    #[load(rename = "")]
     pub mlp_add: Add,
 }
 
@@ -72,9 +67,8 @@ where
 }
 
 /// Wraps a layer whose residual merges read the call's env (such as [`super::residual::Gated`]).
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(L))]
-pub struct Gated<L>(#[load(rename = "")] pub L);
+#[derive(Clone, DeviceSend)]
+pub struct Gated<L>(pub L);
 
 impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env: Copy>
     Module<(X, Env, &'s mut AttentionState)> for Gated<PreNorm<Attention, FeedForward, Norm, Add>>
@@ -131,20 +125,13 @@ where
 
 /// Pre-norm residuals routed by the mask beside the attention's env; each norm leads its branch, as
 /// a routed norm is a composite, and each child reads under the names its family gives it.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add> {
-    #[load(rename = "")]
     pub attention_norm: AttentionNorm,
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub attention_add: Add,
-    #[load(rename = "")]
     pub feedforward_norm: FeedForwardNorm,
-    #[load(rename = "")]
     pub feedforward: FeedForward,
-    #[load(rename = "")]
     pub feedforward_add: Add,
 }
 
@@ -217,16 +204,11 @@ where
 
 /// Splits the rows by the routing mask the env holds, runs one child on each part and merges the
 /// parts back in row order; a side whose rows are absent runs on an empty part.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Split, Left, Right, Merge))]
+#[derive(Clone, DeviceSend)]
 pub struct Partition<Split, Left, Right, Merge> {
-    #[load(rename = "")]
     pub split: Split,
-    #[load(rename = "")]
     pub left: Left,
-    #[load(rename = "")]
     pub right: Right,
-    #[load(rename = "")]
     pub merge: Merge,
 }
 
@@ -279,16 +261,13 @@ where
 }
 
 /// Normalizes each branch's output before adding it to the residual.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Attention, FeedForward, Norm, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct BranchNorm<Attention, FeedForward, Norm, Add> {
     pub self_attn: Attention,
     pub post_attention_layernorm: Norm,
-    #[load(rename = "")]
     pub attention_add: Add,
     pub mlp: FeedForward,
     pub post_feedforward_layernorm: Norm,
-    #[load(rename = "")]
     pub mlp_add: Add,
 }
 
@@ -345,18 +324,15 @@ where
 }
 
 /// Normalizes before and after each branch, then adds the branch output to the residual.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Attention, FeedForward, Norm, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct SandwichNorm<Attention, FeedForward, Norm, Add> {
     pub input_layernorm: Norm,
     pub self_attn: Attention,
     pub post_attention_layernorm: Norm,
-    #[load(rename = "")]
     pub attention_add: Add,
     pub pre_feedforward_layernorm: Norm,
     pub mlp: FeedForward,
     pub post_feedforward_layernorm: Norm,
-    #[load(rename = "")]
     pub mlp_add: Add,
 }
 
@@ -429,20 +405,13 @@ where
 
 /// Normalizes each residual sum after attention and after feed-forward. Each child reads under the
 /// names its family gives it, as an encoder's checkpoint nests a sum's norm in its branch.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> {
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub attention_add: Add,
-    #[load(rename = "")]
     pub attention_norm: AttentionNorm,
-    #[load(rename = "")]
     pub feedforward: FeedForward,
-    #[load(rename = "")]
     pub feedforward_add: Add,
-    #[load(rename = "")]
     pub feedforward_norm: FeedForwardNorm,
 }
 
@@ -493,20 +462,13 @@ where
 }
 
 /// Computes attention and feed-forward from separately normalized copies of the same input.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add> {
-    #[load(rename = "")]
     pub attention_norm: AttentionNorm,
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub feedforward_norm: FeedForwardNorm,
-    #[load(rename = "")]
     pub feedforward: FeedForward,
-    #[load(rename = "")]
     pub branch_add: Add,
-    #[load(rename = "")]
     pub residual_add: Add,
 }
 

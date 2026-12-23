@@ -10,12 +10,14 @@
 //! - A `Served` decoder loads and reads its adapters as an [`Adapter`], the tree's type erased:
 //!   an adapter belongs to the decoder's type on a device, not to one load of it.
 
-use crate::{Checkpoint, Hbm, Host, Load, LoadError, Storage};
-use furiosa_opt_kernels::load::Context;
-use furiosa_opt_kernels::modules::lora;
-use furiosa_opt_kernels::tensor::memory::alias;
+use crate::Hbm;
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::tensor::{Dtype, Host, Storage, alias};
+use furiosa_opt_kernels::modules::lora::RANK;
 use furiosa_opt_std::prelude::*;
+use serde_json::Value;
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
@@ -24,6 +26,184 @@ use std::sync::Arc;
 /// Adapters one call runs at most: a policy, as each adds its update to every adapted projection of
 /// every row whether a row names it or not.
 pub const SLOTS: usize = 2;
+
+const FACTORS: [&str; 2] = ["lora_A.weight", "lora_B.weight"];
+
+struct LoraConfig {
+    rank: usize,
+    scale: f32,
+}
+
+struct UnsupportedField {
+    field: &'static str,
+    unset: fn(&Value) -> bool,
+    adds: &'static str,
+}
+
+impl UnsupportedField {
+    const fn new(field: &'static str, adds: &'static str) -> Self {
+        Self {
+            field,
+            unset: |value| match value {
+                Value::Null | Value::Bool(false) => true,
+                Value::Array(values) => values.is_empty(),
+                Value::Object(entries) => entries.is_empty(),
+                _ => false,
+            },
+            adds,
+        }
+    }
+}
+
+const UNSUPPORTED_FIELDS: [UnsupportedField; 15] = [
+    UnsupportedField::new("use_dora", "DoRA magnitudes"),
+    UnsupportedField {
+        field: "bias",
+        unset: |value| value.is_null() || value == "none",
+        adds: "bias terms",
+    },
+    UnsupportedField::new("lora_bias", "bias terms"),
+    UnsupportedField::new("modules_to_save", "replaced modules"),
+    UnsupportedField::new("rank_pattern", "per-module ranks"),
+    UnsupportedField::new("alpha_pattern", "per-module scales"),
+    UnsupportedField::new("fan_in_fan_out", "transposed factors"),
+    UnsupportedField::new("trainable_token_indices", "trained token embeddings"),
+    UnsupportedField::new("target_parameters", "adapted parameters"),
+    UnsupportedField::new("alora_invocation_tokens", "activated LoRA"),
+    UnsupportedField::new("use_qalora", "QA-LoRA pooling"),
+    UnsupportedField::new("layer_replication", "replicated layers"),
+    UnsupportedField::new("use_bdlora", "block-diagonal factors"),
+    UnsupportedField::new("arrow_config", "Arrow routing"),
+    UnsupportedField::new("kasa_config", "KaSA singular values"),
+];
+
+impl TryFrom<&Value> for LoraConfig {
+    type Error = LoadError;
+
+    fn try_from(config: &Value) -> Result<Self, LoadError> {
+        let name = |field: &str| format!("adapter_config.json:{field}");
+        let invalid = |field: &str, reason: String| LoadError::InvalidData {
+            name: name(field),
+            reason,
+        };
+        if let Some(kind) = config.get("peft_type").filter(|kind| *kind != "LORA") {
+            return Err(invalid("peft_type", format!("{kind}, not LORA")));
+        }
+        if let Some(UnsupportedField { field, adds, .. }) = UNSUPPORTED_FIELDS.iter().find(|item| {
+            config
+                .get(item.field)
+                .is_some_and(|value| !(item.unset)(value))
+        }) {
+            return Err(LoadError::Unsupported {
+                name: name(field),
+                reason: format!("it adds {adds}, which no term holds"),
+            });
+        }
+        let rank = (config.get("r").and_then(Value::as_u64))
+            .filter(|&rank| rank > 0)
+            .ok_or_else(|| invalid("r", "not a positive integer".into()))?
+            as usize;
+        if rank > RANK {
+            return Err(LoadError::Unsupported {
+                name: name("r"),
+                reason: format!("{rank}, past the rank {RANK} a term holds"),
+            });
+        }
+        let alpha = config
+            .get("lora_alpha")
+            .map_or(Some(8.0), Value::as_f64)
+            .ok_or_else(|| invalid("lora_alpha", "not a number".into()))?;
+        let rslora = match config.get("use_rslora") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(rslora)) => *rslora,
+            Some(other) => return Err(invalid("use_rslora", format!("{other}, not a boolean"))),
+        };
+        let denominator = match rslora {
+            true => (rank as f64).sqrt(),
+            false => rank as f64,
+        };
+        let scale = (alpha / denominator) as f32;
+        if !scale.is_finite() {
+            return Err(invalid(
+                "lora_alpha",
+                format!("{alpha} scales the update by {scale} in FP32"),
+            ));
+        }
+        Ok(Self { rank, scale })
+    }
+}
+
+fn scaled(checkpoint: &Checkpoint) -> Result<Checkpoint, LoadError> {
+    let LoraConfig { rank, scale } = LoraConfig::try_from(checkpoint.config())?;
+    let factor = |name: &str| {
+        FACTORS.iter().enumerate().find_map(|(at, factor)| {
+            let module = name.strip_suffix(factor)?.strip_suffix('.')?;
+            Some((module.to_string(), at))
+        })
+    };
+    let mut pairs: BTreeMap<String, [bool; 2]> = BTreeMap::new();
+    for (module, at) in checkpoint.names().iter().filter_map(|name| factor(name)) {
+        pairs.entry(module).or_default()[at] = true;
+    }
+    let missing: Vec<String> = pairs
+        .iter()
+        .flat_map(|(module, held)| {
+            FACTORS
+                .iter()
+                .zip(held)
+                .filter(|(_, held)| !**held)
+                .map(move |(factor, _)| format!("{module}.{factor}"))
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(LoadError::missing(missing));
+    }
+    let mut out = Checkpoint::default();
+    for name in checkpoint.names() {
+        let view = checkpoint.get(&name).expect("a name the checkpoint lists");
+        let (dtype, data) = match factor(&name) {
+            None => (view.dtype(), view.data().to_vec()),
+            Some((_, at)) => {
+                let invalid = |reason: String| LoadError::InvalidData {
+                    name: name.clone(),
+                    reason,
+                };
+                let shape = view.shape();
+                if shape.len() != 2 {
+                    return Err(invalid(format!("shape {shape:?}, not a matrix")));
+                }
+                if shape[at] != rank {
+                    let reason = format!(
+                        "shape {shape:?}, of rank {}, not the configured {rank}",
+                        shape[at]
+                    );
+                    return Err(invalid(reason));
+                }
+                let dtype = view.dtype();
+                let values = Checkpoint::floats(&view)
+                    .ok_or_else(|| invalid(format!("stored as {dtype:?}, not a float")))?;
+                let times = if at == 1 { scale } else { 1.0 };
+                let bytes = values
+                    .into_iter()
+                    .flat_map(|value| (times * value).to_le_bytes());
+                (Dtype::F32, bytes.collect())
+            }
+        };
+        out.insert(&name, dtype, view.shape(), data)
+            .expect("each name once, its bytes filling its shape");
+    }
+    Ok(out)
+}
+
+pub(super) fn load_hbm<T>(checkpoint: &Checkpoint, device: &mut Device) -> Result<T, LoadError>
+where
+    T: Transfer<In<Hbm> = T>,
+    T::In<Storage>: Load,
+{
+    let source = scaled(checkpoint)?;
+    let staged = checkpoint::load::<T::In<Storage>>(&source)?;
+    checkpoint::to_hbm::<T>(&staged, device)
+}
 
 trait ServedAdapter: Send + Sync {
     fn load_host(&self, checkpoint: &Checkpoint) -> Result<Arc<dyn LoadedHostAdapter>, LoadError>;
@@ -98,31 +278,29 @@ impl AdapterBacking {
     }
 }
 
-struct TypedServed<T, H>(PhantomData<fn() -> (T, H)>);
+struct TypedServed<T>(PhantomData<fn() -> T>);
 
-struct TypedHost<T, H> {
-    tree: H,
-    _hbm: PhantomData<fn() -> T>,
+struct TypedHost<T: Transfer> {
+    tree: T::In<Host>,
 }
 
-struct TypedHbm<T, H> {
+struct TypedHbm<T> {
     tree: T,
-    _host: PhantomData<fn() -> H>,
 }
 
 struct OpaqueHbm<A>(A);
 
-impl<T, H> ServedAdapter for TypedServed<T, H>
+impl<T> ServedAdapter for TypedServed<T>
 where
-    T: Send + Sync + 'static + for<'h> Load<&'h H>,
-    H: Send + Sync + 'static + for<'c> Load<&'c Checkpoint> + for<'h> Load<&'h T>,
+    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+    T::In<Storage>: Load,
+    T::In<Host>: Send + Sync + 'static,
 {
     fn load_host(&self, checkpoint: &Checkpoint) -> Result<Arc<dyn LoadedHostAdapter>, LoadError> {
-        let tree = lora::stage::<H>(checkpoint)?;
-        Ok(Arc::new(TypedHost::<T, H> {
-            tree,
-            _hbm: PhantomData,
-        }))
+        let source = scaled(checkpoint)?;
+        let staged = checkpoint::load::<T::In<Storage>>(&source)?;
+        let tree = checkpoint::to_host::<T>(&staged)?;
+        Ok(Arc::new(TypedHost::<T> { tree }))
     }
 
     fn load_hbm(
@@ -130,43 +308,34 @@ where
         checkpoint: &Checkpoint,
         device: &mut Device,
     ) -> Result<Arc<dyn LoadedHbmAdapter>, LoadError> {
-        let tree = lora::load::<T, H>(checkpoint, device)?;
-        Ok(Arc::new(TypedHbm::<T, H> {
-            tree,
-            _host: PhantomData,
-        }))
+        let tree = load_hbm::<T>(checkpoint, device)?;
+        Ok(Arc::new(TypedHbm::<T> { tree }))
     }
 }
 
-impl<T, H> LoadedHostAdapter for TypedHost<T, H>
+impl<T> LoadedHostAdapter for TypedHost<T>
 where
-    T: Send + Sync + 'static + for<'h> Load<&'h H>,
-    H: Send + Sync + 'static + for<'h> Load<&'h T>,
+    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+    T::In<Host>: Send + Sync + 'static,
 {
     fn to_hbm(&self, device: &mut Device) -> Result<Arc<dyn LoadedHbmAdapter>, LoadError> {
-        let tree = T::load(&mut Context::new(device), &self.tree)?;
-        Ok(Arc::new(TypedHbm::<T, H> {
-            tree,
-            _host: PhantomData,
-        }))
+        let tree = checkpoint::upload::<T>(&self.tree, device)?;
+        Ok(Arc::new(TypedHbm::<T> { tree }))
     }
 }
 
-impl<T, H> LoadedHbmAdapter for TypedHbm<T, H>
+impl<T> LoadedHbmAdapter for TypedHbm<T>
 where
-    T: Send + Sync + 'static + for<'h> Load<&'h H>,
-    H: Send + Sync + 'static + for<'h> Load<&'h T>,
+    T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+    T::In<Host>: Send + Sync + 'static,
 {
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
         &self.tree
     }
 
     fn to_host(&self, device: &mut Device) -> Result<Arc<dyn LoadedHostAdapter>, LoadError> {
-        let tree = H::load(&mut Context::new(device), &self.tree)?;
-        Ok(Arc::new(TypedHost::<T, H> {
-            tree,
-            _hbm: PhantomData,
-        }))
+        let tree = checkpoint::download::<T>(&self.tree, device)?;
+        Ok(Arc::new(TypedHost::<T> { tree }))
     }
 }
 
@@ -221,15 +390,16 @@ impl<M> Eq for Adapter<M> {}
 pub type Loader = fn(&Checkpoint, &mut Device) -> Result<Adapter<Hbm>, LoadError>;
 
 impl Adapter<Storage> {
-    pub(super) fn open_typed<T, H>(checkpoint: &Checkpoint) -> Result<Self, LoadError>
+    pub(super) fn open_typed<T>(checkpoint: &Checkpoint) -> Result<Self, LoadError>
     where
-        T: Send + Sync + 'static + for<'h> Load<&'h H>,
-        H: Send + Sync + 'static + for<'c> Load<&'c Checkpoint> + for<'h> Load<&'h T>,
+        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+        T::In<Storage>: Load,
+        T::In<Host>: Send + Sync + 'static,
     {
-        let _ = lora::Config::try_from(checkpoint.config())?;
+        let _ = LoraConfig::try_from(checkpoint.config())?;
         Ok(Self {
             backing: AdapterBacking::Storage(Arc::new(StagedSource {
-                served: Arc::new(TypedServed::<T, H>(PhantomData)),
+                served: Arc::new(TypedServed::<T>(PhantomData)),
                 checkpoint: checkpoint.clone(),
             })),
             _tier: PhantomData,
@@ -277,16 +447,13 @@ impl Adapter<Hbm> {
         }
     }
 
-    pub(super) fn from_typed<T, H>(tree: T) -> Self
+    pub(super) fn from_typed<T>(tree: T) -> Self
     where
-        T: Send + Sync + 'static + for<'h> Load<&'h H>,
-        H: Send + Sync + 'static + for<'h> Load<&'h T>,
+        T: Transfer<In<Hbm> = T> + Send + Sync + 'static,
+        T::In<Host>: Send + Sync + 'static,
     {
         Self {
-            backing: AdapterBacking::Hbm(Arc::new(TypedHbm::<T, H> {
-                tree,
-                _host: PhantomData,
-            })),
+            backing: AdapterBacking::Hbm(Arc::new(TypedHbm::<T> { tree })),
             _tier: PhantomData,
         }
     }
@@ -376,25 +543,44 @@ pub(super) fn selected<R: AxisName, K: AxisName>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkpoint::{LeafOp, Loader as CheckpointLoader, OverwriteOp, Path, ZipOp};
+    use furiosa_opt_kernels::tensor::memory::Memory;
 
-    struct MockHost(u32);
-    struct MockHbm(u32);
+    struct MockTree(u32);
 
-    impl<'c> Load<&'c Checkpoint> for MockHost {
-        fn load(_: &mut Context<'_>, _: &'c Checkpoint) -> Result<Self, LoadError> {
+    impl Load for MockTree {
+        fn load(_: &mut CheckpointLoader<'_>) -> Result<Self, LoadError> {
             Ok(Self(7))
         }
     }
 
-    impl<'h> Load<&'h MockHost> for MockHbm {
-        fn load(_: &mut Context<'_>, from: &'h MockHost) -> Result<Self, LoadError> {
+    impl Transfer for MockTree {
+        type In<X: Memory> = Self;
+
+        fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+            from: &'a Self,
+            _: &mut O,
+            _: &mut Path,
+        ) -> Result<Self, LoadError> {
             Ok(Self(from.0))
         }
-    }
 
-    impl<'h> Load<&'h MockHbm> for MockHost {
-        fn load(_: &mut Context<'_>, from: &'h MockHbm) -> Result<Self, LoadError> {
-            Ok(Self(from.0))
+        fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
+            base: &'a Self,
+            _: &'a Self,
+            _: &mut O,
+            _: &mut Path,
+        ) -> Result<Self, LoadError> {
+            Ok(Self(base.0))
+        }
+
+        fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+            _: &mut Self,
+            _: &'a Self,
+            _: &mut O,
+            _: &mut Path,
+        ) -> Result<(), LoadError> {
+            Ok(())
         }
     }
 
@@ -428,18 +614,18 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            Adapter::<Storage>::open_typed::<MockHbm, MockHost>(&invalid),
+            Adapter::<Storage>::open_typed::<MockTree>(&invalid),
             Err(LoadError::Unsupported { name, .. }) if name == "adapter_config.json:r"
         ));
 
-        let storage = Adapter::<Storage>::open_typed::<MockHbm, MockHost>(&valid).unwrap();
+        let storage = Adapter::<Storage>::open_typed::<MockTree>(&valid).unwrap();
         assert_eq!(storage, storage.clone());
         let host = storage.to_host().unwrap();
         assert_eq!(host, host.clone());
 
         let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
         let hbm = host.to_hbm(&mut device).unwrap();
-        assert_eq!(hbm.of::<MockHbm>()?.0, 7);
+        assert_eq!(hbm.of::<MockTree>()?.0, 7);
         assert_eq!(
             hbm.of::<u32>().err().unwrap().kind(),
             io::ErrorKind::InvalidInput
@@ -449,11 +635,11 @@ mod tests {
             .unwrap()
             .to_hbm(&mut device)
             .unwrap();
-        assert_eq!(roundtrip.of::<MockHbm>()?.0, 7);
+        assert_eq!(roundtrip.of::<MockTree>()?.0, 7);
         assert_ne!(hbm, roundtrip);
 
         let direct = storage.to_hbm(&mut device).unwrap();
-        assert_eq!(direct.of::<MockHbm>()?.0, 7);
+        assert_eq!(direct.of::<MockTree>()?.0, 7);
 
         let opaque = Adapter::new(42u32);
         assert_eq!(opaque, opaque.clone());

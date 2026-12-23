@@ -1,7 +1,8 @@
 //! Encoder-decoder memory: cross layers write the encoded source once and read it on later calls.
 
+use crate::Module;
+use crate::modules::generic::{Branch, Interleave, Layers, Rolled};
 use crate::modules::language::Backbone;
-use crate::{Branch, Interleave, Layers, Module, Rolled};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 impl<Embedding, Text, Cross, const TEXT: usize, const CROSS: usize, const ORDER: &'static [Branch]>

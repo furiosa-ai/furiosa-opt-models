@@ -1,10 +1,8 @@
 //! Elementwise functions over bounded device-memory windows: FP32 arithmetic, rounded once to the
 //! source element type.
 
-use crate::load::Load;
 use crate::ops::normalization::Chunk;
 use crate::specialize::pointwise;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -24,7 +22,7 @@ pub mod subtract;
 pub mod sum;
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Default, DeviceSend)]
 pub struct SwiGlu;
 
 /// Flattened logical element count, independent of the input's named axes.

@@ -2,14 +2,13 @@
 
 use super::{Float, Segment, Width, Window};
 use crate::Module;
-use crate::load::Load;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// `min(max(x, Lower), Upper)` with [`F32`] bounds, preserving any input chip mapping.
-#[derive(DeviceSend, Load)]
-pub struct Clamp<Lower, Upper>(PhantomData<(Lower, Upper)>);
+#[derive(DeviceSend)]
+pub struct Clamp<Lower, Upper>(pub PhantomData<(Lower, Upper)>);
 
 impl<Lower, Upper> Default for Clamp<Lower, Upper> {
     fn default() -> Self {

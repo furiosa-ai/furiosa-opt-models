@@ -3,7 +3,6 @@
 use core::borrow::Borrow;
 use core::f32::consts::TAU;
 use core::marker::PhantomData;
-use std::f64::consts::PI;
 
 use furiosa_opt_std::prelude::*;
 
@@ -11,15 +10,11 @@ use super::Term;
 use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
 use super::transpose::INTEGER;
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 
-/// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, from the
-/// checkpoint's log-scale `alpha` and `beta`, each held as `I` or `F`, owned or borrowed.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(I, F))]
+/// Per-channel SnakeBeta parameters in the fixed-point forms its activation reads, each held as
+/// `I` or `F`, owned or borrowed.
+#[derive(DeviceSend)]
 pub struct Snake<
     C: AxisName,
     X: M = Chip,
@@ -33,88 +28,6 @@ pub struct Snake<
     /// `-1 / (2 (beta + 1e-9))`.
     pub weight: F,
     pub shape: PhantomData<fn() -> (C, X)>,
-}
-
-/// The fixed-point forms of `alpha` and `beta` on every chip of `X`.
-type Forms<C, X> = (
-    HostTensor<i32, m![{ X }, { m![C] }]>,
-    HostTensor<i32, m![{ X }, { m![C] }]>,
-    HostTensor<f32, m![{ X }, { m![C] }]>,
-);
-
-impl<C: AxisName, X: M + 'static, I, F> Snake<C, X, I, F> {
-    /// The forms of the log-scale `alpha` and `beta` at the context's position, F32 or BF16.
-    // TODO: read the values only for a leaf that holds bytes, as a converted leaf's build does.
-    fn forms(source: &Checkpoint, context: &mut Context<'_>) -> Result<Forms<C, X>, LoadError> {
-        let mut children = Children::default();
-        let alpha = context.field("alpha", "alpha", |cx| cx.floats(source, &[C::SIZE]));
-        let alpha = children.ask(alpha)?;
-        let beta = context.field("beta", "beta", |cx| cx.floats(source, &[C::SIZE]));
-        let beta = children.ask(beta)?;
-        let (alpha, beta) = children.node(alpha.zip(beta))?;
-        let fixed = |value: f64, bits: i32| (value * 2f64.powi(bits)).round_ties_even() as i32;
-        let period = |a: &f32| fixed(f64::from(*a).exp() / PI, 30);
-        let periods: Vec<i32> = alpha.iter().map(period).collect();
-        let scale = |b: &f32| 0.5 / (f64::from(*b).exp() + 1e-9);
-        let offset: Vec<i32> = beta.iter().map(|b| fixed(scale(b), 21)).collect();
-        let weight: Vec<f32> = beta.iter().map(|b| -scale(b) as f32).collect();
-        Ok((
-            HostTensor::from_vec(periods.repeat(X::SIZE)),
-            HostTensor::from_vec(offset.repeat(X::SIZE)),
-            HostTensor::from_vec(weight.repeat(X::SIZE)),
-        ))
-    }
-}
-
-/// The three forms of `alpha` and `beta`.
-/// By hand, with the update below: one read fills three leaves, which no field attribute does.
-impl<'a, C: AxisName, X: M + 'static, I, F> Load<&'a Checkpoint> for Snake<C, X, I, F>
-where
-    I: Load<HostTensor<i32, m![{ X }, { m![C] }]>>,
-    F: Load<HostTensor<f32, m![{ X }, { m![C] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let (periods, offset, weight) = Self::forms(from, cx)?;
-            Ok(Self {
-                periods: cx.field("periods", "", |cx| I::load(cx, periods))?,
-                offset: cx.field("offset", "", |cx| I::load(cx, offset))?,
-                weight: cx.field("weight", "", |cx| F::load(cx, weight))?,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-/// The three forms written in place, one rule of an update.
-impl<'t, 's, C: AxisName, X: M + 'static, I, F> Load<(&'t mut Snake<C, X, I, F>, &'s Checkpoint)>
-    for &'t mut Snake<C, X, I, F>
-where
-    for<'u> &'u mut I: Load<(&'u mut I, HostTensor<i32, m![{ X }, { m![C] }]>)>,
-    for<'u> &'u mut F: Load<(&'u mut F, HostTensor<f32, m![{ X }, { m![C] }]>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Snake<C, X, I, F>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            if let Some((periods, offset, weight)) =
-                cx.optional(|cx| Snake::<C, X, I, F>::forms(from, cx))?
-            {
-                cx.field("periods", "", |cx| {
-                    <&mut I as Load<_>>::load(cx, (&mut into.periods, periods))
-                })?;
-                cx.field("offset", "", |cx| {
-                    <&mut I as Load<_>>::load(cx, (&mut into.offset, offset))
-                })?;
-                cx.field("weight", "", |cx| {
-                    <&mut F as Load<_>>::load(cx, (&mut into.weight, weight))
-                })?;
-            }
-            Ok(())
-        })?;
-        Ok(into)
-    }
 }
 
 /// `u + sin^2(alpha u) / (beta + 1e-9)` as `u + (1 - cos(2 pi frac(alpha u / pi))) / (2 beta)`,

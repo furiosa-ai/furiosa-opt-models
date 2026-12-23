@@ -2,12 +2,10 @@
 
 use super::{Joint, Projection, QkvSource};
 use crate::Module;
-use crate::load::Load;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
 use crate::ops::linear::{self, Linear};
 use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live, Partitioned};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Shard;
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
@@ -16,13 +14,8 @@ use furiosa_opt_std::prelude::*;
 /// The projection stores establish a contiguous work interval without a separate HBM copy.
 /// Input intervals must start at zero and contain whole contraction blocks; every input row
 /// within that work, including semantic padding, must be initialized.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(P))]
-pub struct Joined<P>(
-    #[load(rename = "")]
-    #[residency(transparent)]
-    pub P,
-);
+#[derive(DeviceSend)]
+pub struct Joined<P>(pub P);
 
 impl<
     'x,

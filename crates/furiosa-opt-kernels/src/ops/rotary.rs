@@ -2,11 +2,8 @@
 //! position.
 
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::modules::generic::collection::View;
 use crate::ops::pointwise::cast::Convert;
 use crate::tensor::mapping::Packet;
-use crate::tensor::memory::residency::Residency;
 use core::borrow::Borrow;
 use core::f32::consts::FRAC_PI_2;
 use core::f32::consts::TAU;
@@ -332,28 +329,24 @@ type CoefficientSlices<Rows, Rotated, Chips = Chip> =
 
 /// Produce each row's rotation from the frequency of each rotated coordinate and the row's token
 /// position; each constant is held as `T`: the HBM tensor, or a borrow of it in a borrowed tree.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(T))]
+#[derive(DeviceSend)]
 pub struct Coefficients<Rotated: AxisName, Chips: M = Chip, T = Parameters<Rotated, Chips>> {
     /// The first input half's coefficients.
-    low: Component<T>,
+    pub low: Component<T>,
     /// The second input half's coefficients.
-    high: Component<T>,
+    pub high: Component<T>,
     /// The amplitude of every coefficient, on each coordinate.
-    amplitude: T,
-    shape: core::marker::PhantomData<fn() -> (Rotated, Chips)>,
+    pub amplitude: T,
+    pub shape: core::marker::PhantomData<fn() -> (Rotated, Chips)>,
 }
 
 /// The constants of one half's coefficients: the sine of each angle times `sign` plus `phase`.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(T))]
+#[derive(DeviceSend)]
 pub struct Component<T> {
     /// Phase shifts in radians.
-    phase: T,
+    pub phase: T,
     /// Angle multipliers.
-    sign: T,
+    pub sign: T,
 }
 
 impl<Rotated: AxisName, Chips: M, T> Coefficients<Rotated, Chips, T> {
@@ -367,45 +360,6 @@ impl<Rotated: AxisName, Chips: M, T> Coefficients<Rotated, Chips, T> {
             &high.sign,
             &self.amplitude,
         ]
-    }
-}
-
-/// The constants of a rotation at the amplitude of `frequencies`, as no checkpoint stores them.
-impl<'f, Rotated: AxisName, Chips: M, T> Load<&'f PairFrequencies<Rotated>>
-    for Coefficients<Rotated, Chips, T>
-where
-    T: Load<HostTensor<f32, m![{ Chips }, { m![Rotated] }]>>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        frequencies: &'f PairFrequencies<Rotated>,
-    ) -> Result<Self, LoadError> {
-        const { assert!(Rotated::SIZE > 0 && Rotated::SIZE.is_multiple_of(16)) };
-        let halves = |first: f32, second: f32| -> Vec<f32> {
-            let half = |i| if i < Rotated::SIZE / 2 { first } else { second };
-            (0..Rotated::SIZE)
-                .map(half)
-                .collect::<Vec<_>>()
-                .repeat(Chips::SIZE)
-        };
-        let constant = |cx: &mut Context<'_>, name: &str, values: Vec<f32>| {
-            cx.field(name, name, |cx| T::load(cx, HostTensor::from_vec(values)))
-        };
-        let component = |cx: &mut Context<'_>, (phase, sign): (Vec<f32>, Vec<f32>)| {
-            Ok(Component {
-                phase: constant(cx, "phase", phase)?,
-                sign: constant(cx, "sign", sign)?,
-            })
-        };
-        let amplitude = frequencies.amplitude();
-        let low = (halves(FRAC_PI_2, 0.0), halves(1.0, 1.0));
-        let high = (halves(0.0, FRAC_PI_2), halves(-1.0, 1.0));
-        Ok(Self {
-            low: context.field("low", "low", |cx| component(cx, low))?,
-            high: context.field("high", "high", |cx| component(cx, high))?,
-            amplitude: constant(context, "amplitude", halves(amplitude, amplitude))?,
-            shape: core::marker::PhantomData,
-        })
     }
 }
 
@@ -1124,10 +1078,29 @@ mod tests {
         device: &mut Device,
         amplitude: f32,
     ) -> super::Coefficients<Rotated> {
-        let pairs = vec![1.0; Rotated::SIZE / 2];
-        let frequencies = super::PairFrequencies::<Rotated>::new(&pairs, amplitude.into()).unwrap();
-        let mut context = crate::load::Context::new(device);
-        crate::load::Load::load(&mut context, &frequencies).unwrap()
+        let halves = |first: f32, second: f32| -> Vec<f32> {
+            (0..Rotated::SIZE)
+                .map(|i| if i < Rotated::SIZE / 2 { first } else { second })
+                .collect()
+        };
+        let upload = async |device: &mut Device, values: Vec<f32>| {
+            HostTensor::<f32, m![Rotated]>::from_vec(values)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap()
+        };
+        super::Coefficients {
+            low: super::Component {
+                phase: upload(device, halves(FRAC_PI_2, 0.0)).await,
+                sign: upload(device, halves(1.0, 1.0)).await,
+            },
+            high: super::Component {
+                phase: upload(device, halves(0.0, FRAC_PI_2)).await,
+                sign: upload(device, halves(-1.0, 1.0)).await,
+            },
+            amplitude: upload(device, halves(amplitude, amplitude)).await,
+            shape: core::marker::PhantomData,
+        }
     }
 
     async fn check_coefficients<Head: AxisName, Rotated: AxisName>(
@@ -1414,9 +1387,9 @@ type HeadTile<Heads, Head, D = bf16, Chips = Chip> =
 
 /// Rotate the first Rotated/2 pairs across the two Head/2 halves by each row's rotation; `D` is
 /// the element type of the rotated key output.
-#[derive(DeviceSend, Load, Residency)]
+#[derive(DeviceSend)]
 pub struct Rotary<Head: AxisName, Rotated: AxisName = Head, D: Scalar = bf16, Chips: M = Chip>(
-    PhantomData<(Head, Rotated, D, Chips)>,
+    pub PhantomData<(Head, Rotated, D, Chips)>,
 );
 
 impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Rotary<Head, Rotated, D, Chips> {
@@ -1871,22 +1844,6 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Default
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M, const N: usize> View<N>
-    for Rotary<Head, Rotated, D, Chips>
-{
-    type Storage = ();
-    type Layer = Self;
-    const IN_PLACE: bool = true;
-
-    fn view(_: &(), _: usize) -> Self {
-        Self::new()
-    }
-
-    fn stack(_: [Self; N], _: &mut Context<'_>) -> Result<(), LoadError> {
-        Ok(())
-    }
-}
-
 /// Each of `Rows` rows' rotation over the rotated dimensions: `[cos | sin]` for the first input
 /// half and `[-sin | cos]` for the second.
 #[derive(DeviceSend)]
@@ -2287,59 +2244,6 @@ pub struct SplitHalf<Head: AxisName, Frequency = HbmTensor<f32, m![1], m![Head /
     pub head: PhantomData<Head>,
 }
 
-impl<'a, Head: AxisName, T: Load<&'a B>, B> Load<&'a SplitHalf<Head, B>> for SplitHalf<Head, T> {
-    fn load(context: &mut Context<'_>, from: &'a SplitHalf<Head, B>) -> Result<Self, LoadError> {
-        Ok(Self {
-            frequency: context.field("frequency", "", |cx| T::load(cx, &from.frequency))?,
-            head: PhantomData,
-        })
-    }
-}
-
-impl<'a, 's, Head: AxisName, T: Load<&'a T>> Load<(&'a SplitHalf<Head, T>, &'s Checkpoint)>
-    for SplitHalf<Head, T>
-{
-    fn load(
-        context: &mut Context<'_>,
-        (old, from): (&'a SplitHalf<Head, T>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            Ok(Self {
-                frequency: cx.field("frequency", "", |cx| T::load(cx, &old.frequency))?,
-                head: PhantomData,
-            })
-        })
-    }
-}
-
-impl<'t, 's, Head: AxisName, T> Load<(&'t mut SplitHalf<Head, T>, &'s Checkpoint)>
-    for &'t mut SplitHalf<Head, T>
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut SplitHalf<Head, T>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |_| Ok::<(), LoadError>(()))?;
-        Ok(into)
-    }
-}
-
-impl<'t, Head: AxisName, T> Load<(&'t mut SplitHalf<Head, T>, SplitHalf<Head, T>)>
-    for &'t mut SplitHalf<Head, T>
-where
-    for<'u> &'u mut T: Load<(&'u mut T, T)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut SplitHalf<Head, T>, SplitHalf<Head, T>),
-    ) -> Result<Self, LoadError> {
-        context.field("frequency", "", |cx| {
-            <&mut T as Load<(&mut T, T)>>::load(cx, (&mut into.frequency, from.frequency))
-        })?;
-        Ok(into)
-    }
-}
-
 impl<D: Scalar, Head: AxisName, Q: AxisName, K: AxisName, R: AxisName>
     crate::Module<(
         (HbmTensor<D, m![1], m![R, Q]>, HbmTensor<D, m![1], m![R, K]>),
@@ -2446,7 +2350,6 @@ impl<R: AxisName> PairFrequencies<R> {
 pub mod group {
     use super::SplitHalf;
     use crate::Module;
-    use crate::load::{Context, Load, LoadError};
     use crate::modules::generic::Either;
     use crate::ops::linear::query::group::Group;
     use crate::ops::linear::query::{Cluster, SpreadCopies, Tile, fp8};
@@ -2491,66 +2394,6 @@ pub mod group {
         }
     }
 
-    impl<Head: AxisName, T> SplitHalf<Head, T> {
-        fn table<Position: AxisName>(
-            context: &mut Context<'_>,
-            frequencies: &super::PairFrequencies<Head>,
-        ) -> Result<Self, LoadError>
-        where
-            T: Load<
-                HostTensor<
-                    bf16,
-                    m![{ Chip }, {
-                        m![Position, { Symbol<super::Row<Head>> }, OutputHalf, InputHalf]
-                    }],
-                >,
-            >,
-        {
-            let amplitude = f64::from(frequencies.amplitude());
-            let pairs = frequencies.pairs();
-            let table = (0..Position::SIZE).flat_map(|position| {
-                pairs.iter().flat_map(move |&frequency| {
-                    let (sin, cos) = f64::from(position as f32 * frequency).sin_cos();
-                    [cos, -sin, sin, cos].map(|value| bf16::from_f32((amplitude * value) as f32))
-                })
-            });
-            let table = HostTensor::<
-                bf16,
-                m![{ Chip }, {
-                    m![Position, { Symbol<super::Row<Head>> }, OutputHalf, InputHalf]
-                }],
-            >::from_vec(table.collect::<Vec<_>>().repeat(Chip::SIZE));
-            Ok(Self {
-                frequency: context.field("frequency", "", |cx| Load::load(cx, table))?,
-                head: PhantomData,
-            })
-        }
-    }
-
-    /// Each position's rotation at `frequencies`: pair `j` of position `p` turns by `p f_j`, an
-    /// output half the sum over the input halves of `[[cos, -sin], [sin, cos]]` times them, scaled
-    /// by the frequencies' amplitude, for every position the compiled `Position` holds.
-    impl<'f, Head: AxisName, Position: AxisName> Load<&'f super::PairFrequencies<Head>>
-        for SplitHalf<Head, Table<Position, super::Row<Head>>>
-    {
-        fn load(
-            context: &mut Context<'_>,
-            frequencies: &'f super::PairFrequencies<Head>,
-        ) -> Result<Self, LoadError> {
-            Self::table::<Position>(context, frequencies)
-        }
-    }
-
-    impl<'f, Head: AxisName, Position: AxisName> Load<&'f super::PairFrequencies<Head>>
-        for SplitHalf<Head, HostTable<Position, super::Row<Head>>>
-    {
-        fn load(
-            context: &mut Context<'_>,
-            frequencies: &'f super::PairFrequencies<Head>,
-        ) -> Result<Self, LoadError> {
-            Self::table::<Position>(context, frequencies)
-        }
-    }
     pub(crate) type Rotation<S, Half> =
         HbmTensor<bf16, Chip, m![S, Tile, OutputHalf, InputHalf, Half]>;
     pub(crate) type Coefficients<C, P, Half> =
@@ -2944,105 +2787,6 @@ pub mod group {
             }
         }
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::load::Checkpoint;
-
-        axes![
-            Position = 4,
-            Head = 8,
-            LlamaHead = 128,
-            LlamaPosition = 8193
-        ];
-
-        /// Every position's rotation loads as `[[cos, -sin], [sin, cos]]` of each pair's angle,
-        /// scaled by the frequencies' amplitude.
-        #[tokio::test(flavor = "current_thread")]
-        async fn loads_every_positions_rotation() {
-            type Rotation = SplitHalf<Head, Table<Position, super::super::Row<Head>>>;
-            let _lease = crate::tests::DEVICE.lock().await;
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let pairs: Vec<f64> = (0..Head::SIZE / 2)
-                .map(|pair| 1e4f64.powf(-2.0 * pair as f64 / Head::SIZE as f64))
-                .collect();
-            let amplitude = 1.25;
-            let frequencies =
-                super::super::PairFrequencies::<Head>::new(&pairs, amplitude).unwrap();
-            let rotation: Rotation =
-                Load::load(&mut Context::new(&mut device), &frequencies).unwrap();
-            let table = rotation
-                .frequency
-                .to_host::<m![Position, { Symbol<super::super::Row<Head>> }, OutputHalf, InputHalf]>(
-                    &mut device.pdma,
-                )
-                .await
-                .unwrap()
-                .into_vec();
-            for (index, found) in table.iter().enumerate() {
-                let (position, pair, cell) = (
-                    index / (pairs.len() * 4),
-                    index / 4 % pairs.len(),
-                    index % 4,
-                );
-                let angle = position as f64 * pairs[pair];
-                let expected =
-                    amplitude * [angle.cos(), -angle.sin(), angle.sin(), angle.cos()][cell];
-                let error = (f64::from(found.to_f32()) - expected).abs();
-                assert!(error <= 2f64.powi(-7), "{index}: {found:?} vs {expected}");
-            }
-        }
-        #[tokio::test(flavor = "current_thread")]
-        async fn loads_llama3_scaled_rotation_coefficients() {
-            let _lease = crate::tests::DEVICE.lock().await;
-            let config = serde_json::json!({
-                "max_position_embeddings": 131072, "rope_theta": 500000.0,
-                "rope_scaling": {
-                    "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0,
-                    "high_freq_factor": 4.0, "original_max_position_embeddings": 8192,
-                },
-            });
-            let directory = tempfile::tempdir().unwrap();
-            let checkpoint = Checkpoint::new(directory.path(), Some(config)).unwrap();
-            let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let rotation: SplitHalf<LlamaHead, Table<LlamaPosition, super::super::Row<LlamaHead>>> =
-                checkpoint.load(&mut device).unwrap();
-            let table = rotation
-                .frequency
-                .to_host::<m![LlamaPosition, { Symbol<super::super::Row<LlamaHead>> }, OutputHalf, InputHalf]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            // Published Llama 3.1 rule: preserve short wavelengths, divide long ones by eight,
-            // and interpolate between the original 8192-token context's two thresholds.
-            for position in [0, 1, 1024, 8192] {
-                for pair in 0..64 {
-                    let base = 500_000_f64.powf(-2.0 * pair as f64 / 128.0);
-                    let wavelength = std::f64::consts::TAU / base;
-                    let frequency = if wavelength < 8192.0 / 4.0 {
-                        base
-                    } else if wavelength > 8192.0 {
-                        base / 8.0
-                    } else {
-                        let smooth = (8192.0 / wavelength - 1.0) / 3.0;
-                        (1.0 - smooth) * base / 8.0 + smooth * base
-                    };
-                    let angle = f64::from(position as f32 * frequency as f32);
-                    for (cell, expected) in [angle.cos(), -angle.sin(), angle.sin(), angle.cos()]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        assert_eq!(
-                            table[(position * 64 + pair) * 4 + cell],
-                            bf16::from_f32(expected as f32),
-                            "position={position} pair={pair} cell={cell}",
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// NeoX rotation of a contiguous head prefix, preserving the remaining dimensions.
@@ -3130,279 +2874,6 @@ mod frequencies {
         ] {
             let refusal = PairFrequencies::<Head>::new(&refused, amplitude).unwrap_err();
             assert_eq!(refusal.kind(), ErrorKind::Unsupported, "{refusal}");
-        }
-    }
-
-    /// A rescaled spectrum's bound frequencies give its coefficients on device at the first
-    /// position, on either side of its trained context and at the last admitted one, a spectrum
-    /// whose first pair turns at half speed included; its unscaled spectrum misses them past the
-    /// trained context.
-    #[tokio::test(flavor = "current_thread")]
-    async fn writes_rescaled_coefficients() {
-        use crate::models::config::{parse, scaling::Spectrum};
-        use crate::tensor::axis::Eight;
-        use std::f64::consts::TAU;
-        let yarn = serde_json::json!({"rope_parameters": {
-            "rope_type": "yarn", "rope_theta": 1e9, "factor": 16.0, "mscale": 1.0,
-            "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
-        }});
-        let llama3 = serde_json::json!({"rope_theta": 1e6, "rope_scaling": {
-            "rope_type": "llama3", "factor": 16.0, "low_freq_factor": 1.0,
-            "high_freq_factor": 4.0, "original_max_position_embeddings": 8192,
-        }});
-        let halved = serde_json::json!({"rope_parameters": {
-            "rope_type": "proportional", "rope_theta": 1e4, "factor": 2.0,
-        }});
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(super::tests::positioned.topology());
-        let coefficients = super::tests::coefficients::<Head>(&mut device, 1.0).await;
-        for (document, original, admitted) in [
-            (yarn, 16384, 262144),
-            (llama3, 8192, 131072),
-            (halved, 1, 4096),
-        ] {
-            let spectrum: Spectrum = parse(&document).unwrap();
-            let frequencies = spectrum.frequencies(Head::SIZE, Head::SIZE).unwrap();
-            let positions = [
-                0,
-                1,
-                original - 1,
-                original,
-                original + 1,
-                2 * original,
-                admitted / 2,
-                admitted - 1,
-            ];
-            let unscaled =
-                PairFrequencies::<Head>::unscaled::<Head>(spectrum.theta().get()).unwrap();
-            for (bound, matches) in [
-                (spectrum.bind::<Head, Head>().unwrap(), true),
-                (unscaled, false),
-            ] {
-                let frequency: super::Scalars<Eight, Head> =
-                    HostTensor::<f32, m![Eight, Head]>::from_vec(
-                        bound.coordinates().repeat(Eight::SIZE),
-                    )
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                let position: super::Scalars<Eight, Head> =
-                    HostTensor::<f32, m![Eight, Head]>::from_vec(
-                        positions
-                            .iter()
-                            .flat_map(|&at| iter::repeat_n(at as f32, Head::SIZE)),
-                    )
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                let (low, high) = launch(
-                    positioned,
-                    (&mut device, &coefficients, &frequency, &position),
-                )
-                .await
-                .unwrap();
-                let mut tables = Vec::new();
-                for table in [low, high] {
-                    let values = table.to_host::<m![Eight, Head]>(&mut device.pdma).await;
-                    tables.push(values.unwrap().into_vec());
-                }
-                let half = Head::SIZE / 2;
-                let matched = positions.iter().enumerate().all(|(row, &at)| {
-                    (0..Head::SIZE).all(|lane| {
-                        let angle = at as f64 * frequencies[lane % half];
-                        let exact = match lane < half {
-                            true => [angle.cos(), -angle.sin()],
-                            false => [angle.sin(), angle.cos()],
-                        };
-                        // BF16 rounding, then F32 rounding of the frequency and of the reduction
-                        // to one turn, both growing with the angle.
-                        let reduction = match angle >= TAU {
-                            true => 4.0 * f64::from(f32::EPSILON) + 1e-6 / TAU,
-                            false => 0.0,
-                        };
-                        exact.iter().zip(&tables).all(|(&value, found)| {
-                            let found = f64::from(found[row * Head::SIZE + lane].to_f32());
-                            let tolerance = value.abs() * 2f64.powi(-8)
-                                + 2f64.powi(-12)
-                                + angle * (4e-7 + reduction);
-                            (found - value).abs() <= tolerance
-                        })
-                    })
-                });
-                assert_eq!(matched, matches, "{document}: {bound:?}");
-            }
-        }
-    }
-
-    /// Qwen3's coefficients under YaRN and linear scaling are Transformers 5.14.1's cos and sin,
-    /// attention scaling included, on both sides of the 32768 trained and 40960 declared positions.
-    #[tokio::test(flavor = "current_thread")]
-    async fn matches_transformers_rotary_embedding() {
-        use crate::models::config::{parse, scaling::Spectrum};
-        use crate::tensor::axis::Eight;
-        use serde_json::json;
-        use std::f64::consts::TAU;
-        const POSITIONS: [usize; 8] = [0, 1, 32767, 32768, 40959, 40960, 65536, 131071];
-        const PAIRS: [usize; 4] = [0, 1, 31, 63];
-        // `Qwen3RotaryEmbedding(config)(x, positions)` in F32, Qwen3-0.6B's config with the
-        // `rope_scaling` beside it: (cos, sin) of each of `PAIRS` at each of `POSITIONS`.
-        const YARN: [[(f32, f32); 4]; 8] = [
-            [(1.1386294, 0.0); 4],
-            [
-                (0.61520416, 0.9581236),
-                (0.7885053, 0.8214234),
-                (1.1386291, 9.142735e-4),
-                (1.1386294, 3.5324206e-7),
-            ],
-            [
-                (1.118434, 0.21350048),
-                (-1.1369075, 0.06259694),
-                (0.43600324, 1.0518452),
-                (1.1385705, 0.011574483),
-            ],
-            [
-                (0.424638, 1.0564846),
-                (-0.8318507, -0.7774969),
-                (0.4351585, 1.0521948),
-                (1.1385705, 0.011574836),
-            ],
-            [
-                (0.53162295, -1.0069033),
-                (0.690014, 0.90573597),
-                (0.11173727, 1.1331335),
-                (1.1385375, 0.014468052),
-            ],
-            [
-                (1.134517, -0.09668686),
-                (-0.17427416, 1.1252136),
-                (0.11082949, 1.1332228),
-                (1.1385375, 0.014468406),
-            ],
-            [
-                (-0.82190233, 0.7880061),
-                (0.07682404, 1.1360348),
-                (-0.806014, 0.8042503),
-                (1.1383941, 0.023148477),
-            ],
-            [
-                (-0.9313801, -0.6549871),
-                (-0.67179704, 0.919329),
-                (0.0015820703, -1.1386284),
-                (1.1376883, 0.046287034),
-            ],
-        ];
-        const LINEAR: [[(f32, f32); 4]; 8] = [
-            [(1.0, 0.0); 4],
-            [
-                (0.95156795, 0.30743852),
-                (0.9684591, 0.24917248),
-                (0.99999994, 3.877931e-4),
-                (1.0, 3.8779305e-7),
-            ],
-            [
-                (-0.32759252, -0.9448191),
-                (-0.17820404, 0.98399353),
-                (0.9901538, 0.13998385),
-                (0.9999193, 0.012706473),
-            ],
-            [
-                (-0.021252776, -0.99977416),
-                (-0.41788322, 0.90850073),
-                (0.9900994, 0.14036816),
-                (0.9999193, 0.012706861),
-            ],
-            [
-                (0.66818535, 0.74399483),
-                (-0.7777999, -0.62851197),
-                (-0.98461246, -0.17475225),
-                (0.9998739, 0.015882947),
-            ],
-            [
-                (0.4070911, 0.91338754),
-                (-0.59655726, -0.8025705),
-                (-0.9845447, -0.17513347),
-                (0.9998739, 0.015883334),
-            ],
-            [
-                (-0.99909663, 0.04249595),
-                (-0.65074724, -0.75929445),
-                (0.9605936, 0.27795687),
-                (0.99967706, 0.02541167),
-            ],
-            [
-                (0.9220249, -0.38713062),
-                (0.09619098, 0.9953629),
-                (0.8456877, 0.5336781),
-                (0.9987085, 0.05080654),
-            ],
-        ];
-        let yarn = json!({
-            "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768,
-        });
-        let linear = json!({"rope_type": "linear", "factor": 3.2});
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(super::tests::positioned.topology());
-        for (rope, golden) in [(yarn, YARN), (linear, LINEAR)] {
-            let document = json!({"rope_theta": 1e6, "rope_scaling": rope});
-            let spectrum: Spectrum = parse(&document).unwrap();
-            let bound = spectrum.bind::<Head, Head>().unwrap();
-            let amplitude = bound.amplitude();
-            let coefficients = super::tests::coefficients::<Head>(&mut device, amplitude).await;
-            let frequency: super::Scalars<Eight, Head> =
-                HostTensor::<f32, m![Eight, Head]>::from_vec(
-                    bound.coordinates().repeat(Eight::SIZE),
-                )
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let position: super::Scalars<Eight, Head> =
-                HostTensor::<f32, m![Eight, Head]>::from_vec(
-                    POSITIONS
-                        .iter()
-                        .flat_map(|&at| std::iter::repeat_n(at as f32, Head::SIZE)),
-                )
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-            let (low, high) = launch(
-                super::tests::positioned,
-                (&mut device, &coefficients, &frequency, &position),
-            )
-            .await
-            .unwrap();
-            let mut tables = Vec::new();
-            for table in [low, high] {
-                let values = table.to_host::<m![Eight, Head]>(&mut device.pdma).await;
-                tables.push(values.unwrap().into_vec());
-            }
-            let half = Head::SIZE / 2;
-            for (row, &at) in POSITIONS.iter().enumerate() {
-                for (&pair, &(cos, sin)) in PAIRS.iter().zip(&golden[row]) {
-                    let angle = at as f64 * f64::from(bound.pairs()[pair]);
-                    // BF16 rounding, then F32 rounding of the angle and of its reduction to one
-                    // turn on either side, both growing with the angle.
-                    let reduction = match angle >= TAU {
-                        true => 4.0 * f64::from(f32::EPSILON) + 1e-6 / TAU,
-                        false => 0.0,
-                    };
-                    let lanes = [
-                        (0, pair, cos),
-                        (0, half + pair, sin),
-                        (1, pair, -sin),
-                        (1, half + pair, cos),
-                    ];
-                    for (table, lane, expected) in lanes {
-                        let expected = f64::from(expected);
-                        let found = f64::from(tables[table][row * Head::SIZE + lane].to_f32());
-                        let tolerance = expected.abs() * 2f64.powi(-8)
-                            + f64::from(amplitude) * (2f64.powi(-12) + angle * (4e-7 + reduction));
-                        assert!(
-                            (found - expected).abs() <= tolerance,
-                            "{document}: position {at}, lane {lane}: {found} vs {expected}"
-                        );
-                    }
-                }
-            }
         }
     }
 }

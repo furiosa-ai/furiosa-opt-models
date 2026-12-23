@@ -1,21 +1,16 @@
 //! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
 
-use crate::load::Load;
-use crate::models::Family;
-use crate::models::config::{Exclusion, Exclusions, Scheme, compiled, decoder, scaling::Spectrum};
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
 use crate::models::decoder::{form::TokenScaled, launch};
 use crate::specialize::attention::Decode;
 use crate::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
-use std::io;
 
 /// Llama 3.1 with preserved E4M3 channel weights and dynamic per-token E4M3 activations.
 /// Source: <https://github.com/vllm-project/vllm/blob/dc1b4a6f1300003ae27f033afbdff5e2683721ce/vllm/model_executor/models/llama.py>
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ForCausalLM<Model = launch::Model<Size, TokenScaled, Hbm>> {
-    #[load(rename = "")]
     pub model: Model,
 }
 
@@ -46,6 +41,7 @@ impl Geometry for Size {
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
 }
+
 impl Decode for Size {
     type Rows = <Original as Decode>::Rows;
     type Windows = <Original as Decode>::Windows;
@@ -54,55 +50,9 @@ impl Decode for Size {
     type Sequences = <Original as Decode>::Sequences;
     type Slots = <Original as Decode>::Slots;
 }
-impl Family for Size {
-    type Hf = decoder::Config<Spectrum>;
-}
-impl TryFrom<decoder::Config<Spectrum>> for Size {
-    type Error = io::Error;
-    fn try_from(config: decoder::Config<Spectrum>) -> io::Result<Self> {
-        let quantization = config.quantization_config.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "expected channel-scaled FP8 quantization_config",
-            )
-        })?;
-        if quantization.scheme != Scheme::ChannelToken
-            || quantization.kv_cache
-            || quantization.excluded != Exclusions(vec![Exclusion::Module("lm_head".into())])
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "expected native channel-scaled E4M3 weights, dynamic token activations, an unquantized lm_head, and BF16 KV",
-            ));
-        }
-        let geometry = &config.geometry;
-        for (field, actual, expected) in [
-            ("hidden_size", geometry.hidden_size.get(), 4096),
-            ("intermediate_size", geometry.intermediate_size, 14336),
-            ("num_hidden_layers", geometry.num_hidden_layers.get(), DEPTH),
-            (
-                "num_attention_heads",
-                geometry.num_attention_heads.get(),
-                32,
-            ),
-            ("num_key_value_heads", geometry.num_key_value_heads.get(), 8),
-            ("head_dim", geometry.head_dim(), 128),
-            ("vocab_size", geometry.vocab_size.get(), 128256),
-        ] {
-            compiled(field, actual, expected)?;
-        }
-        compiled("rms_norm_eps", geometry.rms_norm_eps.unwrap_or(1e-5), 1e-5)?;
-        compiled(
-            "tie_word_embeddings",
-            config.tie_word_embeddings.unwrap_or(false),
-            false,
-        )?;
-        compiled("sliding_window", config.sliding_window, None)?;
-        config.rotary.bind::<Head, Head>()?;
-        Ok(Self)
-    }
-}
 
 impl qwen3::Front for Size {
     type HeadNorm<Norm> = ();
+
+    fn slice_head_norm<T, U>(_: &(), _: impl FnOnce(&T) -> U) {}
 }

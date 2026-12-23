@@ -7,10 +7,9 @@ pub use head::{
     SelectRow, Selected, SequenceHead, SparseHead,
 };
 
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
+use crate::Module;
+use crate::modules::generic::{Branch, Collection, Interleave, Layers};
 use crate::tensor::{parallel::Chip, scalar::Value};
-use crate::{Branch, Collection, Interleave, Layers, Module};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -78,10 +77,8 @@ where
 
 /// Normalizes the body's final hidden values before any readout; the norm is its checkpoint's
 /// `norm`.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Body, Norm))]
+#[derive(Clone, DeviceSend)]
 pub struct Normalized<Body, Norm> {
-    #[load(rename = "")]
     pub body: Body,
     pub norm: Norm,
 }
@@ -127,7 +124,7 @@ pub type Encoder<Embedding, Collection, Head> =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Unrolled;
+    use crate::modules::generic::Unrolled;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
 

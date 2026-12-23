@@ -101,5 +101,5 @@ jobs:
 
       - name: Lint Rust
         run: >-
-          cargo clippy -p furiosa-opt-kernels -p furiosa-opt-kernels-macros --lib --tests --locked
+          cargo clippy -p furiosa-opt-kernels --lib --tests --locked
           -- --force-warn clippy::all

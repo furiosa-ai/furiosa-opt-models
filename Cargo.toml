@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "crates/furiosa-opt-kernels",
-    "crates/furiosa-opt-kernels/macros",
     "crates/furiosa-opt-models",
     "crates/furiosa-opt-python",
 ]

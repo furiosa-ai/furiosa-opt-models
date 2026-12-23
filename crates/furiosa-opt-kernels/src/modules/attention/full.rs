@@ -2,20 +2,14 @@
 
 use super::Context;
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Attends to Q/K/V from this call only, without a cache, then projects the attended rows; each
 /// child reads under the names its family gives it.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Qkv, Attend, Project))]
+#[derive(DeviceSend)]
 pub struct Full<Qkv, Attend, Project> {
-    #[load(rename = "")]
     pub qkv: Qkv,
-    #[load(rename = "")]
     pub attend: Attend,
-    #[load(rename = "")]
     pub output: Project,
 }
 
@@ -86,12 +80,9 @@ where
 }
 
 /// Attends to Q/K/V from this call only, returning attended rows without an output projection.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Qkv, Attend))]
+#[derive(DeviceSend)]
 pub struct Unprojected<Qkv, Attend> {
-    #[load(rename = "")]
     pub qkv: Qkv,
-    #[load(rename = "")]
     pub attend: Attend,
 }
 

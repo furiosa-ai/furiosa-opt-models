@@ -4,13 +4,14 @@
 //! decoder once and trims waveform padding per channel. Numerical work stays in the Module tree.
 
 use super::{flight::Flight, weights::Component};
+use crate::Hbm;
 use crate::residency::{Resident, SharedDevice, block_on};
+use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::convolution::{
     frames::{Stereo, Window},
     input::Latent as Channels,
 };
-use furiosa_opt_kernels::tensor::memory::{Hbm, alias};
 use furiosa_opt_std::prelude::*;
 use std::io;
 

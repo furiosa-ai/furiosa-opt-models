@@ -11,8 +11,7 @@
 
 use super::tensor::Tensor;
 use super::{Error, Shared};
-use furiosa_opt_kernels::tensor::memory::Dtype;
-use furiosa_opt_models::encoder;
+use furiosa_opt_models::{Dtype, encoder};
 use furiosa_opt_std::prelude::HbmBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

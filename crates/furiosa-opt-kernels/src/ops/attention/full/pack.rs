@@ -6,9 +6,7 @@
 
 use super::{Copy as CopyRows, KeyRows, flash};
 use crate::Module;
-use crate::load::Load;
 use crate::tensor::live::Live;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::Value;
 use core::{fmt, marker::PhantomData};
 use flash::{Duo, Head, Span};
@@ -268,8 +266,8 @@ impl<R, S, C: M, const N: usize> PackInputs<R, S, C, N, { flash::MULTI_SPAN_MIN_
 /// Valid rows copied without arithmetic into head-major K/V, with a finite zero suffix.
 /// Use the same decoded plan for rotated K and unrotated V. Feature pairing belongs to their
 /// producers; this operation changes row/head layout only.
-#[derive(DeviceSend, Load, Residency)]
-pub struct PackKeys<S>(PhantomData<S>);
+#[derive(DeviceSend)]
+pub struct PackKeys<S>(pub PhantomData<S>);
 impl<S> Default for PackKeys<S> {
     fn default() -> Self {
         Self(PhantomData)

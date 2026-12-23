@@ -12,16 +12,17 @@ mod implements;
 
 pub use implements::Class;
 
+use crate::checkpoint::{Checkpoint, Load, LoadError, Transfer};
 use crate::decoder;
 use crate::diffusion::minimax_h3;
 use crate::encoder;
-use furiosa_opt_kernels::load::{Checkpoint, Load, LoadError};
+use crate::tensor::{Delta, Host, Storage};
 use furiosa_opt_kernels::models::decoder::attention::{llama, qwen3};
 use furiosa_opt_kernels::models::decoder::form;
 use furiosa_opt_kernels::models::decoder::launch;
 use furiosa_opt_kernels::models::vision_language::gemma4_unified;
 use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
-use furiosa_opt_kernels::tensor::memory::{Hbm, Host};
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_std::prelude::Placement;
 use std::any::TypeId;
 
@@ -187,21 +188,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         &[
             Implementation::tiled::<
                 llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Hbm>,
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Adaptive, Host>,
                 llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Hbm>,
-                llama::nvfp4::ForCausalLM<llama::nvfp4::Invariant, Host>,
             >(implements::llama_nvfp4()),
-            Implementation::of::<
-                llama::fp8::ForCausalLM,
-                llama::fp8::ForCausalLM<launch::Model<llama::fp8::Size, form::TokenScaled, Host>>,
-            >(implements::llama_fp8()),
-            Implementation::of::<
-                launch::Model<llama::Size<"8B">, form::Affine, Hbm>,
-                launch::Model<llama::Size<"8B">, form::Affine, Host>,
-            >(implements::attention_causal::<
-                llama::Size<"8B">,
-                form::Affine,
-            >()),
+            Implementation::of::<llama::fp8::ForCausalLM>(implements::llama_fp8()),
+            Implementation::of::<launch::Model<llama::Size<"8B">, form::Affine, Hbm>>(
+                implements::attention_causal::<llama::Size<"8B">, form::Affine>(),
+            ),
         ],
     ),
     ("LlamaForCausalLMEagle", &[]),
@@ -243,7 +235,6 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         "MistralForCausalLM",
         &[Implementation::of::<
             launch::Model<llama::Size<"Mistral-7B">, form::Affine, Hbm>,
-            launch::Model<llama::Size<"Mistral-7B">, form::Affine, Host>,
         >(implements::attention_causal::<
             llama::Size<"Mistral-7B">,
             form::Affine,
@@ -308,120 +299,63 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     (
         "Qwen3ForCausalLM",
         &[
-            Implementation::of::<
-                launch::Model<qwen3::Size<"0.6B">, form::Affine, Hbm>,
-                launch::Model<qwen3::Size<"0.6B">, form::Affine, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"0.6B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Model<qwen3::Size<"1.7B">, form::Affine, Hbm>,
-                launch::Model<qwen3::Size<"1.7B">, form::Affine, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"1.7B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Model<qwen3::Size<"4B">, form::Affine, Hbm>,
-                launch::Model<qwen3::Size<"4B">, form::Affine, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"4B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Model<qwen3::Size<"8B">, form::Affine, Hbm>,
-                launch::Model<qwen3::Size<"8B">, form::Affine, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"8B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                qwen3::fp8::ForCausalLM,
-                qwen3::fp8::ForCausalLM<launch::Model<qwen3::Size<"8B">, form::BlockScaled, Host>>,
-            >(implements::qwen3_fp8()),
-            Implementation::of::<
-                launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>,
-                launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"0.6B">,
-                form::ChannelScaled,
-            >()),
-            Implementation::of::<
-                launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled, Hbm>,
-                launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"1.7B">,
-                form::ChannelScaled,
-            >()),
-            Implementation::of::<
-                launch::Model<qwen3::Size<"4B">, form::ChannelScaled, Hbm>,
-                launch::Model<qwen3::Size<"4B">, form::ChannelScaled, Host>,
-            >(implements::attention_causal::<
-                qwen3::Size<"4B">,
-                form::ChannelScaled,
-            >()),
+            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"0.6B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"1.7B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::Affine, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"4B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Model<qwen3::Size<"8B">, form::Affine, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"8B">, form::Affine>(),
+            ),
+            Implementation::of::<qwen3::fp8::ForCausalLM>(implements::qwen3_fp8()),
+            Implementation::of::<launch::Model<qwen3::Size<"0.6B">, form::ChannelScaled, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"0.6B">, form::ChannelScaled>(),
+            ),
+            Implementation::of::<launch::Model<qwen3::Size<"1.7B">, form::ChannelScaled, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"1.7B">, form::ChannelScaled>(),
+            ),
+            Implementation::of::<launch::Model<qwen3::Size<"4B">, form::ChannelScaled, Hbm>>(
+                implements::attention_causal::<qwen3::Size<"4B">, form::ChannelScaled>(),
+            ),
         ],
     ),
     ("Qwen3ForRewardModel", &[]),
     (
         "Qwen3ForSequenceClassification",
         &[
-            Implementation::of::<
-                launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>,
-                launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Host>,
-            >(implements::attention_classifier::<
-                qwen3::Size<"0.6B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>,
-                launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Host>,
-            >(implements::attention_classifier::<
-                qwen3::Size<"1.7B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Classifier<qwen3::Size<"4B">, form::Affine, Hbm>,
-                launch::Classifier<qwen3::Size<"4B">, form::Affine, Host>,
-            >(implements::attention_classifier::<
-                qwen3::Size<"4B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Classifier<qwen3::Size<"8B">, form::Affine, Hbm>,
-                launch::Classifier<qwen3::Size<"8B">, form::Affine, Host>,
-            >(implements::attention_classifier::<
-                qwen3::Size<"8B">,
-                form::Affine,
-            >()),
+            Implementation::of::<launch::Classifier<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+                implements::attention_classifier::<qwen3::Size<"0.6B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Classifier<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+                implements::attention_classifier::<qwen3::Size<"1.7B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Classifier<qwen3::Size<"4B">, form::Affine, Hbm>>(
+                implements::attention_classifier::<qwen3::Size<"4B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Classifier<qwen3::Size<"8B">, form::Affine, Hbm>>(
+                implements::attention_classifier::<qwen3::Size<"8B">, form::Affine>(),
+            ),
         ],
     ),
     (
         "Qwen3Model",
         &[
-            Implementation::of::<
-                launch::Base<qwen3::Size<"0.6B">, form::Affine, Hbm>,
-                launch::Base<qwen3::Size<"0.6B">, form::Affine, Host>,
-            >(implements::attention_base::<
-                qwen3::Size<"0.6B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Base<qwen3::Size<"1.7B">, form::Affine, Hbm>,
-                launch::Base<qwen3::Size<"1.7B">, form::Affine, Host>,
-            >(implements::attention_base::<
-                qwen3::Size<"1.7B">,
-                form::Affine,
-            >()),
-            Implementation::of::<
-                launch::Base<qwen3::Size<"4B">, form::Affine, Hbm>,
-                launch::Base<qwen3::Size<"4B">, form::Affine, Host>,
-            >(implements::attention_base::<qwen3::Size<"4B">, form::Affine>()),
-            Implementation::of::<
-                launch::Base<qwen3::Size<"8B">, form::Affine, Hbm>,
-                launch::Base<qwen3::Size<"8B">, form::Affine, Host>,
-            >(implements::attention_base::<qwen3::Size<"8B">, form::Affine>()),
+            Implementation::of::<launch::Base<qwen3::Size<"0.6B">, form::Affine, Hbm>>(
+                implements::attention_base::<qwen3::Size<"0.6B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Base<qwen3::Size<"1.7B">, form::Affine, Hbm>>(
+                implements::attention_base::<qwen3::Size<"1.7B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Base<qwen3::Size<"4B">, form::Affine, Hbm>>(
+                implements::attention_base::<qwen3::Size<"4B">, form::Affine>(),
+            ),
+            Implementation::of::<launch::Base<qwen3::Size<"8B">, form::Affine, Hbm>>(
+                implements::attention_base::<qwen3::Size<"8B">, form::Affine>(),
+            ),
         ],
     ),
     ("Qwen3MoeForCausalLM", &[]),
@@ -584,10 +518,9 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForConditionalGeneration", &[]),
     (
         "Gemma4UnifiedForConditionalGeneration",
-        &[Implementation::encoder::<
-            gemma4_unified::Encoder<Hbm>,
-            gemma4_unified::Encoder<Host>,
-        >(implements::gemma4_encoder())],
+        &[Implementation::encoder::<gemma4_unified::Encoder<Hbm>>(
+            implements::gemma4_encoder(),
+        )],
     ),
     ("Glm4vForConditionalGeneration", &[]),
     ("Glm4vMoeForConditionalGeneration", &[]),
@@ -983,56 +916,28 @@ pub trait Pipeline: 'static {
 }
 
 impl Implementation {
-    /// The decoder implementation the HBM type `D` and host type `H` are.
-    const fn of<D, H>(descriptor: implements::Descriptor) -> Self
+    /// The decoder implementation for canonical HBM type `D`.
+    const fn of<D>(descriptor: implements::Descriptor) -> Self
     where
-        D: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a H>
-            + for<'a, 's> Load<(&'a D, &'s Checkpoint)>
-            + decoder::Model
-            + 'static,
-        for<'t, 's> &'t mut D: Load<(&'t mut D, &'s Checkpoint)>,
-        H: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a D>
-            + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
-            + Send
-            + Sync
-            + 'static,
-        for<'t, 's> &'t mut H: Load<(&'t mut H, &'s Checkpoint)>,
+        D: Transfer<In<Hbm> = D> + decoder::Model + 'static,
+        D::In<Storage>: Load,
+        D::In<Delta>: Load,
+        D::In<Host>: Send + Sync + 'static,
     {
-        Self::tiled::<D, H, D, H>(descriptor)
+        Self::tiled::<D, D>(descriptor)
     }
 
-    /// The decoder implementation backed by `(A, AH)` under adaptive tiling and `(F, FH)` under
-    /// fixed tiling.
-    const fn tiled<A, AH, F, FH>(descriptor: implements::Descriptor) -> Self
+    /// The decoder implementation backed by `A` under adaptive tiling and `F` under fixed tiling.
+    const fn tiled<A, F>(descriptor: implements::Descriptor) -> Self
     where
-        A: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a AH>
-            + for<'a, 's> Load<(&'a A, &'s Checkpoint)>
-            + decoder::Model
-            + 'static,
-        for<'t, 's> &'t mut A: Load<(&'t mut A, &'s Checkpoint)>,
-        AH: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a A>
-            + for<'a, 's> Load<(&'a AH, &'s Checkpoint)>
-            + Send
-            + Sync
-            + 'static,
-        for<'t, 's> &'t mut AH: Load<(&'t mut AH, &'s Checkpoint)>,
-        F: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a FH>
-            + for<'a, 's> Load<(&'a F, &'s Checkpoint)>
-            + decoder::Model
-            + 'static,
-        for<'t, 's> &'t mut F: Load<(&'t mut F, &'s Checkpoint)>,
-        FH: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a F>
-            + for<'a, 's> Load<(&'a FH, &'s Checkpoint)>
-            + Send
-            + Sync
-            + 'static,
-        for<'t, 's> &'t mut FH: Load<(&'t mut FH, &'s Checkpoint)>,
+        A: Transfer<In<Hbm> = A> + decoder::Model + 'static,
+        A::In<Storage>: Load,
+        A::In<Delta>: Load,
+        A::In<Host>: Send + Sync + 'static,
+        F: Transfer<In<Hbm> = F> + decoder::Model + 'static,
+        F::In<Storage>: Load,
+        F::In<Delta>: Load,
+        F::In<Host>: Send + Sync + 'static,
     {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
@@ -1050,28 +955,20 @@ impl Implementation {
                 kind,
                 adapters: A::ADAPTERS,
                 serve: |tiling| match tiling {
-                    Tiling::Adaptive => Box::new(decoder::Stateless::<A, AH>::new(tiling)),
-                    Tiling::Fixed => Box::new(decoder::Stateless::<F, FH>::new(tiling)),
+                    Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
+                    Tiling::Fixed => Box::new(decoder::Stateless::<F>::new(tiling)),
                 },
             },
         }
     }
 
     /// A media encoder implementation that embeds vision and audio rows.
-    const fn encoder<E, H>(descriptor: implements::Descriptor) -> Self
+    const fn encoder<E>(descriptor: implements::Descriptor) -> Self
     where
-        E: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a H>
-            + for<'a, 's> Load<(&'a E, &'s Checkpoint)>
-            + encoder::Embed<encoder::Image>
-            + encoder::Embed<encoder::Clip>,
-        for<'t, 's> &'t mut E: Load<(&'t mut E, &'s Checkpoint)>,
-        H: for<'a> Load<&'a Checkpoint>
-            + for<'a> Load<&'a E>
-            + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
-            + Send
-            + Sync
-            + 'static,
+        E: Transfer<In<Hbm> = E> + encoder::Embed<encoder::Image> + encoder::Embed<encoder::Clip>,
+        E::In<Storage>: Load,
+        E::In<Delta>: Load,
+        E::In<Host>: Send + Sync + 'static,
     {
         Self {
             size: descriptor.size,
@@ -1079,8 +976,8 @@ impl Implementation {
             scope: descriptor.scope,
             entry: Entry::Encoder {
                 kind: Kind::Vision,
-                vision: Some(encoder::serve::<E, H, encoder::Image>),
-                audio: Some(encoder::serve::<E, H, encoder::Clip>),
+                vision: Some(encoder::serve::<E, encoder::Image>),
+                audio: Some(encoder::serve::<E, encoder::Clip>),
             },
         }
     }
@@ -1293,8 +1190,11 @@ impl Implementation {
 #[cfg(test)]
 mod tests {
     use super::{ARCHITECTURES, Class, Implementation, Kind, Tiling, implements::Descriptor};
+    use crate::checkpoint::{
+        Checkpoint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    };
     use crate::decoder::{Limits, Model, Output, Plan, Rows};
-    use furiosa_opt_kernels::load::{Checkpoint, Context, Load, LoadError};
+    use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_std::prelude::{Broadcast, Device, HbmBuffer, m};
     use std::collections::HashSet;
     use std::io;
@@ -1329,35 +1229,39 @@ mod tests {
         }
     }
 
-    impl<'a, const LARGE: bool> Load<&'a Checkpoint> for Fixture<LARGE> {
-        fn load(_: &mut Context<'_>, _: &'a Checkpoint) -> Result<Self, LoadError> {
+    impl<const LARGE: bool> Load for Fixture<LARGE> {
+        fn load(_: &mut Loader<'_>) -> Result<Self, LoadError> {
             Ok(Self)
         }
     }
 
-    impl<'a, const LARGE: bool> Load<&'a Fixture<LARGE>> for Fixture<LARGE> {
-        fn load(_: &mut Context<'_>, _: &'a Fixture<LARGE>) -> Result<Self, LoadError> {
-            Ok(Self)
-        }
-    }
+    impl<const LARGE: bool> Transfer for Fixture<LARGE> {
+        type In<X: Memory> = Self;
 
-    impl<'a, 's, const LARGE: bool> Load<(&'a Fixture<LARGE>, &'s Checkpoint)> for Fixture<LARGE> {
-        fn load(
-            _: &mut Context<'_>,
-            _: (&'a Fixture<LARGE>, &'s Checkpoint),
+        fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
+            _: &'a Self,
+            _: &mut O,
+            _: &mut Path,
         ) -> Result<Self, LoadError> {
             Ok(Self)
         }
-    }
 
-    impl<'t, 's, const LARGE: bool> Load<(&'t mut Fixture<LARGE>, &'s Checkpoint)>
-        for &'t mut Fixture<LARGE>
-    {
-        fn load(
-            _: &mut Context<'_>,
-            (into, _): (&'t mut Fixture<LARGE>, &'s Checkpoint),
+        fn zip<'a, Base: Memory, Patch: Memory, Out: Memory, O: ZipOp<'a, Base, Patch, Out>>(
+            _: &'a Self,
+            _: &'a Self,
+            _: &mut O,
+            _: &mut Path,
         ) -> Result<Self, LoadError> {
-            Ok(into)
+            Ok(Self)
+        }
+
+        fn overwrite<'a, Target: Memory, Patch: Memory, O: OverwriteOp<'a, Target, Patch>>(
+            _: &mut Self,
+            _: &'a Self,
+            _: &mut O,
+            _: &mut Path,
+        ) -> Result<(), LoadError> {
+            Ok(())
         }
     }
 
@@ -1392,8 +1296,8 @@ mod tests {
 
     /// The implementations of a name: a small decoder and a large one.
     const SIZES: &[Implementation] = &[
-        Implementation::of::<Fixture<false>, Fixture<false>>(fixture_descriptor::<false>()),
-        Implementation::of::<Fixture<true>, Fixture<true>>(fixture_descriptor::<true>()),
+        Implementation::of::<Fixture<false>>(fixture_descriptor::<false>()),
+        Implementation::of::<Fixture<true>>(fixture_descriptor::<true>()),
     ];
 
     /// Every name is listed once, and parses to its row: one with implementations to them, a
@@ -1504,9 +1408,7 @@ mod tests {
     #[test]
     fn serves_by_tiling() {
         let tiled =
-            Implementation::tiled::<Fixture<false>, Fixture<false>, Fixture<true>, Fixture<true>>(
-                fixture_descriptor::<false>(),
-            );
+            Implementation::tiled::<Fixture<false>, Fixture<true>>(fixture_descriptor::<false>());
         assert_eq!(
             tiled.serve_decoder(Tiling::Adaptive).output(),
             Output::Tokens

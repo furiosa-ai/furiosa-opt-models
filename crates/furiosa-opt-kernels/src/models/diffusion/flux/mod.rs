@@ -3,9 +3,10 @@
 //!
 //! - A size's [`Geometry`] is what its checkpoints declare beyond the transformer all sizes share:
 //!   `"dev"` embeds learned guidance, `"schnell"` does not.
-use crate::load::Load;
-use crate::models::{Family, Scalar};
+use crate::Module;
+use crate::models::Scalar;
 use crate::modules::diffusion::{AdaptiveNorm, ScaleFirst, SplitGate, SplitGates, SplitModulation};
+use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{attention, diffusion, feedforward};
 use crate::ops::attention::Attention;
 use crate::ops::image::{self, Rows};
@@ -20,11 +21,8 @@ use crate::ops::{
     },
     rotary,
 };
-use crate::tensor::memory::residency::Residency;
-use crate::{Layers, Module, Unrolled};
 use furiosa_opt_std::prelude::*;
 use pipeline::encode;
-use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 pub use super::dit::Width;
@@ -279,12 +277,9 @@ impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
 type Attend = Attention<PhantomData<Heads>, Scalar>;
 
 /// Projects QKV from hidden rows and applies joint rotary positions to the projected triple.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Qkv, Position))]
+#[derive(Clone, DeviceSend)]
 pub struct PositionedQkv<Qkv, Position> {
-    #[load(rename = "")]
     pub qkv: Qkv,
-    #[load(rename = "")]
     pub position: Position,
 }
 
@@ -302,12 +297,9 @@ where
 }
 
 /// Up-projects hidden rows and applies the single-stream feed-forward activation.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Projection, Activation))]
+#[derive(Clone, DeviceSend)]
 pub struct ActivatedUp<Projection, Activation> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub activation: Activation,
 }
 
@@ -432,102 +424,6 @@ impl Geometry for Size<"schnell"> {
     type Guidance = ();
 
     const SIZE: &'static str = "schnell";
-}
-
-/// What a FLUX.1 transformer's config declares that its size fixes, and the features FLUX.1 does
-/// not serve.
-#[derive(Deserialize)]
-pub struct Config {
-    patch_size: usize,
-    in_channels: usize,
-    #[serde(default)]
-    out_channels: Option<usize>,
-    num_layers: usize,
-    num_single_layers: usize,
-    attention_head_dim: usize,
-    num_attention_heads: usize,
-    joint_attention_dim: usize,
-    pooled_projection_dim: usize,
-    guidance_embeds: bool,
-    #[serde(default)]
-    axes_dims_rope: Option<Vec<usize>>,
-    #[serde(default)]
-    quantization_config: Option<serde_json::Value>,
-}
-
-/// A config is of a size when it declares the size's values, Diffusers' defaults standing for the
-/// keys it omits, and none of the features FLUX.1 does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let fixed = [
-            ("patch_size", config.patch_size, 1),
-            ("in_channels", config.in_channels, Latent::SIZE),
-            (
-                "out_channels",
-                config.out_channels.unwrap_or(config.in_channels),
-                Latent::SIZE,
-            ),
-            ("num_layers", config.num_layers, LAYERS),
-            ("num_single_layers", config.num_single_layers, SINGLE_LAYERS),
-            ("attention_head_dim", config.attention_head_dim, Head::SIZE),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                Heads::SIZE,
-            ),
-            (
-                "joint_attention_dim",
-                config.joint_attention_dim,
-                Joint::SIZE,
-            ),
-            (
-                "pooled_projection_dim",
-                config.pooled_projection_dim,
-                Pooled::SIZE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let axes = config.axes_dims_rope.unwrap_or_else(|| AXES.into());
-        if axes != AXES {
-            return Err(invalid(format!(
-                "axes_dims_rope: {axes:?}, the size {N} rotates {AXES:?}"
-            )));
-        }
-        let guidance = <<Self as Geometry>::Guidance as Guidance>::PRESENT;
-        if config.guidance_embeds != guidance {
-            return Err(invalid(format!(
-                "guidance_embeds: {}, the size {N} embeds guidance: {guidance}",
-                config.guidance_embeds
-            )));
-        }
-        match config.quantization_config {
-            Some(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "quantization_config: FLUX.1 computes on BF16 weights",
-            )),
-            None => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
 }
 
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/flux_2.py`.

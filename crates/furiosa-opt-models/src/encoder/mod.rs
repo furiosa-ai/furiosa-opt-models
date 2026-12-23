@@ -133,11 +133,11 @@ mod run;
 
 pub(crate) use run::{Embed, serve};
 
+use crate::checkpoint::{Checkpoint, LoadError};
 use crate::decoder::Rows;
 use crate::load;
 use crate::registry::Implementation;
 use crate::{Hbm, Host, Storage, Tensor};
-use furiosa_opt_kernels::load::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::*;
 use std::io;
 use std::num::NonZeroUsize;
@@ -387,8 +387,8 @@ fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>>
 #[cfg(test)]
 mod tests {
     use super::{Audio, Config, Options, Vision};
+    use crate::checkpoint::{Checkpoint, LoadError};
     use crate::{Hbm, Host, Storage};
-    use furiosa_opt_kernels::load::{Checkpoint, LoadError};
     use serde_json::json;
 
     fn assert_send_sync<T: Send + Sync>() {}

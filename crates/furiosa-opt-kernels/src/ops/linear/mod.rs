@@ -13,18 +13,16 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::load::{self, Load, LoadError};
 use crate::ops::normalization::Spread;
 use crate::tensor::form::Weight;
-use crate::tensor::form::{BlockScaled, Part, Projections};
+use crate::tensor::form::{BlockScaled, Part};
 use crate::tensor::mapping;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Lanes, live::Live};
 
 pub mod affine;
 mod decode;
 pub(crate) mod experts;
-pub(crate) mod fp8;
+pub mod fp8;
 mod grouped;
 pub(crate) mod kernel;
 pub mod modulation;
@@ -32,22 +30,20 @@ pub mod nvfp4;
 mod projection;
 mod quantize;
 pub(crate) mod rows;
-pub(crate) mod split;
+pub mod split;
 pub(crate) mod stream;
 
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(T))]
+#[derive(DeviceSend)]
 pub struct Linear<
     In: AxisName,
     Out: AxisName,
     Chips: M = m![1],
     T = HbmTensor<bf16, Chips, m![Out, In]>,
 > {
-    #[load(rename = "")]
-    pub(crate) affine: Affine<T, ()>,
-    shape: PhantomData<fn() -> (In, Out, Chips)>,
+    pub affine: Affine<T, ()>,
+    pub shape: PhantomData<fn() -> (In, Out, Chips)>,
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
@@ -57,101 +53,6 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
             affine: Affine::new(weight.into_tensor(), ()),
             shape: PhantomData,
         }
-    }
-}
-
-/// A matrix whose value is built on host, as a converted one's is, held as its tensor is.
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, E: M, T> Load<HostTensor<bf16, E>>
-    for Linear<In, Out, Chips, T>
-where
-    T: Load<HostTensor<bf16, E>>,
-{
-    fn load(context: &mut load::Context<'_>, host: HostTensor<bf16, E>) -> Result<Self, LoadError> {
-        T::load(context, host).map(|weight| Self {
-            affine: Affine::new(weight, ()),
-            shape: PhantomData,
-        })
-    }
-}
-
-/// The projections as one matrix, their rows in order on every chip.
-impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, T, const N: usize>
-    Load<Projections<'a, N>> for Linear<In, Out, Chips, T>
-where
-    T: for<'f> Load<
-        &'f (dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>, LoadError> + 'f),
-    >,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        projections: Projections<'a, N>,
-    ) -> Result<Self, LoadError> {
-        projections.read(context, |from, cx| {
-            cx.field("weight", "weight", |cx| {
-                from.check::<
-                    bf16,
-                    m![{ Symbol<Part<Out, N>> }, In],
-                    m![{ Chips }, { m![{ Symbol<Part<Out, N>> }, In] }],
-                >(cx)
-            })
-        })?;
-        let name = context.name();
-        let build = || {
-            let parts = load::Context::new(None).field(&name, &name, |cx| {
-                projections.read(cx, |from, cx| {
-                    cx.field("weight", "weight", |cx| {
-                        type Rows<Out, const N: usize> = Symbol<Part<Out, N>>;
-                        from.host::<
-                            bf16,
-                            m![{ Rows<Out, N> }, In],
-                            m![{ Chips }, { Rows<Out, N> }, In],
-                        >(cx)
-                    })
-                })
-            })?;
-            let parts = parts.map(HostTensor::into_vec);
-            let share = Part::<Out, N>::SIZE * In::SIZE;
-            let rows = (0..Chips::SIZE)
-                .flat_map(|chip| {
-                    parts
-                        .iter()
-                        .flat_map(move |part| &part[chip * share..][..share])
-                })
-                .copied();
-            Ok(HostTensor::from_vec(rows))
-        };
-        T::load(context, &build).map(|weight| Self::new(Weight::new(weight)))
-    }
-}
-
-/// The projections as one channel-scaled matrix, their rows in order on every chip.
-impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize>
-    Load<Projections<'a, N>>
-    for Linear<In, Out, Chips, BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>>
-where
-    BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>: Load<Projections<'a, N>>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        projections: Projections<'a, N>,
-    ) -> Result<Self, LoadError> {
-        Load::load(context, projections).map(|weight| Self::new(Weight::new(weight)))
-    }
-}
-
-/// A matrix built on host written into the held tensor's storage.
-impl<'t, In: AxisName, Out: AxisName, Chips: M + 'static, E: M, T>
-    Load<(&'t mut Linear<In, Out, Chips, T>, HostTensor<bf16, E>)>
-    for &'t mut Linear<In, Out, Chips, T>
-where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, E>)>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, host): (&'t mut Linear<In, Out, Chips, T>, HostTensor<bf16, E>),
-    ) -> Result<Self, LoadError> {
-        <&mut T as Load<_>>::load(context, (&mut into.affine.weight, host))?;
-        Ok(into)
     }
 }
 
@@ -288,7 +189,7 @@ where
 
 /// BF16 coefficients with an FP32 bias whose FP32 sums come out unrounded: its checkpoint's
 /// `weight` and `bias`, held as `W` and `B`, the HBM tensors or borrows of them.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Unrounded<
     In: AxisName,
     Out: AxisName,
@@ -323,8 +224,7 @@ where
 
 /// A biased projection whose output rows come out head-major, each head's `H` features in order,
 /// from its checkpoint's `weight` and `bias` held as `W` and `B`, owned or borrowed.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(W, B))]
+#[derive(DeviceSend)]
 pub struct PerHead<
     In: AxisName,
     Out: AxisName,

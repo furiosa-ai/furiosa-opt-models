@@ -1,12 +1,11 @@
 //! Gains of an RMS norm whose epsilon is data: a learned offset from one, or none.
 
 use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
-use crate::load::Load;
 use crate::{Module, tensor::axis::Single};
 use furiosa_opt_std::prelude::*;
 
 /// A learned gain stored as its offset from one: the norm multiplies by `1 + w`, summed in FP32.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Centered<W>(pub W);
 
 /// The FP32 epsilon of a norm whose type does not fix it, in every cell of a padded vector.

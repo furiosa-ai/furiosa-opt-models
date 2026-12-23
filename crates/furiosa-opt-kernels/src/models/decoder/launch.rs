@@ -8,7 +8,7 @@
 //! - The envelope a launch is compiled for is the size's [`Decode`]: its rows, and the context its
 //!   rotary table, prompt chunks and work items cover, its windows' [`Positions`].
 
-use crate::load::Named;
+use crate::Named;
 use crate::models::decoder::attention::qwen3::{CatalogBody, LmHead, QueryHeads, tiles};
 use crate::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads,
@@ -274,28 +274,5 @@ where
             terms: mlp.map(|t| &t.1.0),
             selections: one,
         },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::load::{Checkpoint, Load};
-    use crate::models::decoder::attention::qwen3::Size;
-    use crate::models::decoder::form::{Affine, BlockScaled, ChannelScaled};
-
-    /// Each size's catalog model loads from a checkpoint in dense BF16, the sizes up to 4B also
-    /// channel-scaled from one a load quantizes, and Qwen3-8B also in block-scaled E4M3.
-    #[test]
-    fn loads_from_a_checkpoint() {
-        fn loads<T: for<'a> Load<&'a Checkpoint>>() {}
-        loads::<Model<Size<"8B">, BlockScaled>>();
-        loads::<Model<Size<"8B">, Affine>>();
-        loads::<Model<Size<"4B">, Affine>>();
-        loads::<Model<Size<"1.7B">, Affine>>();
-        loads::<Model<Size<"0.6B">, Affine>>();
-        loads::<Model<Size<"4B">, ChannelScaled>>();
-        loads::<Model<Size<"1.7B">, ChannelScaled>>();
-        loads::<Model<Size<"0.6B">, ChannelScaled>>();
     }
 }

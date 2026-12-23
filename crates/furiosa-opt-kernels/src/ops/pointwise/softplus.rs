@@ -2,14 +2,13 @@
 
 use super::{Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
-use crate::load::Load;
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
 const THRESHOLD: f32 = 20.0;
 
 /// `log(1 + exp(x))` for `x <= 20` and `x` above, preserving any input chip mapping.
-#[derive(Clone, Copy, Default, DeviceSend, Load)]
+#[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Softplus;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Softplus {

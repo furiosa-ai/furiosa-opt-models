@@ -513,30 +513,9 @@ dependencies = [
 name = "furiosa-opt-kernels"
 version = "0.1.0"
 dependencies = [
- "bytemuck",
- "furiosa-opt-kernels-macros",
  "furiosa-opt-std",
- "futures-executor",
  "half",
- "memmap2",
- "ndarray",
- "rayon",
- "safetensors",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "tempfile",
  "tokio",
- "tracing",
-]
-
-[[package]]
-name = "furiosa-opt-kernels-macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -579,9 +558,15 @@ dependencies = [
  "furiosa-opt-kernels",
  "furiosa-opt-std",
  "futures-executor",
+ "half",
+ "memmap2",
+ "ndarray",
+ "rayon",
  "rustix",
  "safetensors",
+ "serde",
  "serde_json",
+ "serde_path_to_error",
  "tempfile",
  "tokio",
  "tracing",

@@ -3,12 +3,13 @@
 //! Loading prepares host cells only. The pipeline places this tree on its existing device;
 //! request metadata, decoder call contexts and streamed text weights have separate owners.
 
-use crate::residency::{Cells, Resident};
-use furiosa_opt_kernels::load::{Checkpoint, Children, Context, Load, LoadError};
+use crate::checkpoint::{Checkpoint, Children, Load, LoadError, Loader};
+use crate::config::minimax_h3::Inputs;
+use crate::residency::{Resident, to_cells, tree::Residency};
+use crate::tensor::Storage;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::denoiser::Denoiser;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::Chips;
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{Inputs, audio, video};
-use furiosa_opt_kernels::tensor::memory::residency::Residency;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, video};
 use std::sync::Arc;
 
 /// One strict traversal prepares all pipeline weights without opening or placing a device.
@@ -25,11 +26,11 @@ impl Prepared {
         capacity: usize,
         inputs: Inputs,
     ) -> Result<Self, LoadError> {
-        Context::new(None).checkpoint(source, |cx| {
+        Loader::new(source).strict(|loader| {
             // The text loader checks the capacity before preparing any weights. Keep this
             // ahead of the much larger resident tree so invalid capacities fail immediately.
-            let text = super::text::Weights::load(cx, source, &inputs, capacity)?;
-            let weights = Arc::new(Weights::load(cx, source, &inputs)?);
+            let text = super::text::Weights::load(loader, &inputs, capacity)?;
+            let weights = Arc::new(Weights::load(loader, &inputs)?);
             Ok(Self { weights, text })
         })
     }
@@ -45,52 +46,50 @@ impl Weights {
     /// Load at the checkpoint root using documents already checked by the caller.
     ///
     /// Each physical component is strict when this helper is called alone. For a full pipeline,
-    /// call this helper and the text loader inside one outer `Context::checkpoint` traversal:
+    /// call this helper and the text loader inside one outer `Loader::strict` traversal:
     /// that traversal also rejects unclaimed tensors outside these three component prefixes.
     /// Text tensors are neither read nor excluded here. No placement or upload occurs here.
-    pub(super) fn load(
-        context: &mut Context<'_>,
-        source: &Checkpoint,
-        inputs: &Inputs,
-    ) -> Result<Self, LoadError> {
+    pub(super) fn load(loader: &mut Loader<'_>, inputs: &Inputs) -> Result<Self, LoadError> {
         let layout = inputs.layout();
         let mut children = Children::default();
-        let denoiser = children.ask(context.field(
-            "denoiser",
-            layout.transformer().tensor_prefix(),
-            |cx| {
-                // Request rotations are generated from the checked rope_theta configuration.
-                // This stored inverse-frequency buffer is not a callable weight of the tree.
-                // Account for this exact buffer without hiding any transformer parameters.
-                cx.ignore("rope.inv_freq");
-                Denoiser::<Cells>::load(cx, source)
-            },
-        ))?;
+        let denoiser =
+            children.ask(
+                loader.field("denoiser", layout.transformer().tensor_prefix(), |l| {
+                    // Request rotations are generated from the checked rope_theta configuration.
+                    // This stored inverse-frequency buffer is not a callable weight of the tree.
+                    // Account for this exact buffer without hiding any transformer parameters.
+                    l.ignore("rope.inv_freq");
+                    Denoiser::<Storage>::load(l)
+                }),
+            )?;
         let video =
             children.ask(
-                context.field("video", layout.video_vae().tensor_prefix(), |cx| {
-                    cx.checkpoint(source, |cx| {
+                loader.field("video", layout.video_vae().tensor_prefix(), |l| {
+                    l.strict(|l| {
                         // This pipeline decodes only. Keep the public physical prefix,
                         // including source_path, and account for the unused video weights.
-                        cx.ignore("encoder");
-                        cx.ignore("quant_conv");
-                        cx.ignore("decoder.mask_token");
-                        video::Decoder::<Chips, Cells>::load(cx, source)
+                        l.ignore("encoder");
+                        l.ignore("quant_conv");
+                        l.ignore("decoder.mask_token");
+                        video::Decoder::<Chips, Storage>::load(l)
                     })
                 }),
             )?;
         let audio =
             children.ask(
-                context.field("audio", layout.audio_vae().tensor_prefix(), |cx| {
-                    cx.checkpoint(source, |cx| {
+                loader.field("audio", layout.audio_vae().tensor_prefix(), |l| {
+                    l.strict(|l| {
                         for prefix in ["encoder", "pre_block", "logs_proj", "mean_proj"] {
-                            cx.ignore(prefix);
+                            l.ignore(prefix);
                         }
-                        audio::Decoder::<Chips, Cells>::load(cx, source)
+                        audio::Decoder::<Chips, Storage>::load(l)
                     })
                 }),
             )?;
         let ((denoiser, video), audio) = children.node(denoiser.zip(video).zip(audio))?;
+        let denoiser = to_cells::<Denoiser>(&denoiser)?;
+        let video = to_cells::<video::Decoder>(&video)?;
+        let audio = to_cells::<audio::Decoder>(&audio)?;
         Ok(Self {
             // Retain sidecar statistics and schedule shifts as metadata. Decoder projections
             // do not apply latent statistics to their weights or input values.
@@ -143,12 +142,10 @@ impl Weights {
 
 /// Named children of the resident group; only their existing model trees define weight formats.
 /// This tree's paths identify residency views, independently of physical checkpoint prefixes.
-#[derive(Residency)]
-#[residency(children(D, V, A))]
-pub(super) struct Components<D = Denoiser, V = video::Decoder, A = audio::Decoder> {
-    pub(super) denoiser: D,
-    pub(super) video: V,
-    pub(super) audio: A,
+pub(crate) struct Components<D = Denoiser, V = video::Decoder, A = audio::Decoder> {
+    pub(crate) denoiser: D,
+    pub(crate) video: V,
+    pub(crate) audio: A,
 }
 
 /// A callable subtree retaining all resident siblings and the checked inputs, without a reload.

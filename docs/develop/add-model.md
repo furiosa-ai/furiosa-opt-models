@@ -48,8 +48,8 @@ A shape whose layers differ along the stack, such as a sliding-window layer betw
 
 ## Load its weights
 
-Derive `Load` on each struct the composition adds, and name each field as the checkpoint names it, so that `checkpoint.load::<T<Hbm>>(&mut device)` loads the whole tree strictly.
-Where the checkpoint's names or shapes differ from the tree's, use the derive's attributes; [Weights and loading](compose.md#weights-and-loading) gives the rules and links their reference.
+Implement the crate-internal `checkpoint::Load` and `checkpoint::Transfer` traits in [`furiosa-opt-models/src/checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) for each struct the composition adds, reading each field under the checkpoint's segment name.
+[Weights and loading](compose.md#weights-and-loading) describes the two-stage load and tier-transfer contract.
 
 A checkpoint tensor that no field reads fails the load unless an `ignore` prefix covers it, so declare the prefixes of the tensors the model leaves unused.
 

@@ -1,12 +1,12 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image, LoadedHbm, LoadedHost, Served};
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
 use crate::decoder::Rows;
-use crate::{Hbm, Tensor, entry};
+use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias};
+use crate::{Hbm, entry};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::load::{Checkpoint, Context, Load, LoadError};
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
 use furiosa_opt_kernels::ops::index::copy;
-use furiosa_opt_kernels::tensor::memory::{Dtype, alias};
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -25,55 +25,41 @@ pub(crate) trait Embed<I>: encoder_model::Encoder + Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
 }
 
-/// Construct a stateless modality backend for HBM encoder `E` and host encoder `H`.
-pub(crate) fn serve<E, H, I>() -> Box<dyn Served<I>>
+/// Construct a stateless modality backend for canonical HBM encoder `E`.
+pub(crate) fn serve<E, I>() -> Box<dyn Served<I>>
 where
-    E: Embed<I>
-        + for<'a> Load<&'a Checkpoint>
-        + for<'a> Load<&'a H>
-        + for<'a, 's> Load<(&'a E, &'s Checkpoint)>,
-    for<'t, 's> &'t mut E: Load<(&'t mut E, &'s Checkpoint)>,
-    H: for<'a> Load<&'a Checkpoint>
-        + for<'a> Load<&'a E>
-        + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
-        + Send
-        + Sync
-        + 'static,
+    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E::In<Storage>: Load,
+    E::In<Delta>: Load,
+    E::In<Host>: Send + Sync + 'static,
     I: 'static,
 {
     const {
         assert!(<E as Embed<I>>::INPUT_WIDTH > 0);
     }
-    Box::new(Stateless::<E, H, I>(PhantomData))
+    Box::new(Stateless::<E, I>(PhantomData))
 }
 
-struct Stateless<E, H, I>(PhantomData<fn() -> (E, H, I)>);
+struct Stateless<E, I>(PhantomData<fn() -> (E, I)>);
 
-struct HostTree<E, H, I> {
-    encoder: H,
+struct HostTree<E: Transfer, I> {
+    encoder: E::In<Host>,
     scope: &'static str,
-    _marker: PhantomData<fn() -> (E, I)>,
+    _marker: PhantomData<fn() -> I>,
 }
 
-struct HbmTree<E, H, I> {
+struct HbmTree<E, I> {
     encoder: E,
     scope: &'static str,
-    _marker: PhantomData<fn() -> (H, I)>,
+    _marker: PhantomData<fn() -> I>,
 }
 
-impl<E, H, I> Served<I> for Stateless<E, H, I>
+impl<E, I> Served<I> for Stateless<E, I>
 where
-    E: Embed<I>
-        + for<'a> Load<&'a Checkpoint>
-        + for<'a> Load<&'a H>
-        + for<'a, 's> Load<(&'a E, &'s Checkpoint)>,
-    for<'t, 's> &'t mut E: Load<(&'t mut E, &'s Checkpoint)>,
-    H: for<'a> Load<&'a Checkpoint>
-        + for<'a> Load<&'a E>
-        + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
-        + Send
-        + Sync
-        + 'static,
+    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E::In<Storage>: Load,
+    E::In<Delta>: Load,
+    E::In<Host>: Send + Sync + 'static,
     I: 'static,
 {
     fn input_width(&self) -> usize {
@@ -89,9 +75,9 @@ where
         checkpoint: &Checkpoint,
         scope: &'static str,
     ) -> Result<Box<dyn LoadedHost<I>>, LoadError> {
-        let mut context = Context::new(None);
-        let encoder = context.field("", scope, |cx| H::load(cx, checkpoint))?;
-        Ok(Box::new(HostTree::<E, H, I> {
+        let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, scope)?;
+        let encoder = checkpoint::to_host::<E>(&storage)?;
+        Ok(Box::new(HostTree::<E, I> {
             encoder,
             scope,
             _marker: PhantomData,
@@ -104,9 +90,9 @@ where
         checkpoint: &Checkpoint,
         scope: &'static str,
     ) -> Result<Box<dyn LoadedHbm<I>>, LoadError> {
-        let mut context = Context::new(device);
-        let encoder = context.field("", scope, |cx| E::load(cx, checkpoint))?;
-        Ok(Box::new(HbmTree::<E, H, I> {
+        let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, scope)?;
+        let encoder = checkpoint::to_hbm::<E>(&storage, device)?;
+        Ok(Box::new(HbmTree::<E, I> {
             encoder,
             scope,
             _marker: PhantomData,
@@ -114,16 +100,16 @@ where
     }
 }
 
-impl<E, H, I> LoadedHost<I> for HostTree<E, H, I>
+impl<E, I> LoadedHost<I> for HostTree<E, I>
 where
-    E: Embed<I> + for<'a> Load<&'a H> + for<'a, 's> Load<(&'a E, &'s Checkpoint)>,
-    for<'t, 's> &'t mut E: Load<(&'t mut E, &'s Checkpoint)>,
-    H: for<'a> Load<&'a E> + for<'a, 's> Load<(&'a H, &'s Checkpoint)> + Send + Sync + 'static,
+    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E::In<Delta>: Load,
+    E::In<Host>: Send + Sync + 'static,
     I: 'static,
 {
     fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn LoadedHbm<I>>, LoadError> {
-        let encoder = E::load(&mut Context::new(device), &self.encoder)?;
-        Ok(Box::new(HbmTree::<E, H, I> {
+        let encoder = checkpoint::upload::<E>(&self.encoder, device)?;
+        Ok(Box::new(HbmTree::<E, I> {
             encoder,
             scope: self.scope,
             _marker: PhantomData,
@@ -131,9 +117,9 @@ where
     }
 
     fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost<I>>, LoadError> {
-        let mut context = Context::new(None);
-        let encoder = context.field("", self.scope, |cx| H::load(cx, (&self.encoder, delta)))?;
-        Ok(Box::new(HostTree::<E, H, I> {
+        let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
+        let encoder = checkpoint::replace_host::<E>(&self.encoder, &patch)?;
+        Ok(Box::new(HostTree::<E, I> {
             encoder,
             scope: self.scope,
             _marker: PhantomData,
@@ -141,16 +127,16 @@ where
     }
 }
 
-impl<E, H, I> LoadedHbm<I> for HbmTree<E, H, I>
+impl<E, I> LoadedHbm<I> for HbmTree<E, I>
 where
-    E: Embed<I> + for<'a> Load<&'a H> + for<'a, 's> Load<(&'a E, &'s Checkpoint)>,
-    for<'t, 's> &'t mut E: Load<(&'t mut E, &'s Checkpoint)>,
-    H: for<'a> Load<&'a E> + for<'a, 's> Load<(&'a H, &'s Checkpoint)> + Send + Sync + 'static,
+    E: Embed<I> + Transfer<In<Hbm> = E>,
+    E::In<Delta>: Load,
+    E::In<Host>: Send + Sync + 'static,
     I: 'static,
 {
     fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost<I>>, LoadError> {
-        let encoder = H::load(&mut Context::new(device), &self.encoder)?;
-        Ok(Box::new(HostTree::<E, H, I> {
+        let encoder = checkpoint::download::<E>(&self.encoder, device)?;
+        Ok(Box::new(HostTree::<E, I> {
             encoder,
             scope: self.scope,
             _marker: PhantomData,
@@ -162,9 +148,9 @@ where
         device: &mut Device,
         delta: &Checkpoint,
     ) -> Result<Box<dyn LoadedHbm<I>>, LoadError> {
-        let mut context = Context::new(device);
-        let encoder = context.field("", self.scope, |cx| E::load(cx, (&self.encoder, delta)))?;
-        Ok(Box::new(HbmTree::<E, H, I> {
+        let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
+        let encoder = checkpoint::replace::<E>(&self.encoder, &patch, device)?;
+        Ok(Box::new(HbmTree::<E, I> {
             encoder,
             scope: self.scope,
             _marker: PhantomData,
@@ -172,11 +158,8 @@ where
     }
 
     fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        let mut context = Context::new(device);
-        context.field("", self.scope, |cx| {
-            <&mut E as Load<(&mut E, &Checkpoint)>>::load(cx, (&mut self.encoder, delta))
-                .map(|_| ())
-        })
+        let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
+        checkpoint::overwrite::<E>(&mut self.encoder, &patch, device)
     }
 
     fn embed<'a>(
@@ -217,7 +200,6 @@ trait EmbedsVision<E, R>:
 where
     E: encoder_model::Encoder + encoder_model::Vision,
     R: AxisName,
-    for<'a> E::View<'a>: Load<&'a E>,
 {
 }
 
@@ -252,7 +234,6 @@ trait EmbedsAudio<E, R>:
 where
     E: encoder_model::Encoder + encoder_model::Audio,
     R: AxisName,
-    for<'a> E::View<'a>: Load<&'a E>,
 {
 }
 
@@ -275,8 +256,13 @@ where
 
 impl<E> Embed<Image> for E
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Send + Sync + 'static,
-    for<'a> E::View<'a>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
+    E: encoder_model::Encoder
+        + encoder_model::Vision
+        + Transfer<In<Hbm> = E>
+        + Send
+        + Sync
+        + 'static,
+    for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
         + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
 {
     const INPUT_WIDTH: usize = {
@@ -303,8 +289,13 @@ where
 
 impl<E> Embed<Clip> for E
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Send + Sync + 'static,
-    for<'a> E::View<'a>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
+    E: encoder_model::Encoder
+        + encoder_model::Audio
+        + Transfer<In<Hbm> = E>
+        + Send
+        + Sync
+        + 'static,
+    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
         + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
 {
     const INPUT_WIDTH: usize = {
@@ -370,8 +361,8 @@ struct VisionCall<'a, E> {
 
 impl<E> Modality for VisionCall<'_, E>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Sync,
-    for<'a> E::View<'a>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
+    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
+    for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
         + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
 {
     type Input = Symbol<<E as encoder_model::Vision>::Patch>;
@@ -418,8 +409,8 @@ struct AudioCall<'a, E>(&'a E);
 
 impl<E> Modality for AudioCall<'_, E>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Sync,
-    for<'a> E::View<'a>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
+    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
+    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
         + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
 {
     type Input = Symbol<<E as encoder_model::Audio>::Samples>;
@@ -448,8 +439,8 @@ async fn embed_vision<E>(
     images: &[Image],
 ) -> io::Result<Vec<Tensor<Hbm>>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Sync,
-    for<'a> E::View<'a>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
+    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
+    for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
         + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
 {
     validate_positions(
@@ -468,8 +459,8 @@ async fn embed_audio<E>(
     clips: &[Clip],
 ) -> io::Result<Vec<Tensor<Hbm>>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Sync,
-    for<'a> E::View<'a>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
+    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
+    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
         + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
 {
     let frames = (clips.iter())
@@ -487,9 +478,9 @@ async fn embed_patches<E, R>(
     )],
 ) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Sync,
+    E: encoder_model::Encoder + encoder_model::Vision + Transfer<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
-    for<'a> E::View<'a>: EmbedsVision<E, R>,
+    for<'a> E::In<&'a Hbm>: EmbedsVision<E, R>,
 {
     let offsets = |coordinate: encoder_model::Coordinate| {
         let positions = items.iter().flat_map(|(_, positions)| positions.iter());
@@ -512,8 +503,7 @@ where
     let y: Offsets<R> = y.to_hbm(&mut device.pdma).await.map_err(io::Error::other)?;
     let patches: LaunchTensor<R, <E as encoder_model::Vision>::Patch> = alias(&launch.input, ..)?;
     let mut rows: LaunchTensor<R, <E as encoder_model::Encoder>::Text> = alias(&launch.output, ..)?;
-    let model: E::View<'_> =
-        Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
+    let model = checkpoint::borrow::<E>(encoder);
     let input = (&patches, &x, &y, &mut rows);
     let mut state = <E as encoder_model::Vision>::VisionState::default();
     furiosa_opt_std::prelude::launch(entry::one, (device, &model, (input, &mut state)))
@@ -531,15 +521,14 @@ async fn embed_frames<E, R>(
     items: &[&Rows<bf16, Symbol<<E as encoder_model::Audio>::Samples>>],
 ) -> io::Result<Vec<Rows<bf16, Symbol<<E as encoder_model::Encoder>::Text>>>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Sync,
+    E: encoder_model::Encoder + encoder_model::Audio + Transfer<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
-    for<'a> E::View<'a>: EmbedsAudio<E, R>,
+    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, R>,
 {
     let launch = Launch::new::<R, _>(device, items)?;
     let frames: LaunchTensor<R, <E as encoder_model::Audio>::Samples> = alias(&launch.input, ..)?;
     let mut rows: LaunchTensor<R, <E as encoder_model::Encoder>::Text> = alias(&launch.output, ..)?;
-    let model: E::View<'_> =
-        Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
+    let model = checkpoint::borrow::<E>(encoder);
     let mut state = <E as encoder_model::Audio>::AudioState::default();
     furiosa_opt_std::prelude::launch(
         entry::one,
@@ -707,7 +696,7 @@ mod tests {
     use super::super::plan::launches;
     use super::{keep_rows, output_buffers, output_tensors};
     use crate::decoder::Rows;
-    use furiosa_opt_kernels::tensor::memory::Dtype;
+    use crate::tensor::Dtype;
     use furiosa_opt_std::prelude::*;
     use std::io;
 

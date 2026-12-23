@@ -2,20 +2,15 @@
 //! product.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Computes `down(activation(gate(x)) * up(x))`; the linears are its checkpoint's `gate_proj`,
 /// `up_proj` and `down_proj`.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Gate, Activation, Up, Multiply, Down))]
+#[derive(Clone, DeviceSend)]
 pub struct Glu<Gate, Activation, Up, Multiply, Down> {
     pub gate_proj: Gate,
-    #[load(rename = "")]
     pub activation: Activation,
     pub up_proj: Up,
-    #[load(rename = "")]
     pub multiply: Multiply,
     pub down_proj: Down,
 }

@@ -3,18 +3,15 @@
 use super::Spread;
 use super::panels::DeferredHeadNorm;
 use crate::Module;
-use crate::load::Load;
 use crate::tensor::live::BlockPrefix;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// Read BF16 rows into the normalizer's ordinary feature slices, then store its BF16 result.
 /// This selects that kernel for short row sets, such as a decoder's query or key heads, without
 /// requiring the whole row tiles of the HBM streaming implementation. The child owns the
 /// normalizer's unchanged parameters; loading, borrowing and residency retain their names.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Norm))]
-pub struct PerRow<Norm>(#[load(rename = "")] pub Norm);
+#[derive(DeviceSend)]
+pub struct PerRow<Norm>(pub Norm);
 
 impl<R: AxisName, W: AxisName, C: M, Norm> Module<&HbmTensor<bf16, C, m![R, W]>> for PerRow<Norm>
 where

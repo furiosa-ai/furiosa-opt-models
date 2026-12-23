@@ -6,9 +6,6 @@
 
 use std::io;
 
-use serde::Deserialize;
-
-use crate::models::Family;
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, PaddedVocabulary};
 use crate::modules::{attention, language, multimodal, transformer};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
@@ -43,125 +40,6 @@ impl Geometry for Size<"32B"> {
     const LAYERS: usize = 64;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
-}
-
-/// What a Qwen3-VL checkpoint's config declares that its size fixes, and the features its text
-/// model does not serve.
-#[derive(Deserialize)]
-pub struct Config {
-    text_config: Text,
-    #[serde(default)]
-    tie_word_embeddings: bool,
-}
-
-/// The text model's part of a Qwen3-VL config.
-#[derive(Deserialize)]
-struct Text {
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    #[serde(default)]
-    rope_scaling: Option<RopeScaling>,
-    #[serde(default)]
-    attention_bias: bool,
-}
-
-/// The rotation's sections, interleaved across the head.
-#[derive(Deserialize)]
-struct RopeScaling {
-    #[serde(default)]
-    mrope_interleaved: bool,
-    #[serde(default)]
-    rope_type: Option<String>,
-}
-
-/// A config is of a size when its text model declares the size's values and at most its compiled
-/// vocabulary rows, and none of the features the text model does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let text = config.text_config;
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                text.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                text.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", text.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", text.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                text.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", text.head_dim, <Self as Geometry>::Head::SIZE),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "text_config.{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&text.vocab_size) {
-            return Err(invalid(format!(
-                "text_config.vocab_size: {}, the size compiles {rows} rows",
-                text.vocab_size
-            )));
-        }
-        if (text.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "text_config.rms_norm_eps: {}, another than the size's",
-                text.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        let interleaved = |rotation: &RopeScaling| {
-            rotation.mrope_interleaved
-                && rotation.rope_type.as_deref().is_none_or(|t| t == "default")
-        };
-        match (text.rope_scaling, text.attention_bias) {
-            (Some(rotation), _) if !interleaved(&rotation) => Err(unsupported(
-                "text_config.rope_scaling: the text model rotates its interleaved sections alone",
-            )),
-            (_, true) => Err(unsupported(
-                "text_config.attention_bias: the text model projects without biases",
-            )),
-            _ => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
 }
 
 /// Source: vLLM `vllm/model_executor/models/qwen3_vl.py`.

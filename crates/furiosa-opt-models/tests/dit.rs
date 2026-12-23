@@ -7,8 +7,8 @@ mod common;
 
 use std::io::ErrorKind;
 
-use furiosa_opt_kernels::models::Family;
 use furiosa_opt_kernels::models::diffusion::dit;
+use furiosa_opt_models::config::Family;
 use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
 
 use common::Published;

@@ -1,7 +1,6 @@
 //! Encoder-decoder families and the catalog of their upstream compositions.
 
 use crate::Module;
-use crate::load::Load;
 use crate::modules::{attention, language, multimodal, residual, transformer};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
@@ -10,11 +9,9 @@ pub mod t5;
 pub mod whisper;
 
 /// Branch output scaled before its residual merge.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct ScaledBranch<Branch, Scale> {
-    #[load(rename = "")]
     pub branch: Branch,
-    #[load(rename = "")]
     pub scale: Scale,
 }
 
@@ -36,17 +33,12 @@ pub type ScaledFeedForward<Mlp, Norm, Scale, Add> =
 
 /// Macaron conformer block with two scaled feed-forward residuals, attention, convolution, and
 /// final normalization.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Conformer<Attention, Convolution, Mlp, Norm, Scale, Add> {
-    #[load(rename = "")]
     pub first_mlp: ScaledFeedForward<Mlp, Norm, Scale, Add>,
-    #[load(rename = "")]
     pub attention: residual::Residual<Norm, Attention, Add>,
-    #[load(rename = "")]
     pub convolution: residual::Residual<Norm, Convolution, Add>,
-    #[load(rename = "")]
     pub second_mlp: ScaledFeedForward<Mlp, Norm, Scale, Add>,
-    #[load(rename = "")]
     pub norm: Norm,
 }
 
@@ -150,26 +142,17 @@ pub type CohereAsrForConditionalGeneration<
 >;
 
 /// Projects summary and spatial feature streams, downsamples spatial features, and joins them.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct RadioNeck<FeatureProjection, SummaryProjection, Spatial, Downsample, Flatten, Norm, Join>
 {
-    #[load(rename = "")]
     pub summary: SummaryProjection,
-    #[load(rename = "")]
     pub summary_norm: Norm,
-    #[load(rename = "")]
     pub features: FeatureProjection,
-    #[load(rename = "")]
     pub pre_norm: Norm,
-    #[load(rename = "")]
     pub spatial: Spatial,
-    #[load(rename = "")]
     pub downsample: Downsample,
-    #[load(rename = "")]
     pub flatten: Flatten,
-    #[load(rename = "")]
     pub post_norm: Norm,
-    #[load(rename = "")]
     pub join: Join,
 }
 
@@ -221,11 +204,9 @@ where
 }
 
 /// Encoder followed by a feature-transforming neck.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct NeckedEncoder<Encoder, Neck> {
-    #[load(rename = "")]
     pub encoder: Encoder,
-    #[load(rename = "")]
     pub neck: Neck,
 }
 

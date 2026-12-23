@@ -1,8 +1,6 @@
 //! CLIP and SigLIP retrieval: independent normalized encoders followed by pairwise logits.
 use super::{clip, vision};
 use crate::Module;
-use crate::models::Family;
-use crate::models::config::flattened;
 use crate::modules::contrastive::{DotProduct, Factor};
 use crate::modules::language::{FeatureHead, Readout, SelectRow};
 use crate::ops::{
@@ -12,7 +10,6 @@ use crate::ops::{
     pointwise::activation::NewGelu,
 };
 use furiosa_opt_std::prelude::*;
-use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, io};
 
 /// Independent text and image encoders followed by pairwise scaled logits plus `Bias`.
@@ -208,146 +205,3 @@ pub type ClipInput<W, P, const N: usize> = (clip::Operands<W, P, N>, Offset);
 
 /// SigLIP text operands; its fixed final-row pooling needs no caller offset.
 pub type SiglipInput<W, P, const N: usize> = clip::Operands<W, P, N>;
-
-/// Text and image tower configurations with their shared retrieval family.
-#[derive(Clone)]
-pub struct Config {
-    /// Checkpoint family selecting both towers and the logit head.
-    pub family: vision::Family,
-    /// Text tower configuration.
-    pub text: clip::Config,
-    /// Image tower configuration.
-    pub image: vision::Config,
-    /// SigLIP text projection width, required to match the image output width.
-    pub text_projection: usize,
-}
-
-impl Family for Config {
-    type Hf = Hf;
-}
-
-/// A full contrastive checkpoint's configuration: its family and both towers.
-#[derive(Deserialize)]
-pub struct Hf {
-    #[serde(flatten, deserialize_with = "flattened")]
-    pair: Pair,
-    #[serde(flatten, deserialize_with = "flattened")]
-    text: clip::Hf,
-    #[serde(flatten, deserialize_with = "flattened")]
-    image: vision::Hf,
-}
-
-/// The fields of a dual encoder's checkpoint configuration that pair its towers.
-#[derive(Deserialize)]
-struct Pair {
-    model_type: Option<String>,
-    text_config: Option<Tower>,
-    vision_config: Option<BTreeMap<String, IgnoredAny>>,
-}
-
-/// The text tower's output width: its projection, else its hidden width.
-#[derive(Deserialize)]
-struct Tower {
-    projection_size: Option<usize>,
-    hidden_size: Option<usize>,
-}
-
-impl TryFrom<Hf> for Config {
-    type Error = io::Error;
-
-    /// Narrows both towers of a full contrastive checkpoint configuration.
-    fn try_from(Hf { pair, text, image }: Hf) -> io::Result<Self> {
-        let family = match pair.model_type.as_deref() {
-            Some("clip") => vision::Family::Clip,
-            Some("siglip") => vision::Family::Siglip,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "expected full CLIP or SigLIP configuration",
-                ));
-            }
-        };
-        let (Some(tower), Some(_)) = (pair.text_config, pair.vision_config) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing text_config or vision_config",
-            ));
-        };
-        let text_projection = Some(tower.projection_size.or(tower.hidden_size).unwrap_or(768))
-            .filter(|&size| size > 0)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "projection_size must be positive",
-                )
-            })?;
-        Ok(Self {
-            family,
-            text: text.try_into()?,
-            image: image.try_into()?,
-            text_projection,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{Value, json};
-
-    /// A full CLIP config of both towers at their defaults.
-    fn document() -> Value {
-        json!({
-            "architectures": ["CLIPModel"], "model_type": "clip",
-            "text_config": {"model_type": "clip_text_model"},
-            "vision_config": {"model_type": "clip_vision_model"},
-        })
-    }
-
-    /// A full CLIP or SigLIP config of both towers and a positive text output width parses;
-    /// another model type, a missing tower or no output width is refused by its reason.
-    #[test]
-    fn refuses_what_the_pair_does_not_hold() {
-        let parse = |edit: &dyn Fn(&mut Value)| {
-            let mut document = document();
-            edit(&mut document);
-            <Config as Family>::parse(&document).map(drop)
-        };
-        parse(&|_| ()).unwrap();
-        use io::ErrorKind::{InvalidData, Unsupported};
-        let missing = "missing text_config or vision_config";
-        let width = "projection_size must be positive";
-        type Edit<'a> = &'a dyn Fn(&mut Value);
-        let cases: [(Edit, io::ErrorKind, &str); 5] = [
-            (
-                &|document| document["model_type"] = json!("align"),
-                Unsupported,
-                "expected full CLIP or SigLIP configuration",
-            ),
-            (
-                &|document| drop(document.as_object_mut().unwrap().remove("text_config")),
-                InvalidData,
-                missing,
-            ),
-            (
-                &|document| drop(document.as_object_mut().unwrap().remove("vision_config")),
-                InvalidData,
-                missing,
-            ),
-            (
-                &|document| document["text_config"]["projection_size"] = json!(0),
-                InvalidData,
-                width,
-            ),
-            (
-                &|document| document["text_config"]["hidden_size"] = json!(0),
-                InvalidData,
-                width,
-            ),
-        ];
-        for (edit, kind, reason) in cases {
-            let error = parse(edit).unwrap_err();
-            assert_eq!((error.kind(), error.to_string()), (kind, reason.to_owned()));
-        }
-    }
-}

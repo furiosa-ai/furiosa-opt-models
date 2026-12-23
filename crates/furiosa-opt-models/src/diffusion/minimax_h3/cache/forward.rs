@@ -6,8 +6,8 @@ use super::{
     kernel, rows, stage,
 };
 use crate::residency::{Completion, block_on};
+use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
-use furiosa_opt_kernels::tensor::memory::alias;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 

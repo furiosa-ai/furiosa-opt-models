@@ -2,18 +2,16 @@
 
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
-use crate::load::Load;
 use crate::ops::normalization::span::{self, Owned};
 use crate::ops::normalization::{
     Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
 };
 use crate::ops::pointwise::gated;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live};
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise sum of two tensors in the same layout.
-#[derive(Clone, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Default, DeviceSend)]
 pub struct Add;
 
 /// FP32 partial sums in any common DM layout, streamed together without a VRF-sized

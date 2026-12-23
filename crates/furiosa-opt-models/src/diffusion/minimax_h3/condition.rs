@@ -3,6 +3,7 @@
 
 use super::{flight::Flight, kernel, weights::Component};
 use crate::residency::{Resident, SharedDevice, block_on};
+use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
     embeddings::{self, Chips, Condition as Encoded, Width},
@@ -13,7 +14,7 @@ use furiosa_opt_kernels::ops::{
     attention::flash,
     index::{gather::RowStorage, packed::Span},
 };
-use furiosa_opt_kernels::tensor::{axis::Rows, memory::alias};
+use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 

@@ -61,62 +61,6 @@ impl<const B: usize> AxisName for Inputs<B> {
     const SIZE: usize = 64 * B;
 }
 
-impl<'a, H: AxisName, I: AxisName, W, S> Load<Projections<'a, 2>>
-    for StoredRows<m![H], m![Term, I], W, S, Channel>
-where
-    W: Load<HostTensor<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>>,
-    S: Load<HostTensor<bf16, m![{ Chip }, { m![Term, I] }]>>,
-{
-    fn load(cx: &mut Context<'_>, projections: Projections<'a, 2>) -> Result<Self, LoadError> {
-        let [(gate, gates), (up, ups)] = projections.read(cx, |from, cx| {
-            cx.field("weight", "weight", |cx| {
-                fp8::channels_bf16::<m![H], m![I]>(from, cx)
-            })
-        })?;
-        let codes = HostTensor::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>::from_vec(
-            [gate, up].concat().repeat(Chip::SIZE),
-        );
-        let scales = HostTensor::<bf16, m![{ Chip }, { m![Term, I] }]>::from_vec(
-            [gates, ups].concat().repeat(Chip::SIZE),
-        );
-        Ok(Self::new(
-            cx.field("0", "", |cx| Load::load(cx, codes))?,
-            cx.field("1", "", |cx| Load::load(cx, scales))?,
-        ))
-    }
-}
-
-impl<'a, H: AxisName, I: AxisName, W0, W1, S> Load<Projections<'a, 1>>
-    for StoredRows<m![I], m![H], (W0, W1), S, Channel>
-where
-    W0: Load<HostTensor<f8e4m3, m![{ Chip }, { Stored<H, 64, 3> }]>>,
-    W1: Load<HostTensor<f8e4m3, m![{ Chip }, { Stored<H, 32, 1> }]>>,
-    S: Load<HostTensor<bf16, m![{ Chip }, H]>>,
-{
-    fn load(cx: &mut Context<'_>, projections: Projections<'a, 1>) -> Result<Self, LoadError> {
-        let [(codes, scales)] = projections.read(cx, |from, cx| {
-            cx.field("weight", "weight", |cx| {
-                fp8::channels_bf16::<m![I], m![H]>(from, cx)
-            })
-        })?;
-        let panels = cx.field("0", "", |cx| {
-            Ok((
-                cx.field("0", "", |cx| {
-                    Load::load(cx, packed_down::<H, I, 64, 3>(&codes, 0))
-                })?,
-                cx.field("1", "", |cx| {
-                    Load::load(cx, packed_down::<H, I, 32, 1>(&codes, 192))
-                })?,
-            ))
-        })?;
-        let scales = HostTensor::<bf16, m![{ Chip }, H]>::from_vec(scales.repeat(Chip::SIZE));
-        Ok(Self::new(
-            panels,
-            cx.field("1", "", |cx| Load::load(cx, scales))?,
-        ))
-    }
-}
-
 impl<H: AxisName, I: AxisName> Module<Begin<usize>> for GateUpWeights<H, I> {
     type Output = GateUp<H, I>;
     fn forward(&self, device: &mut Device, Begin(panel): Begin<usize>) -> Self::Output {

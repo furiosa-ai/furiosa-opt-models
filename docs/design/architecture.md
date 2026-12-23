@@ -48,7 +48,7 @@ Every root owns its serving config directly; component views share backing stora
 
 Maps a directory's tensors and config, or wraps in-memory `Tensor<Storage>` values, without choosing an architecture.
 A directory is one model (`.safetensors` beside `config.json`) or a pipeline (`model_index.json` naming a folder per component, whose tensor names take the folder path as a prefix).
-Malformed files, byte-length mismatches, and duplicate tensor names are refused at open time; no weight bytes are read until a load converts and stages them ([`checkpoint.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/load/checkpoint.rs)).
+Malformed files, byte-length mismatches, and duplicate tensor names are refused at open time; no weight bytes are read until a load converts and stages them ([`checkpoint.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/checkpoint.rs)).
 
 ## 2. Registry
 
@@ -60,7 +60,7 @@ Resolves a checkpoint's config and caller options into a `Storage`-tier root wit
 
 ## 3. Kernels crate
 
-Numerical functions over device tensors, their weight trees, and typed checkpoint loading, with no serving or Python knowledge.
+Pure device numerical functions (`Module<Args>`) and weight-tree types parameterized over `Memory`, with no checkpoint I/O, host staging, serving, or Python dependencies.
 
 - **Modules:** `ops/`, `modules/`, and `models/` compose leaf `Op`s and `Module`s under one calling convention ([The `Module` contract](../develop/compose.md#the-module-contract)).
 - **Memory tiers:** `Memory` spans `Storage` (validated lazy `Source` leaves holding no materialized weight bytes), `Host` (shared kernel-laid-out host tensors), `Hbm` (device tensors), and borrowed `&X` for kernel execution.

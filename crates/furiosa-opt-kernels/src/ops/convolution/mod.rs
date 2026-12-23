@@ -24,12 +24,10 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::image::{self, Grid, Image};
 use crate::ops::linear;
 use crate::specialize::convolution::{Group, Narrow, Outputs, Slabs, Strategy};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, parallel::Chip};
 use frames::{Blocked, Doubled, FrameRows, Frames, Groups, LEAD, Pads, Stereo, Window};
 
@@ -44,9 +42,7 @@ axes![Term = 2, Lag = 8, Lane = 8, Reach = 16, Split = 2];
 
 /// torch's convolution `y[o, t] = b[o] + sum_k sum_c w[o, c, k] x[c, STRIDE t + DILATION k - pad]`,
 /// `W` in its strategy's mapping; returned padding rows hold what `P` reads.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(W, B))]
+#[derive(DeviceSend)]
 pub struct Convolution<W, B = (), const STRIDE: usize = 1, const DILATION: usize = 1, P = ()> {
     pub weight: W,
     pub bias: B,
@@ -100,103 +96,6 @@ where
         let mut output: Frames<f32, Out, S, X> = unsafe { output.reshape() };
         P::fill(device, &mut output);
         output
-    }
-}
-
-/// The weight-normalized coefficients of `weight_g` and `weight_v`, `[output, input, tap]` as
-/// stored, in output, tap, input order on every chip.
-impl<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static, T, B, const D: usize, P>
-    Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
-{
-    fn coefficients(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<HostTensor<bf16, m![{ X }, { m![{ Symbol<Produced<Out>> }, Tap, In] }]>, LoadError>
-    {
-        let (inputs, taps) = (In::SIZE, Tap::SIZE);
-        let normed = normed(source, context, &[Out::SIZE, inputs, taps])?;
-        let at = |index: usize| {
-            let (out, tap, input) = (
-                index / (taps * inputs),
-                index / inputs % taps,
-                index % inputs,
-            );
-            bf16::from_f32(normed[(out * inputs + input) * taps + tap] as f32)
-        };
-        let coefficients: Vec<bf16> = (0..normed.len()).map(at).collect();
-        Ok(HostTensor::from_vec(coefficients.repeat(X::SIZE)))
-    }
-}
-
-/// The weight-normalized coefficients and the bias as stored.
-/// By hand, with the update below: one impl per weight form, where a derived impl is generic.
-impl<'a, In: AxisName, Out: AxisName, Tap: AxisName, X, T, B, const D: usize, P>
-    Load<&'a Checkpoint> for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
-where
-    X: M + 'static,
-    Coefficients<In, Out, Tap, X, T>:
-        Load<HostTensor<bf16, m![{ X }, { m![{ Symbol<Produced<Out>> }, Tap, In] }]>>,
-    B: Load<&'a Checkpoint>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let weight = children.ask(cx.field("weight", "", |cx| {
-                let coefficients = Self::coefficients(from, cx)?;
-                Load::load(cx, coefficients)
-            }))?;
-            let bias = children.ask(cx.field("bias", "bias", |cx| B::load(cx, from)))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            Ok(Self {
-                weight,
-                bias,
-                pads: PhantomData,
-            })
-        })
-    }
-}
-
-/// The coefficients, one rule of an update, and the bias written in place.
-impl<'t, 's, In: AxisName, Out: AxisName, Tap: AxisName, X, T, B, const D: usize, P>
-    Load<(
-        &'t mut Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>,
-        &'s Checkpoint,
-    )> for &'t mut Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
-where
-    X: M + 'static,
-    for<'u> &'u mut Coefficients<In, Out, Tap, X, T>: Load<(
-        &'u mut Coefficients<In, Out, Tap, X, T>,
-        HostTensor<bf16, m![{ X }, { m![{ Symbol<Produced<Out>> }, Tap, In] }]>,
-    )>,
-    for<'u> &'u mut B: Load<(&'u mut B, &'s Checkpoint)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "", |cx| {
-                if let Some(host) = cx.optional(|cx| {
-                    Convolution::<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>::coefficients(
-                        from, cx,
-                    )
-                })? {
-                    <&mut Coefficients<In, Out, Tap, X, T> as Load<_>>::load(
-                        cx,
-                        (&mut into.weight, host),
-                    )?;
-                }
-                Ok(())
-            })?;
-            cx.field("bias", "bias", |cx| {
-                <&mut B as Load<_>>::load(cx, (&mut into.bias, from))
-            })
-            .map(drop)
-        })?;
-        Ok(into)
     }
 }
 
@@ -293,82 +192,6 @@ where
 /// held as `T`, the HBM tensor or a borrow of it.
 pub type Band<C, X = Chip, T = HbmTensor<bf16, X, m![Lane, Term, Lag, C]>> =
     Weight<m![Lane, Term, Lag, C], X, T>;
-
-/// The band of the weight-normalized seven taps of `weight_g` and `weight_v`, `[1, channel, tap]`
-/// as stored: lane `l`, row `q` holds tap `q - l` of every channel, on every chip.
-impl<C: AxisName, X: M + 'static, T> Convolution<Band<C, X, T>> {
-    fn band(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<HostTensor<bf16, m![{ X }, { m![Lane, Term, Lag, C] }]>, LoadError> {
-        const TAPS: usize = 7;
-        let channels = C::SIZE;
-        let normed = normed(source, context, &[1, channels, TAPS])?;
-        let band = (0..Lane::SIZE).flat_map(|lane| {
-            let normed = &normed;
-            (0..Term::SIZE * Lag::SIZE).flat_map(move |row| {
-                (0..channels).map(move |channel| {
-                    let value = match row.checked_sub(lane).filter(|&tap| tap < TAPS) {
-                        Some(tap) => normed[channel * TAPS + tap] as f32,
-                        None => 0.0,
-                    };
-                    bf16::from_f32(value)
-                })
-            })
-        });
-        let band: Vec<bf16> = band.collect();
-        Ok(HostTensor::from_vec(band.repeat(X::SIZE)))
-    }
-}
-
-/// The band of the weight-normalized taps; the convolution has no bias.
-/// By hand, with the update below: one impl per weight form, where a derived impl is generic.
-impl<'a, C: AxisName, X: M + 'static, T> Load<&'a Checkpoint> for Convolution<Band<C, X, T>>
-where
-    Band<C, X, T>: Load<HostTensor<bf16, m![{ X }, { m![Lane, Term, Lag, C] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let weight = cx.field("weight", "", |cx| {
-                let band = Self::band(from, cx)?;
-                Load::load(cx, band)
-            })?;
-            Ok(Self {
-                weight,
-                bias: (),
-                pads: PhantomData,
-            })
-        })
-    }
-}
-
-/// The band written in place, one rule of an update.
-impl<'t, 's, C: AxisName, X: M + 'static, T>
-    Load<(&'t mut Convolution<Band<C, X, T>>, &'s Checkpoint)>
-    for &'t mut Convolution<Band<C, X, T>>
-where
-    for<'u> &'u mut Band<C, X, T>: Load<(
-        &'u mut Band<C, X, T>,
-        HostTensor<bf16, m![{ X }, { m![Lane, Term, Lag, C] }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Convolution<Band<C, X, T>>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "", |cx| {
-                if let Some(host) =
-                    cx.optional(|cx| Convolution::<Band<C, X, T>>::band(from, cx))?
-                {
-                    <&mut Band<C, X, T> as Load<_>>::load(cx, (&mut into.weight, host))?;
-                }
-                Ok(())
-            })
-        })?;
-        Ok(into)
-    }
-}
 
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.
@@ -489,7 +312,7 @@ impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
 }
 
 /// Convert channel-first temporal features into contiguous feature rows.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Transpose;
 
 impl<C: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
@@ -556,7 +379,7 @@ impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Mod
 }
 
 /// Double both image dimensions by nearest-neighbor resampling.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Upsample;
 
 impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Upsample {
@@ -568,7 +391,7 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Upsample
 }
 
 /// Convert CHW storage into spatial rows of channels, retaining the image-shape witness.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Flatten;
 
 impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten {
@@ -580,7 +403,7 @@ impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten 
 }
 
 /// Convert spatial rows of channels back into CHW storage using the image-shape witness.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Restore;
 
 impl<C: AxisName, H: AxisName, W: AxisName>
@@ -798,38 +621,6 @@ type Packet<In> = m![In % ({ Part<In> })];
 type Chunks<In> = m![In / ({ Part<In> })];
 type Flit<In> = m![In % ({ Part<In> }) # 16];
 type Lanes<D, In, Out, Tap, S> = m![{ Within<D, In, Out, Tap, S> } / 8];
-
-/// The weight-normalized coefficients at the context's position in FP64: `g v / |v|` for each row
-/// of `weight_v` of `shape`, with its `weight_g`, the norm over all but the first axis.
-// TODO: read the values only for a leaf that holds bytes, as a converted leaf's build does.
-pub(crate) fn normed(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-    shape: &[usize],
-) -> Result<Vec<f64>, LoadError> {
-    let rows = shape[0];
-    let mut children = Children::default();
-    let magnitude = context.field("weight_g", "weight_g", |cx| {
-        cx.floats(source, &[rows, 1, 1])
-    });
-    let magnitude = children.ask(magnitude)?;
-    let direction = context.field("weight_v", "weight_v", |cx| cx.floats(source, shape));
-    let direction = children.ask(direction)?;
-    let (magnitude, direction) = children.node(magnitude.zip(direction))?;
-    let row = direction.len() / rows;
-    let normed = direction
-        .chunks_exact(row)
-        .zip(magnitude)
-        .flat_map(|(row, g)| {
-            let norm = row
-                .iter()
-                .map(|&v| f64::from(v).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            row.iter().map(move |&v| f64::from(g) * f64::from(v) / norm)
-        });
-    Ok(normed.collect())
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

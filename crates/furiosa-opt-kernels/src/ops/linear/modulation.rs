@@ -2,16 +2,12 @@
 //! per timestep and modality, and the final norm's shift and scale of one timestep.
 
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::index::packed::{Modality, Table, Timestep};
 use crate::ops::linear::kernel;
 use crate::ops::normalization::Shift;
 use crate::ops::pointwise::activation::Silu;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::{self, Shard};
 use furiosa_opt_std::prelude::*;
-use rayon::prelude::*;
-use safetensors::Dtype;
 use std::borrow::Borrow;
 use std::marker::PhantomData;
 
@@ -28,9 +24,7 @@ impl<W: AxisName> AxisName for ShiftScale<W> {
 
 /// The final norm's `(shift, scale)` of timestep `TIMESTEP` (video 0, audio 1): `bf16(silu(t))`
 /// projected with an FP32 bias by `weight` and `bias`, rounded once, the shift features first.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(T, B))]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct HeadModulation<
     In: AxisName,
     W: AxisName,
@@ -39,9 +33,9 @@ pub struct HeadModulation<
     T = HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>,
     B = HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>,
 > {
-    weight: T,
-    bias: B,
-    shape: PhantomData<fn() -> (In, W, Chips)>,
+    pub weight: T,
+    pub bias: B,
+    pub shape: PhantomData<fn() -> (In, W, Chips)>,
 }
 
 impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M>
@@ -105,68 +99,6 @@ where
     }
 }
 
-/// The weight as stored, the bias widened to its lanes.
-/// By hand, with the update below: a derived `with` update copies a new leaf through host.
-impl<'a, In: AxisName, W: AxisName, const TIMESTEP: usize, Chips, T, B> Load<&'a Checkpoint>
-    for HeadModulation<In, W, TIMESTEP, Chips, T, B>
-where
-    Chips: M + 'static,
-    T: Load<&'a Checkpoint>,
-    B: Load<HostTensor<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let weight = children.ask(cx.field("weight", "weight", |cx| T::load(cx, from)))?;
-            let bias = children.ask(cx.field("bias", "bias", |cx| {
-                let bias = widened::<ShiftScale<W>, Chips>(from, cx)?;
-                B::load(cx, bias)
-            }))?;
-            children.node(weight.zip(bias)).map(|(weight, bias)| Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-/// The weight and the widened bias written in place, each one rule of an update.
-impl<'t, 's, In: AxisName, W: AxisName, const TIMESTEP: usize, Chips, T, B>
-    Load<(
-        &'t mut HeadModulation<In, W, TIMESTEP, Chips, T, B>,
-        &'s Checkpoint,
-    )> for &'t mut HeadModulation<In, W, TIMESTEP, Chips, T, B>
-where
-    Chips: M + 'static,
-    for<'u> &'u mut T: Load<(&'u mut T, &'s Checkpoint)>,
-    for<'u> &'u mut B: Load<(
-        &'u mut B,
-        HostTensor<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut HeadModulation<In, W, TIMESTEP, Chips, T, B>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                <&mut T as Load<_>>::load(cx, (&mut into.weight, from))
-            })?;
-            cx.field("bias", "bias", |cx| {
-                if let Some(host) = cx.optional(|cx| widened::<ShiftScale<W>, Chips>(from, cx))? {
-                    <&mut B as Load<_>>::load(cx, (&mut into.bias, host))?;
-                }
-                Ok(())
-            })
-        })?;
-        Ok(into)
-    }
-}
-
 /// Six modulation chunks of each modality: one projection output per timestep.
 #[derive(Clone, Debug)]
 pub struct Modulations<W>(PhantomData<W>);
@@ -186,9 +118,7 @@ type Tables<W, Chips = m![1]> = ((Table<W, Chips>, Table<W, Chips>), Table<W, Ch
 
 /// A layer's modulation tables, `bf16(silu(t))` projected by `weight` with an FP32 `bias`: feature
 /// `modality * 6W + chunk * W + j` lies in table `chunk`, row `timestep * 3 + modality`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(T, B))]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct Projection<
     In: AxisName,
     W: AxisName,
@@ -197,9 +127,9 @@ pub struct Projection<
     T = HbmTensor<bf16, Chips, m![{ Outputs<L> }, In]>,
     B = HbmTensor<f32, Chips, m![{ Outputs<L> }, 1 # 8]>,
 > {
-    weight: T,
-    bias: B,
-    shape: PhantomData<fn() -> (In, W, Chips, L)>,
+    pub weight: T,
+    pub bias: B,
+    pub shape: PhantomData<fn() -> (In, W, Chips, L)>,
 }
 
 impl<In: AxisName, W: AxisName, Chips: M, L: AxisName> Projection<In, W, Chips, L> {
@@ -288,151 +218,6 @@ type Rows<In, L, Chips> = HostTensor<bf16, m![{ Chips }, { m![{ Outputs<L> }, In
 /// A chip's widened bias: its values of every modality's and chunk's features.
 type Lanes<L, Chips> = HostTensor<f32, m![{ Chips }, { m![{ Outputs<L> }, 1 # 8] }]>;
 
-impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B>
-    Projection<In, W, Chips, L, T, B>
-{
-    /// The values of a stored tensor of every modality's and chunk's `W` features, `row` values a
-    /// feature, as the chips hold them: chip `c` the `c`-th part of each chunk's features when a
-    /// chip holds a part (`L` narrower than `W`), every feature on every chip otherwise.
-    fn shares<V: Copy + Default + Send + Sync>(stored: &[V], row: usize) -> Vec<V> {
-        const {
-            assert!(
-                W::SIZE > 0
-                    && L::SIZE > 0
-                    && (L::SIZE == W::SIZE || Chips::SIZE * L::SIZE == W::SIZE)
-            );
-        }
-        let part = L::SIZE * row;
-        let chip_len = stored.chunks_exact(W::SIZE * row).len() * part;
-        let mut out = vec![V::default(); Chips::SIZE * chip_len];
-        if chip_len == 0 {
-            return out;
-        }
-        out.par_chunks_exact_mut(chip_len)
-            .enumerate()
-            .for_each(|(chip, dst)| {
-                let start = if L::SIZE == W::SIZE { 0 } else { chip * part };
-                for (src, to) in stored
-                    .chunks_exact(W::SIZE * row)
-                    .zip(dst.chunks_exact_mut(part))
-                {
-                    to.copy_from_slice(&src[start..][..part]);
-                }
-            });
-        out
-    }
-
-    /// The BF16 weight at the context's name: its name, dtype and shape checked now, its chips'
-    /// rows made by the function returned.
-    fn weight<'s>(
-        source: &'s Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<
-        impl Fn() -> Result<Rows<In, L, Chips>, LoadError> + use<'s, In, W, Chips, L, T, B>,
-        LoadError,
-    > {
-        let (name, view) = context.tensor(source)?;
-        let invalid = |reason: String| LoadError::InvalidData {
-            name: name.clone(),
-            reason,
-        };
-        let shape = [Modulations::<W>::SIZE, In::SIZE];
-        let float = matches!(view.dtype(), Dtype::BF16 | Dtype::F32);
-        if !float || view.shape() != shape {
-            return Err(invalid(format!(
-                "{:?} of shape {:?}, the leaf holds BF16 of shape {shape:?}",
-                view.dtype(),
-                view.shape()
-            )));
-        }
-        Ok(move || {
-            let stored = Checkpoint::bf16(&view, &name)?;
-            let rows = Self::shares(&stored, In::SIZE * size_of::<bf16>());
-            let rows = furiosa_opt_std::runtime::HostBuffer::from_vec(rows);
-            HostTensor::try_from(rows).map_err(|error| LoadError::InvalidData {
-                name: name.clone(),
-                reason: error.to_string(),
-            })
-        })
-    }
-
-    /// The bias at the context's name, each of the chips' values in the first of its eight lanes.
-    fn bias(source: &Checkpoint, context: &mut Context<'_>) -> Result<Lanes<L, Chips>, LoadError> {
-        let bias = context.floats(source, &[Modulations::<W>::SIZE])?;
-        let lanes = Self::shares(&bias, 1)
-            .into_iter()
-            .flat_map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        Ok(HostTensor::from_vec(lanes.collect::<Vec<f32>>()))
-    }
-}
-
-/// The weight as stored and the bias widened to its lanes, each chip its features.
-/// By hand, with the update below: a derived `with` update copies a new leaf through host.
-impl<'a, In: AxisName, W: AxisName, Chips, L: AxisName, T, B> Load<&'a Checkpoint>
-    for Projection<In, W, Chips, L, T, B>
-where
-    Chips: M + 'static,
-    T: for<'f> Load<&'f dyn Fn() -> Result<Rows<In, L, Chips>, LoadError>>,
-    B: Load<Lanes<L, Chips>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let weight = children.ask(cx.field("weight", "weight", |cx| {
-                let build = Self::weight(from, cx)?;
-                T::load(cx, &build as &dyn Fn() -> _)
-            }))?;
-            let bias = children.ask(cx.field("bias", "bias", |cx| {
-                let bias = Self::bias(from, cx)?;
-                B::load(cx, bias)
-            }))?;
-            children.node(weight.zip(bias)).map(|(weight, bias)| Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-/// The weight and the widened bias written in place, each one rule of an update.
-impl<'t, 's, In: AxisName, W: AxisName, Chips, L: AxisName, T, B>
-    Load<(&'t mut Projection<In, W, Chips, L, T, B>, &'s Checkpoint)>
-    for &'t mut Projection<In, W, Chips, L, T, B>
-where
-    Chips: M + 'static,
-    for<'u, 'f> &'u mut T: Load<(
-        &'u mut T,
-        &'f dyn Fn() -> Result<Rows<In, L, Chips>, LoadError>,
-    )>,
-    for<'u> &'u mut B: Load<(&'u mut B, Lanes<L, Chips>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Projection<In, W, Chips, L, T, B>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                if let Some(build) =
-                    cx.optional(|cx| Projection::<In, W, Chips, L, T, B>::weight(from, cx))?
-                {
-                    <&mut T as Load<_>>::load(cx, (&mut into.weight, &build as &dyn Fn() -> _))?;
-                }
-                Ok(())
-            })?;
-            cx.field("bias", "bias", |cx| {
-                if let Some(host) =
-                    cx.optional(|cx| Projection::<In, W, Chips, L, T, B>::bias(from, cx))?
-                {
-                    <&mut B as Load<_>>::load(cx, (&mut into.bias, host))?;
-                }
-                Ok(())
-            })
-        })?;
-        Ok(into)
-    }
-}
-
 /// Features split over `N` chips: each chip projects its part, and every table is written on every
 /// chip with the parts in chip order, one transfer from each chip to each chip.
 impl<'x, In: AxisName, W: AxisName, const N: usize, T, B>
@@ -474,21 +259,6 @@ where
         let feedforward = ((table(device, 3), table(device, 4)), table(device, 5));
         (attention, feedforward)
     }
-}
-
-/// The bias at the context's name, `R` values stored as F32 or BF16, each in the first of its eight
-/// lanes, on every chip of `C`.
-// TODO: read the values only for a leaf that holds bytes, as a converted leaf's build does.
-fn widened<R: AxisName, C: M + 'static>(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-) -> Result<HostTensor<f32, m![{ C }, { m![{ Symbol<R> }, 1 # 8] }]>, LoadError> {
-    let bias = context.floats(source, &[R::SIZE])?;
-    let lanes = bias
-        .into_iter()
-        .flat_map(|value| [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    let lanes: Vec<f32> = lanes.collect();
-    Ok(HostTensor::from_vec(lanes.repeat(C::SIZE)))
 }
 
 #[cfg(test)]

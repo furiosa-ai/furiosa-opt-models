@@ -4,7 +4,6 @@
 //! with another input representation should get its own typed capability when it is added; these
 //! contracts do not define a universal media container.
 
-use crate::load::Load;
 use furiosa_opt_std::prelude::{AxisName, DeviceSend};
 
 /// One x/y coordinate of a positioned vision patch.
@@ -35,7 +34,7 @@ pub trait Encoder {
     /// A row of the model's output width.
     type Text: AxisName + Send + Sync;
     /// The loaded tree used to run this encoder.
-    type View<'a>: Load<&'a Self>
+    type View<'a>
     where
         Self: 'a;
 }

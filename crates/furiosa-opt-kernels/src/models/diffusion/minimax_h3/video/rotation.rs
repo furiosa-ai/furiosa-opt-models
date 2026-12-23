@@ -1,7 +1,6 @@
 //! Fixed per-tile rotary tables and attention visibility, separate from decoder weights.
 
 use super::{Chips, HeadWidth, LIVE, Rows, TOKENS};
-use crate::load::{self, Load, LoadError};
 use crate::modules::attention;
 use crate::ops::attention::{flash::Span, single};
 use furiosa_opt_std::prelude::*;
@@ -31,30 +30,6 @@ impl<C: M> Context<C> {
     }
 }
 
-impl<C: M + 'static> Context<C> {
-    /// Prepare constant tile tables once and upload them through ordinary Load.
-    /// The load context selects the device; no model weights or checkpoint tensors are read.
-    pub fn load(context: &mut load::Context<'_>) -> Result<Self, LoadError> {
-        let (low, high) = tables();
-        let low: HostTensor<bf16, m![{ C }, { m![Rows, HeadWidth] }]> =
-            HostTensor::from_vec(low.repeat(C::SIZE));
-        let high: HostTensor<bf16, m![{ C }, { m![Rows, HeadWidth] }]> =
-            HostTensor::from_vec(high.repeat(C::SIZE));
-        let visible: Vec<bf16> = (0..Span::SIZE)
-            .map(|row| bf16::from_f32(if row < LIVE { 1.0 } else { 0.0 }))
-            .collect();
-        let visible: HostTensor<bf16, m![{ C }, { m![Span] }]> =
-            HostTensor::from_vec(visible.repeat(C::SIZE));
-        let low = context.field("rotation.low", "", |cx| Load::load(cx, low))?;
-        let high = context.field("rotation.high", "", |cx| Load::load(cx, high))?;
-        let visible = context.field("visible", "", |cx| Load::load(cx, visible))?;
-        Ok(Self {
-            rotation: single::Rotation { low, high },
-            visible,
-        })
-    }
-}
-
 /// FP32 inverse-frequency bit patterns, eight frequencies for each of time, height and width.
 const INVERSE: [u32; 8] = [
     0x3f80_0000,
@@ -81,7 +56,7 @@ fn axis(size: usize) -> Vec<f16> {
 
 /// Full 64-feature tables: the first 24 paired coordinates rotate and the remaining eight do not.
 /// Q/K projection pairing places original `(d, d + 24)` in the two 32-feature input halves.
-fn tables() -> (Vec<bf16>, Vec<bf16>) {
+pub fn tables() -> (Vec<bf16>, Vec<bf16>) {
     const {
         assert!(Rows::SIZE == Span::SIZE && Rows::SIZE == 2048);
     }

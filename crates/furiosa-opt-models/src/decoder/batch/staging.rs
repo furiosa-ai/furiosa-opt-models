@@ -2,9 +2,10 @@
 //! extra read arrays in one buffer and one transfer, and its token rows at the compiled envelope.
 
 use super::{Plan, Rows, compact::Table};
+use crate::tensor::alias;
 use furiosa_opt_kernels::modules::attention::key_value::History;
 use furiosa_opt_kernels::ops::index::{copy, table::FIELDS};
-use furiosa_opt_kernels::tensor::{memory::alias, scalar::Value};
+use furiosa_opt_kernels::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Cow, io, ops::Range};
 
@@ -229,7 +230,8 @@ mod tests {
         Spec,
     };
     use super::*;
-    use furiosa_opt_kernels::tensor::memory::{Dtype, Hbm, Tensor};
+    use crate::Hbm;
+    use crate::tensor::{Dtype, Tensor};
     use furiosa_opt_kernels::tensor::parallel::Chip;
 
     axes![Envelope = 8, Tables = 64];

@@ -14,7 +14,6 @@
 //!   each span it computes, and how its spans relate ([`Doubled`]).
 use furiosa_opt_std::prelude::*;
 
-use crate::load::Load;
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 
@@ -227,7 +226,7 @@ pub(crate) trait Pads {
 }
 
 /// Zeros, for a convolution.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Load)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Zero;
 
 impl Pads for Zero {
@@ -240,7 +239,7 @@ impl Pads for Zero {
 }
 
 /// The edge sample repeated, for a resampling filter.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Load)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Edge;
 
 impl Pads for Edge {

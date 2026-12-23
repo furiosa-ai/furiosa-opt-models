@@ -8,14 +8,17 @@ mod stitch;
 use stitch::{FrameCount, Stitch};
 
 use super::{flight::Flight, weights::Component};
-use crate::entry;
+use crate::checkpoint::host_to_hbm;
 use crate::residency::{SharedDevice, block_on};
+use crate::tensor::alias;
+use crate::{Hbm, entry};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
-    Patch as PixelChannels, Rows as TileRows,
+    HeadWidth, Patch as PixelChannels, Rows as TileRows,
 };
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{embeddings::Chips, video};
-use furiosa_opt_kernels::tensor::memory::{Hbm, alias};
+use furiosa_opt_kernels::ops::attention::{flash::Span, single};
 use furiosa_opt_std::prelude::*;
+use half::f16;
 use std::{io, sync::Arc};
 
 /// Checked framework video options owning one fixed-profile latent payload.
@@ -81,9 +84,7 @@ impl Decoder {
                 (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
             )>::load(entry::four, device)
             .map_err(io::Error::other)?;
-            video::Context::load(&mut furiosa_opt_kernels::load::Context::new(Some(device)))
-                .map(Arc::new)
-                .map_err(io::Error::other)
+            load_context(device).map(Arc::new)
         })?;
         Ok(Self {
             owner,
@@ -302,6 +303,84 @@ impl Workspace {
             pixels: [pixels()?, pixels()?],
         })
     }
+}
+
+const INVERSE: [u32; 8] = [
+    0x3f80_0000,
+    0x3f0f_f59a,
+    0x3ea1_e89b,
+    0x3e36_1887,
+    0x3dcc_cccd,
+    0x3d66_55c2,
+    0x3d01_86e3,
+    0x3c91_ad39,
+];
+
+fn load_context(device: &mut Device) -> io::Result<video::Context> {
+    const {
+        assert!(TileRows::SIZE == Span::SIZE && TileRows::SIZE == 2048);
+    }
+    let axis = |size: usize| -> Vec<f16> {
+        (0..size)
+            .map(|index| {
+                let center = f16::from_f32(index as f32 + 0.5);
+                let fraction = f16::from_f32(center.to_f32() / size as f32);
+                let doubled = f16::from_f32(2.0 * fraction.to_f32());
+                f16::from_f32(doubled.to_f32() - 1.0)
+            })
+            .collect()
+    };
+    let (t, h, w) = (axis(7), axis(16), axis(16));
+    let inverse = INVERSE.map(f32::from_bits);
+    let head = video::HeadWidth::SIZE;
+    let half = head / 2;
+    let mut low = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
+    let mut high = vec![bf16::from_f32(0.0); TileRows::SIZE * head];
+    for row in 0..TileRows::SIZE {
+        low[row * head..][..half].fill(bf16::from_f32(1.0));
+        high[row * head + half..][..half].fill(bf16::from_f32(1.0));
+        if row >= video::LIVE {
+            continue;
+        }
+        let ids = if row < video::TOKENS {
+            [t[row / 256], h[row / 16 % 16], w[row % 16]]
+        } else {
+            [f16::from_f32(0.0); 3]
+        };
+        for (axis, id) in ids.iter().enumerate() {
+            let scaled = f16::from_f32(id.to_f32() * core::f32::consts::TAU).to_f32();
+            for (j, inverse) in inverse.iter().enumerate() {
+                let angle = scaled * inverse;
+                let pair = axis * 8 + j;
+                let (cos, sin) = (angle.cos(), angle.sin());
+                low[row * head + pair] = bf16::from_f32(cos);
+                low[row * head + half + pair] = bf16::from_f32(sin);
+                high[row * head + pair] = bf16::from_f32(-sin);
+                high[row * head + half + pair] = bf16::from_f32(cos);
+            }
+        }
+    }
+    let low = HostTensor::<bf16, m![{ Chips }, { m![TileRows, HeadWidth] }]>::from_vec(
+        low.repeat(Chips::SIZE),
+    );
+    let high = HostTensor::<bf16, m![{ Chips }, { m![TileRows, HeadWidth] }]>::from_vec(
+        high.repeat(Chips::SIZE),
+    );
+    let visible: Vec<bf16> = (0..Span::SIZE)
+        .map(|row| bf16::from_f32(if row < video::LIVE { 1.0 } else { 0.0 }))
+        .collect();
+    let visible =
+        HostTensor::<bf16, m![{ Chips }, { m![Span] }]>::from_vec(visible.repeat(Chips::SIZE));
+    let low = host_to_hbm::<bf16, Chips, m![TileRows, HeadWidth]>(&low, device, "rotation.low")
+        .map_err(io::Error::other)?;
+    let high = host_to_hbm::<bf16, Chips, m![TileRows, HeadWidth]>(&high, device, "rotation.high")
+        .map_err(io::Error::other)?;
+    let visible = host_to_hbm::<bf16, Chips, m![Span]>(&visible, device, "visible")
+        .map_err(io::Error::other)?;
+    Ok(video::Context {
+        rotation: single::Rotation { low, high },
+        visible,
+    })
 }
 
 #[cfg(test)]

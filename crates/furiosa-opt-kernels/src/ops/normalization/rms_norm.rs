@@ -2,9 +2,7 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -16,16 +14,15 @@ pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
 /// BF16 rows times learned weights, divided by sqrt(mean(x²) + epsilon).
 /// EPSILON stores the FP32 bit pattern in a usize const parameter.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Parameter))]
+#[derive(DeviceSend)]
 pub struct RmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },
     Chips: M = m![1],
     Parameter = Weight<m![Width], Chips>,
 > {
-    weight: Parameter,
-    features: PhantomData<(Width, Chips)>,
+    pub weight: Parameter,
+    pub features: PhantomData<(Width, Chips)>,
 }
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
@@ -108,14 +105,13 @@ where
 
 /// An [`RmsNorm`] of unit gain, whose checkpoint stores no weight: it multiplies by a vector of
 /// ones a load places, held as `T`, so it runs the learned norm's kernel.
-#[derive(DeviceSend, Load)]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct UnitRmsNorm<
     Width: AxisName,
     const EPSILON: usize = { self::EPSILON },
     Chips: M = m![1],
     T = HbmTensor<bf16, Chips, m![Width]>,
->(Unit<Width, EPSILON, Chips, T>);
+>(pub RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>);
 
 /// The learned norm a unit norm runs.
 type Unit<Width, const EPSILON: usize, Chips, T> =
@@ -137,59 +133,6 @@ where
 
     fn forward(&self, device: &mut Device, input: I) -> Self::Output {
         Module::forward(&self.0, device, input)
-    }
-}
-
-/// The ones a load places under `weight`, as no checkpoint stores them.
-/// By hand, with the update below: a derived `with` field would rebuild them in every update.
-impl<'a, Width: AxisName, const EPSILON: usize, Chips: M + 'static, T> Load<&'a Checkpoint>
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-where
-    T: Load<HostTensor<bf16, m![{ Chips }, { m![Width] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let ones = HostTensor::from_vec(vec![bf16::from_f32(1.0); Chips::SIZE * Width::SIZE]);
-            cx.field("weight", "weight", |cx| Load::load(cx, ones))
-                .map(|ones| Self(RmsNorm::new(ones)))
-        })
-    }
-}
-
-/// The ones are no update target.
-impl<'t, 's, Width: AxisName, const EPSILON: usize, Chips: M, T>
-    Load<(
-        &'t mut UnitRmsNorm<Width, EPSILON, Chips, T>,
-        &'s Checkpoint,
-    )> for &'t mut UnitRmsNorm<Width, EPSILON, Chips, T>
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut UnitRmsNorm<Width, EPSILON, Chips, T>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |_| Ok::<(), LoadError>(()))?;
-        Ok(into)
-    }
-}
-
-/// The ones are no update target and alias the old leaf unchanged.
-impl<'a, 's, Width: AxisName, const EPSILON: usize, Chips: M, T>
-    Load<(&'a UnitRmsNorm<Width, EPSILON, Chips, T>, &'s Checkpoint)>
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-where
-    T: Load<&'a T>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (old, from): (&'a UnitRmsNorm<Width, EPSILON, Chips, T>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| T::load(cx, old.0.weight().held()))
-                .map(|ones| Self(RmsNorm::new(Weight::new(ones))))
-        })
     }
 }
 

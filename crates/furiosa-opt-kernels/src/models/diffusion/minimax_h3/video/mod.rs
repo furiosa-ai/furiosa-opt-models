@@ -10,7 +10,9 @@
 
 use super::embeddings::Chips;
 use super::transformer::Unpositioned;
-use crate::load::{Load, Named};
+use crate::Module;
+use crate::Named;
+use crate::modules::generic::{Layers, Rolled};
 use crate::modules::{attention, feedforward};
 use crate::ops::attention::{Attention as Attend, full::UnitDivision, single};
 use crate::ops::index::scatter::{RegisterShape, Registers, Run};
@@ -18,9 +20,8 @@ use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::form::{Weight, rounded::Bf16Rounded};
-use crate::tensor::memory::{Hbm, Memory, residency::Residency};
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::scalar::F32;
-use crate::{Layers, Module, Rolled};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -34,16 +35,11 @@ pub mod rotation;
 pub mod tiling;
 
 /// Input embedding, rolled transformer layers, final normalization and FP32 patch readout.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Embedding, Layers, Norm, Head))]
+#[derive(DeviceSend)]
 pub struct VideoDecoder<Embedding, Layers, Norm, Head> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "decoder.transformer_blocks")]
     pub layers: Layers,
-    #[load(rename = "decoder.norm_out")]
     pub norm: Norm,
-    #[load(rename = "decoder.proj_out")]
     pub head: Head,
 }
 
@@ -70,12 +66,9 @@ where
 }
 
 /// Folds the input projection, then overwrites learned registers and the zero class row.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Input, Registers))]
+#[derive(DeviceSend)]
 pub struct VideoEmbedding<Input, Registers> {
-    #[load(rename = "")]
     pub input: Input,
-    #[load(rename = "decoder.register_tokens")]
     pub registers: Registers,
 }
 
@@ -93,8 +86,7 @@ where
 }
 
 /// Pre-norm attention and feed-forward residuals with learned branch scales.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Attention, FeedForward, Norm, Scale))]
+#[derive(DeviceSend)]
 pub struct VideoLayer<Attention, FeedForward, Norm, Scale> {
     pub norm1: Norm,
     pub attn: Attention,

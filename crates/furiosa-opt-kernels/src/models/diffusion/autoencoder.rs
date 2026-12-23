@@ -5,8 +5,6 @@
 //!   has the one encoder and decoder of RGB pixels and four latent channels.
 
 use crate::Module;
-use crate::load::Load;
-use crate::models::Family;
 pub use crate::models::Scalar;
 use crate::modules::gaussian::{self, Sample};
 use crate::modules::{self, convolution, residual};
@@ -20,9 +18,7 @@ use crate::ops::{
     normalization::GroupNorm,
     pointwise::{activation::Silu, add::Add},
 };
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 /// Spatial KL autoencoder; defaults use RGB pixels and four-channel latents.
@@ -235,119 +231,10 @@ impl Geometry for Size<"1024"> {
     const SIZE: &'static str = "1024";
 }
 
-/// What a KL autoencoder's config declares that its size fixes, and the features the encoder and
-/// decoder do not serve.
-#[derive(Deserialize)]
-pub struct Config {
-    sample_size: usize,
-    in_channels: usize,
-    out_channels: usize,
-    latent_channels: usize,
-    block_out_channels: Vec<usize>,
-    layers_per_block: usize,
-    norm_num_groups: usize,
-    act_fn: String,
-    down_block_types: Vec<String>,
-    up_block_types: Vec<String>,
-    #[serde(default)]
-    mid_block_add_attention: Option<bool>,
-    #[serde(default)]
-    use_quant_conv: Option<bool>,
-    #[serde(default)]
-    use_post_quant_conv: Option<bool>,
-}
-
-/// A config is of a size when it declares the size's values, Diffusers' defaults standing for the
-/// keys it omits, and none of the features the encoder and decoder do not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let fixed = [
-            (
-                "sample_size",
-                config.sample_size,
-                <Self as Geometry>::Height::SIZE,
-            ),
-            ("in_channels", config.in_channels, PIXELS),
-            ("out_channels", config.out_channels, PIXELS),
-            ("latent_channels", config.latent_channels, LATENTS),
-            ("layers_per_block", config.layers_per_block, LAYERS),
-            ("norm_num_groups", config.norm_num_groups, GROUPS),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        if config.block_out_channels != LEVELS {
-            return Err(invalid(format!(
-                "block_out_channels: {:?}, the size {N} holds {LEVELS:?}",
-                config.block_out_channels
-            )));
-        }
-        let projections = [
-            ("use_quant_conv", config.use_quant_conv, "moment"),
-            ("use_post_quant_conv", config.use_post_quant_conv, "latent"),
-        ];
-        if let Some((key, _, projection)) = projections
-            .into_iter()
-            .find(|(_, declared, _)| *declared == Some(false))
-        {
-            return Err(invalid(format!(
-                "{key}: false, the size {N} holds the {projection} projection"
-            )));
-        }
-        let plain = |types: &[String], block: &str| {
-            types.len() == LEVELS.len() && types.iter().all(|declared| declared == block)
-        };
-        let served = [
-            (
-                matches!(config.act_fn.as_str(), "silu" | "swish"),
-                "act_fn: the encoder and decoder activate by SiLU",
-            ),
-            (
-                plain(&config.down_block_types, "DownEncoderBlock2D"),
-                "down_block_types: every encoder level is a DownEncoderBlock2D",
-            ),
-            (
-                plain(&config.up_block_types, "UpDecoderBlock2D"),
-                "up_block_types: every decoder level is an UpDecoderBlock2D",
-            ),
-            (
-                config.mid_block_add_attention != Some(false),
-                "mid_block_add_attention: both middle blocks attend",
-            ),
-        ];
-        match served.into_iter().find(|(served, _)| !served) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
-}
-
 /// Encoder body followed by a 1×1 moment projection.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Body, Projection))]
+#[derive(Clone, DeviceSend)]
 pub struct ProjectedEncoder<Body, Projection> {
-    #[load(rename = "")]
     pub body: Body,
-    #[load(rename = "")]
     pub projection: Projection,
 }
 
@@ -365,12 +252,9 @@ where
 }
 
 /// 1×1 latent projection followed by a decoder body.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Projection, Body))]
+#[derive(Clone, DeviceSend)]
 pub struct ProjectedDecoder<Projection, Body> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub body: Body,
 }
 
@@ -388,9 +272,8 @@ where
 }
 
 /// Encoder body without a 1×1 moment projection.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Body))]
-pub struct UnprojectedEncoder<Body>(#[load(rename = "")] pub Body);
+#[derive(Clone, DeviceSend)]
+pub struct UnprojectedEncoder<Body>(pub Body);
 
 impl<I, O, Body> Module<I> for UnprojectedEncoder<Body>
 where
@@ -404,9 +287,8 @@ where
 }
 
 /// Decoder body without a 1×1 latent projection.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Body))]
-pub struct UnprojectedDecoder<Body>(#[load(rename = "")] pub Body);
+#[derive(Clone, DeviceSend)]
+pub struct UnprojectedDecoder<Body>(pub Body);
 
 impl<I, O, Body> Module<I> for UnprojectedDecoder<Body>
 where
@@ -420,14 +302,10 @@ where
 }
 
 /// Leading normalization and activation feeding a convolutional residual branch.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Norm, Activation, Branch))]
+#[derive(Clone, DeviceSend)]
 pub struct ResidualBranch<Norm, Activation, Branch> {
-    #[load(rename = "")]
     pub norm: Norm,
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub branch: Branch,
 }
 
@@ -447,12 +325,9 @@ where
 }
 
 /// Spatial upsampling followed by a refinement convolution.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Upsample, Convolution))]
+#[derive(Clone, DeviceSend)]
 pub struct UpsampleConv<Upsample, Convolution> {
-    #[load(rename = "")]
     pub upsample: Upsample,
-    #[load(rename = "")]
     pub convolution: Convolution,
 }
 
@@ -470,9 +345,8 @@ where
 }
 
 /// Lends flattened spatial rows by reference to full self-attention.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Attention))]
-pub struct SpatialAttention<Attention>(#[load(rename = "")] pub Attention);
+#[derive(Clone, DeviceSend)]
+pub struct SpatialAttention<Attention>(pub Attention);
 
 impl<X, O, Attention> Module<X> for SpatialAttention<Attention>
 where
@@ -496,14 +370,10 @@ pub(crate) type VaeAttention<Norm, Qkv, Attend, Project, Add, Flatten = (), Rest
     >;
 
 /// Two residual blocks surrounding one attention block.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Residual, Attention))]
+#[derive(Clone, DeviceSend)]
 pub struct VaeMiddle<Residual, Attention> {
-    #[load(rename = "")]
     pub first: Residual,
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub second: Residual,
 }
 
@@ -522,14 +392,10 @@ where
 }
 
 /// Normalization and activation followed by the output convolution.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Norm, Activation, Convolution))]
+#[derive(Clone, DeviceSend)]
 pub struct VaeHead<Norm, Activation, Convolution> {
-    #[load(rename = "")]
     pub norm: Norm,
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub convolution: Convolution,
 }
 
@@ -554,22 +420,14 @@ pub(crate) type VaeStage<First, Residual, Resample, const REPEATS: usize> =
 
 /// Four resolution levels retain distinct channel, extent and history types; each stage takes the
 /// output of the stage before it, and the head reads the middle's.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Stem, Down0, Down1, Down2, Last, Residual, Attention, Head))]
+#[derive(Clone, DeviceSend)]
 pub struct VaeEncoder<Stem, Down0, Down1, Down2, Last, Residual, Attention, Head> {
-    #[load(rename = "")]
     pub stem: Stem,
-    #[load(rename = "")]
     pub down0: Down0,
-    #[load(rename = "")]
     pub down1: Down1,
-    #[load(rename = "")]
     pub down2: Down2,
-    #[load(rename = "")]
     pub last: Last,
-    #[load(rename = "")]
     pub middle: VaeMiddle<Residual, Attention>,
-    #[load(rename = "")]
     pub head: Head,
 }
 
@@ -598,22 +456,14 @@ where
 }
 
 /// Latent stem and middle blocks followed by four decoding stages and an output head.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Stem, Residual, Attention, Up3, Up2, Up1, Last, Head))]
+#[derive(Clone, DeviceSend)]
 pub struct VaeDecoder<Stem, Residual, Attention, Up3, Up2, Up1, Last, Head> {
-    #[load(rename = "")]
     pub stem: Stem,
-    #[load(rename = "")]
     pub middle: VaeMiddle<Residual, Attention>,
-    #[load(rename = "")]
     pub up3: Up3,
-    #[load(rename = "")]
     pub up2: Up2,
-    #[load(rename = "")]
     pub up1: Up1,
-    #[load(rename = "")]
     pub last: Last,
-    #[load(rename = "")]
     pub head: Head,
 }
 

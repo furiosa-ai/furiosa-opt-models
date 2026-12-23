@@ -3,7 +3,7 @@
 //! The loader has already converted values and laid them out for the target tensor. A source
 //! retains one replicated image or every chip's part in chip order; pinning changes neither.
 
-use furiosa_opt_kernels::load::LoadError;
+use crate::checkpoint::LoadError;
 use furiosa_opt_std::prelude::*;
 use std::{io, ops::Range};
 

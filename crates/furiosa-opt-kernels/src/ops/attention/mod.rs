@@ -1,11 +1,9 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
 use crate::Module;
-use crate::load::Load;
 use crate::ops::linear;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::cache::KeyValue;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::F32;
 use crate::tensor::{
     axis::{Single, Tile},
@@ -32,8 +30,7 @@ mod split;
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
 /// heads grouped over key/value heads, a decode's history attended as `STRATEGY` says.
 /// Bidirectional flash calls select their mass channels and maximum update with `FLASH`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Heads, Scale))]
+#[derive(DeviceSend)]
 pub struct Attention<
     Heads = usize,
     Scale = f64,

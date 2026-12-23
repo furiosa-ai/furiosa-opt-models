@@ -9,9 +9,9 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::load::LoadError;
-use furiosa_opt_kernels::models::Family;
 use furiosa_opt_kernels::models::decoder::recurrent::mamba::Size;
+use furiosa_opt_models::LoadError;
+use furiosa_opt_models::config::Family;
 use safetensors::Dtype;
 use serde_json::json;
 

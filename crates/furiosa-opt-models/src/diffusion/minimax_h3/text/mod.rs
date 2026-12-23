@@ -1,13 +1,12 @@
 //! Four-chip text encoding through independently resident layers of one retained weight tree.
 
 use super::flight::Flight;
+use crate::config::minimax_h3::TextEncoder;
 use crate::entry;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
-use furiosa_opt_kernels::models::diffusion::minimax_h3::{
-    config::TextEncoder, packing::DEFAULT_MAX_TEXT, text,
-};
+use crate::tensor::alias;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
-use furiosa_opt_kernels::tensor::memory::alias;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};

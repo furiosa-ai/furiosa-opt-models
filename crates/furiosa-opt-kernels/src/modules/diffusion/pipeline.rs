@@ -140,8 +140,8 @@ where
 mod tests {
     use super::*;
     use crate::modules::diffusion::{Denoiser, Guider, Sampler};
+    use crate::modules::generic::{Layers, Unrolled};
     use crate::tests::DEVICE;
-    use crate::{Layers, Unrolled};
     use furiosa_opt_std::prelude::Topology;
 
     struct Encode;

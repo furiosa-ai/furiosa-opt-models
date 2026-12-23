@@ -1,7 +1,6 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
 use crate::Module;
-use crate::load::Load;
 use crate::tensor::mapping;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -20,8 +19,8 @@ impl Finite for f4e2m1 {
 }
 
 /// Convert elements to `D` while retaining every logical and physical axis.
-#[derive(DeviceSend, Load)]
-pub struct Convert<D>(PhantomData<D>);
+#[derive(DeviceSend)]
+pub struct Convert<D>(pub PhantomData<D>);
 
 impl<D> Default for Convert<D> {
     fn default() -> Self {

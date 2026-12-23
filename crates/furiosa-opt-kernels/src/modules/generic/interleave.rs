@@ -1,8 +1,8 @@
 //! Layer collections applied in one fixed interleaved order, each layer with its own state slot.
 
 use super::Collection;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
-use crate::{Module, Order};
+use crate::Module;
+use crate::modules::generic::Order;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 use std::marker::ConstParamTy;
 
@@ -44,137 +44,6 @@ impl<A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branc
         let positions = Order::<FIRST, SECOND>::new(ORDER).positions;
         (positions.0, positions.1)
     };
-}
-
-/// Each layer under its position in the order, as a checkpoint numbers the layers of every
-/// collection together; the collections add no segment, so a family names them.
-impl<'a, A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branch]>
-    Load<&'a Checkpoint> for Interleave<([A; FIRST], [B; SECOND]), ORDER>
-where
-    A: Load<&'a Checkpoint>,
-    B: Load<&'a Checkpoint>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let (first, second) = Self::POSITIONS;
-            let mut children = Children::default();
-            let first = cx.field("0", "", |cx| placed(first, |_, cx| A::load(cx, from), cx));
-            let first = children.ask(first)?;
-            let second = cx.field("1", "", |cx| placed(second, |_, cx| B::load(cx, from), cx));
-            let second = children.ask(second)?;
-            let layers = children.node(first.zip(second))?;
-            Ok(Self { layers })
-        })
-    }
-}
-
-/// Each layer written in place under its position in the order.
-impl<'t, 's, A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branch]>
-    Load<(
-        &'t mut Interleave<([A; FIRST], [B; SECOND]), ORDER>,
-        &'s Checkpoint,
-    )> for &'t mut Interleave<([A; FIRST], [B; SECOND]), ORDER>
-where
-    for<'u> &'u mut A: Load<(&'u mut A, &'s Checkpoint)>,
-    for<'u> &'u mut B: Load<(&'u mut B, &'s Checkpoint)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut Interleave<([A; FIRST], [B; SECOND]), ORDER>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        let (first, second) = Interleave::<([A; FIRST], [B; SECOND]), ORDER>::POSITIONS;
-        context.checkpoint(from, |cx| {
-            cx.field("0", "", |cx| {
-                into.layers
-                    .0
-                    .iter_mut()
-                    .zip(first)
-                    .enumerate()
-                    .try_for_each(|(k, (layer, at))| {
-                        cx.field(&k.to_string(), &at.to_string(), |cx| {
-                            <&mut A as Load<_>>::load(cx, (layer, from)).map(drop)
-                        })
-                    })
-            })?;
-            cx.field("1", "", |cx| {
-                into.layers
-                    .1
-                    .iter_mut()
-                    .zip(second)
-                    .enumerate()
-                    .try_for_each(|(k, (layer, at))| {
-                        cx.field(&k.to_string(), &at.to_string(), |cx| {
-                            <&mut B as Load<_>>::load(cx, (layer, from)).map(drop)
-                        })
-                    })
-            })
-        })?;
-        Ok(into)
-    }
-}
-
-impl<'a, A, B, P, Q, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branch]>
-    Load<&'a Interleave<([P; FIRST], [Q; SECOND]), ORDER>>
-    for Interleave<([A; FIRST], [B; SECOND]), ORDER>
-where
-    A: Load<&'a P>,
-    B: Load<&'a Q>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        from: &'a Interleave<([P; FIRST], [Q; SECOND]), ORDER>,
-    ) -> Result<Self, LoadError> {
-        let (first, second) = Self::POSITIONS;
-        let first = context.field("0", "", |cx| {
-            placed(first, |k, cx| A::load(cx, &from.layers.0[k]), cx)
-        })?;
-        let second = context.field("1", "", |cx| {
-            placed(second, |k, cx| B::load(cx, &from.layers.1[k]), cx)
-        })?;
-        Ok(Self {
-            layers: (first, second),
-        })
-    }
-}
-
-impl<'t, A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branch]>
-    Load<(
-        &'t mut Interleave<([A; FIRST], [B; SECOND]), ORDER>,
-        Interleave<([A; FIRST], [B; SECOND]), ORDER>,
-    )> for &'t mut Interleave<([A; FIRST], [B; SECOND]), ORDER>
-where
-    for<'u> &'u mut A: Load<(&'u mut A, A)>,
-    for<'u> &'u mut B: Load<(&'u mut B, B)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut Interleave<([A; FIRST], [B; SECOND]), ORDER>,
-            Interleave<([A; FIRST], [B; SECOND]), ORDER>,
-        ),
-    ) -> Result<Self, LoadError> {
-        let (first, second) = Interleave::<([A; FIRST], [B; SECOND]), ORDER>::POSITIONS;
-        let (left, right) = from.layers;
-        for (k, ((layer, value), at)) in into.layers.0.iter_mut().zip(left).zip(first).enumerate() {
-            context.field("0", "", |cx| {
-                cx.field(&k.to_string(), &at.to_string(), |cx| {
-                    <&mut A as Load<_>>::load(cx, (layer, value)).map(drop)
-                })
-            })?;
-        }
-        for (k, ((layer, value), at)) in into.layers.1.iter_mut().zip(right).zip(second).enumerate()
-        {
-            context.field("1", "", |cx| {
-                cx.field(&k.to_string(), &at.to_string(), |cx| {
-                    <&mut B as Load<_>>::load(cx, (layer, value)).map(drop)
-                })
-            })?;
-        }
-        Ok(into)
-    }
 }
 
 // Repeated periods stay rolled; each period is unrolled for its layer types. Device code reads
@@ -341,26 +210,6 @@ where
         }
         hidden
     }
-}
-
-/// `N` layers, layer `k` read by `read(k)` under the checkpoint segment `positions[k]` and the tree
-/// segment `k`, absent names reported together.
-fn placed<L, const N: usize>(
-    positions: [usize; N],
-    mut read: impl FnMut(usize, &mut Context<'_>) -> Result<L, LoadError>,
-    context: &mut Context<'_>,
-) -> Result<[L; N], LoadError> {
-    let mut children = Children::default();
-    let built = positions
-        .into_iter()
-        .enumerate()
-        .map(|(index, position)| {
-            let layer = |cx: &mut Context<'_>| read(index, cx);
-            children.ask(context.field(&index.to_string(), &position.to_string(), layer))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let built = children.node(built.into_iter().collect::<Option<Vec<L>>>())?;
-    Ok(built.try_into().ok().expect("one layer per position"))
 }
 
 #[cfg(test)]

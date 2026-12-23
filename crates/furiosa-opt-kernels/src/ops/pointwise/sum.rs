@@ -2,8 +2,6 @@
 
 use super::{Extent, Flat, Float, Rows, Segment, Width, Window};
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// Sum every element produced by `F`, independently on each chip.
@@ -13,9 +11,8 @@ use furiosa_opt_std::prelude::*;
 /// difference rounded before taking its magnitude. Each window is reduced in FP32, its sum stored
 /// in HBM, and the window sums reduced in a final pass. Only the first lane of each result is
 /// defined.
-#[derive(Clone, Default, DeviceSend, Load, Residency)]
-#[residency(children(F))]
-pub struct Sum<F>(#[load(rename = "")] pub F);
+#[derive(Clone, Default, DeviceSend)]
+pub struct Sum<F>(pub F);
 
 /// Each chip's sum in the first element of its eight-element vector.
 pub type Total<Chips> = HbmTensor<f32, Chips, m![1 # 8]>;

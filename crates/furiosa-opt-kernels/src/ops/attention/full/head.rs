@@ -1,7 +1,6 @@
-use super::{GainBuilder, HeadNorm};
+use super::HeadNorm;
 use crate::Begin;
 use crate::Module;
-use crate::load::{Context, Load, LoadError};
 use crate::modules::generic::Either;
 use crate::ops::normalization::span::kernel;
 use crate::ops::normalization::{self, Root, Scaled};
@@ -16,85 +15,6 @@ use std::marker::PhantomData;
 axes![Replica = 512];
 pub type Replicated<Head> = m![Replica, Head];
 pub(crate) type Scale<Head> = DmTensor<bf16, Chip, m![Replica / 256], m![Replica % 256], m![Head]>;
-
-/// A head's gain copied to every replica, in BF16 as the staged norm reads it.
-impl<'f, Head: AxisName, Chips: M + 'static, T> Load<&'f GainBuilder<'f, Head, Chips>>
-    for Weight<Replicated<Head>, Chips, T>
-where
-    T: for<'a> Load<
-        &'a (
-                dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>, LoadError>
-                    + 'a
-            ),
-    >,
-{
-    fn load(
-        context: &mut Context<'_>,
-        gain: &'f GainBuilder<'f, Head, Chips>,
-    ) -> Result<Self, LoadError> {
-        let build = || {
-            let replicated = (gain()?.into_vec().chunks(Head::SIZE))
-                .flat_map(|head| {
-                    let head = head.iter().map(|&g| bf16::from_f32(g));
-                    head.cycle().take(Replica::SIZE * Head::SIZE)
-                })
-                .collect::<Vec<_>>();
-            Ok(HostTensor::from_vec(replicated))
-        };
-        T::load(context, &build).map(Self::new)
-    }
-}
-
-/// A head's materialized gain copied to every replica for an update.
-impl<Head: AxisName, Chips: M + 'static, T> Load<HostTensor<f32, m![{ Chips }, { m![Head] }]>>
-    for Weight<Replicated<Head>, Chips, T>
-where
-    T: Load<HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        gain: HostTensor<f32, m![{ Chips }, { m![Head] }]>,
-    ) -> Result<Self, LoadError> {
-        let replicated = (gain.into_vec().chunks(Head::SIZE))
-            .flat_map(|head| {
-                let head = head.iter().map(|&g| bf16::from_f32(g));
-                head.cycle().take(Replica::SIZE * Head::SIZE)
-            })
-            .collect::<Vec<_>>();
-        Load::load(context, HostTensor::from_vec(replicated))
-    }
-}
-
-impl<'t, Head: AxisName, Chips: M + 'static, T>
-    Load<(
-        &'t mut Weight<Replicated<Head>, Chips, T>,
-        HostTensor<f32, m![{ Chips }, { m![Head] }]>,
-    )> for &'t mut Weight<Replicated<Head>, Chips, T>
-where
-    for<'u> &'u mut T: Load<(
-        &'u mut T,
-        HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, gain): (
-            &'t mut Weight<Replicated<Head>, Chips, T>,
-            HostTensor<f32, m![{ Chips }, { m![Head] }]>,
-        ),
-    ) -> Result<Self, LoadError> {
-        let replicated = (gain.into_vec().chunks(Head::SIZE))
-            .flat_map(|head| {
-                let head = head.iter().map(|&g| bf16::from_f32(g));
-                head.cycle().take(Replica::SIZE * Head::SIZE)
-            })
-            .collect::<Vec<_>>();
-        <&mut Weight<Replicated<Head>, Chips, T> as Load<(
-            &mut Weight<Replicated<Head>, Chips, T>,
-            HostTensor<bf16, m![{ Chips }, { Replicated<Head> }]>,
-        )>>::load(context, (into, HostTensor::from_vec(replicated)))
-    }
-}
 
 /// A head norm whose gain the checkpoint stores, and the same norm with the gain written.
 pub(crate) type Stored<Head, const EPSILON: usize> =

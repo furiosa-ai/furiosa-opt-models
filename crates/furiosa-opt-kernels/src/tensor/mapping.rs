@@ -1,7 +1,5 @@
 //! Row grouping and explicit copies between device tensor mappings.
 
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -80,8 +78,8 @@ impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chip
 }
 
 /// Reinterpret contiguous axes as Output: by value shares storage, by reference copies HBM.
-#[derive(DeviceSend, Load, Residency)]
-pub struct Reshape<Output>(PhantomData<Output>);
+#[derive(DeviceSend)]
+pub struct Reshape<Output>(pub PhantomData<Output>);
 
 impl<Output> Default for Reshape<Output> {
     fn default() -> Self {

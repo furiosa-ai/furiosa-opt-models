@@ -3,8 +3,8 @@
 use super::Completion;
 use super::cell::{Cell, Cells};
 use super::parameter::{Closing, Destination, Owner, Parameter};
+use super::tree::{Leaves, Path, Residency, Visit};
 use furiosa_opt_kernels::tensor::memory::Hbm;
-use furiosa_opt_kernels::tensor::memory::residency::{Leaves, Path, Residency, Visit};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
 use std::{collections::BTreeSet, convert::Infallible, io, sync::Arc};
@@ -420,7 +420,6 @@ fn retire(closed: Vec<(Arc<Parameter>, Closing)>) -> io::Result<()> {
 mod tests {
     use super::*;
     use furiosa_opt_kernels::Module;
-    use furiosa_opt_kernels::load::{Context, Load};
     use furiosa_opt_kernels::tensor::memory::Memory;
     use furiosa_opt_kernels::tensor::parallel::Shard;
     use std::future::Future;
@@ -433,10 +432,32 @@ mod tests {
     type Chips = m![{ Symbol<Shard<4>> }];
     type Rows = HbmTensor<f32, Chips, m![Features]>;
 
-    #[derive(DeviceSend, Residency)]
-    #[residency(memory(X))]
+    #[derive(DeviceSend)]
     struct Weight<X: Memory> {
         weight: X::Tensor<f32, Chips, m![Features]>,
+    }
+
+    impl Residency for Weight<Hbm> {
+        type In<X: Memory> = Weight<X>;
+
+        fn map<'t, From: Memory, To: Memory, L: Leaves<'t, From, To>>(
+            tree: &'t Self::In<From>,
+            leaves: &mut L,
+            path: Path<'_>,
+        ) -> Result<Self::In<To>, L::Error> {
+            Ok(Weight {
+                weight: leaves
+                    .leaf::<f32, Chips, m![Features]>(&tree.weight, path.field("weight"))?,
+            })
+        }
+
+        fn visit<X: Memory, V: Visit<X>>(
+            tree: &Self::In<X>,
+            visitor: &mut V,
+            path: Path<'_>,
+        ) -> Result<(), V::Error> {
+            visitor.leaf::<f32, Chips, m![Features]>(&tree.weight, path.field("weight"))
+        }
     }
 
     impl Module<()> for Weight<&Hbm> {
@@ -446,18 +467,40 @@ mod tests {
         }
     }
 
-    #[derive(Residency)]
-    #[residency(children(A, B))]
     struct Branches<A, B> {
         first: A,
         second: B,
     }
 
+    impl<A: Residency, B: Residency> Residency for Branches<A, B> {
+        type In<X: Memory> = Branches<A::In<X>, B::In<X>>;
+
+        fn map<'t, From: Memory, To: Memory, L: Leaves<'t, From, To>>(
+            tree: &'t Self::In<From>,
+            leaves: &mut L,
+            path: Path<'_>,
+        ) -> Result<Self::In<To>, L::Error> {
+            Ok(Branches {
+                first: A::map(&tree.first, leaves, path.field("first"))?,
+                second: B::map(&tree.second, leaves, path.field("second"))?,
+            })
+        }
+
+        fn visit<X: Memory, V: Visit<X>>(
+            tree: &Self::In<X>,
+            visitor: &mut V,
+            path: Path<'_>,
+        ) -> Result<(), V::Error> {
+            A::visit(&tree.first, visitor, path.field("first"))?;
+            B::visit(&tree.second, visitor, path.field("second"))
+        }
+    }
+
     fn weight(value: f32) -> Weight<Cells> {
         Weight {
-            weight: Load::load(
-                &mut Context::new(None),
+            weight: Cell::prepared(
                 HostTensor::<f32, m![Features]>::from_vec([value; 8]),
+                "weight",
             )
             .unwrap(),
         }

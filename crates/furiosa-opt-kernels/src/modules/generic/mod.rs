@@ -3,7 +3,6 @@
 
 use crate::Module;
 pub use choice::Either;
-pub use collection::{Stacked, View};
 use furiosa_opt_std::prelude::Device;
 pub use interleave::{Branch, Interleave};
 pub(crate) use layers::Collection;
@@ -68,8 +67,6 @@ where
 mod choice;
 
 mod layers;
-
-pub mod collection;
 
 mod interleave;
 

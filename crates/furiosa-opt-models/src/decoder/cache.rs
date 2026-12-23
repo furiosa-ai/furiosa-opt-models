@@ -8,8 +8,9 @@
 //!   its views of the layers; every later call borrows them, one call at a time.
 
 use super::Model;
+use crate::Hbm;
+use crate::tensor::{Dtype, Tensor};
 use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
-use furiosa_opt_kernels::tensor::memory::{Dtype, Hbm, Tensor};
 use furiosa_opt_std::prelude::{Device, HbmBuffer};
 use std::any::Any;
 use std::io;

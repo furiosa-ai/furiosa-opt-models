@@ -21,7 +21,7 @@
 //! Every object on one device holds the same `Shared` context: the opened device and the runtime
 //! that drives it, behind one lock.
 
-use furiosa_opt_kernels::load::LoadError;
+use furiosa_opt_models::LoadError;
 use furiosa_opt_std::prelude::Device;
 use furiosa_opt_std::runtime::{DeviceError, ToPlacements};
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};

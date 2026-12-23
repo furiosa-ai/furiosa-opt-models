@@ -1,14 +1,12 @@
 //! Causal grouped-query attention over contiguous prompt panels.
 
 use crate::Module;
-use crate::load::Load;
 use crate::ops::attention::full::paged::chunks::Cache as Panel;
 use crate::ops::attention::gqa::shard::{Local, Partial, Partition};
 use crate::ops::index::panels::Count;
 use crate::tensor::axis::Rows;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::live::BlockPrefix;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -17,7 +15,7 @@ pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>
 
 /// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
 /// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
-#[derive(DeviceSend, Load, Residency)]
+#[derive(DeviceSend)]
 pub struct Causal<
     Placement: M,
     Query: AxisName,
@@ -25,7 +23,7 @@ pub struct Causal<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
->(PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
+>(pub PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
 
 impl<
     Placement: M,

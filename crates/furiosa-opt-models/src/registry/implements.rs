@@ -2,15 +2,16 @@
 
 use std::io;
 
-use furiosa_opt_kernels::load::{Checkpoint, LoadError};
-use furiosa_opt_kernels::models::Family;
-use furiosa_opt_kernels::models::config::{self, decoder, scaling::Spectrum};
+use crate::checkpoint::{Checkpoint, LoadError};
+use crate::config::{
+    Family,
+    decoder::{self, Required},
+    families,
+};
 use furiosa_opt_kernels::models::decoder::{
-    Form,
     attention::{self, llama, qwen3},
     form,
 };
-use furiosa_opt_kernels::models::vision_language::gemma4_unified;
 use furiosa_opt_kernels::tensor::form::nvfp4::W4A16;
 
 /// The scope a decoder's base model is read at in a checkpoint of a class with a head: Hugging
@@ -32,7 +33,7 @@ pub(super) struct Descriptor {
     pub(super) scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
 }
 
-pub(super) const fn attention_causal<G: attention::Geometry + Family, P: Form>() -> Descriptor {
+pub(super) const fn attention_causal<G: attention::Geometry + Family, P: Required>() -> Descriptor {
     Descriptor {
         size: G::SIZE,
         class: Class {
@@ -43,7 +44,7 @@ pub(super) const fn attention_causal<G: attention::Geometry + Family, P: Form>()
     }
 }
 
-pub(super) const fn attention_base<G: attention::Geometry + Family, P: Form>() -> Descriptor {
+pub(super) const fn attention_base<G: attention::Geometry + Family, P: Required>() -> Descriptor {
     Descriptor {
         size: G::SIZE,
         class: Class {
@@ -54,7 +55,8 @@ pub(super) const fn attention_base<G: attention::Geometry + Family, P: Form>() -
     }
 }
 
-pub(super) const fn attention_classifier<G: attention::Geometry + Family, P: Form>() -> Descriptor {
+pub(super) const fn attention_classifier<G: attention::Geometry + Family, P: Required>()
+-> Descriptor {
     Descriptor {
         size: G::SIZE,
         class: Class {
@@ -109,18 +111,18 @@ pub(super) const fn gemma4_encoder() -> Descriptor {
     }
 }
 
-fn attention_root<G: attention::Geometry + Family, P: Form>(
+fn attention_root<G: attention::Geometry + Family, P: Required>(
     source: &Checkpoint,
 ) -> Result<&'static str, LoadError> {
     check::<G>(source.config())?;
-    P::REQUIREMENT.admits(source).map(|()| "")
+    decoder::admits::<P>(source).map(|()| "")
 }
 
-fn base_scope<G: attention::Geometry + Family, P: Form>(
+fn base_scope<G: attention::Geometry + Family, P: Required>(
     source: &Checkpoint,
 ) -> Result<&'static str, LoadError> {
     check::<G>(source.config())?;
-    P::REQUIREMENT.admits(source)?;
+    decoder::admits::<P>(source)?;
     let names = source.names();
     let holds = |name: &str| names.iter().any(|stored| stored == name);
     match (
@@ -137,21 +139,18 @@ fn base_scope<G: attention::Geometry + Family, P: Form>(
 }
 
 fn qwen3_fp8_scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-    let config = config::parse::<decoder::Config<Spectrum>>(source.config()).map_err(refusal)?;
-    qwen3::fp8::Config::try_from(&config)
-        .map(|_| "")
-        .map_err(refusal)
+    check::<families::decoder::qwen3::fp8::Config>(source.config()).map(|()| "")
 }
 
 fn llama_fp8_scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
     check::<llama::fp8::Size>(source.config())?;
-    <form::TokenScaled as Form>::REQUIREMENT.admits(source)?;
+    decoder::admits::<form::TokenScaled>(source)?;
     Ok("")
 }
 
 fn llama_nvfp4_scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
     check::<llama::nvfp4::Size>(source.config())?;
-    <form::Nvfp4BlockScaled<W4A16> as Form>::REQUIREMENT.admits(source)?;
+    decoder::admits::<form::Nvfp4BlockScaled<W4A16>>(source)?;
     Ok("")
 }
 
@@ -162,7 +161,7 @@ fn gemma4_encoder_scope(source: &Checkpoint) -> Result<&'static str, LoadError> 
             reason: "the media encoder's projections stay BF16".into(),
         });
     }
-    gemma4_unified::parse_config(source.config())
+    families::vision_language::gemma4_unified::parse_config(source.config())
         .map(|()| PREFIX)
         .map_err(refusal)
 }
@@ -182,7 +181,7 @@ fn refusal(error: io::Error) -> LoadError {
 #[cfg(test)]
 mod tests {
     use super::{attention_base, gemma4_encoder, llama_nvfp4};
-    use furiosa_opt_kernels::load::{Checkpoint, LoadError};
+    use crate::checkpoint::{Checkpoint, LoadError};
     use furiosa_opt_kernels::models::decoder::{attention::qwen3, form};
     use furiosa_opt_kernels::tensor::form::fp8::Granularity;
     use serde_json::{Value, json};

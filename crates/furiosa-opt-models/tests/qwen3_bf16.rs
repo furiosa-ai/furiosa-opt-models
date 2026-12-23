@@ -6,20 +6,15 @@
 
 #![feature(adt_const_params, unsized_const_params)]
 
-use std::future::IntoFuture;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_kernels::load::Context;
-use furiosa_opt_kernels::models::decoder::attention::{Geometry, qwen3};
-use furiosa_opt_kernels::models::decoder::{form, launch};
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Hbm, Load, LoadError, Storage, Tensor, Tiling};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, m};
-use safetensors::Dtype;
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, LoadError, Storage, Tensor};
+use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology, bf16};
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
 /// Query:What is the capital of China?" in Qwen3's tokens.
@@ -140,12 +135,6 @@ const BLOCKS: [u32; 6] = [2, 0, 5, 3, 6, 1];
 
 /// The blocks the cache holds.
 const CACHED: usize = 7;
-
-/// The BF16 Qwen3 layer of the size `N` over the memory `X`.
-type Layer<const N: &'static str, X> = qwen3::Layer<qwen3::Size<N>, form::Affine, bf16, X>;
-
-/// The BF16 Qwen3 causal model of the size `N`, on one chip.
-type Causal<const N: &'static str> = launch::Model<qwen3::Size<N>, form::Affine>;
 
 /// The directory of the files of hub checkpoint `repo` at `revision` that `include` matches,
 /// fetched into the hub cache once.
@@ -322,11 +311,13 @@ continues! {
 /// next row agrees too.
 #[test]
 fn a_call_of_requests_returns_each_alone() {
-    type Base = launch::Base<qwen3::Size<"0.6B">, form::Affine>;
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
-    let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let body = Instance::new(causal.model, Tiling::Adaptive);
+    let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
+    let body = Decoder::<Storage>::open(&checkpoint, options)
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
     // Each request: its sequence, the positions cached before the call, the rows it appends, those
     // it keeps and its blocks; the first appends across a block, the second's history crosses one.
     let requests: [(&[i32], usize, usize, Range<usize>, [u32; 2]); 2] = [
@@ -358,7 +349,7 @@ fn a_call_of_requests_returns_each_alone() {
     };
     runtime().block_on(async {
         // Every row of each sequence, fed one row a call.
-        let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
         let mut alone = Vec::new();
         for (tokens, .., blocks) in &requests {
             let mut rows = Vec::new();
@@ -366,12 +357,7 @@ fn a_call_of_requests_returns_each_alone() {
                 let token = &tokens[position..=position];
                 let call =
                     batch(&mut device, &[(&blocks[..], (position, token), Keep::Last)]).await;
-                let row: Tensor<Hbm> = body
-                    .forward(&mut device, &cache, &call)
-                    .await
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
+                let row = body.forward(&mut device, &cache, &call).await.unwrap();
                 rows.extend(hidden(&mut device, row).await);
             }
             alone.push(rows);
@@ -380,7 +366,7 @@ fn a_call_of_requests_returns_each_alone() {
         let doubled: Vec<f32> = row.iter().map(|value| 2.0 * value).collect();
         assert!(agreement(row, row).0 && !agreement(&doubled, row).0);
         // The same histories, then one call of both requests' rows, then each one's next row.
-        let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &body.limits().cache, CACHED).unwrap();
         let mut entries = Vec::new();
         for (tokens, cached, appended, kept, blocks) in &requests {
             for position in 0..*cached {
@@ -394,12 +380,7 @@ fn a_call_of_requests_returns_each_alone() {
             entries.push((&blocks[..], (*cached, rows), keep));
         }
         let call = batch(&mut device, &entries).await;
-        let rows: Tensor<Hbm> = body
-            .forward(&mut device, &cache, &call)
-            .await
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let rows = body.forward(&mut device, &cache, &call).await.unwrap();
         let packed = hidden(&mut device, rows).await;
         let want: Vec<&Vec<f32>> = (requests.iter().zip(&alone))
             .flat_map(|((_, cached, _, kept, _), rows)| {
@@ -414,12 +395,7 @@ fn a_call_of_requests_returns_each_alone() {
             let next = cached + appended;
             let token = &tokens[next..=next];
             let call = batch(&mut device, &[(&blocks[..], (next, token), Keep::Last)]).await;
-            let row: Tensor<Hbm> = body
-                .forward(&mut device, &cache, &call)
-                .await
-                .unwrap()
-                .try_into()
-                .unwrap();
+            let row = body.forward(&mut device, &cache, &call).await.unwrap();
             agree(&hidden(&mut device, row).await[0], &rows[next]);
         }
     });
@@ -472,20 +448,16 @@ fn a_new_load_continues_on_the_cache_of_a_dropped_one() {
 // # A smaller root and a subtree
 
 /// The base model, selected by name on a causal checkpoint, reads its names under `model` and
-/// returns the rows the causal model's body computes, byte for byte.
+/// returns the same hidden rows whether loaded directly to HBM or staged through host memory.
 #[test]
 fn qwen3_model_returns_the_body_rows() {
-    type Base = launch::Base<qwen3::Size<"0.6B">, form::Affine>;
     let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
     let mut device = device();
     let options = decoder::Options::new().architecture("Qwen3Model").unwrap();
-    let base = Decoder::<Storage>::open(&checkpoint, options)
-        .unwrap()
-        .to_hbm(&mut device)
-        .unwrap();
+    let stored = Decoder::<Storage>::open(&checkpoint, options).unwrap();
+    let base = stored.to_hbm(&mut device).unwrap();
     assert_eq!(base.num_labels(), None);
-    let causal: Causal<"0.6B"> = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let body = Instance::new(causal.model, Tiling::Adaptive);
+    let staged = stored.to_host().unwrap().to_hbm(&mut device).unwrap();
     runtime().block_on(async {
         let read = async |device: &mut Device, rows: Tensor<Hbm>| {
             let mut host = vec![0; rows.buffer().size()];
@@ -501,50 +473,14 @@ fn qwen3_model_returns_the_body_rows() {
         let rows = base.forward(&mut device, &cache, &call).await.unwrap();
         let selected = read(&mut device, rows).await;
 
-        let cache = Cache::new(&mut device, &Base::limits(Tiling::Adaptive).cache, CACHED).unwrap();
+        let cache = Cache::new(&mut device, &staged.limits().cache, CACHED).unwrap();
         let call = batch(&mut device, &[(&BLOCKS[..], (0, &QWEN[..1]), Keep::Last)]).await;
-        let rows: Tensor<Hbm> = body
-            .forward(&mut device, &cache, &call)
-            .await
-            .unwrap()
-            .try_into()
-            .unwrap();
+        let rows = staged.forward(&mut device, &cache, &call).await.unwrap();
         let direct = read(&mut device, rows).await;
 
         assert_eq!(selected.len(), 1024 * size_of::<bf16>());
         assert_eq!(selected, direct);
     });
-}
-
-/// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
-/// within `model.layers.5`, with the checkpoint's values.
-#[test]
-fn a_layer_loads_alone() {
-    let checkpoint = checkpoint((QWEN3_0_6B.repo, QWEN3_0_6B.revision));
-    let mut device = device();
-    let mut context = Context::new(&mut device);
-    let layer = context
-        .field("layer", "model.layers.5", |cx| {
-            <Layer<"0.6B", Hbm> as Load<_>>::load(cx, &checkpoint)
-        })
-        .unwrap();
-    drop(context);
-    // The layer's first child is its pre-norm residual, whose norm holds `input_layernorm.weight`.
-    type Width = <qwen3::Size<"0.6B"> as Geometry>::Hidden;
-
-    let norm = layer.input_layernorm.weight().tensor();
-    let values = runtime()
-        .block_on(norm.to_host::<m![Width]>(&mut device.pdma).into_future())
-        .unwrap()
-        .into_vec();
-    let bytes: Vec<u8> = values
-        .iter()
-        .flat_map(|value| value.to_bits().to_le_bytes())
-        .collect();
-    let stored = checkpoint
-        .get("model.layers.5.input_layernorm.weight")
-        .unwrap();
-    assert_eq!(bytes, stored.data());
 }
 
 /// Qwen3-Reranker's chat template of the query "What is the capital of China?" and the document

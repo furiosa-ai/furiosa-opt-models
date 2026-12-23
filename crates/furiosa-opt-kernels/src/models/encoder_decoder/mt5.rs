@@ -4,10 +4,7 @@
 //! - mT5 reads no tying from its config: its published checkpoints hold a head of their own, and
 //!   its decoder's rows are never scaled before it.
 
-use std::io;
-
-use super::t5::{Defaults, FORMS, Geometry, Heads, Hf};
-use crate::models::Family;
+use super::t5::{Defaults, FORMS, Geometry, Heads};
 use crate::ops::attention::geometry::{self, QueryWidth};
 use crate::ops::swiglu;
 use furiosa_opt_std::prelude::*;
@@ -75,22 +72,3 @@ const DEFAULTS: Defaults = Defaults {
     layer_norm_epsilon: 1e-6,
     feed_forward_proj: FORMS[1],
 };
-
-/// A config is of a size when it declares the size's values.
-impl<const N: &'static str> TryFrom<Hf> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(hf: Hf) -> io::Result<Self> {
-        hf.check::<Self>(&DEFAULTS).map(|()| Size)
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Hf;
-}

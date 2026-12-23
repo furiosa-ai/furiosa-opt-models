@@ -1,23 +1,20 @@
 //! Decoders that interleave attention with state-space or linear-attention mixers.
 
 use super::attention::Qwen2Layer;
-use crate::load::Load;
+use crate::Module;
+use crate::modules::generic::{Either, Interleave};
 use crate::modules::{
     attention, feedforward, language, mixing, recurrent, residual, sharing, speculative,
     transformer,
 };
-use crate::{Either, Interleave, Module};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod bamba;
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ParallelMixer<Attention, Recurrent, Merge> {
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub recurrent: Recurrent,
-    #[load(rename = "")]
     pub merge: Merge,
 }
 
@@ -50,9 +47,8 @@ where
     }
 }
 
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct BatchHead<Head> {
-    #[load(rename = "")]
     pub head: Head,
 }
 
@@ -90,7 +86,7 @@ pub type BailingMoeV3ForCausalLM<
     Head,
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Hybrid<
     Embedding,
     [transformer::PreNorm<
@@ -194,7 +190,7 @@ pub type Glm5NextForCausalLM<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
     mixing::HyperBody<
@@ -278,7 +274,7 @@ pub type Glm5NextForConditionalGenerationNextN<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = speculative::Indexed<
     language::Features<
         speculative::Embedding<Embedding, Join, DraftProjection>,
@@ -358,10 +354,10 @@ pub type GraniteMoeHybridForCausalLM<
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
     const FEEDFORWARD_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
-    crate::Interleave<
+    crate::modules::generic::Interleave<
         (
             [residual::Residual<
                 Norm,
@@ -412,7 +408,7 @@ pub type InklingForCausalLM<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = Lfm2ForCausalLM<
     Embedding,
     Qkv,
@@ -459,7 +455,7 @@ pub type InklingForConditionalGenerationMTP<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = speculative::Indexed<
     language::Features<
         speculative::Embedding<Embedding, Join, DraftProjection>,
@@ -535,7 +531,7 @@ pub type InternS2MobiusMTP<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = speculative::Indexed<
     language::Features<
         speculative::Embedding<Embedding, Join, DraftProjection>,
@@ -612,7 +608,7 @@ pub type JambaForCausalLM<
     Head,
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Hybrid<
     Embedding,
     [Qwen2Layer<
@@ -678,7 +674,7 @@ pub type JambaForSequenceClassification<
     Score,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Pooler<
     language::Backbone<
         Embedding,
@@ -757,7 +753,7 @@ pub type K3DSparkModel<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Features<
     speculative::Embedding<Embedding, Join, DraftProjection>,
     mixing::HyperBody<
@@ -837,7 +833,7 @@ pub type KimiK3LinearForCausalLM<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
     mixing::HyperBody<
@@ -912,7 +908,7 @@ pub type Lfm2BidirectionalModel<
     Pool,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Pooler<
     language::Normalized<
         language::Backbone<
@@ -959,7 +955,7 @@ type Lfm2Body<
     OutputProjection,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Normalized<
     language::Backbone<
         Embedding,
@@ -1004,7 +1000,7 @@ pub type Lfm2ForCausalLM<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Readout<
     Lfm2Body<
         Embedding,
@@ -1047,7 +1043,7 @@ pub type ColBERTLfm2Model<
     MultiVector,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Pooler<
     Lfm2Body<
         Embedding,
@@ -1092,7 +1088,7 @@ pub type OlmoHybridForCausalLM<
     Head,
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Hybrid<
     Embedding,
     [Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add>; ATTENTION_LAYERS],
@@ -1138,7 +1134,7 @@ pub type Zamba2ForCausalLM<
     Head,
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
     sharing::ConditionedInterleave<

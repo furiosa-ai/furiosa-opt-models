@@ -27,11 +27,12 @@ pub use batch::{Plan, Rows, Staged, Table};
 pub use cache::{Cache, Group, Kind, Pool, Spec};
 pub use kinds::{CausalLM, Classifier, classifier};
 
+use crate::checkpoint::{self, Checkpoint, Load, LoadError, Transfer};
+use crate::forward;
 use crate::load::{self, Quantization};
 use crate::registry::{Class, Implementation};
-use crate::{Checkpoint, Load, LoadError, forward};
+use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias, dtype};
 use furiosa_opt_kernels::Module;
-use furiosa_opt_kernels::load::Context;
 use furiosa_opt_kernels::models::decoder::attention::qwen3::{LmHead, fp8};
 use furiosa_opt_kernels::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, llama,
@@ -42,13 +43,13 @@ use furiosa_opt_kernels::modules::attention::key_value;
 use furiosa_opt_kernels::modules::language::{
     Classifier as LanguageClassifier, Input as LanguageInput, Selected,
 };
-use furiosa_opt_kernels::modules::lora::{self, Rank, States};
+use furiosa_opt_kernels::modules::lora::{Rank, States};
 use furiosa_opt_kernels::ops::attention::full::paged::{Tiling, chunks::Masks};
 use furiosa_opt_kernels::ops::index::table::BlockIndex;
 use furiosa_opt_kernels::ops::linear::affine::{COLUMNS, Columns};
 use furiosa_opt_kernels::specialize::attention::Decode;
 use furiosa_opt_kernels::tensor::cache::{Block, Blocks as CacheBlocks};
-use furiosa_opt_kernels::tensor::memory::{Dtype, Hbm, Host, Storage, Tensor, alias, dtype};
+use furiosa_opt_kernels::tensor::memory::Hbm;
 use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::DeviceOutput;
@@ -358,32 +359,30 @@ pub(crate) trait Served: Send + Sync {
     ) -> Result<Box<dyn Loaded>, LoadError>;
 }
 
-struct LoadedHostDecoder<D, H> {
-    decoder: H,
+struct LoadedHostDecoder<D: Transfer> {
+    decoder: D::In<Host>,
     tiling: Tiling,
     scope: &'static str,
     quantization: Option<Quantization>,
-    _hbm: PhantomData<fn() -> D>,
 }
 
-struct LoadedDecoder<D, H> {
+struct LoadedDecoder<D> {
     decoder: D,
     tiling: Tiling,
     scope: &'static str,
     quantization: Option<Quantization>,
-    _host: PhantomData<fn() -> H>,
 }
 
 fn adapter_loader<D: Model>() -> Option<adapters::Loader> {
     (D::ADAPTERS > 0).then_some(D::load_adapter)
 }
 
-impl<D, H> LoadedHost for LoadedHostDecoder<D, H>
+impl<D> LoadedHost for LoadedHostDecoder<D>
 where
-    D: Model + for<'a> Load<&'a H> + for<'a, 's> Load<(&'a D, &'s Checkpoint)> + 'static,
-    for<'t, 's> &'t mut D: Load<(&'t mut D, &'s Checkpoint)>,
-    H: for<'a> Load<&'a D> + for<'a, 's> Load<(&'a H, &'s Checkpoint)> + Send + Sync + 'static,
-    for<'t, 's> &'t mut H: Load<(&'t mut H, &'s Checkpoint)>,
+    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D::In<Storage>: Load,
+    D::In<Delta>: Load,
+    D::In<Host>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
         D::limits(self.tiling)
@@ -402,38 +401,35 @@ where
     }
 
     fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Loaded>, LoadError> {
-        let decoder = D::load(&mut Context::new(device), &self.decoder)?;
-        Ok(Box::new(LoadedDecoder::<D, H> {
+        let decoder = checkpoint::upload::<D>(&self.decoder, device)?;
+        Ok(Box::new(LoadedDecoder::<D> {
             decoder,
             tiling: self.tiling,
             scope: self.scope,
             quantization: self.quantization,
-            _host: PhantomData,
         }))
     }
 
     fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost>, LoadError> {
         load::read_quantized(delta, self.quantization, |source| {
-            let mut context = Context::new(None);
-            let decoder =
-                context.field("", self.scope, |cx| H::load(cx, (&self.decoder, source)))?;
-            Ok(Box::new(LoadedHostDecoder::<D, H> {
+            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
+            let decoder = checkpoint::replace_host::<D>(&self.decoder, &patch)?;
+            Ok(Box::new(LoadedHostDecoder::<D> {
                 decoder,
                 tiling: self.tiling,
                 scope: self.scope,
                 quantization: self.quantization,
-                _hbm: PhantomData,
             }) as Box<dyn LoadedHost>)
         })
     }
 }
 
-impl<D, H> Loaded for LoadedDecoder<D, H>
+impl<D> Loaded for LoadedDecoder<D>
 where
-    D: Model + for<'a> Load<&'a H> + for<'a, 's> Load<(&'a D, &'s Checkpoint)> + 'static,
-    for<'t, 's> &'t mut D: Load<(&'t mut D, &'s Checkpoint)>,
-    H: for<'a> Load<&'a D> + for<'a, 's> Load<(&'a H, &'s Checkpoint)> + Send + Sync + 'static,
-    for<'t, 's> &'t mut H: Load<(&'t mut H, &'s Checkpoint)>,
+    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D::In<Storage>: Load,
+    D::In<Delta>: Load,
+    D::In<Host>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
         D::limits(self.tiling)
@@ -452,13 +448,12 @@ where
     }
 
     fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost>, LoadError> {
-        let decoder = H::load(&mut Context::new(device), &self.decoder)?;
-        Ok(Box::new(LoadedHostDecoder::<D, H> {
+        let decoder = checkpoint::download::<D>(&self.decoder, device)?;
+        Ok(Box::new(LoadedHostDecoder::<D> {
             decoder,
             tiling: self.tiling,
             scope: self.scope,
             quantization: self.quantization,
-            _hbm: PhantomData,
         }))
     }
 
@@ -468,26 +463,21 @@ where
         delta: &Checkpoint,
     ) -> Result<Box<dyn Loaded>, LoadError> {
         load::read_quantized(delta, self.quantization, |source| {
-            let mut context = Context::new(device);
-            let decoder =
-                context.field("", self.scope, |cx| D::load(cx, (&self.decoder, source)))?;
-            Ok(Box::new(LoadedDecoder::<D, H> {
+            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
+            let decoder = checkpoint::replace::<D>(&self.decoder, &patch, device)?;
+            Ok(Box::new(LoadedDecoder::<D> {
                 decoder,
                 tiling: self.tiling,
                 scope: self.scope,
                 quantization: self.quantization,
-                _host: PhantomData,
             }) as Box<dyn Loaded>)
         })
     }
 
     fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
         load::read_quantized(delta, self.quantization, |source| {
-            let mut context = Context::new(device);
-            context.field("", self.scope, |cx| {
-                <&mut D as Load<(&mut D, &Checkpoint)>>::load(cx, (&mut self.decoder, source))
-                    .map(|_| ())
-            })
+            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
+            checkpoint::overwrite::<D>(&mut self.decoder, &patch, device)
         })
     }
 
@@ -510,12 +500,12 @@ where
     }
 }
 
-pub(crate) struct Stateless<D, H> {
+pub(crate) struct Stateless<D> {
     tiling: Tiling,
-    _marker: PhantomData<fn() -> (D, H)>,
+    _marker: PhantomData<fn() -> D>,
 }
 
-impl<D, H> Stateless<D, H> {
+impl<D> Stateless<D> {
     pub(crate) fn new(tiling: Tiling) -> Self {
         Self {
             tiling,
@@ -524,21 +514,12 @@ impl<D, H> Stateless<D, H> {
     }
 }
 
-impl<D, H> Served for Stateless<D, H>
+impl<D> Served for Stateless<D>
 where
-    D: for<'a> Load<&'a Checkpoint>
-        + for<'a> Load<&'a H>
-        + for<'a, 's> Load<(&'a D, &'s Checkpoint)>
-        + Model
-        + 'static,
-    for<'t, 's> &'t mut D: Load<(&'t mut D, &'s Checkpoint)>,
-    H: for<'a> Load<&'a Checkpoint>
-        + for<'a> Load<&'a D>
-        + for<'a, 's> Load<(&'a H, &'s Checkpoint)>
-        + Send
-        + Sync
-        + 'static,
-    for<'t, 's> &'t mut H: Load<(&'t mut H, &'s Checkpoint)>,
+    D: Model + Transfer<In<Hbm> = D> + 'static,
+    D::In<Storage>: Load,
+    D::In<Delta>: Load,
+    D::In<Host>: Send + Sync + 'static,
 {
     fn limits(&self) -> Limits {
         D::limits(self.tiling)
@@ -563,14 +544,13 @@ where
         quantization: Option<Quantization>,
     ) -> Result<Box<dyn LoadedHost>, LoadError> {
         load::read_quantized(checkpoint, quantization, |source| {
-            let mut context = Context::new(None);
-            let decoder = context.field("", scope, |cx| H::load(cx, source))?;
-            Ok(Box::new(LoadedHostDecoder::<D, H> {
+            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
+            let decoder = checkpoint::to_host::<D>(&storage)?;
+            Ok(Box::new(LoadedHostDecoder::<D> {
                 decoder,
                 tiling: self.tiling,
                 scope,
                 quantization,
-                _hbm: PhantomData,
             }) as Box<dyn LoadedHost>)
         })
     }
@@ -583,14 +563,13 @@ where
         quantization: Option<Quantization>,
     ) -> Result<Box<dyn Loaded>, LoadError> {
         load::read_quantized(checkpoint, quantization, |source| {
-            let mut context = Context::new(device);
-            let decoder = context.field("", scope, |cx| D::load(cx, source))?;
-            Ok(Box::new(LoadedDecoder::<D, H> {
+            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
+            let decoder = checkpoint::to_hbm::<D>(&storage, device)?;
+            Ok(Box::new(LoadedDecoder::<D> {
                 decoder,
                 tiling: self.tiling,
                 scope,
                 quantization,
-                _host: PhantomData,
             }) as Box<dyn Loaded>)
         })
     }
@@ -1198,27 +1177,21 @@ pub trait Adapting<S: Geometry + Decode + 'static> {
 /// Dense BF16 projections add each adapter's update of the rows it selects.
 impl<S: Geometry + Decode + 'static> Adapting<S> for form::Affine
 where
-    launch::Adapter<S, Hbm>: Send + Sync + 'static + for<'h> Load<&'h launch::Adapter<S, Host>>,
-    launch::Adapter<S, Host>: Send
-        + Sync
-        + 'static
-        + for<'c> Load<&'c Checkpoint>
-        + for<'h> Load<&'h launch::Adapter<S, Hbm>>,
+    launch::Adapter<S, Hbm>: Transfer<In<Hbm> = launch::Adapter<S, Hbm>> + Send + Sync + 'static,
+    <launch::Adapter<S, Hbm> as Transfer>::In<Storage>: Load,
+    <launch::Adapter<S, Hbm> as Transfer>::In<Host>: Send + Sync + 'static,
     <S as Geometry>::Layers<launch::Terms<S, Hbm>>: AsRef<[launch::Terms<S, Hbm>]>,
 {
     type Adapter = launch::Adapter<S, Hbm>;
     type States<'t> = launch::Adapted<'t, S, SLOTS>;
     const ADAPTERS: usize = SLOTS;
 
-    // A PEFT checkpoint's terms are built on host from the checkpoint read once, then uploaded.
     fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
-        lora::load::<launch::Adapter<S, Hbm>, launch::Adapter<S, Host>>(checkpoint, device)
+        adapters::load_hbm::<launch::Adapter<S, Hbm>>(checkpoint, device)
     }
 
     fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        Adapter::<Storage>::open_typed::<launch::Adapter<S, Hbm>, launch::Adapter<S, Host>>(
-            checkpoint,
-        )
+        Adapter::<Storage>::open_typed::<launch::Adapter<S, Hbm>>(checkpoint)
     }
 
     fn load_adapter(
@@ -1226,10 +1199,7 @@ where
         device: &mut Device,
     ) -> Result<Adapter<Hbm>, LoadError> {
         let tree = <Self as Adapting<S>>::adapter(checkpoint, device)?;
-        Ok(Adapter::<Hbm>::from_typed::<
-            launch::Adapter<S, Hbm>,
-            launch::Adapter<S, Host>,
-        >(tree))
+        Ok(Adapter::<Hbm>::from_typed(tree))
     }
 
     fn states<'t>(

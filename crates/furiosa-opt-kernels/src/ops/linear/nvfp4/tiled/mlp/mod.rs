@@ -2,7 +2,6 @@
 //! W4A16 arithmetic retains per-16 weight block scales and FP32 sums.
 
 use super::{block, panels::Panels};
-use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::add::Add;
@@ -19,46 +18,12 @@ mod product;
 mod restored_compact;
 
 /// The paired gate/up projections and partitioned down projection of a gated MLP.
-#[derive(DeviceSend, crate::load::Load)]
+#[derive(DeviceSend)]
 pub struct Mlp<H: AxisName, I: AxisName, X: Memory = Hbm> {
     pub gate_proj: Panels<H, I, X>,
     pub up_proj: Panels<H, I, X>,
     pub down_proj: Down<I, H, X>,
 }
-impl<H: AxisName, I: AxisName, X: Memory, const N: usize> View<N> for Mlp<H, I, X>
-where
-    Panels<H, I, X>: View<N, Layer = Panels<H, I, X>>,
-    Down<I, H, X>: View<N, Layer = Down<I, H, X>>,
-{
-    type Storage = <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::Storage;
-    type Layer = Self;
-    const IN_PLACE: bool =
-        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::IN_PLACE;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        let (gate_proj, (up_proj, down_proj)) =
-            <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::view(storage, layer);
-        Self {
-            gate_proj,
-            up_proj,
-            down_proj,
-        }
-    }
-    fn stack(
-        layers: [Self; N],
-        cx: &mut crate::load::Context<'_>,
-    ) -> Result<Self::Storage, crate::load::LoadError> {
-        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::stack(
-            layers.map(|layer| (layer.gate_proj, (layer.up_proj, layer.down_proj))),
-            cx,
-        )
-    }
-    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
-        <(Panels<H, I, X>, (Panels<H, I, X>, Down<I, H, X>)) as View<N>>::collect_backings(
-            storage, backings,
-        );
-    }
-}
-
 type Cluster<I> = m![I / (I / 2)];
 type Owners<I> = m![I % (I / 2) / 224];
 // The low six row bits are eight slice owners of eight lanes. Keeping bit six in
@@ -401,9 +366,9 @@ mod tests {
                 tensor::form::Weight,
             };
             let qkv = Qkv {
-                query: crate::load::Named(projection(&mut device).await),
-                key: crate::load::Named(projection(&mut device).await),
-                value: crate::load::Named(projection(&mut device).await),
+                query: crate::Named(projection(&mut device).await),
+                key: crate::Named(projection(&mut device).await),
+                value: crate::Named(projection(&mut device).await),
             };
             let norm = Norm::<crate::tensor::memory::Hbm>::new(Weight::new(
                 fixtures::upload::<bf16, m![Hidden]>(

@@ -9,8 +9,6 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Frames, Stereo, Window};
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 
 axes![Latent = 32, Halves = 2];
@@ -28,7 +26,7 @@ impl AxisName for Lifted {
 pub type Rows<S, X = Chip> = HbmTensor<f32, X, m![Stereo, { Symbol<S> }, Latent]>;
 
 /// `[z, 1, 1, 0, ...]` on every live row, zero on the padding rows.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Lift;
 
 impl<'x, S: Window, X: M> Module<&'x Rows<S, X>> for Lift {

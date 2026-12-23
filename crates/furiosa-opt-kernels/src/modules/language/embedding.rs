@@ -1,7 +1,6 @@
 //! Input embeddings that add segment, position, condition or n-gram features to token embeddings.
 
 use crate::Module;
-use crate::load::Load;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Sums token, segment and position embeddings in a shared hidden space, then normalizes.
@@ -37,13 +36,10 @@ where
 
 /// Adds a separately embedded condition to the input embedding; its children read under their own
 /// names, as a combinator's do.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ConditionedEmbedding<Embedding, Condition, Add> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "")]
     pub condition: Condition,
-    #[load(rename = "")]
     pub add: Add,
 }
 

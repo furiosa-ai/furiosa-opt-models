@@ -1,7 +1,8 @@
 //! Numerical trajectories: solver steps over predictions, guidance, noise-regime experts and
 //! cascades of trajectories.
 
-use crate::{Either, Module};
+use crate::Module;
+use crate::modules::generic::Either;
 use furiosa_opt_std::prelude::*;
 
 /// FP32 values of a sample, a prediction or a schedule coefficient.

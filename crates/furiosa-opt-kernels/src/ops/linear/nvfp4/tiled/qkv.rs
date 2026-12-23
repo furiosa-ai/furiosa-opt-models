@@ -4,7 +4,6 @@
 //! Direct launches use 16/32-row tiles; larger launches restore BF16 weights once.
 use super::block;
 use super::prefetch::{Points, Stage};
-use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::normalization::span::Owned;
 use crate::tensor::memory::{Hbm, Memory};
@@ -24,9 +23,8 @@ pub type Stored<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64];
 pub type StoredScales<H, O> = m![O / (O / 8), H / 64, O % (O / 8), H % 64 / 16];
 
 /// Packed checkpoint tensors, reordered once on the host into contraction slices.
-#[derive(DeviceSend, crate::load::Load)]
+#[derive(DeviceSend)]
 pub struct QkvProjection<H: AxisName, O: AxisName, X: Memory = Hbm> {
-    #[load(rename = "")]
     pub weights: Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>,
 }
 impl<H: AxisName, O: AxisName> QkvProjection<H, O> {
@@ -89,38 +87,6 @@ type PackRows<R, const N: usize> = m![R % { N } / 4];
 
 type DirectTiles<R, const W: usize> = m![R % 128 / { W }];
 type WaveCount<R, const W: usize> = m![R % { W } / 128];
-
-impl<H: AxisName, O: AxisName, X: Memory, const N: usize> View<N> for QkvProjection<H, O, X>
-where
-    Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>:
-        View<N, Layer = Weights<H, O, Stored<H, O>, StoredScales<H, O>, X>>,
-{
-    type Storage = <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::Storage;
-    type Layer = Self;
-    const IN_PLACE: bool =
-        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::IN_PLACE;
-    fn view(storage: &Self::Storage, layer: usize) -> Self {
-        Self {
-            weights: <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::view(
-                storage, layer,
-            ),
-        }
-    }
-    fn stack(
-        layers: [Self; N],
-        cx: &mut crate::load::Context<'_>,
-    ) -> Result<Self::Storage, crate::load::LoadError> {
-        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::stack(
-            layers.map(|layer| layer.weights),
-            cx,
-        )
-    }
-    fn collect_backings(storage: &Self::Storage, backings: &mut VecDeque<HbmBuffer>) {
-        <Weights<H, O, Stored<H, O>, StoredScales<H, O>, X> as View<N>>::collect_backings(
-            storage, backings,
-        );
-    }
-}
 
 /// Select the representation for this span. Consumption must use the same row
 /// classification (direct through DIRECT_MAX_ROWS when adaptive, always restored when invariant).

@@ -1,11 +1,9 @@
 //! Bind a checked runtime span plan to an adaptive block's normalization and residual gates.
 
 use crate::Module;
-use crate::load::Load;
 use crate::modules::diffusion::Adaptive;
 use crate::ops::index::packed::{Rows, SpanPlan};
 use crate::tensor::live::Live;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// An adaptive block with request-owned runtime modulation spans.
@@ -19,13 +17,8 @@ use furiosa_opt_std::prelude::*;
 /// This wrapper reuses [`Adaptive`]'s execution through borrowed children. It adds no tensor
 /// allocation or copy; the numerical leaves retain their ordinary output allocations and
 /// exact-zero guard policy. Loading and residency keep the wrapped tree's existing names.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(M))]
-pub struct WithSpans<M>(
-    #[load(rename = "")]
-    #[residency(transparent)]
-    pub M,
-);
+#[derive(DeviceSend)]
+pub struct WithSpans<M>(pub M);
 
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;
 
@@ -209,7 +202,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::Named;
+    use crate::Named;
     use crate::ops::index::packed::{Group, Table};
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;
@@ -232,7 +225,7 @@ mod tests {
 
     /// A fixture supplies already prepared tables; the production modulation child remains
     /// responsible for computing its own tables from the condition.
-    #[derive(DeviceSend, Load, Residency)]
+    #[derive(DeviceSend)]
     struct Modulation;
 
     impl<W: AxisName, C: M> Module<&Conditions<W, C>> for Modulation {
@@ -259,7 +252,7 @@ mod tests {
 
     /// These branches read the original env, choosing distinct operands. Their real span kernel
     /// preserves the input's work and exercises env routing without a second arithmetic kernel.
-    #[derive(DeviceSend, Load, Residency)]
+    #[derive(DeviceSend)]
     struct Branch<const WHICH: usize>;
 
     impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const WHICH: usize>

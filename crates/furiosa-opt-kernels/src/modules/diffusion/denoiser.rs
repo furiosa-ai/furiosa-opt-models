@@ -1,10 +1,9 @@
 //! The denoising network: input embeddings (one for a sequence that packs several streams), layer
 //! bodies sharing one condition, control branches and condition-bearing heads.
 
-use crate::load::Load;
+use crate::Module;
+use crate::modules::generic::{Layers, Unrolled};
 use crate::ops::image::Vector;
-use crate::tensor::memory::residency::Residency;
-use crate::{Layers, Module, Unrolled};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -13,15 +12,11 @@ pub type Denoiser<Embedding, Conditioning, Collection, Head> =
     Transformer<Embedding, Conditioning, Layers<Collection, Unrolled>, Head>;
 
 /// Embeds the input and the condition, runs the body and applies the head.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Transformer<Embedding, Conditioning, Body, Head> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "")]
     pub conditioning: Conditioning,
-    #[load(rename = "")]
     pub body: Body,
-    #[load(rename = "")]
     pub head: Head,
 }
 
@@ -107,17 +102,12 @@ impl<Width: AxisName> Module<&HbmTensor<f32, m![1], m![1]>> for Time<Width> {
 
 /// A step's packed rows and its timesteps' embedding: the timesteps embedded, then their rows
 /// trimmed; each media embedded, then its span taken; then the spans packed with the text rows.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct PackedEmbedding<Time, Trim, Media, Spans, Join> {
-    #[load(rename = "")]
     pub time: Time,
-    #[load(rename = "")]
     pub trim: Trim,
-    #[load(rename = "")]
     pub media: Media,
-    #[load(rename = "")]
     pub spans: Spans,
-    #[load(rename = "")]
     pub join: Join,
 }
 
@@ -354,15 +344,11 @@ where
 }
 
 /// Refines image and text streams separately, then joins them for a conditioned body.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Refined<Image, Text, Join, Body> {
-    #[load(rename = "")]
     pub image: Image,
-    #[load(rename = "")]
     pub text: Text,
-    #[load(rename = "")]
     pub join: Join,
-    #[load(rename = "")]
     pub body: Body,
 }
 
@@ -428,11 +414,9 @@ where
 }
 
 /// Runs a conditioned body, then a final stage that borrows its output and the same condition.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Terminal<Body, Last> {
-    #[load(rename = "")]
     pub body: Body,
-    #[load(rename = "")]
     pub last: Last,
 }
 
@@ -468,14 +452,10 @@ where
 }
 
 /// Modulates the final norm from the condition and projects normalized hidden values to output.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Modulation, Norm, Projection))]
+#[derive(DeviceSend)]
 pub struct Head<Modulation, Norm, Projection> {
-    #[load(rename = "")]
     pub modulation: Modulation,
-    #[load(rename = "")]
     pub norm: Norm,
-    #[load(rename = "")]
     pub projection: Projection,
 }
 
@@ -512,12 +492,9 @@ where
 }
 
 /// Applies independent video and audio heads using the same condition.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Video, Audio))]
+#[derive(DeviceSend)]
 pub struct PairedHead<Video, Audio> {
-    #[load(rename = "")]
     pub video: Video,
-    #[load(rename = "")]
     pub audio: Audio,
 }
 

@@ -1,251 +1,28 @@
 use super::{Chip, HeadSlice, Heads, Single};
 use crate::Module;
-use crate::load::quantization::fp8::{Codes, Unquantized};
-use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear;
 use crate::ops::linear::kernel::Tiling;
 use crate::ops::normalization::Spread;
-use crate::tensor::form::fp8::Finite;
 use crate::tensor::{
     live::Live,
     mapping::{Reshape, Rows as Layout},
-    memory::{Memory, dtype},
+    memory::Memory,
 };
 use furiosa_opt_std::prelude::*;
-use furiosa_opt_std::runtime::HostBuffer;
-use safetensors::Dtype;
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::marker::PhantomData;
 
 /// Unpacks head-major QKV rows from the feature slices a projection leaves them in.
-#[derive(DeviceSend, Load)]
-pub struct Split<Width, KvHeads, Groups, Head>(PhantomData<(Width, KvHeads, Groups, Head)>);
+#[derive(DeviceSend)]
+pub struct Split<Width, KvHeads, Groups, Head>(pub PhantomData<(Width, KvHeads, Groups, Head)>);
 
 /// Query, key and value weights of scalar `D` joined in memory `X` as `S`, each head's rows in that
-/// order, from sibling leaves `p.{q,k,v}_proj.weight`; an update writes it once all three arrived.
-/// E4M3 codes a load quantizes are those of the joined BF16 weights.
+/// order.
 #[derive(DeviceSend)]
 pub struct Packed<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar = bf16>(
     pub X::Tensor<D, m![1], S>,
-    PhantomData<KvHeads>,
+    pub PhantomData<KvHeads>,
 );
-
-/// The host value a joined weight of `D` loads from: its three parts joined.
-pub(crate) struct Joined<D: MaterializableScalar, S: M + 'static>(
-    HostTensor<D, m![{ m![1] }, { S }]>,
-);
-
-/// The three parts of `E` checked without their values, which joins them when a leaf calls it.
-type Join<'a, E, S> = dyn Fn() -> Result<HostTensor<E, m![{ m![1] }, { S }]>, LoadError> + 'a;
-
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar>
-    Packed<KvHeads, S, X, D>
-{
-    /// The three parts of `E` at the context's position, checked without their values; called, it
-    /// joins them block by block: of each part's `KvHeads` equal row blocks, block `b` of every
-    /// part in turn, before block `b + 1`.
-    fn join<'a, E: MaterializableScalar>(
-        source: &'a Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<Box<Join<'a, E, S>>, LoadError> {
-        let name = context.name();
-        let parent = name.strip_suffix("weight").unwrap_or(&name);
-        let names = ["q_proj", "k_proj", "v_proj"].map(|part| format!("{parent}{part}.weight"));
-        names.iter().for_each(|name| context.read(name));
-        let missing: Vec<String> = names
-            .iter()
-            .filter(|name| source.header(name).is_none())
-            .cloned()
-            .collect();
-        if !missing.is_empty() {
-            return Err(LoadError::Missing(missing));
-        }
-        let parts = names.map(|name| {
-            let (dtype, shape) = source.header(&name).expect("checked above");
-            (name, dtype, shape)
-        });
-        let held = dtype::<E>().map_err(|error| LoadError::Unsupported {
-            name: parts[0].0.clone(),
-            reason: error.to_string(),
-        })?;
-        let width = parts[0].2.last().copied().unwrap_or(0);
-        for (name, _, shape) in &parts {
-            let invalid = |reason: String| LoadError::InvalidData {
-                name: name.clone(),
-                reason,
-            };
-            match shape {
-                [rows, columns] if rows % KvHeads::SIZE == 0 && *columns == width => {}
-                shape => {
-                    return Err(invalid(format!(
-                        "shape {shape:?}, the leaf holds {} heads of rows of {width}",
-                        KvHeads::SIZE
-                    )));
-                }
-            }
-        }
-        let rows: usize = parts.iter().map(|(_, _, shape)| shape[0]).sum();
-        if rows * width != <S as M>::SIZE {
-            return Err(LoadError::InvalidData {
-                name: parts[0].0.clone(),
-                reason: format!(
-                    "{rows} rows of {width} joined, the leaf holds {} elements",
-                    <S as M>::SIZE
-                ),
-            });
-        }
-        for (name, stored, _) in &parts {
-            match held {
-                Dtype::BF16 => Checkpoint::admit_bf16(*stored, name)?,
-                _ if *stored == held => {}
-                _ => {
-                    return Err(LoadError::InvalidData {
-                        name: name.clone(),
-                        reason: format!("stored as {stored:?}, the leaf holds {held:?}"),
-                    });
-                }
-            }
-        }
-        let names = parts.map(|(name, ..)| name);
-        Ok(Box::new(move || {
-            let views = names
-                .each_ref()
-                .map(|name| source.get(name).expect("declared above"));
-            let data = (views.iter().zip(&names))
-                .map(|(view, name)| match held {
-                    Dtype::BF16 => Checkpoint::bf16(view, name),
-                    _ => Ok(Cow::Borrowed(view.data())),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let joined = (0..KvHeads::SIZE)
-                .flat_map(|block| {
-                    data.iter().flat_map(move |data| {
-                        let bytes = data.len() / KvHeads::SIZE;
-                        &data[block * bytes..][..bytes]
-                    })
-                })
-                .copied()
-                .collect();
-            let joined = HostTensor::try_from(HostBuffer::from_vec(joined));
-            joined.map_err(|error| LoadError::InvalidData {
-                name: names[0].clone(),
-                reason: error.to_string(),
-            })
-        }))
-    }
-}
-
-/// The parts checked as [`Packed::join`] checks them; a leaf that holds values joins them.
-impl<'a, KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load<&'a Checkpoint>
-    for Packed<KvHeads, S, X, D>
-where
-    X::Tensor<D, m![1], S>: for<'t> Load<&'t Join<'t, D, S>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let join = Self::join::<D>(from, cx)?;
-            Ok(Packed(Load::load(cx, &*join)?, PhantomData))
-        })
-    }
-}
-
-impl<'t, 's, KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar>
-    Load<(&'t mut Packed<KvHeads, S, X, D>, &'s Checkpoint)> for &'t mut Packed<KvHeads, S, X, D>
-where
-    for<'u> &'u mut X::Tensor<D, m![1], S>: Load<(
-        &'u mut X::Tensor<D, m![1], S>,
-        HostTensor<D, m![{ m![1] }, { S }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Packed<KvHeads, S, X, D>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            if let Some(joined) =
-                cx.optional(|cx| Packed::<KvHeads, S, X, D>::join::<D>(from, cx)?())?
-            {
-                <&mut X::Tensor<D, m![1], S> as Load<_>>::load(cx, (&mut into.0, joined))?;
-            }
-            Ok(())
-        })?;
-        Ok(into)
-    }
-}
-
-/// The host value of a joined weight, as a load computes it.
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load<Joined<D, S>>
-    for Packed<KvHeads, S, X, D>
-where
-    X::Tensor<D, m![1], S>: Load<HostTensor<D, m![{ m![1] }, { S }]>>,
-{
-    fn load(context: &mut Context<'_>, from: Joined<D, S>) -> Result<Self, LoadError> {
-        Ok(Packed(Load::load(context, from.0)?, PhantomData))
-    }
-}
-
-impl<'t, KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar>
-    Load<(&'t mut Packed<KvHeads, S, X, D>, Joined<D, S>)> for &'t mut Packed<KvHeads, S, X, D>
-where
-    for<'u> &'u mut X::Tensor<D, m![1], S>: Load<(
-        &'u mut X::Tensor<D, m![1], S>,
-        HostTensor<D, m![{ m![1] }, { S }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Packed<KvHeads, S, X, D>, Joined<D, S>),
-    ) -> Result<Self, LoadError> {
-        <&mut X::Tensor<D, m![1], S> as Load<_>>::load(context, (&mut into.0, from.0))?;
-        Ok(into)
-    }
-}
-
-/// Codes of the joined weight quantize the three BF16 parts joined.
-impl<KvHeads: AxisName, In: AxisName, Out: AxisName, X: Memory> Unquantized<In, Out, m![1]>
-    for Packed<KvHeads, m![Out, In], X, f8e4m3>
-{
-    type Host = Joined<f8e4m3, m![Out, In]>;
-
-    fn read(from: &Checkpoint, context: &mut Context<'_>) -> Result<Finite, LoadError> {
-        let joined = Packed::<KvHeads, m![Out, In], X, bf16>::join::<bf16>(from, context)?()?;
-        let values = joined.into_vec().into_iter().map(bf16::to_f32).collect();
-        Checkpoint::finite(values, In::SIZE, &context.name())
-    }
-
-    fn host(codes: Codes<In, Out, m![1]>) -> Joined<f8e4m3, m![Out, In]> {
-        Joined(codes)
-    }
-}
-
-impl<'a, KvHeads: AxisName, S: M + 'static, X: Memory, Y: Memory, D: MaterializableScalar>
-    Load<&'a Packed<KvHeads, S, Y, D>> for Packed<KvHeads, S, X, D>
-where
-    X::Tensor<D, m![1], S>: Load<&'a Y::Tensor<D, m![1], S>>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        from: &'a Packed<KvHeads, S, Y, D>,
-    ) -> Result<Self, LoadError> {
-        Ok(Packed(Load::load(context, &from.0)?, PhantomData))
-    }
-}
-
-impl<'t, KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar>
-    Load<(&'t mut Packed<KvHeads, S, X, D>, Packed<KvHeads, S, X, D>)>
-    for &'t mut Packed<KvHeads, S, X, D>
-where
-    for<'u> &'u mut X::Tensor<D, m![1], S>:
-        Load<(&'u mut X::Tensor<D, m![1], S>, X::Tensor<D, m![1], S>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Packed<KvHeads, S, X, D>, Packed<KvHeads, S, X, D>),
-    ) -> Result<Self, LoadError> {
-        <&mut X::Tensor<D, m![1], S> as Load<_>>::load(context, (&mut into.0, from.0))?;
-        Ok(into)
-    }
-}
 
 /// A projection form reads the joined weight it holds, owned or borrowed.
 impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar>

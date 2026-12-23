@@ -4,7 +4,11 @@
 use super::{Decoder, Tokenwise};
 use crate::Begin;
 use crate::Module;
-use crate::models::decoder::attention::{Geometry, Head, KvHeads, llama::fp8, qwen3::QueryHeads};
+use crate::models::decoder::attention::{
+    Geometry, Head, KvHeads,
+    llama::fp8,
+    qwen3::{self, QueryHeads},
+};
 use crate::models::decoder::form::TokenScaled;
 use crate::models::decoder::launch;
 use crate::modules::attention::{Attention, Positioned, Projection};
@@ -492,7 +496,7 @@ impl<'m, 'i, 'a, 's, 'b>
             output: &mut *embedded,
         };
         Module::forward(&embedding.0, &mut *device, launch);
-        let layers = &body.layers.0;
+        let layers = &body.layers;
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
@@ -541,7 +545,7 @@ impl<'m, 'i, 'a, 's, 'b>
         let PreNorm {
             self_attn: attention,
             ..
-        } = layers.layer(0);
+        } = qwen3::layer(layers, 0);
         let empty = crate::ops::linear::output::fp8::channel::Stored::<Width, Queries>::empty();
         let mut projecting = attention.output.forward(device, Begin(empty));
         run(
@@ -551,12 +555,12 @@ impl<'m, 'i, 'a, 's, 'b>
             &mut projecting,
             (
                 |device, tile, stored, residual, projecting| {
-                    let first = layers.layer(0);
+                    let first = qwen3::layer(layers, 0);
                     Tokenwise(&*embedded, &first)
                         .forward(device, (tile, call, (stored, residual, projecting)))
                 },
                 |device, index, places| {
-                    let layer = layers.layer(index);
+                    let layer = qwen3::layer(layers, index);
                     attend(
                         device,
                         &layer,
@@ -568,14 +572,15 @@ impl<'m, 'i, 'a, 's, 'b>
                     )
                 },
                 |device, index, (attended, panel), input, stored, projecting| {
-                    let (layer, next) = (layers.layer(index), layers.layer(index + 1));
+                    let (layer, next) =
+                        (qwen3::layer(layers, index), qwen3::layer(layers, index + 1));
                     Tokenwise(&layer, &next).forward(
                         device,
                         (((attended, projecting), input), call, (stored, &*panel)),
                     )
                 },
                 |device, (attended, panel), input, projecting| {
-                    let last = layers.layer(LAYERS - 1);
+                    let last = qwen3::layer(layers, LAYERS - 1);
                     Tokenwise(&last, norm)
                         .forward(device, (((attended, projecting), input), call, &*panel))
                 },

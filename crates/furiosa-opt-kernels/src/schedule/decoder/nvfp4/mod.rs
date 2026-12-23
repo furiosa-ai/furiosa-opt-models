@@ -77,7 +77,7 @@ impl<M: Mode> ForCausalLM<M> {
                 output: &mut *hidden,
             },
         );
-        let layers = &body.layers.0;
+        let layers = &body.layers;
         let spans = live.count::<Span>();
         let mut query: HbmTensor<bf16, Chip, m![Reach, QWidth]> = HbmTensor::new();
         let mut retained = (

@@ -8,9 +8,8 @@
 
 use super::mamba::{Body, CastEmbedding, Head, ResidualBranch};
 use crate::Module;
-use crate::load::Load;
+use crate::models::Scalar;
 use crate::models::decoder::recurrent::Geometry;
-use crate::models::{Family, Scalar};
 use crate::modules::recurrent::{Channels, Convolution, History, Projected, Projection};
 use crate::modules::recurrent::{GateFirst, RmsNormGated};
 use crate::modules::{language, recurrent, residual};
@@ -27,7 +26,6 @@ use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::io;
 
 pub type Model<
@@ -66,9 +64,8 @@ pub type Model<
 /// HF's default `time_step_limit`, which clamps no time step.
 pub const TIME_STEP_LIMIT: [f32; 2] = [0.0, f32::INFINITY];
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ClampedTimeStep<Projection, const LOWER: usize, const UPPER: usize> {
-    #[load(rename = "")]
     pub projection: Projection,
 }
 
@@ -231,150 +228,6 @@ impl Geometry for Size<"130m"> {
     const LAYERS: usize = 24;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = true;
-}
-
-/// What a Mamba2 checkpoint's config declares that its size fixes, and the features Mamba2 does not
-/// serve; an absent key reads as Transformers reads it.
-#[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    num_hidden_layers: usize,
-    num_heads: usize,
-    vocab_size: usize,
-    #[serde(default)]
-    expand: Option<usize>,
-    #[serde(default)]
-    head_dim: Option<usize>,
-    #[serde(default)]
-    n_groups: Option<usize>,
-    #[serde(default)]
-    state_size: Option<usize>,
-    #[serde(default)]
-    conv_kernel: Option<usize>,
-    #[serde(default)]
-    layer_norm_epsilon: Option<f64>,
-    #[serde(default)]
-    tie_word_embeddings: bool,
-    #[serde(default)]
-    hidden_act: Option<String>,
-    #[serde(default)]
-    use_bias: bool,
-    #[serde(default)]
-    use_conv_bias: Option<bool>,
-    #[serde(default)]
-    residual_in_fp32: Option<bool>,
-    #[serde(default)]
-    rms_norm: Option<bool>,
-    /// Read through each number's text, which also spells an infinite bound.
-    #[serde(default)]
-    time_step_limit: Option<[serde_json::Number; 2]>,
-}
-
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// and none of the features Mamba2 does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let hidden = <Self as Geometry>::Hidden::SIZE;
-        let fixed = [
-            ("hidden_size", config.hidden_size, hidden),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            (
-                "expand",
-                config.expand.unwrap_or(2),
-                axis::Intermediate::SIZE / hidden,
-            ),
-            ("num_heads", config.num_heads, axis::Heads::SIZE),
-            ("head_dim", config.head_dim.unwrap_or(64), axis::Head::SIZE),
-            ("n_groups", config.n_groups.unwrap_or(8), axis::Groups::SIZE),
-            (
-                "state_size",
-                config.state_size.unwrap_or(128),
-                axis::State::SIZE,
-            ),
-            (
-                "conv_kernel",
-                config.conv_kernel.unwrap_or(4),
-                axis::Kernel::SIZE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        let epsilon = config.layer_norm_epsilon.unwrap_or(1e-5);
-        if (epsilon as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "layer_norm_epsilon: {epsilon}, another than the size's"
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        let limit = config.time_step_limit.as_ref().map(|bounds| {
-            bounds
-                .each_ref()
-                .map(|bound| bound.to_string().parse::<f32>().ok())
-        });
-        let features = [
-            (
-                config
-                    .hidden_act
-                    .as_deref()
-                    .is_some_and(|act| act != "silu"),
-                "hidden_act: Mamba2 gates its mixer with SiLU",
-            ),
-            (config.use_bias, "use_bias: Mamba2 projects without biases"),
-            (
-                config.use_conv_bias == Some(false),
-                "use_conv_bias: Mamba2's convolution adds its bias",
-            ),
-            (
-                config.residual_in_fp32 == Some(false),
-                "residual_in_fp32: Mamba2 keeps its residual rows in FP32",
-            ),
-            (
-                config.rms_norm == Some(false),
-                "rms_norm: Mamba2 normalizes its gated mixer output",
-            ),
-            (
-                limit.is_some_and(|limit| limit != TIME_STEP_LIMIT.map(Some)),
-                "time_step_limit: Mamba2 clamps no time step",
-            ),
-        ];
-        match features.into_iter().find(|(declared, _)| *declared) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
 }
 
 /// Source: vLLM `vllm/model_executor/models/mamba2.py`.

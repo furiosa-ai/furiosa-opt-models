@@ -21,11 +21,8 @@ pub use shared::Shared;
 
 pub use stored::{Source, Stored};
 
-use crate::load::Load;
-
 use crate::Module;
 
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 mod appended;
@@ -64,7 +61,7 @@ pub(crate) trait Attend<Query, History> {
 pub struct History<K, V, C>(pub K, pub V, pub C);
 
 /// A layer's cache with the read operand that selects each row's history inside it.
-pub(crate) struct Paged<C, R>(C, R);
+pub struct Paged<C, R>(C, R);
 
 impl<Q, K, V, C, O, M> Attend<Q, History<K, V, C>> for M
 where
@@ -101,14 +98,10 @@ pub struct Context<Positions, Write, Read> {
 
 /// Projects the same input independently into query, key and value rows; each reads under the
 /// name its family gives it.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Query, Key, Value))]
+#[derive(DeviceSend)]
 pub struct Projection<Query, Key = Query, Value = Key> {
-    #[load(rename = "")]
     pub query: Query,
-    #[load(rename = "")]
     pub key: Key,
-    #[load(rename = "")]
     pub value: Value,
 }
 
@@ -129,14 +122,10 @@ where
 }
 
 /// Projects QKV, normalizes Q and K independently and leaves V unchanged.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Projection, QueryNorm, KeyNorm))]
+#[derive(DeviceSend)]
 pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub query_norm: QueryNorm,
-    #[load(rename = "")]
     pub key_norm: KeyNorm,
 }
 
@@ -176,16 +165,11 @@ where
 }
 
 /// Projects Q/K/V, stores them in the cache, attends over the history and projects the result.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Qkv, Cache, Attend, Project))]
+#[derive(DeviceSend)]
 pub struct Attention<Qkv, Cache, Attend, Project> {
-    #[load(rename = "")]
     pub qkv: Qkv,
-    #[load(rename = "")]
     pub cache: Cache,
-    #[load(rename = "")]
     pub attend: Attend,
-    #[load(rename = "")]
     pub output: Project,
 }
 

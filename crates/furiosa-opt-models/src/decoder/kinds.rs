@@ -3,8 +3,8 @@
 //! `forward` calls in `Hbm`.
 
 use super::{Batch, Cache, Config, Decoder, Options, Output};
+use crate::checkpoint::{Checkpoint, LoadError};
 use crate::{Hbm, Host, Storage, Tensor};
-use furiosa_opt_kernels::load::{Checkpoint, LoadError};
 use furiosa_opt_std::prelude::Device;
 use std::io;
 
@@ -283,9 +283,9 @@ impl Classifier<Hbm> {
 #[cfg(test)]
 mod tests {
     use super::{CausalLM, Classifier};
+    use crate::checkpoint::{Checkpoint, LoadError};
     use crate::decoder::{Decoder, Options};
     use crate::{Hbm, Host, Storage};
-    use furiosa_opt_kernels::load::{Checkpoint, LoadError};
     use serde_json::{Value, json};
 
     fn assert_send_sync<T: Send + Sync>() {}

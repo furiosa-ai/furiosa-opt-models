@@ -28,15 +28,14 @@
 
 use crate::Begin;
 use crate::Module;
-use crate::models::decoder::Form;
 use crate::models::decoder::attention::qwen3::{self, LmHead, QueryHeads, fp8};
 use crate::models::decoder::attention::{
     ForCausalLM, ForSequenceClassification, Geometry, Head, KvHeads, Qwen2Layer,
 };
 use crate::models::decoder::form::BlockScaled;
 use crate::models::decoder::launch;
+use crate::models::decoder::{Form, SliceForm};
 use crate::modules::attention::{Attention, NormalizedQkv, Positioned, Projection};
-use crate::modules::generic::collection::View;
 use crate::modules::language::{self, Backbone, Call, Classifier, Selected};
 use crate::modules::lora::States;
 use crate::modules::transformer::PreNorm;
@@ -55,8 +54,9 @@ use crate::ops::swiglu::{self, Mlp};
 use crate::specialize::attention::Decode;
 use crate::tensor::axis;
 use crate::tensor::cache::{self, Blocks};
+use crate::tensor::form::Weight;
 use crate::tensor::live::{Fill, Live, Spill};
-use crate::tensor::memory::Hbm;
+use crate::tensor::memory::{Hbm, Layered, StackedTensor};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -830,15 +830,21 @@ where
             Head = Head,
             Hidden = H,
             Norm<H, Hbm> = RmsNorm<H, E, Chip>,
+            Norm<H, Layered<DEPTH, Hbm>> = RmsNorm<
+                H,
+                E,
+                Chip,
+                Weight<m![H], Chip, StackedTensor<bf16, Chip, m![H], DEPTH>>,
+            >,
             Layers<()> = [(); DEPTH],
         > + Decode
         + qwen3::Front
         + 'static,
     H: Tiled<Capacity = axis::Rows<C>, Last = axis::Rows<L>>,
-    P: Form,
+    P: SliceForm,
     T: States,
     swiglu::Down<Intermediate<Z>>: AxisName,
-    Catalog<P, Z>: View<DEPTH, Layer = Catalog<P, Z>> + Cut<Z, T, Landed = OL, First = DF>,
+    Catalog<P, Z>: Cut<Z, T, Landed = OL, First = DF>,
     OutputProjection<P, Z>: Module<Begin<()>, Output = OL>,
     DownProjection<P, Z>:
         Module<Begin<Begin<()>>, Output = DF> + for<'g> Module<&'g mut DF, Output = ()>,
@@ -872,7 +878,7 @@ where
             output: &mut *embedded,
         };
         Module::forward(&embedding.0, &mut *device, launch);
-        let (layers, spans) = (&body.layers.0, live.count::<Span>());
+        let (layers, spans) = (&body.layers, live.count::<Span>());
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
         let attend = |device: &mut Device,
@@ -914,7 +920,7 @@ where
             panel
         };
         let mut places = Places::new();
-        let first = layers.layer(0);
+        let first = qwen3::layer(layers, 0);
         let mut adapters = slots[0].1;
         // Every layer's output projection lands in one place, during the last tile's last period
         // of the layer before, once that layer's own has been read there.
@@ -936,7 +942,7 @@ where
             tokenwise.forward(&mut *device, (tile, call, state));
         }
         for index in 0..DEPTH - 1 {
-            let (layer, next) = (layers.layer(index), layers.layer(index + 1));
+            let (layer, next) = (qwen3::layer(layers, index), qwen3::layer(layers, index + 1));
             let pool = cache::Layer {
                 blocks: &mut **blocks,
                 entry: index * range,
@@ -954,7 +960,7 @@ where
                 tokenwise.forward(&mut *device, (output, call, state));
             }
         }
-        let final_layer = layers.layer(DEPTH - 1);
+        let final_layer = qwen3::layer(layers, DEPTH - 1);
         let pool = cache::Layer {
             blocks: &mut **blocks,
             entry: (DEPTH - 1) * range,

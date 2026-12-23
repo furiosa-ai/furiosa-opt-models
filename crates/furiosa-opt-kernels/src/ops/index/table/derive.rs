@@ -3,7 +3,6 @@
 
 use super::{CACHED, Fields, Grid, LEN, Logical, Pairs, Quad, START, Segment, TABLE};
 use crate::Module;
-use crate::load::{self, Checkpoint, Load, LoadError};
 use crate::tensor::cache::Block;
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::{Hbm, Memory};
@@ -13,8 +12,7 @@ use std::borrow::Borrow;
 
 /// Packed-row coordinates bound at load time, independent of request packing, a copy on each chip
 /// of `Chips`, in memory `X`.
-#[derive(DeviceSend, Load)]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct Derive<Rows: AxisName, Chips: M + 'static = Chip, X: Memory = Hbm> {
     /// Each row's index, a row a flit.
     pub iota: X::Tensor<i32, Chips, m![Rows, 1 # 8]>,
@@ -22,54 +20,6 @@ pub struct Derive<Rows: AxisName, Chips: M + 'static = Chip, X: Memory = Hbm> {
     pub grid: X::Tensor<i32, Chips, Grid<Rows>>,
     /// The four lanes of an entry quad, 0 to 3, on every row.
     pub pairs: X::Tensor<i32, Chips, Pairs<Rows>>,
-}
-
-/// The coordinates a load computes, as no checkpoint stores them.
-/// By hand, with the update below: a derived `with` field would rebuild them in every update.
-impl<'a, Rows: AxisName, Chips: M + 'static, X: Memory> Load<&'a Checkpoint>
-    for Derive<Rows, Chips, X>
-where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>:
-        Load<HostTensor<i32, m![{ Chips }, { m![Rows, 1 # 8] }]>>,
-    X::Tensor<i32, Chips, Grid<Rows>>: Load<HostTensor<i32, m![{ Chips }, { Grid<Rows> }]>>,
-    X::Tensor<i32, Chips, Pairs<Rows>>: Load<HostTensor<i32, m![{ Chips }, { Pairs<Rows> }]>>,
-{
-    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
-            let values = (0..count).map(|at| value(at).map_or(0, |index| index as i32));
-            values.collect::<Vec<_>>().repeat(Chips::SIZE)
-        };
-        let row = Rows::SIZE;
-        context.checkpoint(from, |cx| {
-            Ok(Self {
-                iota: cx.field("iota", "iota", |cx| {
-                    let iota = lanes(row * 8, &|at| (at % 8 == 0).then_some(at / 8));
-                    Load::load(cx, HostTensor::from_vec(iota))
-                })?,
-                grid: cx.field("grid", "grid", |cx| {
-                    let grid = lanes(row * row * 8, &|at| (at % 8 == 0).then_some(at / 8 / row));
-                    Load::load(cx, HostTensor::from_vec(grid))
-                })?,
-                pairs: cx.field("pairs", "pairs", |cx| {
-                    let pairs = lanes(row * 8, &|at| (at % 8 < 4).then_some(at % 8));
-                    Load::load(cx, HostTensor::from_vec(pairs))
-                })?,
-            })
-        })
-    }
-}
-
-/// The coordinates are no update target.
-impl<'t, 's, Rows: AxisName, Chips: M + 'static, X: Memory>
-    Load<(&'t mut Derive<Rows, Chips, X>, &'s Checkpoint)> for &'t mut Derive<Rows, Chips, X>
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, from): (&'t mut Derive<Rows, Chips, X>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |_| Ok(()))?;
-        Ok(into)
-    }
 }
 
 type Cells<R, Chips> = DmTensor<i32, Chips, Cluster, Slices, Grid<R>>;

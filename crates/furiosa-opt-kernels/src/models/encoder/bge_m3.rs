@@ -1,7 +1,5 @@
 //! XLM-RoBERTa encoding with independently callable dense, ColBERT and sparse heads.
 use super::bert;
-use crate::models::Family;
-use crate::models::config::{Constant, Literal, flattened};
 use crate::{
     Module,
     modules::language,
@@ -15,7 +13,6 @@ use crate::{
     tensor::axis::Single,
 };
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::io;
 
 /// Shared encoder with the requested retrieval heads.
@@ -64,56 +61,3 @@ pub type Head<W, V> = language::RetrievalHead<Dense, Tokens<W>, Sparse<W, V>>;
 
 /// ColBERT token projections normalized independently per row.
 pub type Tokens<W> = language::Pooler<Projection<W, W>, Normalize>;
-
-/// XLM-RoBERTa encoder configuration and retrieval output choice.
-#[derive(Clone)]
-pub struct Config {
-    /// Shared bidirectional encoder geometry.
-    pub encoder: bert::Config,
-    /// Requested retrieval heads.
-    pub head: language::RetrievalHead<bool, bool, bool>,
-}
-
-impl Family for Config {
-    type Hf = Hf;
-}
-
-/// An XLM-RoBERTa encoder's checkpoint configuration.
-#[derive(Deserialize)]
-pub struct Hf {
-    #[serde(flatten, deserialize_with = "flattened")]
-    encoder: bert::Hf,
-    #[serde(flatten, deserialize_with = "flattened")]
-    positions: Positions,
-}
-
-/// XLM-RoBERTa's position convention, which offsets each position past the padding index.
-#[derive(Deserialize)]
-struct Positions {
-    model_type: Literal<"xlm-roberta">,
-    pad_token_id: Constant<1>,
-}
-
-impl TryFrom<Hf> for Config {
-    type Error = io::Error;
-
-    /// Narrows the encoder, requesting every retrieval head.
-    fn try_from(hf: Hf) -> io::Result<Self> {
-        let Hf {
-            encoder,
-            positions:
-                Positions {
-                    model_type: Literal,
-                    pad_token_id: Constant,
-                },
-        } = hf;
-        Ok(Self {
-            encoder: encoder.try_into()?,
-            head: language::RetrievalHead {
-                dense: true,
-                tokens: true,
-                sparse: true,
-            },
-        })
-    }
-}

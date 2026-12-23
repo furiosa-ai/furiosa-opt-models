@@ -2,9 +2,9 @@
 
 use super::parameter::{Destination, Owner};
 use super::resident::{Admitted, Launches, Ready, Resident};
+use super::tree::Residency;
 use super::upload;
 use furiosa_opt_kernels::tensor::memory::Hbm;
-use furiosa_opt_kernels::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, Placement};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{any::Any, io};
@@ -97,7 +97,6 @@ mod tests {
     use super::*;
     use crate::residency::cell::Cell;
     use furiosa_opt_kernels::Module;
-    use furiosa_opt_kernels::load::{Context, Load};
     use furiosa_opt_kernels::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -147,9 +146,9 @@ mod tests {
         drop(shared);
         assert!(weak.upgrade().is_some());
         let expected: Vec<_> = (0..4 * 64).map(|at| at as f32 / 8.0 - 7.0).collect();
-        let cell: Cell<f32, Chips, m![64]> = Load::load(
-            &mut Context::new(None),
+        let cell: Cell<f32, Chips, m![64]> = Cell::prepared(
             HostTensor::<f32, m![{ Chips }, 64]>::from_vec(expected.clone()),
+            "weight",
         )
         .unwrap();
         let resident = Resident::<Values>::new(cell);

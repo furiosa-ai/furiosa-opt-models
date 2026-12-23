@@ -1,7 +1,6 @@
 //! Indexed reductions over explicitly supplied device operands.
 
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::Groups;
 use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows, ToDm};
 use crate::ops::pointwise;
@@ -68,12 +67,11 @@ type Reduced<D, Chips = Chip> = DmTensor<D, Chips, Cluster, m![1 # 256], m![1 # 
 
 /// First maximum of a finite vocabulary vector, or of each row's candidates over a projection's
 /// passes; ties choose the lowest index. The index tensor is bound once.
-#[derive(DeviceSend, Load)]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, m![V]>> {
     /// Reversed token IDs V::SIZE - 1 - token; larger ranks choose the first tied index.
-    indices: Indices,
-    vocabulary: PhantomData<fn() -> (V, Chips)>,
+    pub indices: Indices,
+    pub vocabulary: PhantomData<fn() -> (V, Chips)>,
 }
 
 impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
@@ -92,48 +90,6 @@ impl<V: AxisName, Indices: Borrow<HbmTensor<i32, Chip, m![V]>>> Argmax<V, Chip, 
         device: &mut Device,
     ) -> Argmax<V, Chip, Columns<Hidden, V, i32>> {
         Argmax::new(ToDm::<Hidden>(PhantomData).forward(device, self.indices.borrow()))
-    }
-}
-
-/// The ranks computed on host. By hand, with the update below: a derived `with` field would
-/// rebuild them in every update.
-impl<'a, V: AxisName, Chips: M, Indices> Load<&'a Checkpoint> for Argmax<V, Chips, Indices>
-where
-    Indices: Load<HostTensor<i32, m![{ Chips }, { m![V] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("indices", "indices", |cx| ranks::<V, Chips, _>(from, cx))
-                .map(Self::new)
-        })
-    }
-}
-
-/// The ranks are no update target.
-impl<'t, 's, V: AxisName, Chips: M, Indices>
-    Load<(&'t mut Argmax<V, Chips, Indices>, &'s Checkpoint)>
-    for &'t mut Argmax<V, Chips, Indices>
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Argmax<V, Chips, Indices>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |_| Ok(()))?;
-        Ok(into)
-    }
-}
-
-impl<'a, 's, V: AxisName, Chips: M, Indices: Load<&'a Indices>>
-    Load<(&'a Argmax<V, Chips, Indices>, &'s Checkpoint)> for Argmax<V, Chips, Indices>
-{
-    fn load(
-        context: &mut Context<'_>,
-        (old, from): (&'a Argmax<V, Chips, Indices>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("indices", "indices", |cx| Indices::load(cx, &old.indices))
-                .map(Self::new)
-        })
     }
 }
 
@@ -713,27 +669,6 @@ impl<V: AxisName> AxisName for Extent<V> {
     } else {
         pointwise::Window::<m![V]>::SIZE
     };
-}
-
-/// `V - 1 - index` for every index of `V` on every chip, the ranks that let an integer maximum
-/// choose the lowest of tied indices; a load computes them, as no checkpoint stores them.
-pub(crate) fn ranks<V: AxisName, Chips: M, T>(
-    _: &Checkpoint,
-    context: &mut Context<'_>,
-) -> Result<T, LoadError>
-where
-    T: Load<HostTensor<i32, m![{ Chips }, { m![V] }]>>,
-{
-    let ranks = (0..V::SIZE).map(|index| (V::SIZE - 1 - index) as i32);
-    let ranks = ranks.collect::<Vec<_>>().repeat(Chips::SIZE);
-    let host =
-        HostTensor::try_from(HostBuffer::from_vec(i32::to_buf(&ranks))).map_err(|error| {
-            LoadError::InvalidData {
-                name: context.path(),
-                reason: error.to_string(),
-            }
-        })?;
-    Load::load(context, host)
 }
 
 #[cfg(test)]

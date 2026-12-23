@@ -1,12 +1,12 @@
 //! Vision-language families and the catalog of multimodal compositions.
 
 use super::decoder::attention::MuseGlimmerBody;
-use crate::load::Load;
+use crate::Module;
+use crate::modules::generic::{Branch, Either, Interleave, Layers};
 use crate::modules::{
     attention, feedforward, language, mixing, multimodal, recurrent, residual, speculative,
     transformer,
 };
-use crate::{Branch, Either, Interleave, Layers, Module};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 use mllama::CrossLanguage;
 
@@ -173,23 +173,15 @@ pub type VibeVoiceAsrForConditionalGeneration<
 
 /// Three-stage convolutional audio frontend followed by flattening, projection, position encoding,
 /// and packing.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack> {
-    #[load(rename = "")]
     pub conv0: Conv0,
-    #[load(rename = "")]
     pub conv1: Conv1,
-    #[load(rename = "")]
     pub conv2: Conv2,
-    #[load(rename = "")]
     pub gelu: Gelu,
-    #[load(rename = "")]
     pub flatten: Flatten,
-    #[load(rename = "")]
     pub projection: InputProjection,
-    #[load(rename = "")]
     pub position: Position,
-    #[load(rename = "")]
     pub pack: Pack,
 }
 
@@ -243,11 +235,9 @@ where
 }
 
 /// Final normalization followed by a two-layer audio output projection.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct AudioHead<Norm, Up, Activation, Down> {
-    #[load(rename = "")]
     pub norm: Norm,
-    #[load(rename = "")]
     pub mlp: feedforward::Mlp<Up, Activation, Down>,
 }
 
@@ -701,11 +691,9 @@ pub type Dots3NoteForCausalLM<
 >;
 
 /// Embeds multimodal input while forwarding token indices to a multi-stream body.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct StreamMultimodal<Embedding, Body> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "")]
     pub body: Body,
 }
 
@@ -1208,11 +1196,9 @@ pub type MiniMaxM3SparseForConditionalGeneration<
 >;
 
 /// Projects rows and normalizes the projection output.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct NormalizedProjection<Projection, Norm> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub norm: Norm,
 }
 
@@ -1230,11 +1216,9 @@ where
 }
 
 /// Projects the same source input into cross-attention keys and values.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct CrossKeyValue<Key, Value> {
-    #[load(rename = "")]
     pub key: Key,
-    #[load(rename = "")]
     pub value: Value,
 }
 
@@ -1482,13 +1466,10 @@ pub type VoxtralRealtimeGeneration<
 >;
 
 /// Normalizes, shuffles spatial patches, and projects them with a two-layer MLP.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct PatchMerger<Norm, Shuffle, Up, Gelu, Down> {
-    #[load(rename = "")]
     pub norm: Norm,
-    #[load(rename = "")]
     pub shuffle: Shuffle,
-    #[load(rename = "")]
     pub mlp: feedforward::Mlp<Up, Gelu, Down>,
 }
 
@@ -1632,12 +1613,12 @@ pub type NemotronHAudexForConditionalGeneration<
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
     const FEEDFORWARD_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Readout<
     language::Normalized<
         multimodal::Multimodal<
             multimodal::InputEmbedding<Tokens, Encoder, Project, Merge>,
-            crate::Interleave<
+            crate::modules::generic::Interleave<
                 (
                     [residual::Residual<Norm, Attention, Add>; ATTENTION_LAYERS],
                     [residual::Residual<Norm, Recurrent, Add>; RECURRENT_LAYERS],
@@ -1671,11 +1652,9 @@ pub type MammothModa2ARForConditionalGeneration<
 >;
 
 /// Runs token and function heads on the same borrowed hidden rows.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct DualHead<Tokens, Function> {
-    #[load(rename = "")]
     pub tokens: Tokens,
-    #[load(rename = "")]
     pub function: Function,
 }
 
@@ -1710,7 +1689,7 @@ pub type NemotronVoiceChatThinkerForConditionalGeneration<
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
     const FEEDFORWARD_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = NemotronHAudexForConditionalGeneration<
     Tokens,
     Encoder,
@@ -1729,9 +1708,8 @@ pub type NemotronVoiceChatThinkerForConditionalGeneration<
 >;
 
 /// Applies one layer-fusion head independently to each collected layer output.
-#[derive(Clone, DeviceSend, Load)]
+#[derive(Clone, DeviceSend)]
 pub struct LayerFusions<Fusion> {
-    #[load(rename = "")]
     pub fusion: Fusion,
 }
 

@@ -8,7 +8,6 @@
 //!   audio timestep 1, so a span's table row is a constant.
 
 use crate::Module;
-use crate::load::Load;
 use crate::ops::index::sequence::Sum;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -37,7 +36,7 @@ impl<Text: AxisName, Audio: AxisName, Video: AxisName> Packed<Text, Audio, Video
 
 /// A modality's span: `LIVE` rows of tokens, then pad rows up to `ROWS`, a whole number of 16-row
 /// tiles.
-#[derive(Clone, Debug, DeviceSend, Load)]
+#[derive(Clone, Debug, DeviceSend)]
 pub struct Span<const LIVE: usize, const ROWS: usize>;
 
 impl<const LIVE: usize, const ROWS: usize> AxisName for Span<LIVE, ROWS> {
@@ -122,7 +121,7 @@ impl<const LIVE: usize, const ROWS: usize, R: AxisName, W: AxisName, Chips: M>
 }
 
 /// Video and audio rows with the text rows packed into one sequence: text, audio, then video.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Join;
 
 impl<
@@ -177,7 +176,7 @@ impl<
 }
 
 /// The video and audio rows of a packed sequence, for the heads.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Split;
 
 impl<
@@ -231,8 +230,8 @@ impl<
 
 /// A video and an audio span each in rows of its own, `Video` and `Audio` rows long: both are
 /// allocated, then the video span is written in the leading rows of the first, then the audio span.
-#[derive(DeviceSend, Load)]
-pub struct Materialize<Video, Audio>(PhantomData<(Video, Audio)>);
+#[derive(DeviceSend)]
+pub struct Materialize<Video, Audio>(pub PhantomData<(Video, Audio)>);
 
 impl<Video, Audio> Materialize<Video, Audio> {
     pub const fn new() -> Self {
@@ -290,7 +289,7 @@ impl Join {
 
 /// The embeddings of a step's timesteps out of a time embedding over a whole strip of rows: the
 /// strip's leading `Timestep` rows.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Trim;
 
 impl<R: AxisName, W: AxisName, Chips: M> Module<&HbmTensor<f32, Chips, m![R, W]>> for Trim {

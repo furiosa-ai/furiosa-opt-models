@@ -9,9 +9,6 @@
 //! - [`attention`] holds the attention decoder families declared by their Hugging Face classes.
 
 use crate::Module;
-use crate::load::{Checkpoint, Load, LoadError};
-use crate::models::Family;
-use crate::models::config::{self, Scheme, scaling::Spectrum};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::language::Greedy;
 use crate::modules::parallel::RowParallel;
@@ -27,7 +24,7 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::Single,
-    memory::{Hbm, Memory, residency::Residency},
+    memory::{Hbm, Layered, Memory, StackedMemory},
     parallel::{Parallel, Parallelism as Placement},
     scalar::F32,
 };
@@ -101,12 +98,10 @@ impl<const N: usize> Envelope for axis::Rows<N> {
 }
 
 /// Projects each chip's part of the vocabulary and gathers the parts on every chip of `P`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Projection))]
+#[derive(DeviceSend)]
 pub struct GatheredLogits<Projection, P = Parallel<1>> {
-    #[load(rename = "")]
     pub projection: Projection,
-    placement: PhantomData<P>,
+    pub placement: PhantomData<P>,
 }
 
 impl<I, O, Projection, P> Module<I> for GatheredLogits<Projection, P>
@@ -135,42 +130,6 @@ pub type Logits<Hidden, Vocabulary, P = Parallel<1>> = GatheredLogits<
     >,
     P,
 >;
-
-/// A homogeneous decoder group loaded with one shared rotary coefficient table.
-pub trait Config: Family + Send + 'static {
-    /// Geometry and composition for the requested cache scalar.
-    type Model<CacheScalar: Scalar>;
-
-    /// Chips of each tensor-parallel placement the composition compiles for, one chip first.
-    const TENSORS: &'static [usize] = &[1];
-
-    /// The leading coordinates of each head that the group's positions rotate.
-    type Rotated: AxisName;
-
-    /// Maximum token positions and the rotary base, in that order.
-    fn rotary(&self) -> (usize, f32);
-
-    /// The frequency of each rotated pair: the unscaled spectrum of the rotary base over heads
-    /// whose every coordinate rotates, unless the configuration binds others.
-    fn frequencies(&self) -> io::Result<rotary::PairFrequencies<Self::Rotated>> {
-        rotary::PairFrequencies::unscaled::<Self::Rotated>(self.rotary().1)
-    }
-}
-
-/// The tensor-parallel placements a composition compiles, one chip first: `(Parallel<1>,)`, or
-/// one, two and four chips.
-pub(crate) trait Placements: 'static {
-    /// Chips of each placement.
-    const TENSORS: &'static [usize];
-}
-
-impl Placements for (Parallel<1>,) {
-    const TENSORS: &'static [usize] = &[1];
-}
-
-impl Placements for (Parallel<1>, Parallel<2>, Parallel<4>) {
-    const TENSORS: &'static [usize] = &[1, 2, 4];
-}
 
 /// What each row's queries pass after their rotation: nothing, or [`QueryScale`], which
 /// multiplies them by the temperature of the row's position.
@@ -239,69 +198,11 @@ where
     }
 }
 
-/// A configuration whose declaration's rotated queries pass `Q`, with the parameter `Q` reads.
-pub trait Queries<Q: Query> {
-    fn query(&self) -> Q::Parameter;
-}
-
-/// Unscaled queries read nothing.
-impl<S: Config> Queries<()> for S {
-    fn query(&self) {}
-}
-
 /// Declares a decoder whose layers interleave `FIRST` layers of `G`'s first attention group and
 /// `SECOND` of its second, with cache scalar `Cache`; `Composition` is the loaded body/readout.
 pub struct Interleaved<G, const FIRST: usize, const SECOND: usize, Cache, Composition>(
     PhantomData<(G, Cache, Composition)>,
 );
-
-/// A decoder of two interleaved attention groups, each with its own cache and rotary table.
-pub trait Paired: Family + Send + 'static {
-    /// Geometry and composition for the requested cache scalar.
-    type Model<CacheScalar: Scalar>;
-
-    /// The rotation of the first group's layers, then the second's.
-    type First: Rotation;
-    type Second: Rotation;
-
-    /// Maximum token positions.
-    fn positions(&self) -> usize;
-
-    /// The frequencies the first group's rotation binds and the window it attends in tokens,
-    /// then the second group's.
-    fn groups(
-        &self,
-    ) -> (
-        (<Self::First as Rotation>::Frequencies, usize),
-        (<Self::Second as Rotation>::Frequencies, usize),
-    );
-
-    /// The factors of the composition's constant scales.
-    fn constants(&self) -> Constants;
-}
-
-/// The factors of a composition's constant scale leaves and the epsilons of its norms that hold
-/// theirs as data, which its configuration fixes.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Constants {
-    /// Multiplier of every embedded token row.
-    pub embedding: Option<f32>,
-    /// Multiplier of every normalized query head.
-    pub query: Option<f32>,
-    /// Multiplier of every logit, before a softcap bounds it.
-    pub logits: Option<f32>,
-    /// The bound `c` of a head whose logits `z` become `c * tanh(z / c)`.
-    pub softcap: Option<f32>,
-    /// The epsilon of a norm whose type fixes none, by its side of a branch.
-    pub epsilon: Epsilons,
-}
-
-/// The epsilons of the norms before a branch, or outside every branch, and after a branch.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Epsilons {
-    pub before: Option<f32>,
-    pub after: Option<f32>,
-}
 
 /// One attention group: `Heads` key/value heads of `Head`, `Groups` query heads each, both
 /// projection widths, the heads' [`Rotation`] and the `Windows` of cache blocks a row reads.
@@ -355,13 +256,6 @@ pub trait Rotation: 'static {
 
     /// The op that positions a group's queries and keys of `Head` coordinates.
     type Position<Head: AxisName, D: Scalar, Chips: M>;
-
-    /// What a group binds at load to position its rows: the frequency of each rotated pair.
-    type Frequencies: Clone + Send;
-
-    /// The frequencies a `Head`-wide group binds where a checkpoint's `spectrum`, `None` for
-    /// layers that rotate nothing, turns them; a spectrum this rotation does not hold is refused.
-    fn spectrum<Head: AxisName>(spectrum: Option<Spectrum>) -> io::Result<Self::Frequencies>;
 }
 
 /// Rotary positions turn the leading `R` coordinates of each head.
@@ -369,23 +263,6 @@ impl<R: AxisName> Rotation for R {
     const COORDINATES: usize = R::SIZE;
 
     type Position<Head: AxisName, D: Scalar, Chips: M> = rotary::Rotary<Head, R, D, Chips>;
-
-    type Frequencies = rotary::PairFrequencies<R>;
-
-    fn spectrum<Head: AxisName>(
-        spectrum: Option<Spectrum>,
-    ) -> io::Result<rotary::PairFrequencies<R>> {
-        let spectrum = spectrum.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "found layers that rotate nothing, compiled {} rotated",
-                    R::SIZE
-                ),
-            )
-        })?;
-        spectrum.bind::<Head, R>()
-    }
 }
 
 /// A decoder's hidden, feed-forward and vocabulary widths, its query head count, its attention
@@ -481,9 +358,6 @@ pub trait Form: 'static {
     /// The projection of `Intermediate` features back to `Hidden` rows.
     type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> = Absent;
 
-    /// What a checkpoint storing this form's weights declares about them.
-    const REQUIREMENT: Requirement;
-
     /// The KV-cache scalars a value projection of this form writes: `(bf16,)`, or
     /// `(bf16, CacheScalar)` for a form that also writes `CacheScalar`.
     type Caches;
@@ -503,98 +377,50 @@ pub type Projection<F, In, Out, D = bf16, Chips = Chip, X = Hbm> = <F as Form>::
     <X as Memory>::Tensor<<F as Form>::Stored, Chips, m![Out, In]>,
 >;
 
-/// What a checkpoint declares about the weights its projections store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Requirement {
-    /// BF16 weights, which no quantization declares.
-    Unquantized,
-    /// Quantized weights whose form reads its scales from their tensors alone.
-    Undeclared,
-    /// Quantized weights that the checkpoint's `quantization_config` declares this way.
-    Declared(Scheme),
-}
+pub(crate) trait SliceForm: Form {
+    fn query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: StackedMemory, const N: usize>(
+        from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
+        index: usize,
+    ) -> Self::Query<Hidden, Heads, Head, Hbm>;
 
-impl Requirement {
-    /// What a checkpoint declares for projections of requirements `self` and `other`: a
-    /// declaration covers the projections that read none, and two different ones cannot hold.
-    pub const fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Declared(first), Self::Declared(second)) => {
-                assert!(
-                    first as isize == second as isize,
-                    "projections declare different quantizations"
-                );
-                self
-            }
-            (Self::Declared(_), _) | (Self::Undeclared, Self::Unquantized) => self,
-            (Self::Unquantized, _) | (Self::Undeclared, _) => other,
-        }
-    }
+    fn key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: StackedMemory, const N: usize>(
+        from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
+        index: usize,
+    ) -> Self::Key<Hidden, Heads, Head, Hbm>;
 
-    /// Whether the weights are quantized.
-    pub const fn quantized(self) -> bool {
-        !matches!(self, Self::Unquantized)
-    }
+    fn value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: StackedMemory, const N: usize>(
+        from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
+        index: usize,
+    ) -> Self::Value<Hidden, Heads, Head, Hbm>;
 
-    /// Refuses `source` unless it holds the weights these projections read: BF16 ones if it declares
-    /// no quantization, quantized ones only if a load quantizes them, else the ones it declares.
-    pub fn admits(self, source: &Checkpoint) -> Result<(), LoadError> {
-        const DECLARED: &str = "config.json:quantization_config";
-        let declared = (source.declaration()?)
-            .map(config::parse::<config::Quantization>)
-            .transpose()
-            .map_err(|error| {
-                let (name, reason) = (DECLARED.into(), error.to_string());
-                match error.kind() {
-                    io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                    _ => LoadError::InvalidData { name, reason },
-                }
-            })?;
-        let refused = |name: &str, reason: String| {
-            Err(LoadError::Unsupported {
-                name: name.into(),
-                reason,
-            })
-        };
-        let held = match self {
-            Self::Unquantized => "BF16 projections".to_owned(),
-            Self::Undeclared => "projections a load quantizes from BF16".to_owned(),
-            Self::Declared(scheme) => format!("{scheme:?} projections"),
-        };
-        match (
-            self,
-            declared.map(|declared| declared.scheme),
-            source.quantization(),
-        ) {
-            (Self::Unquantized, None, None) | (Self::Undeclared, None, Some(_)) => Ok(()),
-            (Self::Declared(expected), Some(scheme), None) if expected == scheme => Ok(()),
-            (Self::Declared(_), None, None) => {
-                refused(DECLARED, format!("missing, the line holds {held}"))
-            }
-            (_, Some(scheme), _) => refused(DECLARED, format!("{scheme:?}, the line holds {held}")),
-            (_, None, Some(_)) => refused(
-                "quantization",
-                format!("a load quantizes the checkpoint, the line holds {held}"),
-            ),
-            (Self::Undeclared, None, None) => refused(
-                "quantization",
-                format!("the checkpoint is read as stored, the line holds {held}"),
-            ),
-        }
-    }
+    fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
+        from: &Self::Output<Queries, Hidden, Layered<N, X>>,
+        index: usize,
+    ) -> Self::Output<Queries, Hidden, Hbm>;
+
+    fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+        from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
+        index: usize,
+    ) -> Self::GateUp<Hidden, Intermediate, Hbm>;
+
+    fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+        from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
+        index: usize,
+    ) -> Self::Down<Hidden, Intermediate, Hbm>;
 }
 
 /// The projection parameter forms a checkpoint can store.
 pub mod form {
-    use super::{Form, Memory, PhantomData, Projection, Requirement, fp8, linear};
-    use crate::models::config::Scheme;
+    use super::{
+        Form, Layered, Memory, PhantomData, Projection, SliceForm, StackedMemory, fp8, linear,
+    };
     use crate::ops::linear::{output, query};
     use crate::ops::swiglu;
     use crate::tensor;
-    use crate::tensor::form::fp8::Block;
-    use crate::tensor::form::fp8::Cancelled;
-    use crate::tensor::form::fp8::Scales;
+    use crate::tensor::form::fp8::{Block, Cancelled, Rows, Scales};
     use crate::tensor::form::nvfp4::{self, Early, Late, Summed, W4A4, W4A16};
+    use crate::tensor::form::{BlockScaled as BlockWeight, Weight};
+    use crate::tensor::memory::Hbm;
     use crate::tensor::parallel::Chip;
     use furiosa_opt_std::prelude::*;
 
@@ -619,8 +445,6 @@ pub mod form {
                 >,
                 (),
             >;
-
-        const REQUIREMENT: Requirement = Requirement::Unquantized;
 
         type Caches = (bf16,);
     }
@@ -678,9 +502,69 @@ pub mod form {
             X::Tensor<bf16, Chip, m![Hidden, Intermediate]>,
         >;
 
-        const REQUIREMENT: Requirement = Requirement::Unquantized;
-
         type Caches = (bf16,);
+    }
+
+    impl SliceForm for Affine {
+        fn query<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+            linear::Affine::new(X::slice(&from.weight, index), ())
+        }
+
+        fn key<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
+            linear::Affine::new((X::slice(&from.weight.0, index), ()), ())
+        }
+
+        fn value<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
+            Self::key(from, index)
+        }
+
+        fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Output<Queries, Hidden, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Output<Queries, Hidden, Hbm> {
+            linear::Affine::new(X::slice(&from.weight, index), ())
+        }
+
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+            linear::Linear::new(Weight::new(X::slice(&from.affine.weight, index)))
+        }
+
+        fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+            linear::Linear::new(Weight::new(X::slice(&from.affine.weight, index)))
+        }
     }
 
     impl Form for ChannelScaled {
@@ -710,9 +594,85 @@ pub mod form {
             Projection<Self, Intermediate, Hidden, bf16, Chip, X>,
         >;
 
-        const REQUIREMENT: Requirement = Requirement::Undeclared;
-
         type Caches = (bf16,);
+    }
+
+    impl SliceForm for ChannelScaled {
+        fn query<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+            Weight::new(BlockWeight::new(
+                X::slice(&from.tensor.weight, index),
+                X::slice(&from.tensor.weight_scale, index),
+                (),
+            ))
+        }
+
+        fn key<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
+            (Self::query(&from.0, index), ())
+        }
+
+        fn value<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
+            Self::key(from, index)
+        }
+
+        fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Output<Queries, Hidden, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Output<Queries, Hidden, Hbm> {
+            Weight::new(BlockWeight::new(
+                X::slice(&from.tensor.weight, index),
+                X::slice(&from.tensor.weight_scale, index),
+                (),
+            ))
+        }
+
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+            linear::Linear::new(Weight::new(BlockWeight::new(
+                X::slice(&from.affine.weight.weight, index),
+                X::slice(&from.affine.weight.weight_scale, index),
+                (),
+            )))
+        }
+
+        fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+            linear::Linear::new(Weight::new(BlockWeight::new(
+                X::slice(&from.affine.weight.weight, index),
+                X::slice(&from.affine.weight.weight_scale, index),
+                (),
+            )))
+        }
     }
 
     impl Form for TokenScaled {
@@ -740,8 +700,84 @@ pub mod form {
             swiglu::spans::fp8::channel::GateUpWeights<Hidden, Intermediate, X>;
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::channel::DownWeights<Hidden, Intermediate, X>;
-        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::ChannelToken);
         type Caches = (bf16,);
+    }
+
+    impl SliceForm for TokenScaled {
+        fn query<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+            linear::Affine::new(
+                Rows::new(
+                    X::slice(&from.weight.0, index),
+                    X::slice(&from.weight.1, index),
+                ),
+                (),
+            )
+        }
+
+        fn key<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
+            Self::query(from, index)
+        }
+
+        fn value<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
+            Self::query(from, index)
+        }
+
+        fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Output<Queries, Hidden, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Output<Queries, Hidden, Hbm> {
+            linear::Affine::new(
+                Rows::new(
+                    X::slice(&from.weight.0, index),
+                    X::slice(&from.weight.1, index),
+                ),
+                (),
+            )
+        }
+
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+            Rows::new(X::slice(&from.0, index), X::slice(&from.1, index))
+        }
+
+        fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+            Rows::new(
+                (X::slice(&from.0.0, index), X::slice(&from.0.1, index)),
+                X::slice(&from.1, index),
+            )
+        }
     }
 
     impl Form for TensorScaled {
@@ -749,8 +785,6 @@ pub mod form {
 
         type Of<In: AxisName, Out: AxisName, D: Scalar, Chips: M + 'static, X: Memory, V> =
             fp8::TensorScaled<In, Out, D, Chips, V, X::Tensor<f32, Chips, m![1 # 8]>>;
-
-        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Tensor);
 
         type Caches = (bf16, f8e4m3);
     }
@@ -794,9 +828,84 @@ pub mod form {
         type Down<Hidden: AxisName, Intermediate: AxisName, X: Memory> =
             swiglu::spans::fp8::DownWeights<Hidden, Intermediate, X>;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Block);
-
         type Caches = (bf16,);
+    }
+
+    impl SliceForm for BlockScaled {
+        fn query<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Query<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Query<Hidden, Heads, Head, Hbm> {
+            linear::Affine::new(Rows::new(X::slice(&from.weight.0, index), Cancelled), ())
+        }
+
+        fn key<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Key<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Key<Hidden, Heads, Head, Hbm> {
+            linear::Affine::new(
+                (Rows::new(X::slice(&from.weight.0.0, index), Cancelled), ()),
+                (),
+            )
+        }
+
+        fn value<
+            Hidden: AxisName,
+            Heads: AxisName,
+            Head: AxisName,
+            X: StackedMemory,
+            const N: usize,
+        >(
+            from: &Self::Value<Hidden, Heads, Head, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Value<Hidden, Heads, Head, Hbm> {
+            linear::Affine::new(
+                Rows::new(
+                    X::slice(&from.weight.0, index),
+                    X::slice(&from.weight.1, index),
+                ),
+                (),
+            )
+        }
+
+        fn output<Queries: AxisName, Hidden: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Output<Queries, Hidden, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Output<Queries, Hidden, Hbm> {
+            linear::Affine::new(
+                Rows::new(
+                    X::slice(&from.weight.0, index),
+                    X::slice(&from.weight.1, index),
+                ),
+                (),
+            )
+        }
+
+        fn gate_up<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::GateUp<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::GateUp<Hidden, Intermediate, Hbm> {
+            swiglu::spans::fp8::GateUpWeights(X::slice(&from.0, index), X::slice(&from.1, index))
+        }
+
+        fn down<Hidden: AxisName, Intermediate: AxisName, X: StackedMemory, const N: usize>(
+            from: &Self::Down<Hidden, Intermediate, Layered<N, X>>,
+            index: usize,
+        ) -> Self::Down<Hidden, Intermediate, Hbm> {
+            swiglu::spans::fp8::DownWeights(X::slice(&from.0, index), X::slice(&from.1, index))
+        }
     }
 
     impl Form for Nvfp4 {
@@ -818,8 +927,6 @@ pub mod form {
                 (),
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Undeclared;
-
         type Caches = (bf16,);
     }
 
@@ -838,8 +945,6 @@ pub mod form {
                 V,
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
-
-        const REQUIREMENT: Requirement = Requirement::Undeclared;
 
         type Caches = (bf16,);
     }
@@ -860,8 +965,6 @@ pub mod form {
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
 
-        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4);
-
         type Caches = (bf16,);
     }
 
@@ -880,8 +983,6 @@ pub mod form {
                 V,
                 X::Tensor<f8e4m3, Chip, nvfp4::Scales<In, Out>>,
             >;
-
-        const REQUIREMENT: Requirement = Requirement::Declared(Scheme::Nvfp4Bf16);
 
         type Caches = (bf16,);
     }
@@ -908,16 +1009,6 @@ pub trait Forms: 'static {
     type Gate: Form;
     type Up: Form;
     type Down: Form;
-
-    /// What the checkpoint declares about every projection's weights; forms whose declarations
-    /// differ do not compile, since a checkpoint declares one quantization.
-    const REQUIREMENT: Requirement = Self::Query::REQUIREMENT
-        .and(Self::Key::REQUIREMENT)
-        .and(Self::Value::REQUIREMENT)
-        .and(Self::Output::REQUIREMENT)
-        .and(Self::Gate::REQUIREMENT)
-        .and(Self::Up::REQUIREMENT)
-        .and(Self::Down::REQUIREMENT);
 }
 
 impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Down: Form> Forms
@@ -933,12 +1024,10 @@ impl<Query: Form, Key: Form, Value: Form, Output: Form, Gate: Form, U: Form, Dow
 }
 
 /// Projects rows and views their contiguous features as `View`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Projection))]
+#[derive(DeviceSend)]
 pub struct ProjectedHeads<Projection, View> {
-    #[load(rename = "")]
     pub projection: Projection,
-    view: PhantomData<View>,
+    pub view: PhantomData<View>,
 }
 
 impl<I, O, Projection, View> Module<I> for ProjectedHeads<Projection, View>
@@ -965,12 +1054,9 @@ pub type Heads<F, Hidden, Width, View, D = bf16, P = Parallel<1>, X = Hbm> = Pro
 pub type HeadView<Count, Head> = m![Count, Head];
 
 /// Projected heads followed by per-head normalization.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Heads, Norm))]
+#[derive(DeviceSend)]
 pub struct HeadNorm<Heads, Norm> {
-    #[load(rename = "")]
     pub heads: Heads,
-    #[load(rename = "")]
     pub norm: Norm,
 }
 
@@ -1054,162 +1140,3 @@ pub type FeedForward<F, Hidden, Intermediate, Activation, P = Parallel<1>, X = H
         P,
     >,
 >;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A group binds the frequencies of the spectrum its rotation holds, and refuses a checkpoint
-    /// whose layers rotate otherwise.
-    #[test]
-    fn binds_its_own_rotation() {
-        axes![Rotated = 64];
-        let spectrum = || config::parse::<Spectrum>(&serde_json::json!({"rope_theta": 1e4})).ok();
-        let frequencies = Rotated::spectrum::<Rotated>(spectrum()).unwrap();
-        assert_eq!(
-            frequencies,
-            rotary::PairFrequencies::unscaled::<Rotated>(1e4).unwrap()
-        );
-        let refusal = Rotated::spectrum::<Rotated>(None).unwrap_err();
-        assert_eq!(
-            (refusal.kind(), refusal.to_string()),
-            (
-                io::ErrorKind::Unsupported,
-                "found layers that rotate nothing, compiled 64 rotated".into()
-            )
-        );
-    }
-
-    /// A layer requires the declaration its quantized projections read, which covers those that
-    /// read none, and no declaration where none reads one; NVFP4 inputs read each way have their own.
-    const _: () = {
-        use crate::tensor::form::nvfp4::W4A16;
-        use form::{Affine, BlockScaled, ChannelScaled, Nvfp4, Nvfp4BlockScaled, Nvfp4Summed};
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Affine> as Forms>::REQUIREMENT,
-            Requirement::Unquantized
-        ));
-        assert!(matches!(
-            <Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4> as Forms>::REQUIREMENT,
-            Requirement::Undeclared
-        ));
-        type Summed =
-            Projections<ChannelScaled, ChannelScaled, ChannelScaled, ChannelScaled, Nvfp4Summed>;
-        assert!(matches!(
-            <Summed as Forms>::REQUIREMENT,
-            Requirement::Undeclared
-        ));
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled> as Forms>::REQUIREMENT,
-            Requirement::Declared(Scheme::Nvfp4)
-        ));
-        assert!(matches!(
-            <Projections<Affine, Affine, Affine, Affine, Nvfp4BlockScaled<W4A16>> as Forms>::REQUIREMENT,
-            Requirement::Declared(Scheme::Nvfp4Bf16)
-        ));
-        assert!(matches!(
-            <Projections<ChannelScaled, BlockScaled, BlockScaled, Affine, Affine> as Forms>::REQUIREMENT,
-            Requirement::Declared(Scheme::Block)
-        ));
-    };
-
-    /// An absent or null `quantization_config` declares BF16 weights, which BF16 projections read as
-    /// stored and quantized ones only quantized at load; a declared one admits only its own forms.
-    #[test]
-    fn admits_absent_and_null_declarations_alike() {
-        use crate::tensor::form::fp8::Granularity;
-        use serde_json::json;
-        let directory = tempfile::tempdir().unwrap();
-        let source = |declared: Option<serde_json::Value>| {
-            let mut config = json!({});
-            if let Some(declared) = declared {
-                config["quantization_config"] = declared;
-            }
-            Checkpoint::new(directory.path(), Some(config)).unwrap()
-        };
-        let refused = |result: Result<(), LoadError>| match result {
-            Err(LoadError::Unsupported { name, .. }) => name,
-            other => panic!("{other:?} is not `Unsupported`"),
-        };
-        for stored in [source(None), source(Some(serde_json::Value::Null))] {
-            let quantized = stored.quantized(Granularity::Channel).unwrap();
-            assert!(Requirement::Unquantized.admits(&stored).is_ok());
-            assert!(Requirement::Undeclared.admits(&quantized).is_ok());
-            assert_eq!(
-                refused(Requirement::Unquantized.admits(&quantized)),
-                "quantization"
-            );
-            assert_eq!(
-                refused(Requirement::Undeclared.admits(&stored)),
-                "quantization"
-            );
-        }
-        let blocks = source(Some(json!({
-            "quant_method": "fp8", "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128], "ignored_layers": ["lm_head"],
-        })));
-        let declared = "config.json:quantization_config";
-        for requirement in [Requirement::Unquantized, Requirement::Undeclared] {
-            assert_eq!(refused(requirement.admits(&blocks)), declared);
-        }
-        let block = Requirement::Declared(Scheme::Block);
-        assert!(block.admits(&blocks).is_ok());
-        match blocks.quantized(Granularity::Channel).err() {
-            Some(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
-            other => panic!("{other:?} is not `InvalidData`"),
-        }
-        match Requirement::Unquantized.admits(&source(Some(json!(5)))) {
-            Err(LoadError::InvalidData { name, .. }) => assert_eq!(name, declared),
-            other => panic!("{other:?} is not `InvalidData`"),
-        }
-    }
-
-    /// NVFP4 projections admit only the inputs they read: W4A4 ones quantized, W4A16 ones in BF16.
-    #[test]
-    fn admits_nvfp4_inputs_only_as_declared() {
-        use crate::tensor::form::nvfp4::W4A16;
-        use serde_json::json;
-        let directory = tempfile::tempdir().unwrap();
-        let values = json!({"dynamic": false, "num_bits": 4, "type": "float", "group_size": 16});
-        let source = |algorithm: &str, inputs: serde_json::Value| {
-            let config = json!({"quantization_config": {
-                "quant_method": "modelopt", "quant_algo": algorithm, "ignore": ["lm_head"],
-                "config_groups": {"group_0": {
-                    "targets": ["Linear"], "weights": values, "input_activations": inputs,
-                }},
-            }});
-            Checkpoint::new(directory.path(), Some(config)).unwrap()
-        };
-        let w4a4 = source("NVFP4", values.clone());
-        let w4a16 = source("W4A16_NVFP4", serde_json::Value::Null);
-        let quantized = <form::Nvfp4BlockScaled as Form>::REQUIREMENT;
-        let bf16 = <form::Nvfp4BlockScaled<W4A16> as Form>::REQUIREMENT;
-        assert!(quantized.admits(&w4a4).is_ok());
-        assert!(bf16.admits(&w4a16).is_ok());
-        for (requirement, source) in [(quantized, &w4a16), (bf16, &w4a4)] {
-            match requirement.admits(source) {
-                Err(LoadError::Unsupported { name, .. }) => {
-                    assert_eq!(name, "config.json:quantization_config");
-                }
-                other => panic!("{other:?} is not `Unsupported`"),
-            }
-        }
-    }
-
-    /// An NVFP4 line refuses a checkpoint that declares no quantization, naming its scheme alone.
-    #[test]
-    fn refuses_undeclared_nvfp4() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = Checkpoint::new(directory.path(), Some(serde_json::json!({}))).unwrap();
-        match Requirement::Declared(Scheme::Nvfp4).admits(&source) {
-            Err(LoadError::Unsupported { name, reason }) => assert_eq!(
-                (name.as_str(), reason.as_str()),
-                (
-                    "config.json:quantization_config",
-                    "missing, the line holds Nvfp4 projections"
-                )
-            ),
-            other => panic!("{other:?} is not `Unsupported`"),
-        }
-    }
-}

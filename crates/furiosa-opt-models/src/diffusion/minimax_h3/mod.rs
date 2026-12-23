@@ -1,8 +1,8 @@
 //! H3 execution on the pipeline's original four-chip device context.
 
+use crate::checkpoint::{Checkpoint, LoadError};
+pub(crate) use crate::config::minimax_h3::Inputs;
 use crate::registry::{Class, Pipeline as RegistryPipeline};
-use furiosa_opt_kernels::load::{Checkpoint, LoadError};
-pub(crate) use furiosa_opt_kernels::models::diffusion::minimax_h3::Inputs;
 use furiosa_opt_std::Placement;
 
 mod audio;
@@ -19,7 +19,7 @@ mod request;
 pub(crate) mod runtime;
 pub(crate) mod text;
 mod video;
-mod weights;
+pub(crate) mod weights;
 
 pub(crate) use runtime::{Pipeline, Prepared};
 

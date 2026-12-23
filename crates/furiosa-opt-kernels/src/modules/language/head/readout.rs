@@ -222,7 +222,6 @@ impl<'a, Capacity: AxisName, R: AxisName>
 mod tests {
     use super::super::Greedy;
     use super::*;
-    use crate::load::{Checkpoint, Context, Load};
     use crate::ops::linear::Affine;
     use crate::ops::normalization::tests::blocked;
     use crate::ops::reduction::Argmax;
@@ -336,8 +335,14 @@ mod tests {
             .to_hbm::<Chip, m![Padded]>(&mut device.pdma)
             .await
             .unwrap();
-        let ranks = Argmax::<Padded>::load(&mut Context::new(&mut device), &Checkpoint::default());
-        let ranks = ranks.unwrap();
+        let ranks = Argmax::<Padded>::new(
+            HostTensor::<i32, m![Padded]>::from_vec(
+                (0..Padded::SIZE).map(|i| (Padded::SIZE - 1 - i) as i32),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        );
         // Out of order across both spans, the last span partial; none, and a tile of eight.
         let chosen: Vec<usize> = (0..140).map(|index| (index * 37 + 11) % rows).collect();
         for selection in [&chosen[..], &[], &[517, 2, 513, 1, 0]] {
@@ -355,7 +360,7 @@ mod tests {
                     .await
                     .unwrap(),
             };
-            let argmax = Load::load(&mut Context::new(None), &ranks).unwrap();
+            let argmax = Argmax::new(&ranks.indices);
             let head: Head<'_> = Greedy::new(Affine::new(&weight, &mask), argmax);
             let tokens = launch(read_out, (&mut device, &head, &selected, &input_rows))
                 .await
@@ -420,9 +425,15 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let ranks =
-            Argmax::<Padded>::load(&mut Context::new(&mut device), &Checkpoint::default()).unwrap();
-        let argmax = Load::load(&mut Context::new(None), &ranks).unwrap();
+        let ranks = Argmax::<Padded>::new(
+            HostTensor::<i32, m![Padded]>::from_vec(
+                (0..Padded::SIZE).map(|i| (Padded::SIZE - 1 - i) as i32),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        );
+        let argmax = Argmax::new(&ranks.indices);
         let head: Head<'_> = Greedy::new(Affine::new(&weights, &bias), argmax);
         let mut gain = vec![bf16::from_f32(1.0); Hidden::SIZE];
         gain[0] = bf16::from_f32(gains[0]);

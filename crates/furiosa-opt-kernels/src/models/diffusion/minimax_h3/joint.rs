@@ -9,7 +9,7 @@ use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix, Transfers};
 use super::transformer::{Heads, SCALE};
 use crate::Module;
-use crate::load::Named;
+use crate::Named;
 use crate::modules::attention::Full;
 use crate::modules::parallel::Exchanged;
 use crate::ops::attention::{Attention, flash, full::PackKeys};

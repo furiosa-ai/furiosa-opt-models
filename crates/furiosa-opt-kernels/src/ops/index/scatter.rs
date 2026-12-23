@@ -1,7 +1,6 @@
 //! Rows stored into HBM: whole from their projection feature slices, or by index into slots.
 
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::attention;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::index::table::{self, Access, Length, Offsets};
@@ -11,7 +10,6 @@ use crate::ops::reduction::Selected;
 use crate::specialize::index::store;
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{
     axis::{self, Lanes, Single, Tile},
     live::{BlockPrefix, Live},
@@ -26,7 +24,7 @@ type HiddenRows<Chips, Width, Rows> = HbmTensor<bf16, Chips, RowMajor<Width, Row
 
 /// Store rows in HBM: projection feature slices as contiguous BF16 rows, a selection's tokens, or
 /// a tensor or a tile of rows into storage its caller owns.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Store;
 
 /// The features of every row one stored slice holds: those of sixteen feature slices.
@@ -337,7 +335,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
 }
 
 /// Write key and value rows to distinct physical byte offsets, bounded by the supplied count.
-#[derive(Default, DeviceSend, Load, Residency)]
+#[derive(Default, DeviceSend)]
 pub struct Scatter;
 
 /// The offsets and count are owned or borrowed, so a count every layer shares stays one operand.
@@ -908,9 +906,7 @@ pub enum RegisterShape {
 
 /// `N` learned rows written over rows `AT..AT + N` of a stream, after its `AT` tokens: the rows of
 /// its checkpoint tensor, then zero rows, held as `T`, the HBM tensor or a borrow of it.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(T))]
+#[derive(DeviceSend)]
 pub struct Registers<
     W: AxisName,
     const AT: usize,
@@ -919,115 +915,8 @@ pub struct Registers<
     T = HbmTensor<f32, Chips, m![{ Symbol<Run<N>> }, W]>,
     const SHAPE: RegisterShape = { RegisterShape::Flattened },
 > {
-    rows: T,
-    shape: PhantomData<fn() -> (W, Chips)>,
-}
-
-impl<
-    W: AxisName,
-    const AT: usize,
-    const N: usize,
-    Chips: M + 'static,
-    T,
-    const SHAPE: RegisterShape,
-> Registers<W, AT, N, Chips, T, SHAPE>
-{
-    /// Validate the stored float rows, pad to `N` rows, then replicate them on every chip.
-    // TODO: read the rows only for a leaf that holds bytes, as a converted leaf's build does.
-    fn learned(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<HostTensor<f32, m![{ Chips }, { m![{ Symbol<Run<N>> }, W] }]>, LoadError> {
-        const {
-            if let RegisterShape::Batched(learned) = SHAPE {
-                assert!(learned <= N);
-            }
-        }
-        let (name, view) = context.tensor(source)?;
-        let invalid = |reason| LoadError::InvalidData {
-            name: name.clone(),
-            reason,
-        };
-        let shape = view.shape();
-        match SHAPE {
-            RegisterShape::Flattened => {
-                let rows: usize = shape
-                    .split_last()
-                    .map_or(0, |(_, rows)| rows.iter().product());
-                if shape.last() != Some(&W::SIZE) || rows > N {
-                    return Err(invalid(format!(
-                        "shape {shape:?}, the leaf holds at most {N} rows of {}",
-                        W::SIZE
-                    )));
-                }
-            }
-            RegisterShape::Batched(learned) => {
-                let expected = [1, learned, W::SIZE];
-                if shape != expected {
-                    return Err(invalid(format!("shape {shape:?}, expected {expected:?}")));
-                }
-            }
-        }
-        let mut values = Checkpoint::floats(&view).ok_or_else(|| {
-            invalid(format!(
-                "stored as {:?}, the leaf holds FP32 values",
-                view.dtype()
-            ))
-        })?;
-        values.resize(N * W::SIZE, 0.0);
-        Ok(HostTensor::from_vec(values.repeat(Chips::SIZE)))
-    }
-}
-
-/// The rows at the registers' own name.
-/// By hand, with the update below: a derived `with` update copies a new leaf through host.
-impl<'a, W: AxisName, const AT: usize, const N: usize, Chips, T, const SHAPE: RegisterShape>
-    Load<&'a Checkpoint> for Registers<W, AT, N, Chips, T, SHAPE>
-where
-    Chips: M + 'static,
-    T: Load<HostTensor<f32, m![{ Chips }, { m![{ Symbol<Run<N>> }, W] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("rows", "", |cx| {
-                let learned = Self::learned(from, cx)?;
-                let rows = T::load(cx, learned)?;
-                Ok(Self {
-                    rows,
-                    shape: PhantomData,
-                })
-            })
-        })
-    }
-}
-
-/// The rows written in place, one rule of an update.
-impl<'t, 's, W: AxisName, const AT: usize, const N: usize, Chips, T, const SHAPE: RegisterShape>
-    Load<(&'t mut Registers<W, AT, N, Chips, T, SHAPE>, &'s Checkpoint)>
-    for &'t mut Registers<W, AT, N, Chips, T, SHAPE>
-where
-    Chips: M + 'static,
-    for<'u> &'u mut T: Load<(
-        &'u mut T,
-        HostTensor<f32, m![{ Chips }, { m![{ Symbol<Run<N>> }, W] }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Registers<W, AT, N, Chips, T, SHAPE>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("rows", "", |cx| {
-                if let Some(rows) =
-                    cx.optional(|cx| Registers::<W, AT, N, Chips, T, SHAPE>::learned(from, cx))?
-                {
-                    <&mut T as Load<_>>::load(cx, (&mut into.rows, rows))?;
-                }
-                Ok(())
-            })
-        })?;
-        Ok(into)
-    }
+    pub rows: T,
+    pub shape: PhantomData<fn() -> (W, Chips)>,
 }
 
 /// `N` consecutive rows, as one copy moves them.
@@ -1096,76 +985,6 @@ mod tests {
     type Capacity = axis::Rows<1024>;
     type Reach = axis::Rows<2048>;
     type Projected = HbmTensor<bf16, Chip, m![Reach, KvHeads, Head]>;
-
-    #[test]
-    fn checks_batched_register_shape_on_load_and_update() {
-        use crate::load::Named;
-        use crate::tensor::parallel::Shard;
-        use safetensors::Dtype;
-
-        axes![Features = 2];
-        type Chips = m![{ Symbol<Shard<2>> }];
-        type Batched = Named<
-            "registers",
-            Registers<Features, 0, 3, Chips, Image, { RegisterShape::Batched(2) }>,
-        >;
-        type Flat = Named<"registers", Registers<Features, 0, 3, Chips, Image>>;
-
-        struct Image(Vec<f32>);
-
-        impl<E: M> Load<HostTensor<f32, E>> for Image {
-            fn load(_: &mut Context<'_>, tensor: HostTensor<f32, E>) -> Result<Self, LoadError> {
-                Ok(Self(tensor.into_vec()))
-            }
-        }
-
-        impl<'a, E: M> Load<(&'a mut Image, HostTensor<f32, E>)> for &'a mut Image {
-            fn load(
-                _: &mut Context<'_>,
-                (into, tensor): (&'a mut Image, HostTensor<f32, E>),
-            ) -> Result<Self, LoadError> {
-                into.0 = tensor.into_vec();
-                Ok(into)
-            }
-        }
-
-        let checkpoint = |shape: &[usize], values: &[f32]| {
-            let mut source = Checkpoint::default();
-            source
-                .insert("registers", Dtype::F32, shape, f32::to_buf(values))
-                .unwrap();
-            source
-        };
-        let stored = [1., 2., 3., 4.];
-        let expected = [1., 2., 3., 4., 0., 0.].repeat(2);
-        let flat = checkpoint(&[2, 2], &stored);
-        let exact = checkpoint(&[1, 2, 2], &stored);
-        let mut checked = Batched::load(&mut Context::new(None), &exact).unwrap();
-        assert_eq!(checked.0.rows.0, expected);
-        assert_eq!(
-            Flat::load(&mut Context::new(None), &flat).unwrap().0.rows.0,
-            expected
-        );
-        assert!(matches!(Batched::load(&mut Context::new(None), &flat),
-            Err(LoadError::InvalidData { name, reason })
-            if name == "registers" && reason.contains("expected [1, 2, 2]")));
-        assert!(
-            matches!(<&mut Batched>::load(&mut Context::new(None), (&mut checked, &flat)),
-            Err(LoadError::InvalidData { name, reason })
-            if name == "registers" && reason.contains("expected [1, 2, 2]"))
-        );
-        assert_eq!(checked.0.rows.0, expected);
-        <&mut Batched>::load(
-            &mut Context::new(None),
-            (&mut checked, &Checkpoint::default()),
-        )
-        .unwrap();
-        assert_eq!(checked.0.rows.0, expected);
-
-        let replacement = checkpoint(&[1, 2, 2], &[5., 6., 7., 8.]);
-        <&mut Batched>::load(&mut Context::new(None), (&mut checked, &replacement)).unwrap();
-        assert_eq!(checked.0.rows.0, [5., 6., 7., 8., 0., 0.].repeat(2));
-    }
 
     #[device(chip = 1)]
     fn store_live<R: AxisName>(

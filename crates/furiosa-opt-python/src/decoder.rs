@@ -12,8 +12,7 @@
 use super::model::Checkpoint;
 use super::tensor::{Device, HbmBuffer, Tensor};
 use super::{Context, Error, Shared};
-use furiosa_opt_kernels::tensor::memory::Dtype;
-use furiosa_opt_models::decoder;
+use furiosa_opt_models::{Dtype, decoder};
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -875,7 +874,7 @@ impl AdapterSpec {
 impl AdapterSpec {
     /// The rank an adapter's updates hold at most: a checkpoint of a lower rank is zero-padded.
     #[classattr]
-    const RANK: usize = furiosa_opt_kernels::modules::lora::RANK;
+    const RANK: usize = furiosa_opt_models::RANK;
 
     /// The distinct adapters one call runs with at most.
     #[classattr]

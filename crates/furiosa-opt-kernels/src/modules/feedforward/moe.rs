@@ -7,7 +7,6 @@
 //! - Every op is generic over the chips its tensors lie on, each chip routing its own rows.
 
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::collective::AllReduce;
 use crate::ops::linear::experts::{Indices, Rows};
 use crate::ops::normalization::{Chunk, FeatureSlices};
@@ -43,12 +42,11 @@ const NEGATIVE: TagGuard =
 ///
 /// A key packs a logit's order-preserving bits above the expert's rank `Experts - 1 - expert`,
 /// so one integer maximum finds the largest logit and the lower of equal ones.
-#[derive(DeviceSend, Load)]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct TopK<Experts, Selected, C = Chip, Ranks = HbmTensor<i32, C, m![Experts]>> {
     /// `Experts - 1 - expert` for every expert, on every chip.
     pub ranks: Ranks,
-    experts: PhantomData<fn() -> (Experts, Selected, C)>,
+    pub experts: PhantomData<fn() -> (Experts, Selected, C)>,
 }
 
 impl<Experts, Selected, C, Ranks> TopK<Experts, Selected, C, Ranks> {
@@ -57,36 +55,6 @@ impl<Experts, Selected, C, Ranks> TopK<Experts, Selected, C, Ranks> {
             ranks,
             experts: PhantomData,
         }
-    }
-}
-
-/// The ranks computed on host. By hand, with the update below: a derived `with` field would
-/// rebuild them in every update.
-impl<'a, Experts: AxisName, Selected, C: M, Ranks> Load<&'a Checkpoint>
-    for TopK<Experts, Selected, C, Ranks>
-where
-    Ranks: Load<HostTensor<i32, m![{ C }, { m![Experts] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("ranks", "ranks", |cx| {
-                reduction::ranks::<Experts, C, _>(from, cx)
-            })
-            .map(Self::new)
-        })
-    }
-}
-
-/// The ranks are no update target.
-impl<'t, 's, E, K, C, Ranks> Load<(&'t mut TopK<E, K, C, Ranks>, &'s Checkpoint)>
-    for &'t mut TopK<E, K, C, Ranks>
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut TopK<E, K, C, Ranks>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |_| Ok(()))?;
-        Ok(into)
     }
 }
 
@@ -295,7 +263,7 @@ impl<Experts: AxisName, Selected: AxisName, R: AxisName, C: M>
 }
 
 /// Divide each row's selected probabilities by their FP32 sum.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Normalize;
 
 impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normalize {
@@ -338,8 +306,8 @@ impl<R: AxisName, K: AxisName, C: M> Module<Probabilities<R, K, C>> for Normaliz
 /// Sum each row's selected expert rows weighted by their FP32 probabilities, in FP32 in choice
 /// order, rounded once to BF16. The selections spread over the chips of `P`, each chip's rows -0 for
 /// the others' experts: the chips' rows add first, exactly, so every chip folds one chip's rows.
-#[derive(DeviceSend, Load)]
-pub struct Reduce<P = Parallel<1>>(PhantomData<P>);
+#[derive(DeviceSend)]
+pub struct Reduce<P = Parallel<1>>(pub PhantomData<P>);
 
 impl<P> Default for Reduce<P> {
     fn default() -> Self {

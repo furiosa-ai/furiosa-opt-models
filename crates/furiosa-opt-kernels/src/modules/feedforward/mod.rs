@@ -1,22 +1,16 @@
 //! Dense, gated and routed feed-forward networks.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod glu;
 pub mod moe;
 
 /// Projects hidden values up, applies an activation and projects back down.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Up, Activation, Down))]
+#[derive(Clone, DeviceSend)]
 pub struct Mlp<Up, Activation, Down> {
-    #[load(rename = "")]
     pub up: Up,
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub down: Down,
 }
 
@@ -36,36 +30,28 @@ where
 }
 
 /// Selects experts from the input and combines their outputs with routing probabilities.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Routed<Router, Experts, Weighting> {
     /// Produces expert indices and their routing probabilities.
-    #[load(rename = "")]
     pub router: Router,
     /// Evaluates the experts selected by the router.
-    #[load(rename = "")]
     pub experts: Experts,
     /// Combines expert outputs using the routing probabilities.
-    #[load(rename = "")]
     pub weight: Weighting,
 }
 
 /// A gated MLP whose projections use caller-supplied expert indices.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ExpertMlp<Gate, Activation, Up, Multiply, Down> {
     /// Indexed projection supplying the gate values.
-    #[load(rename = "")]
     pub gate: Gate,
     /// Nonlinearity on the gate branch.
-    #[load(rename = "")]
     pub activation: Activation,
     /// Indexed projection of the same hidden input.
-    #[load(rename = "")]
     pub up: Up,
     /// Elementwise product of the gate and up branches.
-    #[load(rename = "")]
     pub multiply: Multiply,
     /// Indexed projection back into the output feature space.
-    #[load(rename = "")]
     pub down: Down,
 }
 
@@ -106,14 +92,10 @@ where
 
 /// Adds shared expert output to probability-weighted routed expert output; the shared experts read
 /// under the name their family gives them.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Routed, Shared, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct Moe<Routed, Shared, Add> {
-    #[load(rename = "")]
     pub routed: Routed,
-    #[load(rename = "")]
     pub shared: Shared,
-    #[load(rename = "")]
     pub add: Add,
 }
 
@@ -133,8 +115,7 @@ where
 }
 
 /// Computes `x + feedforward(norm(x))`.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Norm, FeedForward, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct Layer<Norm, FeedForward, Add>(pub Norm, pub FeedForward, pub Add);
 
 impl<X, Y, Z, O, Norm, FeedForward, Add> Module<&X> for Layer<Norm, FeedForward, Add>

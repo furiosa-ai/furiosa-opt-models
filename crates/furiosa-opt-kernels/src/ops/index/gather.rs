@@ -1,7 +1,6 @@
 //! Rows gathered by byte offset or by position.
 
 use crate::Module;
-use crate::load::Load;
 use crate::ops::index::table::{self, Access, Offsets};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
@@ -16,7 +15,7 @@ pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m!
 
 /// Rows selected by index: rows of a row list, a dense tensor or key and value storage at aligned
 /// byte offsets, one lane group of at most eight rows a transfer, and the rows of a paged history.
-#[derive(Default, DeviceSend, Load)]
+#[derive(Default, DeviceSend)]
 pub struct Gather;
 
 type Selected<Chips, W, R, D> =

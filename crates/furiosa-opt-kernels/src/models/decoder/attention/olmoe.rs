@@ -6,13 +6,11 @@
 //! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
 
 use crate::Module;
-use crate::load::Load;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::attention::{
     Chunks, Geometry,
     mixtral::{DbrxForCausalLM, RowHead, TopKRouter},
 };
-use crate::models::{Family, config};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
 use crate::modules::{attention, feedforward};
@@ -35,7 +33,6 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 pub type Model = DbrxForCausalLM<
@@ -63,13 +60,11 @@ type Qkv = attention::Projection<
     Projection<KvWidth, Heads>,
 >;
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct NormalizedHeads<Linear, Norm, View> {
-    #[load(rename = "")]
     pub linear: Linear,
-    #[load(rename = "")]
     pub norm: Norm,
-    view: PhantomData<View>,
+    pub view: PhantomData<View>,
 }
 
 impl<I, Projected, Normalized, O, Linear, Norm, View> Module<I>
@@ -179,144 +174,4 @@ impl Geometry for Size<"1B-7B"> {
     const LAYERS: usize = LAYERS;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
-}
-
-/// What an OLMoE checkpoint's config declares that its size fixes, and the features OLMoE does not
-/// serve.
-#[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    #[serde(default)]
-    head_dim: Option<usize>,
-    num_experts: usize,
-    num_experts_per_tok: usize,
-    vocab_size: usize,
-    /// Transformers reads an absent one as 1e-5.
-    #[serde(default)]
-    rms_norm_eps: Option<f64>,
-    max_position_embeddings: usize,
-    #[serde(default)]
-    tie_word_embeddings: bool,
-    #[serde(default)]
-    hidden_act: Option<String>,
-    #[serde(default)]
-    norm_topk_prob: bool,
-    #[serde(default)]
-    attention_bias: bool,
-    #[serde(default)]
-    clip_qkv: Option<f64>,
-    #[serde(flatten, deserialize_with = "config::flattened")]
-    _rotary: config::decoder::Rotary,
-}
-
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows
-/// and context, and none of the features OLMoE does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let head = <Self as Geometry>::Head::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                config.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", config.head_dim.unwrap_or(head), head),
-            ("num_experts", config.num_experts, ExpertCount::SIZE),
-            (
-                "num_experts_per_tok",
-                config.num_experts_per_tok,
-                Selected::SIZE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        let epsilon = config.rms_norm_eps.unwrap_or(1e-5);
-        if (epsilon as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {epsilon}, another than the size's"
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        let context = Chunks::SIZE * Cache::SIZE;
-        if config.max_position_embeddings > context {
-            return Err(unsupported(&format!(
-                "max_position_embeddings: past the compiled context of {context}"
-            )));
-        }
-        let features = [
-            (
-                config
-                    .hidden_act
-                    .as_deref()
-                    .is_some_and(|act| act != "silu"),
-                "hidden_act: OLMoE's experts gate with SiLU",
-            ),
-            (
-                config.norm_topk_prob,
-                "norm_topk_prob: OLMoE weighs the selected experts without renormalizing",
-            ),
-            (
-                config.attention_bias,
-                "attention_bias: OLMoE projects without biases",
-            ),
-            (
-                config.clip_qkv.is_some(),
-                "clip_qkv: OLMoE projects without clipping",
-            ),
-        ];
-        match features.into_iter().find(|(declared, _)| *declared) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
 }

@@ -9,7 +9,6 @@
 //!   and a 1e-6 norm epsilon.
 
 use crate::Module;
-use crate::models::Family;
 use crate::models::encoder::NormalizedEncoder;
 use crate::models::encoder::Unpositioned;
 pub use crate::models::{Ids, Scalar};
@@ -28,7 +27,6 @@ use crate::ops::{
     pointwise::{add::Add, multiply::Multiply},
 };
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 pub mod decoder;
@@ -195,183 +193,6 @@ impl Geometry for Size<"v1_1-xxl"> {
     const DECODER_LAYERS: usize = 24;
     const FEED_FORWARD: &'static str = FORMS[1];
     const TIED_EMBEDDINGS: bool = false;
-}
-
-/// A T5 or mT5 checkpoint's config; an absent key holds its config class's default.
-#[derive(Deserialize)]
-pub struct Hf {
-    model_type: String,
-    vocab_size: Option<usize>,
-    d_model: Option<usize>,
-    d_kv: Option<usize>,
-    d_ff: Option<usize>,
-    num_layers: Option<usize>,
-    num_decoder_layers: Option<usize>,
-    num_heads: Option<usize>,
-    relative_attention_num_buckets: Option<usize>,
-    relative_attention_max_distance: Option<usize>,
-    layer_norm_epsilon: Option<f64>,
-    feed_forward_proj: Option<String>,
-    tie_word_embeddings: Option<bool>,
-    scale_decoder_outputs: Option<bool>,
-}
-
-/// A config class's defaults for the keys a checkpoint's config may omit; `num_decoder_layers`
-/// defaults to `num_layers`.
-pub struct Defaults {
-    pub vocab_size: usize,
-    pub d_model: usize,
-    pub d_kv: usize,
-    pub d_ff: usize,
-    pub num_layers: usize,
-    pub num_heads: usize,
-    pub relative_attention_num_buckets: usize,
-    pub relative_attention_max_distance: usize,
-    pub layer_norm_epsilon: f64,
-    pub feed_forward_proj: &'static str,
-}
-
-/// `T5Config`'s defaults: T5-small's geometry, with a ReLU feed-forward.
-pub const DEFAULTS: Defaults = Defaults {
-    vocab_size: 32128,
-    d_model: 512,
-    d_kv: 64,
-    d_ff: 2048,
-    num_layers: 6,
-    num_heads: 8,
-    relative_attention_num_buckets: 32,
-    relative_attention_max_distance: 128,
-    layer_norm_epsilon: 1e-6,
-    feed_forward_proj: "relu",
-};
-
-impl Hf {
-    /// Refuses a config, absent keys read as `defaults`, whose values the size `G` does not hold
-    /// (invalid) or whose feed-forward form [`FORMS`] lacks (unsupported).
-    pub fn check<G: Geometry>(&self, defaults: &Defaults) -> io::Result<()> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        if self.model_type != G::MODEL_TYPE {
-            return Err(invalid(format!(
-                "model_type: {}, the size {} is {}",
-                self.model_type,
-                G::SIZE,
-                G::MODEL_TYPE
-            )));
-        }
-        let layers = self.num_layers.unwrap_or(defaults.num_layers);
-        let fixed = [
-            (
-                "vocab_size",
-                self.vocab_size.unwrap_or(defaults.vocab_size),
-                G::Vocabulary::SIZE,
-            ),
-            (
-                "d_model",
-                self.d_model.unwrap_or(defaults.d_model),
-                G::Hidden::SIZE,
-            ),
-            ("d_kv", self.d_kv.unwrap_or(defaults.d_kv), Head::SIZE),
-            (
-                "d_ff",
-                self.d_ff.unwrap_or(defaults.d_ff),
-                G::Intermediate::SIZE,
-            ),
-            (
-                "num_heads",
-                self.num_heads.unwrap_or(defaults.num_heads),
-                G::Heads::SIZE,
-            ),
-            ("num_layers", layers, G::LAYERS),
-            (
-                "num_decoder_layers",
-                self.num_decoder_layers.unwrap_or(layers),
-                G::DECODER_LAYERS,
-            ),
-            (
-                "relative_attention_num_buckets",
-                self.relative_attention_num_buckets
-                    .unwrap_or(defaults.relative_attention_num_buckets),
-                Buckets::SIZE,
-            ),
-            (
-                "relative_attention_max_distance",
-                self.relative_attention_max_distance
-                    .unwrap_or(defaults.relative_attention_max_distance),
-                DISTANCE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {} holds {held}",
-                G::SIZE
-            )));
-        }
-        let epsilon = self
-            .layer_norm_epsilon
-            .unwrap_or(defaults.layer_norm_epsilon);
-        if (epsilon as f32).to_bits() as usize != EPSILON {
-            return Err(invalid(format!(
-                "layer_norm_epsilon: {epsilon}, the size {} holds 1e-6",
-                G::SIZE
-            )));
-        }
-        let form = self
-            .feed_forward_proj
-            .as_deref()
-            .unwrap_or(defaults.feed_forward_proj);
-        match (form == G::FEED_FORWARD, FORMS.contains(&form)) {
-            (true, _) => Ok(()),
-            (false, true) => Err(invalid(format!(
-                "feed_forward_proj: {form}, the size {} holds {}",
-                G::SIZE,
-                G::FEED_FORWARD
-            ))),
-            (false, false) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "feed_forward_proj: {form}, T5 serves {}",
-                    FORMS.join(" and ")
-                ),
-            )),
-        }
-    }
-}
-
-/// A config of the size's values and tying: a tied head scales the decoder's rows unless
-/// `scale_decoder_outputs`, or else `tie_word_embeddings`, is false.
-impl<const N: &'static str> TryFrom<Hf> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(hf: Hf) -> io::Result<Self> {
-        hf.check::<Self>(&DEFAULTS)?;
-        let (key, tied) = match (hf.scale_decoder_outputs, hf.tie_word_embeddings) {
-            (Some(scaled), _) => ("scale_decoder_outputs", scaled),
-            (None, tied) => ("tie_word_embeddings", tied.unwrap_or(true)),
-        };
-        match tied == Self::TIED_EMBEDDINGS {
-            true => Ok(Size),
-            false => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{key}: {tied}, the size {N} ties: {}",
-                    Self::TIED_EMBEDDINGS
-                ),
-            )),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Hf;
 }
 
 /// Encoder and decoder sharing projected source memory across decode calls; the env is the step's

@@ -10,12 +10,12 @@ use super::vision_language::{
     MammothModa2ARForConditionalGeneration, MiMoV2OmniForCausalLM,
     Qwen3OmniMoeThinkerForConditionalGeneration, StepAudio2ThinkerForConditionalGeneration,
 };
-use crate::load::{Load, Named};
+use crate::Module;
+use crate::Named;
+use crate::modules::generic::{Layers, Unrolled};
 use crate::modules::{
     attention, audio, convolution, diffusion, feedforward, language, residual, transformer,
 };
-use crate::tensor::memory::residency::Residency;
-use crate::{Layers, Module, Unrolled};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 pub mod autoencoder;
@@ -203,12 +203,9 @@ pub type InternVLAA1<Observation, WorldPrediction, ActionVelocity, ImageEncoder,
 );
 
 /// Activates a condition vector and projects it into the residual channel width.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Activation, Time))]
+#[derive(Clone, DeviceSend)]
 pub struct TimeProjection<Activation, Time> {
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub time: Time,
 }
 
@@ -237,14 +234,10 @@ pub(super) type SDXLResnet<Norm, Activation, First, Time, Merge, Second, Shortcu
     >;
 
 /// A conditioned residual block, then spatial attention, then another conditioned residual block.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Resnet, Attention))]
+#[derive(Clone, DeviceSend)]
 pub struct SDXLMiddle<Resnet, Attention> {
-    #[load(rename = "")]
     pub first: Resnet,
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub second: Resnet,
 }
 
@@ -276,9 +269,8 @@ where
 }
 
 /// Lends an owned embedded sample to a borrowed-input U-Net body.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(UNet))]
-pub struct UNetBody<UNet>(#[load(rename = "")] pub UNet);
+#[derive(Clone, DeviceSend)]
+pub struct UNetBody<UNet>(pub UNet);
 
 impl<'s, X, O, UNetState, UNet, Env: Copy> Module<(X, Env, &'s mut UNetState)> for UNetBody<UNet>
 where
@@ -505,12 +497,9 @@ pub(super) type Up<N, A, F, T, M, S, P, Add, Join> = convolution::Up<
 >;
 
 /// A conditioned residual block followed by spatial cross-attention.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Resnet, Attention))]
+#[derive(Clone, DeviceSend)]
 pub struct SDXLCrossBlock<Resnet, Attention> {
-    #[load(rename = "")]
     pub resnet: Resnet,
-    #[load(rename = "")]
     pub attention: Attention,
 }
 
@@ -719,12 +708,9 @@ pub type SanaTransformer2DModel<
 >;
 
 /// Applies a post-normalization to a sublayer's output before gating.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Branch, Norm))]
+#[derive(Clone, DeviceSend)]
 pub struct PostNormalized<Branch, Norm> {
-    #[load(rename = "")]
     pub branch: Branch,
-    #[load(rename = "")]
     pub norm: Norm,
 }
 
@@ -742,12 +728,9 @@ where
 }
 
 /// Projects the final denoiser head output and restores its spatial geometry.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Head, Restore))]
+#[derive(Clone, DeviceSend)]
 pub struct RestoredHead<Head, Restore> {
-    #[load(rename = "")]
     pub head: Head,
-    #[load(rename = "")]
     pub restore: Restore,
 }
 
@@ -875,16 +858,11 @@ pub type CausalWanTransformer3DModel<
 >;
 
 /// Input normalization and convolution, the `Stages` of upsampling, then the waveform head.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Normalization, Convolution, Stages, Waveform))]
+#[derive(Clone, DeviceSend)]
 pub struct BigVGAN<Normalization, Convolution, Stages, Waveform> {
-    #[load(rename = "")]
     pub normalization: Normalization,
-    #[load(rename = "")]
     pub convolution: Convolution,
-    #[load(rename = "")]
     pub stages: Stages,
-    #[load(rename = "")]
     pub waveform: Waveform,
 }
 
@@ -907,18 +885,12 @@ where
 }
 
 /// Upsampling feeds three residual stacks of different kernel widths, whose outputs are averaged.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Upsample, Narrow, Medium, Wide, Average))]
+#[derive(Clone, DeviceSend)]
 pub struct BigVganStage<Upsample, Narrow, Medium, Wide, Average> {
-    #[load(rename = "")]
     pub upsample: Upsample,
-    #[load(rename = "")]
     pub narrow: Narrow,
-    #[load(rename = "")]
     pub medium: Medium,
-    #[load(rename = "")]
     pub wide: Wide,
-    #[load(rename = "")]
     pub average: Average,
 }
 
@@ -944,10 +916,8 @@ where
 
 /// Three residual units of one kernel width at rising dilation, each closed by an undilated
 /// convolution: checkpoint `activations`, dilated `convs1` and undilated `convs2`, unit by unit.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Activation, First, Second, Third, Undilated, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
-    #[load(rename = "")]
     pub first: AmpUnit<
         Named<"activations.0", Activation>,
         Named<"convs1.0", First>,
@@ -955,7 +925,6 @@ pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
         Named<"convs2.0", Undilated>,
         Add,
     >,
-    #[load(rename = "")]
     pub second: AmpUnit<
         Named<"activations.2", Activation>,
         Named<"convs1.1", Second>,
@@ -963,7 +932,6 @@ pub struct AmpBlock<Activation, First, Second, Third, Undilated, Add> {
         Named<"convs2.1", Undilated>,
         Add,
     >,
-    #[load(rename = "")]
     pub third: AmpUnit<
         Named<"activations.4", Activation>,
         Named<"convs1.2", Third>,
@@ -1009,18 +977,12 @@ where
 
 /// An activation and dilated convolution, then the next activation and an undilated convolution,
 /// added to the input; the two activations differ in their checkpoint names only.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Activation, Dilated, Next, Undilated, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct AmpUnit<Activation, Dilated, Next, Undilated, Add> {
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub dilated: Dilated,
-    #[load(rename = "")]
     pub next: Next,
-    #[load(rename = "")]
     pub undilated: Undilated,
-    #[load(rename = "")]
     pub add: Add,
 }
 
@@ -1045,20 +1007,13 @@ where
 }
 
 /// Six BigVGAN upsampling stages chained in sequence.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(S0, S1, S2, S3, S4, S5))]
+#[derive(Clone, DeviceSend)]
 pub struct BigVganStages<S0, S1, S2, S3, S4, S5> {
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub stage3: S3,
-    #[load(rename = "")]
     pub stage4: S4,
-    #[load(rename = "")]
     pub stage5: S5,
 }
 
@@ -1124,12 +1079,9 @@ type UniformStage<Upsample, Activation, Narrow, Medium, Wide, Add, Average> = Bi
 >;
 
 /// Codebook lookups reduced into one hidden stream.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Codebook, Reduce))]
+#[derive(Clone, DeviceSend)]
 pub struct ReducedCodebook<Codebook, Reduce> {
-    #[load(rename = "")]
     pub codebook: Codebook,
-    #[load(rename = "")]
     pub reduce: Reduce,
 }
 
@@ -1138,25 +1090,18 @@ type CodecDecoder<Codebook, Reduce, Stages, Waveform> =
     language::Readout<language::Backbone<ReducedCodebook<Codebook, Reduce>, Stages>, Waveform>;
 
 /// An activation, convolution, activation and pointwise convolution added to the input.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Activation, Convolution, Pointwise, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct DacUnit<Activation, Convolution, Pointwise, Add> {
-    #[load(rename = "")]
     pub first_activation: Activation,
-    #[load(rename = "")]
     pub convolution: Convolution,
-    #[load(rename = "")]
     pub second_activation: Activation,
-    #[load(rename = "")]
     pub pointwise: Pointwise,
-    #[load(rename = "")]
     pub add: Add,
 }
 
 /// An activation and transposed convolution upsample before `UNITS` residual units of activation,
 /// convolution, activation and pointwise convolution; widths and strides vary by stage.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Activation, Resample, UnitActivation, Convolution, Pointwise, Add))]
+#[derive(DeviceSend)]
 pub struct DacStage<
     Activation,
     Resample,
@@ -1166,41 +1111,27 @@ pub struct DacStage<
     Add,
     const UNITS: usize,
 > {
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub resample: Resample,
-    #[load(rename = "")]
     pub units: Layers<[DacUnit<UnitActivation, Convolution, Pointwise, Add>; UNITS]>,
 }
 
 /// Input projection followed by a stack of transformer layers.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Projection, Layers))]
+#[derive(Clone, DeviceSend)]
 pub struct ProjectedStack<Projection, Layers> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub layers: Layers,
 }
 
 /// Transformer, ConvNeXt upsamplers, input convolution and four DAC stages.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Transformer, Upsamplers, Input, S0, S1, S2, S3))]
+#[derive(Clone, DeviceSend)]
 pub struct FishSpeechStages<Transformer, Upsamplers, Input, S0, S1, S2, S3> {
-    #[load(rename = "")]
     pub transformer: Transformer,
-    #[load(rename = "")]
     pub upsamplers: Upsamplers,
-    #[load(rename = "")]
     pub input: Input,
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub stage3: S3,
 }
 
@@ -1428,22 +1359,14 @@ pub type MossTTSCodecDecoder<
 >;
 
 /// Four Moss codec transformer stages interleaved with patch upsamplers.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(S0, P0, S1, P1, S2, P2, S3))]
+#[derive(Clone, DeviceSend)]
 pub struct MossCodecStages<S0, P0, S1, P1, S2, P2, S3> {
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub patch0: P0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub patch1: P1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub patch2: P2,
-    #[load(rename = "")]
     pub stage3: S3,
 }
 
@@ -1455,22 +1378,14 @@ type MossCodecStage<Embedding, Attention, Mlp, Norm, Add, Projection, const DEPT
     >;
 
 /// Upsampler, projected transformer, input convolution and four SEANet stages.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Upsample, Transformer, Input, S0, S1, S2, S3))]
+#[derive(Clone, DeviceSend)]
 pub struct PersonaPlexStages<Upsample, Transformer, Input, S0, S1, S2, S3> {
-    #[load(rename = "")]
     pub upsample: Upsample,
-    #[load(rename = "")]
     pub transformer: Transformer,
-    #[load(rename = "")]
     pub input: Input,
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub stage3: S3,
 }
 
@@ -1877,12 +1792,9 @@ pub type Qwen3OmniStages<
 >;
 
 /// Codebook reduction followed by a causal pre-convolution before the transformer.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Reduce, PreConvolution))]
+#[derive(Clone, DeviceSend)]
 pub struct PreConvolvedReduce<Reduce, PreConvolution> {
-    #[load(rename = "")]
     pub reduce: Reduce,
-    #[load(rename = "")]
     pub pre_convolution: PreConvolution,
 }
 
@@ -1968,9 +1880,8 @@ pub type Qwen3TTSCode2Wav<
 >;
 
 /// Runs dual-stream layers and returns only the updated image stream.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Layers))]
-pub struct ImageStreamBody<Layers>(#[load(rename = "")] pub Layers);
+#[derive(Clone, DeviceSend)]
+pub struct ImageStreamBody<Layers>(pub Layers);
 
 /// Source: SGLang `python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py`.
 /// The layers update both streams; the head reads the image stream.
@@ -2170,12 +2081,9 @@ pub type WanVACETransformer3DModel<
 >;
 
 /// Code embedding followed by an optional lookahead convolution.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Codes, Lookahead))]
+#[derive(Clone, DeviceSend)]
 pub struct LookaheadCodes<Codes, Lookahead> {
-    #[load(rename = "")]
     pub codes: Codes,
-    #[load(rename = "")]
     pub lookahead: Lookahead,
 }
 
@@ -2254,26 +2162,16 @@ pub type OmniVoiceGenerator<
 >;
 
 /// RVQ dequantization, projection, input convolution, five DAC blocks and waveform output.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Dequantize, Projection, Input, B0, B1, B2, B3, B4, Waveform))]
+#[derive(Clone, DeviceSend)]
 pub struct OmniVoiceStages<Dequantize, Projection, Input, B0, B1, B2, B3, B4, Waveform> {
-    #[load(rename = "")]
     pub dequantize: Dequantize,
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub input: Input,
-    #[load(rename = "")]
     pub block0: B0,
-    #[load(rename = "")]
     pub block1: B1,
-    #[load(rename = "")]
     pub block2: B2,
-    #[load(rename = "")]
     pub block3: B3,
-    #[load(rename = "")]
     pub block4: B4,
-    #[load(rename = "")]
     pub waveform: Waveform,
 }
 
@@ -2323,14 +2221,10 @@ pub type OmniVoiceDecoder<
 >;
 
 /// An activation and transposed convolution upsample before three residual units.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Activation, Resample, UnitActivation, Convolution, Pointwise, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct DacBlock<Activation, Resample, UnitActivation, Convolution, Pointwise, Add> {
-    #[load(rename = "")]
     pub activation: Activation,
-    #[load(rename = "")]
     pub resample: Resample,
-    #[load(rename = "")]
     pub units: [DacUnit<UnitActivation, Convolution, Pointwise, Add>; 3],
 }
 
@@ -2700,24 +2594,17 @@ pub type NemotronVoiceChatCode2Wav<
 >;
 
 /// Three ConvNeXt upsampling stages chained in sequence.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(S0, S1, S2))]
+#[derive(Clone, DeviceSend)]
 pub struct ConvNextStages<S0, S1, S2> {
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
 }
 
 /// Upsampling precedes the causal ConvNeXt stack at each resolution.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Upsample, Depthwise, Norm, Up, Activation, Down, Add))]
+#[derive(DeviceSend)]
 pub struct ConvNextStage<Upsample, Depthwise, Norm, Up, Activation, Down, Add, const DEPTH: usize> {
-    #[load(rename = "")]
     pub upsample: Upsample,
-    #[load(rename = "")]
     pub layers: Layers<
         [convolution::ConvNext<Depthwise, Norm, feedforward::Mlp<Up, Activation, Down>, Add>;
             DEPTH],
@@ -2725,22 +2612,16 @@ pub struct ConvNextStage<Upsample, Depthwise, Norm, Up, Activation, Down, Add, c
 }
 
 /// Upsampling followed by a transformer layer stack.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Upsample, Layers))]
+#[derive(Clone, DeviceSend)]
 pub struct UpsampledLayers<Upsample, Layers> {
-    #[load(rename = "")]
     pub upsample: Upsample,
-    #[load(rename = "")]
     pub layers: Layers,
 }
 
 /// Acoustic stage followed by the vocoder transformer stage.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Acoustic, Vocoder))]
+#[derive(Clone, DeviceSend)]
 pub struct AcousticVocoder<Acoustic, Vocoder> {
-    #[load(rename = "")]
     pub acoustic: Acoustic,
-    #[load(rename = "")]
     pub vocoder: Vocoder,
 }
 
@@ -2799,42 +2680,28 @@ pub type MiMoAudioToken2WavModel<
 >;
 
 /// Four Voxtral encoder stages chained in sequence.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(S0, S1, S2, S3))]
+#[derive(Clone, DeviceSend)]
 pub struct VoxtralEncoderStages<S0, S1, S2, S3> {
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub stage3: S3,
 }
 
 /// Decoder projection followed by three upsampling stages and a final transformer stack.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Projection, S0, S1, S2, Final))]
+#[derive(Clone, DeviceSend)]
 pub struct VoxtralDecoderStages<Projection, S0, S1, S2, Final> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub final_layers: Final,
 }
 
 /// Normalized audio encoder followed by its row aggregator.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Encoder, Aggregate))]
+#[derive(Clone, DeviceSend)]
 pub struct AggregatedEncoder<Encoder, Aggregate> {
-    #[load(rename = "")]
     pub encoder: Encoder,
-    #[load(rename = "")]
     pub aggregate: Aggregate,
 }
 
@@ -3623,9 +3490,8 @@ pub type StableDiffusion3Pipeline<
 >;
 
 /// Encodes every supplied reference image independently.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Reference))]
-pub struct ReferenceBatch<Reference>(#[load(rename = "")] pub Reference);
+#[derive(Clone, DeviceSend)]
+pub struct ReferenceBatch<Reference>(pub Reference);
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image_edit.py`.
 /// Reference encoding participates in both initial-latent construction and denoiser conditioning.
@@ -3737,9 +3603,8 @@ pub type HunyuanVideo15ImageToVideoPipeline<
 >;
 
 /// Projects each conditioning stream independently with the shared projection.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Projection))]
-pub struct BatchProjection<Projection>(#[load(rename = "")] pub Projection);
+#[derive(Clone, DeviceSend)]
+pub struct BatchProjection<Projection>(pub Projection);
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/stable_audio/pipeline_stable_audio.py`.
 /// Projected text and start/end duration embeddings condition the audio transformer.
@@ -3944,9 +3809,8 @@ pub type OmniVoicePipeline<Text, Reference, Fuse, Mask, Logits, Guidance, Unmask
     Guided<residual::Sum<(Text, Reference), Fuse>, Mask, Logits, Guidance, Unmask, Codec>;
 
 /// Decodes each generated image patch independently.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Decode))]
-pub struct PatchDecoder<Decode>(#[load(rename = "")] pub Decode);
+#[derive(Clone, DeviceSend)]
+pub struct PatchDecoder<Decode>(pub Decode);
 
 /// Source: vLLM-Omni `vllm_omni/diffusion/models/nextstep_1_1/pipeline_nextstep_1_1.py`.
 /// Each completed image patch updates the language prefix before the next flow trajectory.

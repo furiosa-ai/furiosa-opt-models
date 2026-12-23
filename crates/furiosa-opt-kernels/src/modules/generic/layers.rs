@@ -9,8 +9,6 @@
 //!   [`Unrolled`] places every layer's code before scheduling.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 
 /// Apply each layer in order with its own state slot, unrolled.
@@ -36,21 +34,18 @@ where
 
 /// The layers of a collection applied in order, each with its own state slot; the kind `K` rolls
 /// or unrolls the loop.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(C, K))]
+#[derive(DeviceSend)]
 pub struct Layers<C, K = Rolled> {
-    #[load(rename = "")]
     pub layers: C,
-    #[load(rename = "")]
     pub kind: K,
 }
 
 /// A device loop over the layers: one copy of a layer's code runs every trip.
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Rolled;
 
 /// Every layer's code in place: the loop unrolls before scheduling.
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Unrolled;
 
 impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>

@@ -15,7 +15,7 @@
 //! device, and nothing else waits for a launch.
 
 use super::{Context, Error, Shared};
-use furiosa_opt_kernels::tensor::memory::Dtype;
+use furiosa_opt_models::Dtype;
 use furiosa_opt_std::{ToPlacements, prelude};
 use half::bf16;
 use numpy::IntoPyArray;

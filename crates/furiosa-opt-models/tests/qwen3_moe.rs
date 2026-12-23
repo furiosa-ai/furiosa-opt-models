@@ -8,8 +8,8 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::Family;
 use furiosa_opt_kernels::models::decoder::attention::qwen3_moe::Size;
+use furiosa_opt_models::config::Family;
 use serde_json::json;
 
 use common::{Published, size};

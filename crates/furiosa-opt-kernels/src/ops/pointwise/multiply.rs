@@ -4,16 +4,14 @@ use super::{
     Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
 };
 use crate::Module;
-use crate::load::Load;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Zip;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
 
 /// Multiply a single-chip tensor by an FP32 scalar; the kernel requires eight padded cells.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Scale<Factor = HbmTensor<f32, m![1], m![1]>>(pub Factor);
 
 impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Scale {
@@ -25,7 +23,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// Elementwise product of tensors with identical chip and element mappings.
-#[derive(Default, DeviceSend, Load, Residency)]
+#[derive(Default, DeviceSend)]
 pub struct Multiply;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>

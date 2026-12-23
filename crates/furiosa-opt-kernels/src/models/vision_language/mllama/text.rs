@@ -6,6 +6,7 @@ use crate::models::vision_language::mllama::CrossLanguage;
 use crate::models::vision_language::mllama::GatedCross;
 pub use crate::models::{Ids, Scalar};
 use crate::modules::attention;
+use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{feedforward::glu::Glu, language, transformer};
 use crate::ops::attention::Attention;
 use crate::ops::index::gather::RowStorage;
@@ -27,7 +28,6 @@ use crate::ops::{
     },
     rotary,
 };
-use crate::{Branch, Interleave};
 use std::marker::PhantomData;
 
 /// Catalog composition specialized to the checkpoint's text and vision sizes.

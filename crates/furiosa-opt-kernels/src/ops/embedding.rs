@@ -1,7 +1,6 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
 use crate::Module;
-use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::{ByteOffset, Offset};
 use crate::ops::linear::Groups;
@@ -14,7 +13,6 @@ use crate::specialize::index::{
 };
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::{self, Clusters, Packets, Rows as Layout};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::{
     axis::{self, Lanes},
@@ -30,17 +28,15 @@ use std::marker::PhantomData;
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
 
 /// Look up token features by a row byte offset or by token IDs.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(Parameter))]
+#[derive(DeviceSend)]
 pub struct Embedding<
     Vocabulary: AxisName,
     Hidden: AxisName,
     Chips: M = m![1],
     Parameter = Weight<m![Vocabulary, Hidden], Chips>,
 > {
-    weight: Parameter,
-    features: PhantomData<(Vocabulary, Hidden, Chips)>,
+    pub weight: Parameter,
+    pub features: PhantomData<(Vocabulary, Hidden, Chips)>,
 }
 
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
@@ -51,145 +47,6 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
             weight,
             features: PhantomData,
         }
-    }
-}
-
-/// A token table checked without its values, which reads them when a leaf calls it.
-pub type Table<'a, Vocabulary, Hidden> =
-    dyn Fn() -> Result<HostTensor<bf16, m![Vocabulary, Hidden]>, LoadError> + 'a;
-
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M> Embedding<Vocabulary, Hidden, Chips> {
-    /// The config's `vocab_size`: the tokens a table holds, at most `Vocabulary`.
-    pub fn tokens(source: &Checkpoint, context: &mut Context<'_>) -> Result<usize, LoadError> {
-        let (name, tokens) = context.config_value(source, "vocab_size")?;
-        tokens
-            .as_u64()
-            .and_then(|count| usize::try_from(count).ok())
-            .filter(|count| (1..=Vocabulary::SIZE).contains(count))
-            .ok_or_else(|| LoadError::InvalidData {
-                name,
-                reason: format!(
-                    "{tokens} is not a token count of at most {}",
-                    Vocabulary::SIZE
-                ),
-            })
-    }
-
-    /// The token table at the context's name, checked without its values: `vocab_size` BF16 or FP32
-    /// rows of `Hidden`, at most `Vocabulary`; a call reads them as BF16, zero-filled past them.
-    pub fn table<'a>(
-        source: &'a Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<Box<Table<'a, Vocabulary, Hidden>>, LoadError> {
-        let rows = Self::tokens(source, context)?;
-        let (name, (dtype, shape)) = context.header(source)?;
-        Checkpoint::admit_bf16(dtype, &name)?;
-        if shape != [rows, Hidden::SIZE] {
-            return Err(LoadError::InvalidData {
-                name,
-                reason: format!(
-                    "shape {shape:?}, the leaf holds the config's {rows} rows of {}",
-                    Hidden::SIZE
-                ),
-            });
-        }
-        Ok(Box::new(move || {
-            let view = source.get(&name).expect("declared above");
-            let total = Vocabulary::SIZE * Hidden::SIZE * size_of::<bf16>();
-            let table = match Checkpoint::bf16(&view, &name)? {
-                Cow::Owned(mut table) => {
-                    table.resize(total, 0);
-                    table
-                }
-                Cow::Borrowed(src) if src.len() == total => src.to_vec(),
-                Cow::Borrowed(src) => {
-                    let mut table = vec![0_u8; total];
-                    table[..src.len()].copy_from_slice(src);
-                    table
-                }
-            };
-            let table = HostTensor::try_from(HostBuffer::from_vec(table));
-            table.map_err(|error| LoadError::InvalidData {
-                name: name.clone(),
-                reason: error.to_string(),
-            })
-        }))
-    }
-}
-
-/// The table under segment `weight`, checked as [`Embedding::table`] checks it; a leaf that holds
-/// values reads them.
-impl<'a, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load<&'a Checkpoint>
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
-where
-    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                cx.compare(from)?;
-                let table = Embedding::<Vocabulary, Hidden, Chips>::table(from, cx)?;
-                Ok(Self::new(Load::load(cx, &*table)?))
-            })
-        })
-    }
-}
-
-impl<'a, 's, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
-    Load<(
-        &'a Embedding<Vocabulary, Hidden, Chips, Parameter>,
-        &'s Checkpoint,
-    )> for Embedding<Vocabulary, Hidden, Chips, Parameter>
-where
-    Parameter: for<'t> Load<&'t Table<'t, Vocabulary, Hidden>> + Load<&'a Parameter>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (old, from): (
-            &'a Embedding<Vocabulary, Hidden, Chips, Parameter>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                cx.compare(from)?;
-                if from.header(&cx.name()).is_none() {
-                    return Parameter::load(cx, &old.weight).map(Self::new);
-                }
-                let table = Embedding::<Vocabulary, Hidden, Chips>::table(from, cx)?;
-                Ok(Self::new(Load::load(cx, &*table)?))
-            })
-        })
-    }
-}
-
-/// The table written in place: one rule of an update. By hand, with the build above: a derived
-/// `with` update copies a new leaf through host.
-impl<'t, 's, Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: 'static>
-    Load<(
-        &'t mut Embedding<Vocabulary, Hidden, Chips, Parameter>,
-        &'s Checkpoint,
-    )> for &'t mut Embedding<Vocabulary, Hidden, Chips, Parameter>
-where
-    for<'u> &'u mut Parameter: Load<(&'u mut Parameter, HostTensor<bf16, m![Vocabulary, Hidden]>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut Embedding<Vocabulary, Hidden, Chips, Parameter>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        let write = |cx: &mut Context<'_>| {
-            let table = Embedding::<Vocabulary, Hidden, Chips>::table(from, cx)?;
-            <&mut Parameter as Load<_>>::load(cx, (&mut into.weight, table()?)).map(drop)
-        };
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                cx.optional(|cx| cx.overwrite::<Parameter>(from, write))
-            })
-        })?;
-        Ok(into)
     }
 }
 
@@ -581,9 +438,8 @@ impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M 
 
 /// A factorized position embedding: a table row for each position along each of two coordinates,
 /// stored as one tensor under the embedding's own name.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Factorized<Table> {
-    #[load(rename = "")]
     pub table: Table,
 }
 

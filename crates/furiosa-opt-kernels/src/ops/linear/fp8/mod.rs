@@ -3,7 +3,6 @@
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-use crate::load::Load;
 use crate::ops::pointwise::cast::convert;
 use crate::tensor::form::BlockScaled;
 use crate::{
@@ -16,10 +15,10 @@ use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Partials, Reduced, Slices};
 
 /// FP32 tensor scale in the first lane of an eight-element padded vector.
-pub(crate) type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
+pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
 
 /// One contiguous feature vector on the selected chip mapping.
-pub(crate) type Vector<W, D = bf16, Chips = Chip> = HbmTensor<D, Chips, m![W]>;
+pub type Vector<W, D = bf16, Chips = Chip> = HbmTensor<D, Chips, m![W]>;
 
 type Elements<O, const ROWS: usize> = m![O % ({ Block<O> }) = { ROWS }];
 type Input<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![I % (I / 2)]>;
@@ -38,7 +37,7 @@ pub(crate) type ChannelScaled<
 
 /// Static per-tensor activation and weight scales: its checkpoint's `weight`, `weight_scale` and
 /// `input_scale`, the coefficients held as `W` and the scales as `S`, owned or borrowed.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct TensorScaled<
     In: AxisName,
     Out: AxisName,

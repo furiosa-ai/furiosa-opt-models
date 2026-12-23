@@ -1,17 +1,12 @@
 //! A projection stage that positions the queries and keys it projects.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Positions queries and keys after projection; values keep their original representation.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Projection, Position))]
+#[derive(DeviceSend)]
 pub struct Positioned<Projection, Position> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub positions: Position,
 }
 

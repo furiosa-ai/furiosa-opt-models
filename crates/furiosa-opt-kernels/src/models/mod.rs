@@ -19,13 +19,9 @@
 #![allow(non_camel_case_types)]
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-use serde::de::DeserializeOwned;
-
 use furiosa_opt_std::prelude::{Broadcast, HbmTensor, Symbol, m};
-use std::io;
 
-// Declarations and configuration parsing.
-pub mod config;
+// Declarations.
 pub mod decoder;
 
 // Sized model families.
@@ -39,14 +35,3 @@ pub type Scalar = HbmTensor<f32, m![1], m![1]>;
 
 /// One signed token, position or segment index per row of `Count`.
 pub type Ids<Count> = HbmTensor<i32, m![1], m![Count]>;
-
-/// Checkpoints that one composition serves, told apart only by their configuration.
-pub trait Family: Sized {
-    /// The checkpoint configuration's schema, which `try_into` narrows to this family.
-    type Hf: DeserializeOwned + TryInto<Self, Error = io::Error>;
-
-    /// Parse a checkpoint configuration, refusing values the compiled composition cannot hold.
-    fn parse(document: &serde_json::Value) -> io::Result<Self> {
-        config::parse::<Self::Hf>(document)?.try_into()
-    }
-}

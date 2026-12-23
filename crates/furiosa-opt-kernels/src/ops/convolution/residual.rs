@@ -5,8 +5,6 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocked, Edge, Frames, LEAD, Pads, Row, Window, Zero};
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 
 axes![Term = 2];
 
@@ -57,7 +55,7 @@ impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32
 
 /// `x + y`: a residual update; the result's padding rows repeat its edge samples, for the
 /// activation that follows.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Sum;
 
 impl<'x, 'y, C: AxisName, S: Window, X: M>
@@ -95,8 +93,8 @@ impl<'x, 'a, 'y, C: AxisName, S: Window, X: M>
 
 /// The average of three parallel blocks' outputs, its padding rows prepared for `P`'s kind of
 /// consumer.
-#[derive(Clone, Copy, Debug, Default, DeviceSend, Load, Residency)]
-pub struct Mean<P = Zero>(PhantomData<P>);
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct Mean<P = Zero>(pub PhantomData<P>);
 
 impl<'x, C: AxisName, S: Window, P: Pads, X: M>
     Module<&'x (

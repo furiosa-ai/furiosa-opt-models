@@ -1,26 +1,17 @@
 //! Qwen3 quantized to FP8 at load through the engine's Rust API: a BF16 checkpoint loaded with each
-//! quantization holds the codes and scales the frameworks' quantizers give it, and decodes; the
-//! quantizations it refuses are refused before any weight is read.
+//! quantization decodes; the quantizations it refuses are refused before any weight is read.
 
-#![feature(adt_const_params, unsized_const_params)]
-
-use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_kernels::load::Context;
-use furiosa_opt_kernels::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
-use furiosa_opt_kernels::models::decoder::form;
-use furiosa_opt_kernels::ops::linear::query::matrix::Width;
 use furiosa_opt_kernels::tensor::form::fp8::Granularity;
 use furiosa_opt_models::decoder::{
     self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
 use furiosa_opt_models::{
-    Checkpoint, Decoder, Hbm, Load, LoadError, Quantization, Storage, Tensor,
+    Checkpoint, Decoder, Dtype, Hbm, LoadError, Quantization, Storage, Tensor,
 };
 use furiosa_opt_std::prelude::*;
-use safetensors::Dtype;
 
 /// The hub revision of Qwen/Qwen3-0.6B these tests read.
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
@@ -37,39 +28,8 @@ const QWEN: [i32; 25] = [
 /// token is at most 0.69 times as likely as the first, so only the first is within 5% of it.
 const CONTINUATION: [i32; 8] = [576, 3482, 2711, 3239, 374, 330, 22282, 594];
 
-/// The FNV-1a 64 digests of layer 0's codes and of its row scales' FP32 bytes under each
-/// granularity, as torch's quantizer of each framework gives them: of the joined query, key and
-/// value projection (rows joined head by head), the output, gate, up and down projections.
-const LAYER: [[(u64, u64); 5]; 2] = [
-    [
-        (9294998295025189955, 11282888862993146661),
-        (8538269687551517631, 9586696893038224165),
-        (9750773197714196190, 16690636256519172901),
-        (6311568669608634275, 16690636256519172901),
-        (17378256406554666565, 9711946953892844325),
-    ],
-    [
-        (7689942180726729397, 312498989827055998),
-        (18129886945720467249, 10671502234385792847),
-        (15669421129021200064, 6572636871194389929),
-        (18030556371742531049, 6349145977851510309),
-        (12342923209435713515, 671045855503459192),
-    ],
-];
-
 /// The request's history blocks, out of the four the cache holds, in history order.
 const BLOCKS: [u32; 3] = [2, 0, 3];
-
-type Size = qwen3::Size<"0.6B">;
-type Hidden = <Size as Geometry>::Hidden;
-type Intermediate = <Size as Geometry>::Intermediate;
-type Queries = <Size as Geometry>::Queries;
-/// The features of the key or of the value heads.
-type Pairs = Width<KvHeads, Head>;
-
-/// A channel-scaled projection of `In`-wide rows to `Out` features, in HBM.
-type Projection<In, Out> =
-    furiosa_opt_kernels::models::decoder::Projection<form::ChannelScaled, In, Out>;
 
 /// The directory of Qwen3-0.6B's files that `include` matches, fetched into the hub cache once.
 fn snapshot(include: &[&str]) -> PathBuf {
@@ -100,71 +60,6 @@ fn runtime() -> tokio::runtime::Runtime {
 
 fn device() -> Device {
     furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 })
-}
-
-/// FNV-1a 64 of `bytes`.
-fn digest(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
-/// A channel-scaled weight's codes and the FP32 bytes of its row scales, read back from HBM.
-fn held<Out: AxisName, In: AxisName, W, T>(
-    device: &mut Device,
-    projection: &furiosa_opt_kernels::tensor::form::BlockScaled<
-        In,
-        Out,
-        f8e4m3,
-        f32,
-        m![Out, 1 # 8],
-        (),
-        m![1],
-        W,
-        T,
-    >,
-) -> (Vec<u8>, Vec<u8>)
-where
-    W: core::borrow::Borrow<HbmTensor<f8e4m3, m![1], m![Out, In]>>,
-    T: core::borrow::Borrow<HbmTensor<f32, m![1], m![Out, 1 # 8]>>,
-{
-    let runtime = runtime();
-    let codes = runtime
-        .block_on(
-            projection
-                .codes()
-                .to_host::<m![Out, In]>(&mut device.pdma)
-                .into_future(),
-        )
-        .unwrap();
-    let scales = runtime
-        .block_on(
-            projection
-                .scales()
-                .to_host::<m![Out, 1 # 8]>(&mut device.pdma)
-                .into_future(),
-        )
-        .unwrap();
-    let scales = (scales.into_vec().chunks_exact(8))
-        .flat_map(|lanes| lanes[0].to_le_bytes())
-        .collect();
-    (Vec::from(codes.into_buffer()), scales)
-}
-
-/// The digests of a weight's codes and of its row scales' bytes.
-fn digests((codes, scales): &(Vec<u8>, Vec<u8>)) -> (u64, u64) {
-    (digest(codes), digest(scales))
-}
-
-/// The rows of the query, key and value projections' `parts` joined head by head, as vLLM joins
-/// them: each key and value head's query rows, then its key rows and its value rows.
-fn joined(parts: [&[u8]; 3]) -> Vec<u8> {
-    let heads = KvHeads::SIZE;
-    (0..heads)
-        .flat_map(|at| parts.map(|part| &part[at * part.len() / heads..][..part.len() / heads]))
-        .flatten()
-        .copied()
-        .collect()
 }
 
 /// One sequence a call: the token at `position` appended after the `position` cached ones.
@@ -199,72 +94,6 @@ async fn token(device: &mut Device, tokens: Tensor<Hbm>) -> i32 {
         .await
         .unwrap();
     i32::from_le_bytes(host)
-}
-
-/// The projection `P` at `name` of layer 0, loaded alone from `quantized`; the names under it
-/// that `siblings` start are other leaves'.
-fn layer<P: for<'a> Load<&'a Checkpoint>>(
-    device: &mut Device,
-    quantized: &Checkpoint,
-    name: &str,
-    siblings: &[&str],
-) -> P {
-    let mut context = Context::new(device);
-    let position = format!("model.layers.0.{name}");
-    let loaded = context.field(name, &position, |cx| {
-        cx.checkpoint(quantized, |cx| {
-            siblings.iter().for_each(|sibling| cx.ignore(sibling));
-            P::load(cx, quantized)
-        })
-    });
-    loaded.unwrap()
-}
-
-/// Layer 0's projections, loaded alone from the checkpoint read quantized, hold torch's codes and
-/// scales: vLLM's tensor scale shared by the joined query, key and value rows and by gate and up,
-/// SGLang's channel scales.
-#[test]
-fn holds_the_codes_and_scales_of_each_quantizer() {
-    let checkpoint = checkpoint();
-    let mut device = device();
-    for (granularity, expected) in [Granularity::Tensor, Granularity::Channel]
-        .into_iter()
-        .zip(LAYER)
-    {
-        let quantized = checkpoint.quantized(granularity).unwrap();
-        let query: Projection<Hidden, Queries> =
-            layer(&mut device, &quantized, "self_attn.q_proj", &[]);
-        let key: Projection<Hidden, Pairs> =
-            layer(&mut device, &quantized, "self_attn.k_proj", &[]);
-        let value: Projection<Hidden, Pairs> =
-            layer(&mut device, &quantized, "self_attn.v_proj", &[]);
-        let output: Projection<Queries, Hidden> =
-            layer(&mut device, &quantized, "self_attn.o_proj", &[]);
-        let gate: Projection<Hidden, Intermediate> =
-            layer(&mut device, &quantized, "mlp.gate_proj", &[]);
-        let up: Projection<Hidden, Intermediate> =
-            layer(&mut device, &quantized, "mlp.up_proj", &[]);
-        let down: Projection<Intermediate, Hidden> =
-            layer(&mut device, &quantized, "mlp.down_proj", &[]);
-        let parts = [
-            held(&mut device, &query),
-            held(&mut device, &key),
-            held(&mut device, &value),
-        ];
-        let [query, key, value] = &parts;
-        let joint = (
-            joined([&query.0, &key.0, &value.0]),
-            joined([&query.1, &key.1, &value.1]),
-        );
-        let held = [
-            digests(&joint),
-            digests(&held(&mut device, &output)),
-            digests(&held(&mut device, &gate)),
-            digests(&held(&mut device, &up)),
-            digests(&held(&mut device, &down)),
-        ];
-        assert_eq!(held, expected, "{granularity:?}");
-    }
 }
 
 /// Qwen3-0.6B, loaded from its BF16 checkpoint with each quantization and decoded one position a

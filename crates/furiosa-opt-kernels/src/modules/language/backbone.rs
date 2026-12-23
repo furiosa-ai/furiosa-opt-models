@@ -1,18 +1,13 @@
 //! The language backbone: embed the input, then run the body over the embedded rows.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// Embeds the input, then passes the hidden values to the body; the body is its checkpoint's
 /// `layers`, and the embedding names itself.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Embedding, Body))]
+#[derive(Clone, DeviceSend)]
 pub struct Backbone<Embedding, Body> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "layers")]
     pub body: Body,
 }
 
@@ -112,8 +107,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::generic::{Layers, Rolled};
+    use crate::modules::language::Normalized;
     use crate::tests::DEVICE;
-    use crate::{Layers, Rolled, modules::language::Normalized};
 
     struct Id(usize);
     struct Hidden(i32);

@@ -6,10 +6,8 @@
 //! - [`Model`] is the catalog's composition, over the [`DbrxForCausalLM`] template.
 
 use crate::Module;
-use crate::load::Load;
 use crate::models::decoder::ProjectedHeads;
 use crate::models::decoder::attention::{Chunks, Geometry, Qwen2ForCausalLM};
-use crate::models::{Family, config};
 use crate::modules::feedforward::moe::Normalize;
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
@@ -33,7 +31,6 @@ use crate::tensor::mapping::Reshape;
 use crate::tensor::memory::Memory;
 use crate::tensor::{axis::Single, scalar::F32};
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
 pub type Model = DbrxForCausalLM<
@@ -61,13 +58,11 @@ type Qkv = attention::Projection<
     Projection<KvWidth, Heads>,
 >;
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct TopKRouter<Hidden, Gate, Select> {
-    #[load(rename = "")]
     pub gate: Gate,
-    #[load(rename = "")]
     pub select: Select,
-    hidden: PhantomData<Hidden>,
+    pub hidden: PhantomData<Hidden>,
 }
 
 impl<I, Row, Logits, O, Hidden, Gate, Select> Module<I> for TopKRouter<Hidden, Gate, Select>
@@ -86,13 +81,11 @@ where
     }
 }
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct NormalizedRouter<Hidden, Gate, Select> {
-    #[load(rename = "")]
     pub gate: Gate,
-    #[load(rename = "")]
     pub select: Select,
-    hidden: PhantomData<Hidden>,
+    pub hidden: PhantomData<Hidden>,
 }
 
 impl<I, Row, Logits, Indices, Weights, Normalized, Hidden, Gate, Select> Module<I>
@@ -115,11 +108,10 @@ where
     }
 }
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct RowHead<Hidden, Vocabulary, Matrix> {
-    #[load(rename = "")]
     pub matrix: Matrix,
-    axes: PhantomData<(Hidden, Vocabulary)>,
+    pub axes: PhantomData<(Hidden, Vocabulary)>,
 }
 
 impl<I, Row, Logits, O, Hidden, Vocabulary, Matrix> Module<I>
@@ -212,129 +204,6 @@ impl Geometry for Size<"8x7B"> {
     const LAYERS: usize = LAYERS;
     const EPSILON: usize = EPSILON;
     const TIED_EMBEDDINGS: bool = false;
-}
-
-/// What a Mixtral checkpoint's config declares that its size fixes, and the features Mixtral does
-/// not serve.
-#[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    #[serde(default)]
-    head_dim: Option<usize>,
-    num_local_experts: usize,
-    num_experts_per_tok: usize,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    max_position_embeddings: usize,
-    #[serde(default)]
-    tie_word_embeddings: bool,
-    #[serde(default)]
-    hidden_act: Option<String>,
-    #[serde(default)]
-    sliding_window: Option<usize>,
-    #[serde(flatten, deserialize_with = "config::flattened")]
-    _rotary: config::decoder::Rotary,
-}
-
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows
-/// and context, and none of the features Mixtral does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let head = <Self as Geometry>::Head::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                config.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", config.head_dim.unwrap_or(head), head),
-            (
-                "num_local_experts",
-                config.num_local_experts,
-                ExpertCount::SIZE,
-            ),
-            (
-                "num_experts_per_tok",
-                config.num_experts_per_tok,
-                Selected::SIZE,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, another than the size's",
-                config.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        let context = Chunks::SIZE * Cache::SIZE;
-        if config.max_position_embeddings > context {
-            return Err(unsupported(&format!(
-                "max_position_embeddings: past the compiled context of {context}"
-            )));
-        }
-        match (
-            config.hidden_act.as_deref().unwrap_or("silu"),
-            config.sliding_window,
-        ) {
-            ("silu", None) => Ok(Size),
-            ("silu", Some(_)) => Err(unsupported(
-                "sliding_window: Mixtral attends the whole history",
-            )),
-            (_, _) => Err(unsupported("hidden_act: Mixtral's experts gate with SiLU")),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
 }
 
 /// Source: vLLM `vllm/model_executor/models/dbrx.py`.

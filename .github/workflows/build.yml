@@ -160,10 +160,6 @@ jobs:
         uses: ./.github/actions/cache/sccache
         with: {compilers: aarch64-linux-gnu-gcc, write: '${{ inputs.write }}'}
 
-      - name: Run proc-macro unit tests
-        if: inputs.suites
-        run: cargo test -p furiosa-opt-kernels-macros --locked
-
       # Self-hosted container-runner websocket keepalive workaround for long silent links.
       - name: Archive Rust device tests
         if: inputs.suites

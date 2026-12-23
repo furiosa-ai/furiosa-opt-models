@@ -1,12 +1,14 @@
 //! Resident denoising stages for uncached and TeaCache steps, with bounded accepted work.
 
 use super::{cache, condition, flight::Flight, kernel, request, weights::Component};
+use crate::Hbm;
 use crate::residency::{Launches, Resident, SharedDevice};
+use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH},
     embeddings::{Chips, Latent, Patch, Width},
 };
-use furiosa_opt_kernels::tensor::{axis::Rows, memory::Hbm, memory::alias};
+use furiosa_opt_kernels::tensor::axis::Rows;
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 

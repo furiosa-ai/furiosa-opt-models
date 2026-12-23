@@ -2,8 +2,6 @@
 
 use super::{Lines, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
 
@@ -12,9 +10,7 @@ pub(crate) const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
 /// Per-row mean/variance normalization, then the checkpoint's `weight` scale and `bias`; `EPSILON`
 /// holds epsilon's FP32 bits, which a load places in the `Epsilon` leaf.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(Weight, Epsilon))]
+#[derive(DeviceSend)]
 pub struct LayerNorm<Weight, Epsilon, const EPSILON: usize = { self::EPSILON }> {
     /// Learned scale per feature.
     pub weight: Weight,
@@ -31,81 +27,6 @@ impl<Weight, Epsilon, const EPSILON: usize> LayerNorm<Weight, Epsilon, EPSILON> 
             bias,
             epsilon,
         }
-    }
-}
-
-/// The scale and offset under `weight` and `bias`, the epsilon placed from `EPSILON`. By hand, with
-/// the update below: a derived `with` field would rebuild the epsilon in every update.
-impl<'a, Weight, Epsilon, const EPSILON: usize> Load<&'a Checkpoint>
-    for LayerNorm<Weight, Epsilon, EPSILON>
-where
-    Weight: Load<&'a Checkpoint>,
-    // TODO: place the epsilon on several chips from one host copy.
-    Epsilon: Load<HostTensor<f32, m![{ m![1] }, { m![1] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let weight = children.ask(cx.field("weight", "weight", |cx| Weight::load(cx, from)))?;
-            let bias = children.ask(cx.field("bias", "bias", |cx| Weight::load(cx, from)))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            let epsilon = cx.field("epsilon", "epsilon", |cx| {
-                Epsilon::load(cx, F32::<EPSILON>::host::<m![1], m![1]>())
-            })?;
-            Ok(Self::new(weight, bias, epsilon))
-        })
-    }
-}
-
-/// The scale and offset written in place, two rules of an update; the epsilon is no update
-/// target.
-impl<'t, 's, Weight, Epsilon, const EPSILON: usize>
-    Load<(&'t mut LayerNorm<Weight, Epsilon, EPSILON>, &'s Checkpoint)>
-    for &'t mut LayerNorm<Weight, Epsilon, EPSILON>
-where
-    for<'u> &'u mut Weight: Load<(&'u mut Weight, &'s Checkpoint)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut LayerNorm<Weight, Epsilon, EPSILON>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                <&mut Weight as Load<_>>::load(cx, (&mut into.weight, from))
-            })?;
-            cx.field("bias", "bias", |cx| {
-                <&mut Weight as Load<_>>::load(cx, (&mut into.bias, from))
-            })
-            .map(drop)
-        })?;
-        Ok(into)
-    }
-}
-
-/// The scale and offset replaced from a checkpoint or aliased zero-copy if absent; the epsilon
-/// aliases the old leaf unchanged.
-impl<'a, 's, Weight, Epsilon, const EPSILON: usize>
-    Load<(&'a LayerNorm<Weight, Epsilon, EPSILON>, &'s Checkpoint)>
-    for LayerNorm<Weight, Epsilon, EPSILON>
-where
-    Weight: Load<(&'a Weight, &'s Checkpoint)>,
-    Epsilon: Load<&'a Epsilon>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (old, from): (&'a LayerNorm<Weight, Epsilon, EPSILON>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let weight = children.ask(cx.field("weight", "weight", |cx| {
-                Weight::load(cx, (&old.weight, from))
-            }))?;
-            let bias =
-                children.ask(cx.field("bias", "bias", |cx| Weight::load(cx, (&old.bias, from))))?;
-            let (weight, bias) = children.node(weight.zip(bias))?;
-            let epsilon = cx.field("epsilon", "epsilon", |cx| Epsilon::load(cx, &old.epsilon))?;
-            Ok(Self::new(weight, bias, epsilon))
-        })
     }
 }
 

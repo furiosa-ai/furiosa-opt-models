@@ -15,10 +15,8 @@ use furiosa_opt_std::prelude::*;
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Window};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::specialize::convolution::{Narrow, Strategy};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 
 axes![Three = 3, Quad = 4, Half = 2];
@@ -100,9 +98,7 @@ pub trait Upsampled<const STRIDE: usize>: Window {
 
 /// torch's transposed convolution `y[o, t] = b[o] + sum_c sum_k w[c, o, k] x[c, (t + pad - k) /
 /// STRIDE]` over `STRIDE`-divisible `t + pad - k`; padding rows hold what `P` reads.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(W, B))]
+#[derive(DeviceSend)]
 pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
     pub weight: W,
     pub bias: B,
@@ -110,134 +106,6 @@ pub struct ConvolutionTranspose<W, B, const STRIDE: usize, P = ()> {
 }
 
 /// The phased coefficients and the bias of every phase on every chip of `X`.
-type Phases<In, Out, const STRIDE: usize, X> = (
-    HostTensor<bf16, m![{ X }, { m![{ Symbol<Phased<Out, STRIDE>> }, Three, In] }]>,
-    HostTensor<f32, m![{ X }, { m![{ Symbol<Phased<Out, STRIDE>> }] }]>,
-);
-
-/// The coefficients and bias of the stored weight-normalized kernel: `weight_g`, `weight_v`
-/// `[input, output, at]` (`at` the stride plus twice the padding) and `bias`, every phase's.
-impl<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static, T, B, P>
-    ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
-{
-    fn phases(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<Phases<In, Out, STRIDE, X>, LoadError> {
-        let (inputs, outputs) = (In::SIZE, Out::SIZE);
-        let direction = context.field("weight_v", "weight_v", |cx| cx.name());
-        let stored = source.get(&direction).map(|view| view.shape().to_vec());
-        let kernel = match stored.as_deref() {
-            Some(&[i, o, kernel]) if i == inputs && o == outputs && kernel >= STRIDE => kernel,
-            Some(shape) => {
-                context.read(&direction);
-                return Err(LoadError::InvalidData {
-                    name: direction,
-                    reason: format!(
-                        "shape {shape:?}, the leaf holds [{inputs}, {outputs}, at least {STRIDE}]"
-                    ),
-                });
-            }
-            None => 0,
-        };
-        let mut children = Children::default();
-        let weight = children.ask(super::normed(source, context, &[inputs, outputs, kernel]))?;
-        let bias =
-            children.ask(context.field("bias", "bias", |cx| cx.floats(source, &[outputs])))?;
-        let (weight, bias) = children.node(weight.zip(bias))?;
-        let padding = (kernel - STRIDE) / 2;
-        let mut phased = vec![0.0_f64; STRIDE * outputs * Three::SIZE * inputs];
-        for phase in 0..STRIDE {
-            for tap in 0..Three::SIZE {
-                let at = (STRIDE * (2 - tap) + phase + padding).checked_sub(STRIDE);
-                let Some(at) = at.filter(|&at| at < kernel) else {
-                    continue;
-                };
-                for out in 0..outputs {
-                    for input in 0..inputs {
-                        phased[((phase * outputs + out) * Three::SIZE + tap) * inputs + input] =
-                            weight[(input * outputs + out) * kernel + at];
-                    }
-                }
-            }
-        }
-        let phased: Vec<bf16> = phased.iter().map(|&v| bf16::from_f32(v as f32)).collect();
-        let bias = bias.repeat(STRIDE);
-        Ok((
-            HostTensor::from_vec(phased.repeat(X::SIZE)),
-            HostTensor::from_vec(bias.repeat(X::SIZE)),
-        ))
-    }
-}
-
-/// The phases of the weight-normalized kernel and the bias repeated for every phase.
-/// By hand, with the update below: one read fills both leaves, which no field attribute does.
-impl<'a, In: AxisName, Out: AxisName, const STRIDE: usize, X, T, B, P> Load<&'a Checkpoint>
-    for ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
-where
-    X: M + 'static,
-    Coefficients<In, Out, STRIDE, X, T>:
-        Load<HostTensor<bf16, m![{ X }, { m![{ Symbol<Phased<Out, STRIDE>> }, Three, In] }]>>,
-    B: Load<HostTensor<f32, m![{ X }, { m![{ Symbol<Phased<Out, STRIDE>> }] }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let (weight, bias) = Self::phases(from, cx)?;
-            Ok(Self {
-                weight: cx.field("weight", "", |cx| Load::load(cx, weight))?,
-                bias: cx.field("bias", "bias", |cx| B::load(cx, bias))?,
-                pads: PhantomData,
-            })
-        })
-    }
-}
-
-/// The phases and the bias written in place, one rule of an update.
-impl<'t, 's, In: AxisName, Out: AxisName, const STRIDE: usize, X, T, B, P>
-    Load<(
-        &'t mut ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>,
-        &'s Checkpoint,
-    )> for &'t mut ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
-where
-    X: M + 'static,
-    for<'u> &'u mut Coefficients<In, Out, STRIDE, X, T>: Load<(
-        &'u mut Coefficients<In, Out, STRIDE, X, T>,
-        HostTensor<bf16, m![{ X }, { m![{ Symbol<Phased<Out, STRIDE>> }, Three, In] }]>,
-    )>,
-    for<'u> &'u mut B: Load<(
-        &'u mut B,
-        HostTensor<f32, m![{ X }, { m![{ Symbol<Phased<Out, STRIDE>> }] }]>,
-    )>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        type Transposed<In, Out, const STRIDE: usize, X, T, B, P> =
-            ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>;
-        context.checkpoint(from, |cx| {
-            if let Some((weight, bias)) =
-                cx.optional(|cx| Transposed::<In, Out, STRIDE, X, T, B, P>::phases(from, cx))?
-            {
-                cx.field("weight", "", |cx| {
-                    <&mut Coefficients<In, Out, STRIDE, X, T> as Load<_>>::load(
-                        cx,
-                        (&mut into.weight, weight),
-                    )
-                })?;
-                cx.field("bias", "bias", |cx| {
-                    <&mut B as Load<_>>::load(cx, (&mut into.bias, bias))
-                })?;
-            }
-            Ok(())
-        })?;
-        Ok(into)
-    }
-}
-
 /// Three taps into every phase of every output channel in FP32, the phases then unfolded into
 /// consecutive rows.
 impl<'x, In, Out, const STRIDE: usize, S, P, X, T, B> Module<&'x Frames<f32, In, S, X>>

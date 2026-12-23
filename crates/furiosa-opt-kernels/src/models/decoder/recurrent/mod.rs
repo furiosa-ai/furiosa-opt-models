@@ -7,7 +7,6 @@
 
 use std::marker::PhantomData;
 
-use crate::load::Load;
 use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
@@ -38,10 +37,9 @@ pub trait Geometry {
 }
 
 /// A causal language model of size `G`: the backbone, then the head that reads its rows.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ForCausalLM<G: Geometry, Backbone, Head> {
     pub size: PhantomData<G>,
     pub backbone: Backbone,
-    #[load(tied = "backbone.embeddings", config = "tie_word_embeddings")]
     pub lm_head: Head,
 }

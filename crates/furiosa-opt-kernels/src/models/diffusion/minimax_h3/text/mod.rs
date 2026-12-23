@@ -7,11 +7,11 @@
 //! support the pipeline's shared weight residency without changing the numerical composition.
 //! Callers supply the prompt's rotary table and diagonal causal mask separately from the weight tree.
 
-use super::config::TextEncoder;
 use crate::Module;
-use crate::load::{Load, Named};
+use crate::Named;
 use crate::models::decoder::{self, attention::Geometry, form::ShardedAffine};
 use crate::models::vision_language::qwen3_vl;
+use crate::modules::generic::{Layers, Rolled};
 use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     attention::gqa::causal::Causal,
@@ -23,10 +23,9 @@ use crate::ops::{
 use crate::tensor::{
     form::Weight,
     mapping::Reshape,
-    memory::{Hbm, Memory, residency::Residency},
+    memory::{Hbm, Memory},
     parallel::{Parallel, Parallelism},
 };
-use crate::{Layers, Rolled};
 use furiosa_opt_std::prelude::*;
 
 pub mod launch;
@@ -98,8 +97,7 @@ type Norm<W, P, X> = RmsNorm<
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
 /// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Qkv))]
+#[derive(DeviceSend)]
 pub struct DeferredQkv<Qkv>(pub Qkv);
 
 impl<X, O, Qkv> Module<&X> for DeferredQkv<Qkv>
@@ -114,12 +112,9 @@ where
 }
 
 /// Projects blocked hidden rows and reshapes the local width into attention heads.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Projection))]
+#[derive(DeviceSend)]
 pub struct BlockedHeadProjection<Projection, View> {
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub reshape: Reshape<View>,
 }
 
@@ -175,6 +170,6 @@ pub type Queries = decoder::attention::qwen3::QueryHeads<Language>;
 pub type KvWidth = crate::ops::attention::geometry::KvWidth<{ KvHeads::SIZE * Head::SIZE }>;
 
 axes![Vocabulary = 151936];
-pub const LAYERS: usize = TextEncoder::READ_LAYERS;
+pub const LAYERS: usize = 50;
 const EPSILON: usize = <Language as Geometry>::EPSILON;
 const SCALE: usize = crate::ops::attention::geometry::scale(Head::SIZE);

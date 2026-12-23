@@ -17,10 +17,8 @@ use crate::ops::index::{gather::Gather, table::Offset};
 use crate::ops::rotary::Rotation;
 use crate::tensor::mapping::Reshape;
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::io;
 
-use crate::models::Family;
 use crate::models::decoder::attention::Geometry;
 use crate::ops::attention::geometry::QueryGroups;
 use crate::ops::normalization::RmsNorm;
@@ -35,7 +33,7 @@ pub mod vision;
 /// Image-conditioned causal decoder with a vocabulary projection.
 pub type Model = text::CausalLm<
     Embedding,
-    crate::Layers<[language::Layer; LAYERS]>,
+    crate::modules::generic::Layers<[language::Layer; LAYERS]>,
     language::Norm,
     language::HeadProjection,
 >;
@@ -160,90 +158,3 @@ const IMAGE_TOKEN: i64 = 32000;
 
 /// The tower layer whose rows the projector reads, `vision_feature_layer`: the penultimate.
 const FEATURE_LAYER: i64 = -2;
-
-/// What a LLaVA checkpoint's config declares that its size fixes, and the features the size does
-/// not serve; an absent key holds `LlavaConfig`'s default.
-#[derive(Deserialize)]
-pub struct Config {
-    model_type: String,
-    image_token_index: Option<i64>,
-    vision_feature_layer: Option<i64>,
-    vision_feature_select_strategy: Option<String>,
-    projector_hidden_act: Option<String>,
-    multimodal_projector_bias: Option<bool>,
-    tie_word_embeddings: Option<bool>,
-    text_config: language::Config,
-    vision_config: vision::Config,
-}
-
-/// A config is of a size when its root, its text half and its image half each declare the size's
-/// values; a nested key is named by its dotted path.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let nested =
-            |key: &str, error: io::Error| io::Error::new(error.kind(), format!("{key}.{error}"));
-        if config.model_type != "llava" {
-            return Err(invalid(format!(
-                "model_type: {}, the size {N} is llava",
-                config.model_type
-            )));
-        }
-        let image = config.image_token_index.unwrap_or(IMAGE_TOKEN);
-        if image != IMAGE_TOKEN {
-            return Err(invalid(format!(
-                "image_token_index: {image}, the size {N} holds {IMAGE_TOKEN}"
-            )));
-        }
-        let layer = config.vision_feature_layer.unwrap_or(FEATURE_LAYER);
-        if layer != FEATURE_LAYER {
-            return Err(invalid(format!(
-                "vision_feature_layer: {layer}, the size {N} reads {FEATURE_LAYER}"
-            )));
-        }
-        if !config.multimodal_projector_bias.unwrap_or(true) {
-            return Err(invalid(
-                "multimodal_projector_bias: false, the size's projector has biases".into(),
-            ));
-        }
-        if config.tie_word_embeddings.unwrap_or(false) {
-            return Err(invalid(format!(
-                "tie_word_embeddings: true, the size {N} ties: false"
-            )));
-        }
-        match config.vision_feature_select_strategy.as_deref() {
-            None | Some("default") => {}
-            Some(_) => {
-                return Err(unsupported(
-                    "vision_feature_select_strategy: the size drops the class row",
-                ));
-            }
-        }
-        match config.projector_hidden_act.as_deref() {
-            None | Some("gelu") => {}
-            Some(_) => return Err(unsupported("projector_hidden_act: the projector is GELU")),
-        }
-        config
-            .text_config
-            .check()
-            .map_err(|error| nested("text_config", error))?;
-        config
-            .vision_config
-            .check()
-            .map_err(|error| nested("vision_config", error))?;
-        Ok(Size)
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
-}

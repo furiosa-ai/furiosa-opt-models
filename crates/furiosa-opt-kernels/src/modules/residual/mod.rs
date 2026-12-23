@@ -1,16 +1,13 @@
 //! Residual connections distinguished by normalization placement and summed branches.
 
 use crate::Module;
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 pub use merge::{Gated, Scaled, Shortcut};
 
 mod merge;
 
 /// `x + branch(norm(x))`; state belongs to the branch, weights to the modules.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Norm, Branch, Add))]
+#[derive(DeviceSend)]
 pub struct Residual<Norm, Branch, Add>(pub Norm, pub Branch, pub Add);
 
 impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
@@ -59,8 +56,7 @@ where
 }
 
 /// `x + branch(x)` without input normalization; state belongs to the branch.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Branch, Add))]
+#[derive(Clone, DeviceSend)]
 pub struct Unnormed<Branch, Add>(pub Branch, pub Add);
 
 impl<X, Y, O, Branch, Add> Module<&X> for Unnormed<Branch, Add>
@@ -90,8 +86,7 @@ where
 }
 
 /// Lends the merge the outputs of its parts, such as a pair of modules over a pair of inputs.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Parts, Merge))]
+#[derive(Clone, DeviceSend)]
 pub struct Sum<Parts, Merge>(pub Parts, pub Merge);
 
 impl<A, B, Y, Z, O, Parts, Merge> Module<(A, B)> for Sum<Parts, Merge>

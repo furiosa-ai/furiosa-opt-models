@@ -1,9 +1,8 @@
 //! Encoder families and the catalog of unsized encoder compositions.
 
-use crate::load::Load;
+use crate::Module;
+use crate::modules::generic::{Either, Layers};
 use crate::modules::{attention, language, residual, transformer};
-use crate::tensor::memory::residency::Residency;
-use crate::{Either, Layers, Module};
 use bert::BertBody;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
@@ -14,7 +13,7 @@ pub mod contrastive;
 pub mod vision;
 
 /// Passes projected queries and keys through unchanged when attention uses no position transform.
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Unpositioned;
 
 impl<Q, K> Module<((Q, K), &())> for Unpositioned {

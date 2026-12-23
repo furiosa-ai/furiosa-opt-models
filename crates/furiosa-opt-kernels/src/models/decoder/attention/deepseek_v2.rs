@@ -7,11 +7,11 @@
 //!   experts, weighed by their router probabilities as they are, beside two shared experts.
 //! - [`Model`] is the catalog's composition, over the [`AXK1ForCausalLM`] template.
 
-use crate::load::Load;
-use crate::models::Family;
+use crate::Module;
 use crate::models::decoder::attention::{Geometry, mixtral::TopKRouter};
 use crate::modules::feedforward::moe::Reduce;
 use crate::modules::feedforward::moe::TopK;
+use crate::modules::generic::{Branch, Interleave};
 use crate::modules::{attention, feedforward, feedforward::glu::Glu};
 use crate::modules::{language, transformer};
 use crate::ops::attention::geometry;
@@ -32,9 +32,7 @@ use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;
 use crate::tensor::mapping::Split;
 use crate::tensor::memory::Memory;
-use crate::{Branch, Interleave, Module};
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 use std::f32::consts::PI;
 use std::io;
 use std::marker::PhantomData;
@@ -62,11 +60,10 @@ pub type Body = Model::Body;
 
 pub type Head = Model::Head;
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct OffsetEmbedding<Hidden, Table> {
-    #[load(rename = "")]
     pub table: Table,
-    hidden: PhantomData<Hidden>,
+    pub hidden: PhantomData<Hidden>,
 }
 
 impl<I, Offset, O, Hidden, Table> Module<I> for OffsetEmbedding<Hidden, Table>
@@ -83,11 +80,10 @@ where
     }
 }
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct SplitQuery<Projection, View, Content, Rotary> {
-    #[load(rename = "")]
     pub projection: Projection,
-    axes: PhantomData<(View, Content, Rotary)>,
+    pub axes: PhantomData<(View, Content, Rotary)>,
 }
 
 impl<I, Projected, Viewed, O, Projection, View, Content, Rotary> Module<I>
@@ -106,11 +102,10 @@ where
     }
 }
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct SplitKeyValue<Hidden, Matrix, Latent, Rotary> {
-    #[load(rename = "")]
     pub matrix: Matrix,
-    axes: PhantomData<(Hidden, Latent, Rotary)>,
+    pub axes: PhantomData<(Hidden, Latent, Rotary)>,
 }
 
 impl<I, Row, Combined, O, Hidden, Matrix, Latent, Rotary> Module<I>
@@ -130,11 +125,9 @@ where
     }
 }
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct LatentOutput<Value, Projection> {
-    #[load(rename = "")]
     pub value: Value,
-    #[load(rename = "")]
     pub projection: Projection,
 }
 
@@ -151,11 +144,10 @@ where
     }
 }
 
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct RowMlp<Hidden, FeedForward> {
-    #[load(rename = "")]
     pub feedforward: FeedForward,
-    hidden: PhantomData<Hidden>,
+    pub hidden: PhantomData<Hidden>,
 }
 
 impl<I, Row, OutRow, O, Hidden, FeedForward> Module<I> for RowMlp<Hidden, FeedForward>
@@ -351,250 +343,6 @@ impl Geometry for Size<"Lite"> {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-/// What a DeepSeek-V2 checkpoint's config declares that its size fixes, and the features
-/// DeepSeek-V2 does not serve.
-#[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    intermediate_size: usize,
-    moe_intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    kv_lora_rank: usize,
-    qk_nope_head_dim: usize,
-    qk_rope_head_dim: usize,
-    v_head_dim: usize,
-    n_routed_experts: usize,
-    n_shared_experts: usize,
-    num_experts_per_tok: usize,
-    first_k_dense_replace: usize,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    max_position_embeddings: usize,
-    #[serde(default)]
-    tie_word_embeddings: bool,
-    #[serde(default)]
-    q_lora_rank: Option<usize>,
-    #[serde(default)]
-    attention_bias: bool,
-    #[serde(default)]
-    mlp_bias: bool,
-    #[serde(default)]
-    hidden_act: Option<String>,
-    #[serde(default)]
-    scoring_func: Option<String>,
-    #[serde(default)]
-    topk_method: Option<String>,
-    #[serde(default)]
-    n_group: Option<usize>,
-    #[serde(default)]
-    topk_group: Option<usize>,
-    #[serde(default)]
-    norm_topk_prob: bool,
-    #[serde(default)]
-    routed_scaling_factor: Option<f64>,
-    #[serde(default)]
-    moe_layer_freq: Option<usize>,
-    #[serde(default)]
-    rope_theta: Option<f64>,
-    /// Transformers 5 spells `rope_scaling` and `rope_theta` together as this.
-    #[serde(default)]
-    rope_parameters: Option<serde_json::Value>,
-    #[serde(default)]
-    rope_scaling: Option<serde_json::Value>,
-}
-
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows
-/// and context, its compiled rotation, and none of the features DeepSeek-V2 does not serve.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                config.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            (
-                "moe_intermediate_size",
-                config.moe_intermediate_size,
-                ExpertWidth::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("kv_lora_rank", config.kv_lora_rank, Latent::SIZE),
-            ("qk_nope_head_dim", config.qk_nope_head_dim, Content::SIZE),
-            ("qk_rope_head_dim", config.qk_rope_head_dim, Rotary::SIZE),
-            (
-                "v_head_dim",
-                config.v_head_dim,
-                <Self as Geometry>::Head::SIZE,
-            ),
-            (
-                "n_routed_experts",
-                config.n_routed_experts,
-                ExpertCount::SIZE,
-            ),
-            (
-                "n_shared_experts",
-                config.n_shared_experts,
-                SharedWidth::SIZE / ExpertWidth::SIZE,
-            ),
-            (
-                "num_experts_per_tok",
-                config.num_experts_per_tok,
-                Selected::SIZE,
-            ),
-            (
-                "first_k_dense_replace",
-                config.first_k_dense_replace,
-                DENSE_LAYERS,
-            ),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, another than the size's",
-                config.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        if config.max_position_embeddings > Tokens::SIZE {
-            return Err(unsupported(&format!(
-                "max_position_embeddings: past the compiled context of {}",
-                Tokens::SIZE
-            )));
-        }
-        let rope = config
-            .rope_parameters
-            .as_ref()
-            .or(config.rope_scaling.as_ref());
-        let yarn = rope.is_some_and(|rope| {
-            let kind = (rope.get("rope_type").or_else(|| rope.get("type")))
-                .and_then(serde_json::Value::as_str);
-            let holds = |key: &str, value: f64| {
-                rope.get(key).and_then(serde_json::Value::as_f64) == Some(value)
-            };
-            matches!(kind, Some("yarn" | "deepseek_yarn"))
-                && holds("factor", Yarn::FACTOR)
-                && holds("beta_fast", Yarn::BETA_FAST)
-                && holds("beta_slow", Yarn::BETA_SLOW)
-                && holds("mscale", Yarn::MSCALE)
-                && holds("mscale_all_dim", Yarn::MSCALE)
-                && holds("original_max_position_embeddings", Yarn::POSITIONS as f64)
-        });
-        let theta =
-            (config.rope_theta).or_else(|| rope.and_then(|rope| rope.get("rope_theta")?.as_f64()));
-        let not = |declared: Option<&str>, served: &str| declared.is_some_and(|it| it != served);
-        let other = |declared: Option<usize>| declared.is_some_and(|it| it != 1);
-        let features = [
-            (
-                !yarn,
-                "rope_scaling: DeepSeek-V2 rotates with its compiled YaRN",
-            ),
-            (
-                theta != Some(f64::from(Yarn::THETA)),
-                "rope_theta: DeepSeek-V2 rotates its compiled YaRN at 10000",
-            ),
-            (
-                config.q_lora_rank.is_some(),
-                "q_lora_rank: DeepSeek-V2 projects its queries at full rank",
-            ),
-            (
-                config.attention_bias,
-                "attention_bias: DeepSeek-V2 projects without biases",
-            ),
-            (
-                config.mlp_bias,
-                "mlp_bias: DeepSeek-V2's experts project without biases",
-            ),
-            (
-                not(config.hidden_act.as_deref(), "silu"),
-                "hidden_act: DeepSeek-V2's experts gate with SiLU",
-            ),
-            (
-                not(config.scoring_func.as_deref(), "softmax"),
-                "scoring_func: DeepSeek-V2 routes by softmax probabilities",
-            ),
-            (
-                not(config.topk_method.as_deref(), "greedy"),
-                "topk_method: DeepSeek-V2 selects the top experts greedily",
-            ),
-            (
-                other(config.n_group),
-                "n_group: DeepSeek-V2 routes over one expert group",
-            ),
-            (
-                other(config.topk_group),
-                "topk_group: DeepSeek-V2 routes over one expert group",
-            ),
-            (
-                config.norm_topk_prob,
-                "norm_topk_prob: DeepSeek-V2 weighs the selected experts without renormalizing",
-            ),
-            (
-                config
-                    .routed_scaling_factor
-                    .is_some_and(|factor| factor != 1.0),
-                "routed_scaling_factor: DeepSeek-V2 weighs the routed experts unscaled",
-            ),
-            (
-                other(config.moe_layer_freq),
-                "moe_layer_freq: every DeepSeek-V2 layer past the dense ones is sparse",
-            ),
-        ];
-        match features.into_iter().find(|(declared, _)| *declared) {
-            Some((_, reason)) => Err(unsupported(reason)),
-            None => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
-}
-
 type LatentLayer<Projection, Write, Attend, Project, FeedForward, Norm, Add> = transformer::PreNorm<
     attention::Latent<Projection, Write, Attend, Project>,
     FeedForward,
@@ -621,7 +369,7 @@ pub type AXK1ForCausalLM<
     Head,
     const DENSE_LAYERS: usize,
     const ROUTED_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
     Interleave<

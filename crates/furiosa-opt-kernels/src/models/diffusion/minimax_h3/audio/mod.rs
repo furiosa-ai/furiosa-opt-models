@@ -14,7 +14,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::embeddings::Chips;
 use crate::Module;
-use crate::load::{Load, Named};
+use crate::Named;
 use crate::models::diffusion::{AmpBlock, AmpUnit, BigVGAN, BigVganStage};
 use crate::modules::convolution::AntiAliased;
 use crate::ops::convolution::frames::{Doubled, Edge, Phase, Span, Stereo, Zero};
@@ -23,7 +23,7 @@ use crate::ops::convolution::output::{Lag, Lane, Term, Waveform};
 use crate::ops::convolution::residual::{Mean, Sum};
 use crate::ops::convolution::transpose::{self, Half, Phased, Quad, Three, Upsampled};
 use crate::ops::convolution::{self, Convolution, Produced, Reach, Split};
-use crate::tensor::memory::{Hbm, Memory, residency::Residency};
+use crate::tensor::memory::{Hbm, Memory};
 
 // The folded input's output axis must also name the first stage's input axis.
 pub use input::{C1024, K7};
@@ -41,22 +41,14 @@ pub type Decoder<C = Chips, X = Hbm> =
     BigVGAN<Lift, input::Input<C, X>, Named<"decoder", Stages<C, X>>, Named<"decoder", Head<C, X>>>;
 
 /// Seven upsampling stages chained in sequence without adding checkpoint segments.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(S0, S1, S2, S3, S4, S5, S6))]
+#[derive(DeviceSend)]
 pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
-    #[load(rename = "")]
     pub stage0: S0,
-    #[load(rename = "")]
     pub stage1: S1,
-    #[load(rename = "")]
     pub stage2: S2,
-    #[load(rename = "")]
     pub stage3: S3,
-    #[load(rename = "")]
     pub stage4: S4,
-    #[load(rename = "")]
     pub stage5: S5,
-    #[load(rename = "")]
     pub stage6: S6,
 }
 
@@ -203,8 +195,7 @@ pub type Activation<Channels, C = Chips, X = Hbm> = AntiAliased<
 >;
 
 /// Post activation followed by the output waveform convolution.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Activation, Waveform))]
+#[derive(DeviceSend)]
 pub struct WaveformHead<Activation, Waveform> {
     pub activation_post: Activation,
     pub conv_post: Waveform,

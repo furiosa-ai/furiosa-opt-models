@@ -1,8 +1,6 @@
 //! Broadcast scalar packets: one value repeated over a vector packet, and the main-engine passes
 //! that compute on it.
 
-use crate::load::{Context, Load, LoadError};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::{
     mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices},
     parallel::Chip,
@@ -13,7 +11,7 @@ use furiosa_opt_std::prelude::*;
 pub type Value<Chips = Chip> = HbmTensor<i32, Chips, m![1]>;
 
 /// An FP32 fixed when the kernel compiles, as its bits: a score multiplier or a norm epsilon.
-#[derive(Clone, Copy, Debug, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Debug, DeviceSend)]
 pub struct F32<const BITS: usize>;
 
 impl<const BITS: usize> From<F32<BITS>> for f32 {
@@ -32,13 +30,6 @@ impl<const BITS: usize> F32<BITS> {
     /// checkpoint stores it.
     pub fn host<C: M + 'static, S: M + 'static>() -> HostTensor<f32, m![{ C }, { S }]> {
         HostTensor::from_vec(vec![f32::from(Self); C::SIZE * S::SIZE])
-    }
-}
-
-/// A placed value of a constant leaf loads as the constant itself, which the kernel compiles in.
-impl<const BITS: usize, S: M> Load<HostTensor<f32, S>> for F32<BITS> {
-    fn load(_: &mut Context<'_>, _: HostTensor<f32, S>) -> Result<Self, LoadError> {
-        Ok(Self)
     }
 }
 

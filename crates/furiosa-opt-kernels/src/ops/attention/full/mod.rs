@@ -3,7 +3,6 @@
 use super::flash;
 use super::{Rows, Scale};
 use crate::Module;
-use crate::load::{self, Checkpoint, Load, LoadError};
 use crate::ops::collective::Pieces;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::index::packed;
@@ -15,13 +14,11 @@ use crate::ops::normalization;
 use crate::ops::rotary;
 use crate::ops::rotary::Rotary;
 use crate::specialize::attention::{Flash, Strategy};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use core::borrow::Borrow;
 use core::marker::{ConstParamTy, PhantomData};
 use furiosa_opt_std::prelude::*;
-use rayon::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
@@ -56,226 +53,15 @@ pub enum QkvSource {
 
 /// Rows projected once into query, key and value columns, each returned as rows; a load orders the
 /// head-major `weight` by part, pairing query and key features by `Rotated`, each chip its heads.
-#[derive(DeviceSend, Residency)]
-#[residency(children(L))]
+#[derive(DeviceSend)]
 pub struct Projection<L, Head, Rotated = Head, const SOURCE: QkvSource = { QkvSource::Either }>(
     pub L,
-    PhantomData<fn() -> (Head, Rotated)>,
+    pub PhantomData<fn() -> (Head, Rotated)>,
 );
 
 impl<L, Head, Rotated, const SOURCE: QkvSource> Projection<L, Head, Rotated, SOURCE> {
     pub const fn new(projection: L) -> Self {
         Self(projection, PhantomData)
-    }
-}
-
-type ReplicatedJoint<W, In> = HostTensor<bf16, m![{ Symbol<Joint<W>> }, In]>;
-type ShardedJoint<W, In, Chips> = HostTensor<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>;
-
-enum JointHost<W: AxisName, In: AxisName, Chips: M> {
-    Replicated(ReplicatedJoint<W, In>),
-    Sharded(ShardedJoint<W, In, Chips>),
-}
-
-impl<L, Head: AxisName, Rotated: AxisName, const SOURCE: QkvSource>
-    Projection<L, Head, Rotated, SOURCE>
-{
-    /// The weight at the context's position in the leaf's order on every chip of `Chips`: the
-    /// chip's heads' query rows, then their key and value rows. A stored tensor of the leaf's heads
-    /// is every chip's; one of `Chips` times as many gives chip `c` its `c`-th part of them.
-    /// `SOURCE` can require one of those two shapes.
-    // TODO: read the rows only for a leaf that holds bytes, as a converted leaf's build does.
-    fn joint<In: AxisName, W: AxisName, Chips: M>(
-        source: &Checkpoint,
-        context: &mut load::Context<'_>,
-    ) -> Result<JointHost<W, In, Chips>, LoadError> {
-        const { assert!(W::SIZE > 0 && In::SIZE > 0 && W::SIZE.is_multiple_of(Head::SIZE)) };
-        let (name, view) = context.tensor(source)?;
-        let invalid = |reason: String| LoadError::InvalidData {
-            name: name.clone(),
-            reason,
-        };
-        let rows = Joint::<W>::SIZE;
-        let replicated = [rows, In::SIZE];
-        let sharded = [Chips::SIZE * rows, In::SIZE];
-        let shared = match (SOURCE, view.shape()) {
-            (QkvSource::Either | QkvSource::Replicated, stored) if stored == replicated => true,
-            (QkvSource::Either | QkvSource::Sharded, stored) if stored == sharded => false,
-            (_, stored) => {
-                let expected = match SOURCE {
-                    QkvSource::Either => format!(
-                        "the leaf holds {rows} rows of {} on each of {} chips",
-                        In::SIZE,
-                        Chips::SIZE
-                    ),
-                    QkvSource::Replicated => {
-                        format!("expected replicated QKV shape {replicated:?}")
-                    }
-                    QkvSource::Sharded => format!("expected sharded QKV shape {sharded:?}"),
-                };
-                return Err(invalid(format!("shape {stored:?}, {expected}")));
-            }
-        };
-        let data = Checkpoint::bf16(&view, &name)?;
-        let src: &[u8] = &data;
-        let (heads, row) = (W::SIZE / Head::SIZE, In::SIZE * size_of::<bf16>());
-        let fill = move |first: usize, image: &mut [u8]| {
-            for head in 0..heads {
-                for part in 0..3 {
-                    for d in 0..Head::SIZE {
-                        let to = match part {
-                            2 => d,
-                            _ => Rotary::<Head, Rotated>::paired(d),
-                        };
-                        let from = (((first + head) * 3 + part) * Head::SIZE + d) * row;
-                        let at = ((part * heads + head) * Head::SIZE + to) * row;
-                        image[at..][..row].copy_from_slice(&src[from..][..row]);
-                    }
-                }
-            }
-        };
-        if shared {
-            let mut joint = vec![0; rows * row];
-            fill(0, &mut joint);
-            let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
-            return HostTensor::try_from(image)
-                .map(JointHost::Replicated)
-                .map_err(|error| invalid(error.to_string()));
-        }
-        let mut joint = vec![0; Chips::SIZE * rows * row];
-        joint
-            .par_chunks_exact_mut(rows * row)
-            .enumerate()
-            .for_each(|(chip, image)| fill(chip * heads, image));
-        let image = furiosa_opt_std::runtime::HostBuffer::from_vec(joint);
-        HostTensor::try_from(image)
-            .map(JointHost::Sharded)
-            .map_err(|error| invalid(error.to_string()))
-    }
-}
-
-/// The weight under `weight`, in the leaf's order.
-impl<
-    'a,
-    In: AxisName,
-    W: AxisName,
-    Chips,
-    T,
-    Head: AxisName,
-    Rotated: AxisName,
-    const SOURCE: QkvSource,
-> Load<&'a Checkpoint> for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
-where
-    Chips: M + 'static,
-    Linear<In, Joint<W>, Chips, T>: Load<ReplicatedJoint<W, In>> + Load<ShardedJoint<W, In, Chips>>,
-{
-    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("0", "weight", |cx| {
-                let linear = match Self::joint::<In, W, Chips>(from, cx)? {
-                    JointHost::Replicated(host) => Load::load(cx, host)?,
-                    JointHost::Sharded(host) => Load::load(cx, host)?,
-                };
-                Ok(Self::new(linear))
-            })
-        })
-    }
-}
-
-/// The weight written in place, one rule of an update.
-impl<
-    't,
-    's,
-    In: AxisName,
-    W: AxisName,
-    Chips,
-    T,
-    Head: AxisName,
-    Rotated: AxisName,
-    const SOURCE: QkvSource,
->
-    Load<(
-        &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>,
-        &'s Checkpoint,
-    )> for &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
-where
-    Chips: M + 'static,
-    for<'u> &'u mut Linear<In, Joint<W>, Chips, T>: Load<(
-            &'u mut Linear<In, Joint<W>, Chips, T>,
-            ReplicatedJoint<W, In>,
-        )> + Load<(
-            &'u mut Linear<In, Joint<W>, Chips, T>,
-            ShardedJoint<W, In, Chips>,
-        )>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, from): (
-            &'t mut Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("0", "weight", |cx| {
-                if let Some(joint) = cx.optional(|cx| {
-                    Projection::<(), Head, Rotated, SOURCE>::joint::<In, W, Chips>(from, cx)
-                })? {
-                    match joint {
-                        JointHost::Replicated(host) => {
-                            <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
-                                cx,
-                                (&mut into.0, host),
-                            )?;
-                        }
-                        JointHost::Sharded(host) => {
-                            <&mut Linear<In, Joint<W>, Chips, T> as Load<_>>::load(
-                                cx,
-                                (&mut into.0, host),
-                            )?;
-                        }
-                    }
-                }
-                Ok(())
-            })
-        })?;
-        Ok(into)
-    }
-}
-
-impl<'a, L, K, Head, Rotated, const SOURCE: QkvSource>
-    Load<&'a Projection<K, Head, Rotated, SOURCE>> for Projection<L, Head, Rotated, SOURCE>
-where
-    L: Load<&'a K>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        from: &'a Projection<K, Head, Rotated, SOURCE>,
-    ) -> Result<Self, LoadError> {
-        context
-            .field("0", "", |cx| L::load(cx, &from.0))
-            .map(Self::new)
-    }
-}
-
-impl<'t, L, Head, Rotated, const SOURCE: QkvSource>
-    Load<(
-        &'t mut Projection<L, Head, Rotated, SOURCE>,
-        Projection<L, Head, Rotated, SOURCE>,
-    )> for &'t mut Projection<L, Head, Rotated, SOURCE>
-where
-    for<'u> &'u mut L: Load<(&'u mut L, L)>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, from): (
-            &'t mut Projection<L, Head, Rotated, SOURCE>,
-            Projection<L, Head, Rotated, SOURCE>,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.field("0", "", |cx| {
-            <&mut L as Load<_>>::load(cx, (&mut into.0, from.0))
-        })?;
-        Ok(into)
     }
 }
 
@@ -934,8 +720,7 @@ impl<
 
 /// Each head normalized alone over flattened feature columns, its `weight` gain in the order the
 /// `Rotated` rotation pairs the features; `EPSILON` holds epsilon's FP32 bits, which a load places.
-#[derive(DeviceSend, Residency)]
-#[residency(children(Parameter, Epsilon))]
+#[derive(DeviceSend)]
 pub struct HeadNorm<
     Head: AxisName,
     Chips: M = m![1],
@@ -956,198 +741,8 @@ pub struct HeadNorm<
 pub struct Division<Norm>(pub Norm);
 
 /// Head-major RMS normalization with a fixed epsilon and no stored gain.
-#[derive(DeviceSend, Load, Residency)]
-pub struct UnitDivision<Head: AxisName, const EPSILON: usize>(PhantomData<fn() -> Head>);
-
-/// The rotation-ordered gain of a head norm, on every chip of `C`.
-type Gain<Head, C> = HostTensor<f32, m![{ C }, { m![Head] }]>;
-
-type GainBuilder<'a, Head, C> = dyn Fn() -> Result<Gain<Head, C>, LoadError> + 'a;
-
-impl<
-    Head: AxisName,
-    Chips: M + 'static,
-    Parameter,
-    Epsilon,
-    const EPSILON: usize,
-    Rotated: AxisName,
-> HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-{
-    /// The gain's header checked before its values are read in the rotation's order.
-    fn gain<'a>(
-        from: &'a Checkpoint,
-        context: &mut load::Context<'_>,
-    ) -> Result<Box<GainBuilder<'a, Head, Chips>>, LoadError> {
-        let (name, (dtype, shape)) = context.header(from)?;
-        let invalid = |reason| LoadError::InvalidData {
-            name: name.clone(),
-            reason,
-        };
-        if shape != [Head::SIZE] {
-            return Err(invalid(format!(
-                "shape {shape:?}, the leaf holds {:?}",
-                [Head::SIZE]
-            )));
-        }
-        if !matches!(
-            dtype,
-            safetensors::Dtype::F32 | safetensors::Dtype::BF16 | safetensors::Dtype::F16
-        ) {
-            return Err(invalid(format!(
-                "stored as {dtype:?}, the leaf holds FP32 values"
-            )));
-        }
-        Ok(Box::new(move || {
-            let view = from.get(&name).expect("declared above");
-            let stored = Checkpoint::floats(&view).expect("float dtype admitted above");
-            let mut ordered = vec![0.0; Head::SIZE];
-            for (d, value) in stored.into_iter().enumerate() {
-                ordered[Rotary::<Head, Rotated>::paired(d)] = value;
-            }
-            Ok(HostTensor::from_vec(ordered.repeat(Chips::SIZE)))
-        }))
-    }
-}
-
-/// The gain under `weight` in the rotation's order; the epsilon placed from `EPSILON` on every
-/// chip.
-impl<'a, Head: AxisName, Chips, Parameter, Epsilon, const EPSILON: usize, Rotated: AxisName>
-    Load<&'a Checkpoint> for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-where
-    Chips: M + 'static,
-    Parameter: for<'f> Load<&'f GainBuilder<'f, Head, Chips>>,
-    Epsilon: Load<HostTensor<f32, m![{ Chips }, { m![1] }]>>,
-{
-    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let weight = cx.field("weight", "weight", |cx| {
-                let gain = Self::gain(from, cx)?;
-                Parameter::load(cx, &*gain)
-            })?;
-            let epsilon = cx.field("epsilon", "epsilon", |cx| {
-                Epsilon::load(cx, F32::<EPSILON>::host::<Chips, m![1]>())
-            })?;
-            Ok(Self {
-                weight,
-                epsilon,
-                head: PhantomData,
-            })
-        })
-    }
-}
-
-/// The gain ordered again once it arrives, one rule of an update; the epsilon is no update target.
-impl<'t, 's, Head: AxisName, Chips, Parameter, Epsilon, const EPSILON: usize, Rotated: AxisName>
-    Load<(
-        &'t mut HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-        &'s Checkpoint,
-    )> for &'t mut HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-where
-    Chips: M + 'static,
-    for<'u> &'u mut Parameter: Load<(&'u mut Parameter, Gain<Head, Chips>)>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, from): (
-            &'t mut HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("weight", "weight", |cx| {
-                if let Some(host) = cx.optional(|cx| {
-                    HeadNorm::<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>::gain(from, cx)?()
-                })? {
-                    <&mut Parameter as Load<_>>::load(cx, (&mut into.weight, host))?;
-                }
-                Ok(())
-            })
-        })?;
-        Ok(into)
-    }
-}
-
-impl<'a, 's, Head: AxisName, Chips, Parameter, Epsilon, const EPSILON: usize, Rotated: AxisName>
-    Load<(
-        &'a HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-        &'s Checkpoint,
-    )> for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-where
-    Chips: M + 'static,
-    Parameter: for<'f> Load<&'f GainBuilder<'f, Head, Chips>> + Load<&'a Parameter>,
-    Epsilon: Load<&'a Epsilon>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (old, from): (
-            &'a HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let weight = cx.field("weight", "weight", |cx| {
-                match cx.optional(|cx| {
-                    let gain = Self::gain(from, cx)?;
-                    Parameter::load(cx, &*gain)
-                })? {
-                    Some(value) => Ok(value),
-                    None => Parameter::load(cx, &old.weight),
-                }
-            })?;
-            let epsilon = cx.field("epsilon", "epsilon", |cx| Epsilon::load(cx, &old.epsilon))?;
-            Ok(Self {
-                weight,
-                epsilon,
-                head: PhantomData,
-            })
-        })
-    }
-}
-
-impl<'a, Head: AxisName, Chips: M, Parameter, Epsilon, Q, F, const EPSILON: usize, Rotated>
-    Load<&'a HeadNorm<Head, Chips, Q, F, EPSILON, Rotated>>
-    for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-where
-    Parameter: Load<&'a Q>,
-    Epsilon: Load<&'a F>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        from: &'a HeadNorm<Head, Chips, Q, F, EPSILON, Rotated>,
-    ) -> Result<Self, LoadError> {
-        Ok(Self {
-            weight: context.field("weight", "weight", |cx| Parameter::load(cx, &from.weight))?,
-            epsilon: context.field("epsilon", "epsilon", |cx| Epsilon::load(cx, &from.epsilon))?,
-            head: PhantomData,
-        })
-    }
-}
-
-impl<'t, Head: AxisName, Chips: M, Parameter, Epsilon, const EPSILON: usize, Rotated>
-    Load<(
-        &'t mut HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-        HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-    )> for &'t mut HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-where
-    for<'u> &'u mut Parameter: Load<(&'u mut Parameter, Parameter)>,
-    for<'u> &'u mut Epsilon: Load<(&'u mut Epsilon, Epsilon)>,
-{
-    fn load(
-        context: &mut load::Context<'_>,
-        (into, from): (
-            &'t mut HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-            HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.field("weight", "weight", |cx| {
-            <&mut Parameter as Load<_>>::load(cx, (&mut into.weight, from.weight))
-        })?;
-        context.field("epsilon", "epsilon", |cx| {
-            <&mut Epsilon as Load<_>>::load(cx, (&mut into.epsilon, from.epsilon))
-        })?;
-        Ok(into)
-    }
-}
+#[derive(DeviceSend)]
+pub struct UnitDivision<Head: AxisName, const EPSILON: usize>(pub PhantomData<fn() -> Head>);
 
 impl<Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<f32, Count, Width>>
     for HeadNorm<Head>

@@ -1,19 +1,14 @@
 //! Sharing across layers: the original input later layers see.
 
-use crate::load::Load;
-use crate::tensor::memory::residency::Residency;
-use crate::{Branch, Module, Order};
+use crate::Module;
+use crate::modules::generic::{Branch, Order};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Joins the hidden value with the original input, projects it and runs the layer on it.
-#[derive(Clone, DeviceSend, Load, Residency)]
-#[residency(children(Join, Projection, Compute))]
+#[derive(Clone, DeviceSend)]
 pub struct Conditioned<Join, Projection, Compute> {
-    #[load(rename = "")]
     pub join: Join,
-    #[load(rename = "")]
     pub projection: Projection,
-    #[load(rename = "")]
     pub compute: Compute,
 }
 

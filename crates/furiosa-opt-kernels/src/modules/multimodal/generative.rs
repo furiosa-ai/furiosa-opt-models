@@ -1,6 +1,7 @@
 //! Modality-routed generation: text or image input runs one shared body and that modality's head.
 
-use crate::{Either, Module};
+use crate::Module;
+use crate::modules::generic::Either;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
 /// Embeds text or image input, runs the shared body and applies that modality's head.

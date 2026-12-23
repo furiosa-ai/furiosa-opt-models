@@ -2,7 +2,6 @@
 //! projections of FP32 rows or coefficients through their BF16 high and low parts.
 
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::index::packed::Rows;
 use crate::ops::linear::Linear;
 use crate::ops::normalization::adaptive::{
@@ -11,15 +10,13 @@ use crate::ops::normalization::adaptive::{
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::form::Weight;
 use crate::tensor::form::split::{Sides, Stacked};
-use crate::tensor::memory::residency::Residency;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 /// BF16 rows projected by `weight` with a per-output FP32 `bias`, each FP32 sum plus its offset
 /// rounded once to BF16; both are held owned or borrowed.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Matrix, Offset))]
+#[derive(DeviceSend)]
 pub struct Biased<
     In: AxisName,
     Out: AxisName,
@@ -27,10 +24,9 @@ pub struct Biased<
     Matrix = Linear<In, Out, X>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
-    #[load(rename = "")]
-    weight: Matrix,
-    bias: Offset,
-    shape: PhantomData<fn() -> (In, Out, X)>,
+    pub weight: Matrix,
+    pub bias: Offset,
+    pub shape: PhantomData<fn() -> (In, Out, X)>,
 }
 
 impl<In: AxisName, Out: AxisName, X: M> Biased<In, Out, X> {
@@ -111,30 +107,9 @@ axes![Part = 2, Frequency = 128];
 /// An FP32 projection as its checkpoint stores it: `weight`, `Out` rows of `In` values, and `bias`,
 /// `Out` values, each stored as F32 or BF16.
 pub struct Stored<Out, In> {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
-    shape: PhantomData<fn() -> (Out, In)>,
-}
-
-/// By hand: the weight and bias are read as host floats, a value no tree leaf holds.
-impl<'a, Out: AxisName, In: AxisName> Load<&'a Checkpoint> for Stored<Out, In> {
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        // TODO: read the values only for a leaf that holds bytes, as a converted leaf's build does.
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let weight = cx.field("weight", "weight", |cx| {
-                cx.floats(from, &[Out::SIZE, In::SIZE])
-            });
-            let weight = children.ask(weight)?;
-            let bias =
-                children.ask(cx.field("bias", "bias", |cx| cx.floats(from, &[Out::SIZE])))?;
-            children.node(weight.zip(bias)).map(|(weight, bias)| Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
+    pub weight: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub shape: PhantomData<fn() -> (Out, In)>,
 }
 
 impl<Out, In> Stored<Out, In> {
@@ -153,9 +128,7 @@ impl<Out, In> Stored<Out, In> {
 
 /// FP32 coefficients as stacked BF16 high and low parts, made from the checkpoint's FP32 `weight`,
 /// with FP32 offsets: one contraction makes the FP32 product within 2^-17 of each term.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Matrix, Offset))]
-#[load(from = Stored<Out, In>)]
+#[derive(DeviceSend)]
 pub struct Precise<
     In: AxisName,
     Out: AxisName,
@@ -163,9 +136,9 @@ pub struct Precise<
     Matrix = Linear<In, Stacked<Out>, X>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
-    weight: Matrix,
-    bias: Offset,
-    shape: PhantomData<fn() -> (In, Out, X)>,
+    pub weight: Matrix,
+    pub bias: Offset,
+    pub shape: PhantomData<fn() -> (In, Out, X)>,
 }
 
 impl<In: AxisName, Out: AxisName, X: M> Precise<In, Out, X> {
@@ -178,28 +151,6 @@ impl<In: AxisName, Out: AxisName, X: M> Precise<In, Out, X> {
             bias,
             shape: PhantomData,
         }
-    }
-}
-
-/// The stacked rows of `weight`: every output's high parts, then every output's low parts.
-impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load<Stored<Out, In>>
-    for Precise<In, Out, X, Matrix, Offset>
-where
-    Matrix: Load<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, In]>>,
-    Offset: Load<HostTensor<f32, m![Out]>>,
-{
-    fn load(context: &mut Context<'_>, stored: Stored<Out, In>) -> Result<Self, LoadError> {
-        let (high, low) = stored.parts();
-        let parts = [high, low].concat();
-        Ok(Self {
-            weight: context.field("weight", "weight", |cx| {
-                Matrix::load(cx, HostTensor::from_vec(parts))
-            })?,
-            bias: context.field("bias", "bias", |cx| {
-                Offset::load(cx, HostTensor::from_vec(stored.bias))
-            })?,
-            shape: PhantomData,
-        })
     }
 }
 
@@ -293,9 +244,7 @@ where
 
 /// FP32 rows times FP32 coefficients plus offsets, rounded once, within 2^-17 of each term: rows as
 /// BF16 high and low parts, coefficients from FP32 `weight` as `[high | high]` and `[low | 0]`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Matrix, Offset))]
-#[load(from = Stored<Out, In>)]
+#[derive(DeviceSend)]
 pub struct Embedding<
     In: AxisName,
     Out: AxisName,
@@ -303,9 +252,9 @@ pub struct Embedding<
     Matrix = Linear<Sides<In>, Stacked<Out>, X>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
-    weight: Matrix,
-    bias: Offset,
-    shape: PhantomData<fn() -> (In, Out, X)>,
+    pub weight: Matrix,
+    pub bias: Offset,
+    pub shape: PhantomData<fn() -> (In, Out, X)>,
 }
 
 /// One part of tile `at`'s rows, stored beside the other.
@@ -362,38 +311,6 @@ impl<In: AxisName, Out: AxisName, X: M> Embedding<In, Out, X> {
             bias,
             shape: PhantomData,
         }
-    }
-}
-
-/// The coefficients of `weight`: each output's high parts twice, then each output's low parts and
-/// zeros.
-impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load<Stored<Out, In>>
-    for Embedding<In, Out, X, Matrix, Offset>
-where
-    Matrix: Load<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
-    Offset: Load<HostTensor<f32, m![Out]>>,
-{
-    fn load(context: &mut Context<'_>, stored: Stored<Out, In>) -> Result<Self, LoadError> {
-        let (high, low) = stored.parts();
-        let (inputs, outputs) = (In::SIZE, Out::SIZE);
-        let mut coefficients = vec![bf16::from_f32(0.0); 2 * outputs * 2 * inputs];
-        for (o, row) in high.chunks_exact(inputs).enumerate() {
-            let dst = &mut coefficients[o * 2 * inputs..][..2 * inputs];
-            dst[..inputs].copy_from_slice(row);
-            dst[inputs..].copy_from_slice(row);
-        }
-        for (o, row) in low.chunks_exact(inputs).enumerate() {
-            coefficients[(outputs + o) * 2 * inputs..][..inputs].copy_from_slice(row);
-        }
-        Ok(Self {
-            weight: context.field("weight", "weight", |cx| {
-                Matrix::load(cx, HostTensor::from_vec(coefficients))
-            })?,
-            bias: context.field("bias", "bias", |cx| {
-                Offset::load(cx, HostTensor::from_vec(stored.bias))
-            })?,
-            shape: PhantomData,
-        })
     }
 }
 
@@ -555,9 +472,7 @@ where
 /// FP32 rows projected with coefficient chunks retained in DM for the whole launch.
 /// Input and coefficient values split into BF16 high/low parts; the offset is added before
 /// the result rounds once to BF16, within 2^-17 of each term.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Matrix, Offset))]
-#[load(from = Stored<Out, In>)]
+#[derive(DeviceSend)]
 pub struct ResidentEmbedding<
     In: AxisName,
     Out: AxisName,
@@ -565,30 +480,9 @@ pub struct ResidentEmbedding<
     Matrix = Linear<Sides<In>, Stacked<Out>, X>,
     Offset = HbmTensor<f32, X, m![Out]>,
 > {
-    weight: Matrix,
-    bias: Offset,
-    shape: PhantomData<fn() -> (In, Out, X)>,
-}
-
-/// Load the same stacked coefficient image and FP32 bias as the staged embedding.
-impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load<Stored<Out, In>>
-    for ResidentEmbedding<In, Out, X, Matrix, Offset>
-where
-    Matrix: Load<HostTensor<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
-    Offset: Load<HostTensor<f32, m![Out]>>,
-{
-    fn load(context: &mut Context<'_>, stored: Stored<Out, In>) -> Result<Self, LoadError> {
-        let Embedding {
-            weight,
-            bias,
-            shape,
-        } = Embedding::load(context, stored)?;
-        Ok(Self {
-            weight,
-            bias,
-            shape,
-        })
-    }
+    pub weight: Matrix,
+    pub bias: Offset,
+    pub shape: PhantomData<fn() -> (In, Out, X)>,
 }
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Coefficients, Offset>
@@ -916,9 +810,7 @@ impl<In: AxisName, R: AxisName, X: M> Module<&HbmTensor<f32, X, m![R, In]>> for 
 
 /// The time embedding of `t` in `[0, 1]`: `[cos | sin](t f)`, `f_j = 10000^(-j / 128)`, then FP32
 /// projection, SiLU and FP32 projection, each within 2^-17 of each term; a load places `f`.
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(First, Second, Frequencies))]
-#[load(tree)]
+#[derive(DeviceSend)]
 pub struct TimeEmbedding<
     Hidden: AxisName,
     Out: AxisName,
@@ -927,10 +819,10 @@ pub struct TimeEmbedding<
     Second = Embedding<Hidden, Out, X>,
     Frequencies = HbmTensor<f32, X, m![Frequency]>,
 > {
-    frequencies: Frequencies,
-    first: First,
-    second: Second,
-    shape: PhantomData<fn() -> (Hidden, Out, X)>,
+    pub frequencies: Frequencies,
+    pub first: First,
+    pub second: Second,
+    pub shape: PhantomData<fn() -> (Hidden, Out, X)>,
 }
 
 impl<Hidden: AxisName, Out: AxisName, X: M> TimeEmbedding<Hidden, Out, X> {
@@ -945,68 +837,6 @@ impl<Hidden: AxisName, Out: AxisName, X: M> TimeEmbedding<Hidden, Out, X> {
             second,
             shape: PhantomData,
         }
-    }
-}
-
-/// The two projections in their own scopes, the frequencies placed on every chip.
-/// By hand, with the update below: a derived `with` field would rebuild the frequencies in every
-/// update.
-impl<'a, Hidden: AxisName, Out: AxisName, X: M + 'static, Frequencies, First, Second>
-    Load<&'a Checkpoint> for TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>
-where
-    First: Load<&'a Checkpoint>,
-    Second: Load<&'a Checkpoint>,
-    Frequencies: Load<HostTensor<f32, m![Frequency]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let mut children = Children::default();
-            let first = children.ask(cx.field("first", "", |cx| First::load(cx, from)))?;
-            let second = children.ask(cx.field("second", "", |cx| Second::load(cx, from)))?;
-            let (first, second) = children.node(first.zip(second))?;
-            let frequencies = (0..Frequency::SIZE)
-                .map(|j| (-(10000f32.ln()) * j as f32 / Frequency::SIZE as f32).exp());
-            let frequencies: Vec<f32> = frequencies.collect();
-            let frequencies = cx.field("frequencies", "frequencies", |cx| {
-                Frequencies::load(cx, HostTensor::from_vec(frequencies))
-            })?;
-            Ok(Self {
-                frequencies,
-                first,
-                second,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-/// The two projections written in place; the frequencies are no update target.
-impl<'t, 's, Hidden: AxisName, Out: AxisName, X: M, Frequencies, First, Second>
-    Load<(
-        &'t mut TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>,
-        &'s Checkpoint,
-    )> for &'t mut TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>
-where
-    for<'u> &'u mut First: Load<(&'u mut First, &'s Checkpoint)>,
-    for<'u> &'u mut Second: Load<(&'u mut Second, &'s Checkpoint)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (
-            &'t mut TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>,
-            &'s Checkpoint,
-        ),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            cx.field("first", "", |cx| {
-                <&mut First as Load<_>>::load(cx, (&mut into.first, from))
-            })?;
-            cx.field("second", "", |cx| {
-                <&mut Second as Load<_>>::load(cx, (&mut into.second, from))
-            })
-            .map(drop)
-        })?;
-        Ok(into)
     }
 }
 

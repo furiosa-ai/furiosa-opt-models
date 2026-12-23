@@ -12,9 +12,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::linear::{Affine, Unrounded};
-use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 
@@ -29,13 +27,11 @@ pub type Input<C = Chip, X = Hbm> =
 /// accounts for the rest of the decoder. This leaf ignores no checkpoint prefixes.
 /// Quantization weight/bias shapes are `[24, 24, 1, 1, 1]`/`[24]`; embedding
 /// weight/bias shapes are `[2048, 24]`/`[2048]`.
-#[derive(DeviceSend, Load, Residency)]
-#[load(tree)]
-#[residency(children(T, B))]
+#[derive(DeviceSend)]
 pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = HbmTensor<f32, C, BiasLayout>> {
     pub weight: T,
     pub bias: B,
-    shape: PhantomData<fn() -> C>,
+    pub shape: PhantomData<fn() -> C>,
 }
 
 /// Delegate the split-BF16 contraction and FP32 output to the public projection operation.
@@ -76,144 +72,6 @@ where
     }
 }
 
-/// Prepare both host images before loading through the selected storage backend.
-impl<'a, C: M + 'static, T, B> Load<&'a Checkpoint> for Folded<C, T, B>
-where
-    T: Load<HostTensor<bf16, m![{ C }, { Layout }]>>,
-    B: Load<HostTensor<f32, m![{ C }, { BiasLayout }]>>,
-{
-    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let (weight, bias) = Self::folded(from, cx)?;
-            let weight = cx.field("weight", "", |cx| T::load(cx, weight))?;
-            let bias = cx.field("bias", "", |cx| B::load(cx, bias))?;
-            Ok(Self {
-                weight,
-                bias,
-                shape: PhantomData,
-            })
-        })
-    }
-}
-
-/// Both retained leaves form one update rule requiring all four source tensors.
-/// Missing sources defer both writes; complete images write the existing allocations.
-impl<'t, 's, C: M + 'static, T, B> Load<(&'t mut Folded<C, T, B>, &'s Checkpoint)>
-    for &'t mut Folded<C, T, B>
-where
-    for<'u> &'u mut T: Load<(&'u mut T, HostTensor<bf16, m![{ C }, { Layout }]>)>,
-    for<'u> &'u mut B: Load<(&'u mut B, HostTensor<f32, m![{ C }, { BiasLayout }]>)>,
-{
-    fn load(
-        context: &mut Context<'_>,
-        (into, from): (&'t mut Folded<C, T, B>, &'s Checkpoint),
-    ) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            if let Some((weight, bias)) = cx.optional(|cx| Folded::<C, T, B>::folded(from, cx))? {
-                cx.field("weight", "", |cx| {
-                    <&mut T as Load<_>>::load(cx, (&mut into.weight, weight))
-                })?;
-                cx.field("bias", "", |cx| {
-                    <&mut B as Load<_>>::load(cx, (&mut into.bias, bias))
-                })?;
-            }
-            Ok(())
-        })?;
-        Ok(into)
-    }
-}
-
-impl<C: M + 'static, T, B> Folded<C, T, B> {
-    /// Read every dependency even when another is missing, preserving strict update grouping.
-    fn folded(
-        source: &Checkpoint,
-        context: &mut Context<'_>,
-    ) -> Result<
-        (
-            HostTensor<bf16, m![{ C }, { Layout }]>,
-            HostTensor<f32, m![{ C }, { BiasLayout }]>,
-        ),
-        LoadError,
-    > {
-        let mut children = Children::default();
-        let quant = children.ask(rounded(
-            source,
-            context,
-            "post_quant_conv.weight",
-            &[CHANNELS, CHANNELS, 1, 1, 1],
-        ))?;
-        let quant_bias = children.ask(rounded(
-            source,
-            context,
-            "post_quant_conv.bias",
-            &[CHANNELS],
-        ))?;
-        let embed = children.ask(rounded(
-            source,
-            context,
-            "decoder.x_embedder.weight",
-            &[Hidden::SIZE, CHANNELS],
-        ))?;
-        let bias = children.ask(rounded(
-            source,
-            context,
-            "decoder.x_embedder.bias",
-            &[Hidden::SIZE],
-        ))?;
-        let (((quant, quant_bias), embed), bias) =
-            children.node(quant.zip(quant_bias).zip(embed).zip(bias))?;
-        let fold = Fold { quant, quant_bias };
-        let weight = fold.parts(&embed);
-        let bias = fold.bias(&embed, bias);
-        Ok((
-            HostTensor::from_vec(weight.repeat(C::SIZE)),
-            HostTensor::from_vec(bias.repeat(C::SIZE)),
-        ))
-    }
-}
-
-/// The post-quantization affine transform; statistics do not enter this fold.
-struct Fold {
-    quant: Vec<f32>,
-    quant_bias: Vec<f32>,
-}
-
-impl Fold {
-    /// Preserve the middle-channel summation order, then split the FP32 result into BF16 parts.
-    fn parts(&self, embed: &[f32]) -> Vec<bf16> {
-        let mut parts = vec![bf16::from_f32(0.0); Hidden::SIZE * Parts::SIZE];
-        for (row, embedded) in embed.chunks_exact(CHANNELS).enumerate() {
-            for input in 0..CHANNELS {
-                let product: f64 = (0..CHANNELS)
-                    .map(|middle| {
-                        f64::from(embedded[middle])
-                            * f64::from(self.quant[middle * CHANNELS + input])
-                    })
-                    .sum();
-                let value = product as f32;
-                let [high, low] = super::parameters::split(value);
-                let at = row * Parts::SIZE + input;
-                (parts[at], parts[at + CHANNELS], parts[at + 2 * CHANNELS]) = (high, high, low);
-            }
-        }
-        parts
-    }
-
-    /// Add the embedding offset after the FP64 product, then narrow once to FP32.
-    fn bias(&self, embed: &[f32], offsets: Vec<f32>) -> Vec<f32> {
-        embed
-            .chunks_exact(CHANNELS)
-            .zip(offsets)
-            .map(|(embedded, offset)| {
-                let sum: f64 = (0..CHANNELS)
-                    .map(|middle| f64::from(embedded[middle]) * f64::from(self.quant_bias[middle]))
-                    .sum();
-                (sum + f64::from(offset)) as f32
-            })
-            .collect()
-    }
-}
-
 /// Folded coefficients in the public projection's output, input-part order.
 pub type Layout = m![Hidden, Parts];
 
@@ -225,15 +83,3 @@ axes![Parts = 128, Hidden = 2048];
 
 /// Channel count of each video latent before post-quantization projection.
 const CHANNELS: usize = 24;
-
-/// Validate stored shapes, read FP32 values and round through BF16 back to FP32.
-fn rounded(
-    source: &Checkpoint,
-    context: &mut Context<'_>,
-    name: &str,
-    shape: &[usize],
-) -> Result<Vec<f32>, LoadError> {
-    context.field(name, name, |cx| {
-        super::parameters::rounded(source, cx, shape)
-    })
-}

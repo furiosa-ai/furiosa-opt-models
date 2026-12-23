@@ -13,12 +13,9 @@
 //!   `model.embed_vision.*`, `model.embed_audio.*`, the language model ignored.
 
 use furiosa_opt_std::prelude::*;
-use serde::Deserialize;
 
 use super::media::{self, Coordinate};
 use crate::Module;
-use crate::load::Load;
-use crate::models::config::{self, Constant, Literal};
 use crate::ops::embedding::Factorized;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{LayerNorm, UnitRmsNorm};
@@ -86,7 +83,7 @@ const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 /// `pos_norm(patch_ln2(patch_dense(patch_ln1(patch))) + pos[x, 0] + pos[y, 1])`, every sum rounded
 /// to BF16 as Transformers' BF16 forward rounds it; its input is the patches and their x and y
 /// offsets.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct VisionEmbedder<Wide, Norm, Dense, Position> {
     pub patch_ln1: Wide,
     pub patch_dense: Dense,
@@ -119,7 +116,7 @@ where
 /// `Gemma4UnifiedMultimodalEmbedder`: rows normalized by a unit-gain RMS norm, whose checkpoint
 /// stores no weight, and projected into the caller's rows of the text width; its input is the rows
 /// and that destination.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct MultimodalEmbedder<Norm, Projection> {
     pub embedding_pre_projection_norm: Norm,
     pub embedding_projection: Projection,
@@ -146,43 +143,11 @@ type Embedded<R> = HbmTensor<bf16, Chip, m![R, Embed]>;
 
 /// The embedders of the conditional checkpoint without its language model: what a load of the
 /// media encoder alone reads, under `model`.
-#[derive(DeviceSend, Load)]
-#[load(ignore = "language_model")]
+#[derive(DeviceSend)]
 pub struct Embedders<Vision, Image, Audio> {
     pub vision_embedder: Vision,
     pub embed_vision: Image,
     pub embed_audio: Audio,
-}
-
-/// The config values the embedders' widths are fixed to: the text width, the vision embedding
-/// width, the position table, a merged patch of 3 x 16 x 16 pixels pooled 3 x 3, and the audio
-/// frame.
-#[derive(Deserialize)]
-struct Hf {
-    model_type: Literal<"gemma4_unified">,
-    text_config: TextHf,
-    vision_config: VisionHf,
-    audio_config: AudioHf,
-}
-
-#[derive(Deserialize)]
-struct TextHf {
-    hidden_size: config::Size<Text>,
-}
-
-#[derive(Deserialize)]
-struct VisionHf {
-    mm_embed_dim: config::Size<Embed>,
-    mm_posemb_size: config::Size<Positions>,
-    patch_size: Constant<16>,
-    pooling_kernel_size: Constant<3>,
-    rms_norm_eps: f64,
-}
-
-#[derive(Deserialize)]
-struct AudioHf {
-    audio_embed_dim: config::Size<Samples>,
-    rms_norm_eps: f64,
 }
 
 /// An image's or a video frame's patches into the caller's rows.
@@ -309,31 +274,4 @@ impl media::Audio for Encoder<Hbm> {
     type LargeRows = LargeRows;
     type Samples = Samples;
     type AudioState = ();
-}
-
-/// Parse a checkpoint config, refusing widths or norm epsilons the embedders do not compile.
-pub fn parse_config(document: &serde_json::Value) -> std::io::Result<()> {
-    let Hf {
-        model_type: Literal,
-        text_config: TextHf {
-            hidden_size: config::Size { .. },
-        },
-        vision_config:
-            VisionHf {
-                mm_embed_dim: config::Size { .. },
-                mm_posemb_size: config::Size { .. },
-                patch_size: Constant,
-                pooling_kernel_size: Constant,
-                rms_norm_eps: vision,
-            },
-        audio_config:
-            AudioHf {
-                audio_embed_dim: config::Size { .. },
-                rms_norm_eps: audio,
-            },
-    } = config::parse(document)?;
-    let compiled = f64::from(f32::from_bits(EPSILON as u32));
-    config::compiled("vision_config.rms_norm_eps", vision as f32 as f64, compiled)?;
-    config::compiled("audio_config.rms_norm_eps", audio as f32 as f64, compiled)?;
-    Ok(())
 }

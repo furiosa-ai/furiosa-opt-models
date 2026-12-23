@@ -12,21 +12,15 @@
 //!   152064 rows.
 
 use std::fmt;
-use std::io;
 use std::marker::PhantomData;
 
-use serde::Deserialize;
-
 use super::{Geometry, LlamaEmbeddingModel, Qwen2ForCausalLM};
-use crate::load::Named;
-use crate::models::Family;
-use crate::models::config::{self, scaling::Spectrum};
+use crate::Named;
 use crate::models::decoder::attention::{Chunks, Head, KvHeads, PaddedVocabulary, Windows};
-use crate::models::decoder::{Form, launch};
+use crate::models::decoder::{Form, SliceForm, launch};
 use crate::modules::attention::{self, NormalizedQkv};
-use crate::modules::generic::collection::Array;
-use crate::modules::generic::collection::{Stack, View};
-use crate::modules::language::Greedy;
+use crate::modules::language::{self, Greedy};
+use crate::modules::transformer;
 use crate::ops::attention::full::{self, head::Replicated, paged};
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth, scale};
 use crate::ops::embedding::Embedding;
@@ -41,7 +35,7 @@ use crate::ops::swiglu;
 use crate::specialize::attention::Decode;
 use crate::tensor::axis::{self, Limit};
 use crate::tensor::form::Weight;
-use crate::tensor::memory::Memory;
+use crate::tensor::memory::{Hbm, Layered, Memory, StackedMemory};
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use catalog::Depth;
@@ -74,10 +68,19 @@ type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 pub trait Front {
     /// The norm of each query or key head of the catalog's layer: `Norm`, or none, `()`.
     type HeadNorm<Norm>;
+
+    fn slice_head_norm<T, U>(
+        norm: &Self::HeadNorm<T>,
+        f: impl FnOnce(&T) -> U,
+    ) -> Self::HeadNorm<U>;
 }
 
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = Norm;
+
+    fn slice_head_norm<T, U>(norm: &T, f: impl FnOnce(&T) -> U) -> U {
+        f(norm)
+    }
 }
 
 type Intermediate<S> = <S as Geometry>::Intermediate;
@@ -163,117 +166,6 @@ impl Geometry for Size<"8B"> {
     const TIED_EMBEDDINGS: bool = false;
 }
 
-/// What a Qwen3 checkpoint's config declares that its size fixes, and the features Qwen3 does not
-/// serve.
-#[derive(Deserialize)]
-pub struct Config {
-    hidden_size: usize,
-    intermediate_size: usize,
-    num_hidden_layers: usize,
-    num_attention_heads: usize,
-    num_key_value_heads: usize,
-    head_dim: usize,
-    vocab_size: usize,
-    rms_norm_eps: f64,
-    #[serde(flatten, deserialize_with = "config::flattened")]
-    rope: Spectrum,
-    #[serde(default)]
-    tie_word_embeddings: bool,
-    #[serde(default)]
-    use_sliding_window: bool,
-    #[serde(default)]
-    attention_bias: bool,
-    #[serde(default)]
-    quantization_config: Option<serde_json::Value>,
-}
-
-/// A config is of a size when it declares the size's values, at most its compiled vocabulary rows,
-/// a spectrum the rotary op holds and none of the features Qwen3 does not serve. A longer declared
-/// context is served up to the compiled one, the window the paging constants hold.
-impl<const N: &'static str> TryFrom<Config> for Size<N>
-where
-    Self: Geometry,
-{
-    type Error = io::Error;
-
-    fn try_from(config: Config) -> io::Result<Self> {
-        let invalid = |reason: String| io::Error::new(io::ErrorKind::InvalidData, reason);
-        let unsupported = |reason: &str| io::Error::new(io::ErrorKind::Unsupported, reason);
-        let heads = <Self as Geometry>::KvHeads::SIZE;
-        let fixed = [
-            (
-                "hidden_size",
-                config.hidden_size,
-                <Self as Geometry>::Hidden::SIZE,
-            ),
-            (
-                "intermediate_size",
-                config.intermediate_size,
-                <Self as Geometry>::Intermediate::SIZE,
-            ),
-            ("num_hidden_layers", config.num_hidden_layers, Self::LAYERS),
-            ("num_key_value_heads", config.num_key_value_heads, heads),
-            (
-                "num_attention_heads",
-                config.num_attention_heads,
-                heads * <Self as Geometry>::Groups::SIZE,
-            ),
-            ("head_dim", config.head_dim, <Self as Geometry>::Head::SIZE),
-        ];
-        if let Some((key, declared, held)) = fixed
-            .into_iter()
-            .find(|(_, declared, held)| declared != held)
-        {
-            return Err(invalid(format!(
-                "{key}: {declared}, the size {N} holds {held}"
-            )));
-        }
-        let rows = <Self as Geometry>::Vocabulary::SIZE;
-        if !(1..=rows).contains(&config.vocab_size) {
-            return Err(invalid(format!(
-                "vocab_size: {}, the size compiles {rows} rows",
-                config.vocab_size
-            )));
-        }
-        if (config.rms_norm_eps as f32).to_bits() as usize != Self::EPSILON {
-            return Err(invalid(format!(
-                "rms_norm_eps: {}, another than the size's",
-                config.rms_norm_eps
-            )));
-        }
-        if config.tie_word_embeddings != Self::TIED_EMBEDDINGS {
-            return Err(invalid(format!(
-                "tie_word_embeddings: {}, the size ties: {}",
-                config.tie_word_embeddings,
-                Self::TIED_EMBEDDINGS
-            )));
-        }
-        if config.quantization_config.is_some() {
-            return Err(unsupported(
-                "quantization_config: the size's lines here read BF16 checkpoints",
-            ));
-        }
-        // The load binds this spectrum, so one it cannot bind is refused before a weight is read.
-        config
-            .rope
-            .bind::<<Self as Geometry>::Head, <Self as Geometry>::Head>()?;
-        match (config.use_sliding_window, config.attention_bias) {
-            (true, _) => Err(unsupported(
-                "use_sliding_window: Qwen3 attends the whole history",
-            )),
-            (_, true) => Err(unsupported("attention_bias: Qwen3 projects without biases")),
-            (false, false) => Ok(Size),
-        }
-    }
-}
-
-impl<const N: &'static str> Family for Size<N>
-where
-    Self: Geometry,
-{
-    type Hf = Config;
-}
-
 // The rotary tiles of a launch's 1024 rows.
 axes![Slots = 8];
 
@@ -351,7 +243,6 @@ pub type Qwen3ForCausalLM<
     Add,
     Head,
     const DEPTH: usize,
-    Kind = Array,
 > = Qwen2ForCausalLM<
     Embedding,
     attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
@@ -365,7 +256,6 @@ pub type Qwen3ForCausalLM<
     Add,
     Head,
     DEPTH,
-    Kind,
 >;
 
 /// Source: SGLang `python/sglang/srt/models/qwen3_rm.py`.
@@ -531,23 +421,11 @@ pub type Layer<S, P, C, X> = super::Qwen2Layer<
 
 /// The family's causal model of `N` layers over `ModelSize`'s axes and `Projection`'s weights:
 /// `Qwen3ForCausalLM`, or `LlamaForCausalLM` as Qwen2's.
-type Bound<ModelSize, Projection, Element, Mem, const N: usize> = Qwen2ForCausalLM<
+type Bound<ModelSize, Projection, Element, Mem, const N: usize> = language::Decoder<
     Embed<ModelSize, Mem>,
-    Heads<ModelSize, Projection, Mem>,
-    Rotary<HeadOf<ModelSize>, HeadOf<ModelSize>, Element>,
-    Scatter,
-    Gather,
-    Attend<ModelSize>,
-    Named<
-        "o_proj",
-        <Projection as Form>::Output<<ModelSize as Geometry>::Queries, Hidden<ModelSize>, Mem>,
-    >,
-    Ffn<ModelSize, Projection, Mem>,
+    Layer<ModelSize, Projection, Element, Layered<N, Mem>>,
     Norm<ModelSize, Hidden<ModelSize>, Mem>,
-    Add,
     LmHead<ModelSize, Mem>,
-    N,
-    Stack,
 >;
 
 impl<
@@ -559,7 +437,6 @@ impl<
 > Depth<ModelSize, Projection, Element, Mem> for [(); N]
 where
     swiglu::Down<Intermediate<ModelSize>>: AxisName,
-    Layer<ModelSize, Projection, Element, Mem>: View<N>,
 {
     type Catalog = Bound<ModelSize, Projection, Element, Mem, N>;
     type Body = Bound<ModelSize, Projection, Element, Mem, N>::Body;
@@ -574,6 +451,86 @@ pub type Catalog<ModelSize, Projection, Element, Mem> =
 pub type CatalogBody<ModelSize, Projection, Element, Mem> =
     <<ModelSize as Geometry>::Layers<()> as Depth<ModelSize, Projection, Element, Mem>>::Body;
 
+pub(crate) fn layer<S, P, C, X, H, const E: usize, const N: usize>(
+    stack: &Layer<S, P, C, Layered<N, X>>,
+    index: usize,
+) -> Layer<S, P, C, Hbm>
+where
+    S: Geometry<
+            Hidden = H,
+            Norm<H, Layered<N, X>> = RmsNorm<
+                H,
+                E,
+                Chip,
+                Weight<m![H], Chip, <Layered<N, X> as Memory>::Tensor<bf16, Chip, m![H]>>,
+            >,
+            Norm<H, Hbm> = RmsNorm<H, E, Chip>,
+        > + Front
+        + 'static,
+    H: AxisName,
+    P: SliceForm,
+    C: Scalar,
+    X: StackedMemory,
+    swiglu::Down<Intermediate<S>>: AxisName,
+{
+    let slice_norm = |norm: &S::Norm<H, Layered<N, X>>| {
+        RmsNorm::new(Weight::new(X::slice(&norm.weight.tensor, index)))
+    };
+    let slice_head = |norm: &HeadNorm<S, Layered<N, X>>| full::HeadNorm {
+        weight: Weight::new(X::slice(&norm.weight.tensor, index)),
+        epsilon: norm.epsilon,
+        head: PhantomData,
+    };
+    let attn = &stack.self_attn;
+    let qkv = &attn.qkv.projection;
+    let projection = attention::Projection {
+        query: Named(P::query::<Hidden<S>, QueryHeads<S>, HeadOf<S>, X, N>(
+            &qkv.projection.query.0,
+            index,
+        )),
+        key: Named(P::key::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X, N>(
+            &qkv.projection.key.0,
+            index,
+        )),
+        value: Named(P::value::<Hidden<S>, KvHeadsOf<S>, HeadOf<S>, X, N>(
+            &qkv.projection.value.0,
+            index,
+        )),
+    };
+    let qkv = NormalizedQkv {
+        projection,
+        query_norm: S::slice_head_norm(&qkv.query_norm, |n| Named(slice_head(&n.0))),
+        key_norm: S::slice_head_norm(&qkv.key_norm, |n| Named(slice_head(&n.0))),
+    };
+    let self_attn = attention::Attention {
+        qkv: attention::Positioned {
+            projection: qkv,
+            positions: Rotary::new(),
+        },
+        cache: attention::KeyValue {
+            write: Scatter,
+            read: Gather,
+        },
+        attend: full::Attention::default(),
+        output: Named(P::output::<S::Queries, Hidden<S>, X, N>(
+            &attn.output.0,
+            index,
+        )),
+    };
+    let mlp = swiglu::Mlp::new(
+        P::gate_up::<Hidden<S>, Intermediate<S>, X, N>(&stack.mlp.gate_up, index),
+        P::down::<Hidden<S>, Intermediate<S>, X, N>(&stack.mlp.down, index),
+    );
+    transformer::PreNorm {
+        input_layernorm: slice_norm(&stack.input_layernorm),
+        self_attn,
+        attention_add: Add,
+        post_attention_layernorm: slice_norm(&stack.post_attention_layernorm),
+        mlp,
+        mlp_add: Add,
+    }
+}
+
 /// The wide tiles of the size `S`'s work: as many as a call of its rows takes when every row
 /// attends the whole context `S` is compiled for, so its call's work holds whatever it admits.
 pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
@@ -583,98 +540,7 @@ pub(crate) const fn tiles<S: Geometry + Decode + 'static>() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::{Checkpoint, Load};
-    use crate::models::decoder::form;
     use crate::ops::index::table::FIELDS;
-    use crate::tensor::memory::Hbm;
-    use serde_json::{Value, json};
-
-    /// The BF16 instance of the catalog loads from a checkpoint, as the FP8 one does.
-    #[test]
-    fn bf16_catalog_loads() {
-        fn loads<T: for<'a> Load<&'a Checkpoint>>() {}
-        loads::<Catalog<Size<"0.6B">, form::Affine, bf16, Hbm>>();
-        loads::<Catalog<Size<"8B">, form::Affine, bf16, Hbm>>();
-    }
-
-    /// Qwen3-0.6B's config at the pinned revision, with `fields` over it.
-    fn config(fields: Value) -> Value {
-        let mut document = json!({
-            "hidden_size": 1024, "intermediate_size": 3072, "num_hidden_layers": 28,
-            "num_attention_heads": 16, "num_key_value_heads": 8, "head_dim": 128,
-            "vocab_size": 151936, "rms_norm_eps": 1e-6, "max_position_embeddings": 40960,
-            "rope_scaling": null, "rope_theta": 1000000, "tie_word_embeddings": true,
-            "use_sliding_window": false, "attention_bias": false,
-        });
-        let object = document.as_object_mut().unwrap();
-        object.extend(fields.as_object().unwrap().clone());
-        document
-    }
-
-    fn refusal<S: Family>(document: &Value) -> Option<io::ErrorKind> {
-        S::parse(document).err().map(|error| error.kind())
-    }
-
-    /// Qwen's YaRN recipe: four times the 32768 positions Qwen3 was trained on.
-    fn yarn() -> Value {
-        json!({"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768})
-    }
-
-    /// A size takes YaRN and linear spectra in either spelling, defaults included, serving a longer
-    /// context up to its compiled one; a spectrum the rotary op does not hold is unsupported.
-    #[test]
-    fn serves_rescaled_spectra_up_to_the_compiled_context() {
-        let mut nested = yarn();
-        nested["rope_theta"] = json!(1000000);
-        let extended = |rope: Value, positions: usize| {
-            config(json!({"rope_scaling": rope, "max_position_embeddings": positions}))
-        };
-        let mut transformers = config(json!({"max_position_embeddings": 131072}));
-        let object = transformers.as_object_mut().unwrap();
-        object.remove("rope_theta");
-        object.remove("rope_scaling");
-        object.insert("rope_parameters".into(), nested);
-        let linear = |factor: f64| json!({"rope_type": "linear", "factor": factor});
-        let untrained = json!({"rope_type": "yarn", "factor": 4.0});
-        let mut ratio = yarn();
-        ratio["factor"] = Value::Null;
-        let unsupported = Some(io::ErrorKind::Unsupported);
-        for (document, kind) in [
-            (config(json!({})), None),
-            (extended(yarn(), 131072), None),
-            (extended(untrained, 131072), None),
-            (extended(ratio, 131072), None),
-            (transformers, None),
-            (extended(linear(3.2), 40960), None),
-            (extended(yarn(), 131073), None),
-            (extended(linear(3.3), 40960), None),
-            (
-                extended(json!({"rope_type": "dynamic", "factor": 2.0}), 40960),
-                unsupported,
-            ),
-            (
-                extended(json!({"rope_type": "longrope", "factor": 2.0}), 40960),
-                unsupported,
-            ),
-            (config(json!({"partial_rotary_factor": 0.5})), unsupported),
-        ] {
-            assert_eq!(refusal::<Size<"0.6B">>(&document), kind, "{document}");
-        }
-        let eight = |fields: Value| {
-            let mut document = config(json!({
-                "hidden_size": 4096, "intermediate_size": 12288, "num_hidden_layers": 36,
-                "num_attention_heads": 32, "tie_word_embeddings": false,
-            }));
-            document
-                .as_object_mut()
-                .unwrap()
-                .extend(fields.as_object().unwrap().clone());
-            document
-        };
-        assert_eq!(refusal::<Size<"8B">>(&eight(json!({}))), None);
-        let past = eight(json!({"rope_scaling": yarn(), "max_position_embeddings": 40961}));
-        assert_eq!(refusal::<Size<"8B">>(&past), None);
-    }
 
     /// A call of a size's rows, each attending its whole compiled context, plans within the tiles
     /// the size's launch work is compiled for, under either tiling.
@@ -700,117 +566,5 @@ mod tests {
             launch::Work::<Size<"8B">>::sequential::<Rows<Size<"8B">>>(&large, &ids, tiling)
                 .unwrap();
         }
-    }
-
-    /// `Qwen/Qwen3-0.6B`'s config.json at revision c1899de289a04d12100db370d81485cdf75e47ca.
-    fn published() -> Value {
-        json!({
-            "architectures": ["Qwen3ForCausalLM"], "attention_bias": false, "attention_dropout": 0.0,
-            "bos_token_id": 151643, "eos_token_id": 151645, "head_dim": 128, "hidden_act": "silu",
-            "hidden_size": 1024, "initializer_range": 0.02, "intermediate_size": 3072,
-            "max_position_embeddings": 40960, "max_window_layers": 28, "model_type": "qwen3",
-            "num_attention_heads": 16, "num_hidden_layers": 28, "num_key_value_heads": 8,
-            "rms_norm_eps": 1e-06, "rope_scaling": null, "rope_theta": 1000000,
-            "sliding_window": null, "tie_word_embeddings": true, "torch_dtype": "bfloat16",
-            "transformers_version": "4.51.0", "use_cache": true, "use_sliding_window": false,
-            "vocab_size": 151936
-        })
-    }
-
-    /// The 0.6B size reads its published config; a config declaring another value the size
-    /// fixes, a vocabulary of no row or past its rows, or a feature Qwen3 does not serve is refused
-    /// by its field.
-    #[test]
-    fn size_refuses_what_it_does_not_serve() {
-        let parse = |document: &Value| <Size<"0.6B"> as Family>::parse(document).map(drop);
-        parse(&published()).unwrap();
-        use io::ErrorKind::{InvalidData, Unsupported};
-        let rows = "the size compiles 152064 rows";
-        for (key, value, kind, reason) in [
-            (
-                "hidden_size",
-                json!(1000),
-                InvalidData,
-                "hidden_size: 1000, the size 0.6B holds 1024".to_owned(),
-            ),
-            (
-                "intermediate_size",
-                json!(1),
-                InvalidData,
-                "intermediate_size: 1, the size 0.6B holds 3072".into(),
-            ),
-            (
-                "num_hidden_layers",
-                json!(1),
-                InvalidData,
-                "num_hidden_layers: 1, the size 0.6B holds 28".into(),
-            ),
-            (
-                "num_key_value_heads",
-                json!(1),
-                InvalidData,
-                "num_key_value_heads: 1, the size 0.6B holds 8".into(),
-            ),
-            (
-                "num_attention_heads",
-                json!(1),
-                InvalidData,
-                "num_attention_heads: 1, the size 0.6B holds 16".into(),
-            ),
-            (
-                "head_dim",
-                json!(64),
-                InvalidData,
-                "head_dim: 64, the size 0.6B holds 128".into(),
-            ),
-            (
-                "vocab_size",
-                json!(0),
-                InvalidData,
-                format!("vocab_size: 0, {rows}"),
-            ),
-            (
-                "vocab_size",
-                json!(152065),
-                InvalidData,
-                format!("vocab_size: 152065, {rows}"),
-            ),
-            (
-                "rms_norm_eps",
-                json!(1e-5),
-                InvalidData,
-                "rms_norm_eps: 0.00001, another than the size's".into(),
-            ),
-            (
-                "tie_word_embeddings",
-                json!(false),
-                InvalidData,
-                "tie_word_embeddings: false, the size ties: true".into(),
-            ),
-            (
-                "use_sliding_window",
-                json!(true),
-                Unsupported,
-                "use_sliding_window: Qwen3 attends the whole history".into(),
-            ),
-            (
-                "attention_bias",
-                json!(true),
-                Unsupported,
-                "attention_bias: Qwen3 projects without biases".into(),
-            ),
-        ] {
-            let mut document = published();
-            document[key] = value.clone();
-            let error = parse(&document).unwrap_err();
-            assert_eq!(
-                (error.kind(), error.to_string()),
-                (kind, reason),
-                "{key}: {value}"
-            );
-        }
-        let mut widest = published();
-        widest["vocab_size"] = json!(152064);
-        parse(&widest).unwrap();
     }
 }

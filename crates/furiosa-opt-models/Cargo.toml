@@ -13,7 +13,14 @@ readme = "README.md"
 [dependencies]
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 futures-executor = "0.3"
+half = "2"
+memmap2 = "0.9"
+ndarray = "0.15"
+rayon = "1"
 safetensors = "=0.4.5"
+serde = { version = "1", features = ["derive"] }
+serde_path_to_error = "0.1"
+tracing = "0.1"
 furiosa-opt-kernels = { path = "../furiosa-opt-kernels", version = "0.1.0" }
 furiosa-opt-std = { workspace = true }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
@@ -27,7 +34,6 @@ tracing-core = "0.1"
 tokio = { version = "1", features = ["sync"] }
 furiosa-opt-kernels = { path = "../furiosa-opt-kernels", features = ["test-support"] }
 tempfile = "3"
-tracing = "0.1"
 tracing-chrometrace = "0.2"
 tracing-subscriber = { version = "0.3", features = ["registry"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }

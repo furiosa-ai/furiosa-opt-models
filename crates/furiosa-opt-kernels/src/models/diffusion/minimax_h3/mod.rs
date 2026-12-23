@@ -8,15 +8,10 @@
 
 use crate::tensor::parallel::Parallel;
 
-pub use config::{Config, Shifts, Statistics};
-pub use inputs::{Component, Inputs, Layout};
-
 pub mod audio;
-pub mod config;
 pub mod denoiser;
 pub mod embeddings;
 pub mod host;
-mod inputs;
 pub mod joint;
 pub mod packing;
 pub mod positions;

@@ -7,31 +7,19 @@
 //!   then runs the body on the call's tokens.
 //! - A causal model has no call of its own: its body runs, then its head reads the kept rows.
 
-use std::io;
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
-
-use serde::Deserialize;
 
 use super::hybrid::{
     Glm5NextForCausalLM, GraniteMoeHybridForCausalLM, K3DSparkModel, OlmoHybridForCausalLM,
 };
-use crate::load::{self, Checkpoint, Load, LoadError};
-use crate::models::config::{
-    self,
-    scaling::{Spectra, Spectrum},
-};
+use crate::Module;
 use crate::models::decoder::form;
-use crate::modules::attention::key_value;
+use crate::modules::generic::{Either, Interleave, Layers, Repeat, Unrolled};
 use crate::modules::language::{self, Greedy};
 use crate::modules::{
-    attention, diffusion, feedforward,
-    generic::collection::{Array, Collected},
-    mixing, recurrent, speculative, transformer,
+    attention, diffusion, feedforward, mixing, recurrent, speculative, transformer,
 };
-use crate::ops::rotary::{self, PairFrequencies, SplitHalf};
-use crate::tensor::memory::{Memory, residency::Residency};
-use crate::{Either, Interleave, Layers, Module, Repeat, Unrolled};
+use crate::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 use qwen3::Qwen3ForCausalLM;
 
@@ -44,7 +32,7 @@ pub mod olmoe;
 pub mod qwen3;
 pub mod qwen3_moe;
 
-#[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
+#[derive(Clone, Copy, Default, DeviceSend)]
 pub struct NoPosition;
 
 impl<X, Y> Module<(X, Y)> for NoPosition {
@@ -55,8 +43,7 @@ impl<X, Y> Module<(X, Y)> for NoPosition {
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Embedding, Norm))]
+#[derive(DeviceSend)]
 pub struct NormalizedEmbedding<Embedding, Norm>(pub Embedding, pub Norm);
 
 impl<Args, Embedded, O, Embedding, Norm> Module<Args> for NormalizedEmbedding<Embedding, Norm>
@@ -72,14 +59,10 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Text, Audio, Sum))]
+#[derive(DeviceSend)]
 pub struct DualEmbedding<Text, Audio, Sum> {
-    #[load(rename = "")]
     pub text: Text,
-    #[load(rename = "")]
     pub audio: Audio,
-    #[load(rename = "")]
     pub sum: Sum,
 }
 
@@ -98,12 +81,9 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Encoder, Projection))]
+#[derive(DeviceSend)]
 pub struct ProjectedEncoder<Encoder, Projection> {
-    #[load(rename = "")]
     pub encoder: Encoder,
-    #[load(rename = "")]
     pub projection: Projection,
 }
 
@@ -120,12 +100,9 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Embedding, Input))]
+#[derive(DeviceSend)]
 pub struct DepthEmbeddingInput<Embedding, Input> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "")]
     pub input: Input,
 }
 
@@ -142,12 +119,9 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(First, Second))]
+#[derive(DeviceSend)]
 pub struct DualHead<First, Second> {
-    #[load(rename = "")]
     pub first: First,
-    #[load(rename = "")]
     pub second: Second,
 }
 
@@ -165,14 +139,10 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(First, Second, Merge))]
+#[derive(DeviceSend)]
 pub struct MergedDualHead<First, Second, Merge> {
-    #[load(rename = "")]
     pub first: First,
-    #[load(rename = "")]
     pub second: Second,
-    #[load(rename = "")]
     pub merge: Merge,
 }
 
@@ -191,8 +161,7 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Norm, Scale))]
+#[derive(DeviceSend)]
 pub struct ScaledQueryNorm<Norm, Scale>(pub Norm, pub Scale);
 
 impl<I, Normalized, O, Norm, Scale> Module<I> for ScaledQueryNorm<Norm, Scale>
@@ -208,8 +177,7 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Gate, Activation))]
+#[derive(DeviceSend)]
 pub struct ActivatedGate<Gate, Activation>(pub Gate, pub Activation);
 
 impl<I, Projected, O, Gate, Activation> Module<I> for ActivatedGate<Gate, Activation>
@@ -225,16 +193,11 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Attention, Gate, Multiply, Project))]
+#[derive(DeviceSend)]
 pub struct GatedAttention<Attention, Gate, Multiply, Project> {
-    #[load(rename = "")]
     pub attention: Attention,
-    #[load(rename = "")]
     pub gate: Gate,
-    #[load(rename = "")]
     pub multiply: Multiply,
-    #[load(rename = "")]
     pub project: Project,
 }
 
@@ -263,12 +226,9 @@ where
     }
 }
 
-#[derive(DeviceSend, Load, Residency)]
-#[residency(children(Embedding, Body))]
+#[derive(DeviceSend)]
 pub struct StreamEmbedding<Embedding, Body> {
-    #[load(rename = "")]
     pub embedding: Embedding,
-    #[load(rename = "")]
     pub body: Body,
 }
 
@@ -333,31 +293,29 @@ pub trait Geometry {
 
 /// A causal language model of size `G` whose projections hold form `P`: the base model, then the
 /// head that reads its rows.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ForCausalLM<G: Geometry, Model, Head, P = form::Affine> {
     pub size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     pub form: PhantomData<P>,
     pub model: Model,
-    #[load(tied = "model.embed_tokens", config = "tie_word_embeddings")]
     pub lm_head: Head,
 }
 
 /// The base model of size `G` whose projections hold form `P`: the body, and the constants that
 /// prepare each call's attention context.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Model<G: Geometry, Body, Rotary, P = form::Affine> {
     pub size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
     pub form: PhantomData<P>,
-    #[load(rename = "")]
     pub body: Body,
     pub rotary_emb: Rotary,
 }
 
 /// A sequence classifier of size `G` whose projections hold form `P`: the base model, then the
 /// scores of its last row.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct ForSequenceClassification<G: Geometry, Model, Score, P = form::Affine> {
     pub size: PhantomData<G>,
     /// The form of the body's projections, by which a line's scope admits a checkpoint.
@@ -373,88 +331,6 @@ pub trait LayerType {
 
 impl LayerType for () {
     const NAME: Option<&'static str> = None;
-}
-
-/// The rotary constants a checkpoint's config binds: its spectrum's pair frequencies and
-/// amplitude, over the positions it serves, as no checkpoint stores them.
-impl<
-    'a,
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    X: Memory,
-    Chips: M + 'static,
-    Rotated: AxisName,
-    Layer: LayerType,
-> Load<&'a Checkpoint>
-    for key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
-where
-    Self: for<'f> Load<(&'f PairFrequencies<Rotated>, usize)>,
-{
-    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        #[derive(Deserialize)]
-        struct Trained {
-            max_position_embeddings: NonZeroUsize,
-        }
-        context.checkpoint(from, |cx| {
-            let (spectrum, trained) = match Layer::NAME {
-                None => {
-                    let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
-                    let trained: Trained = config::parse(from.config()).map_err(refusal)?;
-                    (spectrum, trained.max_position_embeddings)
-                }
-                Some(layer) => {
-                    let (_, spectra) = cx.config_value(from, "rope_parameters")?;
-                    let spectra = serde_json::json!({ "rope_parameters": spectra });
-                    let spectrum = config::parse::<Spectra>(&spectra)
-                        .map_err(refusal)?
-                        .of(layer)
-                        .map_err(refusal)?
-                        .ok_or_else(|| LoadError::Unsupported {
-                            name: "config.json:rope_parameters".into(),
-                            reason: format!("layer type {layer:?} has no rotary spectrum"),
-                        })?;
-                    let key = match layer {
-                        "sliding_attention" => "sliding_window",
-                        _ => "max_position_embeddings",
-                    };
-                    let (_, trained) = cx.config_value(from, key)?;
-                    (spectrum, config::parse(trained).map_err(refusal)?)
-                }
-            };
-            let frequencies = spectrum.bind::<Head, Rotated>().map_err(refusal)?;
-            let positions = spectrum.context(trained);
-            Load::load(cx, (&frequencies, positions))
-        })
-    }
-}
-
-/// The rotation of every position a table holds under the spectrum a checkpoint's config binds,
-/// as no checkpoint stores it.
-impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
-    for SplitHalf<Head, rotary::group::Table<Position, rotary::Row<Head>>>
-{
-    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
-            let frequencies = spectrum.bind::<Head, Head>().map_err(refusal)?;
-            Load::load(cx, &frequencies)
-        })
-    }
-}
-
-impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
-    for SplitHalf<Head, rotary::group::HostTable<Position, rotary::Row<Head>>>
-{
-    fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        context.checkpoint(from, |cx| {
-            let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
-            let frequencies = spectrum.bind::<Head, Head>().map_err(refusal)?;
-            Load::load(cx, &frequencies)
-        })
-    }
 }
 
 impl<G: Geometry, Model, Projection, Select, P>
@@ -1868,7 +1744,7 @@ pub type Exaone4ForCausalLM<
     Head,
     const ROTARY_LAYERS: usize,
     const NOPE_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     Embedding,
     Interleave<
@@ -2074,7 +1950,7 @@ pub type Gemma3nForCausalLM<
     Head,
     const PRODUCER_LAYERS: usize,
     const READER_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::Readout<
     language::Normalized<
         StreamEmbedding<
@@ -2232,7 +2108,7 @@ pub type JetNemotronForCausalLM<
     Head,
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = OlmoHybridForCausalLM<
     Embedding,
     attention::NormalizedQkv<Qkv, QueryNorm, KeyNorm>,
@@ -2283,7 +2159,7 @@ pub type KimiK3MTPModel<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = speculative::Indexed<
     K3DSparkModel<
         Embedding,
@@ -2395,7 +2271,7 @@ pub(crate) type MuseGlimmerBody<
     Add,
     const ROTARY_LAYERS: usize,
     const NOPE_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = Interleave<
     (
         [GatedSandwichLayer<
@@ -2460,7 +2336,7 @@ pub type MuseGlimmerForCausalLM<
     Head,
     const ROTARY_LAYERS: usize,
     const NOPE_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = language::CausalLm<
     NormalizedEmbedding<Embedding, EmbeddingNorm>,
     MuseGlimmerBody<
@@ -2582,7 +2458,7 @@ pub type NemotronHForCausalLM<
     const ATTENTION_LAYERS: usize,
     const RECURRENT_LAYERS: usize,
     const FEEDFORWARD_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = GraniteMoeHybridForCausalLM<
     Embedding,
     Norm,
@@ -2686,10 +2562,9 @@ pub type Qwen2ForCausalLM<
     Add,
     Head,
     const DEPTH: usize,
-    Kind = Array,
 > = language::Decoder<
     Embedding,
-    Collected<Kind, Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add>, DEPTH>,
+    [Qwen2Layer<Qkv, Position, Write, Read, Attend, Project, Mlp, Norm, Add>; DEPTH],
     Norm,
     Head,
 >;
@@ -2721,7 +2596,7 @@ pub type Qwen4ExpForCausalLM<
     Head,
     const FIRST_LAYERS: usize,
     const SECOND_LAYERS: usize,
-    const ORDER: &'static [crate::Branch],
+    const ORDER: &'static [crate::modules::generic::Branch],
 > = Glm5NextForCausalLM<
     language::NgramEmbedding<Embedding, Ngram, Add>,
     Expand,
@@ -2750,21 +2625,12 @@ pub type Qwen4ExpForCausalLM<
     ORDER,
 >;
 
-/// A config parse's refusal as a load's: unsupported, or invalid data.
-fn refusal(error: io::Error) -> LoadError {
-    let (name, reason) = ("config.json".into(), error.to_string());
-    match error.kind() {
-        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-        _ => LoadError::InvalidData { name, reason },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Branch;
     use crate::models::vision_language::MuseGlimmerForConditionalGeneration;
     use crate::modules::attention::{Attention, Context, KeyValue, NormalizedQkv, Positioned};
+    use crate::modules::generic::Branch;
     use crate::modules::language::{Backbone, Normalized, Readout};
     use crate::modules::multimodal::InputEmbedding;
     use crate::tests::DEVICE;

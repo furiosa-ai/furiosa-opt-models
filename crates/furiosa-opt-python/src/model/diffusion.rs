@@ -3,10 +3,9 @@
 use super::Checkpoint;
 use crate::Error;
 use crate::tensor::{Device, Tensor};
-use furiosa_opt_kernels::tensor::memory::Dtype;
-use furiosa_opt_models as root;
 use furiosa_opt_models::diffusion as engine;
 use furiosa_opt_models::residency::{SharedDevice, block_on};
+use furiosa_opt_models::{self as root, Dtype};
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;

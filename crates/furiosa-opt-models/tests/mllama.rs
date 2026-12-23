@@ -7,8 +7,8 @@ mod common;
 
 use std::io;
 
-use furiosa_opt_kernels::models::Family;
 use furiosa_opt_kernels::models::vision_language::mllama;
+use furiosa_opt_models::config::Family;
 use furiosa_opt_models::{Decoder, LoadError, Storage, decoder};
 use serde_json::{Value, json};
 

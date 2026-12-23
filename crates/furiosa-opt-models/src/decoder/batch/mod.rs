@@ -18,8 +18,8 @@ use super::{
     Adapter, Batch, Binding, Cache, Group, Input, Keep, Kind, Limits, Mask, Position, SLOTS,
     cache::Slot,
 };
+use crate::tensor::Dtype;
 use furiosa_opt_kernels::ops::index::{copy, table::FIELDS};
-use furiosa_opt_kernels::tensor::memory::Dtype;
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
 
@@ -502,7 +502,7 @@ mod tests {
     use super::super::cache::{Distribution, Window};
     use super::super::{History, Override, Pool, Sequence, Spec};
     use super::*;
-    use furiosa_opt_kernels::tensor::memory::{Hbm, Tensor};
+    use crate::{Hbm, Tensor};
 
     /// One paged group of one layer whose blocks hold `block` tokens, and no adapter.
     fn limits(block: usize) -> Limits {

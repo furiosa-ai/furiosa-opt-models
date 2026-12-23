@@ -1,16 +1,14 @@
 //! The gated residual: a branch, times a gate, added to the residual stream.
 
 use crate::Module;
-use crate::load::Load;
 use crate::ops::image::{Rows, Vector};
 use crate::ops::index::packed::{self, Join, Packed, Table};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
 use crate::ops::normalization::adaptive::rows;
-use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 
 /// Add a residual multiplied by a broadcast scalar or per-channel gate.
-#[derive(Default, DeviceSend, Load, Residency)]
+#[derive(Default, DeviceSend)]
 pub struct Add;
 
 impl<W: AxisName, R: AxisName> Module<(&Rows<W, R>, &Rows<W, R>, &Vector<W>)> for Add {
