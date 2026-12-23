@@ -58,14 +58,16 @@ pub type Layer<P = Parallel<4>, X = Hbm> =
 /// Separate Q/K/V projections, per-head Q/K gains, rotary positions, and causal self-attention.
 pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
     attention::Positioned<
-        attention::NormalizedQkv<
-            attention::Projection<
-                Named<"q_proj", BlockedHeads<QueryWidth, Queries, P, X>>,
-                Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
-                Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+        DeferredQkv<
+            attention::NormalizedQkv<
+                attention::Projection<
+                    Named<"q_proj", BlockedHeads<QueryWidth, Queries, P, X>>,
+                    Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
+                    Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
+                >,
+                Named<"q_norm", PerRow<Norm<Head, P, X>>>,
+                Named<"k_norm", PerRow<Norm<Head, P, X>>>,
             >,
-            Named<"q_norm", PerRow<Norm<Head, P, X>>>,
-            Named<"k_norm", PerRow<Norm<Head, P, X>>>,
         >,
         decoder::Position<Group, bf16, Chips<P>>,
     >,
@@ -95,6 +97,22 @@ type Norm<W, P, X> = RmsNorm<
     Chips<P>,
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
 >;
+/// Bridges borrowed attention inputs to owned Q/K normalization on panel-resident heads.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Qkv))]
+pub struct DeferredQkv<Qkv>(pub Qkv);
+
+impl<X, O, Qkv> Module<&X> for DeferredQkv<Qkv>
+where
+    Qkv: for<'x> Module<(&'x X,), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, hidden: &X) -> O {
+        self.0.forward(device, (hidden,))
+    }
+}
+
 /// Projects blocked hidden rows and reshapes the local width into attention heads.
 #[derive(DeviceSend, Load, Residency)]
 #[residency(children(Projection))]

@@ -495,7 +495,7 @@ where
     }
 }
 
-impl<X, E, M, Y, O, Modulation, Norm, Projection, Env> Module<((&X, &E), Env, &mut ())>
+impl<X, E, O, Modulation, Norm, Projection, Env> Module<((&X, &E), Env, &mut ())>
     for Head<Modulation, Norm, Projection>
 where
     Self: for<'a, 'b> Module<(&'a X, &'b E), Output = O>,

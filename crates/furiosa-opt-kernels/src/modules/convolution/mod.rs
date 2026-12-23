@@ -249,7 +249,7 @@ where
     }
 }
 
-impl<X, Y, Z, W, O, Convolution, Norm, FeedForward, Add, Env> Module<(X, Env, &mut ())>
+impl<X, O, Convolution, Norm, FeedForward, Add, Env> Module<(X, Env, &mut ())>
     for ConvNext<Convolution, Norm, FeedForward, Add>
 where
     Self: for<'x> Module<&'x X, Output = O>,
