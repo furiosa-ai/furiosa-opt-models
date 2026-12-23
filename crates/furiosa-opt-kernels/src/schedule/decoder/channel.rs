@@ -542,10 +542,15 @@ impl<'m, 'i, 'a, 's, 'b>
             stage.forward(&mut *device, (rows, &mut pool));
             (panel, output)
         };
+        let slice = |index| {
+            qwen3::layer::<S, TokenScaled, bf16, Hbm, Width, { <S as Geometry>::EPSILON }, LAYERS>(
+                layers, index,
+            )
+        };
         let PreNorm {
             self_attn: attention,
             ..
-        } = qwen3::layer(layers, 0);
+        } = slice(0);
         let empty = crate::ops::linear::output::fp8::channel::Stored::<Width, Queries>::empty();
         let mut projecting = attention.output.forward(device, Begin(empty));
         run(
@@ -555,12 +560,12 @@ impl<'m, 'i, 'a, 's, 'b>
             &mut projecting,
             (
                 |device, tile, stored, residual, projecting| {
-                    let first = qwen3::layer(layers, 0);
+                    let first = slice(0);
                     Tokenwise(&*embedded, &first)
                         .forward(device, (tile, call, (stored, residual, projecting)))
                 },
                 |device, index, places| {
-                    let layer = qwen3::layer(layers, index);
+                    let layer = slice(index);
                     attend(
                         device,
                         &layer,
@@ -572,15 +577,14 @@ impl<'m, 'i, 'a, 's, 'b>
                     )
                 },
                 |device, index, (attended, panel), input, stored, projecting| {
-                    let (layer, next) =
-                        (qwen3::layer(layers, index), qwen3::layer(layers, index + 1));
+                    let (layer, next) = (slice(index), slice(index + 1));
                     Tokenwise(&layer, &next).forward(
                         device,
                         (((attended, projecting), input), call, (stored, &*panel)),
                     )
                 },
                 |device, (attended, panel), input, projecting| {
-                    let last = qwen3::layer(layers, LAYERS - 1);
+                    let last = slice(LAYERS - 1);
                     Tokenwise(&last, norm)
                         .forward(device, (((attended, projecting), input), call, &*panel))
                 },

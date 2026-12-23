@@ -919,8 +919,9 @@ where
             stage.forward(device, (rows, &mut pool));
             panel
         };
+        let slice = |index| qwen3::layer::<Z, P, bf16, Hbm, H, E, DEPTH>(layers, index);
         let mut places = Places::new();
-        let first = qwen3::layer(layers, 0);
+        let first = slice(0);
         let mut adapters = slots[0].1;
         // Every layer's output projection lands in one place, during the last tile's last period
         // of the layer before, once that layer's own has been read there.
@@ -942,7 +943,7 @@ where
             tokenwise.forward(&mut *device, (tile, call, state));
         }
         for index in 0..DEPTH - 1 {
-            let (layer, next) = (qwen3::layer(layers, index), qwen3::layer(layers, index + 1));
+            let (layer, next) = (slice(index), slice(index + 1));
             let pool = cache::Layer {
                 blocks: &mut **blocks,
                 entry: index * range,
@@ -960,7 +961,7 @@ where
                 tokenwise.forward(&mut *device, (output, call, state));
             }
         }
-        let final_layer = qwen3::layer(layers, DEPTH - 1);
+        let final_layer = slice(DEPTH - 1);
         let pool = cache::Layer {
             blocks: &mut **blocks,
             entry: (DEPTH - 1) * range,
