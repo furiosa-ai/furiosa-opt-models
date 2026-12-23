@@ -7,7 +7,7 @@ use std::marker::PhantomData;
 use crate::ops::pointwise::add::Add;
 use crate::specialize::collective;
 use crate::{
-    Op,
+    Module,
     tensor::{
         live::Live,
         parallel::{Parallel, Part, Shard},
@@ -30,7 +30,7 @@ impl<P> Default for AllReduce<P> {
     }
 }
 
-impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllReduce<Parallel<1>> {
+impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllReduce<Parallel<1>> {
     type Output = HbmTensor<D, m![1], m![W]>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -39,7 +39,7 @@ impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllReduce<Parall
 }
 
 /// One chip's rows are already the sum.
-impl<D: Scalar, R: AxisName, W: AxisName> Op<HbmTensor<D, m![1], m![R, W]>>
+impl<D: Scalar, R: AxisName, W: AxisName> Module<HbmTensor<D, m![1], m![R, W]>>
     for AllReduce<Parallel<1>>
 {
     type Output = HbmTensor<D, m![1], m![R, W]>;
@@ -50,7 +50,7 @@ impl<D: Scalar, R: AxisName, W: AxisName> Op<HbmTensor<D, m![1], m![R, W]>>
 }
 
 /// One chip's rows of a launch are already the sum.
-impl<X, R> Op<Live<X, R>> for AllReduce<Parallel<1>> {
+impl<X, R> Module<Live<X, R>> for AllReduce<Parallel<1>> {
     type Output = Live<X, R>;
 
     fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
@@ -58,7 +58,7 @@ impl<X, R> Op<Live<X, R>> for AllReduce<Parallel<1>> {
     }
 }
 
-impl<D: OutputScalar, W: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m![W]>>
+impl<D: OutputScalar, W: AxisName, const N: usize> Module<HbmTensor<D, ChipMap<N>, m![W]>>
     for AllReduce<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![W]>;
@@ -87,7 +87,7 @@ impl<D: OutputScalar, W: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m
 
 /// Every row summed over the chips as the vector sum is: FP32 pairwise rounds, then one narrowing.
 impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
-    Op<HbmTensor<D, ChipMap<N>, m![R, W]>> for AllReduce<Parallel<N>>
+    Module<HbmTensor<D, ChipMap<N>, m![R, W]>> for AllReduce<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
@@ -313,7 +313,7 @@ impl<P> Default for Exchange<P> {
 }
 
 impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
-    Op<&'x Rows<D, N, Pieces<S, N>, Part<W, N>>> for Exchange<Parallel<N>>
+    Module<&'x Rows<D, N, Pieces<S, N>, Part<W, N>>> for Exchange<Parallel<N>>
 {
     type Output = Rows<D, N, S, W>;
 

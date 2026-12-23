@@ -13,7 +13,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::rows::Narrow;
 use super::rows::Wide;
-use crate::Op;
+use crate::Module;
 use crate::ops::index::packed::{Group, Join, Packed, Rows, Table};
 use crate::ops::normalization::{self, Root, Squares};
 use crate::specialize::diffusion::Run;
@@ -155,7 +155,7 @@ impl<R: AxisName> Block<R> {
     }
 }
 
-impl<R: AxisName, W: AxisName, X: M> Op<(&Rows<R, W, X>, usize, &mut Part<bf16, R, W, X>)>
+impl<R: AxisName, W: AxisName, X: M> Module<(&Rows<R, W, X>, usize, &mut Part<bf16, R, W, X>)>
     for Block<R>
 {
     type Output = ();
@@ -171,7 +171,7 @@ impl<R: AxisName, W: AxisName, X: M> Op<(&Rows<R, W, X>, usize, &mut Part<bf16, 
             .to_dm_view(&mut device.tdma, part.view_mut());
     }
 }
-impl<R: AxisName, W: AxisName, X: M> Op<(&Part<bf16, R, W, X>, &mut Rows<R, W, X>, usize)>
+impl<R: AxisName, W: AxisName, X: M> Module<(&Part<bf16, R, W, X>, &mut Rows<R, W, X>, usize)>
     for Block<R>
 {
     type Output = ();
@@ -189,7 +189,7 @@ impl<R: AxisName, W: AxisName, X: M> Op<(&Part<bf16, R, W, X>, &mut Rows<R, W, X
         );
     }
 }
-impl<R: AxisName, W: AxisName, X: M> Op<HbmTensorView<'_, bf16, X, m![W]>> for Block<R> {
+impl<R: AxisName, W: AxisName, X: M> Module<HbmTensorView<'_, bf16, X, m![W]>> for Block<R> {
     type Output = Operand<R, W, X>;
 
     fn forward(
@@ -223,7 +223,7 @@ impl<R: AxisName> Block<R> {
     }
 }
 impl<R: AxisName, W: AxisName, X: M, const EPSILON: usize, G>
-    Op<(&Part<bf16, R, W, X>, &super::AdaptiveRms<W, EPSILON, X, G>)> for Block<R>
+    Module<(&Part<bf16, R, W, X>, &super::AdaptiveRms<W, EPSILON, X, G>)> for Block<R>
 {
     type Output = RowOperand<R, W, X>;
 
@@ -270,7 +270,7 @@ impl<R: AxisName, W: AxisName, X: M, const EPSILON: usize, G>
     }
 }
 impl<R: AxisName, W: AxisName, X: M>
-    Op<(
+    Module<(
         &Part<bf16, R, W, X>,
         (&RowOperand<R, W, X>, &Operand<R, W, X>, &Operand<R, W, X>),
         &mut Part<bf16, R, W, X>,
@@ -313,7 +313,7 @@ impl<R: AxisName, W: AxisName, X: M>
 /// Every span of a packed sequence, RMS-normalized with `weight` and modulated by its rows of
 /// `(shift, scale)`: its edge strips as strips, its whole blocks as blocks.
 impl<T: AxisName, A: AxisName, V: AxisName, Width: AxisName, Chips: M, const EPSILON: usize, G>
-    Op<(
+    Module<(
         &Rows<Packed<T, A, V>, Width, Chips>,
         &mut Rows<Packed<T, A, V>, Width, Chips>,
         &(Table<Width, Chips>, Table<Width, Chips>),
@@ -529,7 +529,7 @@ axes![Term = 2];
 
 /// `bf16(x + gate * branch)` of a copied block into `output`, in one pass over both terms.
 impl<R: AxisName, W: AxisName, X: M>
-    Op<(
+    Module<(
         (&Part<bf16, R, W, X>, &Part<bf16, R, W, X>),
         &Operand<R, W, X>,
         &mut Part<bf16, R, W, X>,
@@ -574,7 +574,7 @@ impl<R: AxisName, W: AxisName, X: M>
     }
 }
 impl<R: AxisName, W: AxisName, X: M>
-    Op<(
+    Module<(
         (&Rows<R, W, X>, &Rows<R, W, X>),
         usize,
         &mut (Part<bf16, R, W, X>, Part<bf16, R, W, X>),

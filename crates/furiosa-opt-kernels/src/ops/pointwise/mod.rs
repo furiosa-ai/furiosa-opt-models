@@ -251,7 +251,7 @@ pub(super) type SpreadPacket<W> = m![W % 8];
 #[cfg(test)]
 mod tests {
     use super::{activation::Silu, add::Add, multiply::Multiply};
-    use crate::Op;
+    use crate::Module;
     use crate::ops::normalization::tests::random;
     use crate::ops::{index::scatter::Store, normalization::Spread};
     use crate::tensor;

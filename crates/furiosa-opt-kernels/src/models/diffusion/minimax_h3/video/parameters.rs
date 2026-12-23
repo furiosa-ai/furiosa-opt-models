@@ -4,6 +4,7 @@ use core::borrow::Borrow;
 use core::marker::PhantomData;
 
 use super::{EPSILON, Hidden};
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::linear::{self, Unrounded};
 use crate::ops::normalization::LayerNorm;
@@ -11,7 +12,6 @@ use crate::ops::pointwise::gated;
 use crate::tensor::axis::Single;
 use crate::tensor::form::rounded::{Bf16Rounded, round_f32};
 use crate::tensor::memory::residency::Residency;
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// BF16 `[Out, In]` weights and a BF16-rounded FP32 `[Out]` bias.
@@ -23,8 +23,6 @@ pub struct Dense<In: AxisName, Out: AxisName, C: M, T, B> {
     pub bias: Bf16Rounded<C, m![Out], B>,
     shape: PhantomData<fn() -> (In, Out, C)>,
 }
-
-impl<I, In: AxisName, Out: AxisName, C: M, T, B> !Op<I> for Dense<In, Out, C, T, B> {}
 
 type View<'a, In, Out, C> =
     linear::Affine<&'a HbmTensor<bf16, C, m![Out, In]>, &'a HbmTensor<f32, C, m![Out]>>;
@@ -40,17 +38,16 @@ where
     }
 }
 
-impl<I, O, E, In: AxisName, Out: AxisName, C: M, T, B> Module<I, E, &mut ()>
-    for Dense<In, Out, C, T, B>
+impl<I, O, In: AxisName, Out: AxisName, C: M, T, B> Module<I> for Dense<In, Out, C, T, B>
 where
     T: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
     B: Borrow<HbmTensor<f32, C, m![Out]>>,
-    for<'a> View<'a, In, Out, C>: Op<I, Output = O>,
+    for<'a> View<'a, In, Out, C>: Module<I, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, _: E, _: &mut (), input: I) -> O {
-        Op::forward(&self.view(), device, input)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        self.view().forward(device, input)
     }
 }
 
@@ -108,25 +105,17 @@ where
 #[residency(children(T, B))]
 pub struct Readout<In: AxisName, Out: AxisName, C: M, T, B>(pub Dense<In, Out, C, T, B>);
 
-impl<I, In: AxisName, Out: AxisName, C: M, T, B> !Op<I> for Readout<In, Out, C, T, B> {}
-
-impl<In: AxisName, Out: AxisName, R: AxisName, C: M, T, B, E>
-    Module<&HbmTensor<bf16, C, m![R, In]>, E, &mut ()> for Readout<In, Out, C, T, B>
+impl<In: AxisName, Out: AxisName, R: AxisName, C: M, T, B> Module<&HbmTensor<bf16, C, m![R, In]>>
+    for Readout<In, Out, C, T, B>
 where
     T: Borrow<HbmTensor<bf16, C, m![Out, In]>>,
     B: Borrow<HbmTensor<f32, C, m![Out]>>,
 {
     type Output = HbmTensor<f32, C, m![R, Out]>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: E,
-        _: &mut (),
-        input: &HbmTensor<bf16, C, m![R, In]>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, In]>) -> Self::Output {
         let readout: Unrounded<In, Out, C, _, _> = Unrounded(self.0.view(), PhantomData);
-        Op::forward(&readout, device, input)
+        readout.forward(device, input)
     }
 }
 
@@ -138,9 +127,7 @@ pub struct Scale<C: M, T> {
     pub weight: Bf16Rounded<C, m![Hidden], T, Gate>,
 }
 
-impl<I, C: M, T> !Op<I> for Scale<C, T> {}
-
-impl<C: M, T, E> Module<(&super::Residual<C>, &super::Normalized<C>), E, &mut ()> for Scale<C, T>
+impl<C: M, T> Module<(&super::Residual<C>, &super::Normalized<C>)> for Scale<C, T>
 where
     T: Borrow<HbmTensor<f32, C, Gate>>,
 {
@@ -149,11 +136,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _: E,
-        _: &mut (),
         (input, branch): (&super::Residual<C>, &super::Normalized<C>),
     ) -> Self::Output {
-        Op::forward(&gated::Add, device, (input, branch, self.weight.borrow()))
+        gated::Add.forward(device, (input, branch, self.weight.borrow()))
     }
 }
 
@@ -166,27 +151,19 @@ pub struct FinalNorm<C: M, T, E> {
     shape: PhantomData<fn() -> C>,
 }
 
-impl<I, C: M, T, E> !Op<I> for FinalNorm<C, T, E> {}
-
-impl<C: M, T, E, Env> Module<&super::Residual<C>, Env, &mut ()> for FinalNorm<C, T, E>
+impl<C: M, T, E> Module<&super::Residual<C>> for FinalNorm<C, T, E>
 where
     T: Borrow<HbmTensor<bf16, C, m![Hidden]>>,
     E: Borrow<HbmTensor<f32, C, m![1]>>,
 {
     type Output = super::Normalized<C>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &mut (),
-        input: &super::Residual<C>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &super::Residual<C>) -> Self::Output {
         let weight: &HbmTensor<bf16, C, m![Hidden]> = self.norm.weight.borrow();
         let bias: &HbmTensor<bf16, C, m![Hidden]> = self.norm.bias.borrow();
         let epsilon: &HbmTensor<f32, C, m![1]> = self.norm.epsilon.borrow();
         let norm: LayerNorm<_, _, EPSILON> = LayerNorm::new(weight, bias, epsilon);
-        Op::forward(&norm, device, input)
+        norm.forward(device, input)
     }
 }
 

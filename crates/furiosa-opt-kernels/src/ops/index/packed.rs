@@ -7,7 +7,7 @@
 //!   (video 0, text 1, audio 2). Text and video rows take the video timestep 0, audio rows the
 //!   audio timestep 1, so a span's table row is a constant.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::index::sequence::Sum;
 use furiosa_opt_std::prelude::*;
@@ -63,7 +63,7 @@ impl<const LIVE: usize, const ROWS: usize> Span<LIVE, ROWS> {
 }
 
 impl<const LIVE: usize, const ROWS: usize, R: AxisName, W: AxisName, Chips: M>
-    Op<(
+    Module<(
         &Rows<Span<LIVE, ROWS>, W, Chips>,
         (&mut Rows<R, W, Chips>, usize),
     )> for Span<LIVE, ROWS>
@@ -89,7 +89,7 @@ impl<const LIVE: usize, const ROWS: usize, R: AxisName, W: AxisName, Chips: M>
 }
 
 impl<const LIVE: usize, const ROWS: usize, R: AxisName, W: AxisName, Chips: M>
-    Op<(&Rows<R, W, Chips>, usize)> for Span<LIVE, ROWS>
+    Module<(&Rows<R, W, Chips>, usize)> for Span<LIVE, ROWS>
 {
     type Output = Rows<Span<LIVE, ROWS>, W, Chips>;
 
@@ -112,7 +112,7 @@ impl<const LIVE: usize, const ROWS: usize, R: AxisName, W: AxisName, Chips: M>
 
 /// The span's rows at the start of `packed`.
 impl<const LIVE: usize, const ROWS: usize, R: AxisName, W: AxisName, Chips: M>
-    Op<&Rows<R, W, Chips>> for Span<LIVE, ROWS>
+    Module<&Rows<R, W, Chips>> for Span<LIVE, ROWS>
 {
     type Output = Rows<Span<LIVE, ROWS>, W, Chips>;
 
@@ -137,7 +137,7 @@ impl<
     W: AxisName,
     Chips: M,
 >
-    Op<(
+    Module<(
         &'m (
             Rows<Span<VIDEO_LIVE, VIDEO_ROWS>, W, Chips>,
             Rows<Span<AUDIO_LIVE, AUDIO_ROWS>, W, Chips>,
@@ -191,7 +191,7 @@ impl<
     W: AxisName,
     Chips: M,
 >
-    Op<
+    Module<
         &'x Rows<
             Packed<
                 Span<TEXT_LIVE, TEXT_ROWS>,
@@ -251,7 +251,7 @@ impl<
     W: AxisName,
     Chips: M,
 >
-    Op<&'m (
+    Module<&'m (
         Rows<Span<VIDEO_LIVE, VIDEO_ROWS>, W, Chips>,
         Rows<Span<AUDIO_LIVE, AUDIO_ROWS>, W, Chips>,
     )> for Materialize<Video, Audio>
@@ -293,7 +293,7 @@ impl Join {
 #[derive(DeviceSend, Load)]
 pub struct Trim;
 
-impl<R: AxisName, W: AxisName, Chips: M> Op<&HbmTensor<f32, Chips, m![R, W]>> for Trim {
+impl<R: AxisName, W: AxisName, Chips: M> Module<&HbmTensor<f32, Chips, m![R, W]>> for Trim {
     type Output = HbmTensor<f32, Chips, m![Timestep, W]>;
 
     fn forward(
@@ -393,7 +393,7 @@ pub(crate) mod row_tests {
     //! copies preserve all BF16 bits, gaps become positive zero, and retained allocation tails keep
     //! their previous values. Head outputs initialize their aligned extensions.
 
-    use crate::Op;
+    use crate::Module;
     use crate::ops::index::packed::{Join, RowInputs, RowPlan, Rows};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;

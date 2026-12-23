@@ -1,6 +1,6 @@
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::ops::normalization::{FeatureSlices, Offset, Part, Squares};
 use crate::specialize::normalization::{capacity, last};
 use crate::tensor::{axis::Rows, live::Live, parallel::Chip};
@@ -37,7 +37,9 @@ pub(crate) trait Tiled: AxisName {
 /// A norm with its retained gain written once in DM, where its forward on a span's rows reads it.
 pub(crate) struct Stage;
 
-impl<Width: AxisName, const EPSILON: usize> Op<&super::RmsNorm<Width, EPSILON, Chip>> for Stage {
+impl<Width: AxisName, const EPSILON: usize> Module<&super::RmsNorm<Width, EPSILON, Chip>>
+    for Stage
+{
     type Output = super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>;
 
     fn forward(
@@ -51,7 +53,7 @@ impl<Width: AxisName, const EPSILON: usize> Op<&super::RmsNorm<Width, EPSILON, C
 
 /// A norm whose gain is in HBM writes it to DM for each span it normalizes.
 impl<Width, R: AxisName, const EPSILON: usize, const CAPACITY: usize, const LAST: usize>
-    Op<&Live<Owned<Width, Span>, R>> for super::RmsNorm<Width, EPSILON, Chip>
+    Module<&Live<Owned<Width, Span>, R>> for super::RmsNorm<Width, EPSILON, Chip>
 where
     Width: Tiled<Capacity = Rows<CAPACITY>, Last = Rows<LAST>>,
 {
@@ -65,7 +67,8 @@ where
 
 /// The live rows of each cluster's half of a span, capped at the half; the norm keeps them.
 impl<Width, R: AxisName, const EPSILON: usize, const CAPACITY: usize, const LAST: usize>
-    Op<&Live<Owned<Width, Span>, R>> for super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
+    Module<&Live<Owned<Width, Span>, R>>
+    for super::RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>
 where
     Width: Tiled<Capacity = Rows<CAPACITY>, Last = Rows<LAST>>,
 {
@@ -204,7 +207,7 @@ impl<'i, 'o, Width: AxisName, R: AxisName> Tile<'i, 'o, Width, m![Span % R]> {
     }
 }
 
-impl<Width: AxisName, Rows: M, const EPSILON: usize, Parameter> Op<Tile<'_, '_, Width, Rows>>
+impl<Width: AxisName, Rows: M, const EPSILON: usize, Parameter> Module<Tile<'_, '_, Width, Rows>>
     for super::RmsNorm<Width, EPSILON, Chip, Parameter>
 where
     Parameter: super::Learned<Width, Chip>,
@@ -260,7 +263,6 @@ pub(crate) fn reach<Rows: AxisName>(rows: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
     use crate::ops::attention::geometry::Hidden;
     use crate::ops::normalization::tests::random;
     use crate::ops::normalization::{Blocked, EPSILON, RmsNorm};
@@ -295,14 +297,11 @@ mod tests {
     fn accepts_gain_in_dm_and_live_rows() {
         fn accepts<N>()
         where
-            N: for<'d, 'a> Module<
+            N: for<'a> Module<
                     &'a Live<Owned<Width, Span>, Span>,
-                    (),
-                    &'d mut (),
                     Output = Live<Owned<Width, Span>, Span>,
                 >,
-            Stage:
-                for<'d, 'n> Module<&'n RmsNorm<Width, EPSILON, Chip>, (), &'d mut (), Output = N>,
+            Stage: for<'n> Module<&'n RmsNorm<Width, EPSILON, Chip>, Output = N>,
         {
         }
         accepts::<RmsNorm<Width, EPSILON, Chip, Scale<Width, Span>>>();
@@ -312,7 +311,7 @@ mod tests {
     fn accepts_tile_views_and_gain_in_dm() {
         fn accepts<N>()
         where
-            N: for<'d, 'i, 'o> Module<Tile<'i, 'o, Width, m![128]>, (), &'d mut (), Output = ()>,
+            N: for<'i, 'o> Module<Tile<'i, 'o, Width, m![128]>, Output = ()>,
         {
         }
         accepts::<RmsNorm<Width, EPSILON, Chip, super::super::InDm<Width>>>();
@@ -328,12 +327,12 @@ mod tests {
         output: &mut Stored<W>,
     ) where
         RmsNorm<W, EPSILON, Chip>:
-            for<'t> Op<&'t Live<Owned<W, Span>, Span>, Output = Live<Owned<W, Span>, Span>>,
+            for<'t> Module<&'t Live<Owned<W, Span>, Span>, Output = Live<Owned<W, Span>, Span>>,
     {
         let live = Live::<(), Span>::read(rows);
         let tile = live.with(input.fill(&mut *device, live));
-        let normalized = Op::forward(norm, &mut *device, &tile);
-        let sum = Op::forward(&Add, &mut *device, (&normalized, &tile));
+        let normalized = Module::forward(norm, &mut *device, &tile);
+        let sum = Module::forward(&Add, &mut *device, (&normalized, &tile));
         output.spill(&mut *device, sum.value(), live);
     }
 
@@ -355,7 +354,7 @@ mod tests {
     async fn residual_matches_the_definition<W: AxisName>(device: &mut Device)
     where
         RmsNorm<W, EPSILON, Chip>:
-            for<'t> Op<&'t Live<Owned<W, Span>, Span>, Output = Live<Owned<W, Span>, Span>>,
+            for<'t> Module<&'t Live<Owned<W, Span>, Span>, Output = Live<Owned<W, Span>, Span>>,
     {
         let width = W::SIZE;
         let values = random(Span::SIZE * width, 0x9e37_79b9_7f4a_7c15 ^ width as u64);

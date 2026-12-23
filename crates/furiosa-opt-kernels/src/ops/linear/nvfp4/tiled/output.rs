@@ -3,7 +3,7 @@
 //! Larger launches restore one BF16 weight tile per slice and reuse it across
 //! 128-row waves. Cluster partials add before tensor scaling and BF16 rounding.
 use super::block;
-use crate::Op;
+use crate::Module;
 use crate::modules::generic::collection::View;
 use crate::ops::linear::nvfp4::tiled::Weights;
 use crate::ops::linear::nvfp4::tiled::prefetch::Points;
@@ -47,7 +47,7 @@ type Rows<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
 pub(crate) type Staged<I, O> = (Weight<I, O, f4e2m1>, Scales<I, O>);
 
 /// Stage O's packed weights at the attention's final history transfer.
-impl<I: AxisName, O: AxisName> Op<&mut Staged<I, O>> for Output<I, O> {
+impl<I: AxisName, O: AxisName> Module<&mut Staged<I, O>> for Output<I, O> {
     type Output = ();
     fn forward(&self, device: &mut Device, staged: &mut Staged<I, O>) {
         self.stage_into(device, staged);
@@ -420,7 +420,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
     }
 }
 
-impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, &Rows<R, I>)> for Output<I, O> {
+impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, &Rows<R, I>)> for Output<I, O> {
     type Output = Rows<R, O>;
     fn forward(
         &self,
@@ -432,8 +432,8 @@ impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, &Rows<R, I>)> for O
 }
 
 /// A live window of a larger launch, preserving its starting row and source stride.
-impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName> Op<(Live<(), R>, &Rows<All, I>, usize)>
-    for Output<I, O>
+impl<I: AxisName, O: AxisName, R: AxisName, All: AxisName>
+    Module<(Live<(), R>, &Rows<All, I>, usize)> for Output<I, O>
 {
     type Output = Rows<R, O>;
     fn forward(
@@ -486,7 +486,7 @@ mod tests {
     use crate::ops::linear::nvfp4::tiled::tests as fixtures;
     use crate::tensor::form::BlockScaled;
     use crate::{
-        Op,
+        Module,
         tensor::{live::Live, scalar::Value as Count},
     };
     use fixtures::*;

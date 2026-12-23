@@ -1,7 +1,7 @@
 //! Affine maps of each element: a scale and a shift, and decoded image values into [0, 1].
 
 use super::{Rows, Segment, Width, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use furiosa_opt_std::prelude::*;
 
@@ -9,7 +9,7 @@ use furiosa_opt_std::prelude::*;
 #[derive(DeviceSend, Load)]
 pub struct Denormalize;
 
-impl<S: M + 'static> Op<&HbmTensor<f32, m![1], S>> for Denormalize {
+impl<S: M + 'static> Module<&HbmTensor<f32, m![1], S>> for Denormalize {
     type Output = HbmTensor<f32, m![1], S>;
 
     /// Each window in three DM round trips: `x / 2 + 1 / 2`, then the clip at 0, then the clip
@@ -61,7 +61,7 @@ pub struct Rescale {
     pub shift: HbmTensor<f32, m![1], m![1]>,
 }
 
-impl<S: M> Op<&HbmTensor<f32, m![1], S>> for Rescale {
+impl<S: M> Module<&HbmTensor<f32, m![1], S>> for Rescale {
     type Output = HbmTensor<f32, m![1], S>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], S>) -> Self::Output {

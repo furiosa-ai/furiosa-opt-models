@@ -36,16 +36,14 @@ impl<const N: usize> AxisName for Image<N> {
     const SIZE: usize = N;
 }
 
-impl<W: AxisName, const T: usize, const I: usize, Bias, Env>
-    Module<&([Rows<W, Single>; T], [Rows<W, Single>; I]), Env, &mut ()> for DotProduct<Bias>
+impl<W: AxisName, const T: usize, const I: usize, Bias>
+    Module<&([Rows<W, Single>; T], [Rows<W, Single>; I])> for DotProduct<Bias>
 {
     type Output = Rows<Image<I>, Text<T>>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: &([Rows<W, Single>; T], [Rows<W, Single>; I]),
     ) -> Self::Output {
         todo!(

@@ -1367,25 +1367,27 @@ where
         TryFrom<Vec<launch::Layer<Held<'t, R>>>> + DeviceSend,
     <R::Size as Geometry>::Layers<launch::Layer>: TryFrom<Vec<launch::Layer>> + DeviceSend,
     for<'i, 'a, 's, 'b> R: Module<
-            &'i mut launch::Input<'a, R::Size>,
-            (),
-            launch::State<
-                's,
-                R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
-                R::Place,
-            >,
+            (
+                &'i mut launch::Input<'a, R::Size>,
+                launch::State<
+                    's,
+                    R::Size,
+                    launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer>>,
+                    R::Place,
+                >,
+            ),
             Output = (),
         >,
     for<'i, 'a, 's, 'b, 't> R: Module<
-            &'i mut launch::Input<'a, R::Size>,
-            (),
-            launch::State<
-                's,
-                R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
-                R::Place,
-            >,
+            (
+                &'i mut launch::Input<'a, R::Size>,
+                launch::State<
+                    's,
+                    R::Size,
+                    launch::Stack<'b, <R::Size as Geometry>::Layers<launch::Layer<Held<'t, R>>>>,
+                    R::Place,
+                >,
+            ),
             Output = (),
         >,
 {
@@ -1552,14 +1554,15 @@ where
     R: Root + DeviceSend,
     <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
     for<'s> R: Module<
-            &'i mut launch::Input<'a, R::Size>,
-            (),
-            launch::State<
-                's,
-                R::Size,
-                launch::Stack<'b, <R::Size as Geometry>::Layers<L>>,
-                R::Place,
-            >,
+            (
+                &'i mut launch::Input<'a, R::Size>,
+                launch::State<
+                    's,
+                    R::Size,
+                    launch::Stack<'b, <R::Size as Geometry>::Layers<L>>,
+                    R::Place,
+                >,
+            ),
             Output = (),
         >,
 {
@@ -1568,7 +1571,7 @@ where
     let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
     let mut places = (((hidden, (blocks, slots)), ()), place);
     let state: launch::State<'_, R::Size, _, R::Place> = &mut places;
-    launch(forward, (&mut *device, root, (), state, input))
+    launch(forward, (&mut *device, root, (input, state)))
         .output(&mut ())
         .submit()
         .accepted()

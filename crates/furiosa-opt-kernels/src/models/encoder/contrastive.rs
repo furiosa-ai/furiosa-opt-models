@@ -25,7 +25,24 @@ pub struct Towers<Text, Image> {
     pub image: Image,
 }
 
-impl<I, Text, Image> !crate::Op<I> for Towers<Text, Image> {}
+impl<TInput, IInput, TOut, IOut, Text, Image, const T: usize, const I: usize>
+    Module<([TInput; T], [IInput; I])> for Towers<Text, Image>
+where
+    Text: Module<TInput, Output = TOut>,
+    Image: Module<IInput, Output = IOut>,
+{
+    type Output = ([TOut; T], [IOut; I]);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (texts, images): ([TInput; T], [IInput; I]),
+    ) -> Self::Output {
+        let texts = texts.map(|input| self.text.forward(&mut *device, input));
+        let images = images.map(|input| self.image.forward(&mut *device, input));
+        (texts, images)
+    }
+}
 
 impl<
     's,
@@ -40,30 +57,36 @@ impl<
     const T: usize,
     const I: usize,
     Env: Copy,
-> Module<([TInput; T], [IInput; I]), Env, &'s mut ([TState; T], [IState; I])>
-    for Towers<Text, Image>
+>
+    Module<(
+        ([TInput; T], [IInput; I]),
+        Env,
+        &'s mut ([TState; T], [IState; I]),
+    )> for Towers<Text, Image>
 where
-    Text: Module<TInput, Env, &'s mut TState, Output = TOut>,
-    Image: Module<IInput, Env, &'s mut IState, Output = IOut>,
+    Text: Module<(TInput, Env, &'s mut TState), Output = TOut>,
+    Image: Module<(IInput, Env, &'s mut IState), Output = IOut>,
 {
     type Output = ([TOut; T], [IOut; I]);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (text_states, image_states): &'s mut ([TState; T], [IState; I]),
-        (texts, images): ([TInput; T], [IInput; I]),
+        ((texts, images), env, (text_states, image_states)): (
+            ([TInput; T], [IInput; I]),
+            Env,
+            &'s mut ([TState; T], [IState; I]),
+        ),
     ) -> Self::Output {
         let mut text_slots = text_states.iter_mut();
         let texts = texts.map(|input| {
             let slot = text_slots.next().expect("one slot for each text input");
-            self.text.forward(&mut *device, env, slot, input)
+            self.text.forward(&mut *device, (input, env, slot))
         });
         let mut image_slots = image_states.iter_mut();
         let images = images.map(|input| {
             let slot = image_slots.next().expect("one slot for each image input");
-            self.image.forward(&mut *device, env, slot, input)
+            self.image.forward(&mut *device, (input, env, slot))
         });
         (texts, images)
     }
@@ -157,19 +180,16 @@ pub struct SiglipTextHead<W: AxisName, O: AxisName> {
     pub projection: Linear<W, O, 1>,
 }
 
-impl<I, W: AxisName, O: AxisName> !crate::Op<I> for SiglipTextHead<W, O> {}
-
-impl<I, Selected, Out, W: AxisName, O: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for SiglipTextHead<W, O>
+impl<I, Selected, Out, W: AxisName, O: AxisName> Module<I> for SiglipTextHead<W, O>
 where
-    SelectRow<Gather, Offset>: for<'s> Module<I, Env, &'s mut (), Output = Selected>,
-    Linear<W, O, 1>: for<'x, 's> Module<&'x Selected, Env, &'s mut (), Output = Out>,
+    SelectRow<Gather, Offset>: Module<I, Output = Selected>,
+    Linear<W, O, 1>: for<'x> Module<&'x Selected, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let selected = self.select.forward(&mut *device, env, &mut (), input);
-        self.projection.forward(device, env, &mut (), &selected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let selected = self.select.forward(&mut *device, input);
+        self.projection.forward(device, &selected)
     }
 }
 

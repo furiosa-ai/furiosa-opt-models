@@ -69,25 +69,17 @@ pub struct OffsetEmbedding<Hidden, Table> {
     hidden: PhantomData<Hidden>,
 }
 
-impl<'s, I, Offset, O, OffsetState, TableState, Hidden, Table, Env: Copy>
-    Module<I, Env, &'s mut (OffsetState, TableState)> for OffsetEmbedding<Hidden, Table>
+impl<I, Offset, O, Hidden, Table> Module<I> for OffsetEmbedding<Hidden, Table>
 where
     Hidden: AxisName,
-    ByteOffset<bf16, m![Hidden]>: Module<I, Env, &'s mut OffsetState, Output = Offset>,
-    Table: for<'o> Module<&'o Offset, Env, &'s mut TableState, Output = O>,
+    ByteOffset<bf16, m![Hidden]>: Module<I, Output = Offset>,
+    Table: for<'o> Module<&'o Offset, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (offset, table): &'s mut (OffsetState, TableState),
-        input: I,
-    ) -> O {
-        let index =
-            ByteOffset::<bf16, m![Hidden]>::default().forward(&mut *device, env, offset, input);
-        self.table.forward(device, env, table, &index)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let index = ByteOffset::<bf16, m![Hidden]>::default().forward(&mut *device, input);
+        self.table.forward(device, &index)
     }
 }
 
@@ -98,41 +90,19 @@ pub struct SplitQuery<Projection, View, Content, Rotary> {
     axes: PhantomData<(View, Content, Rotary)>,
 }
 
-impl<
-    's,
-    I,
-    Projected,
-    Viewed,
-    O,
-    ProjectionState,
-    ReshapeState,
-    SplitState,
-    Projection,
-    View,
-    Content,
-    Rotary,
-    Env: Copy,
-> Module<I, Env, &'s mut ((ProjectionState, ReshapeState), SplitState)>
+impl<I, Projected, Viewed, O, Projection, View, Content, Rotary> Module<I>
     for SplitQuery<Projection, View, Content, Rotary>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = Projected>,
-    Reshape<View>: Module<Projected, Env, &'s mut ReshapeState, Output = Viewed>,
-    Split<Content, Rotary>: for<'v> Module<&'v Viewed, Env, &'s mut SplitState, Output = O>,
+    Projection: Module<I, Output = Projected>,
+    Reshape<View>: Module<Projected, Output = Viewed>,
+    Split<Content, Rotary>: for<'v> Module<&'v Viewed, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((projection, reshape), split): &'s mut ((ProjectionState, ReshapeState), SplitState),
-        input: I,
-    ) -> O {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        let viewed = Reshape::<View>::default().forward(&mut *device, env, reshape, projected);
-        Split::<Content, Rotary>(PhantomData).forward(device, env, split, &viewed)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        let viewed = Reshape::<View>::default().forward(&mut *device, projected);
+        Split::<Content, Rotary>(PhantomData).forward(device, &viewed)
     }
 }
 
@@ -143,41 +113,20 @@ pub struct SplitKeyValue<Hidden, Matrix, Latent, Rotary> {
     axes: PhantomData<(Hidden, Latent, Rotary)>,
 }
 
-impl<
-    's,
-    I,
-    Row,
-    Combined,
-    O,
-    ReshapeState,
-    MatrixState,
-    SplitState,
-    Hidden,
-    Matrix,
-    Latent,
-    Rotary,
-    Env: Copy,
-> Module<I, Env, &'s mut ((ReshapeState, MatrixState), SplitState)>
+impl<I, Row, Combined, O, Hidden, Matrix, Latent, Rotary> Module<I>
     for SplitKeyValue<Hidden, Matrix, Latent, Rotary>
 where
     Hidden: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeState, Output = Row>,
-    Matrix: for<'r> Module<&'r Row, Env, &'s mut MatrixState, Output = Combined>,
-    Split<Latent, Rotary>: for<'c> Module<&'c Combined, Env, &'s mut SplitState, Output = O>,
+    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
+    Matrix: for<'r> Module<&'r Row, Output = Combined>,
+    Split<Latent, Rotary>: for<'c> Module<&'c Combined, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((reshape, matrix), split): &'s mut ((ReshapeState, MatrixState), SplitState),
-        input: I,
-    ) -> O {
-        let row =
-            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape, input);
-        let combined = self.matrix.forward(&mut *device, env, matrix, &row);
-        Split::<Latent, Rotary>(PhantomData).forward(device, env, split, &combined)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+        let combined = self.matrix.forward(&mut *device, &row);
+        Split::<Latent, Rotary>(PhantomData).forward(device, &combined)
     }
 }
 
@@ -189,23 +138,16 @@ pub struct LatentOutput<Value, Projection> {
     pub projection: Projection,
 }
 
-impl<'s, I, Expanded, O, ValueState, ProjectionState, Value, Projection, Env: Copy>
-    Module<I, Env, &'s mut (ValueState, ProjectionState)> for LatentOutput<Value, Projection>
+impl<I, Expanded, O, Value, Projection> Module<I> for LatentOutput<Value, Projection>
 where
-    Value: Module<I, Env, &'s mut ValueState, Output = Expanded>,
-    Projection: for<'e> Module<&'e Expanded, Env, &'s mut ProjectionState, Output = O>,
+    Value: Module<I, Output = Expanded>,
+    Projection: for<'e> Module<&'e Expanded, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (value, projection): &'s mut (ValueState, ProjectionState),
-        input: I,
-    ) -> O {
-        let expanded = self.value.forward(&mut *device, env, value, input);
-        self.projection.forward(device, env, projection, &expanded)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let expanded = self.value.forward(&mut *device, input);
+        self.projection.forward(device, &expanded)
     }
 }
 
@@ -216,44 +158,19 @@ pub struct RowMlp<Hidden, FeedForward> {
     hidden: PhantomData<Hidden>,
 }
 
-impl<
-    's,
-    I,
-    Row,
-    OutRow,
-    O,
-    ReshapeInState,
-    FeedForwardState,
-    ReshapeOutState,
-    Hidden,
-    FeedForward,
-    Env: Copy,
-> Module<I, Env, &'s mut ((ReshapeInState, FeedForwardState), ReshapeOutState)>
-    for RowMlp<Hidden, FeedForward>
+impl<I, Row, OutRow, O, Hidden, FeedForward> Module<I> for RowMlp<Hidden, FeedForward>
 where
     Hidden: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeInState, Output = Row>,
-    FeedForward: for<'r> Module<&'r Row, Env, &'s mut FeedForwardState, Output = OutRow>,
-    Reshape<m![Hidden]>: Module<OutRow, Env, &'s mut ReshapeOutState, Output = O>,
+    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
+    FeedForward: for<'r> Module<&'r Row, Output = OutRow>,
+    Reshape<m![Hidden]>: Module<OutRow, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((reshape_in, feedforward), reshape_out): &'s mut (
-            (ReshapeInState, FeedForwardState),
-            ReshapeOutState,
-        ),
-        input: I,
-    ) -> O {
-        let row =
-            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape_in, input);
-        let output = self
-            .feedforward
-            .forward(&mut *device, env, feedforward, &row);
-        Reshape::<m![Hidden]>::default().forward(device, env, reshape_out, output)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+        let output = self.feedforward.forward(&mut *device, &row);
+        Reshape::<m![Hidden]>::default().forward(device, output)
     }
 }
 

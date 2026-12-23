@@ -2,7 +2,7 @@
 
 use super::sum::Windowed;
 use super::{Float, Registers, Rows, Segment, Width};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -12,7 +12,7 @@ use furiosa_opt_std::prelude::*;
 pub struct Subtract;
 
 /// Each difference is narrowed before it reaches HBM or another pointwise operation.
-impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Subtract
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -28,7 +28,9 @@ impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor
 
 /// One window of each operand. The BF16 output is materialized before a following operation
 /// reads it; a reduction of magnitudes must not sum unrounded FP32 differences.
-impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Subtract {
+impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)>
+    for Subtract
+{
     type Output = Rows<D, S, Chips>;
 
     fn forward(
@@ -64,7 +66,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chip
 #[cfg(test)]
 pub(super) mod tests {
     use super::Subtract;
-    use crate::Op;
+    use crate::Module;
     use crate::tensor::axis::{Eight, Single};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};

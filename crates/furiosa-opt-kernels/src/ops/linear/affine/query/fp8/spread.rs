@@ -1,5 +1,5 @@
 use super::{Input, Quantize, RowGroups, activation::Copies};
-use crate::Op;
+use crate::Module;
 use crate::ops::linear::affine::query::Tile;
 use crate::ops::linear::query::group::TilePair;
 use crate::ops::vector::Quantization;
@@ -39,7 +39,7 @@ pub(super) type Rows<Hidden, All> = Quantization<
 >;
 
 /// Spread rows as E4M3 rows and their BF16 row scales, the first `blocks` blocks of 64 rows.
-impl<'a, Hidden: AxisName, All: AxisName> Op<(&'a Spread<Hidden, All>, usize)> for Quantize {
+impl<'a, Hidden: AxisName, All: AxisName> Module<(&'a Spread<Hidden, All>, usize)> for Quantize {
     type Output = (SpreadInput<Hidden, All>, SpreadScales<All>);
 
     fn forward(
@@ -79,7 +79,7 @@ impl<'a, Hidden: AxisName, All: AxisName> Op<(&'a Spread<Hidden, All>, usize)> f
 pub(crate) struct Stage;
 
 impl<'a, Hidden: AxisName, All: AxisName, D: MaterializableScalar>
-    Op<(&'a SpreadInput<Hidden, All>, &'a SpreadScales<All, D>)> for Stage
+    Module<(&'a SpreadInput<Hidden, All>, &'a SpreadScales<All, D>)> for Stage
 {
     type Output = (Staged<Hidden, All>, StagedScales<All, D>);
 
@@ -103,7 +103,7 @@ impl<'a, Hidden: AxisName, All: AxisName, D: MaterializableScalar>
 /// Pair `pair`'s quantized rows, written from the staged rows.
 pub(crate) struct PairRows;
 
-impl<'a, Hidden: AxisName, All: AxisName> Op<(&'a Staged<Hidden, All>, usize)> for PairRows {
+impl<'a, Hidden: AxisName, All: AxisName> Module<(&'a Staged<Hidden, All>, usize)> for PairRows {
     type Output = Input<Hidden, TilePair>;
 
     fn forward(
@@ -125,7 +125,7 @@ impl<'a, Hidden: AxisName, All: AxisName> Op<(&'a Staged<Hidden, All>, usize)> f
 pub(crate) struct PairScales<Heads>(pub(crate) PhantomData<Heads>);
 
 impl<'a, All: AxisName, Heads: AxisName, D: MaterializableScalar>
-    Op<(&'a StagedScales<All, D>, usize)> for PairScales<Heads>
+    Module<(&'a StagedScales<All, D>, usize)> for PairScales<Heads>
 {
     type Output = RowGroups<TilePair, Heads, D>;
 

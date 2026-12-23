@@ -72,38 +72,19 @@ pub struct NormalizedHeads<Linear, Norm, View> {
     view: PhantomData<View>,
 }
 
-impl<
-    's,
-    I,
-    Projected,
-    Normalized,
-    O,
-    LinearState,
-    NormState,
-    ReshapeState,
-    Linear,
-    Norm,
-    View,
-    Env: Copy,
-> Module<I, Env, &'s mut ((LinearState, NormState), ReshapeState)>
+impl<I, Projected, Normalized, O, Linear, Norm, View> Module<I>
     for NormalizedHeads<Linear, Norm, View>
 where
-    Linear: Module<I, Env, &'s mut LinearState, Output = Projected>,
-    Norm: for<'p> Module<&'p Projected, Env, &'s mut NormState, Output = Normalized>,
-    Reshape<View>: Module<Normalized, Env, &'s mut ReshapeState, Output = O>,
+    Linear: Module<I, Output = Projected>,
+    Norm: for<'p> Module<&'p Projected, Output = Normalized>,
+    Reshape<View>: Module<Normalized, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((linear, norm), reshape): &'s mut ((LinearState, NormState), ReshapeState),
-        input: I,
-    ) -> O {
-        let projected = self.linear.forward(&mut *device, env, linear, input);
-        let normalized = self.norm.forward(&mut *device, env, norm, &projected);
-        Reshape::<View>::default().forward(device, env, reshape, normalized)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.linear.forward(&mut *device, input);
+        let normalized = self.norm.forward(&mut *device, &projected);
+        Reshape::<View>::default().forward(device, normalized)
     }
 }
 

@@ -53,23 +53,16 @@ pub struct CastEmbedding<Embedding, Scalar = f32> {
     scalar: PhantomData<Scalar>,
 }
 
-impl<'s, I, Y, Z, EmbeddingState, CastState, Embedding, Scalar, Env: Copy>
-    Module<I, Env, &'s mut (EmbeddingState, CastState)> for CastEmbedding<Embedding, Scalar>
+impl<I, Y, Z, Embedding, Scalar> Module<I> for CastEmbedding<Embedding, Scalar>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = Y>,
-    Cast<Scalar>: for<'y> Module<&'y Y, Env, &'s mut CastState, Output = Z>,
+    Embedding: Module<I, Output = Y>,
+    Cast<Scalar>: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (lookup, cast): &'s mut (EmbeddingState, CastState),
-        input: I,
-    ) -> Z {
-        let embedded = self.lookup.forward(&mut *device, env, lookup, input);
-        Cast::<Scalar>::default().forward(device, env, cast, &embedded)
+    fn forward(&self, device: &mut Device, input: I) -> Z {
+        let embedded = self.lookup.forward(&mut *device, input);
+        Cast::<Scalar>::default().forward(device, &embedded)
     }
 }
 
@@ -81,31 +74,20 @@ pub struct ResidualBranch<Norm, Mixer> {
     pub mixer: Mixer,
 }
 
-impl<'s, I, A, B, C, O, CastInState, NormState, MixerState, CastOutState, Norm, Mixer, Env: Copy>
-    Module<I, Env, &'s mut ((CastInState, NormState), (MixerState, CastOutState))>
-    for ResidualBranch<Norm, Mixer>
+impl<I, A, B, C, O, Norm, Mixer, Env, S> Module<(I, Env, S)> for ResidualBranch<Norm, Mixer>
 where
-    Cast<bf16>: Module<I, Env, &'s mut CastInState, Output = A>,
-    Norm: for<'a> Module<&'a A, Env, &'s mut NormState, Output = B>,
-    Mixer: for<'b> Module<&'b B, Env, &'s mut MixerState, Output = C>,
-    Cast<f32>: for<'c> Module<&'c C, Env, &'s mut CastOutState, Output = O>,
+    Cast<bf16>: Module<I, Output = A>,
+    Norm: for<'a> Module<&'a A, Output = B>,
+    Mixer: for<'b> Module<(&'b B, Env, S), Output = C>,
+    Cast<f32>: for<'c> Module<&'c C, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((cast_in, norm), (mixer, cast_out)): &'s mut (
-            (CastInState, NormState),
-            (MixerState, CastOutState),
-        ),
-        input: I,
-    ) -> O {
-        let hidden = Cast::<bf16>::default().forward(&mut *device, env, cast_in, input);
-        let hidden = self.norm.forward(&mut *device, env, norm, &hidden);
-        let hidden = self.mixer.forward(&mut *device, env, mixer, &hidden);
-        Cast::<f32>::default().forward(device, env, cast_out, &hidden)
+    fn forward(&self, device: &mut Device, (input, env, state): (I, Env, S)) -> O {
+        let hidden = Cast::<bf16>::default().forward(&mut *device, input);
+        let hidden = self.norm.forward(&mut *device, &hidden);
+        let hidden = self.mixer.forward(&mut *device, (&hidden, env, state));
+        Cast::<f32>::default().forward(device, &hidden)
     }
 }
 
@@ -119,25 +101,18 @@ pub struct Selection<Rank, B, C> {
     pub c: C,
 }
 
-impl<'x, 's, X, RankState, BState, CState, Rank, B, C, Env: Copy>
-    Module<&'x X, Env, &'s mut (RankState, BState, CState)> for Selection<Rank, B, C>
+impl<'x, X, Rank, B, C> Module<&'x X> for Selection<Rank, B, C>
 where
-    Rank: Module<&'x X, Env, &'s mut RankState>,
-    B: Module<&'x X, Env, &'s mut BState>,
-    C: Module<&'x X, Env, &'s mut CState>,
+    Rank: Module<&'x X>,
+    B: Module<&'x X>,
+    C: Module<&'x X>,
 {
     type Output = (Rank::Output, B::Output, C::Output);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (rank, b, c): &'s mut (RankState, BState, CState),
-        input: &'x X,
-    ) -> Self::Output {
-        let rank = self.rank.forward(&mut *device, env, rank, input);
-        let b = self.b.forward(&mut *device, env, b, input);
-        let c = self.c.forward(device, env, c, input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
+        let rank = self.rank.forward(&mut *device, input);
+        let b = self.b.forward(&mut *device, input);
+        let c = self.c.forward(device, input);
         (rank, b, c)
     }
 }
@@ -148,25 +123,16 @@ pub struct TimeStep<Projection> {
     pub projection: Projection,
 }
 
-impl<'s, I, Y, Z, ProjectionState, ActivationState, Projection, Env: Copy>
-    Module<I, Env, &'s mut (ProjectionState, ActivationState)> for TimeStep<Projection>
+impl<I, Y, Z, Projection> Module<I> for TimeStep<Projection>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
-    Softplus: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = Z>,
+    Projection: Module<I, Output = Y>,
+    Softplus: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, activation): &'s mut (ProjectionState, ActivationState),
-        input: I,
-    ) -> Z {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        Softplus.forward(device, env, activation, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Z {
+        let projected = self.projection.forward(&mut *device, input);
+        Softplus.forward(device, &projected)
     }
 }
 
@@ -176,27 +142,18 @@ pub struct CastHead<Projection> {
     pub projection: Projection,
 }
 
-impl<'s, I, A, B, O, CastInState, ProjectionState, CastOutState, Projection, Env: Copy>
-    Module<I, Env, &'s mut (CastInState, (ProjectionState, CastOutState))> for CastHead<Projection>
+impl<I, A, B, O, Projection> Module<I> for CastHead<Projection>
 where
-    Cast<bf16>: Module<I, Env, &'s mut CastInState, Output = A>,
-    Projection: for<'a> Module<&'a A, Env, &'s mut ProjectionState, Output = B>,
-    Cast<f32>: for<'b> Module<&'b B, Env, &'s mut CastOutState, Output = O>,
+    Cast<bf16>: Module<I, Output = A>,
+    Projection: for<'a> Module<&'a A, Output = B>,
+    Cast<f32>: for<'b> Module<&'b B, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (cast_in, (projection, cast_out)): &'s mut (CastInState, (ProjectionState, CastOutState)),
-        input: I,
-    ) -> O {
-        let hidden = Cast::<bf16>::default().forward(&mut *device, env, cast_in, input);
-        let logits = self
-            .projection
-            .forward(&mut *device, env, projection, &hidden);
-        Cast::<f32>::default().forward(device, env, cast_out, &logits)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let hidden = Cast::<bf16>::default().forward(&mut *device, input);
+        let logits = self.projection.forward(&mut *device, &hidden);
+        Cast::<f32>::default().forward(device, &logits)
     }
 }
 

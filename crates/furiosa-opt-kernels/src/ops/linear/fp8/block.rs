@@ -7,7 +7,7 @@ use super::Vector;
 use crate::specialize::VRF;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, Scales};
-use crate::{Op, ops::pointwise::cast::Finite};
+use crate::{Module, ops::pointwise::cast::Finite};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -174,7 +174,7 @@ type Halves<I> = Activations<
     m![{ Half<I> }, Group / 4],
 >;
 
-impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<HbmTensorView<'_, bf16, Chips, m![I]>>
+impl<I: AxisName, O: AxisName, Chips: M, K, V> Module<HbmTensorView<'_, bf16, Chips, m![I]>>
     for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
 where
     K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
@@ -277,7 +277,7 @@ where
     }
 }
 
-impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<&Vector<I, bf16, Chips>>
+impl<I: AxisName, O: AxisName, Chips: M, K, V> Module<&Vector<I, bf16, Chips>>
     for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
 where
     K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
@@ -291,7 +291,7 @@ where
 }
 
 impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chips: M, K, V>
-    Op<&HbmTensor<bf16, Chips, m![Heads, Head]>>
+    Module<&HbmTensor<bf16, Chips, m![Heads, Head]>>
     for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
 where
     K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,

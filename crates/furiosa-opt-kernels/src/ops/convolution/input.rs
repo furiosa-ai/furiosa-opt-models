@@ -8,7 +8,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Frames, Stereo, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -31,7 +31,7 @@ pub type Rows<S, X = Chip> = HbmTensor<f32, X, m![Stereo, { Symbol<S> }, Latent]
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Load, Residency)]
 pub struct Lift;
 
-impl<'x, S: Window, X: M> Op<&'x Rows<S, X>> for Lift {
+impl<'x, S: Window, X: M> Module<&'x Rows<S, X>> for Lift {
     type Output = Frames<f32, Lifted, S, X>;
 
     fn forward(&self, device: &mut Device, latent: &'x Rows<S, X>) -> Self::Output {

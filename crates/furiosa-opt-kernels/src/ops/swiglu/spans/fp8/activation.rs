@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::vector::Quantization;
 
 /// A product panel's first `rows` rows as E4M3 rows and their BF16 row scales.
@@ -27,7 +26,7 @@ type Quantized<'a, Hidden, Intermediate, Rows> = (
 );
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<Quantized<'a, Hidden, Intermediate, Rows>> for QuantizeProduct
+    Module<Quantized<'a, Hidden, Intermediate, Rows>> for QuantizeProduct
 {
     type Output = ();
 

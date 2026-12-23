@@ -52,12 +52,11 @@ impl<
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
-    Env,
-> Module<&Image<C, H, W>, Env, &mut ()> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
+> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelLast>
 {
     type Output = Rows<Width, Grid<H, W, PatchHeight, PatchWidth>>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &Image<C, H, W>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
         const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
         todo!("NPU CHW to row-major patches; payload is patch-height, patch-width, channel")
     }
@@ -72,18 +71,11 @@ impl<
     Width: AxisName,
     PatchHeight: AxisName,
     PatchWidth: AxisName,
-    Env,
-> Module<&Image<C, H, W>, Env, &mut ()> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
+> Module<&Image<C, H, W>> for Pack<Width, PatchHeight, PatchWidth, ChannelFirst>
 {
     type Output = Rows<Width, Grid<H, W, PatchHeight, PatchWidth>>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &mut (),
-        image: &Image<C, H, W>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, image: &Image<C, H, W>) -> Self::Output {
         const { assert!(Width::SIZE == C::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
         let mut rows: Self::Output = HbmTensor::new();
         image.view().to_hbm_view(
@@ -125,8 +117,7 @@ impl<
     PatchHeight: AxisName,
     PatchWidth: AxisName,
     Packed: AxisName,
-    Env,
-> Module<&Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>, Env, &mut ()>
+> Module<&Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>>
     for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, ChannelLast>
 {
     type Output = Image<Channels, Height, Width>;
@@ -134,8 +125,6 @@ impl<
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: &Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>,
     ) -> Self::Output {
         const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
@@ -151,8 +140,7 @@ impl<
     PatchHeight: AxisName,
     PatchWidth: AxisName,
     Packed: AxisName,
-    Env,
-> Module<&Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>, Env, &mut ()>
+> Module<&Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>>
     for Unpatch<Channels, Height, Width, PatchHeight, PatchWidth, ChannelFirst>
 {
     type Output = Image<Channels, Height, Width>;
@@ -160,8 +148,6 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        _: &mut (),
         rows: &Rows<Packed, Grid<Height, Width, PatchHeight, PatchWidth>>,
     ) -> Self::Output {
         const { assert!(Packed::SIZE == Channels::SIZE * PatchHeight::SIZE * PatchWidth::SIZE) };
@@ -202,7 +188,7 @@ mod tests {
         device: &mut Device,
         image: &Image<Channels, Height, Width>,
     ) -> Rows<Features, Patches> {
-        Pack::<Features, Two, Two, ChannelFirst>(PhantomData).forward(device, (), &mut (), image)
+        Pack::<Features, Two, Two, ChannelFirst>(PhantomData).forward(device, image)
     }
 
     /// Row `(h, w)` feature `(c, ph, pw)` of the packed patches is pixel `(c, 2h + ph, 2w + pw)`.
@@ -237,12 +223,8 @@ mod tests {
         device: &mut Device,
         rows: &Rows<Features, Patches>,
     ) -> Image<Channels, Height, Width> {
-        Unpatch::<Channels, Height, Width, Two, Two, ChannelFirst>(PhantomData).forward(
-            device,
-            (),
-            &mut (),
-            rows,
-        )
+        Unpatch::<Channels, Height, Width, Two, Two, ChannelFirst>(PhantomData)
+            .forward(device, rows)
     }
 
     /// Unpatching channel-first patches restores the image they were packed from.

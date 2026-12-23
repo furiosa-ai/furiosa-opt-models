@@ -1,6 +1,6 @@
 //! Rows gathered by byte offset or by position.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::index::table::{self, Access, Offsets};
 use crate::tensor::cache::Blocks;
@@ -26,7 +26,7 @@ type Groups<R> = Layout<R>::Groups;
 type Write<W, R> = Layout<R>::GroupMut<m![W]>;
 
 impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>)> for Gather
+    Module<(&RowStorage<W, D, Chips>, &HbmTensor<i32, Chips, m![R]>)> for Gather
 {
     type Output = HbmTensor<D, Chips, m![R, W]>;
 
@@ -64,7 +64,7 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<&(RowStorage<W, D, Chips>, HbmTensor<i32, Chips, m![R]>)> for Gather
+    Module<&(RowStorage<W, D, Chips>, HbmTensor<i32, Chips, m![R]>)> for Gather
 {
     type Output = HbmTensor<D, Chips, m![R, W]>;
 
@@ -79,7 +79,7 @@ impl<W: AxisName, R: AxisName, D: MaterializableScalar, Chips: M + 'static>
 
 /// Rows of a dense table, the table's rows any mapping before its features.
 impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &HbmTensor<D, Chips, m![{ R }, W]>,
         &HbmTensor<i32, Chips, m![C]>,
     )> for Gather
@@ -123,7 +123,7 @@ impl<W: AxisName, R: M, D: MaterializableScalar, C: AxisName, Chips: M + 'static
 }
 
 impl<W: AxisName, N: AxisName, C: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<&(HbmTensor<D, Chips, m![N, W]>, HbmTensor<i32, Chips, m![C]>)> for Gather
+    Module<&(HbmTensor<D, Chips, m![N, W]>, HbmTensor<i32, Chips, m![C]>)> for Gather
 {
     type Output = HbmTensor<D, Chips, m![C, W]>;
 
@@ -208,7 +208,7 @@ impl<Width, Rows, D> Default for Copy<Width, Rows, D> {
 }
 
 impl<Width: AxisName, Rows: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<&RowStorage<Width, D, Chips>> for Copy<Width, Rows, D>
+    Module<&RowStorage<Width, D, Chips>> for Copy<Width, Rows, D>
 {
     type Output = HbmTensor<D, Chips, m![Rows, Width]>;
 
@@ -230,7 +230,7 @@ impl<Width: AxisName, Rows: AxisName, D: MaterializableScalar, Chips: M + 'stati
 }
 
 impl<Width: AxisName, Rows: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<&mut &RowStorage<Width, D, Chips>> for Copy<Width, Rows, D>
+    Module<&mut &RowStorage<Width, D, Chips>> for Copy<Width, Rows, D>
 {
     type Output = HbmTensor<D, Chips, m![Rows, Width]>;
 
@@ -246,7 +246,7 @@ impl<Width: AxisName, Rows: AxisName, D: MaterializableScalar, Chips: M + 'stati
 /// Tile `at` of a slice's `live` rows, `N` rows a tile, into the rows of one tile; rows past the
 /// live ones are unspecified.
 impl<Width: AxisName, R: AxisName, D: MaterializableScalar, const N: usize, Chips: M + 'static>
-    Op<((&RowStorage<Width, D, Chips>, Live<(), R>), usize)> for Copy<Width, Tile<R, N>, D>
+    Module<((&RowStorage<Width, D, Chips>, Live<(), R>), usize)> for Copy<Width, Tile<R, N>, D>
 {
     type Output = HbmTensor<D, Chips, m![{ Symbol<Tile<R, N>> }, Width]>;
 
@@ -275,7 +275,7 @@ impl<Width: AxisName, R: AxisName, D: MaterializableScalar, const N: usize, Chip
 
 /// Key and value rows from caller-owned storage at independent byte offsets.
 impl<Width: AxisName, Count: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(
+    Module<(
         &table::KeyValue<RowStorage<Width, D, Chips>>,
         &Offsets<Count, Chips>,
     )> for Gather
@@ -298,7 +298,7 @@ impl<Width: AxisName, Count: AxisName, D: MaterializableScalar, Chips: M + 'stat
 }
 
 impl<Width: AxisName, Count: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<&Access<Width, Count, D, Chips>> for Gather
+    Module<&Access<Width, Count, D, Chips>> for Gather
 {
     type Output = table::KeyValue<HbmTensor<D, Chips, m![Count, Width]>>;
 
@@ -308,7 +308,7 @@ impl<Width: AxisName, Count: AxisName, D: MaterializableScalar, Chips: M + 'stat
 }
 
 impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(&RowStorage<W, D, Chips>, &Offsets<Q, Chips>)> for Gather
+    Module<(&RowStorage<W, D, Chips>, &Offsets<Q, Chips>)> for Gather
 {
     type Output = table::KeyValue<HbmTensor<D, Chips, m![Q, W]>>;
 
@@ -349,7 +349,7 @@ pub(crate) struct Prefix<Read, Sparse: M, Lengths> {
 }
 
 impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Chips: M + 'static>
-    Op<Read<'_, Heads, Head, C, S, E, I, Chips>> for Gather
+    Module<Read<'_, Heads, Head, C, S, E, I, Chips>> for Gather
 {
     type Output = DmTensor<bf16, Chips, C, S, E>;
 
@@ -372,7 +372,7 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Chips: M + 'static
 }
 
 impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, Chips: M + 'static>
-    Op<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips>, Sparse, &HbmTensor<i32, Chips, L>>>
+    Module<Prefix<Read<'_, Heads, Head, C, S, E, I, Chips>, Sparse, &HbmTensor<i32, Chips, L>>>
     for Gather
 {
     type Output = DmTensor<bf16, Chips, C, S, E>;

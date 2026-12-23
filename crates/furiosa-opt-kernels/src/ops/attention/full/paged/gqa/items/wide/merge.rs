@@ -7,7 +7,7 @@
 //! - A row of one item has no inputs and writes the spare row: its wave wrote its row.
 
 use super::*;
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::softmax::merge::merge;
 
 /// A value a flit on slices `Slices`, `T` steps of them.
@@ -30,7 +30,7 @@ type Flits<'l, Slices, T, S = stage::Tag, Stash = Fresh> = VectorTensor<
 /// Applies stages to every value of an input, from the tag stage on, and commits them.
 struct Map;
 
-impl<Slices: M, T: M, S: stage::Stage, Stash: StashState, F> Op<(&Values<Slices, T>, F)> for Map
+impl<Slices: M, T: M, S: stage::Stage, Stash: StashState, F> Module<(&Values<Slices, T>, F)> for Map
 where
     F: for<'l> FnOnce(Flits<'l, Slices, T>) -> Flits<'l, Slices, T, S, Stash>,
 {
@@ -56,7 +56,7 @@ type Jobs<T> = Values<m![1 # 256], T>;
 /// Rows `8 tile .. 8 tile + 8` of `items`, each merged from its items' `partials` and `scales`
 /// into its row of `attended`.
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &Wide<KvHeads, Head, Waves>,
         (
             &HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Head]>,
@@ -94,7 +94,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         let jobs = &items.jobs;
         let (firsts, counts, indices) = (rows(&jobs.firsts), rows(&jobs.counts), rows(&jobs.rows));
         // A job's inputs: its row's items when it has two or more; else it writes the spare row.
-        let merging = Op::forward(
+        let merging = Module::forward(
             &Map,
             &mut *context,
             (&counts, |stream| {
@@ -115,7 +115,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
                 .to_vrf()
         };
         let merging = operand(context, &merging);
-        let inputs = Op::forward(
+        let inputs = Module::forward(
             &Map,
             &mut *context,
             (&counts, |stream| {
@@ -124,7 +124,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         );
         let width = const { (<m![KvHeads, Groups, Head]>::SIZE * size_of::<bf16>()) as i32 };
         let spare = const { ((Rows::SIZE - 1) * <m![KvHeads, Groups, Head]>::SIZE * 2) as i32 };
-        let targets = Op::forward(
+        let targets = Module::forward(
             &Map,
             &mut *context,
             (&indices, |stream| {
@@ -133,7 +133,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
                     .vector_fxp(FxpBinaryOp::AddFxp, -spare)
             }),
         );
-        let targets = Op::forward(
+        let targets = Module::forward(
             &Map,
             &mut *context,
             (&targets, |stream| {
@@ -145,14 +145,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         let (firsts, limits) = (operand(context, &firsts), operand(context, &inputs));
         // Input `q` of job `j`: its row's item `first + q`, live while `q` is below its inputs.
         let ordinals: Jobs<m![Eight, Input]> = jobs.inputs.to_dm(&mut context.tdma);
-        let slots = Op::forward(
+        let slots = Module::forward(
             &Map,
             &mut *context,
             (&ordinals, |stream| {
                 stream.vector_fxp(FxpBinaryOp::AddFxp, &firsts)
             }),
         );
-        let live = Op::forward(
+        let live = Module::forward(
             &Map,
             &mut *context,
             (&ordinals, |stream| {
@@ -163,7 +163,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         );
         // Each job input's slot as a byte offset, `size` bytes a slot.
         let bytes = |context: &mut Device, size: i32| -> HbmTensor<i32, Chip, m![Eight, Input]> {
-            let bytes = Op::forward(
+            let bytes = Module::forward(
                 &Map,
                 &mut *context,
                 (&slots, |stream| {

@@ -7,7 +7,7 @@
 
 use super::key_value::{Weight, load, order, project};
 use super::*;
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::{Split, split};
 use crate::ops::linear;
 use crate::ops::linear::Affine;
@@ -114,7 +114,7 @@ impl<R: AxisName, KvHeads: AxisName, Head: AxisName> Projection<R, KvHeads, Head
 
 /// Every live row group's query, key and value heads, in the producer's row tiles: the query
 /// weight first, then the key and value weights.
-impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Op<&'x Live<Spread<Hidden, R>, R>>
+impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Module<&'x Live<Spread<Hidden, R>, R>>
     for Affine<split::Packed<KvHeads, m![KvHeads, QkvRows, Head, Hidden], &'w Hbm>, ()>
 {
     type Output = Live<Projection<R, KvHeads, Head>, R>;
@@ -161,7 +161,7 @@ impl<'x, 'w, KvHeads: AxisName, Head: AxisName, R: AxisName> Op<&'x Live<Spread<
 /// The query and key heads stay in the slices their norms reduce over; each value head gathers
 /// into one slice, as the cache write reads it.
 impl<Width: AxisName, KvHeads: AxisName, Head: AxisName, R: AxisName>
-    Op<Live<Projection<R, KvHeads, Head>, R>> for Split<Width, KvHeads, Groups, Head>
+    Module<Live<Projection<R, KvHeads, Head>, R>> for Split<Width, KvHeads, Groups, Head>
 {
     type Output = (
         Live<Query<KvHeads, Head, R>, R>,
@@ -186,7 +186,7 @@ impl<Width: AxisName, KvHeads: AxisName, Head: AxisName, R: AxisName>
 
 /// Each query head over the slices holding eight of its features.
 impl<'x, KvHeads: AxisName, Head: AxisName, R: AxisName, const EPSILON: usize, T>
-    Op<&'x Live<Query<KvHeads, Head, R>, R>>
+    Module<&'x Live<Query<KvHeads, Head, R>, R>>
     for RmsNorm<Head, EPSILON, m![1], form::Weight<m![Head], m![1], T>>
 where
     T: Borrow<HbmTensor<bf16, m![1], m![Head]>>,
@@ -213,7 +213,7 @@ where
 
 /// Each key head over the slices holding four of its features.
 impl<'x, KvHeads: AxisName, Head: AxisName, R: AxisName, const EPSILON: usize, T>
-    Op<&'x Live<Key<KvHeads, Head, R>, R>>
+    Module<&'x Live<Key<KvHeads, Head, R>, R>>
     for RmsNorm<Head, EPSILON, m![1], form::Weight<m![Head], m![1], T>>
 where
     T: Borrow<HbmTensor<bf16, m![1], m![Head]>>,
@@ -241,7 +241,7 @@ where
 /// Each row's query and key heads gathered into whole heads and rotated by the producer's
 /// contraction against the row's rotation, written in the heads attention reads.
 impl<KvHeads: AxisName, Head: AxisName, R: AxisName>
-    Op<(
+    Module<(
         (
             Live<Query<KvHeads, Head, R>, R>,
             Live<Key<KvHeads, Head, R>, R>,

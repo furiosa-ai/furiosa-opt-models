@@ -16,33 +16,20 @@ pub struct Encoder<'a> {
     pub text: &'a text::Body,
 }
 
-impl<Env: Copy> Module<(&mut Input, &mut [text::Storage; 8]), Env, &mut ()> for Encoder<'_> {
+impl Module<(&mut Input, &mut [text::Storage; 8])> for Encoder<'_> {
     type Output = ();
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (input, memory): (&mut Input, &mut [text::Storage; 8]),
-    ) {
-        let hidden = self
-            .vision
-            .forward(&mut *device, env, &mut (), &mut input.vision);
+    fn forward(&self, device: &mut Device, (input, memory): (&mut Input, &mut [text::Storage; 8])) {
+        let hidden = self.vision.forward(&mut *device, &mut input.vision);
         #[unroll]
         #[expect(
             clippy::needless_range_loop,
             reason = "device unrolling requires index ranges"
         )]
         for index in 0..8 {
-            let cross = &self.text.body.body.layers.1[index].self_attn;
+            let cross = &self.text.body.body.layers.1[index].0.self_attn;
             let mut view = (&mut memory[index], &input.writes[index]);
-            cross.cache.forward(
-                &mut *device,
-                env,
-                &mut (&mut view, Default::default()),
-                &hidden,
-            );
+            cross.cache.forward(&mut *device, (&hidden, &mut &mut view));
         }
     }
 }

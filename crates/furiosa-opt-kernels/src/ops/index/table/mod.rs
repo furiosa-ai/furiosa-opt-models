@@ -1,7 +1,7 @@
 //! Index operands: byte offsets of indexed rows and the block tables, extents and visibility of
 //! a paged history, which a gather or scatter and the attention over the history read.
 
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::gqa::Cache;
 use crate::ops::index::gather::RowStorage;
 use crate::ops::linear::Groups;
@@ -36,7 +36,9 @@ impl<D, S, O> Default for ByteOffset<D, S, O> {
 }
 
 /// One index.
-impl<D: Scalar, S: M, O: M, Chips: M> Op<&HbmTensor<i32, Chips, m![1]>> for ByteOffset<D, S, O> {
+impl<D: Scalar, S: M, O: M, Chips: M> Module<&HbmTensor<i32, Chips, m![1]>>
+    for ByteOffset<D, S, O>
+{
     type Output = HbmTensor<i32, Chips, O>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
@@ -52,7 +54,7 @@ impl<D: Scalar, S: M, O: M, Chips: M> Op<&HbmTensor<i32, Chips, m![1]>> for Byte
 }
 
 /// The ids of `Rows` tokens, a packet of eight per row group.
-impl<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M> Op<&HbmTensor<i32, Chips, Packets<Rows>>>
+impl<D: Scalar, S: M, O: M, Rows: AxisName, Chips: M> Module<&HbmTensor<i32, Chips, Packets<Rows>>>
     for ByteOffset<D, S, O>
 {
     type Output = HbmTensor<i32, Chips, O>;

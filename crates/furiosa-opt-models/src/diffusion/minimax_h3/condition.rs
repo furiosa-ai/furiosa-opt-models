@@ -73,11 +73,9 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             Loadable::<(
                 &mut Device,
                 &kernel::Condition<'_, '_>,
-                (),
-                &mut (),
                 (
                     &RowStorage<Encoded, bf16, Chips>,
-                    &HbmTensor<i32, Chips, m![{Symbol<Span<N,N>>}]>,
+                    &HbmTensor<i32, Chips, m![{ Symbol<Span<N, N>> }]>,
                 ),
             )>::load(kernel::condition, device)
             .map_err(io::Error::other)?;
@@ -85,20 +83,18 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 &mut Device,
                 &kernel::RefinerLayer<'_, '_>,
                 (
-                    &flash::Visible<RefinerKeys, Chips>,
-                    &flash::KeyCount<RefinerKeys, Chips>,
+                    Hidden<N>,
+                    (
+                        &flash::Visible<RefinerKeys, Chips>,
+                        &flash::KeyCount<RefinerKeys, Chips>,
+                    ),
                 ),
-                &mut (),
-                Hidden<N>,
             )>::load(kernel::refine, device)
             .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &kernel::RefinerNorm<'_, '_>,
-                (),
-                &mut (),
-                &Hidden<N>,
-            )>::load(kernel::refine_norm, device)
+            Loadable::<(&mut Device, &kernel::RefinerNorm<'_, '_>, &Hidden<N>)>::load(
+                kernel::refine_norm,
+                device,
+            )
             .map_err(io::Error::other)?;
             Ok(())
         })?;
@@ -135,8 +131,6 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let accepted = launches.submit_into(
                 kernel::Condition { model },
                 kernel::condition,
-                (),
-                &mut (),
                 (&work.metadata.rows, &work.metadata.offsets),
                 &mut output,
             )?;
@@ -152,9 +146,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 let accepted = launches.submit_into(
                     kernel::RefinerLayer { model },
                     kernel::refine,
-                    (&work.metadata.visible, &work.metadata.bound),
-                    &mut (),
-                    input,
+                    (input, (&work.metadata.visible, &work.metadata.bound)),
                     &mut output,
                 )?;
                 flight.submitted(accepted);
@@ -169,8 +161,6 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             let accepted = launches.submit_into(
                 kernel::RefinerNorm { model },
                 kernel::refine_norm,
-                (),
-                &mut (),
                 &input,
                 &mut output,
             )?;

@@ -1,7 +1,7 @@
 //! Elementwise sums, in FP32 and rounded once.
 
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::normalization::span::{self, Owned};
 use crate::ops::normalization::{
@@ -19,7 +19,7 @@ pub struct Add;
 /// FP32 partial sums in any common DM layout, streamed together without a VRF-sized
 /// operand or a BF16 rounding. Flattening changes only local axis names.
 impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
-    Op<(
+    Module<(
         DmTensorView<'a, f32, Chips, Cluster, Slice, E>,
         DmTensorView<'b, f32, Chips, Cluster, Slice, E>,
     )> for Add
@@ -58,7 +58,7 @@ impl<'a, 'b, Chips: M, Cluster: M, Slice: M, E: M + 'static>
 }
 
 /// One ordinary pointwise window from each operand, preserving the HBM mapper's rounding.
-impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add {
+impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, Chips>)> for Add {
     type Output = Rows<D, S, Chips>;
 
     fn forward(
@@ -93,7 +93,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chip
 
 // --8<-- [start:add]
 /// HBM inputs and output retain their element type and physical layout.
-impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Add
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -109,7 +109,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor
 
 /// DM rows accumulate in f32 and round the result to bf16.
 impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &'x Spread<Hidden, Rows, Chips>,
         &'y Spread<Hidden, Rows, Chips>,
     )> for Add
@@ -151,7 +151,7 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
 /// Both terms are the same rows of one launch, all of them or one span; the sum keeps their live
 /// rows.
 impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &'x Live<Spread<Hidden, Rows, Chips>, Rows>,
         &'y Live<Spread<Hidden, Rows, Chips>, Rows>,
     )> for Add
@@ -172,7 +172,7 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
 
 /// The live rows of each cluster's half, capped at the half; the sum keeps the terms' live rows.
 impl<Width: AxisName, Rows: AxisName, R: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &Live<Owned<Width, Rows, Chips>, R>,
         &Live<Owned<Width, Rows, Chips>, R>,
     )> for Add
@@ -212,7 +212,7 @@ const VECTORS: usize = 2;
 /// `x + gate * branch` per row of an FP32 residual and a BF16 branch, FP32 inside and out, a tile
 /// at a time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 impl<W: AxisName, R: AxisName, Chips: M>
-    Op<(
+    Module<(
         &HbmTensor<f32, Chips, m![R, W]>,
         &HbmTensor<bf16, Chips, m![R, W]>,
         &HbmTensor<f32, Chips, m![Single, W]>,
@@ -428,7 +428,7 @@ mod tests {
     };
 
     use super::Add;
-    use crate::Op;
+    use crate::Module;
     use crate::ops::pointwise::gated;
     use crate::tensor::axis::{Eight, Single};
     use crate::tensor::parallel::Chip;

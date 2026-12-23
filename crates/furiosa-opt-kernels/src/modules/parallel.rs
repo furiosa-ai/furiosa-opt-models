@@ -19,9 +19,6 @@ pub struct RowParallel<L, P: Placement = Parallel<1>> {
     placement: PhantomData<P>,
 }
 
-/// A composition, not an op.
-impl<I, L, P: Placement> !crate::Op<I> for RowParallel<L, P> {}
-
 impl<L, P: Placement> RowParallel<L, P> {
     pub const fn new(operation: L) -> Self {
         Self {
@@ -31,16 +28,16 @@ impl<L, P: Placement> RowParallel<L, P> {
     }
 }
 
-impl<I, O, Y, L, P: Placement, Env: Copy> Module<I, Env, &mut ()> for RowParallel<L, P>
+impl<I, O, Y, L, P: Placement> Module<I> for RowParallel<L, P>
 where
-    L: for<'s> Module<I, Env, &'s mut (), Output = O>,
-    AllReduce<P>: for<'s> Module<O, Env, &'s mut (), Output = Y>,
+    L: Module<I, Output = O>,
+    AllReduce<P>: Module<O, Output = Y>,
 {
     type Output = Y;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Self::Output {
-        let partial = self.operation.forward(&mut *device, env, &mut (), input);
-        AllReduce::<P>::default().forward(device, env, &mut (), partial)
+    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
+        let partial = self.operation.forward(&mut *device, input);
+        AllReduce::<P>::default().forward(device, partial)
     }
 }
 
@@ -54,9 +51,6 @@ pub struct Gathered<L, P: Placement, Strategy = Whole> {
     placement: PhantomData<(P, Strategy)>,
 }
 
-/// A composition, not an op.
-impl<X, L, P: Placement, Strategy> !crate::Op<&X> for Gathered<L, P, Strategy> {}
-
 impl<L, P: Placement, Strategy> Gathered<L, P, Strategy> {
     pub const fn new(operation: L) -> Self {
         Self {
@@ -67,52 +61,44 @@ impl<L, P: Placement, Strategy> Gathered<L, P, Strategy> {
 }
 
 /// Every chip already holds every row.
-impl<'x, X, E, S, L, const N: usize, Strategy> Module<&'x X, E, S>
-    for Gathered<L, Replicated<N>, Strategy>
+impl<'x, X, L, const N: usize, Strategy> Module<&'x X> for Gathered<L, Replicated<N>, Strategy>
 where
-    L: Module<&'x X, E, S>,
+    L: Module<&'x X>,
 {
     type Output = L::Output;
 
-    fn forward(&self, device: &mut Device, env: E, state: S, input: &'x X) -> Self::Output {
-        self.operation.forward(device, env, state, input)
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
+        self.operation.forward(device, input)
     }
 }
 
-impl<'x, X, Y, O, L, const N: usize, Env: Copy> Module<&'x X, Env, &mut ()>
-    for Gathered<L, Parallel<N>>
+impl<'x, X, Y, O, L, const N: usize> Module<&'x X> for Gathered<L, Parallel<N>>
 where
     Parallel<N>: Placement,
-    AllGather<Parallel<N>>: for<'a, 's> Module<&'a X, Env, &'s mut (), Output = Y>,
-    L: for<'a, 's> Module<&'a Y, Env, &'s mut (), Output = O>,
+    AllGather<Parallel<N>>: for<'a> Module<&'a X, Output = Y>,
+    L: for<'a> Module<&'a Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
+        let gathered = AllGather::<Parallel<N>>::default().forward(&mut *device, input);
+        self.operation.forward(device, &gathered)
+    }
+}
+
+impl<'x, X, Y, O, L, const N: usize, const T: usize, const K: usize, const HEAD: usize>
+    Module<&'x X> for Gathered<L, Parallel<N>, InTiles<T, K, HEAD>>
+where
+    Parallel<N>: Placement,
+    AllGather<Parallel<N>, InTiles<T, K, HEAD>>: for<'a> Module<&'a X, Output = Y>,
+    L: for<'a> Module<&'a Y, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
         let gathered =
-            AllGather::<Parallel<N>>::default().forward(&mut *device, env, &mut (), input);
-        self.operation.forward(device, env, &mut (), &gathered)
-    }
-}
-
-impl<'x, X, Y, O, L, const N: usize, Env: Copy, const T: usize, const K: usize, const HEAD: usize>
-    Module<&'x X, Env, &mut ()> for Gathered<L, Parallel<N>, InTiles<T, K, HEAD>>
-where
-    Parallel<N>: Placement,
-    AllGather<Parallel<N>, InTiles<T, K, HEAD>>:
-        for<'a, 's> Module<&'a X, Env, &'s mut (), Output = Y>,
-    L: for<'a, 's> Module<&'a Y, Env, &'s mut (), Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> Self::Output {
-        let gathered = AllGather::<Parallel<N>, InTiles<T, K, HEAD>>::default().forward(
-            &mut *device,
-            env,
-            &mut (),
-            input,
-        );
-        self.operation.forward(device, env, &mut (), &gathered)
+            AllGather::<Parallel<N>, InTiles<T, K, HEAD>>::default().forward(&mut *device, input);
+        self.operation.forward(device, &gathered)
     }
 }
 
@@ -126,9 +112,6 @@ pub struct Exchanged<L, P: Placement> {
     placement: PhantomData<P>,
 }
 
-/// A composition, not an op.
-impl<X, L, P: Placement> !crate::Op<&X> for Exchanged<L, P> {}
-
 impl<L, P: Placement> Exchanged<L, P> {
     pub const fn new(operation: L) -> Self {
         Self {
@@ -139,30 +122,28 @@ impl<L, P: Placement> Exchanged<L, P> {
 }
 
 /// Every chip already holds every head of every row.
-impl<'x, X, E, S, L, const N: usize> Module<&'x X, E, S> for Exchanged<L, Replicated<N>>
+impl<'x, X, L, const N: usize> Module<&'x X> for Exchanged<L, Replicated<N>>
 where
-    L: Module<&'x X, E, S>,
+    L: Module<&'x X>,
 {
     type Output = L::Output;
 
-    fn forward(&self, device: &mut Device, env: E, state: S, input: &'x X) -> Self::Output {
-        self.operation.forward(device, env, state, input)
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
+        self.operation.forward(device, input)
     }
 }
 
-impl<'x, X, Y, O, L, const N: usize, Env: Copy> Module<&'x X, Env, &mut ()>
-    for Exchanged<L, Parallel<N>>
+impl<'x, X, Y, O, L, const N: usize> Module<&'x X> for Exchanged<L, Parallel<N>>
 where
     Parallel<N>: Placement,
-    Exchange<Parallel<N>>: for<'a, 's> Module<&'a X, Env, &'s mut (), Output = Y>,
-    L: for<'a, 's> Module<&'a Y, Env, &'s mut (), Output = O>,
+    Exchange<Parallel<N>>: for<'a> Module<&'a X, Output = Y>,
+    L: for<'a> Module<&'a Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> Self::Output {
-        let exchanged =
-            Exchange::<Parallel<N>>::default().forward(&mut *device, env, &mut (), input);
-        self.operation.forward(device, env, &mut (), &exchanged)
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
+        let exchanged = Exchange::<Parallel<N>>::default().forward(&mut *device, input);
+        self.operation.forward(device, &exchanged)
     }
 }
 
@@ -172,6 +153,7 @@ mod tests {
         //! Public checkpoint loading, collective ordering, and fused projection together.
 
         use super::super::Gathered;
+        use crate::Module;
         use crate::load::{Checkpoint, Context, Load};
         use crate::ops::attention::full::{Joined, Joint, Projection};
         use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
@@ -182,7 +164,6 @@ mod tests {
         use crate::tensor::live::{BlockPrefix, Live, Partitioned};
         use crate::tensor::parallel::{Parallel, Shard};
         use crate::tensor::scalar::Value;
-        use crate::{Module, Op};
         use furiosa_opt_std::prelude::*;
         use furiosa_opt_std::runtime::launch;
 
@@ -223,14 +204,9 @@ mod tests {
         ) -> Qkv<W, S>
         where
             for<'a> AllGather<Parallel<4>, InTiles<T, K, H>>:
-                Op<&'a Input<I, S>, Output = GatheredRows<I, S, T, K, H>>,
+                Module<&'a Input<I, S>, Output = GatheredRows<I, S, T, K, H>>,
         {
-            Gathered::<_, Parallel<4>, InTiles<T, K, H>>::new(projection).forward(
-                device,
-                (),
-                &mut (),
-                input,
-            )
+            Gathered::<_, Parallel<4>, InTiles<T, K, H>>::new(projection).forward(device, input)
         }
 
         #[device(chip = 4)]
@@ -250,7 +226,7 @@ mod tests {
             _gather: &AllGather<Parallel<4>, InTiles<T, K, H>>,
         ) -> Qkv<W, S>
         where
-            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Op<
+            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Module<
                     &'a Live<&'b Input<I, S>, S>,
                     Output = Partitioned<GatheredRows<I, S, T, K, H>, S, 4>,
                 >,
@@ -258,7 +234,7 @@ mod tests {
             let interval =
                 Live::<(), S>::all().subrange(start.extent::<m![S]>(), count.extent::<m![S]>());
             Gathered::<_, Parallel<4>, InTiles<T, K, H>>::new(projection)
-                .forward(device, (), &mut (), &interval.with(input))
+                .forward(device, &interval.with(input))
                 .into_value()
         }
 
@@ -278,14 +254,14 @@ mod tests {
             _gather: &AllGather<Parallel<4>, InTiles<T, K, H>>,
         ) -> Qkv<W, S>
         where
-            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Op<
+            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Module<
                     &'a BlockPrefix<&'b Input<I, S>, S, Rows<H>>,
                     Output = BlockPrefix<GatheredRows<I, S, T, K, H>, S, Rows<H>>,
                 >,
         {
             let interval = BlockPrefix::<(), S, Rows<H>>::read(blocks);
             Gathered::<_, Parallel<4>, InTiles<T, K, H>>::new(projection)
-                .forward(device, (), &mut (), &interval.with(input))
+                .forward(device, &interval.with(input))
                 .into_value()
         }
 
@@ -295,7 +271,7 @@ mod tests {
             projection: &Borrowed<'_, I, W>,
             input: &Input<I, S>,
         ) -> Qkv<W, S> {
-            Gathered::<_, Parallel<4>>::new(projection).forward(device, (), &mut (), input)
+            Gathered::<_, Parallel<4>>::new(projection).forward(device, input)
         }
 
         #[device(chip = 4)]
@@ -304,7 +280,7 @@ mod tests {
             projection: &Plain<I, W>,
             input: &Input<I, S>,
         ) -> Qkv<W, S> {
-            Gathered::<_, Parallel<4>>::new(projection).forward(device, (), &mut (), input)
+            Gathered::<_, Parallel<4>>::new(projection).forward(device, input)
         }
 
         async fn download<W: AxisName, S: AxisName>(
@@ -364,12 +340,12 @@ mod tests {
             device: &mut Device,
         ) where
             for<'a> AllGather<Parallel<4>, InTiles<T, K, H>>:
-                Op<&'a Input<I, S>, Output = GatheredRows<I, S, T, K, H>>,
-            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Op<
+                Module<&'a Input<I, S>, Output = GatheredRows<I, S, T, K, H>>,
+            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Module<
                     &'a Live<&'b Input<I, S>, S>,
                     Output = Partitioned<GatheredRows<I, S, T, K, H>, S, 4>,
                 >,
-            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Op<
+            for<'a, 'b> AllGather<Parallel<4>, InTiles<T, K, H>>: Module<
                     &'a BlockPrefix<&'b Input<I, S>, S, Rows<H>>,
                     Output = BlockPrefix<GatheredRows<I, S, T, K, H>, S, Rows<H>>,
                 >,

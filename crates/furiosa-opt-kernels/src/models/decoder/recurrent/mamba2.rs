@@ -72,40 +72,19 @@ pub struct ClampedTimeStep<Projection, const LOWER: usize, const UPPER: usize> {
     pub projection: Projection,
 }
 
-impl<
-    's,
-    I,
-    A,
-    B,
-    O,
-    ProjectionState,
-    SoftplusState,
-    ClampState,
-    Projection,
-    Env: Copy,
-    const LOWER: usize,
-    const UPPER: usize,
-> Module<I, Env, &'s mut (ProjectionState, (SoftplusState, ClampState))>
+impl<I, A, B, O, Projection, const LOWER: usize, const UPPER: usize> Module<I>
     for ClampedTimeStep<Projection, LOWER, UPPER>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = A>,
-    Softplus: for<'a> Module<&'a A, Env, &'s mut SoftplusState, Output = B>,
-    Clamp<F32<LOWER>, F32<UPPER>>: for<'b> Module<&'b B, Env, &'s mut ClampState, Output = O>,
+    Projection: Module<I, Output = A>,
+    Softplus: for<'a> Module<&'a A, Output = B>,
+    Clamp<F32<LOWER>, F32<UPPER>>: for<'b> Module<&'b B, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, (softplus, clamp)): &'s mut (ProjectionState, (SoftplusState, ClampState)),
-        input: I,
-    ) -> O {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        let activated = Softplus.forward(&mut *device, env, softplus, &projected);
-        Clamp::<F32<LOWER>, F32<UPPER>>::default().forward(device, env, clamp, &activated)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        let activated = Softplus.forward(&mut *device, &projected);
+        Clamp::<F32<LOWER>, F32<UPPER>>::default().forward(device, &activated)
     }
 }
 

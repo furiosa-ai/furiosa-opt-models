@@ -3,7 +3,7 @@
 
 use super::{ChipMap, Rows, Shard};
 use crate::{
-    Op,
+    Module,
     tensor::{
         live::{BlockPrefix, Live, Partitioned},
         parallel::{Parallel, Part},
@@ -65,7 +65,7 @@ pub struct Tiled<X, R, const P: usize, const T: usize, const K: usize, const HEA
     PhantomData<R>,
 );
 
-impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllGather<Parallel<1>> {
+impl<D: Scalar, W: AxisName> Module<HbmTensor<D, m![1], m![W]>> for AllGather<Parallel<1>> {
     type Output = HbmTensor<D, m![1], m![W]>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -74,7 +74,7 @@ impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllGather<Parall
 }
 
 /// One chip's rows of a launch already hold every column.
-impl<X, R> Op<Live<X, R>> for AllGather<Parallel<1>> {
+impl<X, R> Module<Live<X, R>> for AllGather<Parallel<1>> {
     type Output = Live<X, R>;
 
     fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
@@ -84,7 +84,7 @@ impl<X, R> Op<Live<X, R>> for AllGather<Parallel<1>> {
 
 /// Each chip's part of the vector `V`, joined into `V` on every chip.
 impl<D: MaterializableScalar, V: AxisName, const N: usize>
-    Op<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>> for AllGather<Parallel<N>>
+    Module<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>> for AllGather<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![V]>;
 
@@ -116,8 +116,8 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
 }
 
 /// Each chip's `S` rows, stacked into the rows of all chips on every chip.
-impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize> Op<&'x Rows<D, N, S, W>>
-    for AllGather<Parallel<N>>
+impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
+    Module<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>>
 {
     type Output = Rows<D, N, Pieces<S, N>, W>;
 
@@ -133,7 +133,7 @@ impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize> Op<&
 }
 
 impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Op<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    Module<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
 where
     D: MaterializableScalar,
     S: AxisName,
@@ -151,7 +151,7 @@ where
 /// between the gathered parts. A partial tile may also transfer padding; only the returned
 /// intervals are live. Empty intervals transfer no rows.
 impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Op<&'x Live<&Rows<D, N, S, W>, S>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    Module<&'x Live<&Rows<D, N, S, W>, S>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
 where
     D: MaterializableScalar,
     S: AxisName,
@@ -168,7 +168,7 @@ where
 
 /// Preserve the checked block-prefix contract while gathering its independently arriving tiles.
 impl<'x, D, S, W, B, const N: usize, const T: usize, const K: usize, const HEAD: usize>
-    Op<&'x BlockPrefix<&Rows<D, N, S, W>, S, B>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
+    Module<&'x BlockPrefix<&Rows<D, N, S, W>, S, B>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
 where
     D: MaterializableScalar,
     S: AxisName,

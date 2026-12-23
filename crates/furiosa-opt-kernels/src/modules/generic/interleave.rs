@@ -191,7 +191,8 @@ impl<
     const FIRST: usize,
     const SECOND: usize,
     const ORDER: &'static [Branch],
-> Module<X, (PEnv, QEnv), &'s mut ([PState; FIRST], [QState; SECOND])> for Interleave<(P, Q), ORDER>
+> Module<(X, (PEnv, QEnv), &'s mut ([PState; FIRST], [QState; SECOND]))>
+    for Interleave<(P, Q), ORDER>
 where
     P: Collection<X, PEnv, &'s mut PState, Output = X>,
     Q: Collection<X, QEnv, &'s mut QState, Output = X>,
@@ -201,9 +202,11 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (first_env, second_env): (PEnv, QEnv),
-        (first, second): &'s mut ([PState; FIRST], [QState; SECOND]),
-        mut hidden: X,
+        (mut hidden, (first_env, second_env), (first, second)): (
+            X,
+            (PEnv, QEnv),
+            &'s mut ([PState; FIRST], [QState; SECOND]),
+        ),
     ) -> X {
         const {
             assert!(
@@ -267,8 +270,12 @@ impl<
     const SECOND: usize,
     const THIRD: usize,
     const ORDER: &'static [Branch],
-> Module<X, (PEnv, QEnv, REnv), &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD])>
-    for Interleave<(P, Q, R), ORDER>
+>
+    Module<(
+        X,
+        (PEnv, QEnv, REnv),
+        &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD]),
+    )> for Interleave<(P, Q, R), ORDER>
 where
     P: Collection<X, PEnv, &'s mut PState, Output = X>,
     Q: Collection<X, QEnv, &'s mut QState, Output = X>,
@@ -279,9 +286,11 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: (PEnv, QEnv, REnv),
-        (first, second, third): &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD]),
-        mut hidden: X,
+        (mut hidden, env, (first, second, third)): (
+            X,
+            (PEnv, QEnv, REnv),
+            &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD]),
+        ),
     ) -> X {
         const {
             assert!(
@@ -364,28 +373,28 @@ mod tests {
     struct Second;
     struct Third;
 
-    impl<Env> Module<i32, Env, &mut i32> for First {
+    impl<Env> Module<(i32, Env, &mut i32)> for First {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, state: &mut i32, hidden: i32) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
             *state += hidden;
             *state
         }
     }
 
-    impl<Env> Module<i32, Env, &mut i32> for Second {
+    impl<Env> Module<(i32, Env, &mut i32)> for Second {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, state: &mut i32, hidden: i32) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
             *state *= hidden;
             *state
         }
     }
 
-    impl Module<i32, i32, &mut ()> for Third {
+    impl Module<(i32, i32, &mut ())> for Third {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, step: i32, _: &mut (), hidden: i32) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, step, _): (i32, i32, &mut ())) -> i32 {
             hidden - step
         }
     }
@@ -403,22 +412,22 @@ mod tests {
             layers: ([First, First], [Second]),
         };
         let mut state = ([1, 10], [2]);
-        assert_eq!(model.forward(device, ((), ()), &mut state, 3), 18);
+        assert_eq!(model.forward(device, (3, ((), ()), &mut state)), 18);
         assert_eq!(state, ([4, 18], [8]));
         let empty = Interleave::<([First; 0], [Second; 0]), { &[] }> { layers: ([], []) };
-        assert_eq!(empty.forward(device, ((), ()), &mut ([], []), 3), 3);
+        assert_eq!(empty.forward(device, (3, ((), ()), &mut ([], []))), 3);
         let second_only = Interleave::<([First; 0], _), { &[Branch::Second] }> {
             layers: ([], [Second]),
         };
         let mut state = ([], [2]);
-        assert_eq!(second_only.forward(device, ((), ()), &mut state, 3), 6);
+        assert_eq!(second_only.forward(device, (3, ((), ()), &mut state)), 6);
         assert_eq!(state, ([], [6]));
         const THREE: &[Branch] = &[Branch::First, Branch::Third, Branch::Second, Branch::First];
         let three = Interleave::<_, THREE> {
             layers: ([First, First], [Second], [Third]),
         };
         let mut state = ([1, 10], [2], [()]);
-        assert_eq!(three.forward(device, ((), (), 1), &mut state, 3), 16);
+        assert_eq!(three.forward(device, (3, ((), (), 1), &mut state)), 16);
         assert_eq!(state, ([4, 16], [6], [()]));
     }
 }

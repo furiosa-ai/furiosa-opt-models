@@ -1,7 +1,7 @@
 //! Activation functions: each one function of one element.
 
 use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::index::packed::Timestep;
 use crate::ops::normalization::{Chunk, Spread};
@@ -29,7 +29,7 @@ pub enum Activation {
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct Relu;
 
-impl<D: Scalar, S: M, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Relu {
+impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Relu {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -41,7 +41,7 @@ impl<D: Scalar, S: M, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Relu {
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct QuickGelu;
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for QuickGelu {
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for QuickGelu {
     type Output = HbmTensor<D, Chips, S>;
 
     /// Each window's `x * sigmoid(1.702 x)` in FP32, `x` held in the stash.
@@ -71,7 +71,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct Gelu;
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Gelu {
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Gelu {
     type Output = HbmTensor<D, Chips, S>;
 
     /// Each window's `x / 2 * (1 + erf(x / sqrt(2)))` in FP32, in two DM round trips: the error
@@ -127,7 +127,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct NewGelu;
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for NewGelu {
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for NewGelu {
     type Output = HbmTensor<D, Chips, S>;
 
     /// Each window's `x / 2 * (1 + tanh(sqrt(2/pi) * (x + 0.044715 x³)))` in FP32 over three DM
@@ -202,7 +202,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Silu;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Silu {
+impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Silu {
     type Output = HbmTensor<D, Chips, S>;
 
     /// Each window's `x * sigmoid(x)` in FP32, `x` held in the stash.
@@ -225,7 +225,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Silu {
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct Sigmoid;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Sigmoid {
+impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -247,7 +247,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Sigmoid
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct Tanh;
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Tanh {
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Tanh {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -267,7 +267,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 
 /// `x * sigmoid(x)` of every row of one launch in feature slices, in FP32, rounded to BF16 once;
 /// the result keeps their live rows.
-impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Op<&'x Live<Spread<W, R, Chips>, R>>
+impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Module<&'x Live<Spread<W, R, Chips>, R>>
     for Silu
 {
     type Output = Live<Spread<W, R, Chips>, R>;
@@ -297,7 +297,7 @@ impl<'x, W: AxisName, R: AxisName, Chips: M + 'static> Op<&'x Live<Spread<W, R, 
 }
 
 /// `bf16(silu(t))` of each timestep's time embedding, FP32 inside and rounded once.
-impl<In: AxisName, Chips: M> Op<HbmTensorView<'_, f32, Chips, m![Timestep, In]>> for Silu {
+impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, In]>> for Silu {
     type Output = DmTensor<bf16, Chips, m![2], m![1 # 256], m![Timestep, In]>;
 
     fn forward(
@@ -327,7 +327,7 @@ impl<In: AxisName, Chips: M> Op<HbmTensorView<'_, f32, Chips, m![Timestep, In]>>
 #[cfg(test)]
 mod tests {
     use super::{Gelu, NewGelu, QuickGelu, Sigmoid, Tanh};
-    use crate::Op;
+    use crate::Module;
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
@@ -408,7 +408,7 @@ mod tests {
     ) -> HbmTensor<bf16, m![1], S>
     where
         A: DeviceSend
-            + for<'x> Op<&'x HbmTensor<bf16, m![1], S>, Output = HbmTensor<bf16, m![1], S>>,
+            + for<'x> Module<&'x HbmTensor<bf16, m![1], S>, Output = HbmTensor<bf16, m![1], S>>,
     {
         activation.forward(device, input)
     }
@@ -418,7 +418,7 @@ mod tests {
     async fn matches<A, S: M + 'static>(activation: A, definition: fn(f64) -> f64)
     where
         A: DeviceSend
-            + for<'x> Op<&'x HbmTensor<bf16, m![1], S>, Output = HbmTensor<bf16, m![1], S>>,
+            + for<'x> Module<&'x HbmTensor<bf16, m![1], S>, Output = HbmTensor<bf16, m![1], S>>,
     {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });

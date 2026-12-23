@@ -2,7 +2,7 @@
 //! variance.
 
 use super::{Flat, Part, Window};
-use crate::Op;
+use crate::Module;
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
@@ -52,7 +52,7 @@ type Rows<S> = DmTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
 type Registers<S> = VrfTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
 
 impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
-    Op<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
+    Module<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
 
@@ -142,7 +142,7 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
     }
 }
 
-impl<Sample: M, G> Op<([Values<Sample>; 1], G)> for Combine<Sample, Sample> {
+impl<Sample: M, G> Module<([Values<Sample>; 1], G)> for Combine<Sample, Sample> {
     type Output = Values<Sample>;
 
     fn forward(
@@ -155,7 +155,7 @@ impl<Sample: M, G> Op<([Values<Sample>; 1], G)> for Combine<Sample, Sample> {
 }
 
 impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
-    Op<([Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
+    Module<([Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
 
@@ -175,7 +175,7 @@ pub struct Context<P: M> {
 }
 
 /// The predictions and the scale a launch's context holds.
-impl<Prediction: M + 'static, Sample: M + 'static> Op<&mut Context<Prediction>>
+impl<Prediction: M + 'static, Sample: M + 'static> Module<&mut Context<Prediction>>
     for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
@@ -240,7 +240,7 @@ mod tests {
                     .await
                     .unwrap(),
             };
-            let output = launch(forward, (&mut device, &model, (), &mut (), &mut context))
+            let output = launch(forward, (&mut device, &model, &mut context))
                 .await
                 .unwrap();
             let actual = output.to_host::<Sample>(&mut device.pdma).await.unwrap();

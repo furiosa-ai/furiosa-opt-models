@@ -10,45 +10,58 @@ pub(crate) use layers::Collection;
 pub use layers::{Layers, Repeat, Rolled, Unrolled};
 pub(crate) use order::Order;
 
-impl<'s, A, B, X, Y, AState, BState, Env: Copy> Module<(X, Y), Env, &'s mut (AState, BState)>
+impl<A, B, X, Y> Module<(X, Y)> for (A, B)
+where
+    A: Module<X>,
+    B: Module<Y>,
+{
+    type Output = (A::Output, B::Output);
+
+    fn forward(&self, device: &mut Device, (x, y): (X, Y)) -> Self::Output {
+        let x = self.0.forward(&mut *device, x);
+        (x, self.1.forward(device, y))
+    }
+}
+
+impl<'s, A, B, X, Y, AState, BState, Env: Copy> Module<((X, Y), Env, &'s mut (AState, BState))>
     for (A, B)
 where
-    A: Module<X, Env, &'s mut AState>,
-    B: Module<Y, Env, &'s mut BState>,
+    A: Module<(X, Env, &'s mut AState)>,
+    B: Module<(Y, Env, &'s mut BState)>,
 {
     type Output = (A::Output, B::Output);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (first, second): &'s mut (AState, BState),
-        (x, y): (X, Y),
+        ((x, y), env, (first, second)): ((X, Y), Env, &'s mut (AState, BState)),
     ) -> Self::Output {
-        let x = self.0.forward(&mut *device, env, first, x);
-        (x, self.1.forward(device, env, second, y))
+        let x = self.0.forward(&mut *device, (x, env, first));
+        (x, self.1.forward(device, (y, env, second)))
     }
 }
 
 impl<'s, A, B, C, X, Y, Z, AState, BState, CState, Env: Copy>
-    Module<(X, Y, Z), Env, &'s mut (AState, BState, CState)> for (A, B, C)
+    Module<((X, Y, Z), Env, &'s mut (AState, BState, CState))> for (A, B, C)
 where
-    A: Module<X, Env, &'s mut AState>,
-    B: Module<Y, Env, &'s mut BState>,
-    C: Module<Z, Env, &'s mut CState>,
+    A: Module<(X, Env, &'s mut AState)>,
+    B: Module<(Y, Env, &'s mut BState)>,
+    C: Module<(Z, Env, &'s mut CState)>,
 {
     type Output = (A::Output, B::Output, C::Output);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (first, second, third): &'s mut (AState, BState, CState),
-        (x, y, z): (X, Y, Z),
+        ((x, y, z), env, (first, second, third)): (
+            (X, Y, Z),
+            Env,
+            &'s mut (AState, BState, CState),
+        ),
     ) -> Self::Output {
-        let u = self.0.forward(&mut *device, env, first, x);
-        let v = self.1.forward(&mut *device, env, second, y);
-        (u, v, self.2.forward(device, env, third, z))
+        let u = self.0.forward(&mut *device, (x, env, first));
+        let v = self.1.forward(&mut *device, (y, env, second));
+        (u, v, self.2.forward(device, (z, env, third)))
     }
 }
 
@@ -72,42 +85,38 @@ mod tests {
     /// A module that multiplies its input and records its factor in the trace its env lends.
     pub(super) struct Scale(pub(super) i32);
 
-    impl Module<i32, &RefCell<Vec<i32>>, &mut ()> for Scale {
+    impl Module<(i32, &RefCell<Vec<i32>>, &mut ())> for Scale {
         type Output = i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            trace: &RefCell<Vec<i32>>,
-            _: &mut (),
-            input: i32,
+            (input, trace, _): (i32, &RefCell<Vec<i32>>, &mut ()),
         ) -> i32 {
             trace.borrow_mut().push(self.0);
             input * self.0
         }
     }
 
-    impl Module<&i32, &RefCell<Vec<i32>>, &mut ()> for Scale {
+    impl Module<(&i32, &RefCell<Vec<i32>>, &mut ())> for Scale {
         type Output = i32;
 
         fn forward(
             &self,
             device: &mut Device,
-            trace: &RefCell<Vec<i32>>,
-            state: &mut (),
-            input: &i32,
+            (input, trace, state): (&i32, &RefCell<Vec<i32>>, &mut ()),
         ) -> i32 {
-            self.forward(device, trace, state, *input)
+            self.forward(device, (*input, trace, state))
         }
     }
 
     /// A step whose state is its history: it appends its input and returns the history's sum.
     pub(super) struct Step;
 
-    impl<E> Module<i32, E, &mut Vec<i32>> for Step {
+    impl<E> Module<(i32, E, &mut Vec<i32>)> for Step {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: E, history: &mut Vec<i32>, input: i32) -> i32 {
+        fn forward(&self, _: &mut Device, (input, _, history): (i32, E, &mut Vec<i32>)) -> i32 {
             history.push(input);
             history.iter().sum()
         }
@@ -116,15 +125,13 @@ mod tests {
     /// A module that writes its value into the destination its input carries and returns it.
     pub(super) struct Write;
 
-    impl<'x, E> Module<(i32, &'x mut i32), E, &mut ()> for Write {
+    impl<'x, E> Module<((i32, &'x mut i32), E, &mut ())> for Write {
         type Output = &'x mut i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            _: E,
-            _: &mut (),
-            (value, into): (i32, &'x mut i32),
+            ((value, into), _, _): ((i32, &'x mut i32), E, &mut ()),
         ) -> &'x mut i32 {
             *into = value;
             into
@@ -140,7 +147,7 @@ mod tests {
         let trace = &RefCell::new(Vec::new());
         let pair = (Step, Scale(3));
         let mut state = (vec![10], ());
-        assert_eq!(pair.forward(device, trace, &mut state, (1, 7)), (11, 21));
+        assert_eq!(pair.forward(device, ((1, 7), trace, &mut state)), (11, 21));
         assert_eq!(state, (vec![10, 1], ()));
     }
 
@@ -152,7 +159,7 @@ mod tests {
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut output = 0;
         let mut state = (Vec::new(), ());
-        let (sum, written) = (Step, Write).forward(device, (), &mut state, (3, (5, &mut output)));
+        let (sum, written) = (Step, Write).forward(device, ((3, (5, &mut output)), (), &mut state));
         assert_eq!((sum, *written), (3, 5));
         assert_eq!(output, 5);
     }

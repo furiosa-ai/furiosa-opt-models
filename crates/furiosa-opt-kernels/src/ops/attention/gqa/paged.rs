@@ -4,7 +4,7 @@ use crate::ops::index::table::{BlockCounts, BlockIndex};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
-use crate::{Op, ops::pointwise::cast::Convert};
+use crate::{Module, ops::pointwise::cast::Convert};
 use furiosa_opt_std::prelude::*;
 
 use crate::tensor::{mapping::BroadcastClusters as Cluster, parallel::Chip};
@@ -74,13 +74,14 @@ impl<
     D: MaterializableScalar + FetchCast<f32>,
     Chip: M,
 >
-    Op<(
+    Module<(
         &Query<Queries, Head, Chip>,
         &Blocks<Heads, Head, D, Chip>,
         &Read<Windows, Chip>,
     )> for Windowed<Heads, Groups, Head, SCALE>
 where
-    Convert<bf16>: Op<CacheTile<Heads, Head, D, Chip>, Output = CacheTile<Heads, Head, bf16, Chip>>,
+    Convert<bf16>:
+        Module<CacheTile<Heads, Head, D, Chip>, Output = CacheTile<Heads, Head, bf16, Chip>>,
 {
     type Output = Query<Queries, Head, Chip>;
 
@@ -365,7 +366,7 @@ impl<
     Rows: AxisName,
     const SCALE: usize,
 >
-    Op<(
+    Module<(
         &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
         &Blocks<Heads, Head>,
         &Pages<Rows, Windows>,

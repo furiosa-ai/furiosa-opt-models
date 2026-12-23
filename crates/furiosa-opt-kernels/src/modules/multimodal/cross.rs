@@ -30,23 +30,25 @@ pub struct EncoderDecoder<Encoder, Decoder> {
 /// The decoder reads the env beside the encoded source, which its cross layers store in their
 /// memory slots; later calls of the decoder alone pass `()` for the source and read that memory.
 impl<'s, I, J, M, EncoderState, DecoderState, O, Encoder, Decoder, Env: Copy>
-    Module<(I, J), Env, &'s mut (EncoderState, DecoderState)> for EncoderDecoder<Encoder, Decoder>
+    Module<((I, J), Env, &'s mut (EncoderState, DecoderState))> for EncoderDecoder<Encoder, Decoder>
 where
-    Encoder: Module<I, Env, &'s mut EncoderState, Output = M>,
-    Decoder: for<'m> Module<J, (Env, &'m M), &'s mut DecoderState, Output = O>,
+    Encoder: Module<(I, Env, &'s mut EncoderState), Output = M>,
+    Decoder: for<'m> Module<(J, (Env, &'m M), &'s mut DecoderState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (encoder, decoder): &'s mut (EncoderState, DecoderState),
-        (input, tokens): (I, J),
+        ((input, tokens), env, (encoder, decoder)): (
+            (I, J),
+            Env,
+            &'s mut (EncoderState, DecoderState),
+        ),
     ) -> Self::Output {
-        let hidden = self.encoder.forward(&mut *device, env, encoder, input);
+        let hidden = self.encoder.forward(&mut *device, (input, env, encoder));
         self.decoder
-            .forward(device, (env, &hidden), decoder, tokens)
+            .forward(device, (tokens, (env, &hidden), decoder))
     }
 }
 
@@ -58,33 +60,26 @@ mod tests {
 
     struct Pass;
 
-    impl<Env> Module<i32, Env, &mut ()> for Pass {
+    impl<Env> Module<(i32, Env, &mut ())> for Pass {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: i32) -> i32 {
+        fn forward(&self, _: &mut Device, (input, _, _): (i32, Env, &mut ())) -> i32 {
             input
         }
     }
 
     struct Composed<A, B>(A, B);
 
-    impl<'s, I, Y, Z, A, B, AState, BState, Env: Copy> Module<I, Env, &'s mut (AState, BState)>
-        for Composed<A, B>
+    impl<Args, Y, Z, A, B> Module<Args> for Composed<A, B>
     where
-        A: Module<I, Env, &'s mut AState, Output = Y>,
-        B: for<'y> Module<&'y Y, Env, &'s mut BState, Output = Z>,
+        A: Module<Args, Output = Y>,
+        B: for<'y> Module<&'y Y, Output = Z>,
     {
         type Output = Z;
 
-        fn forward(
-            &self,
-            device: &mut Device,
-            env: Env,
-            (first, second): &'s mut (AState, BState),
-            input: I,
-        ) -> Z {
-            let hidden = self.0.forward(&mut *device, env, first, input);
-            self.1.forward(device, env, second, &hidden)
+        fn forward(&self, device: &mut Device, args: Args) -> Z {
+            let hidden = self.0.forward(&mut *device, args);
+            self.1.forward(device, &hidden)
         }
     }
 
@@ -92,33 +87,31 @@ mod tests {
 
     struct Token;
 
-    impl<Env> Module<&i32, Env, &mut ()> for Token {
+    impl Module<&i32> for Token {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), token: &i32) -> i32 {
+        fn forward(&self, _: &mut Device, token: &i32) -> i32 {
             *token
         }
     }
 
     struct Score;
 
-    impl<Env> Module<&i32, Env, &mut ()> for Score {
+    impl Module<&i32> for Score {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), hidden: &i32) -> i32 {
+        fn forward(&self, _: &mut Device, hidden: &i32) -> i32 {
             hidden * 2
         }
     }
 
-    impl<'e, Env> Module<i32, (Env, &'e i32), &mut (i32, i32)> for CrossLayer {
+    impl<'e, Env> Module<(i32, (Env, &'e i32), &mut (i32, i32))> for CrossLayer {
         type Output = i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            (_, source): (Env, &'e i32),
-            (state, cache): &mut (i32, i32),
-            input: i32,
+            (input, (_, source), (state, cache)): (i32, (Env, &'e i32), &mut (i32, i32)),
         ) -> i32 {
             *cache = *source;
             *state += input + *cache;
@@ -126,15 +119,13 @@ mod tests {
         }
     }
 
-    impl<Env> Module<i32, (Env, ()), &mut (i32, i32)> for CrossLayer {
+    impl<Env> Module<(i32, (Env, ()), &mut (i32, i32))> for CrossLayer {
         type Output = i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            _: (Env, ()),
-            (state, cache): &mut (i32, i32),
-            input: i32,
+            (input, _, (state, cache)): (i32, (Env, ()), &mut (i32, i32)),
         ) -> i32 {
             *state += input + *cache;
             *state
@@ -156,19 +147,16 @@ mod tests {
                 Score,
             ),
         };
-        let mut state = ((), (((), [(0, 0), (0, 0)]), ()));
-        let expected = model.forward(device, (), &mut state, (7, &3));
-        let ((), ((_, [(_, first), (_, second)]), ())) = state;
+        let mut state = ((), [(0, 0), (0, 0)]);
+        let expected = model.forward(device, ((7, &3), (), &mut state));
+        let ((), [(_, first), (_, second)]) = state;
         assert_eq!((first, second), (7, 7));
-        let mut body = ((), [(0, first), (0, second)]);
+        let mut body = [(0, first), (0, second)];
         let read = ((), ());
-        let hidden = model.decoder.0.forward(device, read, &mut body, &3);
+        let hidden = model.decoder.0.forward(device, (&3, read, &mut body));
         for _ in 0..2 {
-            assert_eq!(
-                model.decoder.1.forward(device, read, &mut (), &hidden),
-                expected
-            );
+            assert_eq!(model.decoder.1.forward(device, &hidden), expected);
         }
-        assert_eq!(body.1, [(10, 7), (17, 7)]);
+        assert_eq!(body, [(10, 7), (17, 7)]);
     }
 }

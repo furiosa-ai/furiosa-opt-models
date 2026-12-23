@@ -55,12 +55,9 @@ impl Encoder {
         });
         owner.pin()?;
         device.with_device(|device| {
-            Loadable::<(&mut Device, &Embed<'_, '_>, (), &mut (), &Tokens)>::load(
-                entry::four,
-                device,
-            )
-            .map_err(io::Error::other)?;
-            Loadable::<(&mut Device, &Layer<'_, '_>, &Tokens, &mut (), HiddenChunk)>::load(
+            Loadable::<(&mut Device, &Embed<'_, '_>, &Tokens)>::load(entry::four, device)
+                .map_err(io::Error::other)?;
+            Loadable::<(&mut Device, &Layer<'_, '_>, (HiddenChunk, &Tokens))>::load(
                 entry::four,
                 device,
             )
@@ -139,7 +136,7 @@ impl Encoder {
         let mut flight = Flight::new(Arc::clone(&request), 1);
         self.device.launch(ready, |launches, embedding| {
             let (output, work) =
-                launches.submit(Embed(embedding), entry::four, (), &mut (), request.tokens())?;
+                launches.submit(Embed(embedding), entry::four, request.tokens())?;
             flight.accepted(output.into_buffer(), work);
             Ok(())
         })?;
@@ -161,9 +158,7 @@ impl Encoder {
                         mask: &self.mask,
                     },
                     entry::four,
-                    request.tokens(),
-                    &mut (),
-                    input,
+                    (input, request.tokens()),
                 )?;
                 flight.accepted(output.into_buffer(), work);
                 Ok(())

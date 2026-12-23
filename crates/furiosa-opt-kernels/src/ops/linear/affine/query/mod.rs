@@ -138,11 +138,11 @@ mod tests {
                 type Pair = <TilePair as Group>::Period;
                 let live: Live<(), All> = $live;
                 let Projection { query, key, value } = projection;
-                let value = value.forward(&mut *device, live, &mut (), Begin(()));
-                let mut launch = value.forward(&mut *device, live, &mut (), Begin(()));
-                let key = key.forward(&mut *device, live, &mut (), Begin(()));
-                let begun = query.forward(&mut *device, live, &mut (), Begin(Begin(())));
-                let query = query.forward(&mut *device, live, &mut (), begun);
+                let value = value.forward(&mut *device, (Begin(()), live));
+                let mut launch = value.forward(&mut *device, (Begin(()), live));
+                let key = key.forward(&mut *device, (Begin(()), live));
+                let begun = query.forward(&mut *device, (Begin(Begin(())), live));
+                let query = query.forward(&mut *device, (begun, live));
                 let mut rows = Normalized::new();
                 for span in 0..live.count::<Span>() {
                     let tile = live.tile::<Span>(span);
@@ -153,9 +153,9 @@ mod tests {
                 let mut project = |device: &mut Device, period: Live<Either<_, _>, All>| {
                     let rows = period.value();
                     let projected = (
-                        query.forward(&mut *device, live, &mut (), rows),
-                        key.forward(&mut *device, live, &mut (), rows),
-                        value.forward(&mut *device, live, &mut (), rows),
+                        query.forward(&mut *device, (rows, live, &mut ())),
+                        key.forward(&mut *device, (rows, live, &mut ())),
+                        value.forward(&mut *device, (rows, live, &mut ())),
                     );
                     put(device, &mut outputs, period.with(projected));
                 };
@@ -163,11 +163,11 @@ mod tests {
                 // The pairs begin in one step, if there are any.
                 for _ in 0..pairs.min(1) {
                     let begin = Begin(launch.period::<TilePair>(&rows, 0));
-                    value.forward(&mut *device, live, &mut (), begin);
+                    value.forward(&mut *device, (begin, live));
                 }
                 for at in 0..pairs {
                     let next = launch.period::<TilePair>(&rows, at);
-                    let period = value.forward(&mut *device, live, &mut (), next);
+                    let period = value.forward(&mut *device, (next, live));
                     project(
                         &mut *device,
                         live.tile::<Pair>(at).with(Either::Left(period)),
@@ -175,7 +175,7 @@ mod tests {
                 }
                 for _ in 0..live.count::<Tile>() % 2 {
                     let next = launch.period::<Single>(&rows, pairs);
-                    let period = value.forward(&mut *device, live, &mut (), next);
+                    let period = value.forward(&mut *device, (next, live));
                     let single = live.tile::<Tile>(2 * pairs);
                     project(&mut *device, single.with(Either::Right(period)));
                 }
@@ -529,13 +529,13 @@ mod tests {
     ) -> (KeyRows, KeyRows) {
         let live = Live::<(), All>::read(count);
         let Projection { query, key, value } = projection;
-        let value = value.forward(&mut *device, live, &mut (), Begin(()));
-        let mut launch = value.forward(&mut *device, live, &mut (), Begin(()));
-        let key = key.forward(&mut *device, live, &mut (), Begin(()));
-        let begun = query.forward(&mut *device, live, &mut (), Begin(Begin(())));
-        let query = query.forward(&mut *device, live, &mut (), begun);
-        let query_norm = norms.0.forward(&mut *device, live, &mut (), Begin(()));
-        let key_norm = norms.1.forward(&mut *device, live, &mut (), Begin(()));
+        let value = value.forward(&mut *device, (Begin(()), live));
+        let mut launch = value.forward(&mut *device, (Begin(()), live));
+        let key = key.forward(&mut *device, (Begin(()), live));
+        let begun = query.forward(&mut *device, (Begin(Begin(())), live));
+        let query = query.forward(&mut *device, (begun, live));
+        let query_norm = norms.0.forward(&mut *device, (Begin(()), live));
+        let key_norm = norms.1.forward(&mut *device, (Begin(()), live));
         let stage = KeyValue {
             write: (),
             read: (),
@@ -545,26 +545,25 @@ mod tests {
             let at = period.with(());
             let rows = period.value();
             let projected = (
-                query.forward(&mut *device, live, &mut (), rows),
-                key.forward(&mut *device, live, &mut (), rows),
-                value.forward(&mut *device, live, &mut (), rows),
+                query.forward(&mut *device, (rows, live, &mut ())),
+                key.forward(&mut *device, (rows, live, &mut ())),
+                value.forward(&mut *device, (rows, live, &mut ())),
             );
             let normalized = (
-                query_norm.forward(&mut *device, live, &mut (), projected.0),
-                key_norm.forward(&mut *device, live, &mut (), projected.1),
+                query_norm.forward(&mut *device, (projected.0, live)),
+                key_norm.forward(&mut *device, (projected.1, live)),
             );
             let positioned = (normalized, &(rotations, at));
-            let (query, key) =
-                Rotary::<Head>::new().forward(&mut *device, live, &mut (), positioned);
+            let (query, key) = Rotary::<Head>::new().forward(&mut *device, positioned);
             let heads = at.with((query, key, projected.2));
             let places = (&mut *queries, &mut retained);
-            stage.forward(device, (), &mut &mut (), (places, heads));
+            stage.forward(device, ((places, heads), &mut &mut ()));
         };
         type Pair = <TilePair as Group>::Period;
         let pairs = live.count::<Tile>() / 2;
         for at in 0..pairs {
             let next = launch.period::<TilePair>(rows, at);
-            let period = value.forward(&mut *device, live, &mut (), next);
+            let period = value.forward(&mut *device, (next, live));
             store(
                 &mut *device,
                 live.tile::<Pair>(at).with(Either::Left(period)),
@@ -572,7 +571,7 @@ mod tests {
         }
         for _ in 0..live.count::<Tile>() % 2 {
             let next = launch.period::<Single>(rows, pairs);
-            let period = value.forward(&mut *device, live, &mut (), next);
+            let period = value.forward(&mut *device, (next, live));
             let single = live.tile::<Tile>(2 * pairs).with(Either::Right(period));
             store(&mut *device, single);
         }

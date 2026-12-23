@@ -1,12 +1,12 @@
 use super::*;
-use crate::Op;
+use crate::Module;
 use furiosa_opt_std::prelude;
 
 /// Softmax over one row of `K` F32 scores: the probabilities and the row's log-sum-exp.
 pub(crate) struct Normalize;
 
 impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
-    Op<
+    Module<
         DmTensorView<
             '_,
             f32,
@@ -36,7 +36,7 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
     ) -> Self::Output {
         let mut probabilities = DmTensor::new();
         let mut lse = Local::<KvHeads, Groups>::new();
-        let maximum = Op::forward(&Maximum::<K>(PhantomData), &mut *context, scores.clone());
+        let maximum = Module::forward(&Maximum::<K>(PhantomData), &mut *context, scores.clone());
         let exponent: DmTensor<
             f32,
             Chip,
@@ -71,12 +71,12 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        Op::forward(
+        Module::forward(
             &Lse,
             &mut *context,
             ((total.view(), &maximum), lse.view_mut()),
         );
-        let divisor = Op::forward(&state::Operand, &mut *context, total.view());
+        let divisor = Module::forward(&state::Operand, &mut *context, total.view());
         context
             .main
             .begin(exponent.view())
@@ -99,7 +99,7 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName>
 pub(crate) struct Mask;
 
 impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName>
-    Op<(
+    Module<(
         (
             DmTensorView<
                 '_,
@@ -214,7 +214,8 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName>
 pub(crate) struct Maximum<K>(pub(crate) PhantomData<K>);
 
 impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, Q: M>
-    Op<DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>> for Maximum<K>
+    Module<DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>>
+    for Maximum<K>
 {
     type Output = Scalar<KvHeads, Groups>;
 
@@ -242,7 +243,7 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, Q: M>
 struct Total<K>(PhantomData<K>);
 
 impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, Q: M>
-    Op<(
+    Module<(
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
         &mut state::Running<KvHeads, Groups, T>,
         usize,
@@ -334,7 +335,7 @@ impl<
     L: M,
     const KEYS: usize,
 >
-    Op<(
+    Module<(
         (
             DmTensorView<
                 '_,
@@ -475,12 +476,12 @@ impl<
                 .reshape::<Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>,
                     m![{ TileSlot<T> }, Rows % 8, { Symbol<K> } #{!} ({ Symbol<W> })]>()
             });
-        Op::forward(
+        Module::forward(
             &Total::<K>(PhantomData),
             &mut *context,
             (Self::prefix(exponent.view(), t), &mut *total, t),
         );
-        Op::forward(
+        Module::forward(
             &Lse,
             context,
             (
@@ -505,7 +506,7 @@ const ADMITTED: TagGuard =
 pub(crate) struct Exponentiate;
 
 impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName>
-    Op<(
+    Module<(
         (
             DmTensorView<
                 '_,
@@ -564,8 +565,8 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName>
         let slot = exponent
             .view_mut()
             .tile::<m![{ Symbol<T> }], 1, m![{ TileSlot<T> }, Rows % 8, { Symbol<K> }]>(t);
-        Op::forward(&Exponents, &mut *context, (input, slot, t));
-        Op::forward(
+        Module::forward(&Exponents, &mut *context, (input, slot, t));
+        Module::forward(
             &Total::<K>(PhantomData),
             context,
             (
@@ -584,7 +585,7 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName>
 pub(crate) struct Exponents;
 
 impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, O: M>
-    Op<(
+    Module<(
         (
             DmTensorView<
                 '_,
@@ -644,7 +645,7 @@ impl<KvHeads: AxisName, Groups: AxisName, K: AxisName, T: AxisName, O: M>
 pub(crate) struct Lse;
 
 impl<KvHeads: AxisName, Groups: AxisName, Q: M, L: M>
-    Op<(
+    Module<(
         (
             DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
             &Scalar<KvHeads, Groups>,
@@ -686,7 +687,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Q: M, L: M>
 pub(crate) struct Weight;
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: M>
-    Op<(
+    Module<(
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, P>,
         &fresh::Values<KvHeads, Groups, Head>,
     )> for Weight

@@ -12,32 +12,21 @@ pub struct Waveform<Projection, Spectrum, Inverse, Trim> {
     pub trim: Trim,
 }
 
-/// The extent is the input's beside the features; the state is the inverse transform's history,
-/// lent to it beside the spectrum.
-impl<'s, X, P, S, W, O, H, T, Projection, Spectrum, Inverse, Trim, Env: Copy>
-    Module<(&X, T), Env, &'s mut H> for Waveform<Projection, Spectrum, Inverse, Trim>
+/// The extent accompanies the features; the history is lent to the inverse transform.
+impl<'s, X, P, S, W, O, H, T, Projection, Spectrum, Inverse, Trim> Module<((&X, T), &'s mut H)>
+    for Waveform<Projection, Spectrum, Inverse, Trim>
 where
-    Projection: for<'x, 'd> Module<&'x X, Env, &'d mut (), Output = P>,
-    Spectrum: for<'x, 'd> Module<&'x P, Env, &'d mut (), Output = S>,
-    Inverse: for<'x, 'd> Module<(&'x S, &'s mut H), Env, &'d mut (), Output = W>,
-    Trim: for<'d> Module<(W, T), Env, &'d mut (), Output = O>,
+    Projection: for<'x> Module<&'x X, Output = P>,
+    Spectrum: for<'x> Module<&'x P, Output = S>,
+    Inverse: for<'x> Module<(&'x S, &'s mut H), Output = W>,
+    Trim: Module<(W, T), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        history: &'s mut H,
-        (hidden, extent): (&X, T),
-    ) -> O {
-        let projected = self.projection.forward(&mut *device, env, &mut (), hidden);
-        let spectrum = self
-            .spectrum
-            .forward(&mut *device, env, &mut (), &projected);
-        let waveform = self
-            .inverse
-            .forward(&mut *device, env, &mut (), (&spectrum, history));
-        self.trim.forward(device, env, &mut (), (waveform, extent))
+    fn forward(&self, device: &mut Device, ((hidden, extent), history): ((&X, T), &'s mut H)) -> O {
+        let projected = self.projection.forward(&mut *device, hidden);
+        let spectrum = self.spectrum.forward(&mut *device, &projected);
+        let waveform = self.inverse.forward(&mut *device, (&spectrum, history));
+        self.trim.forward(device, (waveform, extent))
     }
 }

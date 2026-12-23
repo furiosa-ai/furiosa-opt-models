@@ -1,7 +1,6 @@
 //! E4M3 projection with per-row activation scales and per-channel weight scales.
 
 use super::*;
-use crate::Op;
 use crate::tensor::form::fp8::Rows;
 use crate::tensor::memory::{Hbm, Memory};
 pub(crate) use to_dm::ToDm;
@@ -107,7 +106,7 @@ impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>
 
 /// The weight and its channel scales, written in the staged form the projection reads.
 impl<Hidden: AxisName, QWidth: AxisName, Format, S: MaterializableScalar>
-    Op<&mut Staged<Hidden, QWidth, S>> for Stored<Hidden, QWidth, Format, S>
+    Module<&mut Staged<Hidden, QWidth, S>> for Stored<Hidden, QWidth, Format, S>
 {
     type Output = ();
 

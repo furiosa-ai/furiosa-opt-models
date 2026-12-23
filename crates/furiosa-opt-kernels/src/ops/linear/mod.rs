@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::load::{self, Load, LoadError};
 use crate::ops::normalization::Spread;
 use crate::tensor::form::Weight;
@@ -174,7 +174,7 @@ pub(crate) type Projected<In, Out, Rows> = kernel::Result<In, Out, Rows>;
 // Rows stay explicit while the feature partition belongs to the input tensor. A consumer does
 // not require the producer's hidden width or a particular cluster/slice placement.
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Op<&'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
+    Module<&'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
 where
     T: Matrix<In = In, Out = Out>,
 {
@@ -195,7 +195,7 @@ where
 }
 
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Op<(
+    Module<(
         Live<(), Rows>,
         &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
     )> for Linear<In, Out, m![1], T>
@@ -223,7 +223,7 @@ where
 
 /// Rows in HBM, too many for data memory, project block by block into the caller's rows.
 impl<'x, 'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Op<(
+    Module<(
         &'x HbmTensor<bf16, Chips, m![Rows, In]>,
         &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
     )> for Linear<In, Out, Chips, T>
@@ -246,7 +246,7 @@ where
 
 /// Rows a composition moves in project as borrowed rows do.
 impl<'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Op<(
+    Module<(
         HbmTensor<bf16, Chips, m![Rows, In]>,
         &'o mut HbmTensor<bf16, Chips, m![Rows, Out]>,
     )> for Linear<In, Out, Chips, T>
@@ -269,7 +269,7 @@ where
 
 /// Rows in HBM project into new rows.
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
-    Op<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Linear<In, Out, Chips, T>
+    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Linear<In, Out, Chips, T>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
 {
@@ -299,7 +299,7 @@ pub struct Unrounded<
 
 /// Rows in HBM project block by block into FP32 rows in HBM, each output's bias added to its sum.
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, W, B>
-    Op<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Unrounded<In, Out, Chips, W, B>
+    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Unrounded<In, Out, Chips, W, B>
 where
     W: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -339,7 +339,7 @@ pub struct PerHead<
 
 /// Rows in HBM project block by block into head-major rows in HBM.
 impl<'x, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M, W, B>
-    Op<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for PerHead<In, Out, H, Chips, W, B>
+    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for PerHead<In, Out, H, Chips, W, B>
 where
     W: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -364,7 +364,7 @@ where
 /// Head-major rows in HBM, each head's rows in order, project block by block into HBM; the owned
 /// projection runs as its borrowed view.
 impl<'x, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M>
-    Op<&'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>>
+    Module<&'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>>
     for Biased<In, Out, Chips>
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
@@ -379,7 +379,7 @@ impl<'x, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M>
 }
 
 impl<'x, 'w, In: AxisName, Out: AxisName, H: AxisName, Rows: AxisName, Chips: M>
-    Op<&'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>>
+    Module<&'x HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), Rows, In % ({ Symbol<H> })]>>
     for Affine<&'w HbmTensor<bf16, Chips, m![Out, In]>, &'w HbmTensor<f32, Chips, m![Out]>>
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
@@ -402,7 +402,7 @@ pub type Biased<In, Out, Chips = m![1]> =
 /// Rows in HBM project block by block into HBM, each output's bias added to its FP32 sum before
 /// the one rounding; the owned projection runs as its borrowed view.
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
-    Op<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Biased<In, Out, Chips>
+    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>> for Biased<In, Out, Chips>
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
 
@@ -416,7 +416,7 @@ impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
 }
 
 impl<'x, 'w, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
-    Op<&'x HbmTensor<bf16, Chips, m![Rows, In]>>
+    Module<&'x HbmTensor<bf16, Chips, m![Rows, In]>>
     for Affine<&'w HbmTensor<bf16, Chips, m![Out, In]>, &'w HbmTensor<f32, Chips, m![Out]>>
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
@@ -433,7 +433,7 @@ impl<'x, 'w, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
 }
 
 impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Op<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
+    Module<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
 where
     T: Matrix<In = In, Out = Out>,
 {
@@ -456,7 +456,7 @@ where
 /// The live row groups of a launch's rows projected by the dense contraction, in the feature
 /// slices the next projection reads; the projected rows keep the launch's live rows.
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, W>
-    Op<&'x Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>> for Affine<W, ()>
+    Module<&'x Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>> for Affine<W, ()>
 where
     W: Matrix<In = In, Out = Out>,
 {
@@ -497,7 +497,7 @@ pub(crate) mod tests {
     use crate::tensor::live::Live;
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::tests::DEVICE;
-    use crate::{Op, ops::linear::Linear, tensor::form::Weight};
+    use crate::{Module, ops::linear::Linear, tensor::form::Weight};
     use core::marker::PhantomData;
 
     struct Fixture;

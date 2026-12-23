@@ -1,7 +1,7 @@
 //! Fused query/key/value projection with grouped weights and tiled gather input.
 
 use super::{Joint, Projection, QkvSource};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
 use crate::ops::linear::{self, Linear};
@@ -38,7 +38,7 @@ impl<
     const K: usize,
     const HEAD: usize,
     const SOURCE: QkvSource,
-> Op<&'x BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>>
+> Module<&'x BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>>
     for Joined<
         Projection<
             Linear<
@@ -103,7 +103,7 @@ impl<
     const K: usize,
     const HEAD: usize,
     const SOURCE: QkvSource,
-> Op<&'x Partitioned<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>>
+> Module<&'x Partitioned<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, N>>
     for Projection<
         Linear<
             In,
@@ -160,7 +160,7 @@ impl<
     Head,
     Rotated,
     const SOURCE: QkvSource,
-> Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+> Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
     for Projection<
         Linear<In, Joint<W>, Chips, Grouped<In, Joint<W>, Chips, T>>,
         Head,
@@ -208,7 +208,7 @@ impl<
     const K: usize,
     const HEAD: usize,
     const SOURCE: QkvSource,
-> Op<&'x Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>>
+> Module<&'x Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>>
     for Projection<
         Linear<
             In,

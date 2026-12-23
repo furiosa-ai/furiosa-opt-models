@@ -64,39 +64,36 @@ pub(crate) struct Next<'l, G, Hidden: AxisName, F, All: AxisName> {
 }
 
 /// A form that keeps nothing between periods begins its pairs with nothing.
-impl<W, Hidden: AxisName, All: AxisName, Env>
-    Module<Begin<Next<'_, TilePair, Hidden, (), All>>, Env, &mut ()> for Affine<W, ()>
+impl<W, Hidden: AxisName, All: AxisName>
+    Module<(Begin<Next<'_, TilePair, Hidden, (), All>>, Live<(), All>)> for Affine<W, ()>
 {
     type Output = ();
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: Begin<Next<'_, TilePair, Hidden, (), All>>,
+        _: (Begin<Next<'_, TilePair, Hidden, (), All>>, Live<(), All>),
     ) {
     }
 }
 
 /// A projection of a period of a pair of tiles or of a single tile.
-impl<'r, W, P, S, OP, OS, Env: Copy> Module<&'r Either<P, S>, Env, &mut ()> for Affine<W, ()>
+impl<'r, 'x, W, P, S, OP, OS, All: AxisName> Module<(&'r Either<P, S>, Live<(), All>, &'x mut ())>
+    for Affine<W, ()>
 where
-    Self: for<'s> Module<&'r P, Env, &'s mut (), Output = OP>
-        + for<'s> Module<&'r S, Env, &'s mut (), Output = OS>,
+    Self: for<'s> Module<(&'r P, Live<(), All>, &'s mut ()), Output = OP>
+        + for<'s> Module<(&'r S, Live<(), All>, &'s mut ()), Output = OS>,
 {
     type Output = Either<OP, OS>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        period: &'r Either<P, S>,
+        (period, live, ()): (&'r Either<P, S>, Live<(), All>, &'x mut ()),
     ) -> Self::Output {
         match period {
-            Either::Left(rows) => Either::Left(self.forward(device, env, &mut (), rows)),
-            Either::Right(rows) => Either::Right(self.forward(device, env, &mut (), rows)),
+            Either::Left(rows) => Either::Left(self.forward(device, (rows, live, &mut ()))),
+            Either::Right(rows) => Either::Right(self.forward(device, (rows, live, &mut ()))),
         }
     }
 }

@@ -67,10 +67,9 @@ pub struct Period<Hidden: AxisName, G: Group, All: AxisName> {
 impl<Hidden: AxisName, P: AxisName, G: Group<Period = P>, All: AxisName> Period<Hidden, G, All> {
     /// The period's live rows projected by `weight` into rows of `Heads` heads in HBM, a row a
     /// period row; the contraction projects only the live rows.
-    fn lines<Heads: AxisName, Head: AxisName, Env: Copy, W>(
+    fn lines<Heads: AxisName, Head: AxisName, W>(
         &self,
         device: &mut Device,
-        env: Env,
         weight: &W,
     ) -> Lines<P, Heads, Head>
     where
@@ -78,12 +77,7 @@ impl<Hidden: AxisName, P: AxisName, G: Group<Period = P>, All: AxisName> Period<
     {
         const { assert!(G::SIZE * Tile::SIZE == P::SIZE) };
         let mut lines = Lines::new();
-        Affine::new(weight, ()).forward(
-            &mut *device,
-            env,
-            &mut (),
-            (self.live, &self.rows, &mut lines),
-        );
+        Affine::new(weight, ()).forward(&mut *device, (self.live, &self.rows, &mut lines));
         lines
     }
 
@@ -117,7 +111,7 @@ impl<Hidden: AxisName, P: AxisName, G: Group<Period = P>, All: AxisName> Period<
         lines: Lines<P, Heads, Head>,
     ) -> Lines<P, Heads, Head>
     where
-        Affine<A, ()>: for<'i, 'o> crate::Op<
+        Affine<A, ()>: for<'i, 'o> Module<
                 (
                     Live<(), All>,
                     &'i Normalized<Hidden, All>,
@@ -125,7 +119,7 @@ impl<Hidden: AxisName, P: AxisName, G: Group<Period = P>, All: AxisName> Period<
                 ),
                 Output = (),
             >,
-        Affine<B, ()>: for<'s, 'o> crate::Op<
+        Affine<B, ()>: for<'s, 'o> Module<
                 (
                     Live<(), P>,
                     &'s HbmTensor<bf16, Chip, m![P, K]>,
@@ -146,20 +140,20 @@ type Selection<All, K> = HbmTensor<bf16, Chip, m![All, K]>;
 
 /// The dense query projection lands nothing before its rows arrive: the contraction reads each
 /// period's weight slabs from HBM, so no live layer holds BF16 weights in DM.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<Begin<()>>, Env, &mut ()>
-    for Affine<Dense<Hidden, Heads, Head>, ()>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<Begin<()>>, Live<(), All>)> for Affine<Dense<Hidden, Heads, Head>, ()>
 {
     type Output = Begin<Affine<Flat<Hidden, Heads, Head>, ()>>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<Begin<()>>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: (Begin<Begin<()>>, Live<(), All>)) -> Self::Output {
         // SAFETY: the landed form that holds the alias keeps the weight it reads, heads in HBM order.
         Begin(Affine::new(unsafe { self.weight.view().alias() }, ()))
     }
 }
 
 /// Nor in the second step of its landing.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env>
-    Module<Begin<Affine<Flat<Hidden, Heads, Head>, ()>>, Env, &mut ()>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<Affine<Flat<Hidden, Heads, Head>, ()>>, Live<(), All>)>
     for Affine<Dense<Hidden, Heads, Head>, ()>
 {
     type Output = Affine<Flat<Hidden, Heads, Head>, ()>;
@@ -167,21 +161,19 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env>
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
-        Begin(landed): Begin<Affine<Flat<Hidden, Heads, Head>, ()>>,
+        (Begin(landed), _): (Begin<Affine<Flat<Hidden, Heads, Head>, ()>>, Live<(), All>),
     ) -> Self::Output {
         landed
     }
 }
 
 /// The dense key or value projection lands nothing before its rows arrive.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<()>, Env, &mut ()>
-    for Affine<(Dense<Hidden, Heads, Head>, ()), ()>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<()>, Live<(), All>)> for Affine<(Dense<Hidden, Heads, Head>, ()), ()>
 {
     type Output = Affine<(Flat<Hidden, Heads, Head>, ()), ()>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         // SAFETY: as for the queries.
         Affine::new((unsafe { self.weight.0.view().alias() }, ()), ())
     }
@@ -189,19 +181,19 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<()>, E
 
 /// Nor does the channel-scaled query projection: the contraction restores each period's weight
 /// slabs from their codes where they are stored.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<Begin<()>>, Env, &mut ()>
-    for ChannelScaled<Hidden, Heads, Head>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<Begin<()>>, Live<(), All>)> for ChannelScaled<Hidden, Heads, Head>
 {
     type Output = Begin<Affine<Coded<Hidden, Heads, Head>, ()>>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<Begin<()>>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: (Begin<Begin<()>>, Live<(), All>)) -> Self::Output {
         Begin(Affine::new(self.held().clone(), ()))
     }
 }
 
 /// Nor in the second step of its landing.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env>
-    Module<Begin<Affine<Coded<Hidden, Heads, Head>, ()>>, Env, &mut ()>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<Affine<Coded<Hidden, Heads, Head>, ()>>, Live<(), All>)>
     for ChannelScaled<Hidden, Heads, Head>
 {
     type Output = Affine<Coded<Hidden, Heads, Head>, ()>;
@@ -209,45 +201,37 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env>
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
-        Begin(landed): Begin<Affine<Coded<Hidden, Heads, Head>, ()>>,
+        (Begin(landed), _): (Begin<Affine<Coded<Hidden, Heads, Head>, ()>>, Live<(), All>),
     ) -> Self::Output {
         landed
     }
 }
 
 /// Nor the channel-scaled key or value projection.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, Env> Module<Begin<()>, Env, &mut ()>
-    for (ChannelScaled<Hidden, Heads, Head>, ())
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<()>, Live<(), All>)> for (ChannelScaled<Hidden, Heads, Head>, ())
 {
     type Output = Affine<(Coded<Hidden, Heads, Head>, ()), ()>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         Affine::new((self.0.held().clone(), ()), ())
     }
 }
 
 /// The value projection begins the input its siblings read: the launch's live rows `live`,
 /// before any span arrives; dense periods keep nothing between them.
-impl<Hidden: AxisName, All: AxisName, W: Matrix<In = Hidden>>
-    Module<Begin<()>, Live<(), All>, &mut ()> for Affine<(W, ()), ()>
+impl<Hidden: AxisName, All: AxisName, W: Matrix<In = Hidden>> Module<(Begin<()>, Live<(), All>)>
+    for Affine<(W, ()), ()>
 {
     type Output = Launch<Hidden, (), All>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        live: Live<(), All>,
-        _: &mut (),
-        _: Begin<()>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, (_, live): (Begin<()>, Live<(), All>)) -> Self::Output {
         Launch::new(live, ())
     }
 }
 
 /// A period's live rows, read where the launch stored them.
-impl<G, P, Hidden, All, W, Env> Module<Next<'_, G, Hidden, (), All>, Env, &mut ()>
+impl<G, P, Hidden, All, W> Module<(Next<'_, G, Hidden, (), All>, Live<(), All>)>
     for Affine<(W, ()), ()>
 where
     G: Group<Period = P>,
@@ -261,9 +245,7 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
-        next: Next<'_, G, Hidden, (), All>,
+        (next, _): (Next<'_, G, Hidden, (), All>, Live<(), All>),
     ) -> Self::Output {
         let Next { rows, live, at, .. } = next;
         Period {
@@ -276,8 +258,8 @@ where
 }
 
 /// A period's queries, their heads spread over the slices.
-impl<Hidden, Heads, Head, G, P, All, W, Env> Module<&Period<Hidden, G, All>, Env, &mut ()>
-    for Affine<W, ()>
+impl<'r, 'x, Hidden, Heads, Head, G, P, All, W>
+    Module<(&'r Period<Hidden, G, All>, Live<(), All>, &'x mut ())> for Affine<W, ()>
 where
     Hidden: AxisName,
     Heads: AxisName,
@@ -286,18 +268,15 @@ where
     P: AxisName,
     All: AxisName,
     W: Matrix<In = Hidden, Out = Width<Heads, Head>>,
-    Env: Copy,
 {
     type Output = Queries<G, Heads, Head>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        rows: &Period<Hidden, G, All>,
+        (rows, _, ()): (&'r Period<Hidden, G, All>, Live<(), All>, &'x mut ()),
     ) -> Self::Output {
-        let lines = rows.lines(&mut *device, env, &self.weight);
+        let lines = rows.lines(&mut *device, &self.weight);
         Period::<Hidden, G, All>::land::<Heads, Head, QuerySpread<G, Heads>, QueryLocal<G, Heads>>(
             device, lines,
         )
@@ -305,8 +284,8 @@ where
 }
 
 /// A period's keys or values, each run of heads copied over the slices.
-impl<Hidden, Heads, Head, G, P, All, W, Env> Module<&Period<Hidden, G, All>, Env, &mut ()>
-    for Affine<(W, ()), ()>
+impl<'r, 'x, Hidden, Heads, Head, G, P, All, W>
+    Module<(&'r Period<Hidden, G, All>, Live<(), All>, &'x mut ())> for Affine<(W, ()), ()>
 where
     Hidden: AxisName,
     Heads: AxisName,
@@ -315,29 +294,26 @@ where
     P: AxisName,
     All: AxisName,
     W: Matrix<In = Hidden, Out = Width<Heads, Head>>,
-    Env: Copy,
 {
     type Output = Pairs<G, Heads, Head>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        rows: &Period<Hidden, G, All>,
+        (rows, _, ()): (&'r Period<Hidden, G, All>, Live<(), All>, &'x mut ()),
     ) -> Self::Output {
-        let lines = rows.lines(&mut *device, env, &self.weight.0);
+        let lines = rows.lines(&mut *device, &self.weight.0);
         Period::<Hidden, G, All>::land::<Heads, Head, G::Copies, PairLocal<Heads>>(device, lines)
     }
 }
 
 /// A period's queries plus each adapter's update of its rows, their heads spread over the slices.
-impl<'s, 'a, Hidden, Heads, Head, G, P, All, Env, A, B, K, const N: usize>
-    Module<
-        &Period<Hidden, G, All>,
-        Env,
+impl<'r, 's, 'a, Hidden, Heads, Head, G, P, All, A, B, K, const N: usize>
+    Module<(
+        &'r Period<Hidden, G, All>,
+        Live<(), All>,
         &'s mut lora::Adapters<'a, Term<A, B>, Selection<All, K>, N>,
-    > for Affine<Flat<Hidden, Heads, Head>, ()>
+    )> for Affine<Flat<Hidden, Heads, Head>, ()>
 where
     Hidden: AxisName,
     Heads: AxisName,
@@ -345,9 +321,8 @@ where
     G: Group<Period = P>,
     P: AxisName,
     All: AxisName,
-    Env: Copy,
     K: AxisName,
-    Affine<A, ()>: for<'i, 'o> crate::Op<
+    Affine<A, ()>: for<'i, 'o> Module<
             (
                 Live<(), All>,
                 &'i Normalized<Hidden, All>,
@@ -355,10 +330,10 @@ where
             ),
             Output = (),
         >,
-    Affine<B, ()>: for<'r, 'o> crate::Op<
+    Affine<B, ()>: for<'t, 'o> Module<
             (
                 Live<(), P>,
-                &'r HbmTensor<bf16, Chip, m![P, K]>,
+                &'t HbmTensor<bf16, Chip, m![P, K]>,
                 &'o mut Lines<P, Heads, Head>,
             ),
             Output = (),
@@ -369,11 +344,13 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        adapters: &'s mut lora::Adapters<'a, Term<A, B>, Selection<All, K>, N>,
-        rows: &Period<Hidden, G, All>,
+        (rows, _, adapters): (
+            &'r Period<Hidden, G, All>,
+            Live<(), All>,
+            &'s mut lora::Adapters<'a, Term<A, B>, Selection<All, K>, N>,
+        ),
     ) -> Self::Output {
-        let lines = rows.lines(&mut *device, env, &self.weight);
+        let lines = rows.lines(&mut *device, &self.weight);
         let lines = rows.adapt(&mut *device, adapters, lines);
         Period::<Hidden, G, All>::land::<Heads, Head, QuerySpread<G, Heads>, QueryLocal<G, Heads>>(
             device, lines,
@@ -383,12 +360,12 @@ where
 
 /// A period's keys or values plus each adapter's update of its rows, each run of heads copied
 /// over the slices.
-impl<'s, 'a, Hidden, Heads, Head, G, P, All, Env, A, B, K, const N: usize>
-    Module<
-        &Period<Hidden, G, All>,
-        Env,
+impl<'r, 's, 'a, Hidden, Heads, Head, G, P, All, A, B, K, const N: usize>
+    Module<(
+        &'r Period<Hidden, G, All>,
+        Live<(), All>,
         &'s mut lora::Adapters<'a, Term<A, B>, Selection<All, K>, N>,
-    > for Affine<(Flat<Hidden, Heads, Head>, ()), ()>
+    )> for Affine<(Flat<Hidden, Heads, Head>, ()), ()>
 where
     Hidden: AxisName,
     Heads: AxisName,
@@ -396,9 +373,8 @@ where
     G: Group<Period = P>,
     P: AxisName,
     All: AxisName,
-    Env: Copy,
     K: AxisName,
-    Affine<A, ()>: for<'i, 'o> crate::Op<
+    Affine<A, ()>: for<'i, 'o> Module<
             (
                 Live<(), All>,
                 &'i Normalized<Hidden, All>,
@@ -406,10 +382,10 @@ where
             ),
             Output = (),
         >,
-    Affine<B, ()>: for<'r, 'o> crate::Op<
+    Affine<B, ()>: for<'t, 'o> Module<
             (
                 Live<(), P>,
-                &'r HbmTensor<bf16, Chip, m![P, K]>,
+                &'t HbmTensor<bf16, Chip, m![P, K]>,
                 &'o mut Lines<P, Heads, Head>,
             ),
             Output = (),
@@ -420,11 +396,13 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        adapters: &'s mut lora::Adapters<'a, Term<A, B>, Selection<All, K>, N>,
-        rows: &Period<Hidden, G, All>,
+        (rows, _, adapters): (
+            &'r Period<Hidden, G, All>,
+            Live<(), All>,
+            &'s mut lora::Adapters<'a, Term<A, B>, Selection<All, K>, N>,
+        ),
     ) -> Self::Output {
-        let lines = rows.lines(&mut *device, env, &self.weight.0);
+        let lines = rows.lines(&mut *device, &self.weight.0);
         let lines = rows.adapt(&mut *device, adapters, lines);
         Period::<Hidden, G, All>::land::<Heads, Head, G::Copies, PairLocal<Heads>>(device, lines)
     }

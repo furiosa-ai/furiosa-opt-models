@@ -11,10 +11,18 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct DropExtra;
 
-impl<X, Extra, Env> Module<(X, Extra), Env, &mut ()> for DropExtra {
+impl<X, Extra> Module<(X, Extra)> for DropExtra {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (hidden, _): (X, Extra)) -> X {
+    fn forward(&self, _: &mut Device, (hidden, _): (X, Extra)) -> X {
+        hidden
+    }
+}
+
+impl<X, Extra, Env> Module<((X, Extra), Env, &mut ())> for DropExtra {
+    type Output = X;
+
+    fn forward(&self, _: &mut Device, ((hidden, _), _, _): ((X, Extra), Env, &mut ())) -> X {
         hidden
     }
 }
@@ -36,8 +44,8 @@ pub struct Dual<Left, Right, Attention, Extra = DropExtra> {
     pub extra: Extra,
 }
 
-/// The env holds the condition, the joint attention's context and the extra stage's operand; each
-/// stream, the attention and the extra have slots.
+/// The env holds the condition, the joint attention's context and the extra stage's operand; the
+/// state holds the attention and extra slots.
 impl<
     's,
     'e,
@@ -49,10 +57,6 @@ impl<
     LG,
     RM,
     RG,
-    LeftModulationState,
-    LeftFeedForwardState,
-    RightModulationState,
-    RightFeedForwardState,
     AttentionState,
     ExtraState,
     LeftModulation,
@@ -67,18 +71,11 @@ impl<
     Extra,
     Env: Copy,
 >
-    Module<
+    Module<(
         (X, Y),
         (&'e E, (Env, S)),
-        &'s mut (
-            (
-                (LeftModulationState, LeftFeedForwardState),
-                (RightModulationState, RightFeedForwardState),
-            ),
-            AttentionState,
-            ExtraState,
-        ),
-    >
+        &'s mut (AttentionState, ExtraState),
+    )>
     for Dual<
         Stream<LeftModulation, LeftNorm, LeftFeedForward, LeftGate>,
         Stream<RightModulation, RightNorm, RightFeedForward, RightGate>,
@@ -86,77 +83,48 @@ impl<
         Extra,
     >
 where
-    LeftModulation: Module<&'e E, Env, &'s mut LeftModulationState, Output = ((LM, LG), (LM, LG))>,
-    LeftNorm: for<'d, 'x, 'm> Module<(&'x X, &'m LM), Env, &'d mut (), Output = X>,
-    LeftFeedForward: for<'x> Module<&'x X, Env, &'s mut LeftFeedForwardState, Output = X>,
-    LeftGate: for<'d, 'a, 'b, 'g> Module<(&'a X, &'b X, &'g LG), Env, &'d mut (), Output = X>,
-    RightModulation:
-        Module<&'e E, Env, &'s mut RightModulationState, Output = ((RM, RG), (RM, RG))>,
-    RightNorm: for<'d, 'y, 'm> Module<(&'y Y, &'m RM), Env, &'d mut (), Output = Y>,
-    RightFeedForward: for<'y> Module<&'y Y, Env, &'s mut RightFeedForwardState, Output = Y>,
-    RightGate: for<'d, 'a, 'b, 'g> Module<(&'a Y, &'b Y, &'g RG), Env, &'d mut (), Output = Y>,
-    Attention: for<'a> Module<&'a (X, Y), Env, &'s mut AttentionState, Output = (X, Y)>,
-    Extra: for<'a, 'b> Module<(X, (&'a X, &'b E, S)), Env, &'s mut ExtraState, Output = X>,
+    LeftModulation: Module<&'e E, Output = ((LM, LG), (LM, LG))>,
+    LeftNorm: for<'x, 'm> Module<(&'x X, &'m LM), Output = X>,
+    LeftFeedForward: for<'x> Module<&'x X, Output = X>,
+    LeftGate: for<'a, 'b, 'g> Module<(&'a X, &'b X, &'g LG), Output = X>,
+    RightModulation: Module<&'e E, Output = ((RM, RG), (RM, RG))>,
+    RightNorm: for<'y, 'm> Module<(&'y Y, &'m RM), Output = Y>,
+    RightFeedForward: for<'y> Module<&'y Y, Output = Y>,
+    RightGate: for<'a, 'b, 'g> Module<(&'a Y, &'b Y, &'g RG), Output = Y>,
+    Attention: for<'a> Module<(&'a (X, Y), Env, &'s mut AttentionState), Output = (X, Y)>,
+    Extra: for<'a, 'b> Module<((X, (&'a X, &'b E, S)), Env, &'s mut ExtraState), Output = X>,
 {
     type Output = (X, Y);
 
     fn forward(
         &self,
         device: &mut Device,
-        (condition, (env, extra)): (&'e E, (Env, S)),
-        (
-            ((left_modulation, left_feedforward), (right_modulation, right_feedforward)),
-            attention,
-            extra_state,
-        ): &'s mut (
-            (
-                (LeftModulationState, LeftFeedForwardState),
-                (RightModulationState, RightFeedForwardState),
-            ),
-            AttentionState,
-            ExtraState,
+        ((left, right), (condition, (env, extra)), (attention, extra_state)): (
+            (X, Y),
+            (&'e E, (Env, S)),
+            &'s mut (AttentionState, ExtraState),
         ),
-        (left, right): (X, Y),
     ) -> Self::Output {
         let (image, text) = &self.streams;
-        let ((ln1, lg1), (ln2, lg2)) =
-            image
-                .modulation
-                .forward(&mut *device, env, left_modulation, condition);
-        let ((rn1, rg1), (rn2, rg2)) =
-            text.modulation
-                .forward(&mut *device, env, right_modulation, condition);
+        let ((ln1, lg1), (ln2, lg2)) = image.modulation.forward(&mut *device, condition);
+        let ((rn1, rg1), (rn2, rg2)) = text.modulation.forward(&mut *device, condition);
         let normalized = (
-            image.norms[0].forward(&mut *device, env, &mut (), (&left, &ln1)),
-            text.norms[0].forward(&mut *device, env, &mut (), (&right, &rn1)),
+            image.norms[0].forward(&mut *device, (&left, &ln1)),
+            text.norms[0].forward(&mut *device, (&right, &rn1)),
         );
-        let (attention, context) =
-            self.attention
-                .forward(&mut *device, env, attention, &normalized);
-        let updated = image
-            .gate
-            .forward(&mut *device, env, &mut (), (&left, &attention, &lg1));
+        let (attention, context) = self
+            .attention
+            .forward(&mut *device, (&normalized, env, attention));
+        let updated = image.gate.forward(&mut *device, (&left, &attention, &lg1));
         let left = self.extra.forward(
             &mut *device,
-            env,
-            extra_state,
-            (updated, (&left, condition, extra)),
+            ((updated, (&left, condition, extra)), env, extra_state),
         );
-        let right = text
-            .gate
-            .forward(&mut *device, env, &mut (), (&right, &context, &rg1));
-        let left = Modulated(&image.norms[1], &image.feedforward, &image.gate).forward(
-            &mut *device,
-            env,
-            left_feedforward,
-            (&left, (&ln2, &lg2)),
-        );
-        let right = Modulated(&text.norms[1], &text.feedforward, &text.gate).forward(
-            device,
-            env,
-            right_feedforward,
-            (&right, (&rn2, &rg2)),
-        );
+        let right = text.gate.forward(&mut *device, (&right, &context, &rg1));
+        let left = Modulated(&image.norms[1], &image.feedforward, &image.gate)
+            .forward(&mut *device, (&left, (&ln2, &lg2)));
+        let right = Modulated(&text.norms[1], &text.feedforward, &text.gate)
+            .forward(device, (&right, (&rn2, &rg2)));
         (left, right)
     }
 }
@@ -181,8 +149,8 @@ pub struct JointFinal<
     pub extra: Extra,
 }
 
-/// The env holds the condition, the joint attention's context and the extra stage's operand; each
-/// part but the norms and the gate has a slot.
+/// The env holds the condition, the joint attention's context and the extra stage's operand; the
+/// state holds the attention and extra slots.
 impl<
     's,
     'e,
@@ -192,9 +160,7 @@ impl<
     S: Copy,
     M,
     G,
-    ModulationState,
     AttentionState,
-    FeedForwardState,
     ExtraState,
     Modulation,
     ImageNorm,
@@ -205,68 +171,49 @@ impl<
     Extra,
     Env: Copy,
 >
-    Module<
+    Module<(
         &(X, Y),
         (&'e E, (Env, S)),
-        &'s mut (
-            ModulationState,
-            AttentionState,
-            FeedForwardState,
-            ExtraState,
-        ),
-    > for JointFinal<Modulation, ImageNorm, TextNorm, Attention, FeedForward, Gate, Extra>
+        &'s mut (AttentionState, ExtraState),
+    )> for JointFinal<Modulation, ImageNorm, TextNorm, Attention, FeedForward, Gate, Extra>
 where
-    Modulation: Module<&'e E, Env, &'s mut ModulationState, Output = ((M, G), (M, G))>,
-    ImageNorm: for<'a, 'b, 'd> Module<(&'a X, &'b M), Env, &'d mut (), Output = X>,
-    TextNorm: for<'a, 'b, 'd> Module<(&'a Y, &'b E), Env, &'d mut (), Output = Y>,
-    Attention: for<'a> Module<&'a (X, Y), Env, &'s mut AttentionState, Output = X>,
-    FeedForward: for<'x> Module<&'x X, Env, &'s mut FeedForwardState, Output = X>,
-    Gate: for<'a, 'b, 'c, 'd> Module<(&'a X, &'b X, &'c G), Env, &'d mut (), Output = X>,
-    Extra: for<'a, 'b> Module<(X, (&'a X, &'b E, S)), Env, &'s mut ExtraState, Output = X>,
+    Modulation: Module<&'e E, Output = ((M, G), (M, G))>,
+    ImageNorm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    TextNorm: for<'a, 'b> Module<(&'a Y, &'b E), Output = Y>,
+    Attention: for<'a> Module<(&'a (X, Y), Env, &'s mut AttentionState), Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
+    Extra: for<'a, 'b> Module<((X, (&'a X, &'b E, S)), Env, &'s mut ExtraState), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        (condition, (env, extra)): (&'e E, (Env, S)),
-        (modulation, attention, feedforward, extra_state): &'s mut (
-            ModulationState,
-            AttentionState,
-            FeedForwardState,
-            ExtraState,
+        ((image, text), (condition, (env, extra)), (attention, extra_state)): (
+            &(X, Y),
+            (&'e E, (Env, S)),
+            &'s mut (AttentionState, ExtraState),
         ),
-        (image, text): &(X, Y),
     ) -> X {
         let ((attention_norm, attention_gate), (mlp_norm, mlp_gate)) =
-            self.modulation
-                .forward(&mut *device, env, modulation, condition);
+            self.modulation.forward(&mut *device, condition);
         let normalized = (
-            self.image_norms[0].forward(&mut *device, env, &mut (), (image, &attention_norm)),
-            self.text_norm
-                .forward(&mut *device, env, &mut (), (text, condition)),
+            self.image_norms[0].forward(&mut *device, (image, &attention_norm)),
+            self.text_norm.forward(&mut *device, (text, condition)),
         );
         let attention = self
             .attention
-            .forward(&mut *device, env, attention, &normalized);
-        let hidden = self.gate.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (image, &attention, &attention_gate),
-        );
+            .forward(&mut *device, (&normalized, env, attention));
+        let hidden = self
+            .gate
+            .forward(&mut *device, (image, &attention, &attention_gate));
         let hidden = self.extra.forward(
             &mut *device,
-            env,
-            extra_state,
-            (hidden, (image, condition, extra)),
+            ((hidden, (image, condition, extra)), env, extra_state),
         );
-        Modulated(&self.image_norms[1], &self.feedforward, &self.gate).forward(
-            device,
-            env,
-            feedforward,
-            (&hidden, (&mlp_norm, &mlp_gate)),
-        )
+        Modulated(&self.image_norms[1], &self.feedforward, &self.gate)
+            .forward(device, (&hidden, (&mlp_norm, &mlp_gate)))
     }
 }
 
@@ -277,106 +224,82 @@ mod tests {
     use furiosa_opt_std::prelude::Topology;
     use std::cell::RefCell;
 
-    struct Modulation(&'static str, ((i32, i32), (i32, i32)));
+    type Trace = RefCell<Vec<&'static str>>;
 
-    impl Module<&i32, &RefCell<Vec<&'static str>>, &mut ()> for Modulation {
+    struct Modulation<'t>(&'static str, ((i32, i32), (i32, i32)), &'t Trace);
+
+    impl Module<&i32> for Modulation<'_> {
         type Output = ((i32, i32), (i32, i32));
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            trace: &RefCell<Vec<&'static str>>,
-            _: &mut (),
-            _: &i32,
-        ) -> Self::Output {
-            trace.borrow_mut().push(self.0);
+        fn forward(&self, _: &mut Device, _: &i32) -> Self::Output {
+            self.2.borrow_mut().push(self.0);
             self.1
         }
     }
 
-    struct Norm(&'static str);
+    struct Norm<'t>(&'static str, &'t Trace);
 
-    impl Module<(&i32, &i32), &RefCell<Vec<&'static str>>, &mut ()> for Norm {
+    impl Module<(&i32, &i32)> for Norm<'_> {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            trace: &RefCell<Vec<&'static str>>,
-            _: &mut (),
-            (hidden, norm): (&i32, &i32),
-        ) -> i32 {
-            trace.borrow_mut().push(self.0);
+        fn forward(&self, _: &mut Device, (hidden, norm): (&i32, &i32)) -> i32 {
+            self.1.borrow_mut().push(self.0);
             hidden + norm
         }
     }
 
-    struct Mlp(&'static str);
+    struct Mlp<'t>(&'static str, &'t Trace);
 
-    impl Module<&i32, &RefCell<Vec<&'static str>>, &mut ()> for Mlp {
+    impl Module<&i32> for Mlp<'_> {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            trace: &RefCell<Vec<&'static str>>,
-            _: &mut (),
-            hidden: &i32,
-        ) -> i32 {
-            trace.borrow_mut().push(self.0);
+        fn forward(&self, _: &mut Device, hidden: &i32) -> i32 {
+            self.1.borrow_mut().push(self.0);
             hidden * 2
         }
     }
 
-    struct Gate(&'static str);
+    struct Gate<'t>(&'static str, &'t Trace);
 
-    impl Module<(&i32, &i32, &i32), &RefCell<Vec<&'static str>>, &mut ()> for Gate {
+    impl Module<(&i32, &i32, &i32)> for Gate<'_> {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            trace: &RefCell<Vec<&'static str>>,
-            _: &mut (),
-            (hidden, branch, gate): (&i32, &i32, &i32),
-        ) -> i32 {
-            trace.borrow_mut().push(self.0);
+        fn forward(&self, _: &mut Device, (hidden, branch, gate): (&i32, &i32, &i32)) -> i32 {
+            self.1.borrow_mut().push(self.0);
             hidden + branch * gate
         }
     }
 
-    struct Attention;
+    struct Attention<'t>(&'t Trace);
 
-    type Trace = RefCell<Vec<&'static str>>;
-
-    impl Module<&(i32, i32), &Trace, &mut ()> for Attention {
+    impl Module<(&(i32, i32), (), &mut ())> for Attention<'_> {
         type Output = (i32, i32);
 
         fn forward(
             &self,
             _: &mut Device,
-            trace: &Trace,
-            _: &mut (),
-            (left, right): &(i32, i32),
+            ((left, right), (), _): (&(i32, i32), (), &mut ()),
         ) -> Self::Output {
-            trace.borrow_mut().push("attention");
+            self.0.borrow_mut().push("attention");
             (left + right, left - right)
         }
     }
 
-    struct Extra;
+    struct Extra<'t>(&'t Trace);
 
-    impl Module<(i32, (&i32, &i32, i32)), &RefCell<Vec<&'static str>>, &mut ()> for Extra {
+    impl Module<((i32, (&i32, &i32, i32)), (), &mut ())> for Extra<'_> {
         type Output = i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            trace: &RefCell<Vec<&'static str>>,
-            _: &mut (),
-            (hidden, (original, condition, extra)): (i32, (&i32, &i32, i32)),
+            ((hidden, (original, condition, extra)), (), _): (
+                (i32, (&i32, &i32, i32)),
+                (),
+                &mut (),
+            ),
         ) -> i32 {
-            trace.borrow_mut().push("extra");
+            self.0.borrow_mut().push("extra");
             hidden + original + condition + extra
         }
     }
@@ -386,27 +309,27 @@ mod tests {
     fn preserves_joint_updates() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
+        let trace = &RefCell::new(Vec::new());
         let model = Dual {
             streams: (
                 Stream {
-                    modulation: Modulation("left modulation", ((10, 2), (20, 3))),
-                    norms: [Norm("left norm"), Norm("left norm")],
-                    feedforward: Mlp("left mlp"),
-                    gate: Gate("left gate"),
+                    modulation: Modulation("left modulation", ((10, 2), (20, 3)), trace),
+                    norms: [Norm("left norm", trace), Norm("left norm", trace)],
+                    feedforward: Mlp("left mlp", trace),
+                    gate: Gate("left gate", trace),
                 },
                 Stream {
-                    modulation: Modulation("right modulation", ((30, 5), (40, 7))),
-                    norms: [Norm("right norm"), Norm("right norm")],
-                    feedforward: Mlp("right mlp"),
-                    gate: Gate("right gate"),
+                    modulation: Modulation("right modulation", ((30, 5), (40, 7)), trace),
+                    norms: [Norm("right norm", trace), Norm("right norm", trace)],
+                    feedforward: Mlp("right mlp", trace),
+                    gate: Gate("right gate", trace),
                 },
             ),
-            attention: Attention,
-            extra: Extra,
+            attention: Attention(trace),
+            extra: Extra(trace),
         };
-        let trace = &RefCell::new(Vec::new());
         assert_eq!(
-            model.forward(device, (&1, (trace, 4)), &mut Default::default(), (2, 3)),
+            model.forward(device, ((2, 3), (&1, ((), 4)), &mut ((), ()))),
             (813, -970)
         );
         assert_eq!(

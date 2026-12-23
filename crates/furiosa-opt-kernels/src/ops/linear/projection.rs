@@ -5,7 +5,7 @@ use super::{Affine, Matrix};
 use crate::ops::normalization::Spread;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::live::Live;
-use crate::{Op, tensor::parallel::Chip};
+use crate::{Module, tensor::parallel::Chip};
 use furiosa_opt_std::prelude::*;
 
 pub(super) use crate::tensor::mapping::BroadcastClusters as Cluster;
@@ -107,7 +107,7 @@ impl<I: AxisName, O: AxisName> Tiling<I, O> for OneRow<I, O> {
 
 /// Project one contiguous BF16 input row; both widths must be positive multiples of 256.
 impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
-    Op<HbmTensorView<'_, bf16, Chip, m![I]>> for Affine<W, ()>
+    Module<HbmTensorView<'_, bf16, Chip, m![I]>> for Affine<W, ()>
 {
     type Output = Vector<O, Chip>;
 
@@ -157,7 +157,7 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>>
 }
 
 /// Every weight form projects a row through its view.
-impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Op<&Vector<I, Chip>>
+impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Module<&Vector<I, Chip>>
     for Affine<W, ()>
 {
     type Output = Vector<O, Chip>;
@@ -170,7 +170,7 @@ impl<I: AxisName, O: AxisName, Chip: M, W: Matrix<Chip, In = I, Out = O>> Op<&Ve
 /// A block-scaled weight a contraction reads as BF16 tiles projects as the affine projection of
 /// itself without a bias: the live rows of a launch.
 impl<'x, I, O, E: Scalar, S: Scalar, B: M, C, K, V, Rows, Chips: M, P: M, F: M>
-    Op<&'x Live<DmTensor<bf16, m![1], Chips, P, m![Rows, { F }]>, Rows>>
+    Module<&'x Live<DmTensor<bf16, m![1], Chips, P, m![Rows, { F }]>, Rows>>
     for BlockScaled<I, O, E, S, B, C, Chip, K, V>
 where
     I: AxisName,
@@ -191,7 +191,7 @@ where
 
 /// One contiguous row through a block-scaled weight, as through its affine projection.
 impl<I: AxisName, O: AxisName, E: Scalar, S: Scalar, B: M, C, K, V>
-    Op<HbmTensorView<'_, bf16, Chip, m![I]>> for BlockScaled<I, O, E, S, B, C, Chip, K, V>
+    Module<HbmTensorView<'_, bf16, Chip, m![I]>> for BlockScaled<I, O, E, S, B, C, Chip, K, V>
 where
     Self: Matrix<Chip, In = I, Out = O>,
 {
@@ -207,7 +207,7 @@ where
 }
 
 /// A row in HBM through a block-scaled weight, as through its affine projection.
-impl<I: AxisName, O: AxisName, E: Scalar, S: Scalar, B: M, C, K, V> Op<&Vector<I, Chip>>
+impl<I: AxisName, O: AxisName, E: Scalar, S: Scalar, B: M, C, K, V> Module<&Vector<I, Chip>>
     for BlockScaled<I, O, E, S, B, C, Chip, K, V>
 where
     Self: Matrix<Chip, In = I, Out = O>,
@@ -221,7 +221,7 @@ where
 
 /// A row read as its heads in order through a block-scaled weight.
 impl<I, O, E: Scalar, S: Scalar, B: M, C, K, V, Heads: AxisName, Head: AxisName>
-    Op<&HbmTensor<bf16, Chip, m![Heads, Head]>> for BlockScaled<I, O, E, S, B, C, Chip, K, V>
+    Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for BlockScaled<I, O, E, S, B, C, Chip, K, V>
 where
     I: AxisName,
     O: AxisName,
@@ -240,7 +240,7 @@ where
 
 /// A row read as its heads in order.
 impl<I: AxisName, O: AxisName, Heads: AxisName, Head: AxisName, Chip: M, W>
-    Op<&HbmTensor<bf16, Chip, m![Heads, Head]>> for Affine<W, ()>
+    Module<&HbmTensor<bf16, Chip, m![Heads, Head]>> for Affine<W, ()>
 where
     W: Matrix<Chip, In = I, Out = O>,
 {

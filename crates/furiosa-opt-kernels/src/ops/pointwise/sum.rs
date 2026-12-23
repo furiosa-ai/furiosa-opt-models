@@ -1,9 +1,9 @@
 //! Per-chip FP32 sums of a pointwise module's results, with its element-type rounding preserved.
 
 use super::{Extent, Flat, Float, Rows, Segment, Width, Window};
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// Sum every element produced by `F`, independently on each chip.
@@ -20,50 +20,31 @@ pub struct Sum<F>(#[load(rename = "")] pub F);
 /// Each chip's sum in the first element of its eight-element vector.
 pub type Total<Chips> = HbmTensor<f32, Chips, m![1 # 8]>;
 
-/// A wrapper of a child module, with that child's state, rather than an op with empty state.
-impl<I, F> !Op<I> for Sum<F> {}
-
-impl<D: Float, S: M + 'static, Chips: M, F, Env: Copy, State>
-    Module<&HbmTensor<D, Chips, S>, Env, &mut State> for Sum<F>
+impl<D: Float, S: M + 'static, Chips: M, F> Module<&HbmTensor<D, Chips, S>> for Sum<F>
 where
-    F: for<'t, 's> Module<&'t Rows<D, S, Chips>, Env, &'s mut State, Output = Rows<D, S, Chips>>,
+    F: for<'t> Module<&'t Rows<D, S, Chips>, Output = Rows<D, S, Chips>>,
 {
     type Output = Total<Chips>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: &mut State,
-        input: &HbmTensor<D, Chips, S>,
-    ) -> Self::Output {
-        Windowed::<S>::sum(input, device, |device, tile| {
-            self.0.forward(device, env, &mut *state, tile)
-        })
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        Windowed::<S>::sum(input, device, |device, tile| self.0.forward(device, tile))
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M, F, Env: Copy, State>
-    Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>), Env, &mut State> for Sum<F>
+impl<D: Float, S: M + 'static, Chips: M, F>
+    Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)> for Sum<F>
 where
-    F: for<'t, 's> Module<
-            &'t (Rows<D, S, Chips>, Rows<D, S, Chips>),
-            Env,
-            &'s mut State,
-            Output = Rows<D, S, Chips>,
-        >,
+    F: for<'t> Module<&'t (Rows<D, S, Chips>, Rows<D, S, Chips>), Output = Rows<D, S, Chips>>,
 {
     type Output = Total<Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &mut State,
         operands: (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
         Windowed::<S>::sum(operands, device, |device, tiles| {
-            self.0.forward(device, env, &mut *state, tiles)
+            self.0.forward(device, tiles)
         })
     }
 }
@@ -95,7 +76,7 @@ pub(super) trait Windowed<S: M + 'static, G: M + 'static = S>: Sized {
     where
         D: MaterializableScalar,
         Chips: M,
-        F: for<'t> Op<&'t Self::Tile, Output = Rows<D, G, Chips>>,
+        F: for<'t> Module<&'t Self::Tile, Output = Rows<D, G, Chips>>,
     {
         self.map_windows(device, S::SIZE / Window::<G>::SIZE, op)
     }
@@ -110,7 +91,7 @@ pub(super) trait Windowed<S: M + 'static, G: M + 'static = S>: Sized {
     where
         D: MaterializableScalar,
         Chips: M,
-        F: for<'t> Op<&'t Self::Tile, Output = Rows<D, G, Chips>>,
+        F: for<'t> Module<&'t Self::Tile, Output = Rows<D, G, Chips>>,
     {
         const {
             assert!(S::SIZE.is_multiple_of(Window::<G>::SIZE));
@@ -247,6 +228,7 @@ impl<S: M + 'static, G: M + 'static, A: Windowed<S, G>, B: Windowed<S, G>> Windo
 #[cfg(test)]
 mod tests {
     use super::{Sum, Total};
+    use crate::Module;
     use crate::ops::pointwise::abs::Abs;
     use crate::ops::pointwise::subtract::Subtract;
     use crate::ops::pointwise::subtract::tests::{
@@ -254,14 +236,13 @@ mod tests {
     };
     use crate::tensor::axis::{Eight, Single};
     use crate::tensor::parallel::Shard;
-    use crate::{Module, Op};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     #[derive(DeviceSend)]
     struct AbsDiff(Subtract, Abs);
 
     impl<D: super::Float, S: M + 'static, Chips: M>
-        Op<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
+        Module<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
     {
         type Output = super::Rows<D, S, Chips>;
 
@@ -270,8 +251,8 @@ mod tests {
             device: &mut Device,
             input: &(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>),
         ) -> Self::Output {
-            let difference = Op::forward(&self.0, &mut *device, input);
-            Op::forward(&self.1, device, &difference)
+            let difference = Module::forward(&self.0, &mut *device, input);
+            Module::forward(&self.1, device, &difference)
         }
     }
 
@@ -284,7 +265,7 @@ mod tests {
         distance: &Distance,
         (left, right): (&Part<R, F>, &Part<R, F>),
     ) -> (Total<Chips>, Total<Chips>) {
-        distance.forward(device, (), &mut ((), ()), ((left, right), right))
+        distance.forward(device, ((left, right), right))
     }
 
     async fn matches<R: AxisName, F: AxisName>((left, right): (Vec<bf16>, Vec<bf16>)) {

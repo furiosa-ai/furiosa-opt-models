@@ -5,7 +5,7 @@ use furiosa_opt_std::prelude::*;
 use super::{
     CoefficientRows, Lines, OutputHalf, RotateTile, Rotation, Row, TileCoefficients, tiles,
 };
-use crate::Op;
+use crate::Module;
 use crate::tensor::live::Live;
 
 type LandedTable<Width, Head, Chips> = DmTensor<

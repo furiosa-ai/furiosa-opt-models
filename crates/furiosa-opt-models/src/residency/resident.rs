@@ -223,70 +223,57 @@ impl Launches<'_> {
     }
 
     #[cfg(test)]
-    pub(crate) fn forward<M, F, I, E, S, O>(
+    pub(crate) fn forward<M, F, Args, O>(
         &mut self,
         module: M,
         entry: F,
-        env: E,
-        state: S,
-        input: I,
+        args: Args,
     ) -> io::Result<O>
     where
         M: DeviceSend,
-        I: DeviceSend,
-        E: DeviceSend,
-        S: DeviceSend,
+        Args: DeviceSend,
         O: DeviceOutput,
-        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, Args), Output = O>,
     {
-        let (output, _) = self.submit(module, entry, env, state, input)?;
+        let (output, _) = self.submit(module, entry, args)?;
         Ok(output)
     }
 
     /// Retain completion both for the weight readers and for the caller's input/scratch owner.
     /// Request cleanup must drain that completion before releasing or reusing those buffers.
-    pub(crate) fn submit<M, F, I, E, S, O>(
+    pub(crate) fn submit<M, F, Args, O>(
         &mut self,
         module: M,
         entry: F,
-        env: E,
-        state: S,
-        input: I,
+        args: Args,
     ) -> io::Result<(O, Arc<Completion>)>
     where
         M: DeviceSend,
-        I: DeviceSend,
-        E: DeviceSend,
-        S: DeviceSend,
+        Args: DeviceSend,
         O: DeviceOutput,
-        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, Args), Output = O>,
     {
         let mut output = O::alloc(self.device).map_err(io::Error::other)?;
-        let work = self.submit_into(module, entry, env, state, input, &mut output)?;
+        let work = self.submit_into(module, entry, args, &mut output)?;
         Ok((output, work))
     }
 
     /// Submit into a retained caller-owned workspace slot and register accepted weight readers.
     /// The caller keeps that slot and every input alive until the returned completion ends.
-    pub(crate) fn submit_into<M, F, I, E, S, O>(
+    pub(crate) fn submit_into<M, F, Args, O>(
         &mut self,
         module: M,
         entry: F,
-        env: E,
-        state: S,
-        input: I,
+        args: Args,
         output: &mut O,
     ) -> io::Result<Arc<Completion>>
     where
         M: DeviceSend,
-        I: DeviceSend,
-        E: DeviceSend,
-        S: DeviceSend,
+        Args: DeviceSend,
         O: DeviceOutput,
-        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, E, S, I), Output = O>,
+        F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, Args), Output = O>,
     {
-        let accepted = crate::Function::new(module, entry)
-            .prepare(self.device, env, state, input)
+        let accepted = launch(entry, (self.device, &module, args))
             .output(output)
             .submit()
             .accepted()
@@ -452,9 +439,9 @@ mod tests {
         weight: X::Tensor<f32, Chips, m![Features]>,
     }
 
-    impl<'s> Module<(), (), &'s mut ()> for Weight<&Hbm> {
+    impl Module<()> for Weight<&Hbm> {
         type Output = Rows;
-        fn forward(&self, device: &mut Device, _: (), _: &'s mut (), _: ()) -> Rows {
+        fn forward(&self, device: &mut Device, (): ()) -> Rows {
             self.weight.to_hbm(&mut device.tdma)
         }
     }
@@ -548,7 +535,7 @@ mod tests {
                 futures_executor::block_on(resident.admit(&owner).unwrap().landed()).unwrap();
             let output = ready
                 .launch(&mut device.lock().unwrap(), |launches, tree| {
-                    launches.forward(tree, crate::entry::four, (), &mut (), ())
+                    launches.forward(tree, crate::entry::four, ())
                 })
                 .unwrap();
             view.to_host().unwrap();

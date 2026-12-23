@@ -36,7 +36,7 @@ pub struct Body<Function, Norm, Bias> {
 }
 
 /// Self attention takes the bias the step's positions and mask give, cross attention the source
-/// mask beside the call's memory access; the state holds the function's slot, then the norm's.
+/// mask beside the call's memory access; the state is the function's slot.
 impl<
     's,
     'e,
@@ -46,55 +46,46 @@ impl<
     Bias,
     A: Copy,
     FunctionState,
-    NormState,
     W: AxisName,
     Q: AxisName,
     H: AxisName,
     S: AxisName,
     Heads: AxisName,
 >
-    Module<
+    Module<(
         &'t Ids<Q>,
         ((&'e Positions<Q, H>, &'e Mask<Q, H>, &'e Mask<Q, S>), A),
-        &'s mut (FunctionState, NormState),
-    > for Body<Function, Norm, Bias>
+        &'s mut FunctionState,
+    )> for Body<Function, Norm, Bias>
 where
-    Bias: for<'d> Module<
-            (&'e Positions<Q, H>, &'e Mask<Q, H>),
-            (),
-            &'d mut (),
-            Output = super::Bias<Heads, Q, H>,
-        >,
+    Bias: Module<(&'e Positions<Q, H>, &'e Mask<Q, H>), Output = super::Bias<Heads, Q, H>>,
     Function: for<'b> Module<
-            &'t Ids<Q>,
-            ((&'b (), &'b super::Bias<Heads, Q, H>), (&'e Mask<Q, S>, A)),
-            &'s mut FunctionState,
+            (
+                &'t Ids<Q>,
+                ((&'b (), &'b super::Bias<Heads, Q, H>), (&'e Mask<Q, S>, A)),
+                &'s mut FunctionState,
+            ),
             Output = Rows<W, Q>,
         >,
-    Norm: for<'x> Module<&'x Rows<W, Q>, (), &'s mut NormState, Output = Rows<W, Q>>,
+    Norm: for<'x> Module<&'x Rows<W, Q>, Output = Rows<W, Q>>,
 {
     type Output = Rows<W, Q>;
 
     fn forward(
         &self,
         device: &mut Device,
-        ((positions, mask, cross_mask), access): (
-            (&'e Positions<Q, H>, &'e Mask<Q, H>, &'e Mask<Q, S>),
-            A,
+        (tokens, ((positions, mask, cross_mask), access), function): (
+            &'t Ids<Q>,
+            ((&'e Positions<Q, H>, &'e Mask<Q, H>, &'e Mask<Q, S>), A),
+            &'s mut FunctionState,
         ),
-        (function, norm): &'s mut (FunctionState, NormState),
-        tokens: &'t Ids<Q>,
     ) -> Self::Output {
-        let bias = self
-            .bias
-            .forward(&mut *device, (), &mut (), (positions, mask));
+        let bias = self.bias.forward(&mut *device, (positions, mask));
         let hidden = self.function.forward(
             &mut *device,
-            ((&(), &bias), (cross_mask, access)),
-            function,
-            tokens,
+            (tokens, ((&(), &bias), (cross_mask, access)), function),
         );
-        self.norm.forward(device, (), norm, &hidden)
+        self.norm.forward(device, &hidden)
     }
 }
 
@@ -135,18 +126,16 @@ pub struct KeyValueProjection<Width: AxisName, KvWidth: AxisName> {
     pub value: Linear<Width, KvWidth>,
 }
 
-impl<I, Width: AxisName, KvWidth: AxisName> !crate::Op<I> for KeyValueProjection<Width, KvWidth> {}
-
-impl<'x, X, Y, Width: AxisName, KvWidth: AxisName, Env: Copy> Module<&'x X, Env, &mut ()>
+impl<'x, X, Y, Width: AxisName, KvWidth: AxisName> Module<&'x X>
     for KeyValueProjection<Width, KvWidth>
 where
-    Linear<Width, KvWidth>: for<'s> Module<&'x X, Env, &'s mut (), Output = Y>,
+    Linear<Width, KvWidth>: Module<&'x X, Output = Y>,
 {
     type Output = (Y, Y);
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> (Y, Y) {
-        let key = self.key.forward(&mut *device, env, &mut (), input);
-        let value = self.value.forward(device, env, &mut (), input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> (Y, Y) {
+        let key = self.key.forward(&mut *device, input);
+        let value = self.value.forward(device, input);
         (key, value)
     }
 }
@@ -158,18 +147,15 @@ pub struct Head<Vocabulary: AxisName, Width: AxisName> {
     pub projection: Linear<Width, Vocabulary>,
 }
 
-impl<I, Vocabulary: AxisName, Width: AxisName> !crate::Op<I> for Head<Vocabulary, Width> {}
-
-impl<I, Scaled, Out, Vocabulary: AxisName, Width: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for Head<Vocabulary, Width>
+impl<I, Scaled, Out, Vocabulary: AxisName, Width: AxisName> Module<I> for Head<Vocabulary, Width>
 where
-    Scale: for<'s> Module<I, Env, &'s mut (), Output = Scaled>,
-    Linear<Width, Vocabulary>: for<'s> Module<Scaled, Env, &'s mut (), Output = Out>,
+    Scale: Module<I, Output = Scaled>,
+    Linear<Width, Vocabulary>: Module<Scaled, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let scaled = self.scale.forward(&mut *device, env, &mut (), input);
-        self.projection.forward(device, env, &mut (), scaled)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let scaled = self.scale.forward(&mut *device, input);
+        self.projection.forward(device, scaled)
     }
 }

@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::Convolution;
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Row, Stereo, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -89,7 +89,7 @@ where
 }
 
 /// `clamp(sum_k sum_c w[k, c] x[t + k - 3, c], -1, 1)` for seven taps.
-impl<'x, C: AxisName, S: Window, X: M, T> Op<&'x Frames<bf16, C, S, X>> for Waveform<C, X, T>
+impl<'x, C: AxisName, S: Window, X: M, T> Module<&'x Frames<bf16, C, S, X>> for Waveform<C, X, T>
 where
     T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,
 {

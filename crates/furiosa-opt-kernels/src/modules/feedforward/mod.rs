@@ -1,6 +1,5 @@
 //! Dense, gated and routed feed-forward networks.
 
-use super::residual::Residual;
 use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
@@ -21,29 +20,18 @@ pub struct Mlp<Up, Activation, Down> {
     pub down: Down,
 }
 
-impl<I, Up, Activation, Down> !crate::Op<I> for Mlp<Up, Activation, Down> {}
-
-impl<'s, I, Y, Z, O, UpState, ActivationState, DownState, Up, Activation, Down, Env: Copy>
-    Module<I, Env, &'s mut (UpState, (ActivationState, DownState))> for Mlp<Up, Activation, Down>
+impl<I, Y, Z, O, Up, Activation, Down> Module<I> for Mlp<Up, Activation, Down>
 where
-    Up: Module<I, Env, &'s mut UpState, Output = Y>,
-    Activation: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = Z>,
-    Down: for<'z> Module<&'z Z, Env, &'s mut DownState, Output = O>,
+    Up: Module<I, Output = Y>,
+    Activation: for<'y> Module<&'y Y, Output = Z>,
+    Down: for<'z> Module<&'z Z, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (up, (activation, down)): &'s mut (UpState, (ActivationState, DownState)),
-        input: I,
-    ) -> O {
-        let hidden = self.up.forward(&mut *device, env, up, input);
-        let hidden = self
-            .activation
-            .forward(&mut *device, env, activation, &hidden);
-        self.down.forward(device, env, down, &hidden)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let hidden = self.up.forward(&mut *device, input);
+        let hidden = self.activation.forward(&mut *device, &hidden);
+        self.down.forward(device, &hidden)
     }
 }
 
@@ -81,55 +69,38 @@ pub struct ExpertMlp<Gate, Activation, Up, Multiply, Down> {
     pub down: Down,
 }
 
-impl<X, I, Y, Z, V, W, O, Gate, Activation, Up, Multiply, Down, Env: Copy>
-    Module<(&X, &I), Env, &mut ()> for ExpertMlp<Gate, Activation, Up, Multiply, Down>
+impl<X, I, Y, Z, V, W, O, Gate, Activation, Up, Multiply, Down> Module<(&X, &I)>
+    for ExpertMlp<Gate, Activation, Up, Multiply, Down>
 where
-    Gate: for<'a, 'b, 's> Module<(&'a X, &'b I), Env, &'s mut (), Output = Y>,
-    Activation: for<'x, 's> Module<&'x Y, Env, &'s mut (), Output = Z>,
-    Up: for<'a, 'b, 's> Module<(&'a X, &'b I), Env, &'s mut (), Output = V>,
-    Multiply: for<'a, 'b, 's> Module<(&'a Z, &'b V), Env, &'s mut (), Output = W>,
-    Down: for<'a, 'b, 's> Module<(&'a W, &'b I), Env, &'s mut (), Output = O>,
+    Gate: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
+    Activation: for<'x> Module<&'x Y, Output = Z>,
+    Up: for<'a, 'b> Module<(&'a X, &'b I), Output = V>,
+    Multiply: for<'a, 'b> Module<(&'a Z, &'b V), Output = W>,
+    Down: for<'a, 'b> Module<(&'a W, &'b I), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), (hidden, indices): (&X, &I)) -> O {
-        let gate = self
-            .gate
-            .forward(&mut *device, env, &mut (), (hidden, indices));
-        let gate = self.activation.forward(&mut *device, env, &mut (), &gate);
-        let up = self
-            .up
-            .forward(&mut *device, env, &mut (), (hidden, indices));
-        let hidden = self
-            .multiply
-            .forward(&mut *device, env, &mut (), (&gate, &up));
-        self.down.forward(device, env, &mut (), (&hidden, indices))
+    fn forward(&self, device: &mut Device, (hidden, indices): (&X, &I)) -> O {
+        let gate = self.gate.forward(&mut *device, (hidden, indices));
+        let gate = self.activation.forward(&mut *device, &gate);
+        let up = self.up.forward(&mut *device, (hidden, indices));
+        let hidden = self.multiply.forward(&mut *device, (&gate, &up));
+        self.down.forward(device, (&hidden, indices))
     }
 }
 
-/// The state holds the router's slot, then the experts'.
-impl<'s, X, I, P, Y, O, RouterState, ExpertsState, Router, Experts, Weighting, Env: Copy>
-    Module<&X, Env, &'s mut (RouterState, ExpertsState)> for Routed<Router, Experts, Weighting>
+impl<X, I, P, Y, O, Router, Experts, Weighting> Module<&X> for Routed<Router, Experts, Weighting>
 where
-    Router: for<'x> Module<&'x X, Env, &'s mut RouterState, Output = (I, P)>,
-    Experts: for<'a, 'b> Module<(&'a X, &'b I), Env, &'s mut ExpertsState, Output = Y>,
-    Weighting: for<'a, 'b, 'd> Module<(&'a Y, &'b P), Env, &'d mut (), Output = O>,
+    Router: for<'x> Module<&'x X, Output = (I, P)>,
+    Experts: for<'a, 'b> Module<(&'a X, &'b I), Output = Y>,
+    Weighting: for<'a, 'b> Module<(&'a Y, &'b P), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (router, experts): &'s mut (RouterState, ExpertsState),
-        input: &X,
-    ) -> Self::Output {
-        let (indices, probabilities) = self.router.forward(&mut *device, env, router, input);
-        let experts = self
-            .experts
-            .forward(&mut *device, env, experts, (input, &indices));
-        self.weight
-            .forward(device, env, &mut (), (&experts, &probabilities))
+    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
+        let (indices, probabilities) = self.router.forward(&mut *device, input);
+        let experts = self.experts.forward(&mut *device, (input, &indices));
+        self.weight.forward(device, (&experts, &probabilities))
     }
 }
 
@@ -146,29 +117,51 @@ pub struct Moe<Routed, Shared, Add> {
     pub add: Add,
 }
 
-impl<X, Routed, Shared, Add> !crate::Op<X> for Moe<Routed, Shared, Add> {}
-
-impl<'s, 'x, X, Y, Z, O, RoutedState, SharedState, AddState, Routed, Shared, Add, Env: Copy>
-    Module<&'x X, Env, &'s mut ((RoutedState, SharedState), AddState)> for Moe<Routed, Shared, Add>
+impl<'x, X, Y, Z, O, Routed, Shared, Add> Module<&'x X> for Moe<Routed, Shared, Add>
 where
-    Routed: Module<&'x X, Env, &'s mut RoutedState, Output = Y>,
-    Shared: Module<&'x X, Env, &'s mut SharedState, Output = Z>,
-    Add: for<'y> Module<(&'y Y, &'y Z), Env, &'s mut AddState, Output = O>,
+    Routed: Module<&'x X, Output = Y>,
+    Shared: Module<&'x X, Output = Z>,
+    Add: for<'y> Module<(&'y Y, &'y Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((routed, shared), add): &'s mut ((RoutedState, SharedState), AddState),
-        input: &'x X,
-    ) -> O {
-        let routed = self.routed.forward(&mut *device, env, routed, input);
-        let shared = self.shared.forward(&mut *device, env, shared, input);
-        self.add.forward(device, env, add, (&routed, &shared))
+    fn forward(&self, device: &mut Device, input: &'x X) -> O {
+        let routed = self.routed.forward(&mut *device, input);
+        let shared = self.shared.forward(&mut *device, input);
+        self.add.forward(device, (&routed, &shared))
     }
 }
 
 /// Computes `x + feedforward(norm(x))`.
-pub type Layer<Norm, FeedForward, Add> = Residual<Norm, FeedForward, Add>;
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(Norm, FeedForward, Add))]
+pub struct Layer<Norm, FeedForward, Add>(pub Norm, pub FeedForward, pub Add);
+
+impl<X, Y, Z, O, Norm, FeedForward, Add> Module<&X> for Layer<Norm, FeedForward, Add>
+where
+    Norm: for<'x> Module<&'x X, Output = Y>,
+    FeedForward: for<'y> Module<&'y Y, Output = Z>,
+    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: &X) -> O {
+        let normalized = self.0.forward(&mut *device, input);
+        let branch = self.1.forward(&mut *device, &normalized);
+        self.2.forward(device, (input, &branch))
+    }
+}
+
+impl<X, Y, Z, O, Env, Norm, FeedForward, Add> Module<(X, Env, &mut ())>
+    for Layer<Norm, FeedForward, Add>
+where
+    Norm: for<'x> Module<&'x X, Output = Y>,
+    FeedForward: for<'y> Module<&'y Y, Output = Z>,
+    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, _, _): (X, Env, &mut ())) -> O {
+        self.forward(device, &input)
+    }
+}

@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -10,7 +9,7 @@ pub(super) struct Sweep {
 }
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Input<Hidden, Intermediate, Rows>,
         &'a Panel<Hidden, Intermediate>,
         (&'a mut Both<Intermediate, Rows>, usize),
@@ -50,7 +49,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
 }
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Input<Hidden, Intermediate, Rows>,
         &'a GateUp<Hidden, Intermediate>,
         &'a mut Both<Intermediate, Rows>,

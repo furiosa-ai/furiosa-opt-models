@@ -131,8 +131,8 @@ impl<S: Window> FrameAxis<S> {
     }
 }
 
-impl<S: Window, D: MaterializableScalar, C: AxisName, X: M> crate::Op<(&Frames<D, C, S, X>, usize)>
-    for FrameAxis<S>
+impl<S: Window, D: MaterializableScalar, C: AxisName, X: M>
+    crate::Module<(&Frames<D, C, S, X>, usize)> for FrameAxis<S>
 {
     type Output = Blocked<D, C, S, X>;
 
@@ -146,7 +146,7 @@ impl<S: Window, D: MaterializableScalar, C: AxisName, X: M> crate::Op<(&Frames<D
 }
 
 impl<S: Window, D: MaterializableScalar, C: AxisName, X: M>
-    crate::Op<(&Blocked<D, C, S, X>, &mut Frames<D, C, S, X>)> for FrameAxis<S>
+    crate::Module<(&Blocked<D, C, S, X>, &mut Frames<D, C, S, X>)> for FrameAxis<S>
 {
     type Output = ();
 
@@ -177,7 +177,9 @@ impl Sample for bf16 {
 }
 
 /// Zeroes the `LEAD` rows on each side of the `samples` live samples.
-impl<S: Window, D: Sample, C: AxisName, X: M> crate::Op<(&mut Frames<D, C, S, X>, usize)> for Zero {
+impl<S: Window, D: Sample, C: AxisName, X: M> crate::Module<(&mut Frames<D, C, S, X>, usize)>
+    for Zero
+{
     type Output = ();
 
     fn forward(&self, device: &mut Device, (frames, samples): (&mut Frames<D, C, S, X>, usize)) {
@@ -194,7 +196,7 @@ impl<S: Window, D: Sample, C: AxisName, X: M> crate::Op<(&mut Frames<D, C, S, X>
 }
 
 impl<S: Window, D: MaterializableScalar, C: AxisName, X: M>
-    crate::Op<(&mut Frames<D, C, S, X>, usize)> for Edge
+    crate::Module<(&mut Frames<D, C, S, X>, usize)> for Edge
 {
     type Output = ();
 
@@ -233,7 +235,7 @@ impl Pads for Zero {
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
     ) {
-        crate::Op::forward(&Zero, device, (frames, S::SAMPLES));
+        crate::Module::forward(&Zero, device, (frames, S::SAMPLES));
     }
 }
 
@@ -246,7 +248,7 @@ impl Pads for Edge {
         device: &mut Device,
         frames: &mut Frames<D, C, S, X>,
     ) {
-        crate::Op::forward(&Edge, device, (frames, S::SAMPLES));
+        crate::Module::forward(&Edge, device, (frames, S::SAMPLES));
     }
 }
 

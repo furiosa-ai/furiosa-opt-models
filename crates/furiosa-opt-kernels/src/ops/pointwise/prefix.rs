@@ -13,33 +13,24 @@ use furiosa_opt_std::prelude::*;
 
 type Shape<R, W> = m![R, W];
 /// Reduce only the initialized prefix, passing each original DM window to the child module.
-impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F, Env: Copy, State>
-    Module<&BlockPrefix<&HbmTensor<D, Chips, Shape<R, W>>, R, B>, Env, &mut State> for Sum<F>
+impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F>
+    Module<&BlockPrefix<&HbmTensor<D, Chips, Shape<R, W>>, R, B>> for Sum<F>
 where
-    F: for<'t, 's> Module<
-            &'t Rows<D, Shape<B, W>, Chips>,
-            Env,
-            &'s mut State,
-            Output = Rows<D, Shape<B, W>, Chips>,
-        >,
+    F: for<'t> Module<&'t Rows<D, Shape<B, W>, Chips>, Output = Rows<D, Shape<B, W>, Chips>>,
 {
     type Output = Total<Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &mut State,
         input: &BlockPrefix<&HbmTensor<D, Chips, Shape<R, W>>, R, B>,
     ) -> Self::Output {
-        sum::<D, R, W, B, Chips, _>(device, input, |device, tile| {
-            self.0.forward(device, env, &mut *state, tile)
-        })
+        sum::<D, R, W, B, Chips, _>(device, input, |device, tile| self.0.forward(device, tile))
     }
 }
 
 /// Both operands share one checked prefix and the same row, feature and chip layout.
-impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F, Env: Copy, State>
+impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F>
     Module<
         &BlockPrefix<
             (
@@ -49,14 +40,10 @@ impl<D: Float, R: AxisName, W: AxisName, B: AxisName, Chips: M, F, Env: Copy, St
             R,
             B,
         >,
-        Env,
-        &mut State,
     > for Sum<F>
 where
-    F: for<'t, 's> Module<
+    F: for<'t> Module<
             &'t (Rows<D, Shape<B, W>, Chips>, Rows<D, Shape<B, W>, Chips>),
-            Env,
-            &'s mut State,
             Output = Rows<D, Shape<B, W>, Chips>,
         >,
 {
@@ -65,8 +52,6 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &mut State,
         input: &BlockPrefix<
             (
                 &HbmTensor<D, Chips, Shape<R, W>>,
@@ -76,9 +61,7 @@ where
             B,
         >,
     ) -> Self::Output {
-        sum::<D, R, W, B, Chips, _>(device, input, |device, tiles| {
-            self.0.forward(device, env, &mut *state, tiles)
-        })
+        sum::<D, R, W, B, Chips, _>(device, input, |device, tiles| self.0.forward(device, tiles))
     }
 }
 
@@ -125,6 +108,7 @@ pub(super) fn windows<R: AxisName, W: AxisName, B: AxisName, I>(
 #[cfg(test)]
 mod tests {
     use super::{Sum, Total};
+    use crate::Module;
     use crate::ops::pointwise::abs::Abs;
     use crate::ops::pointwise::subtract::Subtract;
     use crate::ops::pointwise::subtract::tests::{
@@ -133,14 +117,13 @@ mod tests {
     use crate::tensor::live::BlockPrefix;
     use crate::tensor::parallel::Shard;
     use crate::tensor::scalar::Value;
-    use crate::{Module, Op};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     #[derive(DeviceSend)]
     struct AbsDiff(Subtract, Abs);
 
     impl<D: super::Float, S: M + 'static, Chips: M>
-        Op<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
+        Module<&(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>)> for AbsDiff
     {
         type Output = super::Rows<D, S, Chips>;
 
@@ -149,8 +132,8 @@ mod tests {
             device: &mut Device,
             input: &(super::Rows<D, S, Chips>, super::Rows<D, S, Chips>),
         ) -> Self::Output {
-            let difference = Op::forward(&self.0, &mut *device, input);
-            Op::forward(&self.1, device, &difference)
+            let difference = Module::forward(&self.0, &mut *device, input);
+            Module::forward(&self.1, device, &difference)
         }
     }
 
@@ -169,7 +152,7 @@ mod tests {
         let prefix = BlockPrefix::<(), Capacity, Block>::read(blocks);
         let operands = prefix.with((left, right));
         let norm = prefix.with(right);
-        distance.forward(device, (), &mut ((), ()), (&operands, &norm))
+        distance.forward(device, (&operands, &norm))
     }
 
     /// Each chip's prefix L1 norm and rounded-difference distance agree with independent FP64

@@ -370,7 +370,7 @@ mod tests {
 mod device_tests {
     use super::super::packing::{Modality, tests::RequestRows};
     use super::{BlockInputs, BlockPlan, Capacity, Chips, Rows};
-    use crate::Op;
+    use crate::Module;
     use crate::ops::attention::{flash, full};
     use crate::ops::collective::Pieces;
     use crate::ops::index::packed::{Group, Rows as PackedRows, Table};

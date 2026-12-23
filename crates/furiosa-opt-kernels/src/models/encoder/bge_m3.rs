@@ -44,19 +44,16 @@ pub struct Projection<W: AxisName, O: AxisName> {
     pub linear: Linear<W, O>,
 }
 
-impl<I, W: AxisName, O: AxisName> !crate::Op<I> for Projection<W, O> {}
-
-impl<I, CastOut, Out, W: AxisName, O: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for Projection<W, O>
+impl<I, CastOut, Out, W: AxisName, O: AxisName> Module<I> for Projection<W, O>
 where
-    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
-    Linear<W, O>: for<'x, 's> Module<&'x CastOut, Env, &'s mut (), Output = Out>,
+    Cast<f32>: Module<I, Output = CastOut>,
+    Linear<W, O>: for<'x> Module<&'x CastOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, env, &mut (), input);
-        self.linear.forward(device, env, &mut (), &cast)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, input);
+        self.linear.forward(device, &cast)
     }
 }
 

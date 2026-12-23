@@ -156,8 +156,8 @@ pub struct Model<Embeddings, Refiner, Blocks, Heads> {
     pub heads: Heads,
 }
 
-/// Unit child slots of one Live adaptive block; request tensors and metadata live separately.
-pub type BlockState = ((), (((), (), ()), ()), ((), ((), ())));
+/// Unit child slot of one Live adaptive block; request tensors and metadata live separately.
+pub type BlockState = ();
 
 pub const DEPTH: usize = 50;
 
@@ -450,9 +450,9 @@ mod tests {
             .await
             .unwrap();
         // Check repeated calls through the same loaded, borrowed tree.
-        let projections = (&view.0.time, &view.0.video, &view.0.audio);
+        let projections = (&view.0.time, (&view.0.video, &view.0.audio));
         for _ in 0..4 {
-            let output = launch(four, (&mut device, &view.0.text, (), &mut (), &text))
+            let output = launch(four, (&mut device, &view.0.text, &text))
                 .await
                 .unwrap();
             output.ready().await.unwrap();
@@ -462,15 +462,9 @@ mod tests {
                 .unwrap()
                 .into_vec();
             check_text(&got);
-            let (time_out, video_out, audio_out) = launch(
+            let (time_out, (video_out, audio_out)) = launch(
                 four,
-                (
-                    &mut device,
-                    &projections,
-                    (),
-                    &mut ((), (), ()),
-                    (&times, &video, &audio),
-                ),
+                (&mut device, &projections, (&times, (&video, &audio))),
             )
             .await
             .unwrap();
@@ -682,18 +676,9 @@ mod tests {
             .unwrap();
         // Both timestep selectors and their rounding contracts hold on repeated calls.
         for _ in 0..4 {
-            let output = launch(
-                four,
-                (
-                    &mut device,
-                    view.0.readout(),
-                    (),
-                    &mut ((), ()),
-                    (&hidden, &times),
-                ),
-            )
-            .await
-            .unwrap();
+            let output = launch(four, (&mut device, view.0.readout(), (&hidden, &times)))
+                .await
+                .unwrap();
             output.0.ready().await.unwrap();
             output.1.ready().await.unwrap();
             let video = output

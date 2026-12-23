@@ -17,7 +17,7 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{Duo, Head, KeyCount, Queries, Rows, Scattered, Span, TailRows, Term, Tokens, Visible};
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::Attention;
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::live::Live;
@@ -305,7 +305,7 @@ impl<
     const SCALE: usize,
     const HALF: bool,
 >
-    Op<(
+    Module<(
         &Queries<R, Pairs, Chips>,
         &mut Queries<R, Pairs, Chips>,
         Live<(), R>,
@@ -502,7 +502,7 @@ impl<
     U: half::Halves<Pairs>,
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
-> Op<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
+> Module<((Ready<Chips>, &mut Transposed<Chips>), (usize, F), S)>
     for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
 {
     type Output = Ready<Chips>;
@@ -684,7 +684,7 @@ struct Landed<Chips: M> {
 struct Landing<U>(core::marker::PhantomData<U>);
 
 impl<Chips: M, U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>
-    Op<(
+    Module<(
         (
             &Queries<Q, Pairs, Chips>,
             &Tokens<Spans, Pairs, Chips>,
@@ -748,7 +748,7 @@ impl<
     const SCALE: usize,
     const HALF: bool,
 >
-    Op<(
+    Module<(
         Trip<Chips>,
         (&Query<Chips>, (&V, usize, &mut Transposed<Chips>)),
         (Key<Chips>, Key<Chips>),
@@ -819,7 +819,7 @@ impl LoadScore {
 
 struct Calculate;
 
-impl<Chips: M> Op<(Score<Chips>, &Query<Chips>)> for Calculate {
+impl<Chips: M> Module<(Score<Chips>, &Query<Chips>)> for Calculate {
     type Output = Scores<Chips>;
 
     /// Every row of the group against every key of the slice: each query streams from the slice
@@ -871,7 +871,7 @@ struct Weights<Chips: M> {
 
 struct Raise;
 
-impl<Chips: M> Op<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
+impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
     type Output = Peak<Chips>;
 
     /// `held` raised to each row's scaled scores over its group's key slices in one pass; rounding
@@ -910,7 +910,7 @@ impl<Chips: M> Op<(&Scores<Chips>, AgreedTop<Chips>, f32)> for Raise {
 
 struct Weigh;
 
-impl<Chips: M> Op<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for Weigh {
+impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for Weigh {
     type Output = (
         Weights<Chips>,
         OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
@@ -957,7 +957,7 @@ impl<Chips: M> Op<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for
 
 struct Decay;
 
-impl<Chips: M> Op<(&Peak<Chips>, &AgreedTop<Chips>)> for Decay {
+impl<Chips: M> Module<(&Peak<Chips>, &AgreedTop<Chips>)> for Decay {
     type Output = DecayOperand<Chips>;
 
     /// The factor e^(held - raised) on each row's own slice: every key slice of a group holds the same
@@ -991,7 +991,7 @@ impl<Chips: M> Op<(&Peak<Chips>, &AgreedTop<Chips>)> for Decay {
 
 struct Maximum;
 
-impl<Chips: M> Op<&Peak<Chips>> for Maximum {
+impl<Chips: M> Module<&Peak<Chips>> for Maximum {
     type Output = AgreedTop<Chips>;
 
     /// The running maximum `held` as the operand of the group's key slices.
@@ -1003,7 +1003,7 @@ impl<Chips: M> Op<&Peak<Chips>> for Maximum {
 
 struct Operand;
 
-impl<Chips: M> Op<&Peak<Chips>> for Operand {
+impl<Chips: M> Module<&Peak<Chips>> for Operand {
     type Output = Top<Chips>;
 
     fn forward(&self, device: &mut Device, peak: &Peak<Chips>) -> Self::Output {
@@ -1020,7 +1020,7 @@ struct Values<Chips: M>(Key<Chips>);
 
 struct Register;
 
-impl<Chips: M> Op<&Transposed<Chips>> for Register {
+impl<Chips: M> Module<&Transposed<Chips>> for Register {
     type Output = ValueRegister<Chips>;
 
     fn forward(&self, device: &mut Device, value: &Transposed<Chips>) -> Self::Output {
@@ -1035,7 +1035,7 @@ impl<Chips: M> Op<&Transposed<Chips>> for Register {
 
 struct Transpose;
 
-impl<Chips: M> Op<(&Key<Chips>, &mut Transposed<Chips>)> for Transpose {
+impl<Chips: M> Module<(&Key<Chips>, &mut Transposed<Chips>)> for Transpose {
     type Output = ();
 
     /// `value` channel-major into the value channels of `transposed`.
@@ -1067,7 +1067,7 @@ impl<Chips: M> Op<(&Key<Chips>, &mut Transposed<Chips>)> for Transpose {
 
 struct Keep;
 
-impl<Chips: M, Spans: AxisName> Op<(&Key<Chips>, &Visible<Spans, Chips>, usize)> for Keep {
+impl<Chips: M, Spans: AxisName> Module<(&Key<Chips>, &Visible<Spans, Chips>, usize)> for Keep {
     type Output = (Key<Chips>, Seen<Chips>);
 
     /// `value` of span `span` with every absent key's values cleared, and the span's visibility.
@@ -1111,7 +1111,7 @@ impl<Chips: M, Spans: AxisName> Op<(&Key<Chips>, &Visible<Spans, Chips>, usize)>
 
 struct VisibleValues;
 
-impl<Chips: M> Op<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for VisibleValues {
+impl<Chips: M> Module<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for VisibleValues {
     type Output = ();
 
     /// Kept values channel-major into `transposed`, whose mass channels take the keys' visibility in
@@ -1140,7 +1140,7 @@ impl<Chips: M> Op<((&Key<Chips>, &Seen<Chips>), &mut Transposed<Chips>)> for Vis
 
 struct Multiply;
 
-impl<Chips: M> Op<(Weights<Chips>, ValueRegister<Chips>)> for Multiply {
+impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for Multiply {
     type Output = Product<Chips>;
 
     /// Every row's weighted values and mass against the slice's keys, summed over the group's key
@@ -1180,7 +1180,7 @@ impl<Chips: M> Op<(Weights<Chips>, ValueRegister<Chips>)> for Multiply {
 struct Absorb;
 
 impl<Chips: M>
-    Op<(
+    Module<(
         OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
         Product<Chips>,
     )> for Absorb
@@ -1217,7 +1217,7 @@ impl<Chips: M>
 
 struct Accumulate;
 
-impl<Chips: M> Op<(&Product<Chips>, &Product<Chips>, &DecayOperand<Chips>)> for Accumulate {
+impl<Chips: M> Module<(&Product<Chips>, &Product<Chips>, &DecayOperand<Chips>)> for Accumulate {
     type Output = Product<Chips>;
 
     /// `sum` rescaled by `decay` plus `product`.
@@ -1255,7 +1255,7 @@ impl<
     V: Visibility<Spans, Chips>,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         &Queries<R, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,
@@ -1297,7 +1297,7 @@ impl<
     V: Visibility<Spans, Chips>,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         Live<&Queries<R, Pairs, Chips>, R>,
         &Tokens<Spans, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,

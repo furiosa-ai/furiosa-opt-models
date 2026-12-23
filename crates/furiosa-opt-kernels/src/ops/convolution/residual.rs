@@ -4,14 +4,16 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocked, Edge, Frames, LEAD, Pads, Row, Window, Zero};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 
 axes![Term = 2];
 
 /// `x + y` on every row of each block.
-impl<C: AxisName, S: Window, X: M> Op<(&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ())> for Sum {
+impl<C: AxisName, S: Window, X: M> Module<(&Frames<f32, C, S, X>, &Frames<f32, C, S, X>, ())>
+    for Sum
+{
     type Output = Blocked<f32, C, S, X>;
 
     fn forward(
@@ -26,7 +28,7 @@ impl<C: AxisName, S: Window, X: M> Op<(&Frames<f32, C, S, X>, &Frames<f32, C, S,
 }
 
 /// `(x + y) * scale` on every row of each block.
-impl<C: AxisName, S: Window, X: M> Op<((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32)>
+impl<C: AxisName, S: Window, X: M> Module<((&Blocked<f32, C, S, X>, &Blocked<f32, C, S, X>), f32)>
     for Sum
 {
     type Output = Blocked<f32, C, S, X>;
@@ -58,8 +60,8 @@ impl<C: AxisName, S: Window, X: M> Op<((&Blocked<f32, C, S, X>, &Blocked<f32, C,
 #[derive(Clone, Copy, Debug, Default, DeviceSend, Load, Residency)]
 pub struct Sum;
 
-impl<'x, 'y, C: AxisName, S: Window, X: M> Op<(&'x Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)>
-    for Sum
+impl<'x, 'y, C: AxisName, S: Window, X: M>
+    Module<(&'x Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
 {
     type Output = Frames<f32, C, S, X>;
 
@@ -78,7 +80,7 @@ impl<'x, 'y, C: AxisName, S: Window, X: M> Op<(&'x Frames<f32, C, S, X>, &'y Fra
 
 /// A residual composition may lend an already borrowed input alongside its owned branch.
 impl<'x, 'a, 'y, C: AxisName, S: Window, X: M>
-    Op<(&'x &'a Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
+    Module<(&'x &'a Frames<f32, C, S, X>, &'y Frames<f32, C, S, X>)> for Sum
 {
     type Output = Frames<f32, C, S, X>;
 
@@ -97,7 +99,7 @@ impl<'x, 'a, 'y, C: AxisName, S: Window, X: M>
 pub struct Mean<P = Zero>(PhantomData<P>);
 
 impl<'x, C: AxisName, S: Window, P: Pads, X: M>
-    Op<&'x (
+    Module<&'x (
         Frames<f32, C, S, X>,
         (Frames<f32, C, S, X>, Frames<f32, C, S, X>),
     )> for Mean<P>

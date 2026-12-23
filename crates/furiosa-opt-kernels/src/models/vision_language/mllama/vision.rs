@@ -39,11 +39,11 @@ pub struct Model {
     pub mask: Mask<Tiles, Tokens, Padded>,
 }
 
-impl<Env: Copy> Module<&mut Input, Env, &mut ()> for Model {
+impl Module<&mut Input> for Model {
     type Output = Output;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &mut Input) -> Output {
-        let mask: Bias = self.mask.forward(&mut *device, env, &mut (), &input.valid);
+    fn forward(&self, device: &mut Device, input: &mut Input) -> Output {
+        let mask: Bias = self.mask.forward(&mut *device, &input.valid);
         let attention = attention::Context {
             positions: &(),
             write: (),
@@ -51,26 +51,26 @@ impl<Env: Copy> Module<&mut Input, Env, &mut ()> for Model {
         };
         let hidden = self.local.forward(
             &mut *device,
-            &attention,
-            &mut Default::default(),
             (
-                (&input.pixels, &input.aspect),
-                (&CAPTURES, &mut input.captures),
+                (
+                    (&input.pixels, &input.aspect),
+                    (&CAPTURES, &mut input.captures),
+                ),
+                &attention,
+                &mut [(); 32],
             ),
         );
         let hidden: vision::Features<bf16, Tiles, Padded, VisionWidth> =
             unsafe { hidden.reshape() };
         let hidden = self
             .position
-            .forward(&mut *device, env, &mut (), (&hidden, &input.aspect));
+            .forward(&mut *device, (&hidden, &input.aspect));
         let hidden: Features = unsafe { hidden.reshape() };
         let hidden = self
             .global
-            .forward(&mut *device, &attention, &mut Default::default(), hidden);
-        let hidden = self
-            .merge
-            .forward(&mut *device, env, &mut (), (&hidden, &input.captures));
-        self.projector.forward(device, env, &mut (), &hidden)
+            .forward(&mut *device, (hidden, &attention, &mut [(); 8]));
+        let hidden = self.merge.forward(&mut *device, (&hidden, &input.captures));
+        self.projector.forward(device, &hidden)
     }
 }
 
@@ -80,13 +80,11 @@ type Local = transformer::Encoder<Embedding, [Layer; 32], FinalNorm>;
 #[derive(DeviceSend)]
 pub struct FinalNorm(pub Norm);
 
-impl<I> !crate::Op<I> for FinalNorm {}
-
-impl<Env: Copy> Module<Features, Env, &mut ()> for FinalNorm {
+impl Module<Features> for FinalNorm {
     type Output = Features;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: Features) -> Features {
-        self.0.forward(device, env, &mut (), &input)
+    fn forward(&self, device: &mut Device, input: Features) -> Features {
+        self.0.forward(device, &input)
     }
 }
 
@@ -107,29 +105,19 @@ pub struct Embedding {
     pub pad: Pad<Padded>,
 }
 
-impl<Env: Copy> Module<(&Pixels, &Aspect), Env, &mut ()> for Embedding {
+impl Module<(&Pixels, &Aspect)> for Embedding {
     type Output = Features;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (pixels, aspect): (&Pixels, &Aspect),
-    ) -> Features {
-        let hidden = self.patch.forward(&mut *device, env, &mut (), pixels);
-        let hidden = self
-            .tiles
-            .forward(&mut *device, env, &mut (), (&hidden, aspect));
-        let hidden = self.class.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self
-            .positions
-            .forward(&mut *device, env, &mut (), (&hidden, aspect));
+    fn forward(&self, device: &mut Device, (pixels, aspect): (&Pixels, &Aspect)) -> Features {
+        let hidden = self.patch.forward(&mut *device, pixels);
+        let hidden = self.tiles.forward(&mut *device, (&hidden, aspect));
+        let hidden = self.class.forward(&mut *device, &hidden);
+        let hidden = self.positions.forward(&mut *device, (&hidden, aspect));
         let hidden: HbmTensor<bf16, m![1], m![Source, VisionWidth]> = unsafe { hidden.reshape() };
-        let hidden = self.norm.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.norm.forward(&mut *device, &hidden);
         let hidden: vision::Features<bf16, Tiles, Tokens, VisionWidth> =
             unsafe { hidden.reshape() };
-        let hidden = self.pad.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.pad.forward(&mut *device, &hidden);
         unsafe { hidden.reshape() }
     }
 }

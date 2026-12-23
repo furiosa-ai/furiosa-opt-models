@@ -45,23 +45,16 @@ impl<Body, Head> Readout<Body, Head> {
     }
 }
 
-impl<'s, I, Y, Z, BodyState, HeadState, Body, Head, Env: Copy>
-    Module<I, Env, &'s mut (BodyState, HeadState)> for Readout<Body, Head>
+impl<Args, Y, Z, Body, Head> Module<Args> for Readout<Body, Head>
 where
-    Body: Module<I, Env, &'s mut BodyState, Output = Y>,
-    Head: for<'y> Module<&'y Y, Env, &'s mut HeadState, Output = Z>,
+    Body: Module<Args, Output = Y>,
+    Head: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, head): &'s mut (BodyState, HeadState),
-        input: I,
-    ) -> Z {
-        let hidden = self.0.forward(&mut *device, env, body, input);
-        self.1.forward(device, env, head, &hidden)
+    fn forward(&self, device: &mut Device, args: Args) -> Z {
+        let hidden = self.0.forward(&mut *device, args);
+        self.1.forward(device, &hidden)
     }
 }
 
@@ -72,24 +65,16 @@ pub struct FeatureHead<Body, Head> {
     pub head: Head,
 }
 
-/// The state holds the body's slot, then the head's.
-impl<'s, I, X, O, BodyState, HeadState, Body, Head, Env: Copy>
-    Module<I, Env, &'s mut (BodyState, HeadState)> for FeatureHead<Body, Head>
+impl<Args, X, O, Body, Head> Module<Args> for FeatureHead<Body, Head>
 where
-    Body: Module<I, Env, &'s mut BodyState, Output = X>,
-    Head: for<'x> Module<&'x X, Env, &'s mut HeadState, Output = O>,
+    Body: Module<Args, Output = X>,
+    Head: for<'x> Module<&'x X, Output = O>,
 {
     type Output = (X, O);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, head): &'s mut (BodyState, HeadState),
-        input: I,
-    ) -> Self::Output {
-        let hidden = self.body.forward(&mut *device, env, body, input);
-        let output = self.head.forward(device, env, head, &hidden);
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        let hidden = self.body.forward(&mut *device, args);
+        let output = self.head.forward(device, &hidden);
         (hidden, output)
     }
 }
@@ -101,67 +86,44 @@ pub struct Pooler<Body, Head> {
     pub head: Head,
 }
 
-/// The pooling operand, such as the rows to pool, is the input's beside the body's; the state holds
-/// the body's slot, then the head's.
-impl<'s, I, C, X, O, BodyState, HeadState, Body, Head, Env: Copy>
-    Module<(I, C), Env, &'s mut (BodyState, HeadState)> for Pooler<Body, Head>
+impl<BodyArgs, C, X, O, Body, Head> Module<(BodyArgs, C)> for Pooler<Body, Head>
 where
-    Body: Module<I, Env, &'s mut BodyState, Output = X>,
-    Head: for<'b> Module<(&'b X, C), Env, &'s mut HeadState, Output = O>,
+    Body: Module<BodyArgs, Output = X>,
+    Head: for<'b> Module<(&'b X, C), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, head): &'s mut (BodyState, HeadState),
-        (input, operand): (I, C),
-    ) -> Self::Output {
-        let hidden = self.body.forward(&mut *device, env, body, input);
-        self.head.forward(device, env, head, (&hidden, operand))
+    fn forward(&self, device: &mut Device, (input, operand): (BodyArgs, C)) -> Self::Output {
+        let hidden = self.body.forward(&mut *device, input);
+        self.head.forward(device, (&hidden, operand))
     }
 }
 
 /// A borrowed input and pooling operand.
-impl<'s, I, C, X, O, BodyState, HeadState, Body, Head, Env: Copy>
-    Module<&(I, C), Env, &'s mut (BodyState, HeadState)> for Pooler<Body, Head>
+impl<I, C, X, O, Body, Head> Module<&(I, C)> for Pooler<Body, Head>
 where
-    Body: for<'x> Module<&'x I, Env, &'s mut BodyState, Output = X>,
-    Head: for<'a, 'b> Module<(&'a X, &'b C), Env, &'s mut HeadState, Output = O>,
+    Body: for<'x> Module<&'x I, Output = X>,
+    Head: for<'a, 'b> Module<(&'a X, &'b C), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, head): &'s mut (BodyState, HeadState),
-        (input, operand): &(I, C),
-    ) -> O {
-        let hidden = self.body.forward(&mut *device, env, body, input);
-        self.head.forward(device, env, head, (&hidden, operand))
+    fn forward(&self, device: &mut Device, (input, operand): &(I, C)) -> O {
+        let hidden = self.body.forward(&mut *device, input);
+        self.head.forward(device, (&hidden, operand))
     }
 }
 
 /// An exclusively borrowed input, such as one with caller-owned captures, and pooling operand.
-impl<'s, I, C, X, O, BodyState, HeadState, Body, Head, Env: Copy>
-    Module<&mut (I, C), Env, &'s mut (BodyState, HeadState)> for Pooler<Body, Head>
+impl<I, C, X, O, Body, Head> Module<&mut (I, C)> for Pooler<Body, Head>
 where
-    Body: for<'i> Module<&'i mut I, Env, &'s mut BodyState, Output = X>,
-    Head: for<'a, 'b> Module<(&'a X, &'b C), Env, &'s mut HeadState, Output = O>,
+    Body: for<'i> Module<&'i mut I, Output = X>,
+    Head: for<'a, 'b> Module<(&'a X, &'b C), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, head): &'s mut (BodyState, HeadState),
-        (input, operand): &mut (I, C),
-    ) -> O {
-        let hidden = self.body.forward(&mut *device, env, body, input);
-        self.head.forward(device, env, head, (&hidden, &*operand))
+    fn forward(&self, device: &mut Device, (input, operand): &mut (I, C)) -> O {
+        let hidden = self.body.forward(&mut *device, input);
+        self.head.forward(device, (&hidden, &*operand))
     }
 }
 
@@ -175,23 +137,16 @@ pub struct SequenceHead<Pool, Score> {
     pub score: Score,
 }
 
-impl<'s, I, Y, Z, PoolState, ScoreState, Pool, Score, Env: Copy>
-    Module<I, Env, &'s mut (PoolState, ScoreState)> for SequenceHead<Pool, Score>
+impl<Args, Y, Z, Pool, Score> Module<Args> for SequenceHead<Pool, Score>
 where
-    Pool: Module<I, Env, &'s mut PoolState, Output = Y>,
-    Score: for<'y> Module<&'y Y, Env, &'s mut ScoreState, Output = Z>,
+    Pool: Module<Args, Output = Y>,
+    Score: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (pool, score): &'s mut (PoolState, ScoreState),
-        input: I,
-    ) -> Z {
-        let pooled = self.pool.forward(&mut *device, env, pool, input);
-        self.score.forward(device, env, score, &pooled)
+    fn forward(&self, device: &mut Device, args: Args) -> Z {
+        let pooled = self.pool.forward(&mut *device, args);
+        self.score.forward(device, &pooled)
     }
 }
 
@@ -203,49 +158,23 @@ pub struct RetrievalHead<Dense, Tokens, Sparse> {
     pub sparse: Sparse,
 }
 
-/// The state holds the dense head's slot, the token head's and the sparse head's.
-impl<
-    's,
-    'x,
-    X,
-    C,
-    K,
-    S,
-    Y,
-    Z,
-    O,
-    DenseState,
-    TokensState,
-    SparseState,
-    Dense,
-    Tokens,
-    Sparse,
-    Env: Copy,
-> Module<(&X, &'x (C, K, S)), Env, &'s mut (DenseState, TokensState, SparseState)>
+impl<'x, X, C, K, S, Y, Z, O, Dense, Tokens, Sparse> Module<(&X, &'x (C, K, S))>
     for RetrievalHead<Dense, Tokens, Sparse>
 where
-    Dense: for<'b> Module<(&'b X, &'x C), Env, &'s mut DenseState, Output = Y>,
-    Tokens: for<'b> Module<(&'b X, &'x K), Env, &'s mut TokensState, Output = Z>,
-    Sparse: for<'b> Module<(&'b X, &'x S), Env, &'s mut SparseState, Output = O>,
+    Dense: for<'b> Module<(&'b X, &'x C), Output = Y>,
+    Tokens: for<'b> Module<(&'b X, &'x K), Output = Z>,
+    Sparse: for<'b> Module<(&'b X, &'x S), Output = O>,
 {
     type Output = (Y, Z, O);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (dense, tokens, sparse): &'s mut (DenseState, TokensState, SparseState),
         (hidden, operands): (&X, &'x (C, K, S)),
     ) -> Self::Output {
-        let dense = self
-            .dense
-            .forward(&mut *device, env, dense, (hidden, &operands.0));
-        let tokens = self
-            .tokens
-            .forward(&mut *device, env, tokens, (hidden, &operands.1));
-        let sparse = self
-            .sparse
-            .forward(device, env, sparse, (hidden, &operands.2));
+        let dense = self.dense.forward(&mut *device, (hidden, &operands.0));
+        let tokens = self.tokens.forward(&mut *device, (hidden, &operands.1));
+        let sparse = self.sparse.forward(device, (hidden, &operands.2));
         (dense, tokens, sparse)
     }
 }
@@ -264,50 +193,21 @@ pub struct MaskedHead<Projection, Activation, Norm, Head> {
     pub head: Head,
 }
 
-impl<
-    's,
-    I,
-    P,
-    A,
-    N,
-    O,
-    ProjectionState,
-    ActivationState,
-    NormState,
-    HeadState,
-    Projection,
-    Activation,
-    Norm,
-    Head,
-    Env: Copy,
-> Module<I, Env, &'s mut (ProjectionState, (ActivationState, (NormState, HeadState)))>
+impl<I, P, A, N, O, Projection, Activation, Norm, Head> Module<I>
     for MaskedHead<Projection, Activation, Norm, Head>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = P>,
-    Activation: for<'p> Module<&'p P, Env, &'s mut ActivationState, Output = A>,
-    Norm: for<'a> Module<&'a A, Env, &'s mut NormState, Output = N>,
-    Head: for<'n> Module<&'n N, Env, &'s mut HeadState, Output = O>,
+    Projection: Module<I, Output = P>,
+    Activation: for<'p> Module<&'p P, Output = A>,
+    Norm: for<'a> Module<&'a A, Output = N>,
+    Head: for<'n> Module<&'n N, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, (activation, (norm, head))): &'s mut (
-            ProjectionState,
-            (ActivationState, (NormState, HeadState)),
-        ),
-        input: I,
-    ) -> O {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        let activated = self
-            .activation
-            .forward(&mut *device, env, activation, &projected);
-        let normalized = self.norm.forward(&mut *device, env, norm, &activated);
-        self.head.forward(device, env, head, &normalized)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        let activated = self.activation.forward(&mut *device, &projected);
+        let normalized = self.norm.forward(&mut *device, &activated);
+        self.head.forward(device, &normalized)
     }
 }
 
@@ -318,18 +218,16 @@ pub struct SparseHead<Projection, Pool> {
     pub pool: Pool,
 }
 
-/// The state is the projection's slot.
-impl<X, C, Y, O, S, Projection, Pool, Env: Copy> Module<(&X, C), Env, S>
-    for SparseHead<Projection, Pool>
+impl<X, C, Y, O, Projection, Pool> Module<(&X, C)> for SparseHead<Projection, Pool>
 where
-    Projection: for<'x> Module<&'x X, Env, S, Output = Y>,
-    Pool: for<'b, 'd> Module<(&'b Y, C), Env, &'d mut (), Output = O>,
+    Projection: for<'x> Module<&'x X, Output = Y>,
+    Pool: for<'b> Module<(&'b Y, C), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, (hidden, operand): (&X, C)) -> O {
-        let logits = self.projection.forward(&mut *device, env, state, hidden);
-        self.pool.forward(device, env, &mut (), (&logits, operand))
+    fn forward(&self, device: &mut Device, (hidden, operand): (&X, C)) -> O {
+        let logits = self.projection.forward(&mut *device, hidden);
+        self.pool.forward(device, (&logits, operand))
     }
 }
 
@@ -340,18 +238,14 @@ pub struct SelectRow<Selection, Offset> {
     pub offset: Offset,
 }
 
-/// A composition, not an op.
-impl<X, Selection, Offset> !crate::Op<&X> for SelectRow<Selection, Offset> {}
-
-impl<X, Y, Selection, Offset, Env: Copy> Module<&X, Env, &mut ()> for SelectRow<Selection, Offset>
+impl<X, Y, Selection, Offset> Module<&X> for SelectRow<Selection, Offset>
 where
-    Selection: for<'a, 'b, 's> Module<(&'a X, &'b Offset), Env, &'s mut (), Output = Y>,
+    Selection: for<'a, 'b> Module<(&'a X, &'b Offset), Output = Y>,
 {
     type Output = Y;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &X) -> Y {
-        self.select
-            .forward(device, env, &mut (), (input, &self.offset))
+    fn forward(&self, device: &mut Device, input: &X) -> Y {
+        self.select.forward(device, (input, &self.offset))
     }
 }
 
@@ -402,7 +296,7 @@ where
         Greedy::new(
             Affine::new(
                 self.head.weight.borrow(),
-                columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
+                columns.forward(&mut *device, self.head.bias.borrow()),
             ),
             self.argmax.to_dm(device),
         )
@@ -548,27 +442,18 @@ where
 }
 
 /// Each row's token; every row of the envelope is projected.
-impl<H: AxisName, V: AxisName, R: AxisName, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
-    for InDm<'_, H, V>
-{
+impl<H: AxisName, V: AxisName, R: AxisName> Module<&Spread<H, R>> for InDm<'_, H, V> {
     type Output = reduction::Selected<R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: &Spread<H, R>,
-    ) -> reduction::Selected<R> {
+    fn forward(&self, device: &mut Device, input: &Spread<H, R>) -> reduction::Selected<R> {
         let mut candidates = self.argmax.candidates::<R>();
-        self.head
-            .forward(&mut *device, env, &mut (), (input, &mut candidates));
-        self.argmax.forward(device, env, &mut (), candidates)
+        self.head.forward(&mut *device, (input, &mut candidates));
+        self.argmax.forward(device, candidates)
     }
 }
 
-impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy>
-    Module<&mut Rows<'_, bf16, H, R>, Env, &mut ()> for Tree<H, V, W, B, I>
+impl<H: AxisName, V: AxisName, R: AxisName, W, B, I> Module<&mut Rows<'_, bf16, H, R>>
+    for Tree<H, V, W, B, I>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
@@ -576,18 +461,10 @@ where
 {
     type Output = HbmTensor<i32, Chip, m![R]>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: &mut Rows<'_, bf16, H, R>,
-    ) -> Self::Output {
-        let hidden = ToDm::<H>(PhantomData).forward(&mut *device, env, &mut (), &*input);
-        let tokens = self
-            .to_dm(&mut *device)
-            .forward(&mut *device, env, &mut (), &hidden);
-        Store.forward(device, env, &mut (), &tokens)
+    fn forward(&self, device: &mut Device, input: &mut Rows<'_, bf16, H, R>) -> Self::Output {
+        let hidden = ToDm::<H>(PhantomData).forward(&mut *device, &*input);
+        let tokens = self.to_dm(&mut *device).forward(&mut *device, &hidden);
+        Store.forward(device, &tokens)
     }
 }
 
@@ -613,7 +490,7 @@ impl<H: AxisName> Classifier<H> {
             let tile = chosen.tile::<Span>(index);
             let rows = selected.span(&mut *context, hidden, tile);
             let mut span = HbmTensor::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>::new();
-            crate::Op::forward(&self.0, &mut *context, (&rows, &mut span));
+            self.0.forward(&mut *context, (&rows, &mut span));
             span.view().to_hbm_view(
                 &mut context.tdma,
                 scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
@@ -626,12 +503,12 @@ impl<H: AxisName> Classifier<H> {
 
 /// The scores of the gathered rows, label columns first.
 impl<X: MaterializableScalar + FetchCast<f32>, H: AxisName, R: AxisName>
-    crate::Op<&mut affine::Context<'_, X, H, R>> for Classifier<H>
+    Module<&mut affine::Context<'_, X, H, R>> for Classifier<H>
 {
     type Output = ();
 
     fn forward(&self, device: &mut Device, context: &mut affine::Context<'_, X, H, R>) {
-        crate::Op::forward(&self.0, device, context);
+        self.0.forward(device, context);
     }
 }
 
@@ -948,41 +825,28 @@ pub struct RowWise<F>(pub F);
 
 type RowTile<R> = Symbol<Tile<R, 16>>;
 
-impl<F, D, W, R, S, Env: core::marker::Copy> Module<&mut Rows<'_, D, W, R>, Env, &mut ()>
-    for RowWise<F>
+impl<F, D, W, R, S> Module<&mut Rows<'_, D, W, R>> for RowWise<F>
 where
     D: MaterializableScalar,
     W: AxisName,
     R: AxisName,
     S: AxisName,
-    F: for<'x, 's> Module<
+    F: for<'x> Module<
             &'x HbmTensor<D, Chip, m![{ RowTile<R> }, W]>,
-            Env,
-            &'s mut (),
             Output = HbmTensor<f32, Chip, m![{ RowTile<R> }, S]>,
         >,
 {
     type Output = HbmTensor<f32, Chip, m![R, S]>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: &mut Rows<'_, D, W, R>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &mut Rows<'_, D, W, R>) -> Self::Output {
         let live = input.live();
         let tiles = live.count::<Tile<R, 16>>();
         let mut output: HbmTensor<f32, Chip, m![R, S]> = HbmTensor::new();
         let mut apply = |device: &mut Device, tile: usize| {
-            let rows = gather::Copy::<W, Tile<R, 16>, D>::default().forward(
-                &mut *device,
-                env,
-                &mut (),
-                ((input.source(), live), tile),
-            );
-            let result = self.0.forward(&mut *device, env, &mut (), &rows);
-            Store.forward(device, env, &mut (), (&result, (&mut output, tile)));
+            let rows = gather::Copy::<W, Tile<R, 16>, D>::default()
+                .forward(&mut *device, ((input.source(), live), tile));
+            let result = self.0.forward(&mut *device, &rows);
+            Store.forward(device, (&result, (&mut output, tile)));
         };
         // A launch has a live row, so its first tile runs outside any runtime condition, where a
         // not yet implemented function's panic still lowers.
@@ -1164,7 +1028,7 @@ mod tests {
     ) -> HbmTensor<i32, Chip, m![R]> {
         let input: Spread<Hidden, R> = input.to_dm(&mut device.tdma);
         head.to_dm(&mut *device)
-            .forward(&mut *device, (), &mut (), &input)
+            .forward(&mut *device, &input)
             .to_hbm(&mut device.tdma)
     }
 

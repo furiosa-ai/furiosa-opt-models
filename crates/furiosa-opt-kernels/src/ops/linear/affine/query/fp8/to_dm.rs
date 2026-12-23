@@ -1,6 +1,5 @@
 use super::activation::InDm;
 use super::*;
-use crate::Op;
 use core::marker::PhantomData;
 
 type Wave<Hidden> = DmTensor<
@@ -22,7 +21,7 @@ type Wave<Hidden> = DmTensor<
 pub(crate) struct ToDm<G>(pub(crate) PhantomData<G>);
 
 impl<'a, Hidden: AxisName, G: Group, All: AxisName>
-    Op<(&'a Normalized<Hidden, All>, (usize, usize), usize)> for ToDm<G>
+    Module<(&'a Normalized<Hidden, All>, (usize, usize), usize)> for ToDm<G>
 {
     type Output = InDm<Hidden, G>;
 

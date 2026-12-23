@@ -15,27 +15,17 @@ pub struct Positioned<Projection, Position> {
     pub positions: Position,
 }
 
-/// The state is the projection's slot.
-impl<'x, Input, P, Q, K, V, PositionedQuery, PositionedKey, S, Projection, Position, Env: Copy>
-    Module<(Input, &'x P), Env, S> for Positioned<Projection, Position>
+impl<'x, Input, P, Q, K, V, PositionedQuery, PositionedKey, Projection, Position>
+    Module<(Input, &'x P)> for Positioned<Projection, Position>
 where
-    Projection: Module<Input, Env, S, Output = (Q, K, V)>,
-    Position:
-        for<'s> Module<((Q, K), &'x P), Env, &'s mut (), Output = (PositionedQuery, PositionedKey)>,
+    Projection: Module<Input, Output = (Q, K, V)>,
+    Position: Module<((Q, K), &'x P), Output = (PositionedQuery, PositionedKey)>,
 {
     type Output = (PositionedQuery, PositionedKey, V);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: S,
-        (input, positions): (Input, &'x P),
-    ) -> Self::Output {
-        let (query, key, value) = self.projection.forward(&mut *device, env, state, input);
-        let (query, key) = self
-            .positions
-            .forward(device, env, &mut (), ((query, key), positions));
+    fn forward(&self, device: &mut Device, (input, positions): (Input, &'x P)) -> Self::Output {
+        let (query, key, value) = self.projection.forward(&mut *device, input);
+        let (query, key) = self.positions.forward(device, ((query, key), positions));
         (query, key, value)
     }
 }
@@ -48,24 +38,22 @@ mod tests {
 
     struct Project;
 
-    impl Module<&([f64; 2], [f64; 2], i32), (), &mut ()> for Project {
+    impl Module<&([f64; 2], [f64; 2], i32)> for Project {
         type Output = ([f64; 2], [f64; 2], i32);
 
-        fn forward(&self, _: &mut Device, _: (), _: &mut (), input: &Self::Output) -> Self::Output {
+        fn forward(&self, _: &mut Device, input: &Self::Output) -> Self::Output {
             *input
         }
     }
 
     struct Rotate;
 
-    impl Module<(([f64; 2], [f64; 2]), &[f64; 2]), (), &mut ()> for Rotate {
+    impl Module<(([f64; 2], [f64; 2]), &[f64; 2])> for Rotate {
         type Output = ([f64; 2], [f64; 2]);
 
         fn forward(
             &self,
             _: &mut Device,
-            _: (),
-            _: &mut (),
             ((query, key), &[cos, sin]): (([f64; 2], [f64; 2]), &[f64; 2]),
         ) -> Self::Output {
             let rotate = |[low, high]: [f64; 2]| [low * cos - high * sin, low * sin + high * cos];
@@ -85,7 +73,7 @@ mod tests {
         let input = ([1.0, 2.0], [3.0, -4.0], 17);
         let outputs = [0.3_f64, 1.1].map(|angle| {
             let rotation = [angle.cos(), angle.sin()];
-            positioned.forward(&mut device, (), &mut (), (&input, &rotation))
+            positioned.forward(&mut device, (&input, &rotation))
         });
         assert_ne!(outputs[0].0, outputs[1].0);
         assert_ne!(outputs[0].1, outputs[1].1);

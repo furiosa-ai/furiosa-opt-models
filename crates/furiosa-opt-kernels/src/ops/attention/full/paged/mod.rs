@@ -177,10 +177,9 @@ impl<
     pub(crate) fn single_wide(&self) -> bool {
         self.items.rows() == 1 && self.shape.single_wide() && self.chunks == 0
     }
-    pub(crate) fn capture<Q: AxisName, Reach: AxisName, Scale: Copy + Into<f32>, H, S, Env: Copy>(
+    pub(crate) fn capture<Q: AxisName, Reach: AxisName, Scale: Copy + Into<f32>, H, S>(
         &self,
         dev: &mut Device,
-        env: Env,
         att: &attention::Attention<PhantomData<(Heads, G, Head)>, Scale>,
         query: &Rows<Reach, Heads, G, Head>,
         history: &Retained<'_, Reach, Heads, Head>,
@@ -188,7 +187,7 @@ impl<
         attended: &mut Rows<Reach, Heads, G, Head>,
     ) -> SingleRow<Q>
     where
-        H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+        H: for<'s> Module<&'s mut S, Output = ()>,
     {
         let att = attention::Attention {
             heads: att.heads,
@@ -196,7 +195,6 @@ impl<
         };
         self.work.items.capture(
             dev,
-            env,
             &att,
             query,
             attended,
@@ -206,6 +204,15 @@ impl<
         )
     }
 }
+
+struct Idle;
+
+impl Module<&mut ()> for Idle {
+    type Output = ();
+
+    fn forward(&self, _: &mut Device, _: &mut ()) {}
+}
+
 /// Every live row attends its visible keys into `attended`, items over the pool, chunks also over
 /// their retained keys and values; `boundary` runs once the last history is in flight.
 impl<
@@ -220,29 +227,22 @@ impl<
     L: AxisName,
     H,
     G,
-    Env: Copy,
 >
-    Module<
-        (
-            &Rows<Reach, Heads, Groups, Head>,
-            &Retained<'_, Reach, Heads, Head>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-            (&H, &mut G),
-            &mut Rows<Reach, Heads, Groups, Head>,
-        ),
-        Env,
-        &mut (),
-    > for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    Module<(
+        &Rows<Reach, Heads, Groups, Head>,
+        &Retained<'_, Reach, Heads, Head>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+        (&H, &mut G),
+        &mut Rows<Reach, Heads, Groups, Head>,
+    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
 where
-    H: for<'d, 'g> Module<&'g mut G, Env, &'d mut (), Output = ()>,
+    H: for<'g> Module<&'g mut G, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (query, history, work, (boundary, state), attended): (
             &Rows<Reach, Heads, Groups, Head>,
             &Retained<'_, Reach, Heads, Head>,
@@ -257,8 +257,6 @@ where
         };
         attention.forward(
             &mut *context,
-            env,
-            &mut (),
             (
                 query,
                 (&work.work.items, work.shape, (history.read, history.pool)),
@@ -270,8 +268,6 @@ where
         let idle = (Reach::SIZE - work.items.rows()) / Reach::SIZE;
         attention.forward(
             context,
-            env,
-            &mut (),
             (
                 (query, history.key, history.value),
                 (&work.work.chunks, work.chunks),
@@ -296,25 +292,18 @@ impl<
     Waves: AxisName,
     W: AxisName,
     L: AxisName,
-    Env: Copy,
 >
-    Module<
-        (
-            &Rows<Reach, Heads, Groups, Head>,
-            Retained<'a, Reach, Heads, Head>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
-        ),
-        Env,
-        &mut (),
-    > for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    Module<(
+        &Rows<Reach, Heads, Groups, Head>,
+        Retained<'a, Reach, Heads, Head>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, L>,
+    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
 {
     type Output = Rows<Reach, Heads, Groups, Head>;
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (query, history, work): (
             &Rows<Reach, Heads, Groups, Head>,
             Retained<'a, Reach, Heads, Head>,
@@ -324,9 +313,7 @@ impl<
         let mut attended = Rows::new();
         self.forward(
             context,
-            env,
-            &mut (),
-            (query, &history, work, (&(), &mut ()), &mut attended),
+            (query, &history, work, (&Idle, &mut ()), &mut attended),
         );
         attended
     }
@@ -365,25 +352,18 @@ impl<
     Scale: Copy + Into<f32>,
     Waves: AxisName,
     W: AxisName,
-    Env: Copy,
 >
-    Module<
-        (
-            &Live<attention::Heads<R, Heads, Groups, Head>, R>,
-            Layer<&Blocks<Heads, Head>>,
-            &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
-        ),
-        Env,
-        &mut (),
-    > for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
+    Module<(
+        &Live<attention::Heads<R, Heads, Groups, Head>, R>,
+        Layer<&Blocks<Heads, Head>>,
+        &Context<'_, Sequences, Heads, Groups, Head, Waves, W, R>,
+    )> for attention::Attention<PhantomData<(Heads, Groups, Head)>, Scale>
 {
     type Output = Live<Attended<R, Heads, Groups, Head>, R>;
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (query, pool, work): (
             &Live<attention::Heads<R, Heads, Groups, Head>, R>,
             Layer<&Blocks<Heads, Head>>,
@@ -406,13 +386,11 @@ impl<
         let mut attended = Rows::<Tiled<Sinked<R>, Groups>, Heads, GroupTile<Groups>, Head>::new();
         attention.forward(
             &mut *context,
-            env,
-            &mut (),
             (
                 &rows,
                 (&work.work.items, work.shape, (&Gather, pool)),
                 &mut attended,
-                (&(), &mut ()),
+                (&Idle, &mut ()),
             ),
         );
         // SAFETY: the same rows, the sinks after them as padding.
@@ -424,7 +402,6 @@ impl<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Op;
     use crate::ops::attention::Attention;
     use crate::ops::attention::Heads;
     use crate::ops::attention::gqa::{Cache, Pages};
@@ -470,8 +447,6 @@ mod tests {
         let output = Module::forward(
             &attention,
             &mut *device,
-            (),
-            &mut (),
             (
                 &query,
                 Layer {
@@ -503,7 +478,7 @@ mod tests {
         >::default();
         let heads: Heads<R, KvHeads, G, Head> = query.to_dm(&mut device.tdma);
         let query = Live::<(), R>::read(live).with(heads);
-        let output = Op::forward(&attention, &mut *device, (&query, &*pool, pages));
+        let output = Module::forward(&attention, &mut *device, (&query, &*pool, pages));
         output
             .value()
             .view()

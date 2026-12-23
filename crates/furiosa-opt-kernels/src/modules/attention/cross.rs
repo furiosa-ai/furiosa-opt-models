@@ -11,25 +11,17 @@ pub struct PositionedProjection<Projection, Position> {
     pub position: Position,
 }
 
-/// The state is the projection's slot.
-impl<'x, 'p, X, P, Y, Z, S, Projection, Position, Env: Copy> Module<&(&'x X, &'p P), Env, S>
+impl<'x, 'p, X, P, Y, Z, Projection, Position> Module<&(&'x X, &'p P)>
     for PositionedProjection<Projection, Position>
 where
-    Projection: for<'t> Module<&'t X, Env, S, Output = Y>,
-    Position: for<'a, 'b, 's> Module<(&'a Y, &'b P), Env, &'s mut (), Output = Z>,
+    Projection: for<'t> Module<&'t X, Output = Y>,
+    Position: for<'a, 'b> Module<(&'a Y, &'b P), Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: S,
-        (input, positions): &(&'x X, &'p P),
-    ) -> Z {
-        let projected = self.projection.forward(&mut *device, env, state, input);
-        self.position
-            .forward(device, env, &mut (), (&projected, positions))
+    fn forward(&self, device: &mut Device, (input, positions): &(&'x X, &'p P)) -> Z {
+        let projected = self.projection.forward(&mut *device, input);
+        self.position.forward(device, (&projected, positions))
     }
 }
 
@@ -40,26 +32,17 @@ pub struct PositionedKeyValue<Projection, Position> {
     pub position: Position,
 }
 
-/// The state is the projection's slot.
-impl<X, P, K, V, R, S, Projection, Position, Env: Copy> Module<&(X, P), Env, S>
+impl<X, P, K, V, R, Projection, Position> Module<&(X, P)>
     for PositionedKeyValue<Projection, Position>
 where
-    Projection: for<'x> Module<&'x X, Env, S, Output = (K, V)>,
-    Position: for<'a, 'b, 's> Module<(&'a K, &'b P), Env, &'s mut (), Output = R>,
+    Projection: for<'x> Module<&'x X, Output = (K, V)>,
+    Position: for<'a, 'b> Module<(&'a K, &'b P), Output = R>,
 {
     type Output = (R, V);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: S,
-        (input, positions): &(X, P),
-    ) -> Self::Output {
-        let (key, value) = self.projection.forward(&mut *device, env, state, input);
-        let key = self
-            .position
-            .forward(device, env, &mut (), (&key, positions));
+    fn forward(&self, device: &mut Device, (input, positions): &(X, P)) -> Self::Output {
+        let (key, value) = self.projection.forward(&mut *device, input);
+        let key = self.position.forward(device, (&key, positions));
         (key, value)
     }
 }
@@ -68,19 +51,20 @@ where
 #[derive(DeviceSend)]
 pub struct PositionedCross<Attention>(pub Attention);
 
-/// A composition, not an op.
-impl<X, Attention> !crate::Op<&X> for PositionedCross<Attention> {}
-
 /// The env holds the query positions, then the cross attention's env; the state is the cross
 /// attention's.
-impl<'e, X, P, E: Copy, S, O, Attention> Module<&X, (&'e P, E), S> for PositionedCross<Attention>
+impl<'e, X, P, E, S, O, Attention> Module<(&X, (&'e P, E), S)> for PositionedCross<Attention>
 where
-    Attention: for<'x, 'q> Module<&'q (&'x X, &'e P), E, S, Output = O>,
+    Attention: for<'x, 'q> Module<(&'q (&'x X, &'e P), E, S), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (positions, env): (&'e P, E), state: S, input: &X) -> O {
-        self.0.forward(device, env, state, &(input, positions))
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, env), state): (&X, (&'e P, E), S),
+    ) -> O {
+        self.0.forward(device, (&(input, positions), env, state))
     }
 }
 
@@ -89,28 +73,28 @@ where
 pub type Cross<Q, K, W, R, A, P> = Attention<Q, Stored<K, W, R>, A, P>;
 
 /// A source attention reads the source rows and what its attend reads beside them from the env.
-impl<'x, 'e, X, E, C: Copy, S, Qkv, Projection, Attend, Project, Out> Module<&'x X, (&'e E, C), S>
+impl<'x, 'e, X, E, C, S, Qkv, Projection, Attend, Project, Out> Module<(&'x X, (&'e E, C), S)>
     for Attention<Qkv, Source<Projection>, Attend, Project>
 where
-    Self: Module<((&'x X, (&'e E, C)), ()), (&'e E, C), S, Output = Out>,
+    Self: Module<(((&'x X, (&'e E, C)), ()), S), Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: (&'e E, C), state: S, input: &'x X) -> Out {
-        self.forward(device, env, state, ((input, env), ()))
+    fn forward(&self, device: &mut Device, (input, env, state): (&'x X, (&'e E, C), S)) -> Out {
+        self.forward(device, (((input, env), ()), state))
     }
 }
 
 /// A stored attention reads this call's access of its layer's memory from the env: a write of the
 /// source rows or a read, beside what its attend reads, or a borrowed reader its parent reads.
-impl<'x, X, E: Copy, S, Qkv, Projection, Write, Read, Attend, Project, Out> Module<&'x X, E, S>
+impl<'x, X, E, S, Qkv, Projection, Write, Read, Attend, Project, Out> Module<(&'x X, E, S)>
     for Attention<Qkv, Stored<Projection, Write, Read>, Attend, Project>
 where
-    Self: Module<((&'x X, E), ()), E, S, Output = Out>,
+    Self: Module<(((&'x X, E), ()), S), Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: E, state: S, input: &'x X) -> Out {
-        self.forward(device, env, state, ((input, env), ()))
+    fn forward(&self, device: &mut Device, (input, env, state): (&'x X, E, S)) -> Out {
+        self.forward(device, (((input, env), ()), state))
     }
 }

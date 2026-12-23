@@ -9,13 +9,13 @@
 use furiosa_opt_std::prelude::*;
 
 use crate::Begin;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::vector::Silu as _;
 use crate::tensor::form::Projections;
 use crate::tensor::live::Live;
-use crate::{Module, Op};
 use core::marker::PhantomData;
 
 mod rows;
@@ -195,74 +195,60 @@ where
 axes![Term = 2];
 
 /// Rows in HBM: the gate/up projection, its SwiGLU and the down projection, each over rows.
-impl<'x, H: AxisName, I: AxisName, R: AxisName, X: M, F, D, Y, Z, O, Env: Copy>
-    Module<&'x HbmTensor<bf16, X, m![R, H]>, Env, &mut ()> for Mlp<H, I, F, D>
+impl<'x, H: AxisName, I: AxisName, R: AxisName, X: M, F, D, Y, Z, O>
+    Module<&'x HbmTensor<bf16, X, m![R, H]>> for Mlp<H, I, F, D>
 where
     Down<I>: AxisName,
-    F: for<'s> Module<&'x HbmTensor<bf16, X, m![R, H]>, Env, &'s mut (), Output = Y>,
-    SwiGlu: for<'a, 's> Module<&'a Y, Env, &'s mut (), Output = Z>,
-    D: for<'a, 's> Module<&'a Z, Env, &'s mut (), Output = O>,
+    F: Module<&'x HbmTensor<bf16, X, m![R, H]>, Output = Y>,
+    SwiGlu: for<'a> Module<&'a Y, Output = Z>,
+    D: for<'a> Module<&'a Z, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: &'x HbmTensor<bf16, X, m![R, H]>,
-    ) -> O {
-        let projected = self.gate_up.forward(&mut *device, env, &mut (), input);
-        let product = Module::forward(&SwiGlu, &mut *device, env, &mut (), &projected);
-        self.down.forward(device, env, &mut (), &product)
+    fn forward(&self, device: &mut Device, input: &'x HbmTensor<bf16, X, m![R, H]>) -> O {
+        let projected = self.gate_up.forward(&mut *device, input);
+        let product = Module::forward(&SwiGlu, &mut *device, &projected);
+        self.down.forward(device, &product)
     }
 }
 
 /// A span's rows on chip: the three stages, one after another.
-impl<'x, H, I, Rows, Capacity, F, D, A, B, G, P, C, Env>
-    Module<&'x Live<Owned<H, Rows>, Capacity>, Env, &mut ()> for Mlp<H, I, F, D>
+impl<'x, H, I, Rows, Capacity, F, D, A, B, G, P, C> Module<&'x Live<Owned<H, Rows>, Capacity>>
+    for Mlp<H, I, F, D>
 where
     H: AxisName,
     I: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
     Down<I>: AxisName,
-    F: for<'s> Module<Begin<()>, (), &'s mut (), Output = A>,
-    F: for<'s> Module<Begin<(A, Live<&'x Owned<H, Rows>, Capacity>)>, (), &'s mut (), Output = B>,
-    F: for<'s> Module<(B, Live<&'x Owned<H, Rows>, Capacity>), (), &'s mut (), Output = G>,
-    SwiGlu: for<'s> Module<Live<G, Capacity>, (), &'s mut (), Output = P>,
-    D: for<'s> Module<Begin<Live<P, Capacity>>, (), &'s mut (), Output = C>,
-    D: for<'s> Module<Live<C, Capacity>, (), &'s mut (), Output = Owned<H, Rows>>,
+    F: Module<Begin<()>, Output = A>,
+    F: Module<Begin<(A, Live<&'x Owned<H, Rows>, Capacity>)>, Output = B>,
+    F: for<'s> Module<((B, Live<&'x Owned<H, Rows>, Capacity>), &'s mut ()), Output = G>,
+    SwiGlu: Module<Live<G, Capacity>, Output = P>,
+    D: Module<Begin<Live<P, Capacity>>, Output = C>,
+    D: for<'s> Module<(Live<C, Capacity>, &'s mut ()), Output = Owned<H, Rows>>,
 {
     type Output = Live<Owned<H, Rows>, Capacity>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        _: &mut (),
         normalized: &'x Live<Owned<H, Rows>, Capacity>,
     ) -> Self::Output {
         let (tile, rows) = (normalized.with(()), normalized.with(normalized.value()));
-        let weights = self.gate_up.forward(&mut *device, (), &mut (), Begin(()));
-        let begun = self
-            .gate_up
-            .forward(&mut *device, (), &mut (), Begin((weights, rows)));
-        let projected = self
-            .gate_up
-            .forward(&mut *device, (), &mut (), (begun, rows));
-        let product = Module::forward(&SwiGlu, &mut *device, (), &mut (), tile.with(projected));
-        let staged = self
-            .down
-            .forward(&mut *device, (), &mut (), Begin(tile.with(product)));
-        tile.with(self.down.forward(device, (), &mut (), tile.with(staged)))
+        let weights = self.gate_up.forward(&mut *device, Begin(()));
+        let begun = self.gate_up.forward(&mut *device, Begin((weights, rows)));
+        let projected = self.gate_up.forward(&mut *device, ((begun, rows), &mut ()));
+        let product = Module::forward(&SwiGlu, &mut *device, tile.with(projected));
+        let staged = self.down.forward(&mut *device, Begin(tile.with(product)));
+        tile.with(self.down.forward(device, (tile.with(staged), &mut ())))
     }
 }
 
 /// Rows in HBM, a tile of rows at a time; as for rows on chip, the SiLU of the gate rounds to
 /// BF16 before it multiplies the up half.
 impl<'x, I: AxisName, R: AxisName, Chips: M>
-    Op<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
+    Module<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
 {
     type Output = HbmTensor<bf16, Chips, m![R, I]>;
 
@@ -272,7 +258,7 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chips, m![R, I]> {
         let mut output = HbmTensor::new();
-        Op::forward(&SwiGlu, device, (input, &mut output));
+        Module::forward(&SwiGlu, device, (input, &mut output));
         output
     }
 }
@@ -520,7 +506,7 @@ mod tests {
         device: &mut Device,
         input: &HbmTensor<bf16, Chip, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chip, m![R, I]> {
-        Op::forward(&SwiGlu, device, input)
+        Module::forward(&SwiGlu, device, input)
     }
     #[device(chip = 1)]
     fn mlp_rows<H: AxisName, I: AxisName, R: AxisName>(
@@ -531,7 +517,7 @@ mod tests {
     where
         Down<I>: AxisName,
     {
-        mlp.forward(device, (), &mut (), input)
+        mlp.forward(device, input)
     }
     /// Rows in HBM take `bf16(bf16(silu(gate)) * up)` of their two halves, the SiLU rounded first.
     #[tokio::test(flavor = "current_thread")]

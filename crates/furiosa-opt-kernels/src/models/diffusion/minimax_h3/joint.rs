@@ -8,6 +8,7 @@ use super::embeddings::Chips;
 use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix, Transfers};
 use super::transformer::{Heads, SCALE};
+use crate::Module;
 use crate::load::Named;
 use crate::modules::attention::Full;
 use crate::modules::parallel::Exchanged;
@@ -21,7 +22,6 @@ use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::parallel::{Parallel, Part};
 use crate::tensor::scalar::F32;
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
 
@@ -29,12 +29,12 @@ use exchange::ExchangedPrefix;
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, QkvState, Storage>
-    Module<
+impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, Storage>
+    Module<(
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        &'s mut (QkvState, ()),
-    >
+        &'s mut (),
+    )>
     for Full<
         Qkv,
         Attention<
@@ -56,8 +56,6 @@ where
     Storage: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
     Qkv: for<'x, 'v> Module<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
-            (),
-            &'s mut QkvState,
             Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,
         >,
 {
@@ -66,9 +64,11 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (prefix, context): (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        (qkv_state, output_state): &'s mut (QkvState, ()),
-        input: &'i Live<Local<R, W>, R>,
+        (input, (prefix, context), _): (
+            &'i Live<Local<R, W>, R>,
+            (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
+            &'s mut (),
+        ),
     ) -> Self::Output {
         const {
             // Packed projection initializes only joined work. Both following tiled consumers
@@ -86,26 +86,20 @@ where
                 crate::ops::attention::full::heads::tiles::Strip::<Part<A, PARTS>, flash::Head>::SIZE
             ));
         }
-        let projected = self
-            .qkv
-            .forward(device, (), qkv_state, &prefix.with(input.value()));
+        let projected = self.qkv.forward(device, &prefix.with(input.value()));
         let rows = projected.with(());
         let (query, key, value) = projected.into_value();
-        let rotated = Op::forward(
-            &Rotary::<flash::Head, flash::Head, bf16, Chips>::new(),
-            device,
-            (rows.with((&query, &key)), context.rotation),
-        );
+        let rotated = Rotary::<flash::Head, flash::Head, bf16, Chips>::new()
+            .forward(device, (rows.with((&query, &key)), context.rotation));
         let (query, key) = rotated.into_value();
         let pack = PackKeys::<K>::default();
-        let keys = Op::forward(&pack, device, (rows.with(&key), context.call.keys()));
-        let values = Op::forward(&pack, device, (rows.with(&value), context.call.keys()));
+        let keys = pack.forward(device, (rows.with(&key), context.call.keys()));
+        let values = pack.forward(device, (rows.with(&value), context.call.keys()));
         // SAFETY: the contiguous local attended width is pairs of consecutive 128-wide heads.
         // Splitting only that axis preserves the compact row order and allocation capacity.
         let query: flash::Queries<Joined<R>, flash::HeadPairs<Part<A, PARTS>>, Chips> =
             unsafe { query.reshape() };
-        let attended = Op::forward(
-            &self.attend,
+        let attended = self.attend.forward(
             device,
             (
                 rows.with(&query),
@@ -117,12 +111,7 @@ where
         // SAFETY: inverse of the query view above; every row's head pairs remain consecutive.
         let attended: Split<R, A> = unsafe { attended.into_value().reshape() };
         let input = context.call.prefix_plan().with(&attended);
-        ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output.0).forward(
-            device,
-            (),
-            output_state,
-            &input,
-        )
+        ExchangedPrefix::<_, Transfers, PARTS>::new(&self.output.0).forward(device, &input)
     }
 }
 

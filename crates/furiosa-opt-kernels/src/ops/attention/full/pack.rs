@@ -5,7 +5,7 @@
 //! reused for K and V.
 
 use super::{Copy as CopyRows, KeyRows, flash};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
@@ -388,7 +388,7 @@ impl<S: AxisName> PackKeys<S> {
 }
 
 impl<'a, R: AxisName, W: AxisName, S: AxisName, C: M, const N: usize>
-    Op<(
+    Module<(
         Live<&'a HbmTensor<bf16, C, m![R, W]>, R>,
         &PackPlan<R, S, N>,
     )> for PackKeys<S>

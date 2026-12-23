@@ -79,23 +79,16 @@ pub struct ScaledEmbedding<Table, Scale> {
     pub scale: Scale,
 }
 
-impl<'s, I, Embedded, O, TableState, ScaleState, Table, Scale, Env: Copy>
-    Module<I, Env, &'s mut (TableState, ScaleState)> for ScaledEmbedding<Table, Scale>
+impl<Args, Embedded, O, Table, Scale> Module<Args> for ScaledEmbedding<Table, Scale>
 where
-    Table: Module<I, Env, &'s mut TableState, Output = Embedded>,
-    Scale: for<'e> Module<&'e Embedded, Env, &'s mut ScaleState, Output = O>,
+    Table: Module<Args, Output = Embedded>,
+    Scale: for<'e> Module<&'e Embedded, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (table, scale): &'s mut (TableState, ScaleState),
-        input: I,
-    ) -> O {
-        let embedded = self.table.forward(&mut *device, env, table, input);
-        self.scale.forward(device, env, scale, &embedded)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let embedded = self.table.forward(&mut *device, args);
+        self.scale.forward(device, &embedded)
     }
 }
 
@@ -149,48 +142,20 @@ pub struct SoftcappedHead<Projection, Scale> {
     pub cap: Scale,
 }
 
-impl<
-    's,
-    I,
-    Logits,
-    Scaled,
-    Capped,
-    O,
-    ProjectionState,
-    ReciprocalState,
-    TanhState,
-    CapState,
-    Projection,
-    Scale,
-    Env: Copy,
-> Module<I, Env, &'s mut (((ProjectionState, ReciprocalState), TanhState), CapState)>
+impl<Args, Logits, Scaled, Capped, O, Projection, Scale> Module<Args>
     for SoftcappedHead<Projection, Scale>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = Logits>,
-    Scale: for<'l> Module<&'l Logits, Env, &'s mut ReciprocalState, Output = Scaled>
-        + for<'c> Module<&'c Capped, Env, &'s mut CapState, Output = O>,
-    Tanh: for<'x> Module<&'x Scaled, Env, &'s mut TanhState, Output = Capped>,
+    Projection: Module<Args, Output = Logits>,
+    Scale: for<'l> Module<&'l Logits, Output = Scaled> + for<'c> Module<&'c Capped, Output = O>,
+    Tanh: for<'x> Module<&'x Scaled, Output = Capped>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (((projection, reciprocal), tanh), cap): &'s mut (
-            ((ProjectionState, ReciprocalState), TanhState),
-            CapState,
-        ),
-        input: I,
-    ) -> O {
-        let logits = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        let scaled = self
-            .reciprocal
-            .forward(&mut *device, env, reciprocal, &logits);
-        let capped = Tanh.forward(&mut *device, env, tanh, &scaled);
-        self.cap.forward(device, env, cap, &capped)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let logits = self.projection.forward(&mut *device, args);
+        let scaled = self.reciprocal.forward(&mut *device, &logits);
+        let capped = Tanh.forward(&mut *device, &scaled);
+        self.cap.forward(device, &capped)
     }
 }
 
@@ -550,23 +515,16 @@ pub struct PositionedPatch<Patch, Position> {
     pub position: Position,
 }
 
-impl<'s, I, Patched, O, PatchState, PositionState, Patch, Position, Env: Copy>
-    Module<I, Env, &'s mut (PatchState, PositionState)> for PositionedPatch<Patch, Position>
+impl<Args, Patched, O, Patch, Position> Module<Args> for PositionedPatch<Patch, Position>
 where
-    Patch: Module<I, Env, &'s mut PatchState, Output = Patched>,
-    Position: for<'p> Module<&'p Patched, Env, &'s mut PositionState, Output = O>,
+    Patch: Module<Args, Output = Patched>,
+    Position: for<'p> Module<&'p Patched, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (patch, position): &'s mut (PatchState, PositionState),
-        input: I,
-    ) -> O {
-        let patched = self.patch.forward(&mut *device, env, patch, input);
-        self.position.forward(device, env, position, &patched)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let patched = self.patch.forward(&mut *device, args);
+        self.position.forward(device, &patched)
     }
 }
 
@@ -584,65 +542,23 @@ pub struct VisionQkv<Qkv, QueryNorm, KeyNorm, ValueNorm, Position> {
     pub position: Position,
 }
 
-impl<
-    's,
-    I,
-    Q,
-    K,
-    V,
-    Nq,
-    Nk,
-    Nv,
-    O,
-    QkvState,
-    QueryNormState,
-    KeyNormState,
-    ValueNormState,
-    PositionState,
-    Qkv,
-    QueryNorm,
-    KeyNorm,
-    ValueNorm,
-    Position,
-    Env: Copy,
->
-    Module<
-        I,
-        Env,
-        &'s mut (
-            (QkvState, (QueryNormState, KeyNormState, ValueNormState)),
-            PositionState,
-        ),
-    > for VisionQkv<Qkv, QueryNorm, KeyNorm, ValueNorm, Position>
+impl<I, Q, K, V, Nq, Nk, Nv, O, Qkv, QueryNorm, KeyNorm, ValueNorm, Position> Module<I>
+    for VisionQkv<Qkv, QueryNorm, KeyNorm, ValueNorm, Position>
 where
-    Qkv: Module<I, Env, &'s mut QkvState, Output = (Q, K, V)>,
-    QueryNorm: Module<Q, Env, &'s mut QueryNormState, Output = Nq>,
-    KeyNorm: Module<K, Env, &'s mut KeyNormState, Output = Nk>,
-    ValueNorm: Module<V, Env, &'s mut ValueNormState, Output = Nv>,
-    Position: for<'p> Module<&'p (Nq, Nk, Nv), Env, &'s mut PositionState, Output = O>,
+    Qkv: Module<I, Output = (Q, K, V)>,
+    QueryNorm: Module<Q, Output = Nq>,
+    KeyNorm: Module<K, Output = Nk>,
+    ValueNorm: Module<V, Output = Nv>,
+    Position: for<'p> Module<&'p (Nq, Nk, Nv), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((qkv, (query_norm, key_norm, value_norm)), position): &'s mut (
-            (QkvState, (QueryNormState, KeyNormState, ValueNormState)),
-            PositionState,
-        ),
-        input: I,
-    ) -> O {
-        let (query, key, value) = self.qkv.forward(&mut *device, env, qkv, input);
-        let query = self
-            .query_norm
-            .forward(&mut *device, env, query_norm, query);
-        let key = self.key_norm.forward(&mut *device, env, key_norm, key);
-        let value = self
-            .value_norm
-            .forward(&mut *device, env, value_norm, value);
-        self.position
-            .forward(device, env, position, &(query, key, value))
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let (query, key, value) = self.qkv.forward(&mut *device, input);
+        let query = self.query_norm.forward(&mut *device, query);
+        let key = self.key_norm.forward(&mut *device, key);
+        let value = self.value_norm.forward(&mut *device, value);
+        self.position.forward(device, &(query, key, value))
     }
 }
 
@@ -656,39 +572,19 @@ pub struct VisionHead<Pool, Select, Standardize> {
     pub standardize: Standardize,
 }
 
-impl<
-    's,
-    I,
-    Pooled,
-    Selected,
-    O,
-    PoolState,
-    SelectState,
-    StandardizeState,
-    Pool,
-    Select,
-    Standardize,
-    Env: Copy,
-> Module<I, Env, &'s mut (PoolState, (SelectState, StandardizeState))>
+impl<Args, Pooled, Selected, O, Pool, Select, Standardize> Module<Args>
     for VisionHead<Pool, Select, Standardize>
 where
-    Pool: Module<I, Env, &'s mut PoolState, Output = Pooled>,
-    Select: for<'p> Module<&'p Pooled, Env, &'s mut SelectState, Output = Selected>,
-    Standardize: for<'x> Module<&'x Selected, Env, &'s mut StandardizeState, Output = O>,
+    Pool: Module<Args, Output = Pooled>,
+    Select: for<'p> Module<&'p Pooled, Output = Selected>,
+    Standardize: for<'x> Module<&'x Selected, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (pool, (select, standardize)): &'s mut (PoolState, (SelectState, StandardizeState)),
-        input: I,
-    ) -> O {
-        let pooled = self.pool.forward(&mut *device, env, pool, input);
-        let selected = self.select.forward(&mut *device, env, select, &pooled);
-        self.standardize
-            .forward(device, env, standardize, &selected)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let pooled = self.pool.forward(&mut *device, args);
+        let selected = self.select.forward(&mut *device, &pooled);
+        self.standardize.forward(device, &selected)
     }
 }
 
@@ -700,23 +596,16 @@ pub struct ScaledLayer<Layer, Scale> {
     pub scale: Scale,
 }
 
-impl<'s, I, Hidden, O, LayerState, ScaleState, Layer, Scale, Env: Copy>
-    Module<I, Env, &'s mut (LayerState, ScaleState)> for ScaledLayer<Layer, Scale>
+impl<Args, Hidden, O, Layer, Scale> Module<Args> for ScaledLayer<Layer, Scale>
 where
-    Layer: Module<I, Env, &'s mut LayerState, Output = Hidden>,
-    Scale: for<'h> Module<&'h Hidden, Env, &'s mut ScaleState, Output = O>,
+    Layer: Module<Args, Output = Hidden>,
+    Scale: for<'h> Module<&'h Hidden, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (layer, scale): &'s mut (LayerState, ScaleState),
-        input: I,
-    ) -> O {
-        let hidden = self.layer.forward(&mut *device, env, layer, input);
-        self.scale.forward(device, env, scale, &hidden)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let hidden = self.layer.forward(&mut *device, args);
+        self.scale.forward(device, &hidden)
     }
 }
 

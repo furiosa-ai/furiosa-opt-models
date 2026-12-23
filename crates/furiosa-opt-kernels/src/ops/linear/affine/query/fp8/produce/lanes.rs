@@ -1,6 +1,5 @@
 use super::*;
 use crate::Begin;
-use crate::Op;
 
 /// The launch's rows spread over the slices, before their quantization for the pairs: `rows`
 /// live rows from tile `base`.
@@ -37,7 +36,8 @@ pub struct InDm<Hidden: AxisName> {
 
 /// The launch's rows spread over the slices, for the pairs of `rows` live rows from tile `base`.
 impl<'a, Hidden: AxisName, KvHeads: AxisName, All: AxisName>
-    Op<(&'a Normalized<Hidden, All>, Begin<(usize, usize)>)> for Quantized<Hidden, KvHeads, All>
+    Module<(&'a Normalized<Hidden, All>, Begin<(usize, usize)>)>
+    for Quantized<Hidden, KvHeads, All>
 {
     type Output = Spread<Hidden, All>;
 
@@ -55,7 +55,7 @@ impl<'a, Hidden: AxisName, KvHeads: AxisName, All: AxisName>
 }
 
 /// The spread rows quantized and staged for the pairs, and the first pair's rows written from them.
-impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Op<Spread<Hidden, All>>
+impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Module<Spread<Hidden, All>>
     for Quantized<Hidden, KvHeads, All>
 {
     type Output = (Lanes<Hidden, All>, Period<Hidden, TilePair, KvHeads>);
@@ -82,8 +82,8 @@ impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Op<Spread<Hidden, All>>
 }
 
 /// Pair `pair` of the launch's rows and its row scales, written from the staged lanes.
-impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Op<(&Lanes<Hidden, All>, (usize, usize))>
-    for Quantized<Hidden, KvHeads, All>
+impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName>
+    Module<(&Lanes<Hidden, All>, (usize, usize))> for Quantized<Hidden, KvHeads, All>
 {
     type Output = Period<Hidden, TilePair, KvHeads>;
 
@@ -102,7 +102,8 @@ impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Op<(&Lanes<Hidden, All>
 
 /// The last single tile's rows written, and the row it starts at.
 impl<'a, Hidden: AxisName, KvHeads: AxisName, All: AxisName>
-    Op<(&'a Normalized<Hidden, All>, Begin<Live<(), All>>)> for Quantized<Hidden, KvHeads, All>
+    Module<(&'a Normalized<Hidden, All>, Begin<Live<(), All>>)>
+    for Quantized<Hidden, KvHeads, All>
 {
     type Output = (InDm<Hidden>, usize);
 
@@ -121,7 +122,7 @@ impl<'a, Hidden: AxisName, KvHeads: AxisName, All: AxisName>
 }
 
 /// The single tile's rows quantized with their row scales.
-impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Op<InDm<Hidden>>
+impl<Hidden: AxisName, KvHeads: AxisName, All: AxisName> Module<InDm<Hidden>>
     for Quantized<Hidden, KvHeads, All>
 {
     type Output = Period<Hidden, Single, KvHeads>;

@@ -1,5 +1,5 @@
 //! Concatenation and selection of contiguous token rows and feature columns.
-use crate::Op;
+use crate::Module;
 use crate::ops::image::Rows;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -15,7 +15,7 @@ impl<A: AxisName, B: AxisName> AxisName for Sum<A, B> {
 #[derive(DeviceSend)]
 pub struct Concat;
 
-impl<W: AxisName, A: AxisName, B: AxisName> Op<(&Rows<W, A>, &Rows<W, B>)> for Concat {
+impl<W: AxisName, A: AxisName, B: AxisName> Module<(&Rows<W, A>, &Rows<W, B>)> for Concat {
     type Output = Rows<W, Sum<A, B>>;
 
     fn forward(&self, _: &mut Device, _: (&Rows<W, A>, &Rows<W, B>)) -> Self::Output {
@@ -32,7 +32,7 @@ impl<A, B> Default for Split<A, B> {
     }
 }
 
-impl<W: AxisName, A: AxisName, B: AxisName> Op<&Rows<W, Sum<A, B>>> for Split<A, B> {
+impl<W: AxisName, A: AxisName, B: AxisName> Module<&Rows<W, Sum<A, B>>> for Split<A, B> {
     type Output = (Rows<W, A>, Rows<W, B>);
 
     fn forward(&self, _: &mut Device, _: &Rows<W, Sum<A, B>>) -> Self::Output {
@@ -49,7 +49,7 @@ impl<A, B> Default for Suffix<A, B> {
     }
 }
 
-impl<W: AxisName, A: AxisName, B: AxisName> Op<(&Rows<W, Sum<A, B>>, ())> for Suffix<A, B> {
+impl<W: AxisName, A: AxisName, B: AxisName> Module<(&Rows<W, Sum<A, B>>, ())> for Suffix<A, B> {
     type Output = Rows<W, B>;
 
     fn forward(&self, _: &mut Device, _: (&Rows<W, Sum<A, B>>, ())) -> Self::Output {
@@ -66,7 +66,7 @@ impl<Output> Default for Columns<Output> {
     }
 }
 
-impl<A: AxisName, B: AxisName, R: AxisName, Output: AxisName> Op<(&Rows<A, R>, &Rows<B, R>)>
+impl<A: AxisName, B: AxisName, R: AxisName, Output: AxisName> Module<(&Rows<A, R>, &Rows<B, R>)>
     for Columns<Output>
 {
     type Output = Rows<Output, R>;

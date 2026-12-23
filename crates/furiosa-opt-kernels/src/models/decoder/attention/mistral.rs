@@ -121,10 +121,8 @@ pub type Context<'a, D = bf16, const N: usize = LAYERS, P = Parallel<1>> = (
 // --8<-- [start:entry]
 /// Device-call bound for a decoder producing one BF16 row on the selected placement.
 pub trait Decoder<D, P: Placement = Parallel<1>, const N: usize = LAYERS, V: AxisName = Vocabulary> =
-    for<'a, 'b, 's> crate::Module<
+    for<'a, 'b> crate::Module<
             &'a mut Context<'b, D, N, P>,
-            (),
-            &'s mut (),
             Output = HbmTensor<bf16, P::Chip, m![V]>,
         >;
 

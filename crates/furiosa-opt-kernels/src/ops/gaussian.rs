@@ -1,7 +1,7 @@
 //! The mode of a diagonal Gaussian over moments of channels [mean, log-variance], and the moment
 //! and latent images its relation reads.
 
-use crate::Op;
+use crate::Module;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -26,7 +26,7 @@ type Mean<C> = Padding<m![{ Symbol<Moments<C>> } % C], m![{ Symbol<Moments<C>> }
 #[derive(DeviceSend)]
 pub struct Mode;
 
-impl<C: AxisName, H: AxisName, W: AxisName> Op<&Input<C, H, W>> for Mode {
+impl<C: AxisName, H: AxisName, W: AxisName> Module<&Input<C, H, W>> for Mode {
     type Output = Latent<C, H, W>;
 
     fn forward(&self, device: &mut Device, parameters: &Input<C, H, W>) -> Self::Output {
@@ -67,7 +67,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let parameters: Input<C, H, W> = parameters.to_hbm(&mut device.pdma).await.unwrap();
-        let result = launch(forward, (&mut device, &Mode, (), &mut (), &parameters))
+        let result = launch(forward, (&mut device, &Mode, &parameters))
             .await
             .unwrap();
         let result: HostTensor<f32, m![C, H, W]> = result.to_host(&mut device.pdma).await.unwrap();

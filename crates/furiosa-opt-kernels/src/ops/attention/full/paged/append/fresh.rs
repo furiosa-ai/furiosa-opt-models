@@ -1,5 +1,5 @@
 use super::*;
-use crate::Op;
+use crate::Module;
 
 pub(crate) type ValueSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, Cache / 16];
 /// One panel's values staged one 16 × 16 tile per slice.
@@ -34,8 +34,8 @@ pub(crate) type Values<KvHeads, Groups, Head> = TrfTensor<
 /// Fills the register file with one panel's keys from HBM.
 pub(crate) struct LoadKeys<KvHeads, Groups, Head>(pub(crate) PhantomData<(KvHeads, Groups, Head)>);
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, K: M> Op<HbmTensorView<'_, bf16, Chip, K>>
-    for LoadKeys<KvHeads, Groups, Head>
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, K: M>
+    Module<HbmTensorView<'_, bf16, Chip, K>> for LoadKeys<KvHeads, Groups, Head>
 {
     type Output = Keys<KvHeads, Groups, Head>;
 
@@ -46,7 +46,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, K: M> Op<HbmTensorView
     ) -> Self::Output {
         let keys: DmTensor<bf16, Chip, Cluster<KvHeads>, KeyStage<KvHeads>, m![Cache % 2, Head]> =
             keys.to_dm(&mut context.tdma);
-        Op::forward(&FillKeys::<Groups, Head>(PhantomData), context, keys.view())
+        Module::forward(&FillKeys::<Groups, Head>(PhantomData), context, keys.view())
     }
 }
 
@@ -54,7 +54,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, K: M> Op<HbmTensorView
 pub(crate) struct FillKeys<Groups, Head>(pub(crate) PhantomData<(Groups, Head)>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
-    Op<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, KeyStage<KvHeads>, E>>
+    Module<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, KeyStage<KvHeads>, E>>
     for FillKeys<Groups, Head>
 {
     type Output = Keys<KvHeads, Groups, Head>;
@@ -71,7 +71,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
             Switched<KvHeads, Head>,
             m![Cache % 8, Head % 32],
         > = SwitchKeys::switched(&mut context.main, keys).commit();
-        Op::forward(&RegisterKeys::<Groups>(PhantomData), context, keys.view())
+        Module::forward(&RegisterKeys::<Groups>(PhantomData), context, keys.view())
     }
 }
 
@@ -82,7 +82,7 @@ pub(crate) type Switched<KvHeads, Head> = m![KvHeads % 4, Cache / 8 % 8, Cache /
 pub(crate) struct SwitchKeys;
 
 impl<KvHeads: AxisName, Head: AxisName, E: M, O: M>
-    Op<(
+    Module<(
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, KeyStage<KvHeads>, E>,
         DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, Switched<KvHeads, Head>, O>,
     )> for SwitchKeys
@@ -134,7 +134,7 @@ impl SwitchKeys {
 pub(crate) struct RegisterKeys<Groups>(pub(crate) PhantomData<Groups>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
-    Op<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Switched<KvHeads, Head>, E>>
+    Module<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Switched<KvHeads, Head>, E>>
     for RegisterKeys<Groups>
 {
     type Output = Keys<KvHeads, Groups, Head>;
@@ -175,7 +175,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
 pub(crate) struct FreshScores;
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Q: M, E: M>
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
         &Keys<KvHeads, Groups, Head>,
@@ -232,8 +232,8 @@ pub(crate) struct LoadValues<KvHeads, Groups, Head>(
     pub(crate) PhantomData<(KvHeads, Groups, Head)>,
 );
 
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, V: M> Op<HbmTensorView<'_, bf16, Chip, V>>
-    for LoadValues<KvHeads, Groups, Head>
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, V: M>
+    Module<HbmTensorView<'_, bf16, Chip, V>> for LoadValues<KvHeads, Groups, Head>
 {
     type Output = Values<KvHeads, Groups, Head>;
 
@@ -243,8 +243,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, V: M> Op<HbmTensorView
         values: HbmTensorView<'_, bf16, Chip, V>,
     ) -> Self::Output {
         let mut staged = Staged::<KvHeads, Head>::new();
-        Op::forward(&StageValues, &mut *context, (values, staged.view_mut()));
-        Op::forward(&FillValues::<Groups>(PhantomData), context, staged.view())
+        Module::forward(&StageValues, &mut *context, (values, staged.view_mut()));
+        Module::forward(&FillValues::<Groups>(PhantomData), context, staged.view())
     }
 }
 
@@ -252,7 +252,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, V: M> Op<HbmTensorView
 pub(crate) struct StageValues;
 
 impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
-    Op<(
+    Module<(
         HbmTensorView<'_, bf16, Chip, V>,
         DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, O>,
     )> for StageValues
@@ -296,7 +296,7 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
 pub(crate) struct Cut;
 
 impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
-    Op<(
+    Module<(
         (HbmTensorView<'_, bf16, Chip, V>, (&Causal, usize)),
         DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, O>,
     )> for Cut
@@ -334,9 +334,9 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
             .vector_final()
             .commit_trim::<m![Cache % 8]>()
             .commit();
-        let ended = Op::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
-        let zeroed = Op::forward(&history::Zero, &mut *context, (&tokens, &ended));
-        Op::forward(&StageValues, context, (zeroed.view(), output));
+        let ended = Module::forward(&history::End::<Head>(PhantomData), &mut *context, &distance);
+        let zeroed = Module::forward(&history::Zero, &mut *context, (&tokens, &ended));
+        Module::forward(&StageValues, context, (zeroed.view(), output));
     }
 }
 
@@ -344,7 +344,7 @@ impl<KvHeads: AxisName, Head: AxisName, V: M, O: M>
 pub(crate) struct TransposeValues;
 
 impl<KvHeads: AxisName, Head: AxisName, E: M, O: M>
-    Op<(
+    Module<(
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>,
         DmTensorViewMut<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, O>,
     )> for TransposeValues
@@ -390,7 +390,7 @@ impl TransposeValues {
 pub(crate) struct RegisterValues<Groups>(pub(crate) PhantomData<Groups>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
-    Op<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>>
+    Module<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>>
     for RegisterValues<Groups>
 {
     type Output = Values<KvHeads, Groups, Head>;
@@ -420,7 +420,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
 pub(crate) struct FillValues<Groups>(pub(crate) PhantomData<Groups>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
-    Op<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>>
+    Module<DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, ValueSlice<KvHeads, Head>, E>>
     for FillValues<Groups>
 {
     type Output = Values<KvHeads, Groups, Head>;
@@ -437,7 +437,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
             ValueSlice<KvHeads, Head>,
             m![Head % 16, Cache % 16],
         > = TransposeValues::transposed(&mut context.main, values).commit();
-        Op::forward(
+        Module::forward(
             &RegisterValues::<Groups>(PhantomData),
             context,
             values.view(),

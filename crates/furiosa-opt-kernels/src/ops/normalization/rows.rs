@@ -16,40 +16,23 @@ use furiosa_opt_std::prelude::*;
 #[residency(children(Norm))]
 pub struct PerRow<Norm>(#[load(rename = "")] pub Norm);
 
-impl<I, Norm> !crate::Op<I> for PerRow<Norm> {}
-
-impl<R: AxisName, W: AxisName, C: M, Norm, E: Copy>
-    Module<&HbmTensor<bf16, C, m![R, W]>, E, &mut ()> for PerRow<Norm>
+impl<R: AxisName, W: AxisName, C: M, Norm> Module<&HbmTensor<bf16, C, m![R, W]>> for PerRow<Norm>
 where
-    Norm: for<'x, 's> Module<&'x Spread<W, R, C>, E, &'s mut (), Output = Spread<W, R, C>>,
+    Norm: for<'x> Module<&'x Spread<W, R, C>, Output = Spread<W, R, C>>,
 {
     type Output = HbmTensor<bf16, C, m![R, W]>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: E,
-        _: &mut (),
-        input: &HbmTensor<bf16, C, m![R, W]>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<bf16, C, m![R, W]>) -> Self::Output {
         let input: Spread<W, R, C> = input.to_dm(&mut device.tdma);
-        let output = self.0.forward(&mut *device, env, &mut (), &input);
+        let output = self.0.forward(&mut *device, &input);
         output.to_hbm(&mut device.tdma)
     }
 }
 
-impl<X, R: AxisName, T: AxisName, Norm: Clone, E> Module<BlockPrefix<X, R, T>, E, &mut ()>
-    for PerRow<Norm>
-{
+impl<X, R: AxisName, T: AxisName, Norm: Clone> Module<BlockPrefix<X, R, T>> for PerRow<Norm> {
     type Output = DeferredHeadNorm<X, R, T, Norm>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: E,
-        _: &mut (),
-        input: BlockPrefix<X, R, T>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: BlockPrefix<X, R, T>) -> Self::Output {
         DeferredHeadNorm::new(input, self.0.clone())
     }
 }

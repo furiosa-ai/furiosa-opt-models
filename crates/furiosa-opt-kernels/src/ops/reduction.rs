@@ -1,6 +1,6 @@
 //! Indexed reductions over explicitly supplied device operands.
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::Groups;
 use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows, ToDm};
@@ -18,7 +18,7 @@ use furiosa_opt_std::runtime::HostBuffer;
 pub struct ScatterMax<Bins>(pub PhantomData<Bins>);
 
 impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &HbmTensor<f32, Chips, m![Rows, Single]>,
         &HbmTensor<i32, Chips, m![Rows]>,
     )> for ScatterMax<Bins>
@@ -38,7 +38,7 @@ impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
 }
 
 impl<Bins: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<&(
+    Module<&(
         HbmTensor<f32, Chips, m![Rows, Single]>,
         HbmTensor<i32, Chips, m![Rows]>,
     )> for ScatterMax<Bins>
@@ -137,7 +137,7 @@ impl<'a, 's, V: AxisName, Chips: M, Indices: Load<&'a Indices>>
     }
 }
 
-impl<V: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip> {
+impl<V: AxisName, Chip: M> Module<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip> {
     type Output = HbmTensor<i32, Chip, m![1 # 4]>;
 
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
@@ -393,7 +393,7 @@ impl<V: AxisName, Hidden: AxisName, Chips: M + 'static>
 
 /// Each row's first maximum over every pass's candidates.
 impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<Candidates<'_, Hidden, V, Rows, Chips>>
+    Module<Candidates<'_, Hidden, V, Rows, Chips>>
     for Argmax<V, Chips, Columns<Hidden, V, i32, Chips>>
 {
     type Output = Selected<Rows, Chips>;
@@ -497,7 +497,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
 /// sit in the cells the head returns.
 struct Chosen<V, Rows>(PhantomData<(V, Rows)>);
 
-impl<V: AxisName, Rows: AxisName, Chips: M + 'static> Op<Global<Chips, i32, V, Rows>>
+impl<V: AxisName, Rows: AxisName, Chips: M + 'static> Module<Global<Chips, i32, V, Rows>>
     for Chosen<V, Rows>
 {
     type Output = Selected<Rows, Chips>;
@@ -569,7 +569,7 @@ type Tied<'a, Chips, V, Count, Slices, Rows> = (
 );
 
 impl<'a, V: AxisName, Count: M, Slices: M, Rows: AxisName, Chips: M + 'static>
-    Op<Tied<'a, Chips, V, Count, Slices, Rows>> for Ranks<V, Count, Slices, Rows>
+    Module<Tied<'a, Chips, V, Count, Slices, Rows>> for Ranks<V, Count, Slices, Rows>
 {
     type Output = Summary<Chips, i32, V, Slices, Rows>;
 

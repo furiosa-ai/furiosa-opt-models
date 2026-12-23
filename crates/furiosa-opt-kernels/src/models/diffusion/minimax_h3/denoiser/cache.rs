@@ -34,31 +34,25 @@ type BranchTables = (NormTables, Table<Width, Chips>);
 /// Attention then feed-forward tables, matching the modulation projection's output order.
 pub type Modulations = (BranchTables, BranchTables);
 
-impl<'i, M> Module<&'i EmbeddedTime, (), &mut Modulations> for LocalTables<'_, M>
+impl<'i, M> Module<(&'i EmbeddedTime, &mut Modulations)> for LocalTables<'_, M>
 where
-    M: for<'s> Module<&'i EmbeddedTime, (), &'s mut (), Output = Modulations>,
+    M: Module<&'i EmbeddedTime, Output = Modulations>,
 {
     type Output = ();
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: (),
-        output: &mut Modulations,
-        time: &'i EmbeddedTime,
-    ) {
+    fn forward(&self, device: &mut Device, (time, output): (&'i EmbeddedTime, &mut Modulations)) {
         let (((shift, scale), gate), ((shift_ff, scale_ff), gate_ff)): Modulations =
-            self.model.forward(&mut *device, (), &mut (), time);
+            self.model.forward(&mut *device, time);
         let (((shift_out, scale_out), gate_out), ((shift_ff_out, scale_ff_out), gate_ff_out)) =
             output;
         // The projection assembles broadcast tables using all four chips. Store preserves
         // their BF16 values while copying each chip's complete table into its local destination.
-        crate::Op::forward(&Store, &mut *device, (&shift, shift_out));
-        crate::Op::forward(&Store, &mut *device, (&scale, scale_out));
-        crate::Op::forward(&Store, &mut *device, (&gate, gate_out));
-        crate::Op::forward(&Store, &mut *device, (&shift_ff, shift_ff_out));
-        crate::Op::forward(&Store, &mut *device, (&scale_ff, scale_ff_out));
-        crate::Op::forward(&Store, device, (&gate_ff, gate_ff_out));
+        Store.forward(&mut *device, (&shift, shift_out));
+        Store.forward(&mut *device, (&scale, scale_out));
+        Store.forward(&mut *device, (&gate, gate_out));
+        Store.forward(&mut *device, (&shift_ff, shift_ff_out));
+        Store.forward(&mut *device, (&scale_ff, scale_ff_out));
+        Store.forward(device, (&gate_ff, gate_ff_out));
     }
 }
 
@@ -73,24 +67,26 @@ pub struct Norm<'a, 'w: 'a> {
 pub type NormInput<'a, R> = (&'a Hidden<R>, &'a NormTables);
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<NormInput<'i, R>, &'e request::Inputs<R, K, T, A, V>, &mut Hidden<R>> for Norm<'_, '_>
+    Module<(
+        NormInput<'i, R>,
+        &'e request::Inputs<R, K, T, A, V>,
+        &mut Hidden<R>,
+    )> for Norm<'_, '_>
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        output: &mut Hidden<R>,
-        (hidden, modulation): NormInput<'i, R>,
+        ((hidden, modulation), inputs, output): (
+            NormInput<'i, R>,
+            &'e request::Inputs<R, K, T, A, V>,
+            &mut Hidden<R>,
+        ),
     ) {
         let call = inputs.blocks.read();
-        self.model.forward(
-            device,
-            (),
-            &mut (),
-            (hidden, output, modulation, call.spans()),
-        );
+        self.model
+            .forward(device, (hidden, output, modulation, call.spans()));
     }
 }
 
@@ -102,19 +98,19 @@ pub struct L1;
 #[derive(DeviceSend)]
 struct AbsDiff;
 
-impl<I> crate::Op<I> for AbsDiff
+impl<I> Module<I> for AbsDiff
 where
-    SubtractRows: crate::Op<I>,
-    Abs: for<'y> crate::Op<
-            &'y <SubtractRows as crate::Op<I>>::Output,
-            Output = <SubtractRows as crate::Op<I>>::Output,
+    SubtractRows: Module<I>,
+    Abs: for<'y> Module<
+            &'y <SubtractRows as Module<I>>::Output,
+            Output = <SubtractRows as Module<I>>::Output,
         >,
 {
-    type Output = <SubtractRows as crate::Op<I>>::Output;
+    type Output = <SubtractRows as Module<I>>::Output;
 
     fn forward(&self, device: &mut Device, input: I) -> Self::Output {
-        let difference = crate::Op::forward(&SubtractRows, &mut *device, input);
-        crate::Op::forward(&Abs, device, &difference)
+        let difference = SubtractRows.forward(&mut *device, input);
+        Abs.forward(device, &difference)
     }
 }
 
@@ -127,16 +123,14 @@ type Magnitudes = (Sum<AbsDiff>, Sum<Abs>);
 pub type Operands<'a, R> = (&'a Hidden<R>, &'a Hidden<R>);
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>, &mut ()> for L1
+    Module<(Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>)> for L1
 {
     type Output = Totals;
 
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        _: &mut (),
-        (left, right): Operands<'i, R>,
+        ((left, right), inputs): (Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>),
     ) -> Self::Output {
         let call = inputs.blocks.read();
         // Both sums receive exactly the same checked BlockPrefix. Allocation suffixes are
@@ -144,7 +138,7 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
         let distance = call.prefix().with((left, right));
         let norm_rows = call.prefix().with(right);
         let magnitudes: Magnitudes = (Sum(AbsDiff), Sum(Abs));
-        magnitudes.forward(device, (), &mut ((), ()), (&distance, &norm_rows))
+        magnitudes.forward(device, (&distance, &norm_rows))
     }
 }
 
@@ -153,20 +147,18 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 pub struct Add;
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>, &mut ()> for Add
+    Module<(Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>)> for Add
 {
     type Output = Hidden<R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        _: &mut (),
-        source: Operands<'i, R>,
+        (source, inputs): (Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>),
     ) -> Self::Output {
         let call = inputs.blocks.read();
         let operands = call.prefix().with(source);
-        crate::Op::forward(&AddRows, device, &operands).into_value()
+        AddRows.forward(device, &operands).into_value()
     }
 }
 
@@ -175,20 +167,18 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 pub struct Subtract;
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>, &mut ()> for Subtract
+    Module<(Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>)> for Subtract
 {
     type Output = Hidden<R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        _: &mut (),
-        source: Operands<'i, R>,
+        (source, inputs): (Operands<'i, R>, &'e request::Inputs<R, K, T, A, V>),
     ) -> Self::Output {
         let call = inputs.blocks.read();
         let operands = call.prefix().with(source);
-        crate::Op::forward(&SubtractRows, device, &operands).into_value()
+        SubtractRows.forward(device, &operands).into_value()
     }
 }
 
@@ -197,19 +187,25 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
 pub struct Copy;
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<&'i Hidden<R>, &'e request::Inputs<R, K, T, A, V>, &mut Hidden<R>> for Copy
+    Module<(
+        &'i Hidden<R>,
+        &'e request::Inputs<R, K, T, A, V>,
+        &mut Hidden<R>,
+    )> for Copy
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        output: &mut Hidden<R>,
-        source: &'i Hidden<R>,
+        (source, inputs, output): (
+            &'i Hidden<R>,
+            &'e request::Inputs<R, K, T, A, V>,
+            &mut Hidden<R>,
+        ),
     ) {
         let call = inputs.blocks.read();
         let source = call.prefix().with(source);
-        crate::Op::forward(&Store, device, (&source, output));
+        Store.forward(device, (&source, output));
     }
 }

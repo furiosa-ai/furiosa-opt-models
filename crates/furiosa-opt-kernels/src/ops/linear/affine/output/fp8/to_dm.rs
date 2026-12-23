@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::linear::affine::output;
 use core::marker::PhantomData;
 
@@ -8,7 +7,7 @@ use core::marker::PhantomData;
 pub(crate) struct ToDm<Hidden>(pub(crate) PhantomData<Hidden>);
 
 impl<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName, Reach: AxisName>
-    Op<output::ToDm<'_, QWidth, Capacity, Reach>> for ToDm<Hidden>
+    Module<output::ToDm<'_, QWidth, Capacity, Reach>> for ToDm<Hidden>
 {
     type Output = InDm<Hidden, QWidth, Capacity>;
 
@@ -45,12 +44,12 @@ impl<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName, Reach: AxisName>
                 .tile::<m![Capacity % (Capacity / 4)], 16,
                     m![Capacity % (Capacity / 4) = 16 #{!} 128, QWidth % 128]>(0));
         } else if waves == 1 {
-            Op::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 0)));
+            Module::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 0)));
         } else {
-            Op::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 0)));
-            Op::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 1)));
-            Op::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 2)));
-            Op::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 3)));
+            Module::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 0)));
+            Module::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 1)));
+            Module::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 2)));
+            Module::forward(&Tile, &mut *context, (attended, &mut in_dm, (start, 3)));
         }
         in_dm
     }
@@ -60,7 +59,7 @@ impl<Hidden: AxisName, QWidth: AxisName, Capacity: AxisName, Reach: AxisName>
 struct Tile;
 
 impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName, Reach: AxisName>
-    Op<(
+    Module<(
         &'a HbmTensor<bf16, Chip, m![Reach, QWidth]>,
         &'a mut InDm<Hidden, QWidth, Capacity>,
         (usize, usize),

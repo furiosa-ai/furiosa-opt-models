@@ -4,7 +4,7 @@ use super::add::Add;
 use super::prefix::windows;
 use super::subtract::Subtract;
 use super::sum::Windowed;
-use crate::Op;
+use crate::Module;
 use crate::tensor::live::{BlockPrefix, Live};
 use furiosa_opt_std::prelude::*;
 
@@ -18,8 +18,8 @@ type Operands<'a, D, R, W, C, B> = BlockPrefix<
     B,
 >;
 
-impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName> Op<&Operands<'_, D, R, W, C, B>>
-    for Subtract
+impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName>
+    Module<&Operands<'_, D, R, W, C, B>> for Subtract
 {
     type Output = Live<HbmTensor<D, C, Shape<R, W>>, R>;
 
@@ -34,8 +34,8 @@ impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName> Op<&Operands<
     }
 }
 
-impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName> Op<&Operands<'_, D, R, W, C, B>>
-    for Add
+impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName>
+    Module<&Operands<'_, D, R, W, C, B>> for Add
 {
     type Output = Live<HbmTensor<D, C, Shape<R, W>>, R>;
 
@@ -53,7 +53,7 @@ impl<D: super::Float, R: AxisName, W: AxisName, C: M, B: AxisName> Op<&Operands<
 #[cfg(test)]
 mod tests {
     use super::{Add, Subtract};
-    use crate::Op;
+    use crate::Module;
     use crate::ops::index::scatter::Store;
     use crate::ops::pointwise::subtract::tests::{
         Chips, Host, Part, ReferenceFeatures, rounding_terms,

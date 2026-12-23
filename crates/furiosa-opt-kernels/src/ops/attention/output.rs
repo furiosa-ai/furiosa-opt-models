@@ -1,5 +1,5 @@
 use super::{geometry, gqa};
-use crate::Op;
+use crate::Module;
 use crate::ops::linear::{self, Groups, Linear};
 use crate::ops::normalization::{self, Spread};
 use crate::ops::vector::Zip;
@@ -72,7 +72,7 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     Matrix,
-> Op<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>> for linear::Affine<Matrix, ()>
+> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>> for linear::Affine<Matrix, ()>
 where
     Matrix: linear::Matrix<Chip, In = QWidth, Out = Hidden>
         + Borrow<HbmTensor<bf16, Chip, m![Hidden, QWidth]>>,
@@ -275,7 +275,7 @@ impl<
     Head: AxisName,
     K,
     V,
-> Op<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
+> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
     for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], (), Chip, K, V>
 where
     K: Borrow<HbmTensor<f8e4m3, Chip, m![Hidden, QWidth]>>,
@@ -307,13 +307,13 @@ impl<
     K,
     V,
     Y: Memory,
-> Op<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
+> Module<&'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>>
     for BlockScaled<QWidth, Hidden, f4e2m1, f8e4m3, Scales<QWidth, Hidden>, Late<A, Y>, Chip, K, V>
 where
     K: Borrow<HbmTensor<f4e2m1, Chip, m![Hidden, QWidth]>>,
     V: Borrow<HbmTensor<f8e4m3, Chip, Scales<QWidth, Hidden>>>,
     Held<Y>: Borrow<Scale>,
-    Self: Op<
+    Self: Module<
             (
                 Live<PhantomData<Rows>, Rows>,
                 Read<'x, QWidth, Rows, KvHeads>,
@@ -411,7 +411,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
     use crate::ops::attention::tests::{Head, KvHeads};
     use crate::ops::linear::nvfp4::tests::projection;
     use crate::ops::normalization::{RowMajor, tests::random};
@@ -434,10 +433,8 @@ mod tests {
     ) -> HbmTensor<bf16, Chip, RowMajor<H, Sixteen>>
     where
         P: DeviceSend
-            + for<'d, 'x> Module<
+            + for<'x> Module<
                 &'x Live<gqa::Attended<Sixteen, KvHeads, G, Head>, Sixteen>,
-                (),
-                &'d mut (),
                 Output = Live<Spread<H, Sixteen>, Sixteen>,
             >,
     {
@@ -445,7 +442,7 @@ mod tests {
         let attended: Live<gqa::Attended<Sixteen, KvHeads, G, Head>, Sixteen> =
             Live::<(), Sixteen>::read(live).with(value);
         output
-            .forward(&mut *device, (), &mut (), &attended)
+            .forward(&mut *device, &attended)
             .value()
             .to_hbm(&mut device.tdma)
     }

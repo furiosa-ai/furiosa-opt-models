@@ -1,5 +1,5 @@
 use super::{Chip, HeadSlice, Heads, Single};
-use crate::Op;
+use crate::Module;
 use crate::load::quantization::fp8::{Codes, Unquantized};
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear;
@@ -328,7 +328,7 @@ type Selected<Rows, KvHeads, Groups, Head, Count> = DmTensor<
 /// The query, key and value heads of every row, in the feature slices a projection leaves them
 /// in.
 impl<Width: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName>
-    Op<Live<Spread<Width, Rows>, Rows>> for Split<Width, KvHeads, Groups, Head>
+    Module<Live<Spread<Width, Rows>, Rows>> for Split<Width, KvHeads, Groups, Head>
 {
     type Output = Unpacked<Rows, KvHeads, Groups, Head>;
 
@@ -379,7 +379,7 @@ impl<Width: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows:
 /// The rows a projection of one head kind leaves in feature slices, as `Heads` heads of
 /// `Groups` query heads each; each row keeps its lane and its heads their order.
 impl<Width: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName>
-    Op<Live<Spread<Width, Rows>, Rows>> for Reshape<m![Heads, Groups, Head]>
+    Module<Live<Spread<Width, Rows>, Rows>> for Reshape<m![Heads, Groups, Head]>
 {
     type Output = Live<super::Heads<Rows, Heads, Groups, Head>, Rows>;
 
@@ -408,7 +408,7 @@ impl<Width: AxisName, Heads: AxisName, Groups: AxisName, Head: AxisName, Rows: A
 /// The rows a key or value projection leaves in feature slices, as `Heads` heads: the view above
 /// with one head in each group.
 impl<Width: AxisName, Heads: AxisName, Head: AxisName, Rows: AxisName>
-    Op<Live<Spread<Width, Rows>, Rows>> for Reshape<m![Heads, Head]>
+    Module<Live<Spread<Width, Rows>, Rows>> for Reshape<m![Heads, Head]>
 {
     type Output = Live<super::Heads<Rows, Heads, Single, Head>, Rows>;
 
@@ -430,7 +430,7 @@ mod tests {
     };
 
     use super::Split;
-    use crate::Op;
+    use crate::Module;
     use crate::ops::normalization::Spread;
     use crate::ops::pointwise::multiply::QueryScale;
     use crate::tensor;

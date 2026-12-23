@@ -1,6 +1,6 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::index::gather;
 use crate::ops::normalization;
@@ -54,7 +54,7 @@ pub(crate) type Coefficients<D, In, Out, const BIAS: usize> = Affine<
 >;
 
 impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Op<&HbmTensor<D, m![1], m![Rows, In]>> for Coefficients<W, In, Out, BIAS>
+    Module<&HbmTensor<D, m![1], m![Rows, In]>> for Coefficients<W, In, Out, BIAS>
 {
     type Output = HbmTensor<D, m![1], m![Rows, Out]>;
 
@@ -65,7 +65,7 @@ impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BI
 }
 
 impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Op<HbmTensor<D, m![1], m![Rows, In]>> for Coefficients<W, In, Out, BIAS>
+    Module<HbmTensor<D, m![1], m![Rows, In]>> for Coefficients<W, In, Out, BIAS>
 {
     type Output = HbmTensor<D, m![1], m![Rows, Out]>;
 
@@ -79,7 +79,7 @@ impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BI
 }
 
 impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Op<&HbmTensor<D, m![1], m![Rows, In]>>
+    Module<&HbmTensor<D, m![1], m![Rows, In]>>
     for Affine<HbmTensor<W, m![1], m![Out, In]>, [HbmTensor<W, m![1], m![Out]>; BIAS]>
 {
     type Output = HbmTensor<D, m![1], m![Rows, Out]>;
@@ -117,7 +117,7 @@ type Sums<Rows> = DmTensor<f32, m![1], Cluster, m![256], m![Rows, 1 # 8]>;
 /// Column `c` of each row is the row's dot product with weight row `c`, plus bias `c` when the bias
 /// is not empty, in FP32; columns past the weight rows are left as they were.
 impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &HbmTensor<X, m![1], m![Rows, In]>,
         &mut HbmTensor<f32, m![1], m![Rows, Columns]>,
     )> for Affine<Weights<In>, Bias>
@@ -234,7 +234,7 @@ pub struct Context<'a, D: Scalar, In: AxisName, Rows: AxisName> {
 }
 
 impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
-    Op<&mut Context<'_, X, In, Rows>> for Affine<Weights<In>, Bias>
+    Module<&mut Context<'_, X, In, Rows>> for Affine<Weights<In>, Bias>
 {
     type Output = ();
 
@@ -245,7 +245,7 @@ impl<X: MaterializableScalar + FetchCast<f32>, In: AxisName, Rows: AxisName>
 }
 
 impl<D: Scalar, W: Scalar, In: AxisName, Out: AxisName, Rows: AxisName, const BIAS: usize>
-    Op<HbmTensor<D, m![1], m![Rows, In]>>
+    Module<HbmTensor<D, m![1], m![Rows, In]>>
     for Affine<HbmTensor<W, m![1], m![Out, In]>, [HbmTensor<W, m![1], m![Out]>; BIAS]>
 {
     type Output = HbmTensor<D, m![1], m![Rows, Out]>;
@@ -352,7 +352,7 @@ mod tests {
             input: Rows::new(device, &source).await.unwrap(),
             output: alias(&output, ..).unwrap(),
         };
-        launch(forward, (&mut *device, &head, (), &mut (), &mut context))
+        launch(forward, (&mut *device, &head, &mut context))
             .await
             .unwrap();
         let scores: HbmTensor<f32, m![1], m![{ Symbol<SixtyFour> }, Columns]> =

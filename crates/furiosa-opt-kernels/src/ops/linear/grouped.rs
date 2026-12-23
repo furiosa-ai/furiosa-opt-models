@@ -3,13 +3,13 @@
 use core::borrow::Borrow;
 
 use super::Linear;
-use crate::Op;
+use crate::Module;
 use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use furiosa_opt_std::prelude::*;
 
 impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
-    Op<(
+    Module<(
         &'x HbmTensor<bf16, Chips, m![R, In]>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
     )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
@@ -33,7 +33,8 @@ where
 }
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, T>
-    Op<&'x HbmTensor<bf16, Chips, m![R, In]>> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
+    Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
 where
     T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
 {
@@ -54,7 +55,7 @@ where
 /// uses 256-row blocks; a different block size fails at compilation. Rows outside the returned
 /// interval are untouched, and an empty prefix issues no row or coefficient transfer.
 impl<'x, 'r, 'o, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T>
-    Op<(
+    Module<(
         &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>,
         &'o mut HbmTensor<bf16, Chips, m![R, Out]>,
     )> for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
@@ -90,7 +91,7 @@ where
 /// Allocate the usual row envelope and initialize only its checked work prefix. The owned result
 /// carries that interval; allocation rows outside it are not initialized or exposed as work.
 impl<'x, 'r, In: AxisName, Out: AxisName, R: AxisName, B: AxisName, Chips: M, T>
-    Op<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
+    Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, In]>, R, B>>
     for Linear<In, Out, Chips, Grouped<In, Out, Chips, T>>
 where
     T: Borrow<HbmTensor<bf16, Chips, Layout<In, Out>>>,
@@ -118,7 +119,7 @@ mod tests {
     mod feed_forward {
         //! Checked prefix composition of grouped gate/up, HBM SwiGLU and grouped down projections.
 
-        use crate::Op;
+        use crate::Module;
         use crate::load::{Checkpoint, Context, Load};
         use crate::ops::attention::geometry::Hidden;
         use crate::ops::linear::Linear;
@@ -734,7 +735,7 @@ mod update_tests {
 mod prefix_tests {
     //! Checked runtime prefixes across strict loading, borrowed storage and public grouped Ops.
 
-    use crate::Op;
+    use crate::Module;
     use crate::load::{Checkpoint, Context, Load};
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
     use crate::ops::linear::Linear;

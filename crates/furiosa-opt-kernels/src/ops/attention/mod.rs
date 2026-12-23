@@ -1,6 +1,6 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::linear;
 use crate::specialize::attention::{Flash, Strategy};
@@ -70,7 +70,7 @@ impl<
     Heads: AxisName,
     Bias,
 >
-    Op<(
+    Module<(
         &Rows<D, Queries, Width>,
         &Rows<D, Keys, KvWidth>,
         &Rows<D, Keys, KvWidth>,
@@ -106,7 +106,7 @@ impl<
     Keys: AxisName,
     Heads: AxisName,
 >
-    Op<(
+    Module<(
         &Rows<D, Queries, Width>,
         &Rows<D, Keys, KvWidth>,
         &Rows<D, Keys, KvWidth>,

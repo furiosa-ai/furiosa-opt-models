@@ -37,13 +37,10 @@ impl Decoder {
     ) -> io::Result<Self> {
         device.admit(owner.resident())?.landed().await?;
         device.with_device(|device| {
-            Loadable::<(
-                &mut Device,
-                &&audio::Decoder<Chips, &Hbm>,
-                (),
-                &mut kernel::State,
-                &audio::Input,
-            )>::load(kernel::decode, device)
+            Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
+                kernel::decode,
+                device,
+            )
             .map_err(io::Error::other)
         })?;
         let decoder = owner.resident().clone();
@@ -77,15 +74,8 @@ impl Decoder {
         self.device.launch(ready, |launches, model| {
             let work = flight.held_mut();
             let mut waveform: audio::Output = alias(&work.waveform, ..)?;
-            let mut state: kernel::State = Default::default();
-            let accepted = launches.submit_into(
-                model,
-                kernel::decode,
-                (),
-                &mut state,
-                &work.input,
-                &mut waveform,
-            )?;
+            let accepted =
+                launches.submit_into(model, kernel::decode, &work.input, &mut waveform)?;
             // Record immediately after acceptance. Flight retains the input and
             // output allocation through completion, cancellation and execution failure.
             flight.accepted(waveform.into_buffer(), accepted);
@@ -228,23 +218,7 @@ mod tests {
     }
 }
 
-/// Four-chip launch binding and nested decoder state.
+/// Four-chip launch binding for the audio decoder.
 mod kernel {
     pub(super) use crate::entry::four as decode;
-
-    type UnitState = ((), ((), ()));
-    type BlockState = (UnitState, (UnitState, UnitState));
-    type ForkState = (BlockState, (BlockState, BlockState));
-    type StageState = ((), (ForkState, ()));
-    type StagesState = (
-        StageState,
-        (
-            StageState,
-            (
-                StageState,
-                (StageState, (StageState, (StageState, StageState))),
-            ),
-        ),
-    );
-    pub(super) type State = (((), ((), StagesState)), ((), ()));
 }

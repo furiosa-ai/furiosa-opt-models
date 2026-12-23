@@ -1,6 +1,6 @@
 //! The gated residual: a branch, times a gate, added to the residual stream.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::image::{Rows, Vector};
 use crate::ops::index::packed::{self, Join, Packed, Table};
@@ -13,7 +13,7 @@ use furiosa_opt_std::prelude::*;
 #[derive(Default, DeviceSend, Load, Residency)]
 pub struct Add;
 
-impl<W: AxisName, R: AxisName> Op<(&Rows<W, R>, &Rows<W, R>, &Vector<W>)> for Add {
+impl<W: AxisName, R: AxisName> Module<(&Rows<W, R>, &Rows<W, R>, &Vector<W>)> for Add {
     type Output = Rows<W, R>;
 
     fn forward(&self, _: &mut Device, _: (&Rows<W, R>, &Rows<W, R>, &Vector<W>)) -> Self::Output {
@@ -22,7 +22,7 @@ impl<W: AxisName, R: AxisName> Op<(&Rows<W, R>, &Rows<W, R>, &Vector<W>)> for Ad
 }
 
 impl<D: Scalar, W: AxisName, R: AxisName>
-    Op<(
+    Module<(
         &HbmTensor<D, m![1], m![R, W]>,
         &HbmTensor<D, m![1], m![R, W]>,
         &HbmTensor<f32, m![1], m![1]>,
@@ -45,7 +45,7 @@ impl<D: Scalar, W: AxisName, R: AxisName>
 
 /// `bf16(x + gate * branch)` per row, FP32 inside, the gate the table row of the row's span.
 impl<'x, 'b, 'g, T: AxisName, A: AxisName, V: AxisName, W: AxisName, Chips: M>
-    Op<(
+    Module<(
         &'x packed::Rows<Packed<T, A, V>, W, Chips>,
         &'b packed::Rows<Packed<T, A, V>, W, Chips>,
         &'g Table<W, Chips>,
@@ -71,7 +71,7 @@ impl<'x, 'b, 'g, T: AxisName, A: AxisName, V: AxisName, W: AxisName, Chips: M>
 /// Every span of a packed sequence with its branch added under the span's gate row: its edge
 /// strips as strips, its whole blocks as blocks.
 impl<T: AxisName, A: AxisName, V: AxisName, W: AxisName, X: M>
-    Op<(
+    Module<(
         &packed::Rows<Packed<T, A, V>, W, X>,
         &packed::Rows<Packed<T, A, V>, W, X>,
         &mut packed::Rows<Packed<T, A, V>, W, X>,

@@ -1,7 +1,7 @@
 //! RoPE for head panels already present in the norm's SRAM layout.
 
 use super::{CoefficientRows, Half, OutputHalf, Rotary, Rotation, Row};
-use crate::Op;
+use crate::Module;
 use crate::ops::index::panels;
 use crate::ops::normalization::{
     Spread,
@@ -141,7 +141,7 @@ type Table<R, Head, Chips> = (
 
 /// Query and key operands must share the same prefix block count; `query` supplies it.
 impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>
-    Op<(
+    Module<(
         (
             DeferredHeadNorm<ProjectedHeads<R, QueryHeads, Head, T, Chips>, R, T, QNorm>,
             DeferredHeadNorm<HbmTensor<bf16, Chips, m![R, KvHeads, Head]>, R, T, KNorm>,
@@ -155,8 +155,8 @@ where
     R: AxisName,
     T: AxisName,
     Chips: M + 'static,
-    QNorm: for<'x> Op<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
-    KNorm: for<'x> Op<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
+    QNorm: for<'x> Module<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
+    KNorm: for<'x> Module<&'x Spread<Head, T, Chips>, Output = Spread<Head, T, Chips>>,
 {
     type Output = (
         BlockPrefix<HbmTensor<bf16, Chips, m![R, QueryHeads, Head]>, R, T>,

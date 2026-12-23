@@ -1,7 +1,7 @@
 //! `x * w / sqrt(mean(x²) + epsilon)` per row, with FP32 statistics and one rounding.
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
@@ -128,15 +128,15 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M> UnitRmsNorm<Width, EPSILON
     }
 }
 
-impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> crate::Op<I>
+impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> crate::Module<I>
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
-    Unit<Width, EPSILON, Chips, T>: crate::Op<I>,
+    Unit<Width, EPSILON, Chips, T>: crate::Module<I>,
 {
-    type Output = <Unit<Width, EPSILON, Chips, T> as crate::Op<I>>::Output;
+    type Output = <Unit<Width, EPSILON, Chips, T> as crate::Module<I>>::Output;
 
     fn forward(&self, device: &mut Device, input: I) -> Self::Output {
-        Op::forward(&self.0, device, input)
+        Module::forward(&self.0, device, input)
     }
 }
 
@@ -194,7 +194,7 @@ where
 }
 
 impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Op<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+    Module<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
     Parameter: Learned<Width, Chips>,
 {
@@ -209,7 +209,7 @@ where
 /// Every row of the envelope is normalized alone, so the live rows give what they give in a
 /// launch of their own.
 impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Op<&'x Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+    Module<&'x Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
     Parameter: Learned<Width, Chips>,
 {
@@ -225,7 +225,7 @@ where
 }
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Op<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+    Module<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
     Parameter: Learned<Width, Chips>,
 {
@@ -244,7 +244,7 @@ where
 /// `input * weight / sqrt(mean(input^2) + epsilon)` over each of the `P` head rows of every slice,
 /// the squares summed in one pass and scaled in another; `EPSILON` holds epsilon's FP32 bits.
 impl<'x, S: M, P: M, Head: AxisName, R: AxisName, const EPSILON: usize, T, Chips: M + 'static>
-    Op<&'x Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>>
+    Module<&'x Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>>
     for RmsNorm<Head, EPSILON, Chips, Weight<m![Head], Chips, T>>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![Head]>>,
@@ -302,7 +302,7 @@ type TileLanes<W> = Lanes<
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
 /// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
-    Op<&HbmTensor<D, Chips, m![R, Width]>>
+    Module<&HbmTensor<D, Chips, m![R, Width]>>
     for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
 where
     D: MaterializableScalar + FetchCast<f32>,
@@ -430,7 +430,7 @@ impl<Weight, Epsilon> Rms<Weight, Epsilon> {
 }
 
 impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'static>
-    Op<&HbmTensor<Source, Chips, m![Count, Width]>>
+    Module<&HbmTensor<Source, Chips, m![Count, Width]>>
     for Rms<HbmTensor<D, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>>
 {
     type Output = HbmTensor<Source, Chips, m![Count, Width]>;
@@ -772,7 +772,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::Op;
+    use crate::Module;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 

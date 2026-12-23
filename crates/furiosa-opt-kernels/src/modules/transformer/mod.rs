@@ -24,12 +24,6 @@ pub struct PreNorm<Attention, FeedForward, Norm, Add> {
     pub mlp_add: Add,
 }
 
-/// A composition, not an op.
-impl<X, Attention, FeedForward, Norm, Add> !crate::Op<X>
-    for PreNorm<Attention, FeedForward, Norm, Add>
-{
-}
-
 impl<Attention, FeedForward, Norm, Add> PreNorm<Attention, FeedForward, Norm, Add> {
     /// `norms` and `sums` hold the attention's, then the feed-forward's.
     pub fn new(
@@ -50,58 +44,69 @@ impl<Attention, FeedForward, Norm, Add> PreNorm<Attention, FeedForward, Norm, Ad
     }
 }
 
-impl<
-    's,
-    X,
-    N1,
-    A,
-    H,
-    N2,
-    F,
-    O,
-    AttentionState,
-    FeedForwardState,
-    Attention,
-    FeedForward,
-    Norm,
-    Add,
-    Env: Copy,
-> Module<X, Env, &'s mut (AttentionState, FeedForwardState)>
-    for PreNorm<Attention, FeedForward, Norm, Add>
+impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
+    Module<(X, Env, &'s mut AttentionState)> for PreNorm<Attention, FeedForward, Norm, Add>
 where
-    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = N1>
-        + for<'d, 'h> Module<&'h H, Env, &'d mut (), Output = N2>,
-    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
-    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
-    Add: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = H>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = O>,
+    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Output = F>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (attention, feedforward): &'s mut (AttentionState, FeedForwardState),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let normalized = self
-            .input_layernorm
-            .forward(&mut *device, env, &mut (), &input);
+        let normalized = self.input_layernorm.forward(&mut *device, &input);
         let branch = self
             .self_attn
-            .forward(&mut *device, env, attention, &normalized);
-        let hidden = self
-            .attention_add
-            .forward(&mut *device, env, &mut (), (&input, &branch));
-        let normalized = self
-            .post_attention_layernorm
-            .forward(&mut *device, env, &mut (), &hidden);
+            .forward(&mut *device, (&normalized, env, attention));
+        let hidden = self.attention_add.forward(&mut *device, (&input, &branch));
+        let normalized = self.post_attention_layernorm.forward(&mut *device, &hidden);
+        let branch = self.mlp.forward(&mut *device, &normalized);
+        self.mlp_add.forward(device, (&hidden, &branch))
+    }
+}
+
+/// Wraps a layer whose residual merges read the call's env (such as [`super::residual::Gated`]).
+#[derive(Clone, DeviceSend, Load, Residency)]
+#[residency(children(L))]
+pub struct Gated<L>(#[load(rename = "")] pub L);
+
+impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env: Copy>
+    Module<(X, Env, &'s mut AttentionState)> for Gated<PreNorm<Attention, FeedForward, Norm, Add>>
+where
+    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Output = F>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A, Env), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f F, Env), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
+    ) -> O {
+        let normalized = self.0.input_layernorm.forward(&mut *device, &input);
         let branch = self
-            .mlp
-            .forward(&mut *device, env, feedforward, &normalized);
-        self.mlp_add
-            .forward(device, env, &mut (), (&hidden, &branch))
+            .0
+            .self_attn
+            .forward(&mut *device, (&normalized, env, attention));
+        let hidden = self
+            .0
+            .attention_add
+            .forward(&mut *device, (&input, &branch, env));
+        let normalized = self
+            .0
+            .post_attention_layernorm
+            .forward(&mut *device, &hidden);
+        let branch = self.0.mlp.forward(&mut *device, &normalized);
+        self.0.mlp_add.forward(device, (&hidden, &branch, env))
     }
 }
 
@@ -113,17 +118,14 @@ pub type RoutedNorm<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
 #[derive(DeviceSend)]
 pub struct Unmasked<Attention>(pub Attention);
 
-/// A composition, not an op.
-impl<X, Attention> !crate::Op<&X> for Unmasked<Attention> {}
-
-impl<'e, X, M, E, S, O, Attention> Module<&X, (&'e M, E), S> for Unmasked<Attention>
+impl<'e, X, M, E, S, O, Attention> Module<(&X, (&'e M, E), S)> for Unmasked<Attention>
 where
-    Attention: for<'x> Module<&'x X, E, S, Output = O>,
+    Attention: for<'x> Module<(&'x X, E, S), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (_, env): (&'e M, E), state: S, hidden: &X) -> O {
-        self.0.forward(device, env, state, hidden)
+    fn forward(&self, device: &mut Device, (hidden, (_, env), state): (&X, (&'e M, E), S)) -> O {
+        self.0.forward(device, (hidden, env, state))
     }
 }
 
@@ -166,51 +168,50 @@ impl<
     Add,
     Env: Copy,
 >
-    Module<
+    Module<(
         X,
         Env,
         &'s mut (
             (AttentionNormState, AttentionState),
             (FeedForwardNormState, FeedForwardState),
         ),
-    > for Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
+    )> for Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
 where
-    AttentionNorm: for<'x> Module<&'x X, Env, &'s mut AttentionNormState, Output = N1>,
-    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
-    FeedForwardNorm: for<'h> Module<&'h H, Env, &'s mut FeedForwardNormState, Output = N2>,
-    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
-    Add: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = H>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = O>,
+    AttentionNorm: for<'x> Module<(&'x X, Env, &'s mut AttentionNormState), Output = N1>,
+    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    FeedForwardNorm: for<'h> Module<(&'h H, Env, &'s mut FeedForwardNormState), Output = N2>,
+    FeedForward: for<'y> Module<(&'y N2, Env, &'s mut FeedForwardState), Output = F>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((attention_norm, attention), (feedforward_norm, feedforward)): &'s mut (
-            (AttentionNormState, AttentionState),
-            (FeedForwardNormState, FeedForwardState),
+        (input, env, ((attention_norm, attention), (feedforward_norm, feedforward))): (
+            X,
+            Env,
+            &'s mut (
+                (AttentionNormState, AttentionState),
+                (FeedForwardNormState, FeedForwardState),
+            ),
         ),
-        input: X,
     ) -> O {
         let normalized = self
             .attention_norm
-            .forward(&mut *device, env, attention_norm, &input);
+            .forward(&mut *device, (&input, env, attention_norm));
         let branch = self
             .attention
-            .forward(&mut *device, env, attention, &normalized);
-        let hidden = self
-            .attention_add
-            .forward(&mut *device, env, &mut (), (&input, &branch));
-        let normalized =
-            self.feedforward_norm
-                .forward(&mut *device, env, feedforward_norm, &hidden);
+            .forward(&mut *device, (&normalized, env, attention));
+        let hidden = self.attention_add.forward(&mut *device, (&input, &branch));
+        let normalized = self
+            .feedforward_norm
+            .forward(&mut *device, (&hidden, env, feedforward_norm));
         let branch = self
             .feedforward
-            .forward(&mut *device, env, feedforward, &normalized);
-        self.feedforward_add
-            .forward(device, env, &mut (), (&hidden, &branch))
+            .forward(&mut *device, (&normalized, env, feedforward));
+        self.feedforward_add.forward(device, (&hidden, &branch))
     }
 }
 
@@ -246,31 +247,34 @@ impl<
     Right,
     Merge,
     Env: Copy,
-> Module<I, Env, &'s mut (SplitState, ((LeftState, RightState), MergeState))>
-    for Partition<Split, Left, Right, Merge>
+>
+    Module<(
+        I,
+        Env,
+        &'s mut (SplitState, ((LeftState, RightState), MergeState)),
+    )> for Partition<Split, Left, Right, Merge>
 where
-    Split: Module<I, Env, &'s mut SplitState, Output = (X, Y)>,
-    Left: Module<X, Env, &'s mut LeftState, Output = L>,
-    Right: Module<Y, Env, &'s mut RightState, Output = R>,
-    Merge: for<'y> Module<(&'y L, &'y R), Env, &'s mut MergeState, Output = O>,
+    Split: Module<(I, Env, &'s mut SplitState), Output = (X, Y)>,
+    Left: Module<(X, Env, &'s mut LeftState), Output = L>,
+    Right: Module<(Y, Env, &'s mut RightState), Output = R>,
+    Merge: for<'y> Module<((&'y L, &'y R), Env, &'s mut MergeState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (split, ((left, right), merge)): &'s mut (
-            SplitState,
-            ((LeftState, RightState), MergeState),
+        (input, env, (split, ((left, right), merge))): (
+            I,
+            Env,
+            &'s mut (SplitState, ((LeftState, RightState), MergeState)),
         ),
-        input: I,
     ) -> O {
-        let (left_input, right_input) = self.split.forward(&mut *device, env, split, input);
-        let left_output = self.left.forward(&mut *device, env, left, left_input);
-        let right_output = self.right.forward(&mut *device, env, right, right_input);
+        let (left_input, right_input) = self.split.forward(&mut *device, (input, env, split));
+        let left_output = self.left.forward(&mut *device, (left_input, env, left));
+        let right_output = self.right.forward(&mut *device, (right_input, env, right));
         self.merge
-            .forward(device, env, merge, (&left_output, &right_output))
+            .forward(device, ((&left_output, &right_output), env, merge))
     }
 }
 
@@ -309,66 +313,34 @@ impl<Attention, FeedForward, Norm, Add> BranchNorm<Attention, FeedForward, Norm,
     }
 }
 
-impl<
-    's,
-    X,
-    A,
-    AN,
-    H,
-    F,
-    FN,
-    O,
-    AttentionState,
-    AttentionNormState,
-    FeedForwardState,
-    FeedForwardNormState,
-    Attention,
-    FeedForward,
-    Norm,
-    Add,
-    Env: Copy,
->
-    Module<
-        X,
-        Env,
-        &'s mut (
-            (AttentionState, AttentionNormState),
-            (FeedForwardState, FeedForwardNormState),
-        ),
-    > for BranchNorm<Attention, FeedForward, Norm, Add>
+impl<'s, X, A, AN, H, F, FN, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
+    Module<(X, Env, &'s mut AttentionState)> for BranchNorm<Attention, FeedForward, Norm, Add>
 where
-    Attention: for<'x> Module<&'x X, Env, &'s mut AttentionState, Output = A>,
-    FeedForward: for<'h> Module<&'h H, Env, &'s mut FeedForwardState, Output = F>,
-    Norm: for<'a> Module<&'a A, Env, &'s mut AttentionNormState, Output = AN>
-        + for<'f> Module<&'f F, Env, &'s mut FeedForwardNormState, Output = FN>,
-    Add: for<'d, 'x, 'a> Module<(&'x X, &'a AN), Env, &'d mut (), Output = H>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f FN), Env, &'d mut (), Output = O>,
+    Attention: for<'x> Module<(&'x X, Env, &'s mut AttentionState), Output = A>,
+    FeedForward: for<'h> Module<&'h H, Output = F>,
+    Norm: for<'a> Module<&'a A, Output = AN> + for<'f> Module<&'f F, Output = FN>,
+    Add: for<'x, 'a> Module<(&'x X, &'a AN), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f FN), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((attention, attention_norm), (feedforward, feedforward_norm)): &'s mut (
-            (AttentionState, AttentionNormState),
-            (FeedForwardState, FeedForwardNormState),
-        ),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let branch = self.self_attn.forward(&mut *device, env, attention, &input);
-        let normalized =
-            self.post_attention_layernorm
-                .forward(&mut *device, env, attention_norm, &branch);
+        let branch = self
+            .self_attn
+            .forward(&mut *device, (&input, env, attention));
+        let normalized = self.post_attention_layernorm.forward(&mut *device, &branch);
         let hidden = self
             .attention_add
-            .forward(&mut *device, env, &mut (), (&input, &normalized));
-        let branch = self.mlp.forward(&mut *device, env, feedforward, &hidden);
-        let normalized =
-            self.post_feedforward_layernorm
-                .forward(&mut *device, env, feedforward_norm, &branch);
-        self.mlp_add
-            .forward(device, env, &mut (), (&hidden, &normalized))
+            .forward(&mut *device, (&input, &normalized));
+        let branch = self.mlp.forward(&mut *device, &hidden);
+        let normalized = self
+            .post_feedforward_layernorm
+            .forward(&mut *device, &branch);
+        self.mlp_add.forward(device, (&hidden, &normalized))
     }
 }
 
@@ -417,80 +389,41 @@ impl<Attention, FeedForward, Norm, Add> SandwichNorm<Attention, FeedForward, Nor
     }
 }
 
-impl<
-    's,
-    X,
-    N1,
-    A,
-    AN,
-    H,
-    N2,
-    F,
-    FN,
-    O,
-    AttentionState,
-    AttentionNormState,
-    FeedForwardState,
-    FeedForwardNormState,
-    Attention,
-    FeedForward,
-    Norm,
-    Add,
-    Env: Copy,
->
-    Module<
-        X,
-        Env,
-        &'s mut (
-            (AttentionState, AttentionNormState),
-            (FeedForwardState, FeedForwardNormState),
-        ),
-    > for SandwichNorm<Attention, FeedForward, Norm, Add>
+impl<'s, X, N1, A, AN, H, N2, F, FN, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
+    Module<(X, Env, &'s mut AttentionState)> for SandwichNorm<Attention, FeedForward, Norm, Add>
 where
-    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
-    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
-    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = N1>
-        + for<'a> Module<&'a A, Env, &'s mut AttentionNormState, Output = AN>
-        + for<'d, 'h> Module<&'h H, Env, &'d mut (), Output = N2>
-        + for<'f> Module<&'f F, Env, &'s mut FeedForwardNormState, Output = FN>,
-    Add: for<'d, 'x, 'a> Module<(&'x X, &'a AN), Env, &'d mut (), Output = H>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f FN), Env, &'d mut (), Output = O>,
+    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Output = F>,
+    Norm: for<'x> Module<&'x X, Output = N1>
+        + for<'a> Module<&'a A, Output = AN>
+        + for<'h> Module<&'h H, Output = N2>
+        + for<'f> Module<&'f F, Output = FN>,
+    Add: for<'x, 'a> Module<(&'x X, &'a AN), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f FN), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((attention, attention_norm), (feedforward, feedforward_norm)): &'s mut (
-            (AttentionState, AttentionNormState),
-            (FeedForwardState, FeedForwardNormState),
-        ),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let normalized = self
-            .input_layernorm
-            .forward(&mut *device, env, &mut (), &input);
+        let normalized = self.input_layernorm.forward(&mut *device, &input);
         let branch = self
             .self_attn
-            .forward(&mut *device, env, attention, &normalized);
-        let normalized =
-            self.post_attention_layernorm
-                .forward(&mut *device, env, attention_norm, &branch);
+            .forward(&mut *device, (&normalized, env, attention));
+        let normalized = self.post_attention_layernorm.forward(&mut *device, &branch);
         let hidden = self
             .attention_add
-            .forward(&mut *device, env, &mut (), (&input, &normalized));
-        let normalized =
-            self.pre_feedforward_layernorm
-                .forward(&mut *device, env, &mut (), &hidden);
-        let branch = self
-            .mlp
-            .forward(&mut *device, env, feedforward, &normalized);
-        let normalized =
-            self.post_feedforward_layernorm
-                .forward(&mut *device, env, feedforward_norm, &branch);
-        self.mlp_add
-            .forward(device, env, &mut (), (&hidden, &normalized))
+            .forward(&mut *device, (&input, &normalized));
+        let normalized = self
+            .pre_feedforward_layernorm
+            .forward(&mut *device, &hidden);
+        let branch = self.mlp.forward(&mut *device, &normalized);
+        let normalized = self
+            .post_feedforward_layernorm
+            .forward(&mut *device, &branch);
+        self.mlp_add.forward(device, (&hidden, &normalized))
     }
 }
 
@@ -523,59 +456,39 @@ impl<
     FS,
     O,
     AttentionState,
-    AttentionNormState,
-    FeedForwardState,
-    FeedForwardNormState,
     Attention,
     FeedForward,
     AttentionNorm,
     FeedForwardNorm,
     Add,
-    Env: Copy,
->
-    Module<
-        X,
-        Env,
-        &'s mut (
-            (AttentionState, AttentionNormState),
-            (FeedForwardState, FeedForwardNormState),
-        ),
-    > for PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+    Env,
+> Module<(X, Env, &'s mut AttentionState)>
+    for PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 where
-    Attention: for<'x> Module<&'x X, Env, &'s mut AttentionState, Output = A>,
-    AttentionNorm: for<'a> Module<&'a AS, Env, &'s mut AttentionNormState, Output = H>,
-    FeedForward: for<'h> Module<&'h H, Env, &'s mut FeedForwardState, Output = F>,
-    FeedForwardNorm: for<'f> Module<&'f FS, Env, &'s mut FeedForwardNormState, Output = O>,
-    Add: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = AS>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = FS>,
+    Attention: for<'x> Module<(&'x X, Env, &'s mut AttentionState), Output = A>,
+    AttentionNorm: for<'a> Module<&'a AS, Output = H>,
+    FeedForward: for<'h> Module<&'h H, Output = F>,
+    FeedForwardNorm: for<'f> Module<&'f FS, Output = O>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = AS>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = FS>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((attention, attention_norm), (feedforward, feedforward_norm)): &'s mut (
-            (AttentionState, AttentionNormState),
-            (FeedForwardState, FeedForwardNormState),
-        ),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let branch = self.attention.forward(&mut *device, env, attention, &input);
-        let summed = self
-            .attention_add
-            .forward(&mut *device, env, &mut (), (&input, &branch));
-        let hidden = self
-            .attention_norm
-            .forward(&mut *device, env, attention_norm, &summed);
         let branch = self
-            .feedforward
-            .forward(&mut *device, env, feedforward, &hidden);
+            .attention
+            .forward(&mut *device, (&input, env, attention));
+        let summed = self.attention_add.forward(&mut *device, (&input, &branch));
+        let hidden = self.attention_norm.forward(&mut *device, &summed);
+        let branch = self.feedforward.forward(&mut *device, &hidden);
         let summed = self
             .feedforward_add
-            .forward(&mut *device, env, &mut (), (&hidden, &branch));
-        self.feedforward_norm
-            .forward(device, env, feedforward_norm, &summed)
+            .forward(&mut *device, (&hidden, &branch));
+        self.feedforward_norm.forward(device, &summed)
     }
 }
 
@@ -606,69 +519,40 @@ impl<
     F,
     B,
     O,
-    AttentionNormState,
     AttentionState,
-    FeedForwardNormState,
-    FeedForwardState,
-    MergeState,
     Attention,
     FeedForward,
     AttentionNorm,
     FeedForwardNorm,
     Add,
-    Env: Copy,
->
-    Module<
-        X,
-        Env,
-        &'s mut (
-            (
-                (AttentionNormState, AttentionState),
-                (FeedForwardNormState, FeedForwardState),
-            ),
-            MergeState,
-        ),
-    > for ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+    Env,
+> Module<(X, Env, &'s mut AttentionState)>
+    for ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 where
-    AttentionNorm: for<'x> Module<&'x X, Env, &'s mut AttentionNormState, Output = AN>,
-    Attention: for<'y> Module<&'y AN, Env, &'s mut AttentionState, Output = A>,
-    FeedForwardNorm: for<'x> Module<&'x X, Env, &'s mut FeedForwardNormState, Output = FN>,
-    FeedForward: for<'y> Module<&'y FN, Env, &'s mut FeedForwardState, Output = F>,
-    Add: for<'y> Module<(&'y A, &'y F), Env, &'s mut MergeState, Output = B>
-        + for<'d, 'x, 'b> Module<(&'x X, &'b B), Env, &'d mut (), Output = O>,
+    AttentionNorm: for<'x> Module<&'x X, Output = AN>,
+    Attention: for<'y> Module<(&'y AN, Env, &'s mut AttentionState), Output = A>,
+    FeedForwardNorm: for<'x> Module<&'x X, Output = FN>,
+    FeedForward: for<'y> Module<&'y FN, Output = F>,
+    Add:
+        for<'y> Module<(&'y A, &'y F), Output = B> + for<'x, 'b> Module<(&'x X, &'b B), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (((attention_norm, attention), (feedforward_norm, feedforward)), merge): &'s mut (
-            (
-                (AttentionNormState, AttentionState),
-                (FeedForwardNormState, FeedForwardState),
-            ),
-            MergeState,
-        ),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let normalized = self
-            .attention_norm
-            .forward(&mut *device, env, attention_norm, &input);
+        let normalized = self.attention_norm.forward(&mut *device, &input);
         let attention = self
             .attention
-            .forward(&mut *device, env, attention, &normalized);
-        let normalized = self
-            .feedforward_norm
-            .forward(&mut *device, env, feedforward_norm, &input);
-        let feedforward = self
-            .feedforward
-            .forward(&mut *device, env, feedforward, &normalized);
-        let branches =
-            self.branch_add
-                .forward(&mut *device, env, merge, (&attention, &feedforward));
-        self.residual_add
-            .forward(device, env, &mut (), (&input, &branches))
+            .forward(&mut *device, (&normalized, env, attention));
+        let normalized = self.feedforward_norm.forward(&mut *device, &input);
+        let feedforward = self.feedforward.forward(&mut *device, &normalized);
+        let branches = self
+            .branch_add
+            .forward(&mut *device, (&attention, &feedforward));
+        self.residual_add.forward(device, (&input, &branches))
     }
 }
 
@@ -683,108 +567,74 @@ pub struct CrossLayer<Attention, Cross, FeedForward, Norm, Add> {
     pub add: Add,
 }
 
-/// The env holds the self-attention's env, then the cross-attention's; each branch has its own
-/// state slot.
+/// The env holds the self-attention's env, then the cross-attention's; each attention branch has
+/// its own state slot.
 impl<
     's,
     X,
-    AttentionEnv: Copy,
-    CrossEnv: Copy,
+    AttentionEnv,
+    CrossEnv,
     AttentionState,
     CrossState,
-    FeedForwardState,
     Attention,
     Cross,
     FeedForward,
     Norm,
     Add,
-> Module<X, (AttentionEnv, CrossEnv), &'s mut (AttentionState, CrossState, FeedForwardState)>
-    for CrossLayer<Attention, Cross, FeedForward, Norm, Add>
+>
+    Module<(
+        X,
+        (AttentionEnv, CrossEnv),
+        &'s mut (AttentionState, CrossState),
+    )> for CrossLayer<Attention, Cross, FeedForward, Norm, Add>
 where
-    Attention: for<'x> Module<&'x X, AttentionEnv, &'s mut AttentionState, Output = X>,
-    Cross: for<'x> Module<&'x X, CrossEnv, &'s mut CrossState, Output = X>,
-    FeedForward: for<'x> Module<&'x X, AttentionEnv, &'s mut FeedForwardState, Output = X>,
-    Norm: for<'x, 'd> Module<&'x X, AttentionEnv, &'d mut (), Output = X>
-        + for<'x, 'd> Module<&'x X, CrossEnv, &'d mut (), Output = X>,
-    Add: for<'a, 'b, 'd> Module<(&'a X, &'b X), AttentionEnv, &'d mut (), Output = X>
-        + for<'a, 'b, 'd> Module<(&'a X, &'b X), CrossEnv, &'d mut (), Output = X>,
+    Attention: for<'x> Module<(&'x X, AttentionEnv, &'s mut AttentionState), Output = X>,
+    Cross: for<'x> Module<(&'x X, CrossEnv, &'s mut CrossState), Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Norm: for<'x> Module<&'x X, Output = X>,
+    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        (attention, cross): (AttentionEnv, CrossEnv),
-        (first, second, third): &'s mut (AttentionState, CrossState, FeedForwardState),
-        hidden: X,
+        (hidden, (attention, cross), (first, second)): (
+            X,
+            (AttentionEnv, CrossEnv),
+            &'s mut (AttentionState, CrossState),
+        ),
     ) -> X {
-        let hidden = Residual(&self.norms[0], &self.attention, &self.add).forward(
-            &mut *device,
-            attention,
-            first,
-            hidden,
-        );
-        let hidden = Residual(&self.norms[1], &self.cross, &self.add).forward(
-            &mut *device,
-            cross,
-            second,
-            hidden,
-        );
-        Residual(&self.norms[2], &self.feedforward, &self.add)
-            .forward(device, attention, third, hidden)
+        let hidden = Residual(&self.norms[0], &self.attention, &self.add)
+            .forward(&mut *device, (hidden, attention, first));
+        let hidden = Residual(&self.norms[1], &self.cross, &self.add)
+            .forward(&mut *device, (hidden, cross, second));
+        Residual(&self.norms[2], &self.feedforward, &self.add).forward(device, &hidden)
     }
 }
 
 /// Self-attention and cross-attention write and read one shared storage, in that order.
-impl<
-    's,
-    X,
-    AttentionEnv: Copy,
-    CrossEnv: Copy,
-    S,
-    FeedForwardState,
-    Attention,
-    Cross,
-    FeedForward,
-    Norm,
-    Add,
-> Module<X, (AttentionEnv, CrossEnv), &'s mut (S, FeedForwardState)>
+impl<'s, X, AttentionEnv, CrossEnv, S, Attention, Cross, FeedForward, Norm, Add>
+    Module<(X, (AttentionEnv, CrossEnv), (&'s mut S,))>
     for CrossLayer<Attention, Cross, FeedForward, Norm, Add>
 where
-    Attention: for<'x, 't> Module<&'x X, AttentionEnv, &'t mut S, Output = X>,
-    Cross: for<'x, 't> Module<&'x X, CrossEnv, &'t mut S, Output = X>,
-    FeedForward: for<'x> Module<&'x X, AttentionEnv, &'s mut FeedForwardState, Output = X>,
-    Norm: for<'x, 'd> Module<&'x X, AttentionEnv, &'d mut (), Output = X>
-        + for<'x, 'd> Module<&'x X, CrossEnv, &'d mut (), Output = X>,
-    Add: for<'a, 'b, 'd> Module<(&'a X, &'b X), AttentionEnv, &'d mut (), Output = X>
-        + for<'a, 'b, 'd> Module<(&'a X, &'b X), CrossEnv, &'d mut (), Output = X>,
+    Attention: for<'x, 't> Module<(&'x X, AttentionEnv, &'t mut S), Output = X>,
+    Cross: for<'x, 't> Module<(&'x X, CrossEnv, &'t mut S), Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Norm: for<'x> Module<&'x X, Output = X>,
+    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        (attention, cross): (AttentionEnv, CrossEnv),
-        (storage, feedforward): &'s mut (S, FeedForwardState),
-        hidden: X,
+        (hidden, (attention, cross), (storage,)): (X, (AttentionEnv, CrossEnv), (&'s mut S,)),
     ) -> X {
-        let hidden = Residual(&self.norms[0], &self.attention, &self.add).forward(
-            &mut *device,
-            attention,
-            &mut *storage,
-            hidden,
-        );
-        let hidden = Residual(&self.norms[1], &self.cross, &self.add).forward(
-            &mut *device,
-            cross,
-            &mut *storage,
-            hidden,
-        );
-        Residual(&self.norms[2], &self.feedforward, &self.add).forward(
-            device,
-            attention,
-            feedforward,
-            hidden,
-        )
+        let hidden = Residual(&self.norms[0], &self.attention, &self.add)
+            .forward(&mut *device, (hidden, attention, &mut *storage));
+        let hidden = Residual(&self.norms[1], &self.cross, &self.add)
+            .forward(&mut *device, (hidden, cross, &mut *storage));
+        Residual(&self.norms[2], &self.feedforward, &self.add).forward(device, &hidden)
     }
 }

@@ -18,25 +18,16 @@ pub struct ScaledBranch<Branch, Scale> {
     pub scale: Scale,
 }
 
-impl<I, Branch, Scale> !crate::Op<I> for ScaledBranch<Branch, Scale> {}
-
-impl<'s, I, Y, O, BranchState, ScaleState, Branch, Scale, Env: Copy>
-    Module<I, Env, &'s mut (BranchState, ScaleState)> for ScaledBranch<Branch, Scale>
+impl<Args, Y, O, Branch, Scale> Module<Args> for ScaledBranch<Branch, Scale>
 where
-    Branch: Module<I, Env, &'s mut BranchState, Output = Y>,
-    Scale: for<'y> Module<&'y Y, Env, &'s mut ScaleState, Output = O>,
+    Branch: Module<Args, Output = Y>,
+    Scale: for<'y> Module<&'y Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (branch, scale): &'s mut (BranchState, ScaleState),
-        input: I,
-    ) -> O {
-        let hidden = self.branch.forward(&mut *device, env, branch, input);
-        self.scale.forward(device, env, scale, &hidden)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let hidden = self.branch.forward(&mut *device, args);
+        self.scale.forward(device, &hidden)
     }
 }
 
@@ -59,73 +50,31 @@ pub struct Conformer<Attention, Convolution, Mlp, Norm, Scale, Add> {
     pub norm: Norm,
 }
 
-impl<I, Attention, Convolution, Mlp, Norm, Scale, Add> !crate::Op<I>
+impl<'s, X, H1, H2, H3, H4, O, AttentionState, Attention, Convolution, Mlp, Norm, Scale, Add, Env>
+    Module<(X, Env, &'s mut AttentionState)>
     for Conformer<Attention, Convolution, Mlp, Norm, Scale, Add>
-{
-}
-
-impl<
-    's,
-    X,
-    H1,
-    H2,
-    H3,
-    H4,
-    O,
-    FirstState,
-    AttentionState,
-    ConvolutionState,
-    SecondState,
-    NormState,
-    Attention,
-    Convolution,
-    Mlp,
-    Norm,
-    Scale,
-    Add,
-    Env: Copy,
->
-    Module<
-        X,
-        Env,
-        &'s mut (
-            FirstState,
-            AttentionState,
-            ConvolutionState,
-            SecondState,
-            NormState,
-        ),
-    > for Conformer<Attention, Convolution, Mlp, Norm, Scale, Add>
 where
-    ScaledFeedForward<Mlp, Norm, Scale, Add>: Module<X, Env, &'s mut FirstState, Output = H1>
-        + Module<H3, Env, &'s mut SecondState, Output = H4>,
-    residual::Residual<Norm, Attention, Add>: Module<H1, Env, &'s mut AttentionState, Output = H2>,
-    residual::Residual<Norm, Convolution, Add>:
-        Module<H2, Env, &'s mut ConvolutionState, Output = H3>,
-    Norm: for<'h> Module<&'h H4, Env, &'s mut NormState, Output = O>,
+    ScaledFeedForward<Mlp, Norm, Scale, Add>:
+        for<'x> Module<&'x X, Output = H1> + for<'h> Module<&'h H3, Output = H4>,
+    residual::Residual<Norm, Attention, Add>:
+        Module<(H1, Env, &'s mut AttentionState), Output = H2>,
+    residual::Residual<Norm, Convolution, Add>: for<'h> Module<&'h H2, Output = H3>,
+    Norm: for<'h> Module<&'h H4, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (first, attention, convolution, second, norm): &'s mut (
-            FirstState,
-            AttentionState,
-            ConvolutionState,
-            SecondState,
-            NormState,
-        ),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let hidden = self.first_mlp.forward(&mut *device, env, first, input);
-        let hidden = self.attention.forward(&mut *device, env, attention, hidden);
+        let hidden = self.first_mlp.forward(&mut *device, &input);
         let hidden = self
-            .convolution
-            .forward(&mut *device, env, convolution, hidden);
-        let hidden = self.second_mlp.forward(&mut *device, env, second, hidden);
-        self.norm.forward(device, env, norm, &hidden)
+            .attention
+            .forward(&mut *device, (hidden, env, attention));
+        let hidden = self.convolution.forward(&mut *device, &hidden);
+        let hidden = self.second_mlp.forward(&mut *device, &hidden);
+        self.norm.forward(device, &hidden)
     }
 }
 
@@ -224,12 +173,6 @@ pub struct RadioNeck<FeatureProjection, SummaryProjection, Spatial, Downsample, 
     pub join: Join,
 }
 
-impl<I, FeatureProjection, SummaryProjection, Spatial, Downsample, Flatten, Norm, Join>
-    !crate::Op<I>
-    for RadioNeck<FeatureProjection, SummaryProjection, Spatial, Downsample, Flatten, Norm, Join>
-{
-}
-
 impl<
     SIn,
     FIn,
@@ -249,45 +192,31 @@ impl<
     Flatten,
     Norm,
     Join,
-    Env: Copy,
-> Module<(SIn, FIn), Env, &mut ()>
+> Module<(SIn, FIn)>
     for RadioNeck<FeatureProjection, SummaryProjection, Spatial, Downsample, Flatten, Norm, Join>
 where
-    SummaryProjection: for<'x, 's> Module<&'x SIn, Env, &'s mut (), Output = SProj>,
-    FeatureProjection: for<'x, 's> Module<&'x FIn, Env, &'s mut (), Output = FProj>,
-    Spatial: for<'x, 's> Module<&'x FPre, Env, &'s mut (), Output = FSpatial>,
-    Downsample: for<'x, 's> Module<&'x FSpatial, Env, &'s mut (), Output = FDown>,
-    Flatten: for<'x, 's> Module<&'x FDown, Env, &'s mut (), Output = FFlat>,
-    Norm: for<'x, 's> Module<&'x SProj, Env, &'s mut (), Output = SNorm>
-        + for<'x, 's> Module<&'x FProj, Env, &'s mut (), Output = FPre>
-        + for<'x, 's> Module<&'x FFlat, Env, &'s mut (), Output = FPost>,
-    Join: for<'x, 's> Module<&'x (SNorm, FPost), Env, &'s mut (), Output = O>,
+    SummaryProjection: for<'x> Module<&'x SIn, Output = SProj>,
+    FeatureProjection: for<'x> Module<&'x FIn, Output = FProj>,
+    Spatial: for<'x> Module<&'x FPre, Output = FSpatial>,
+    Downsample: for<'x> Module<&'x FSpatial, Output = FDown>,
+    Flatten: for<'x> Module<&'x FDown, Output = FFlat>,
+    Norm: for<'x> Module<&'x SProj, Output = SNorm>
+        + for<'x> Module<&'x FProj, Output = FPre>
+        + for<'x> Module<&'x FFlat, Output = FPost>,
+    Join: for<'x> Module<&'x (SNorm, FPost), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (summary, features): (SIn, FIn),
-    ) -> O {
-        let summary = self.summary.forward(&mut *device, env, &mut (), &summary);
-        let summary = self
-            .summary_norm
-            .forward(&mut *device, env, &mut (), &summary);
-        let features = self.features.forward(&mut *device, env, &mut (), &features);
-        let features = self.pre_norm.forward(&mut *device, env, &mut (), &features);
-        let features = self.spatial.forward(&mut *device, env, &mut (), &features);
-        let features = self
-            .downsample
-            .forward(&mut *device, env, &mut (), &features);
-        let features = self.flatten.forward(&mut *device, env, &mut (), &features);
-        let features = self
-            .post_norm
-            .forward(&mut *device, env, &mut (), &features);
-        self.join
-            .forward(device, env, &mut (), &(summary, features))
+    fn forward(&self, device: &mut Device, (summary, features): (SIn, FIn)) -> O {
+        let summary = self.summary.forward(&mut *device, &summary);
+        let summary = self.summary_norm.forward(&mut *device, &summary);
+        let features = self.features.forward(&mut *device, &features);
+        let features = self.pre_norm.forward(&mut *device, &features);
+        let features = self.spatial.forward(&mut *device, &features);
+        let features = self.downsample.forward(&mut *device, &features);
+        let features = self.flatten.forward(&mut *device, &features);
+        let features = self.post_norm.forward(&mut *device, &features);
+        self.join.forward(device, &(summary, features))
     }
 }
 
@@ -300,25 +229,16 @@ pub struct NeckedEncoder<Encoder, Neck> {
     pub neck: Neck,
 }
 
-impl<I, Encoder, Neck> !crate::Op<I> for NeckedEncoder<Encoder, Neck> {}
-
-impl<'s, I, Hidden, O, EncoderState, NeckState, Encoder, Neck, Env: Copy>
-    Module<I, Env, &'s mut (EncoderState, NeckState)> for NeckedEncoder<Encoder, Neck>
+impl<Args, Hidden, O, Encoder, Neck> Module<Args> for NeckedEncoder<Encoder, Neck>
 where
-    Encoder: Module<I, Env, &'s mut EncoderState, Output = Hidden>,
-    Neck: Module<Hidden, Env, &'s mut NeckState, Output = O>,
+    Encoder: Module<Args, Output = Hidden>,
+    Neck: Module<Hidden, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (encoder, neck): &'s mut (EncoderState, NeckState),
-        input: I,
-    ) -> O {
-        let hidden = self.encoder.forward(&mut *device, env, encoder, input);
-        self.neck.forward(device, env, neck, hidden)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let hidden = self.encoder.forward(&mut *device, args);
+        self.neck.forward(device, hidden)
     }
 }
 

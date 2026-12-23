@@ -154,32 +154,25 @@ impl<
     Q: AxisName,
     H,
     S,
-    Env: Copy,
 >
-    Module<
+    Module<(
+        &HeadRows<Rows, KvHeads, Q, Head>,
         (
-            &HeadRows<Rows, KvHeads, Q, Head>,
-            (
-                &Items<KvHeads, Groups, Head, Waves>,
-                Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
-            ),
-            &mut HeadRows<Rows, KvHeads, Q, Head>,
-            (&H, &mut S),
+            &Items<KvHeads, Groups, Head, Waves>,
+            Shape,
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
         ),
-        Env,
-        &mut (),
-    > for Attention<KvHeads, Groups, Head>
+        &mut HeadRows<Rows, KvHeads, Q, Head>,
+        (&H, &mut S),
+    )> for Attention<KvHeads, Groups, Head>
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (query, (items, shape, pool), attended, (boundary, state)): (
             &HeadRows<Rows, KvHeads, Q, Head>,
             (
@@ -213,8 +206,6 @@ where
         let packed = (&items.packed, shape.packed, pool);
         tile.forward(
             &mut *context,
-            env,
-            &mut (),
             (
                 (query, &mut *attended),
                 packed,
@@ -222,12 +213,7 @@ where
             ),
         );
         let wide = (&items.wide, shape.wide, pool);
-        tile.forward(
-            context,
-            env,
-            &mut (),
-            ((query, attended), wide, ((boundary, state), 1)),
-        );
+        tile.forward(context, ((query, attended), wide, ((boundary, state), 1)));
     }
 }
 
@@ -308,9 +294,12 @@ pub(crate) mod tests {
             Module::forward(
                 &attention,
                 &mut *device,
-                (),
-                &mut (),
-                (query, input, &mut *attended, (&(), &mut ())),
+                (
+                    query,
+                    input,
+                    &mut *attended,
+                    (&super::super::super::Idle, &mut ()),
+                ),
             );
         }
     }
@@ -750,10 +739,9 @@ impl Shape {
 impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
     Items<KvHeads, G, Head, Waves>
 {
-    pub(crate) fn capture<Q: AxisName, Rows: AxisName, H, S, Env: Copy>(
+    pub(crate) fn capture<Q: AxisName, Rows: AxisName, H, S>(
         &self,
         dev: &mut Device,
-        env: Env,
         attention: &Attention<KvHeads, G, Head>,
         query: &HeadRows<Rows, KvHeads, G, Head>,
         attended: &mut HeadRows<Rows, KvHeads, G, Head>,
@@ -762,14 +750,13 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
         boundary: (&H, &mut S),
     ) -> super::super::SingleRow<Q>
     where
-        H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+        H: for<'s> Module<&'s mut S, Output = ()>,
     {
         const {
             assert!(G::SIZE == 4 && KvHeads::SIZE == 8 && Head::SIZE == 128 && Q::SIZE == 4096);
         }
-        let rounded = attention.run_wide::<Waves, Rows, H, S, Env, true>(
+        let rounded = attention.run_wide::<Waves, Rows, H, S, true>(
             dev,
-            env,
             (query, attended),
             (&self.wide, plan.wide, pool),
             (boundary.0, boundary.1, 1),

@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::vector::RowQuantize;
 
 pub(super) type SpreadScale<Intermediate, Rows> = DmTensor<
@@ -16,7 +15,7 @@ pub(super) type ChunkMax<Intermediate, Rows, P> =
 pub(super) struct PanelMaxima<const P: usize>;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
-    Op<(
+    Module<(
         &'a Halves<Intermediate, Rows>,
         &'a mut ChunkMax<Intermediate, Rows, Slice<Intermediate, Rows>>,
     )> for PanelMaxima<P>
@@ -73,7 +72,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
 pub(super) struct GroupScales;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a ChunkMax<Intermediate, Rows, Slice<Intermediate, Rows>>,
         &'a mut SpreadScale<Intermediate, Rows>,
     )> for GroupScales
@@ -123,8 +122,8 @@ type Spreads<'a, Intermediate, Rows> = (
     &'a mut Spread<Intermediate, Rows, f8e4m3>,
 );
 
-impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize> Op<Spreads<'a, Intermediate, Rows>>
-    for QuantizeSpread<P>
+impl<'a, Intermediate: AxisName, Rows: AxisName, const P: usize>
+    Module<Spreads<'a, Intermediate, Rows>> for QuantizeSpread<P>
 {
     type Output = ();
 

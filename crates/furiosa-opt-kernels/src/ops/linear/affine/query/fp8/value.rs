@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use core::marker::PhantomData;
 use std::borrow::Borrow;
 
@@ -14,7 +13,7 @@ pub(crate) struct Counted<'a, Hidden: AxisName, G: Group, Heads: AxisName> {
 pub(crate) struct Stage<G>(pub(crate) PhantomData<G>);
 
 impl<'a, Hidden: AxisName, Heads: AxisName, Head: AxisName, G: Group>
-    Op<&'a Affine<(Weight<Hidden, Heads, Head>, ValueScale<Hidden, Heads, Head>), ()>>
+    Module<&'a Affine<(Weight<Hidden, Heads, Head>, ValueScale<Hidden, Heads, Head>), ()>>
     for Stage<G>
 {
     type Output = Affine<(&'a Weight<Hidden, Heads, Head>, HeadScale<G, Heads, Head>), ()>;
@@ -48,7 +47,7 @@ impl<'a, Hidden: AxisName, Heads: AxisName, Head: AxisName, G: Group>
 }
 
 impl<Hidden: AxisName, Head: AxisName, Heads: AxisName, G: Group, W>
-    Op<Counted<'_, Hidden, G, Heads>> for Affine<(W, HeadScale<G, Heads, Head>), ()>
+    Module<Counted<'_, Hidden, G, Heads>> for Affine<(W, HeadScale<G, Heads, Head>), ()>
 where
     W: Borrow<Weight<Hidden, Heads, Head>>,
 {

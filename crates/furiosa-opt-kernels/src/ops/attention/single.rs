@@ -85,7 +85,7 @@ mod tests {
         value: &Tokens<One>,
         visible: &Visible,
     ) -> Tokens<One> {
-        use crate::Op;
+        use crate::Module;
         Attention {
             heads: PhantomData::<One>,
             scale: F32::<EIGHTH>,

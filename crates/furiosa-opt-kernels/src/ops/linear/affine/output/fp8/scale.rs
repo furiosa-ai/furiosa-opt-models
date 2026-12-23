@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 
 /// The row scales, gathered into the slices that rescale the partial sums.
 pub(super) struct Gather<P>(pub(super) PhantomData<P>);
@@ -11,7 +10,7 @@ impl<
     Capacity: AxisName,
     D: MaterializableScalar,
     P: M + Count,
-> Op<&'a ReplicatedScales<Hidden, QWidth, Capacity, D>> for Gather<P>
+> Module<&'a ReplicatedScales<Hidden, QWidth, Capacity, D>> for Gather<P>
 {
     type Output = Scales<Hidden, QWidth, Capacity, D>;
 
@@ -68,7 +67,7 @@ impl<
     Capacity: AxisName,
     D: MaterializableScalar + FetchCast<f32>,
     S: MaterializableScalar + FetchCast<f32>,
-> Op<Operands<'a, Hidden, QWidth, Capacity, D, S>> for Rescale
+> Module<Operands<'a, Hidden, QWidth, Capacity, D, S>> for Rescale
 {
     type Output = tiles::Partial<Hidden, QWidth, Capacity>;
 

@@ -35,8 +35,8 @@ pub mod input;
 /// Lifted stereo latents, the folded input convolution, seven stages, then clamped FP32 samples.
 ///
 /// `X` selects the storage of every retained coefficient, bias, filter and SnakeBeta parameter;
-/// `&X` borrows those same leaves. Execution uses the ordinary nested `Module` state of this
-/// composition. The default mapping replicates the decoder over the deployment's four chips.
+/// `&X` borrows those same leaves. The default mapping replicates the decoder over the
+/// deployment's four chips.
 pub type Decoder<C = Chips, X = Hbm> =
     BigVGAN<Lift, input::Input<C, X>, Named<"decoder", Stages<C, X>>, Named<"decoder", Head<C, X>>>;
 
@@ -60,60 +60,27 @@ pub struct StageChain<S0, S1, S2, S3, S4, S5, S6> {
     pub stage6: S6,
 }
 
-impl<I, S0, S1, S2, S3, S4, S5, S6> !crate::Op<I> for StageChain<S0, S1, S2, S3, S4, S5, S6> {}
-
-impl<
-    's,
-    I,
-    Y0,
-    Y1,
-    Y2,
-    Y3,
-    Y4,
-    Y5,
-    O,
-    T0,
-    T1,
-    T2,
-    T3,
-    T4,
-    T5,
-    T6,
-    S0,
-    S1,
-    S2,
-    S3,
-    S4,
-    S5,
-    S6,
-    Env: Copy,
-> Module<I, Env, &'s mut (T0, (T1, (T2, (T3, (T4, (T5, T6))))))>
+impl<I, Y0, Y1, Y2, Y3, Y4, Y5, O, S0, S1, S2, S3, S4, S5, S6> Module<I>
     for StageChain<S0, S1, S2, S3, S4, S5, S6>
 where
-    S0: Module<I, Env, &'s mut T0, Output = Y0>,
-    S1: for<'y> Module<&'y Y0, Env, &'s mut T1, Output = Y1>,
-    S2: for<'y> Module<&'y Y1, Env, &'s mut T2, Output = Y2>,
-    S3: for<'y> Module<&'y Y2, Env, &'s mut T3, Output = Y3>,
-    S4: for<'y> Module<&'y Y3, Env, &'s mut T4, Output = Y4>,
-    S5: for<'y> Module<&'y Y4, Env, &'s mut T5, Output = Y5>,
-    S6: for<'y> Module<&'y Y5, Env, &'s mut T6, Output = O>,
+    S0: Module<I, Output = Y0>,
+    S1: for<'y> Module<&'y Y0, Output = Y1>,
+    S2: for<'y> Module<&'y Y1, Output = Y2>,
+    S3: for<'y> Module<&'y Y2, Output = Y3>,
+    S4: for<'y> Module<&'y Y3, Output = Y4>,
+    S5: for<'y> Module<&'y Y4, Output = Y5>,
+    S6: for<'y> Module<&'y Y5, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (s0, (s1, (s2, (s3, (s4, (s5, s6)))))): &'s mut (T0, (T1, (T2, (T3, (T4, (T5, T6)))))),
-        input: I,
-    ) -> O {
-        let hidden = self.stage0.forward(&mut *device, env, s0, input);
-        let hidden = self.stage1.forward(&mut *device, env, s1, &hidden);
-        let hidden = self.stage2.forward(&mut *device, env, s2, &hidden);
-        let hidden = self.stage3.forward(&mut *device, env, s3, &hidden);
-        let hidden = self.stage4.forward(&mut *device, env, s4, &hidden);
-        let hidden = self.stage5.forward(&mut *device, env, s5, &hidden);
-        self.stage6.forward(device, env, s6, &hidden)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let hidden = self.stage0.forward(&mut *device, input);
+        let hidden = self.stage1.forward(&mut *device, &hidden);
+        let hidden = self.stage2.forward(&mut *device, &hidden);
+        let hidden = self.stage3.forward(&mut *device, &hidden);
+        let hidden = self.stage4.forward(&mut *device, &hidden);
+        let hidden = self.stage5.forward(&mut *device, &hidden);
+        self.stage6.forward(device, &hidden)
     }
 }
 
@@ -243,27 +210,16 @@ pub struct WaveformHead<Activation, Waveform> {
     pub conv_post: Waveform,
 }
 
-impl<I, Activation, Waveform> !crate::Op<I> for WaveformHead<Activation, Waveform> {}
-
-impl<'s, I, Y, O, ActivationState, WaveformState, Activation, Waveform, Env: Copy>
-    Module<I, Env, &'s mut (ActivationState, WaveformState)> for WaveformHead<Activation, Waveform>
+impl<I, Y, O, Activation, Waveform> Module<I> for WaveformHead<Activation, Waveform>
 where
-    Activation: Module<I, Env, &'s mut ActivationState, Output = Y>,
-    Waveform: for<'y> Module<&'y Y, Env, &'s mut WaveformState, Output = O>,
+    Activation: Module<I, Output = Y>,
+    Waveform: for<'y> Module<&'y Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (activation, waveform): &'s mut (ActivationState, WaveformState),
-        input: I,
-    ) -> O {
-        let activated = self
-            .activation_post
-            .forward(&mut *device, env, activation, input);
-        self.conv_post.forward(device, env, waveform, &activated)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let activated = self.activation_post.forward(&mut *device, input);
+        self.conv_post.forward(device, &activated)
     }
 }
 
@@ -368,7 +324,7 @@ mod tests {
         input: &Frames<f32, W, Wide>,
         module: &AntiAliased<W>,
     ) -> Frames<bf16, W, Wide> {
-        module.forward(device, (), &mut (), input)
+        module.forward(device, input)
     }
 
     /// The same over 512 channels in 32 packets of sixteen, both filters the checkpoint's.

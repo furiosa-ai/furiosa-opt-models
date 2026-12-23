@@ -33,18 +33,10 @@ pub enum Model<Body, Project> {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Unprojected;
 
-impl<I> !crate::Op<I> for Unprojected {}
-
-impl<Width: AxisName, Env> Module<Rows<Width, Single>, Env, &mut ()> for Unprojected {
+impl<Width: AxisName> Module<Rows<Width, Single>> for Unprojected {
     type Output = Rows<Width, Single>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        input: Rows<Width, Single>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: Rows<Width, Single>) -> Self::Output {
         input
     }
 }
@@ -87,24 +79,14 @@ pub type Text<
 #[derive(DeviceSend)]
 pub struct FinalNorm<Width: AxisName>(pub Norm<Width>);
 
-impl<I, Width: AxisName> !crate::Op<I> for FinalNorm<Width> {}
-
-impl<Width: AxisName, Count: AxisName, Env: Copy> Module<Rows<Width, Count>, Env, &mut ()>
-    for FinalNorm<Width>
+impl<Width: AxisName, Count: AxisName> Module<Rows<Width, Count>> for FinalNorm<Width>
 where
-    Norm<Width>:
-        for<'x, 's> Module<&'x Rows<Width, Count>, Env, &'s mut (), Output = Rows<Width, Count>>,
+    Norm<Width>: for<'x> Module<&'x Rows<Width, Count>, Output = Rows<Width, Count>>,
 {
     type Output = Rows<Width, Count>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: Rows<Width, Count>,
-    ) -> Self::Output {
-        self.0.forward(device, env, &mut (), &input)
+    fn forward(&self, device: &mut Device, input: Rows<Width, Count>) -> Self::Output {
+        self.0.forward(device, &input)
     }
 }
 
@@ -118,46 +100,38 @@ impl<
     Embedding,
     Layer,
     Norm,
-    EmbeddingState,
     LayerState,
-    NormState,
     Width: AxisName,
     Count: AxisName,
     const LAYERS: usize,
 >
-    Module<
+    Module<(
         &'b mut Operands<Width, Count, LAYERS>,
         (),
-        &'s mut (EmbeddingState, [LayerState; LAYERS], NormState),
-    > for Body<Embedding, [Layer; LAYERS], Norm>
+        &'s mut [LayerState; LAYERS],
+    )> for Body<Embedding, [Layer; LAYERS], Norm>
 where
-    Embedding: for<'x, 'c> Module<
-            (&'x Ids<Count>, &'x Ids<Count>),
-            &'c attention::Context<&'static (), (), &'b Bias<Count>>,
-            &'s mut EmbeddingState,
-            Output = Rows<Width, Count>,
-        >,
+    Embedding: for<'x> Module<(&'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
     Layer: for<'t, 'c> Module<
-            Rows<Width, Count>,
-            &'c attention::Context<&'static (), (), &'b Bias<Count>>,
-            &'t mut LayerState,
+            (
+                Rows<Width, Count>,
+                &'c attention::Context<&'static (), (), &'b Bias<Count>>,
+                &'t mut LayerState,
+            ),
             Output = Rows<Width, Count>,
         >,
-    Norm: for<'c> Module<
-            Rows<Width, Count>,
-            &'c attention::Context<&'static (), (), &'b Bias<Count>>,
-            &'s mut NormState,
-            Output = Rows<Width, Count>,
-        >,
+    Norm: Module<Rows<Width, Count>, Output = Rows<Width, Count>>,
 {
     type Output = Rows<Width, Count>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        state: &'s mut (EmbeddingState, [LayerState; LAYERS], NormState),
-        operands: &'b mut Operands<Width, Count, LAYERS>,
+        (operands, (), state): (
+            &'b mut Operands<Width, Count, LAYERS>,
+            (),
+            &'s mut [LayerState; LAYERS],
+        ),
     ) -> Self::Output {
         let Operands {
             tokens,
@@ -173,10 +147,35 @@ where
         };
         self.forward(
             device,
-            &context,
-            state,
-            ((&*tokens, &*positions), &mut *features, &mut *last),
+            (
+                ((&*tokens, &*positions), &mut *features, &mut *last),
+                &context,
+                state,
+            ),
         )
+    }
+}
+
+impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
+    Module<&'b mut Operands<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm>
+where
+    Self: for<'s> Module<
+            (
+                &'b mut Operands<Width, Count, LAYERS>,
+                (),
+                &'s mut [(); LAYERS],
+            ),
+            Output = Rows<Width, Count>,
+        >,
+{
+    type Output = Rows<Width, Count>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        operands: &'b mut Operands<Width, Count, LAYERS>,
+    ) -> Self::Output {
+        self.forward(device, (operands, (), &mut [(); LAYERS]))
     }
 }
 

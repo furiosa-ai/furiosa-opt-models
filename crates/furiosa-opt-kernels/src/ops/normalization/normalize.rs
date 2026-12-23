@@ -1,6 +1,6 @@
 //! `x / max(norm(x), epsilon)` per row: the Euclidean norm, as `torch.nn.functional.normalize`.
 
-use crate::Op;
+use crate::Module;
 use furiosa_opt_std::prelude::*;
 
 /// Divide each row by max(its Euclidean norm, epsilon); zero preserves unclamped division.
@@ -12,7 +12,7 @@ pub struct Normalize {
 }
 
 impl<W: AxisName, N: AxisName>
-    Op<(
+    Module<(
         &HbmTensor<f32, m![1], m![N, W]>,
         &HbmTensor<f32, m![1], m![1]>,
     )> for Normalize
@@ -31,7 +31,7 @@ impl<W: AxisName, N: AxisName>
     }
 }
 
-impl<W: AxisName, N: AxisName> Op<&HbmTensor<f32, m![1], m![N, W]>> for Normalize {
+impl<W: AxisName, N: AxisName> Module<&HbmTensor<f32, m![1], m![N, W]>> for Normalize {
     type Output = HbmTensor<f32, m![1], m![N, W]>;
 
     fn forward(&self, device: &mut Device, rows: &HbmTensor<f32, m![1], m![N, W]>) -> Self::Output {
@@ -39,7 +39,7 @@ impl<W: AxisName, N: AxisName> Op<&HbmTensor<f32, m![1], m![N, W]>> for Normaliz
     }
 }
 
-impl<W: AxisName, N: AxisName> Op<&mut HbmTensor<f32, m![1], m![N, W]>> for Normalize {
+impl<W: AxisName, N: AxisName> Module<&mut HbmTensor<f32, m![1], m![N, W]>> for Normalize {
     type Output = HbmTensor<f32, m![1], m![N, W]>;
 
     fn forward(
@@ -52,7 +52,7 @@ impl<W: AxisName, N: AxisName> Op<&mut HbmTensor<f32, m![1], m![N, W]>> for Norm
 }
 
 impl<W: AxisName, N: AxisName>
-    Op<&mut (
+    Module<&mut (
         HbmTensor<f32, m![1], m![N, W]>,
         HbmTensor<f32, m![1], m![1]>,
     )> for Normalize

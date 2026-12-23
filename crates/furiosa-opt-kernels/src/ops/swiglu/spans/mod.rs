@@ -69,11 +69,11 @@ mod tests {
     ) -> Rows<H>
     where
         Down<I>: AxisName,
-        Mlp<H, I, F, D>: for<'x, 's> Module<&'x Tile<H>, (), &'s mut (), Output = Tile<H>>,
+        Mlp<H, I, F, D>: for<'x> Module<&'x Tile<H>, Output = Tile<H>>,
     {
         let live = Live::<(), Span>::read(rows);
         let tile = live.with(input.fill(&mut *device, live));
-        let output = mlp.forward(&mut *device, (), &mut (), &tile);
+        let output = mlp.forward(&mut *device, &tile);
         let mut stored = Rows::<H>::new();
         stored.spill(&mut *device, output.value(), live);
         stored
@@ -220,7 +220,7 @@ mod tests {
         tolerance: f64,
     ) where
         Down<I>: AxisName,
-        Mlp<H, I, F, D>: for<'x, 's> Module<&'x Tile<H>, (), &'s mut (), Output = Tile<H>>,
+        Mlp<H, I, F, D>: for<'x> Module<&'x Tile<H>, Output = Tile<H>>,
     {
         let hidden = H::SIZE;
         let mut values = random(Span::SIZE * hidden, 0x2545_f491_4f6c_dd1d);

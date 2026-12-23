@@ -22,64 +22,90 @@ pub(crate) struct Embedded<X> {
     pub(crate) hidden: X,
 }
 
-/// The state holds the embedding's slot, then the body's; a borrowed input embeds by reference.
-impl<'s, 'x, I, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<&'x I, Env, &'s mut (EmbeddingState, BodyState)> for Backbone<Embedding, Body>
+/// A borrowed input embeds by reference before entering the body.
+impl<'x, I, X, Y, BodyState, Embedding, Body, Env> Module<(&'x I, Env, BodyState)>
+    for Backbone<Embedding, Body>
 where
-    Embedding: Module<&'x I, Env, &'s mut EmbeddingState, Output = X>,
-    Body: Module<X, Env, &'s mut BodyState, Output = Y>,
+    Embedding: Module<&'x I, Output = X>,
+    Body: Module<(X, Env, BodyState), Output = Y>,
 {
     type Output = Y;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (embedding, body): &'s mut (EmbeddingState, BodyState),
-        input: &'x I,
-    ) -> Y {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
-        self.body.forward(device, env, body, hidden)
+    fn forward(&self, device: &mut Device, (input, env, body): (&'x I, Env, BodyState)) -> Y {
+        let hidden = self.embedding.forward(&mut *device, input);
+        self.body.forward(device, (hidden, env, body))
     }
 }
 
 /// An input pair, such as tokens with their live rows or images, embeds as one input.
-impl<'s, K, I, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<(K, I), Env, &'s mut (EmbeddingState, BodyState)> for Backbone<Embedding, Body>
+impl<K, I, X, Y, BodyState, Embedding, Body, Env> Module<((K, I), Env, BodyState)>
+    for Backbone<Embedding, Body>
 where
-    Embedding: Module<(K, I), Env, &'s mut EmbeddingState, Output = X>,
-    Body: Module<X, Env, &'s mut BodyState, Output = Y>,
+    Embedding: Module<(K, I), Output = X>,
+    Body: Module<(X, Env, BodyState), Output = Y>,
 {
     type Output = Y;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (embedding, body): &'s mut (EmbeddingState, BodyState),
-        input: (K, I),
-    ) -> Y {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
-        self.body.forward(device, env, body, hidden)
+    fn forward(&self, device: &mut Device, (input, env, body): ((K, I), Env, BodyState)) -> Y {
+        let hidden = self.embedding.forward(&mut *device, input);
+        self.body.forward(device, (hidden, env, body))
     }
 }
 
-/// Supplied rows skip the embedding; its slot is unused.
-impl<'s, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<Embedded<X>, Env, &'s mut (EmbeddingState, BodyState)> for Backbone<Embedding, Body>
+/// Supplied rows skip the embedding.
+impl<X, Y, BodyState, Embedding, Body, Env> Module<(Embedded<X>, Env, BodyState)>
+    for Backbone<Embedding, Body>
 where
-    Body: Module<X, Env, &'s mut BodyState, Output = Y>,
+    Body: Module<(X, Env, BodyState), Output = Y>,
 {
     type Output = Y;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (_, body): &'s mut (EmbeddingState, BodyState),
-        Embedded { hidden }: Embedded<X>,
+        (Embedded { hidden }, env, body): (Embedded<X>, Env, BodyState),
     ) -> Y {
-        self.body.forward(device, env, body, hidden)
+        self.body.forward(device, (hidden, env, body))
+    }
+}
+
+impl<'s, 'x, I, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
+    Module<(&'x I, Env, &'s mut EmbeddingState, &'s mut BodyState)> for Backbone<Embedding, Body>
+where
+    Embedding: Module<(&'x I, Env, &'s mut EmbeddingState), Output = X>,
+    Body: Module<(X, Env, &'s mut BodyState), Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, embedding, body): (&'x I, Env, &'s mut EmbeddingState, &'s mut BodyState),
+    ) -> Y {
+        let hidden = self
+            .embedding
+            .forward(&mut *device, (input, env, embedding));
+        self.body.forward(device, (hidden, env, body))
+    }
+}
+
+impl<'s, K, I, X, Y, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
+    Module<((K, I), Env, &'s mut EmbeddingState, &'s mut BodyState)> for Backbone<Embedding, Body>
+where
+    Embedding: Module<((K, I), Env, &'s mut EmbeddingState), Output = X>,
+    Body: Module<(X, Env, &'s mut BodyState), Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, embedding, body): ((K, I), Env, &'s mut EmbeddingState, &'s mut BodyState),
+    ) -> Y {
+        let hidden = self
+            .embedding
+            .forward(&mut *device, (input, env, embedding));
+        self.body.forward(device, (hidden, env, body))
     }
 }
 
@@ -98,44 +124,44 @@ mod tests {
     struct Layer(i32);
     struct Norm(i32);
 
-    impl<Env> Module<&Id, Env, &mut ()> for Embedding {
+    impl Module<&Id> for Embedding {
         type Output = Hidden;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), id: &Id) -> Hidden {
+        fn forward(&self, _: &mut Device, id: &Id) -> Hidden {
             Hidden(self.0[id.0])
         }
     }
 
-    impl<Env> Module<&Hidden, Env, &mut ()> for Scale {
+    impl Module<&Hidden> for Scale {
         type Output = Hidden;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), hidden: &Hidden) -> Hidden {
+        fn forward(&self, _: &mut Device, hidden: &Hidden) -> Hidden {
             Hidden(hidden.0 * self.0)
         }
     }
 
-    impl<Env: Copy> Module<&Id, Env, &mut ()> for ScaledEmbedding {
+    impl Module<&Id> for ScaledEmbedding {
         type Output = Hidden;
 
-        fn forward(&self, device: &mut Device, env: Env, _: &mut (), id: &Id) -> Hidden {
-            let embedded = self.0.forward(&mut *device, env, &mut (), id);
-            self.1.forward(device, env, &mut (), &embedded)
+        fn forward(&self, device: &mut Device, id: &Id) -> Hidden {
+            let embedded = self.0.forward(&mut *device, id);
+            self.1.forward(device, &embedded)
         }
     }
 
-    impl<Env> Module<Hidden, Env, &mut i32> for Layer {
+    impl<Env> Module<(Hidden, Env, &mut i32)> for Layer {
         type Output = Hidden;
 
-        fn forward(&self, _: &mut Device, _: Env, effects: &mut i32, hidden: Hidden) -> Hidden {
+        fn forward(&self, _: &mut Device, (hidden, _, effects): (Hidden, Env, &mut i32)) -> Hidden {
             *effects += 1;
             Hidden(hidden.0 + self.0)
         }
     }
 
-    impl<Env> Module<&Hidden, Env, &mut ()> for Norm {
+    impl Module<&Hidden> for Norm {
         type Output = Hidden;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), hidden: &Hidden) -> Hidden {
+        fn forward(&self, _: &mut Device, hidden: &Hidden) -> Hidden {
             Hidden(hidden.0 * self.0)
         }
     }
@@ -157,14 +183,14 @@ mod tests {
             },
             Norm(2),
         );
-        let mut state = (((), [0, 0]), ());
-        let Hidden(ids) = model.forward(&mut *device, (), &mut state, &Id(0));
+        let mut state = [0, 0];
+        let Hidden(ids) = model.forward(&mut *device, (&Id(0), (), &mut state));
         let Hidden(embedded) =
-            model.forward(device, (), &mut state, Embedded { hidden: Hidden(21) });
+            model.forward(device, (Embedded { hidden: Hidden(21) }, (), &mut state));
         assert_eq!(
             (ids, embedded),
             ((7 * 3 + 5 + 11) * 2, (7 * 3 + 5 + 11) * 2)
         );
-        assert_eq!(state.0.1, [2, 2]);
+        assert_eq!(state, [2, 2]);
     }
 }

@@ -21,7 +21,7 @@ use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{Held, Late, Scale, Scales, W4A4, W4A16};
 use crate::tensor::memory::Memory;
 use crate::tensor::{axis::Tile, live::Live};
-use crate::{Op, tensor::parallel::Chip};
+use crate::{Module, tensor::parallel::Chip};
 use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
@@ -99,7 +99,7 @@ type Batched<I, R> = Quantization<
 type Scalar<I, O> = VrfTensor<f32, Chip, Clusters<O>, Owners<I, O>, m![1 # 8]>;
 
 /// BF16 rows enter the contraction as they are.
-impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, Staged<I, O, R>)> for W4A16 {
+impl<I: AxisName, O: AxisName, R: AxisName> Module<(Live<(), R>, Staged<I, O, R>)> for W4A16 {
     type Output = Staged<I, O, R>;
 
     fn forward(&self, _: &mut Device, (_, rows): (Live<(), R>, Staged<I, O, R>)) -> Self::Output {
@@ -109,7 +109,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> Op<(Live<(), R>, Staged<I, O, R>)> f
 
 /// The live rows with each element replaced by its E2M1 code times its block's E4M3 scale, every
 /// row under its own block scales, as the single-row quantizer does.
-impl<I: AxisName, O: AxisName, R: AxisName, Y: Memory> Op<(Live<(), R>, Staged<I, O, R>)>
+impl<I: AxisName, O: AxisName, R: AxisName, Y: Memory> Module<(Live<(), R>, Staged<I, O, R>)>
     for W4A4<Y>
 where
     Held<Y>: Borrow<Scale>,
@@ -152,13 +152,13 @@ where
 }
 
 /// The live rows of a launch in HBM through one projection, into HBM.
-impl<I: AxisName, O: AxisName, R: AxisName, A, K, V, Y: Memory> Op<(Live<(), R>, &Rows<R, I>)>
+impl<I: AxisName, O: AxisName, R: AxisName, A, K, V, Y: Memory> Module<(Live<(), R>, &Rows<R, I>)>
     for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
 where
     K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
     V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
-    A: Op<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Rows<R, O>;
 
@@ -175,13 +175,13 @@ where
 /// The live rows of a launch on chip through one projection, into the feature slices the next
 /// projection reads; the projected rows keep the launch's live rows.
 impl<'x, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, F: M, K, V, Y: Memory>
-    Op<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
+    Module<&'x Live<DmTensor<bf16, Chip, C, S, m![R, { F }]>, R>>
     for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
 where
     K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
     V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
-    A: Op<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Live<Spread<O, R>, R>;
 
@@ -198,7 +198,7 @@ where
 /// The live rows of a launch read in place from any on-chip placement through one projection,
 /// into the feature slices the next projection reads.
 impl<'v, I: AxisName, O: AxisName, R: AxisName, A, C: M, S: M, E: M, K, V, Y: Memory>
-    Op<(
+    Module<(
         Live<PhantomData<R>, R>,
         DmTensorView<'v, bf16, Chip, C, S, E>,
     )> for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
@@ -206,7 +206,7 @@ where
     K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
     V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
-    A: Op<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+    A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
 {
     type Output = Live<Spread<O, R>, R>;
 
@@ -240,7 +240,7 @@ where
         staged: DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Part<I> }]>,
     ) -> DmTensor<bf16, Chip, Clusters<O>, Reduced<I, O>, m![R, O % ({ Block<I, O> })]>
     where
-        A: Op<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+        A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
     {
         // Batch `batch` of the rows, in the form they enter the contraction, as its lanes.
         let fill = |device: &mut Device,
@@ -399,7 +399,7 @@ where
         staged: DmTensor<bf16, Chip, Clusters<O>, Owners<I, O>, m![R, { Part<I> }]>,
     ) -> Live<Spread<O, R>, R>
     where
-        A: Op<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
+        A: Module<(Live<(), R>, Staged<I, O, R>), Output = Staged<I, O, R>>,
     {
         let mut output = DmTensor::new();
         self.project(device, live, staged)

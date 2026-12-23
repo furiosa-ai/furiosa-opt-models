@@ -105,27 +105,16 @@ pub struct BlockedHeadProjection<Projection, View> {
     pub reshape: Reshape<View>,
 }
 
-impl<I, Projection, View> !crate::Op<I> for BlockedHeadProjection<Projection, View> {}
-
-impl<'s, I, Y, O, ProjectionState, ViewState, Projection, View, Env: Copy>
-    Module<I, Env, &'s mut (ProjectionState, ViewState)> for BlockedHeadProjection<Projection, View>
+impl<I, Y, O, Projection, View> Module<I> for BlockedHeadProjection<Projection, View>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
-    Reshape<View>: Module<Y, Env, &'s mut ViewState, Output = O>,
+    Projection: Module<I, Output = Y>,
+    Reshape<View>: Module<Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, reshape): &'s mut (ProjectionState, ViewState),
-        input: I,
-    ) -> O {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        self.reshape.forward(device, env, reshape, projected)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        self.reshape.forward(device, projected)
     }
 }
 

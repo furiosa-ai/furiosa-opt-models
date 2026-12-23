@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use core::marker::PhantomData;
 
 pub(super) type Staged<Intermediate, Rows> = HbmTensor<
@@ -32,7 +31,7 @@ pub(super) type StagedScales<Intermediate, Rows> = HbmTensor<
 pub(super) struct StagePanel;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Spread<Intermediate, Rows, f8e4m3>,
         usize,
         &'a mut Staged<Intermediate, Rows>,
@@ -62,7 +61,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName>
 pub(super) struct CopyPanel;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Staged<Intermediate, Rows>,
         &'a mut Activation<Hidden, Intermediate, Rows>,
     )> for CopyPanel
@@ -94,7 +93,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
 pub(super) struct StageScales;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a SpreadScale<Intermediate, Rows>,
         &'a mut StagedScales<Intermediate, Rows>,
     )> for StageScales
@@ -120,7 +119,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName>
 pub(super) struct CopyScales;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a StagedScales<Intermediate, Rows>,
         usize,
         &'a mut Scale<Hidden, Intermediate, Rows>,
@@ -162,7 +161,7 @@ pub(super) type Stores<Intermediate, Rows> = m![
 pub(super) struct StoreTiles;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Halves<Intermediate, Rows>,
         usize,
         &'a mut HbmTensor<bf16, Chip, Stores<Intermediate, Rows>>,
@@ -205,7 +204,7 @@ pub(super) type ProductStore<I, R, Outer, Inner> = m![
 pub(super) struct LoadProduct<Hidden>(pub(super) PhantomData<Hidden>);
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a HbmTensor<bf16, Chip, Chunks<Intermediate, Rows>>,
         usize,
         (usize, usize),

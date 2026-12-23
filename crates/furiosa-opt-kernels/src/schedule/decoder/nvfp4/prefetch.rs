@@ -41,7 +41,7 @@ impl<'a, const INVARIANT: bool> Points<Device> for Head<'a, INVARIANT> {
         let (value, norm) = if self.enabled {
             (
                 qkv::prepare::<_, _, INVARIANT>(device, &self.qkv.value.0, self.rows),
-                crate::Op::forward(&crate::ops::normalization::span::Stage, device, self.norm),
+                Module::forward(&crate::ops::normalization::span::Stage, device, self.norm),
             )
         } else {
             (Weight::empty(), RmsNorm::new(DmTensor::new()))

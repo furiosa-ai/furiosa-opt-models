@@ -16,12 +16,10 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct PassCondition;
 
-impl<X> !crate::Op<X> for PassCondition {}
-
-impl<X, Env> Module<X, Env, &mut ()> for PassCondition {
+impl<X, Env> Module<(X, Env, &mut ())> for PassCondition {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+    fn forward(&self, _: &mut Device, (input, _, _): (X, Env, &mut ())) -> X {
         input
     }
 }
@@ -30,12 +28,10 @@ impl<X, Env> Module<X, Env, &mut ()> for PassCondition {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct SelectNoise;
 
-impl<X> !crate::Op<X> for SelectNoise {}
-
-impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for SelectNoise {
+impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for SelectNoise {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (noise, _): (X, Y)) -> X {
+    fn forward(&self, _: &mut Device, ((noise, _), _, _): ((X, Y), Env, &mut ())) -> X {
         noise
     }
 }
@@ -62,27 +58,29 @@ pub struct Decode {
     pub denormalize: Denormalize,
 }
 
-impl<I> !crate::Op<I> for Decode {}
-
-impl<'s, I, S, D, O, ScaleState, DecoderState, DenormalizeState, Env: Copy>
-    Module<I, Env, &'s mut (ScaleState, (DecoderState, DenormalizeState))> for Decode
+impl<I, S, D, O> Module<I> for Decode
 where
-    Scale<guidance::Factor>: Module<I, Env, &'s mut ScaleState, Output = S>,
-    Decoder: for<'a> Module<&'a S, Env, &'s mut DecoderState, Output = D>,
-    Denormalize: for<'d> Module<&'d D, Env, &'s mut DenormalizeState, Output = O>,
+    Scale<guidance::Factor>: Module<I, Output = S>,
+    Decoder: for<'a> Module<&'a S, Output = D>,
+    Denormalize: for<'d> Module<&'d D, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (scale, (decoder, denormalize)): &'s mut (ScaleState, (DecoderState, DenormalizeState)),
-        input: I,
-    ) -> O {
-        let scaled = self.scale.forward(&mut *device, env, scale, input);
-        let decoded = self.decoder.forward(&mut *device, env, decoder, &scaled);
-        self.denormalize.forward(device, env, denormalize, &decoded)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let scaled = self.scale.forward(&mut *device, input);
+        let decoded = self.decoder.forward(&mut *device, &scaled);
+        self.denormalize.forward(device, &decoded)
+    }
+}
+
+impl<I, O, Env> Module<(I, Env, &mut ())> for Decode
+where
+    Self: Module<I, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, _, _): (I, Env, &mut ())) -> O {
+        self.forward(device, input)
     }
 }
 

@@ -62,14 +62,14 @@ mod tests {
             ) -> Projected {
                 let live = Live::<(), All>::read(count);
                 let mut stored = Projected::new();
-                let mut landed = projection.forward(&mut *device, (), &mut (), Begin(()));
-                projection.forward(&mut *device, (), &mut (), &mut landed);
+                let mut landed = projection.forward(&mut *device, Begin(()));
+                projection.forward(&mut *device, &mut landed);
                 for span in 0..live.count::<Span>() {
                     let tile = live.tile::<Span>(span);
                     let begun = Begin(Begin((&mut landed, tile.with(attended))));
-                    let begun = projection.forward(&mut *device, (), &mut (), begun);
-                    let begun = projection.forward(&mut *device, (), &mut (), begun);
-                    let rows = projection.forward(&mut *device, (), &mut (), begun);
+                    let begun = projection.forward(&mut *device, begun);
+                    let begun = projection.forward(&mut *device, begun);
+                    let rows = projection.forward(&mut *device, (begun, &mut ()));
                     stored.spill(&mut *device, &rows, tile);
                 }
                 stored
@@ -92,14 +92,14 @@ mod tests {
         let live = Live::<(), All>::read(count);
         let mut stored = Projected::<W>::new();
         // The dense weights land nothing: each span's last step reads them from HBM.
-        projection.forward(&mut *device, (), &mut (), Begin(()));
-        projection.forward(&mut *device, (), &mut (), &mut ());
+        projection.forward(&mut *device, Begin(()));
+        projection.forward(&mut *device, &mut ());
         for span in 0..live.count::<Span>() {
             let tile = live.tile::<Span>(span);
             let begun = Begin(Begin((&mut (), tile.with(attended))));
-            let begun = projection.forward(&mut *device, (), &mut (), begun);
-            let begun = projection.forward(&mut *device, (), &mut (), begun);
-            let rows = projection.forward(&mut *device, (), &mut (), begun);
+            let begun = projection.forward(&mut *device, begun);
+            let begun = projection.forward(&mut *device, begun);
+            let rows = projection.forward(&mut *device, (begun, &mut ()));
             stored.spill(&mut *device, &rows, tile);
         }
         stored

@@ -3,42 +3,27 @@ use crate::Module;
 
 /// Attends each wide row of `items` over its history in `pool` into `attended`, 16 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Waves: AxisName,
-    Rows: AxisName,
-    H,
-    S,
-    Env: Copy,
->
-    Module<
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows: AxisName, H, S>
+    Module<(
         (
-            (
-                &HeadRows<Rows, KvHeads, Groups, Head>,
-                &mut HeadRows<Rows, KvHeads, Groups, Head>,
-            ),
-            (
-                &Wide<KvHeads, Head, Waves>,
-                Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
-            ),
-            ((&H, &mut S), usize),
+            &HeadRows<Rows, KvHeads, Groups, Head>,
+            &mut HeadRows<Rows, KvHeads, Groups, Head>,
         ),
-        Env,
-        &mut (),
-    > for Attention<KvHeads, Groups, Head>
+        (
+            &Wide<KvHeads, Head, Waves>,
+            Shape,
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        ),
+        ((&H, &mut S), usize),
+    )> for Attention<KvHeads, Groups, Head>
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
             (
                 &HeadRows<Rows, KvHeads, Groups, Head>,
@@ -52,9 +37,8 @@ where
             ((&H, &mut S), usize),
         ),
     ) {
-        self.run_wide::<Waves, Rows, H, S, Env, false>(
+        self.run_wide::<Waves, Rows, H, S, false>(
             context,
-            env,
             (query, attended),
             (items, shape, pool),
             (boundary, state, guests),
@@ -63,17 +47,9 @@ where
 }
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
-    pub(in super::super) fn run_wide<
-        Waves: AxisName,
-        Rows: AxisName,
-        H,
-        S,
-        Env: Copy,
-        const SINGLE: bool,
-    >(
+    pub(in super::super) fn run_wide<Waves: AxisName, Rows: AxisName, H, S, const SINGLE: bool>(
         &self,
         context: &mut Device,
-        env: Env,
         (query, attended): (
             &HeadRows<Rows, KvHeads, Groups, Head>,
             &mut HeadRows<Rows, KvHeads, Groups, Head>,
@@ -86,7 +62,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         (boundary, state, guests): (&H, &mut S, usize),
     ) -> Self::WideRounded<Waves>
     where
-        H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+        H: for<'s> Module<&'s mut S, Output = ()>,
     {
         // Wave `wave`'s history, in flight.
         let history = |context: &mut Device, wave: usize| -> Self::WideInDm {
@@ -104,7 +80,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 offset: 0,
                 sparse: PhantomData::<m![Time]>,
             };
-            pool.0.forward(&mut *context, env, &mut (), prefix)
+            pool.0.forward(&mut *context, prefix)
         };
         // Pair `pair`'s queries written in their half of `queries`: a column's query puts one
         // (head, group) row on a token slice, which its chain spreads over the column on chip.
@@ -281,7 +257,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                         rounded,
                     )
                 };
-            boundary.forward(&mut *context, env, &mut (), &mut *state);
+            boundary.forward(&mut *context, &mut *state);
             chain(context, &queries, &in_dm, (0, &mut rounded));
             rounded
         } else {
@@ -331,7 +307,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                     let first = chain(context, &queries, &in_dm, (rest - 1, &mut rounded));
                     keep(context, rest - 1, first, &mut kept);
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, env, &mut (), &mut *state);
+                        boundary.forward(&mut *context, &mut *state);
                     }
                     let second = chain(context, &queries, &other, (rest, &mut rounded));
                     store(context, rest / 2, &rounded, attended.view_mut());
@@ -341,7 +317,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 // sinks.
                 for _ in 0..1 - rest % 2 {
                     for _ in 0..guests {
-                        boundary.forward(&mut *context, env, &mut (), &mut *state);
+                        boundary.forward(&mut *context, &mut *state);
                     }
                     let only = chain(context, &queries, &in_dm, (rest, &mut rounded));
                     store(context, rest / 2, &rounded, attended.view_mut());
@@ -349,12 +325,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 }
                 for tile in 0..shape.merges {
                     let merge = (&kept.0, &kept.1);
-                    self.forward(
-                        &mut *context,
-                        env,
-                        &mut (),
-                        (items, merge, tile, attended.view_mut()),
-                    );
+                    self.forward(&mut *context, (items, merge, tile, attended.view_mut()));
                 }
             }
             Self::WideRounded::<Waves>::new()

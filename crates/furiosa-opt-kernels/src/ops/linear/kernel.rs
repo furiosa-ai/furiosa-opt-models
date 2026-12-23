@@ -2,7 +2,7 @@ use crate::tensor::mapping;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 
-use crate::Op;
+use crate::Module;
 use crate::specialize::contraction::{self, BAND, Routing};
 use furiosa_opt_std::prelude;
 use furiosa_opt_std::prelude::*;
@@ -338,7 +338,7 @@ impl<'v, X: M, ViewElements: M> Source for HbmTensorView<'v, bf16, X, ViewElemen
 
 struct Stage<In, Out, Rows, B>(PhantomData<(In, Out, Rows, B)>);
 
-impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source> crate::Op<V>
+impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source> crate::Module<V>
     for Stage<In, Out, Rows, B>
 {
     type Output = Staged<In, Out, Rows, V::Chips>;
@@ -372,7 +372,7 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName, V: Source> crate:
     }
 }
 
-impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Op<(usize, PhantomData<B>)>
+impl<In: AxisName, Out: AxisName, Rows: AxisName, X: M, B: AxisName> Module<(usize, PhantomData<B>)>
     for Staged<In, Out, Rows, X>
 {
     type Output = Lanes<In, Out, Rows, B, X>;
@@ -479,7 +479,8 @@ pub(crate) trait Tiling<In: AxisName, Out: AxisName>: 'static {
     ) -> DmTensor<D, X, Self::Cluster, Self::Slices, E>;
 }
 
-impl<In, Out, Rows, V, U, W, Group> Op<(Live<PhantomData<Rows>, Rows>, V, Group)> for Affine<W, ()>
+impl<In, Out, Rows, V, U, W, Group> Module<(Live<PhantomData<Rows>, Rows>, V, Group)>
+    for Affine<W, ()>
 where
     In: AxisName,
     Out: AxisName,
@@ -726,7 +727,7 @@ impl<Rows: AxisName, In: AxisName> Stored
 /// stored, and the projected rows are written at their rows of the window, which starts with the
 /// live rows' first band. The live rows start at a band, and a band past them costs nothing, so a
 /// few live rows of a wide envelope cost one band.
-impl<'i, 'o, In, Out, Rows, Window, S, O, W> Op<(Live<(), Rows>, &'i S, &'o mut O)>
+impl<'i, 'o, In, Out, Rows, Window, S, O, W> Module<(Live<(), Rows>, &'i S, &'o mut O)>
     for Affine<W, ()>
 where
     In: AxisName,
@@ -765,7 +766,7 @@ where
 /// Every row of an HBM envelope into `output` as unrounded FP32 sums: each weight tile `tile(at)`
 /// loads once, and every band of rows is written beside it.
 impl<'i, 'o, In: AxisName, Out: AxisName, Chips: M, Rows: AxisName, T>
-    Op<(
+    Module<(
         &'i HbmTensor<bf16, Chips, m![Rows, In]>,
         &'o mut HbmTensor<f32, Chips, m![Rows, Out]>,
     )> for Linear<In, Out, Chips, T>
@@ -1258,7 +1259,7 @@ type Offsets<In, Out, X = m![1]> = VrfTensor<
 pub(crate) struct Biased<Rows>(pub(crate) PhantomData<Rows>);
 
 impl<'i, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, E: M, X: M>
-    Op<(
+    Module<(
         (
             &HbmTensor<bf16, X, m![Out, In]>,
             &HbmTensor<f32, X, m![Out, 1 # 8]>,

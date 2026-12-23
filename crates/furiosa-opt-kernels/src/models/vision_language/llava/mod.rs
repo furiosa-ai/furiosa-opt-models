@@ -40,65 +40,46 @@ pub type Model = text::CausalLm<
     language::HeadProjection,
 >;
 
-impl<const N: usize> Module<&mut Context<'_, [(vision::Context, Offset); N]>, (), &mut ()>
-    for Model
-{
+impl<const N: usize> Module<&mut Context<'_, [(vision::Context, Offset); N]>> for Model {
     type Output = HbmTensor<bf16, m![1], m![Vocabulary]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        _: &mut (),
         context: &mut Context<'_, [(vision::Context, Offset); N]>,
     ) -> Self::Output {
         let (caches, attention) = &mut context.states;
-        let layers = caches.each_mut().map(|cache| {
-            (
-                (Default::default(), cache, Default::default()),
-                Default::default(),
-            )
-        });
-        let mut state = (((Default::default(), layers), ()), Default::default());
+        let mut layers = caches.each_mut();
         self.forward(
             device,
-            &*attention,
-            &mut state,
-            (&context.token, &mut context.images),
+            (
+                (&context.token, &mut context.images),
+                &*attention,
+                &mut [(); vision::SELECTED],
+                &mut layers,
+            ),
         )
     }
 }
 
-impl<const N: usize> Module<&mut Context<'_, [(vision::Rows, Offset); N]>, (), &mut ()> for Model {
+impl<const N: usize> Module<&mut Context<'_, [(vision::Rows, Offset); N]>> for Model {
     type Output = HbmTensor<bf16, m![1], m![Vocabulary]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        _: &mut (),
         context: &mut Context<'_, [(vision::Rows, Offset); N]>,
     ) -> Self::Output {
         let (caches, attention) = &mut context.states;
-        let layers = caches.each_mut().map(|cache| {
-            (
-                (Default::default(), cache, Default::default()),
-                Default::default(),
-            )
-        });
-        // Encoded rows skip the image tower and its projector, so their slots are units.
-        let mut state = (
-            (
-                ((Default::default(), (), (), Default::default()), layers),
-                (),
-            ),
-            Default::default(),
-        );
+        let mut layers = caches.each_mut();
         self.forward(
             device,
-            &*attention,
-            &mut state,
-            (&context.token, &context.images),
+            (
+                (&context.token, &context.images),
+                &*attention,
+                &mut (),
+                &mut layers,
+            ),
         )
     }
 }
@@ -114,18 +95,16 @@ type Merge = multimodal::Replace<Selection>;
 #[derive(DeviceSend)]
 pub struct Selection;
 
-impl<I> !crate::Op<I> for Selection {}
-
-impl<I, Selected, Out, Env: Copy> Module<I, Env, &mut ()> for Selection
+impl<I, Selected, Out> Module<I> for Selection
 where
-    Gather: for<'s> Module<I, Env, &'s mut (), Output = Selected>,
-    Reshape<m![Hidden]>: for<'x, 's> Module<&'x Selected, Env, &'s mut (), Output = Out>,
+    Gather: Module<I, Output = Selected>,
+    Reshape<m![Hidden]>: for<'x> Module<&'x Selected, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let selected = Gather.forward(&mut *device, env, &mut (), input);
-        Reshape::<m![Hidden]>::default().forward(device, env, &mut (), &selected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let selected = Gather.forward(&mut *device, input);
+        Reshape::<m![Hidden]>::default().forward(device, &selected)
     }
 }
 

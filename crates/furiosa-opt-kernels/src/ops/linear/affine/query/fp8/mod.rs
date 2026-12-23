@@ -7,7 +7,7 @@ use crate::ops::linear::query::group::Group;
 use crate::ops::normalization::Scaled;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
-use crate::{Op, ops::linear::Affine};
+use crate::{Module, ops::linear::Affine};
 pub(crate) use activation::{Fill, Quantize, RowScales};
 use furiosa_opt_std::prelude::*;
 pub(crate) use spread::{PairRows, PairScales, Stage};
@@ -94,7 +94,8 @@ pub(crate) struct Counted<'a, Hidden: AxisName, G: Group, Heads: AxisName, Sprea
 /// The projection of a period's rows, known up to each row's scale and each head's, which the
 /// head norm cancels.
 impl<Hidden: AxisName, Head: AxisName, G: Group, Heads: AxisName, Spread: M, Local: M>
-    Op<Counted<'_, Hidden, G, Heads, Spread, Local>> for Affine<&Weight<Hidden, Heads, Head>, ()>
+    Module<Counted<'_, Hidden, G, Heads, Spread, Local>>
+    for Affine<&Weight<Hidden, Heads, Head>, ()>
 {
     type Output = Scaled<Output<G, Heads, Head, Spread, Local>>;
 

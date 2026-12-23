@@ -12,7 +12,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::convolution::frames::{Frames, Window, Zero};
 use crate::ops::convolution::input::{Latent, Lifted};
@@ -42,7 +42,7 @@ pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = Bias<C1024, C
 }
 
 /// Reuse the public dense convolution, including its FP32 accumulation and zero output pads.
-impl<'x, D, S: Window, C: M, T, B> Op<&'x Frames<D, Lifted, S, C>> for Folded<C, T, B>
+impl<'x, D, S: Window, C: M, T, B> Module<&'x Frames<D, Lifted, S, C>> for Folded<C, T, B>
 where
     D: MaterializableScalar + FetchCast<bf16>,
     T: Borrow<HbmTensor<bf16, C, Layout>>,

@@ -1,5 +1,6 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
+use crate::Module;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::{ByteOffset, Offset};
@@ -19,7 +20,6 @@ use crate::tensor::{
     axis::{self, Lanes},
     live::Live,
 };
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use std::borrow::{Borrow, Cow};
@@ -250,7 +250,7 @@ where
 }
 
 /// Select one embedding row by its byte offset.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Op<&Offset<Chips>>
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Module<&Offset<Chips>>
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
     Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
@@ -268,21 +268,22 @@ where
 }
 
 /// Select the row of one token ID, at the byte offset of its row.
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Op<&HbmTensor<i32, Chips, m![1]>>
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
+    Module<&HbmTensor<i32, Chips, m![1]>> for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
     Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Hidden]>;
 
     fn forward(&self, device: &mut Device, id: &HbmTensor<i32, Chips, m![1]>) -> Self::Output {
-        let offset = Op::forward(&ByteOffset::<bf16, m![Hidden]>::default(), &mut *device, id);
-        Op::forward(self, device, &offset)
+        let offset = Module::forward(&ByteOffset::<bf16, m![Hidden]>::default(), &mut *device, id);
+        Module::forward(self, device, &offset)
     }
 }
 
 impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Parameter, Chips: M + 'static>
-    Op<&'x HbmTensor<i32, Chips, Packets<Rows>>> for Embedding<Vocabulary, Hidden, Chips, Parameter>
+    Module<&'x HbmTensor<i32, Chips, Packets<Rows>>>
+    for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
     Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
@@ -293,7 +294,7 @@ where
         device: &mut Device,
         ids: &'x HbmTensor<i32, Chips, Packets<Rows>>,
     ) -> Self::Output {
-        let offsets = Op::forward(
+        let offsets = Module::forward(
             &ByteOffset::<bf16, m![Hidden], m![Rows]>::default(),
             &mut *device,
             ids,
@@ -303,15 +304,8 @@ where
 }
 
 /// The rows of a launch's tokens in the decoder's feature mapping, with the launch's live rows.
-impl<
-    'x,
-    Vocabulary: AxisName,
-    Hidden: AxisName,
-    Rows: AxisName,
-    Parameter,
-    Env: Copy,
-    Chips: M + 'static,
-> Module<(&'x Ids<Rows, Chips>, Live<(), Rows>), Env, &mut ()>
+impl<'x, Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName, Parameter, Chips: M + 'static>
+    Module<(&'x Ids<Rows, Chips>, Live<(), Rows>)>
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
     Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
@@ -321,12 +315,10 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (ids, tiles): (&'x Ids<Rows, Chips>, Live<(), Rows>),
     ) -> Self::Output {
-        let rows = tiles.with(Module::forward(&self, &mut *device, env, &mut (), ids));
-        Module::forward(&Reorder::<Hidden>::default(), device, env, &mut (), rows)
+        let rows = tiles.with(Module::forward(&self, &mut *device, ids));
+        Module::forward(&Reorder::<Hidden>::default(), device, rows)
     }
 }
 
@@ -340,7 +332,7 @@ pub(crate) struct Launch<'a, Hidden: AxisName, Capacity: AxisName, Chips: M + 's
 /// The live rows' features: whole spans of whole rows, then blocks of feature tiles, then a last
 /// short gather, at the lengths of the specialized embedding gathers.
 impl<Vocabulary: AxisName, Hidden: AxisName, Capacity: AxisName, Parameter, Chips: M + 'static>
-    Op<Launch<'_, Hidden, Capacity, Chips>> for Embedding<Vocabulary, Hidden, Chips, Parameter>
+    Module<Launch<'_, Hidden, Capacity, Chips>> for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
     Parameter: Borrow<HbmTensor<bf16, Chips, m![Vocabulary, Hidden]>>,
 {
@@ -363,7 +355,7 @@ where
             }
             SPAN / 2 / slices
         };
-        let offsets = Op::forward(
+        let offsets = Module::forward(
             &ByteOffset::<bf16, m![Hidden], Packets<Capacity>>::default(),
             &mut *device,
             ids,
@@ -496,40 +488,32 @@ impl<Hidden> Default for Reorder<Hidden> {
     }
 }
 
-impl<Hidden: AxisName, Rows: AxisName, Env: Copy, Chips: M + 'static>
-    Module<Vectors<Hidden, Rows, Chips>, Env, &mut ()> for Reorder<Hidden>
+impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static> Module<Vectors<Hidden, Rows, Chips>>
+    for Reorder<Hidden>
 {
     type Output = Spread<Hidden, Rows, Chips>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: Vectors<Hidden, Rows, Chips>,
-    ) -> Self::Output {
-        mapping::Reorder::default().forward(device, env, &mut (), input)
+    fn forward(&self, device: &mut Device, input: Vectors<Hidden, Rows, Chips>) -> Self::Output {
+        mapping::Reorder::default().forward(device, input)
     }
 }
 
 /// Only the live rows: every row in one copy when every packet is live, else each serial step of
 /// the gathered rows that holds a live row; a later step's rows are left unwritten.
-impl<Hidden: AxisName, Rows: AxisName, Env: Copy, Chips: M + 'static>
-    Module<Live<Vectors<Hidden, Rows, Chips>, Rows>, Env, &mut ()> for Reorder<Hidden>
+impl<Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
+    Module<Live<Vectors<Hidden, Rows, Chips>, Rows>> for Reorder<Hidden>
 {
     type Output = Live<Spread<Hidden, Rows, Chips>, Rows>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         input: Live<Vectors<Hidden, Rows, Chips>, Rows>,
     ) -> Self::Output {
         let live = input.with(());
         let value = input.into_value();
         if live.count::<Lanes<Rows>>() == <Groups<Rows> as M>::SIZE {
-            return live.with(Module::forward(&self, device, env, &mut (), value));
+            return live.with(Module::forward(&self, device, value));
         }
         // Gathered rows split each step of `Lanes * Clusters` rows over clusters and slices, so a
         // step is the smallest copy.
@@ -559,7 +543,7 @@ impl<Hidden: AxisName, Rows: AxisName, Env: Copy, Chips: M + 'static>
 
 /// A launch's supplied rows in the decoder's feature mapping, with the launch's live rows.
 impl<'x, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(&'x HbmTensor<bf16, Chips, m![Rows, Hidden]>, Live<(), Rows>)> for Reorder<Hidden>
+    Module<(&'x HbmTensor<bf16, Chips, m![Rows, Hidden]>, Live<(), Rows>)> for Reorder<Hidden>
 {
     type Output = Live<Spread<Hidden, Rows, Chips>, Rows>;
 
@@ -585,7 +569,8 @@ impl<Weight> Lookup<Weight> {
 }
 
 impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<&HbmTensor<i32, Chips, m![Rows]>> for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
+    Module<&HbmTensor<i32, Chips, m![Rows]>>
+    for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
 {
     type Output = HbmTensor<D, Chips, m![Rows, Width]>;
 
@@ -605,7 +590,7 @@ pub struct Factorized<Table> {
 /// Each item's position row: the sum of its coordinates' table rows, read at the rows' byte
 /// offsets, in FP32 and rounded once.
 impl<'x, 't, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
-    Op<(
+    Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,
     )> for Factorized<&'t HbmTensor<D, Chips, m![{ P }, W]>>
@@ -620,15 +605,15 @@ impl<'x, 't, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
             &'x HbmTensor<i32, Chips, m![R]>,
         ),
     ) -> Self::Output {
-        let first = Op::forward(&Gather, &mut *device, (self.table, first));
-        let second = Op::forward(&Gather, &mut *device, (self.table, second));
-        Op::forward(&Add, device, (&first, &second))
+        let first = Module::forward(&Gather, &mut *device, (self.table, first));
+        let second = Module::forward(&Gather, &mut *device, (self.table, second));
+        Module::forward(&Add, device, (&first, &second))
     }
 }
 
 /// The owned table runs as its borrowed view.
 impl<'x, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
-    Op<(
+    Module<(
         &'x HbmTensor<i32, Chips, m![R]>,
         &'x HbmTensor<i32, Chips, m![R]>,
     )> for Factorized<HbmTensor<D, Chips, m![{ P }, W]>>
@@ -643,7 +628,7 @@ impl<'x, P: M, W: AxisName, R: AxisName, D: Float, Chips: M + 'static>
             &'x HbmTensor<i32, Chips, m![R]>,
         ),
     ) -> Self::Output {
-        Op::forward(&Factorized { table: &self.table }, device, offsets)
+        Module::forward(&Factorized { table: &self.table }, device, offsets)
     }
 }
 
@@ -652,13 +637,13 @@ mod tests {
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
+    use crate::Module;
     use crate::ops::normalization::{Blocked, RowMajor};
     use crate::tensor::axis::{Eight, Single, Sixteen};
     use crate::tensor::form::Weight;
     use crate::tensor::live::Live;
     use crate::tensor::parallel::{Parallelism, Replicated};
     use crate::tensor::{live::tests::count, scalar::Value};
-    use crate::{Module, Op};
 
     use super::{Embedding, Ids};
     use crate::tensor::mapping::Packets;
@@ -683,7 +668,7 @@ mod tests {
         ids: &Ids<Rows>,
         output: &mut HbmTensor<bf16, m![1], RowMajor<Hidden, Rows>>,
     ) {
-        Op::forward(embedding, &mut *device, ids)
+        Module::forward(embedding, &mut *device, ids)
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }
@@ -768,7 +753,7 @@ mod tests {
         ids: &Ids<Rows, Two>,
         output: &mut HbmTensor<bf16, Two, RowMajor<Hidden, Rows>>,
     ) {
-        Op::forward(embedding, &mut *device, ids)
+        Module::forward(embedding, &mut *device, ids)
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }
@@ -835,7 +820,7 @@ mod tests {
         output: &mut HbmTensor<bf16, Two, Blocked<Hidden, Capacity>>,
     ) {
         let count = Live::<(), Capacity>::read(rows);
-        Op::forward(
+        Module::forward(
             embedding,
             &mut *device,
             super::Launch { ids, count, output },
@@ -954,8 +939,6 @@ mod tests {
         Module::forward(
             &embedding,
             &mut *device,
-            (),
-            &mut (),
             (ids, Live::<(), Sixteen>::read(rows)),
         )
         .value()

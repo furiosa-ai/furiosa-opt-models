@@ -1,6 +1,6 @@
 //! Rows stored into HBM: whole from their projection feature slices, or by index into slots.
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::attention;
 use crate::ops::index::gather::RowStorage;
@@ -97,7 +97,7 @@ impl Store {
     }
 }
 
-impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Op<&Spread<Width, Rows, Chips>>
+impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Module<&Spread<Width, Rows, Chips>>
     for Store
 {
     type Output = HiddenRows<Chips, Width, Rows>;
@@ -114,7 +114,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Op<&Spread<Width, Rows
 /// Only the live rows: every row in one transfer when all are live, else each whole packet in
 /// one, then each row of a partial last packet alone; a later row of the output is left unwritten.
 impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         (&Spread<Width, Rows, Chips>, Live<(), Rows>),
         &mut HiddenRows<Chips, Width, Rows>,
     )> for Store
@@ -171,7 +171,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
 
 /// Only the live rows, into a new place.
 impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(&Spread<Width, Rows, Chips>, Live<(), Rows>)> for Store
+    Module<(&Spread<Width, Rows, Chips>, Live<(), Rows>)> for Store
 {
     type Output = HiddenRows<Chips, Width, Rows>;
 
@@ -187,7 +187,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
 }
 
 impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<&Live<Spread<Width, Rows, Chips>, Rows>> for Store
+    Module<&Live<Spread<Width, Rows, Chips>, Rows>> for Store
 {
     type Output = HiddenRows<Chips, Width, Rows>;
 
@@ -202,7 +202,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
 
 /// An HBM tensor into storage its caller owns, element for element.
 impl<D: MaterializableScalar, Chips: M, E: M>
-    Op<(&HbmTensor<D, Chips, E>, &mut HbmTensor<D, Chips, E>)> for Store
+    Module<(&HbmTensor<D, Chips, E>, &mut HbmTensor<D, Chips, E>)> for Store
 {
     type Output = ();
 
@@ -219,7 +219,7 @@ impl<D: MaterializableScalar, Chips: M, E: M>
 
 /// Copy a checked initialized prefix into equal-capacity storage, leaving its suffix untouched.
 impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
-    Op<(
+    Module<(
         &BlockPrefix<&HbmTensor<D, C, m![R, W]>, R, B>,
         &mut HbmTensor<D, C, m![R, W]>,
     )> for Store
@@ -251,7 +251,7 @@ impl<D: MaterializableScalar, R: AxisName, W: AxisName, C: M, B: AxisName>
 
 /// Tile `at` of an envelope's rows, `N` rows a tile, into storage its caller owns.
 impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M + 'static>
-    Op<(
+    Module<(
         &HbmTensor<D, Chips, m![{ Symbol<Tile<R, N>> }, S]>,
         (&mut HbmTensor<D, Chips, m![R, S]>, usize),
     )> for Store
@@ -281,7 +281,7 @@ impl<D: MaterializableScalar, R: AxisName, S: AxisName, const N: usize, Chips: M
 }
 
 /// Each row's token.
-impl<R: AxisName, Chips: M + 'static> Op<&Selected<R, Chips>> for Store {
+impl<R: AxisName, Chips: M + 'static> Module<&Selected<R, Chips>> for Store {
     type Output = HbmTensor<i32, Chips, m![R]>;
 
     fn forward(&self, device: &mut Device, tokens: &Selected<R, Chips>) -> Self::Output {
@@ -291,7 +291,7 @@ impl<R: AxisName, Chips: M + 'static> Op<&Selected<R, Chips>> for Store {
 
 /// Tile `at` of a launch's tokens, `R` rows a tile, where its rows sit among the launch's.
 impl<R: AxisName, Capacity: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &Selected<R, Chips>,
         (&mut HbmTensor<i32, Chips, m![Capacity]>, usize),
     )> for Store
@@ -315,21 +315,24 @@ impl<R: AxisName, Capacity: AxisName, Chips: M + 'static>
     }
 }
 
-/// A tile's live rows into the place the state holds, so a launch stores its tiles in turn.
-impl<Width: AxisName, Rows: AxisName, Env, Chips: M + 'static>
-    crate::Module<&Live<Spread<Width, Rows, Chips>, Rows>, Env, &mut HiddenRows<Chips, Width, Rows>>
-    for Store
+/// A tile's live rows into storage its caller owns, so a launch stores its tiles in turn.
+impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
+    crate::Module<(
+        &Live<Spread<Width, Rows, Chips>, Rows>,
+        &mut HiddenRows<Chips, Width, Rows>,
+    )> for Store
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        output: &mut HiddenRows<Chips, Width, Rows>,
-        input: &Live<Spread<Width, Rows, Chips>, Rows>,
+        (input, output): (
+            &Live<Spread<Width, Rows, Chips>, Rows>,
+            &mut HiddenRows<Chips, Width, Rows>,
+        ),
     ) {
-        Op::forward(self, device, ((input.value(), input.with(())), output));
+        crate::Module::forward(self, device, ((input.value(), input.with(())), output));
     }
 }
 
@@ -346,7 +349,7 @@ impl<
     L: Borrow<Length<Chips>>,
     Chips: M + 'static,
 >
-    Op<(
+    Module<(
         &mut table::KeyValue<RowStorage<Width, D, Chips>>,
         &(O, L),
         (
@@ -377,7 +380,7 @@ impl<
 }
 
 impl<Width: AxisName, Rows: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut Access<Width, Rows, D, Chips>,
         &HbmTensor<D, Chips, m![Rows, Width]>,
         &HbmTensor<D, Chips, m![Rows, Width]>,
@@ -399,7 +402,7 @@ impl<Width: AxisName, Rows: AxisName, D: MaterializableScalar, Chips: M + 'stati
 }
 
 impl<W: AxisName, N: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut (
             &mut table::KeyValue<RowStorage<W, D, Chips>>,
             &(Offsets<N, Chips>, Length<Chips>),
@@ -427,7 +430,7 @@ impl<W: AxisName, N: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut RowStorage<W, D, Chips>,
         &(Offsets<Q, Chips>, Length<Chips>),
         &HbmTensor<D, Chips, m![Q, W]>,
@@ -461,7 +464,7 @@ impl<
     Cluster: M,
     Spread: M,
 >
-    Op<(
+    Module<(
         &mut Blocks<Heads, Head, D, Chips>,
         &HbmTensor<i32, Chips, R>,
         &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![{ R }, KeyValue, Head]>,
@@ -487,7 +490,7 @@ impl<
 }
 
 impl<Heads: AxisName, Head: AxisName, D: MaterializableScalar, Chips: M>
-    Op<(
+    Module<(
         &mut Blocks<Heads, Head, D, Chips>,
         &HbmTensor<i32, Chips, m![1]>,
         (
@@ -548,7 +551,7 @@ impl<
     Cluster: M,
     Spread: M,
 >
-    Op<(
+    Module<(
         &mut Blocks<Heads, Head, D, Chips>,
         Slots<'_, R, Chips>,
         &DmTensor<D, Chips, Cluster, m![Heads, { Spread }], m![R, KeyValue, Head]>,
@@ -630,7 +633,7 @@ impl<
 /// Rows spread over the lanes of each head's slices, as the dense projection leaves them: each
 /// row's key and value move beside each other into the row's token, then only the live rows write.
 impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut Blocks<Heads, Head, bf16, Chips>,
         Slots<'_, R, Chips>,
         (
@@ -679,7 +682,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
 /// A launch's keys and values as attention projects them: only the live rows write, each into the
 /// slot the write operand names for it, in the layer's blocks.
 impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut Blocks<Heads, Head, bf16, Chips>,
         &HbmTensor<i32, Chips, m![R]>,
         (
@@ -710,7 +713,7 @@ impl<R: AxisName, Heads: AxisName, Head: AxisName, Chips: M + 'static>
 }
 
 impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut RowStorage<W, D, Chips>,
         &HbmTensor<i32, Chips, m![Q]>,
         &Length<Chips>,
@@ -734,7 +737,7 @@ impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<(
+    Module<(
         &mut RowStorage<W, D, Chips>,
         &(Offsets<Q, Chips>, Length<Chips>),
         (
@@ -850,7 +853,7 @@ impl<'a, Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M
 /// Only the live rows write, each into its slot: stores of each of [`store::LENGTHS`], longest
 /// first, while the live rows fill one, then the rest a packet, then a row, at a time.
 impl<Reach: AxisName, Heads: AxisName, Head: AxisName, R: AxisName, Chips: M + 'static>
-    Op<Rows<'_, Reach, Heads, Head, R, Chips>> for Scatter
+    Module<Rows<'_, Reach, Heads, Head, R, Chips>> for Scatter
 {
     type Output = ();
 
@@ -1044,7 +1047,7 @@ impl<
     Chips: M,
     T,
     const SHAPE: RegisterShape,
-> Op<HbmTensor<f32, Chips, m![R, W]>> for Registers<W, AT, N, Chips, T, SHAPE>
+> Module<HbmTensor<f32, Chips, m![R, W]>> for Registers<W, AT, N, Chips, T, SHAPE>
 where
     T: Borrow<HbmTensor<f32, Chips, m![{ Symbol<Run<N>> }, W]>>,
 {

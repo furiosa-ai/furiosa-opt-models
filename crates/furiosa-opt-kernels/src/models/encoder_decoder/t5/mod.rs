@@ -400,7 +400,7 @@ pub struct Body<Embedding, Layers, Norm, Bias> {
 }
 
 /// The layers' attention reads the masked relative-position bias in its context; the state holds
-/// the embedding's slot, a slot a layer, lent by index, and the norm's.
+/// one slot a layer, lent by index.
 impl<
     's,
     'c,
@@ -408,45 +408,44 @@ impl<
     Layer,
     Norm,
     B,
-    EmbeddingState,
     LayerState,
-    NormState,
     Width: AxisName,
     Count: AxisName,
     Heads: AxisName,
     const LAYERS: usize,
-    Env: Copy,
+    Env,
 >
-    Module<
+    Module<(
         &'c mut Context<Width, Count, LAYERS>,
         Env,
-        &'s mut (EmbeddingState, [LayerState; LAYERS], NormState),
-    > for Body<Embedding, [Layer; LAYERS], Norm, B>
+        &'s mut [LayerState; LAYERS],
+    )> for Body<Embedding, [Layer; LAYERS], Norm, B>
 where
-    Embedding: Module<&'c Ids<Count>, Env, &'s mut EmbeddingState, Output = Rows<Width, Count>>,
-    B: for<'d, 'x> Module<
+    Embedding: Module<&'c Ids<Count>, Output = Rows<Width, Count>>,
+    B: for<'x> Module<
             (&'x relative::Positions<&'x Ids<Count>>, &'x Mask<Count>),
-            Env,
-            &'d mut (),
             Output = Bias<Heads, Count>,
         >,
     Layer: for<'t, 'b> Module<
-            Rows<Width, Count>,
-            &'b attention::Context<&'static (), (), &'b Bias<Heads, Count>>,
-            &'t mut LayerState,
+            (
+                Rows<Width, Count>,
+                &'b attention::Context<&'static (), (), &'b Bias<Heads, Count>>,
+                &'t mut LayerState,
+            ),
             Output = Rows<Width, Count>,
         >,
-    Norm:
-        for<'x> Module<&'x Rows<Width, Count>, Env, &'s mut NormState, Output = Rows<Width, Count>>,
+    Norm: for<'x> Module<&'x Rows<Width, Count>, Output = Rows<Width, Count>>,
 {
     type Output = Rows<Width, Count>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (embedding, layers, norm): &'s mut (EmbeddingState, [LayerState; LAYERS], NormState),
-        context: &'c mut Context<Width, Count, LAYERS>,
+        (context, _, layers): (
+            &'c mut Context<Width, Count, LAYERS>,
+            Env,
+            &'s mut [LayerState; LAYERS],
+        ),
     ) -> Self::Output {
         let Context {
             tokens,
@@ -458,24 +457,43 @@ where
             query: &*positions,
             key: &*positions,
         };
-        let bias = self
-            .bias
-            .forward(&mut *device, env, &mut (), (&relative, &*mask));
+        let bias = self.bias.forward(&mut *device, (&relative, &*mask));
         let attention = attention::Context {
             positions: &(),
             write: (),
             read: &bias,
         };
-        let mut hidden = self
-            .embedding
-            .forward(&mut *device, env, embedding, &*tokens);
+        let mut hidden = self.embedding.forward(&mut *device, &*tokens);
         #[unroll]
         for index in 0..LAYERS {
-            Store.forward(&mut *device, env, &mut (), (&hidden, &mut features[index]));
+            Store.forward(&mut *device, (&hidden, &mut features[index]));
             hidden =
-                self.layers[index].forward(&mut *device, &attention, &mut layers[index], hidden);
+                self.layers[index].forward(&mut *device, (hidden, &attention, &mut layers[index]));
         }
-        self.norm.forward(device, env, norm, &hidden)
+        self.norm.forward(device, &hidden)
+    }
+}
+
+impl<'c, Embedding, Layer, Norm, B, Width: AxisName, Count: AxisName, const LAYERS: usize>
+    Module<&'c mut Context<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm, B>
+where
+    Self: for<'s> Module<
+            (
+                &'c mut Context<Width, Count, LAYERS>,
+                (),
+                &'s mut [(); LAYERS],
+            ),
+            Output = Rows<Width, Count>,
+        >,
+{
+    type Output = Rows<Width, Count>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        context: &'c mut Context<Width, Count, LAYERS>,
+    ) -> Self::Output {
+        self.forward(device, (context, (), &mut [(); LAYERS]))
     }
 }
 

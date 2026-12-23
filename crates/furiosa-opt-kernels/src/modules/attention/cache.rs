@@ -29,52 +29,67 @@ pub struct KeyValue<Write, Read> {
     pub read: Read,
 }
 
-/// The state is the layer's view of its cache; the input holds where this call's keys and values
-/// are written, which history attention reads and what it reads besides.
-impl<'s, 'b, Q, K, V, C, WriteOperand, ReadOperand, AttendOperand, H, Write, Read, Env: Copy>
-    Module<((Q, K, V), (WriteOperand, ReadOperand, AttendOperand)), Env, &'s mut &'b mut C>
-    for KeyValue<Write, Read>
+/// Writes this call's keys and values and materializes the history through `Read`.
+impl<'s, 'b, Q, K, V, C, WriteOperand, ReadOperand, AttendOperand, HK, HV, Write, Read>
+    Module<(
+        ((Q, K, V), (WriteOperand, ReadOperand, AttendOperand)),
+        &'s mut &'b mut C,
+    )> for KeyValue<Write, Read>
 where
-    Write: for<'w, 'k, 'u> Module<
-            (&'w mut C, WriteOperand, (&'k K, &'k V)),
-            Env,
-            &'u mut (),
-            Output = (),
-        >,
-    Read: ReadHistory<&'s C, ReadOperand, AttendOperand, History = H>,
+    Write: for<'w, 'k> Module<(&'w mut C, WriteOperand, (&'k K, &'k V)), Output = ()>,
+    Read: for<'c> Module<(&'c C, ReadOperand), Output = (HK, HV)>,
 {
-    type Output = (Q, H);
+    type Output = (Q, History<HK, HV, AttendOperand>);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        cache: &'s mut &'b mut C,
-        ((query, keys, values), (write, read, mask)): (
-            (Q, K, V),
-            (WriteOperand, ReadOperand, AttendOperand),
+        (((query, keys, values), (write, read, mask)), cache): (
+            ((Q, K, V), (WriteOperand, ReadOperand, AttendOperand)),
+            &'s mut &'b mut C,
         ),
     ) -> Self::Output {
-        self.write.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&mut **cache, write, (&keys, &values)),
-        );
-        (query, self.read.read(device, &**cache, read, mask))
+        self.write
+            .forward(&mut *device, (&mut **cache, write, (&keys, &values)));
+        let (keys, values) = self.read.forward(device, (&**cache, read));
+        (query, History(keys, values, mask))
     }
 }
 
-/// A layer that holds its own operands: the state holds its cache view beside where this call's
-/// keys and values are written and which history attention reads.
-impl<'s, 'b, 'c, Q, K, V, C, WriteOperand, ReadOperand, A, Write, Read, Out, Env: Copy>
-    Module<((Q, K, V), A), Env, &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand)>
-    for KeyValue<Write, Read>
+/// Writes this call's keys and values and lends the cache directly for paged attention.
+impl<'s, 'b, Q, K, V, C, WriteOperand, ReadOperand, Write>
+    Module<(((Q, K, V), (WriteOperand, ReadOperand)), &'s mut &'b mut C)> for KeyValue<Write, ()>
+where
+    Write: for<'w, 'k> Module<(&'w mut C, WriteOperand, (&'k K, &'k V)), Output = ()>,
+{
+    type Output = (Q, Paged<&'s C, ReadOperand>);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (((query, keys, values), (write, read)), cache): (
+            ((Q, K, V), (WriteOperand, ReadOperand)),
+            &'s mut &'b mut C,
+        ),
+    ) -> Self::Output {
+        self.write
+            .forward(&mut *device, (&mut **cache, write, (&keys, &values)));
+        (query, Paged(&**cache, read))
+    }
+}
+
+/// Per-layer operands with a materializing history reader.
+impl<'s, 'b, 'c, 'e, Q, K, V, C, WriteOperand, ReadOperand, A, Write, Read, Out>
+    Module<(
+        ((Q, K, V), &'e A),
+        &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+    )> for KeyValue<Write, Read>
 where
     Self: Module<
-            ((Q, K, V), (&'c WriteOperand, &'c ReadOperand, A)),
-            Env,
-            &'s mut &'b mut C,
+            (
+                ((Q, K, V), (&'c WriteOperand, &'c ReadOperand, &'e A)),
+                &'s mut &'b mut C,
+            ),
             Output = Out,
         >,
 {
@@ -83,38 +98,41 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (cache, write, read): &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-        (projected, mask): ((Q, K, V), A),
+        ((projected, mask), (cache, write, read)): (
+            ((Q, K, V), &'e A),
+            &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+        ),
     ) -> Out {
-        self.forward(device, env, cache, (projected, (*write, *read, mask)))
+        self.forward(device, ((projected, (*write, *read, mask)), cache))
     }
 }
 
-/// Reads the history attention attends over from the written cache; `()` lends the cache paged.
-pub(crate) trait ReadHistory<Cache, Operand, Mask> {
-    type History;
-
-    fn read(&self, device: &mut Device, cache: Cache, read: Operand, mask: Mask) -> Self::History;
-}
-
-impl<C, R, A> ReadHistory<C, R, A> for () {
-    type History = Paged<C, R>;
-
-    fn read(&self, _: &mut Device, cache: C, read: R, _: A) -> Self::History {
-        Paged(cache, read)
-    }
-}
-
-impl<'a, C, R, A, K, V, M> ReadHistory<&'a C, R, A> for M
+/// Per-layer operands with paged attention (`Read = ()`).
+impl<'s, 'b, 'c, Q, K, V, C, WriteOperand, ReadOperand, Write, Out>
+    Module<(
+        ((Q, K, V), ()),
+        &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+    )> for KeyValue<Write, ()>
 where
-    M: for<'c, 's> Module<(&'c C, R), (), &'s mut (), Output = (K, V)>,
+    Self: Module<
+            (
+                ((Q, K, V), (&'c WriteOperand, &'c ReadOperand)),
+                &'s mut &'b mut C,
+            ),
+            Output = Out,
+        >,
 {
-    type History = History<K, V, A>;
+    type Output = Out;
 
-    fn read(&self, device: &mut Device, cache: &'a C, read: R, mask: A) -> Self::History {
-        let (keys, values) = self.forward(device, (), &mut (), (cache, read));
-        History(keys, values, mask)
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((projected, ()), (cache, write, read)): (
+            ((Q, K, V), ()),
+            &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+        ),
+    ) -> Out {
+        self.forward(device, ((projected, (*write, *read)), cache))
     }
 }
 
@@ -129,9 +147,11 @@ type Retention<Reach, KvHeads, Head> = (
 pub struct Deferred<R>(Live<(), R>);
 
 /// A projected tile's queries, keys and values retained at its rows.
-impl<'p, 's, 'b, QP, KV, Q, K, V, L: AxisName, C, W, R, Env>
-    Module<((&'p mut QP, &'p mut KV), Live<(Q, K, V), L>), Env, &'s mut &'b mut C>
-    for KeyValue<W, R>
+impl<'p, 's, 'b, QP, KV, Q, K, V, L: AxisName, C, W, R>
+    Module<(
+        ((&'p mut QP, &'p mut KV), Live<(Q, K, V), L>),
+        &'s mut &'b mut C,
+    )> for KeyValue<W, R>
 where
     QP: for<'r> Spill<Device, &'r Q, usize>,
     KV: for<'r> Spill<Device, (&'r K, &'r V), usize>,
@@ -141,9 +161,10 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        _: &'s mut &'b mut C,
-        ((queries, retained), tile): ((&'p mut QP, &'p mut KV), Live<(Q, K, V), L>),
+        (((queries, retained), tile), _): (
+            ((&'p mut QP, &'p mut KV), Live<(Q, K, V), L>),
+            &'s mut &'b mut C,
+        ),
     ) {
         let start = tile.start();
         let (query, key, value) = tile.into_value();
@@ -171,9 +192,8 @@ impl<
     WI: Deref<Target = HbmTensor<i32, Chip, m![Reach]>>,
     W,
     R,
-    Env,
 >
-    Module<
+    Module<(
         (
             &'p Retention<Reach, KvHeads, Head>,
             (
@@ -182,33 +202,31 @@ impl<
             ),
             Live<(), L>,
         ),
-        Env,
         &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
-    > for KeyValue<W, R>
+    )> for KeyValue<W, R>
 where
-    W: for<'d, 'r> Module<scatter::Rows<'r, Reach, KvHeads, Head, L>, (), &'d mut (), Output = ()>,
+    W: for<'r> Module<scatter::Rows<'r, Reach, KvHeads, Head, L>, Output = ()>,
 {
     type Output = Deferred<L>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        pool: &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
-        ((key, value), (slot, work), live): (
-            &'p Retention<Reach, KvHeads, Head>,
+        (((key, value), (slot, work), live), pool): (
             (
-                &'w WI,
-                &'w paged::Context<'e, Sequences, KvHeads, Groups, Head, Waves, Windows, L>,
+                &'p Retention<Reach, KvHeads, Head>,
+                (
+                    &'w WI,
+                    &'w paged::Context<'e, Sequences, KvHeads, Groups, Head, Waves, Windows, L>,
+                ),
+                Live<(), L>,
             ),
-            Live<(), L>,
+            &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
         ),
     ) -> Deferred<L> {
         let items = work.items();
         self.write.forward(
             device,
-            (),
-            &mut (),
             scatter::Rows {
                 pair: (key, value),
                 slot: &**slot,
@@ -224,37 +242,31 @@ where
 }
 
 /// The deferred rows stored, once attention no longer reads them as retained rows.
-impl<'p, 'w, 's, 'b, Reach, KvHeads, Head, L, WI, W, R, Env>
-    Module<
+impl<'p, 'w, 's, 'b, Reach, KvHeads, Head, L, WI, W, R>
+    Module<(
         (Deferred<L>, &'p Retention<Reach, KvHeads, Head>, &'w WI),
-        Env,
         &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
-    > for KeyValue<W, R>
+    )> for KeyValue<W, R>
 where
     Reach: AxisName,
     KvHeads: AxisName,
     Head: AxisName,
     L: AxisName,
     WI: Deref<Target = HbmTensor<i32, Chip, m![Reach]>>,
-    W: for<'d, 'r> Module<scatter::Rows<'r, Reach, KvHeads, Head, L>, (), &'d mut (), Output = ()>,
+    W: for<'r> Module<scatter::Rows<'r, Reach, KvHeads, Head, L>, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        pool: &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
-        (Deferred(rows), (key, value), slot): (
-            Deferred<L>,
-            &'p Retention<Reach, KvHeads, Head>,
-            &'w WI,
+        ((Deferred(rows), (key, value), slot), pool): (
+            (Deferred<L>, &'p Retention<Reach, KvHeads, Head>, &'w WI),
+            &'s mut Layer<&'b mut Blocks<KvHeads, Head>>,
         ),
     ) {
         self.write.forward(
             device,
-            (),
-            &mut (),
             scatter::Rows {
                 pair: (key, value),
                 slot: &**slot,
@@ -283,8 +295,6 @@ impl<
     ReadOperand,
     AttendOperand,
     C,
-    QkvState,
-    ProjectState,
     Qkv,
     Write,
     Read,
@@ -292,28 +302,26 @@ impl<
     Project,
     Out,
 >
-    Module<
+    Module<(
         &'x X,
         (
             &'e Context<PositionOperand, WriteOperand, ReadOperand>,
             &'e AttendOperand,
         ),
-        &'s mut (QkvState, &'b mut C, ProjectState),
-    > for Attention<Qkv, KeyValue<Write, Read>, Attend, Project>
+        &'s mut &'b mut C,
+    )> for Attention<Qkv, KeyValue<Write, Read>, Attend, Project>
 where
     Self: Module<
             (
                 (
-                    (&'x X, &'e PositionOperand),
-                    (&'e WriteOperand, &'e ReadOperand, &'e AttendOperand),
+                    (
+                        (&'x X, &'e PositionOperand),
+                        (&'e WriteOperand, &'e ReadOperand, &'e AttendOperand),
+                    ),
+                    (),
                 ),
-                (),
+                &'s mut &'b mut C,
             ),
-            (
-                &'e Context<PositionOperand, WriteOperand, ReadOperand>,
-                &'e AttendOperand,
-            ),
-            &'s mut (QkvState, &'b mut C, ProjectState),
             Output = Out,
         >,
 {
@@ -322,26 +330,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: (
-            &'e Context<PositionOperand, WriteOperand, ReadOperand>,
-            &'e AttendOperand,
+        (input, (context, mask), state): (
+            &'x X,
+            (
+                &'e Context<PositionOperand, WriteOperand, ReadOperand>,
+                &'e AttendOperand,
+            ),
+            &'s mut &'b mut C,
         ),
-        state: &'s mut (QkvState, &'b mut C, ProjectState),
-        input: &'x X,
     ) -> Self::Output {
-        let (context, mask) = env;
         let operands = (&context.write, &context.read, mask);
         self.forward(
             device,
-            env,
-            state,
-            (((input, &context.positions), operands), ()),
+            ((((input, &context.positions), operands), ()), state),
         )
     }
 }
 
-/// A cached attention whose layer holds its own write and read operands reads the positions and
-/// the mask every layer reads from the env.
+/// A cached attention whose layer holds its own write and read operands with a materializing reader.
 impl<
     'x,
     'e,
@@ -354,8 +360,6 @@ impl<
     C,
     WriteOperand,
     ReadOperand,
-    QkvState,
-    ProjectState,
     Qkv,
     Write,
     Read,
@@ -363,23 +367,16 @@ impl<
     Project,
     Out,
 >
-    Module<
+    Module<(
         &'x X,
         (&'e P, &'e A),
-        &'s mut (
-            QkvState,
-            (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-            ProjectState,
-        ),
-    > for Attention<Qkv, KeyValue<Write, Read>, Attend, Project>
+        &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+    )> for Attention<Qkv, KeyValue<Write, Read>, Attend, Project>
 where
     Self: Module<
-            (((&'x X, &'e P), &'e A), ()),
-            (&'e P, &'e A),
-            &'s mut (
-                QkvState,
-                (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-                ProjectState,
+            (
+                (((&'x X, &'e P), &'e A), ()),
+                &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
             ),
             Output = Out,
         >,
@@ -389,34 +386,66 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: (&'e P, &'e A),
-        state: &'s mut (
-            QkvState,
-            (&'b mut C, &'c WriteOperand, &'c ReadOperand),
-            ProjectState,
+        (input, (positions, mask), state): (
+            &'x X,
+            (&'e P, &'e A),
+            &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
         ),
-        input: &'x X,
     ) -> Self::Output {
-        let (positions, mask) = env;
-        self.forward(device, env, state, (((input, positions), mask), ()))
+        self.forward(device, ((((input, positions), mask), ()), state))
+    }
+}
+
+/// A cached paged attention whose layer holds its own write and read operands.
+impl<'x, 'e, 's, 'b, 'c, X, P, C, WriteOperand, ReadOperand, Qkv, Write, Attend, Project, Out>
+    Module<(
+        &'x X,
+        (&'e P, ()),
+        &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+    )> for Attention<Qkv, KeyValue<Write, ()>, Attend, Project>
+where
+    Self: Module<
+            (
+                (((&'x X, &'e P), ()), ()),
+                &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+            ),
+            Output = Out,
+        >,
+{
+    type Output = Out;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (positions, ()), state): (
+            &'x X,
+            (&'e P, ()),
+            &'s mut (&'b mut C, &'c WriteOperand, &'c ReadOperand),
+        ),
+    ) -> Self::Output {
+        self.forward(device, ((((input, positions), ()), ()), state))
     }
 }
 
 // Paged attention reads the layer's cache in bounded windows; no read module materializes K/V.
 impl<'x, 'e, X, PositionOperand, WriteOperand, ReadOperand, S, Qkv, Write, Attend, Project, Out>
-    Module<&'x X, &'e Context<PositionOperand, WriteOperand, ReadOperand>, S>
-    for Attention<Qkv, KeyValue<Write, ()>, Attend, Project>
+    Module<(
+        &'x X,
+        &'e Context<PositionOperand, WriteOperand, ReadOperand>,
+        S,
+    )> for Attention<Qkv, KeyValue<Write, ()>, Attend, Project>
 where
     Self: Module<
             (
                 (
-                    (&'x X, &'e PositionOperand),
-                    (&'e WriteOperand, &'e ReadOperand, &'e ()),
+                    (
+                        (&'x X, &'e PositionOperand),
+                        (&'e WriteOperand, &'e ReadOperand),
+                    ),
+                    (),
                 ),
-                (),
+                S,
             ),
-            &'e Context<PositionOperand, WriteOperand, ReadOperand>,
-            S,
             Output = Out,
         >,
 {
@@ -425,16 +454,16 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        context: &'e Context<PositionOperand, WriteOperand, ReadOperand>,
-        state: S,
-        input: &'x X,
+        (input, context, state): (
+            &'x X,
+            &'e Context<PositionOperand, WriteOperand, ReadOperand>,
+            S,
+        ),
     ) -> Self::Output {
-        let operands = (&context.write, &context.read, &());
+        let operands = (&context.write, &context.read);
         self.forward(
             device,
-            context,
-            state,
-            (((input, &context.positions), operands), ()),
+            ((((input, &context.positions), operands), ()), state),
         )
     }
 }

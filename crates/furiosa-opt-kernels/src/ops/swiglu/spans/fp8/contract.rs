@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 
 /// Short contractions retain the eight normalization row owners but only their first
 /// eight local rows: a 64-row, 8 KiB operand rather than a 128-row, 16 KiB operand.
@@ -17,7 +16,7 @@ type CompactLanes<H, I, R> = TrfTensor<
 pub(super) struct Contract;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         (
             &'a Panel<Hidden, Intermediate>,
             &'a Lanes<Hidden, Intermediate, Rows>,
@@ -72,7 +71,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
 /// A gate/up panel pair's contraction with a wave's TRF lanes into the wave's rows of both terms'
 /// sums.
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         (
             &'a GateUp<Hidden, Intermediate>,
             &'a Lanes<Hidden, Intermediate, Rows>,
@@ -141,7 +140,7 @@ type Terms<'a, Intermediate, Rows> = (
     usize,
 );
 
-impl<'a, Intermediate: AxisName, Rows: AxisName> Op<Terms<'a, Intermediate, Rows>> for Combine {
+impl<'a, Intermediate: AxisName, Rows: AxisName> Module<Terms<'a, Intermediate, Rows>> for Combine {
     type Output = Projection<Intermediate, Rows>;
 
     fn forward(

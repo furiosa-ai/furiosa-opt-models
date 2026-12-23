@@ -14,34 +14,24 @@ pub struct Embeddings<Token, Position, Segment, Add, Norm> {
     pub norm: Norm,
 }
 
-impl<I, J, K, X, O, Token, Position, Segment, Add, Norm, Env: Copy> Module<(I, J, K), Env, &mut ()>
+impl<I, J, K, X, O, Token, Position, Segment, Add, Norm> Module<(I, J, K)>
     for Embeddings<Token, Position, Segment, Add, Norm>
 where
-    Token: for<'s> Module<I, Env, &'s mut (), Output = X>,
-    Position: for<'s> Module<J, Env, &'s mut (), Output = X>,
-    Segment: for<'s> Module<K, Env, &'s mut (), Output = X>,
-    Add: for<'a, 'b, 's> Module<(&'a X, &'b X), Env, &'s mut (), Output = X>,
-    Norm: for<'x, 's> Module<&'x X, Env, &'s mut (), Output = O>,
+    Token: Module<I, Output = X>,
+    Position: Module<J, Output = X>,
+    Segment: Module<K, Output = X>,
+    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
+    Norm: for<'x> Module<&'x X, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (tokens, positions, segments): (I, J, K),
-    ) -> O {
-        let tokens = self.token.forward(&mut *device, env, &mut (), tokens);
-        let positions = self.position.forward(&mut *device, env, &mut (), positions);
-        let segments = self.segment.forward(&mut *device, env, &mut (), segments);
-        let hidden = self
-            .add
-            .forward(&mut *device, env, &mut (), (&tokens, &segments));
-        let hidden = self
-            .add
-            .forward(&mut *device, env, &mut (), (&hidden, &positions));
-        self.norm.forward(device, env, &mut (), &hidden)
+    fn forward(&self, device: &mut Device, (tokens, positions, segments): (I, J, K)) -> O {
+        let tokens = self.token.forward(&mut *device, tokens);
+        let positions = self.position.forward(&mut *device, positions);
+        let segments = self.segment.forward(&mut *device, segments);
+        let hidden = self.add.forward(&mut *device, (&tokens, &segments));
+        let hidden = self.add.forward(&mut *device, (&hidden, &positions));
+        self.norm.forward(device, &hidden)
     }
 }
 
@@ -57,56 +47,35 @@ pub struct ConditionedEmbedding<Embedding, Condition, Add> {
     pub add: Add,
 }
 
-/// The state holds the embedding's slot, then the condition's.
-impl<'s, I, J, X, Y, O, EmbeddingState, ConditionState, Embedding, Condition, Add, Env: Copy>
-    Module<&(I, J), Env, &'s mut (EmbeddingState, ConditionState)>
+impl<I, J, X, Y, O, Embedding, Condition, Add> Module<&(I, J)>
     for ConditionedEmbedding<Embedding, Condition, Add>
 where
-    Embedding: for<'x> Module<&'x I, Env, &'s mut EmbeddingState, Output = X>,
-    Condition: for<'x> Module<&'x J, Env, &'s mut ConditionState, Output = Y>,
-    Add: for<'a, 'b, 'd> Module<(&'a X, &'b Y), Env, &'d mut (), Output = O>,
+    Embedding: for<'x> Module<&'x I, Output = X>,
+    Condition: for<'x> Module<&'x J, Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (embedding, conditioning): &'s mut (EmbeddingState, ConditionState),
-        (input, condition): &(I, J),
-    ) -> O {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
-        let condition = self
-            .condition
-            .forward(&mut *device, env, conditioning, condition);
-        self.add
-            .forward(device, env, &mut (), (&hidden, &condition))
+    fn forward(&self, device: &mut Device, (input, condition): &(I, J)) -> O {
+        let hidden = self.embedding.forward(&mut *device, input);
+        let condition = self.condition.forward(&mut *device, condition);
+        self.add.forward(device, (&hidden, &condition))
     }
 }
 
-impl<'s, I, J, X, Y, O, EmbeddingState, ConditionState, Embedding, Condition, Add, Env: Copy>
-    Module<(I, J), Env, &'s mut (EmbeddingState, ConditionState)>
+impl<I, J, X, Y, O, Embedding, Condition, Add> Module<(I, J)>
     for ConditionedEmbedding<Embedding, Condition, Add>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = X>,
-    Condition: Module<J, Env, &'s mut ConditionState, Output = Y>,
-    Add: for<'a, 'b, 'd> Module<(&'a X, &'b Y), Env, &'d mut (), Output = O>,
+    Embedding: Module<I, Output = X>,
+    Condition: Module<J, Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (embedding, conditioning): &'s mut (EmbeddingState, ConditionState),
-        (input, context): (I, J),
-    ) -> Self::Output {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
-        let condition = self
-            .condition
-            .forward(&mut *device, env, conditioning, context);
-        self.add
-            .forward(device, env, &mut (), (&hidden, &condition))
+    fn forward(&self, device: &mut Device, (input, context): (I, J)) -> Self::Output {
+        let hidden = self.embedding.forward(&mut *device, input);
+        let condition = self.condition.forward(&mut *device, context);
+        self.add.forward(device, (&hidden, &condition))
     }
 }
 
@@ -118,26 +87,22 @@ pub struct NgramEmbedding<Embedding, Ngram, Add> {
     pub add: Add,
 }
 
-/// The state holds the embedding's slot, then the n-gram's, which holds the token history.
-impl<'s, 'x, T, X, Y, O, EmbeddingState, NgramState, Embedding, Ngram, Add, Env: Copy>
-    Module<&'x T, Env, &'s mut (EmbeddingState, NgramState)>
-    for NgramEmbedding<Embedding, Ngram, Add>
+impl<'s, 'x, T, X, Y, O, NgramState, Embedding, Ngram, Add, Env>
+    Module<(&'x T, Env, &'s mut NgramState)> for NgramEmbedding<Embedding, Ngram, Add>
 where
-    Embedding: Module<&'x T, Env, &'s mut EmbeddingState, Output = X>,
-    Ngram: Module<&'x T, Env, &'s mut NgramState, Output = Y>,
-    Add: for<'a, 'b, 'd> Module<(&'a X, &'b Y), Env, &'d mut (), Output = O>,
+    Embedding: Module<&'x T, Output = X>,
+    Ngram: Module<(&'x T, Env, &'s mut NgramState), Output = Y>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Y), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (embedding, ngram): &'s mut (EmbeddingState, NgramState),
-        tokens: &'x T,
+        (tokens, env, ngram): (&'x T, Env, &'s mut NgramState),
     ) -> Self::Output {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, tokens);
-        let ngram = self.ngram.forward(&mut *device, env, ngram, tokens);
-        self.add.forward(device, env, &mut (), (&hidden, &ngram))
+        let hidden = self.embedding.forward(&mut *device, tokens);
+        let ngram = self.ngram.forward(&mut *device, (tokens, env, ngram));
+        self.add.forward(device, (&hidden, &ngram))
     }
 }

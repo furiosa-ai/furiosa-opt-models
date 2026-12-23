@@ -70,28 +70,19 @@ pub struct TopKRouter<Hidden, Gate, Select> {
     hidden: PhantomData<Hidden>,
 }
 
-impl<'s, I, Row, Logits, O, ReshapeState, GateState, SelectState, Hidden, Gate, Select, Env: Copy>
-    Module<I, Env, &'s mut ((ReshapeState, GateState), SelectState)>
-    for TopKRouter<Hidden, Gate, Select>
+impl<I, Row, Logits, O, Hidden, Gate, Select> Module<I> for TopKRouter<Hidden, Gate, Select>
 where
     Hidden: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeState, Output = Row>,
-    Gate: for<'r> Module<&'r Row, Env, &'s mut GateState, Output = Logits>,
-    Select: for<'l> Module<&'l Logits, Env, &'s mut SelectState, Output = O>,
+    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
+    Gate: for<'r> Module<&'r Row, Output = Logits>,
+    Select: for<'l> Module<&'l Logits, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((reshape, gate), select): &'s mut ((ReshapeState, GateState), SelectState),
-        input: I,
-    ) -> O {
-        let row =
-            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape, input);
-        let logits = self.gate.forward(&mut *device, env, gate, &row);
-        self.select.forward(device, env, select, &logits)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+        let logits = self.gate.forward(&mut *device, &row);
+        self.select.forward(device, &logits)
     }
 }
 
@@ -104,55 +95,22 @@ pub struct NormalizedRouter<Hidden, Gate, Select> {
     hidden: PhantomData<Hidden>,
 }
 
-impl<
-    's,
-    I,
-    Row,
-    Logits,
-    Indices,
-    Weights,
-    Normalized,
-    ReshapeState,
-    GateState,
-    SelectState,
-    NormalizeState,
-    Hidden,
-    Gate,
-    Select,
-    Env: Copy,
->
-    Module<
-        I,
-        Env,
-        &'s mut (
-            ((ReshapeState, GateState), SelectState),
-            ((), NormalizeState),
-        ),
-    > for NormalizedRouter<Hidden, Gate, Select>
+impl<I, Row, Logits, Indices, Weights, Normalized, Hidden, Gate, Select> Module<I>
+    for NormalizedRouter<Hidden, Gate, Select>
 where
     Hidden: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeState, Output = Row>,
-    Gate: for<'r> Module<&'r Row, Env, &'s mut GateState, Output = Logits>,
-    Select: for<'l> Module<&'l Logits, Env, &'s mut SelectState, Output = (Indices, Weights)>,
-    Normalize: Module<Weights, Env, &'s mut NormalizeState, Output = Normalized>,
+    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
+    Gate: for<'r> Module<&'r Row, Output = Logits>,
+    Select: for<'l> Module<&'l Logits, Output = (Indices, Weights)>,
+    Normalize: Module<Weights, Output = Normalized>,
 {
     type Output = (Indices, Normalized);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (((reshape, gate), select), ((), normalize)): &'s mut (
-            ((ReshapeState, GateState), SelectState),
-            ((), NormalizeState),
-        ),
-        input: I,
-    ) -> (Indices, Normalized) {
-        let row =
-            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape, input);
-        let logits = self.gate.forward(&mut *device, env, gate, &row);
-        let (indices, weights) = self.select.forward(&mut *device, env, select, &logits);
-        let weights = Normalize.forward(device, env, normalize, weights);
+    fn forward(&self, device: &mut Device, input: I) -> (Indices, Normalized) {
+        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+        let logits = self.gate.forward(&mut *device, &row);
+        let (indices, weights) = self.select.forward(&mut *device, &logits);
+        let weights = Normalize.forward(device, weights);
         (indices, weights)
     }
 }
@@ -164,44 +122,21 @@ pub struct RowHead<Hidden, Vocabulary, Matrix> {
     axes: PhantomData<(Hidden, Vocabulary)>,
 }
 
-impl<
-    's,
-    I,
-    Row,
-    Logits,
-    O,
-    ReshapeInState,
-    MatrixState,
-    ReshapeOutState,
-    Hidden,
-    Vocabulary,
-    Matrix,
-    Env: Copy,
-> Module<I, Env, &'s mut ((ReshapeInState, MatrixState), ReshapeOutState)>
+impl<I, Row, Logits, O, Hidden, Vocabulary, Matrix> Module<I>
     for RowHead<Hidden, Vocabulary, Matrix>
 where
     Hidden: AxisName,
     Vocabulary: AxisName,
-    Reshape<m![Single, Hidden]>: Module<I, Env, &'s mut ReshapeInState, Output = Row>,
-    Matrix: for<'r> Module<&'r Row, Env, &'s mut MatrixState, Output = Logits>,
-    Reshape<m![Vocabulary]>: Module<Logits, Env, &'s mut ReshapeOutState, Output = O>,
+    Reshape<m![Single, Hidden]>: Module<I, Output = Row>,
+    Matrix: for<'r> Module<&'r Row, Output = Logits>,
+    Reshape<m![Vocabulary]>: Module<Logits, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((reshape_in, matrix), reshape_out): &'s mut (
-            (ReshapeInState, MatrixState),
-            ReshapeOutState,
-        ),
-        input: I,
-    ) -> O {
-        let row =
-            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, reshape_in, input);
-        let logits = self.matrix.forward(&mut *device, env, matrix, &row);
-        Reshape::<m![Vocabulary]>::default().forward(device, env, reshape_out, logits)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let row = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+        let logits = self.matrix.forward(&mut *device, &row);
+        Reshape::<m![Vocabulary]>::default().forward(device, logits)
     }
 }
 

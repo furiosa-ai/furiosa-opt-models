@@ -1,6 +1,6 @@
 //! Normalization of each channel group over its channels and spatial extent.
 
-use crate::Op;
+use crate::Module;
 use crate::ops::image::Image;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -18,7 +18,7 @@ pub struct GroupNorm<Channels: AxisName, Groups: AxisName> {
     pub groups: PhantomData<Groups>,
 }
 
-impl<Channels: AxisName, Groups: AxisName, H: AxisName, W: AxisName> Op<&Image<Channels, H, W>>
+impl<Channels: AxisName, Groups: AxisName, H: AxisName, W: AxisName> Module<&Image<Channels, H, W>>
     for GroupNorm<Channels, Groups>
 {
     type Output = Image<Channels, H, W>;

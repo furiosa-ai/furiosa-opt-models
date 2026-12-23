@@ -11,7 +11,7 @@ use super::{
     Weight,
 };
 use super::{InDm, Offset, Parts, Pass, Passes, Rounding, Source, tiled};
-use crate::Op;
+use crate::Module;
 use crate::tensor::form::grouped::Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -97,7 +97,7 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
-impl<'s, 't, 'w, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Op<(&'s S, &'t mut T)>
+impl<'s, 't, 'w, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Module<(&'s S, &'t mut T)>
     for Projection<'_, I, O, R, Chips, Bias, Out, Packed<'w, I, O, Chips>>
 where
     I: AxisName,
@@ -130,7 +130,7 @@ where
 }
 
 impl<'i, 'o, 'w, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
-    Op<(
+    Module<(
         &'i HbmTensor<bf16, Chips, m![R, I]>,
         (
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
@@ -236,7 +236,7 @@ impl<
     SinkOrder,
     S,
     Store,
-> Op<(usize, &'s S, Store)>
+> Module<(usize, &'s S, Store)>
     for Pass<
         '_,
         Projection<'_, I, O, R, Chips, Bias, Scalar, Packed<'w, I, O, Chips>>,

@@ -265,7 +265,7 @@ impl<In: AxisName, Out: AxisName, Contract, K, V>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Op;
+    use crate::Module;
     use crate::ops::attention::geometry;
     use crate::ops::normalization::{RowMajor, Spread, tests::random};
     use crate::ops::swiglu;

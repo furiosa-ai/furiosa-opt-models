@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
 use core::marker::PhantomData;
@@ -8,7 +7,7 @@ use core::marker::PhantomData;
 pub(super) struct Sweep;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Input<Hidden, Intermediate, Rows>,
         &'a Panel<Hidden, Intermediate>,
         (&'a mut Both<Intermediate, Rows>, usize),
@@ -44,7 +43,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
 }
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Input<Hidden, Intermediate, Rows>,
         &'a GateUp<Hidden, Intermediate>,
         &'a mut Both<Intermediate, Rows>,
@@ -101,7 +100,7 @@ pub struct Contracted<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName> 
 /// right behind the third, so the next step lands nothing and what lands between the steps delays
 /// none of its inputs.
 impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<
+    Module<
         Begin<(
             GateUp<Hidden, Intermediate>,
             Live<&'t Owned<Hidden, Rows>, Capacity>,
@@ -224,10 +223,13 @@ impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
 
 /// The begun projections' last pair contracted and each term's summed panels scaled by the row
 /// and channel scales.
-impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<(
-        Contracted<Hidden, Intermediate, Rows>,
-        Live<&'t Owned<Hidden, Rows>, Capacity>,
+impl<'t, 'x, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
+    Module<(
+        (
+            Contracted<Hidden, Intermediate, Rows>,
+            Live<&'t Owned<Hidden, Rows>, Capacity>,
+        ),
+        &'x mut (),
     )> for GateUpWeights<Hidden, Intermediate>
 {
     type Output = (
@@ -238,9 +240,12 @@ impl<'t, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
     fn forward(
         &self,
         context: &mut Device,
-        (contracted, _): (
-            Contracted<Hidden, Intermediate, Rows>,
-            Live<&'t Owned<Hidden, Rows>, Capacity>,
+        ((contracted, _), ()): (
+            (
+                Contracted<Hidden, Intermediate, Rows>,
+                Live<&'t Owned<Hidden, Rows>, Capacity>,
+            ),
+            &'x mut (),
         ),
     ) -> Self::Output {
         let Contracted {

@@ -1,10 +1,10 @@
 //! Apply a row norm at the projection's panel or head layout.
 
 use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
+use crate::Module;
 use crate::ops::index::panels::{Count, FeaturePanels, read, read_heads};
 use crate::ops::rotary::NormalizedHeads;
 use crate::tensor::{live::BlockPrefix, mapping::Reshape};
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
@@ -36,8 +36,7 @@ pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName
     HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
 );
 
-impl<O, Heads, Head, R, T, C, Env>
-    Module<BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>, Env, &mut ()>
+impl<O, Heads, Head, R, T, C> Module<BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>>
     for Reshape<m![Heads, Head]>
 where
     O: AxisName,
@@ -52,8 +51,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         input: BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>,
     ) -> Self::Output {
         const {
@@ -73,7 +70,7 @@ type N<R, T> = Symbol<Count<R, T>>;
 type NormPanel<W, T, C> = Spread<W, T, C>;
 
 impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
-    Op<&BlockPrefix<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
+    Module<&BlockPrefix<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
 where
     P: Learned<W, C>,
 {
@@ -91,7 +88,7 @@ where
 /// Apply an existing norm on row panels and leave each result in contiguous feature blocks.
 pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
     device: &mut Device,
-    norm: &impl for<'a> Op<&'a NormPanel<W, T, C>, Output = NormPanel<W, T, C>>,
+    norm: &impl for<'a> Module<&'a NormPanel<W, T, C>, Output = NormPanel<W, T, C>>,
     input: &Rows<R, W, C>,
     work: &BlockPrefix<(), R, T>,
 ) -> FeaturePanels<W, Chunk<W>, R, T, C> {
@@ -113,7 +110,7 @@ pub(crate) fn normalize<R: AxisName, T: AxisName, C: M, W: AxisName>(
 /// Normalize a panel whose feature blocks already hold all rows for one head.
 pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
-    norm: &impl for<'a> Op<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
+    norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
     input: &ProjectedHeads<R, Heads, H, T, C>,
     panel: usize,
 ) -> NormalizedHeads<Heads, T, H, C> {
@@ -136,7 +133,7 @@ pub(crate) fn blocked_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisNa
 /// Normalize a panel whose rows hold consecutive heads in head order.
 pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
-    norm: &impl for<'a> Op<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
+    norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
     input: &HbmTensor<bf16, C, m![R, Heads, H]>,
     panel: usize,
 ) -> NormalizedHeads<Heads, T, H, C> {
@@ -151,7 +148,7 @@ pub(crate) fn row_heads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, 
 
 fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
     device: &mut Device,
-    norm: &impl for<'a> Op<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
+    norm: &impl for<'a> Module<&'a NormPanel<H, T, C>, Output = NormPanel<H, T, C>>,
     mut read: impl FnMut(&mut Device, usize) -> NormPanel<H, T, C>,
 ) -> NormalizedHeads<Heads, T, H, C> {
     let mut output = NormalizedHeads::<Heads, T, H, C>::new();
@@ -207,8 +204,6 @@ mod tests {
         let heads = Module::forward(
             &Reshape::<m![Heads, Head]>::default(),
             device,
-            (),
-            &mut (),
             work.with(panels),
         )
         .into_value();

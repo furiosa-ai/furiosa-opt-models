@@ -1,5 +1,5 @@
 use super::*;
-use crate::Op;
+use crate::Module;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::gather::{Prefix, Read};
 use std::marker::PhantomData;
@@ -17,7 +17,7 @@ pub(super) type Ended<KvHeads, Head> =
 pub(crate) struct LastPanel;
 
 impl<KvHeads: AxisName, Head: AxisName>
-    Op<(
+    Module<(
         (
             (&Gather, Layer<&Blocks<KvHeads, Head>>),
             &HbmTensor<i32, Chip, m![Cache / Block]>,
@@ -48,7 +48,7 @@ impl<KvHeads: AxisName, Head: AxisName>
             Cluster<KvHeads>,
             DmSlices<KvHeads>,
             m![Block, KeyValue, Head],
-        > = Op::forward(
+        > = Module::forward(
             pool.0,
             &mut *context,
             Prefix {
@@ -128,7 +128,7 @@ pub(crate) struct Gathered<P>(pub(crate) PhantomData<P>);
 /// Whole history block `at` of width `P`, every row of it committed history: read whole, so no
 /// length is staged for it.
 impl<KvHeads: AxisName, Head: AxisName, P: Panel, W: AxisName>
-    Op<((&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)), usize)> for Gathered<P>
+    Module<((&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)), usize)> for Gathered<P>
 {
     type Output = InDm<KvHeads, Head, P>;
 
@@ -138,7 +138,7 @@ impl<KvHeads: AxisName, Head: AxisName, P: Panel, W: AxisName>
         ((table, pool), at): ((&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)), usize),
     ) -> Self::Output {
         // SAFETY: a whole block lies below h, so every gathered row is committed history.
-        Op::forward(
+        Module::forward(
             pool.0,
             context,
             Read {
@@ -152,7 +152,7 @@ impl<KvHeads: AxisName, Head: AxisName, P: Panel, W: AxisName>
 
 /// History block `at` of width `P` up to the history's `length`: the rows past it are unspecified.
 impl<KvHeads: AxisName, Head: AxisName, P: Panel, W: AxisName>
-    Op<(
+    Module<(
         (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>), &Value),
         usize,
     )> for Gathered<P>
@@ -168,7 +168,7 @@ impl<KvHeads: AxisName, Head: AxisName, P: Panel, W: AxisName>
         ),
     ) -> Self::Output {
         // SAFETY: the prefix reads committed history only; the table stays readable past it.
-        Op::forward(
+        Module::forward(
             pool.0,
             context,
             Prefix {
@@ -277,7 +277,7 @@ type WindowSlot<P> = m![{ Symbol<ScoreWindows<P>> } = 1 #{!} ({ Symbol<ScoreWind
 struct Probabilities<P>(PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         &Staged<KvHeads, Head, P>,
         &Group<KvHeads, Groups, Head, T>,
@@ -297,7 +297,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
         ),
     ) -> Self::Output {
         let fill = |context: &mut Device, s| {
-            Op::forward(
+            Module::forward(
                 &fresh::FillKeys::<Groups, Head>(PhantomData),
                 context,
                 keys.view().tile::<Panels<P>, 1, KeyTile<Head, P>>(s),
@@ -313,7 +313,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
             // Each panel's fill is issued before the previous panel's contractions, so the two
             // overlap.
             let key = fill(context, first);
-            Op::forward(
+            Module::forward(
                 &ScoreBlock::<P::Window>(PhantomData),
                 &mut *context,
                 (attention, (key, &fill, first), query, &mut scores),
@@ -328,7 +328,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
             for t in 0..T::SIZE {
                 // The running lse replaces the block maximum as the shift: only a score 88 above
                 // overflows.
-                let top = Op::forward(
+                let top = Module::forward(
                     &state::Operand,
                     &mut *context,
                     running
@@ -345,7 +345,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
                     .tile::<Windowed<P>, 1,
                         m![{ TileSlot<T> }, Rows % 8, { WindowSlot<P> }, { Keys<P::Window> }]>(w)
                 };
-                Op::forward(
+                Module::forward(
                     &panel::Exponents,
                     &mut *context,
                     ((rows.clone(), &top), slot, t),
@@ -360,8 +360,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
 /// vector-engine sum takes a pass of four lanes a cycle per tile.
 struct Totals<P>(PhantomData<P>);
 
-impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName> Op<&Keyed<KvHeads, Groups, P, T>>
-    for Totals<P>
+impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName>
+    Module<&Keyed<KvHeads, Groups, P, T>> for Totals<P>
 {
     type Output = state::Running<KvHeads, Groups, T>;
 
@@ -414,7 +414,7 @@ impl<KvHeads: AxisName, Groups: AxisName, P: Panel, T: AxisName> Op<&Keyed<KvHea
 pub(crate) struct FoldBlock<P>(pub(crate) PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName, W: AxisName>
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         (&Table<W>, (&Gather, Layer<&Blocks<KvHeads, Head>>)),
         usize,
@@ -442,7 +442,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
         ),
     ) {
         let (carry, running) = state;
-        let in_dm = Op::forward(&Gathered::<P>(PhantomData), &mut *context, (input, at));
+        let in_dm = Module::forward(&Gathered::<P>(PhantomData), &mut *context, (input, at));
         // SAFETY: the gather's key digits relabelled as panel and in-panel row, in the same order.
         let rows = unsafe {
             in_dm
@@ -467,17 +467,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
             .to_dm_view(&mut context.tdma, keys.view_mut());
         rows.tile::<m![KeyValue], 1, m![{ Panels<P> }, Cache % Block, KeyValue = 1 # 2, Head]>(1)
             .to_dm_view(&mut context.tdma, values.view_mut());
-        let probabilities = Op::forward(
+        let probabilities = Module::forward(
             &Probabilities::<P>(PhantomData),
             &mut *context,
             (attention, &keys, query, &*running),
         );
-        let partials = Op::forward(
+        let partials = Module::forward(
             &WeighBlock::<P>(PhantomData),
             &mut *context,
             (
                 |context: &mut Device, s| {
-                    Op::forward(
+                    Module::forward(
                         &fresh::FillValues::<Groups>(PhantomData),
                         context,
                         values.view().tile::<Panels<P>, 1, ValueTile<Head, P>>(s),
@@ -486,8 +486,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
                 &probabilities,
             ),
         );
-        let total = Op::forward(&Totals::<P>(PhantomData), &mut *context, &probabilities);
-        Op::forward(
+        let total = Module::forward(&Totals::<P>(PhantomData), &mut *context, &probabilities);
+        Module::forward(
             &state::Absorb,
             context,
             ((carry, running), &partials, &total),
@@ -520,7 +520,7 @@ type Weighted<KvHeads, Groups, Head, T> = DmTensor<
 pub(crate) struct FoldWide;
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         &InDm<KvHeads, Head, Wide>,
         &Group<KvHeads, Groups, Head, T>,
@@ -609,7 +609,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
         };
         // The values transpose under the first window's key fill; the first value fill follows the
         // softmax, whose key fills hold the register file until then.
-        let probabilities = Op::forward(
+        let probabilities = Module::forward(
             &Probabilities::<Wide>(PhantomData),
             &mut *context,
             (attention, &keys, query, &*running),
@@ -689,8 +689,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
             value = next;
         }
         weigh_dims(context, &panels, &value, &mut weighted, Head::SIZE / 16 - 1);
-        let total = Op::forward(&Totals::<Wide>(PhantomData), &mut *context, &probabilities);
-        Op::forward(
+        let total = Module::forward(&Totals::<Wide>(PhantomData), &mut *context, &probabilities);
+        Module::forward(
             &state::Absorb,
             context,
             ((carry, running), &weighted, &total),
@@ -702,7 +702,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName>
 pub(crate) struct Score<P>(pub(crate) PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName, Q: M>
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
         &fresh::Keys<KvHeads, Groups, Head>,
@@ -723,7 +723,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
             usize,
         ),
     ) {
-        Op::forward(
+        Module::forward(
             &ScoreTiles::<T>(PhantomData),
             context,
             (
@@ -742,7 +742,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName,
 pub(crate) struct ScoreTiles<T>(pub(crate) PhantomData<T>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: M>
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
         &fresh::Keys<KvHeads, Groups, Head>,
@@ -789,7 +789,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: 
 pub(crate) struct Weigh<P>(pub(crate) PhantomData<P>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
-    Op<(
+    Module<(
         &DmTensorView<
             '_,
             bf16,
@@ -834,7 +834,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
             usize,
         ),
     ) {
-        Op::forward(
+        Module::forward(
             &WeighTiles::<T>(PhantomData),
             context,
             (
@@ -855,7 +855,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel, T: AxisName>
 pub(crate) struct WeighTiles<T>(pub(crate) PhantomData<T>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, Q: M, E: M>
-    Op<(
+    Module<(
         DmTensorView<'_, bf16, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, Q>,
         &fresh::Values<KvHeads, Groups, Head>,
         DmTensorViewMut<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
@@ -900,7 +900,7 @@ pub(crate) type TailMask<KvHeads, Groups> =
 pub(crate) struct LastKeys<KvHeads, Groups>(pub(crate) PhantomData<(KvHeads, Groups)>);
 
 impl<KvHeads: AxisName, Groups: AxisName, W: AxisName>
-    Op<(&HbmTensor<i32, Chip, m![Cache]>, &SlotTable<W>, usize)> for LastKeys<KvHeads, Groups>
+    Module<(&HbmTensor<i32, Chip, m![Cache]>, &SlotTable<W>, usize)> for LastKeys<KvHeads, Groups>
 {
     type Output = TailMask<KvHeads, Groups>;
 
@@ -954,8 +954,8 @@ impl<KvHeads: AxisName, Groups: AxisName, W: AxisName>
 /// `scores` with every key `mask` does not tag set to −∞.
 pub(crate) struct MaskScores;
 
-impl<KvHeads: AxisName, Groups: AxisName> Op<(&Scores<KvHeads, Groups>, &TailMask<KvHeads, Groups>)>
-    for MaskScores
+impl<KvHeads: AxisName, Groups: AxisName>
+    Module<(&Scores<KvHeads, Groups>, &TailMask<KvHeads, Groups>)> for MaskScores
 {
     type Output = Scores<KvHeads, Groups>;
 
@@ -1002,7 +1002,7 @@ impl<KvHeads: AxisName, Groups: AxisName> Op<(&Scores<KvHeads, Groups>, &TailMas
 pub(crate) struct Clean;
 
 impl<KvHeads: AxisName, Head: AxisName, W: AxisName>
-    Op<(
+    Module<(
         (&Tokens<KvHeads, Head>, &Tokens<KvHeads, Head>),
         (&SlotTable<W>, &HbmTensor<i32, Chip, m![Cache]>, usize),
     )> for Clean
@@ -1047,10 +1047,10 @@ impl<KvHeads: AxisName, Head: AxisName, W: AxisName>
             .vector_final()
             .commit_trim::<m![Cache % 8]>()
             .commit();
-        let ended = Op::forward(&End::<Head>(PhantomData), &mut *context, &distance);
+        let ended = Module::forward(&End::<Head>(PhantomData), &mut *context, &distance);
         (
-            Op::forward(&Zero, &mut *context, (key, &ended)),
-            Op::forward(&Zero, context, (value, &ended)),
+            Module::forward(&Zero, &mut *context, (key, &ended)),
+            Module::forward(&Zero, context, (value, &ended)),
         )
     }
 }
@@ -1058,7 +1058,7 @@ impl<KvHeads: AxisName, Head: AxisName, W: AxisName>
 /// Tags each token whose distance is not negative, across every head channel.
 pub(super) struct End<Head>(pub(super) PhantomData<Head>);
 
-impl<KvHeads: AxisName, Head: AxisName> Op<&Distance<KvHeads>> for End<Head> {
+impl<KvHeads: AxisName, Head: AxisName> Module<&Distance<KvHeads>> for End<Head> {
     type Output = Ended<KvHeads, Head>;
 
     fn forward(&self, context: &mut Device, distance: &Distance<KvHeads>) -> Self::Output {
@@ -1118,7 +1118,7 @@ impl<KvHeads: AxisName, Head: AxisName> Op<&Distance<KvHeads>> for End<Head> {
 /// `tokens` in HBM, every token `ended` tags zero.
 pub(super) struct Zero;
 
-impl<KvHeads: AxisName, Head: AxisName> Op<(&Tokens<KvHeads, Head>, &Ended<KvHeads, Head>)>
+impl<KvHeads: AxisName, Head: AxisName> Module<(&Tokens<KvHeads, Head>, &Ended<KvHeads, Head>)>
     for Zero
 {
     type Output = HbmTensor<bf16, Chip, m![Cache, KvHeads, Head]>;

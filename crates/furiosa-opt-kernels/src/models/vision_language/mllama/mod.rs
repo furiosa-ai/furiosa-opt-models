@@ -20,16 +20,10 @@ pub use text::Model;
 pub mod text;
 pub mod vision;
 
-impl<Q: AxisName, const N: usize> crate::Module<&mut Context<Q, N>, (), &mut ()> for Model {
+impl<Q: AxisName, const N: usize> crate::Module<&mut Context<Q, N>> for Model {
     type Output = text::Scores<Q>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: (),
-        _: &mut (),
-        context: &mut Context<Q, N>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, context: &mut Context<Q, N>) -> Self::Output {
         if N > 0 {
             #[unroll]
             for index in 0..N {
@@ -39,19 +33,12 @@ impl<Q: AxisName, const N: usize> crate::Module<&mut Context<Q, N>, (), &mut ()>
                 }
                 .forward(
                     &mut *device,
-                    env,
-                    &mut (),
                     (&mut context.images[index], &mut context.text.memory.caches),
                 );
             }
         }
-        let hidden = self
-            .decoder
-            .body()
-            .forward(&mut *device, env, &mut (), &mut context.text);
-        self.decoder
-            .head()
-            .forward(device, env, &mut Default::default(), &hidden)
+        let hidden = self.decoder.body().forward(&mut *device, &mut context.text);
+        self.decoder.head().forward(device, &hidden)
     }
 }
 
@@ -504,5 +491,6 @@ pub(crate) type CrossLanguage<
     >,
 >;
 
-pub(crate) type GatedCross<Attention, Mlp, Norm, Gate, Mask, Add> =
-    transformer::PreNorm<Attention, Mlp, Norm, residual::Gated<Gate, Tanh, Mask, Add>>;
+pub(crate) type GatedCross<Attention, Mlp, Norm, Gate, Mask, Add> = transformer::Gated<
+    transformer::PreNorm<Attention, Mlp, Norm, residual::Gated<Gate, Tanh, Mask, Add>>,
+>;

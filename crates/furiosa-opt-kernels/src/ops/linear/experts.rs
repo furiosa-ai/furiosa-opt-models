@@ -5,7 +5,7 @@
 //!   the chips' rows add up to its owner's row.
 //! - A selected row projects through its expert's matrix in FP32 and rounds once to BF16.
 
-use crate::Op;
+use crate::Module;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::tensor::axis::SixtyFour;
@@ -195,7 +195,7 @@ impl<I: AxisName, Out: AxisName, const N: usize, C: M> Experts<I, Out, N, C> {
 }
 
 impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
-    Op<(&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+    Module<(&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
 {
     type Output = Rows<R, K, Out, C>;
 
@@ -211,7 +211,7 @@ impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
 }
 
 impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
-    Op<(&Rows<R, K, I, C>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+    Module<(&Rows<R, K, I, C>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
 {
     type Output = Rows<R, K, Out, C>;
 

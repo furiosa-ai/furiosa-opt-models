@@ -1,7 +1,7 @@
 //! Shared text-envelope preparation for a caller-selected prepared attention operation.
 
 use super::{Copy, Rows, Text};
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::flash::{self, HeadPairs, Rows as TileRows};
 use crate::ops::index::packed::Span;
 use core::marker::PhantomData;
@@ -32,7 +32,7 @@ pub(super) fn attend<
     (query, key, value, (visible, live)): Inputs<'_, LIVE, ROWS, W, K, Chips>,
 ) -> Rows<bf16, Text<LIVE, ROWS>, W, Chips>
 where
-    A: for<'a> Op<
+    A: for<'a> Module<
             (
                 &'a flash::Queries<TileRows, HeadPairs<W>, Chips>,
                 &'a flash::Tokens<K, HeadPairs<W>, Chips>,
@@ -67,7 +67,7 @@ where
         tokens
     };
     let (keys, values) = (tokens(device, key), tokens(device, value));
-    let output = Op::forward(
+    let output = Module::forward(
         attention,
         &mut *device,
         (&tile, &keys, &values, (&flash::Scattered(visible), live)),

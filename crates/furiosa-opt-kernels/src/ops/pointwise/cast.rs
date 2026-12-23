@@ -1,6 +1,6 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::mapping;
 use furiosa_opt_std::prelude::*;
@@ -30,7 +30,7 @@ impl<D> Default for Convert<D> {
 }
 
 impl<In: Scalar, Out: Scalar, Width: AxisName, Rows: AxisName>
-    Op<&HbmTensor<In, m![1], m![Rows, Width]>> for Convert<Out>
+    Module<&HbmTensor<In, m![1], m![Rows, Width]>> for Convert<Out>
 {
     type Output = HbmTensor<Out, m![1], m![Rows, Width]>;
 
@@ -40,7 +40,7 @@ impl<In: Scalar, Out: Scalar, Width: AxisName, Rows: AxisName>
 }
 
 // An owned identity cast forwards the allocation, without a device instruction or copy.
-impl<D: Scalar, Chips: M, K: M, S: M, E: M> Op<DmTensor<D, Chips, K, S, E>> for Convert<D> {
+impl<D: Scalar, Chips: M, K: M, S: M, E: M> Module<DmTensor<D, Chips, K, S, E>> for Convert<D> {
     type Output = DmTensor<D, Chips, K, S, E>;
 
     fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
@@ -48,7 +48,9 @@ impl<D: Scalar, Chips: M, K: M, S: M, E: M> Op<DmTensor<D, Chips, K, S, E>> for 
     }
 }
 
-impl<Chips: M, K: M, S: M, E: M + 'static> Op<DmTensor<f8e4m3, Chips, K, S, E>> for Convert<bf16> {
+impl<Chips: M, K: M, S: M, E: M + 'static> Module<DmTensor<f8e4m3, Chips, K, S, E>>
+    for Convert<bf16>
+{
     type Output = DmTensor<bf16, Chips, K, S, E>;
 
     fn forward(
@@ -60,7 +62,9 @@ impl<Chips: M, K: M, S: M, E: M + 'static> Op<DmTensor<f8e4m3, Chips, K, S, E>> 
     }
 }
 
-impl<Chips: M, K: M, S: M, E: M + 'static> Op<DmTensor<bf16, Chips, K, S, E>> for Convert<f8e4m3> {
+impl<Chips: M, K: M, S: M, E: M + 'static> Module<DmTensor<bf16, Chips, K, S, E>>
+    for Convert<f8e4m3>
+{
     type Output = DmTensor<f8e4m3, Chips, K, S, E>;
 
     fn forward(&self, device: &mut Device, input: DmTensor<bf16, Chips, K, S, E>) -> Self::Output {

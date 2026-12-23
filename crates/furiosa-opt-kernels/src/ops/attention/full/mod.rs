@@ -2,7 +2,7 @@
 
 use super::flash;
 use super::{Rows, Scale};
-use crate::Op;
+use crate::Module;
 use crate::load::{self, Checkpoint, Load, LoadError};
 use crate::ops::collective::Pieces;
 use crate::ops::index::gather::RowStorage;
@@ -289,7 +289,7 @@ impl<
     Head,
     Rotated,
     const SOURCE: QkvSource,
-> Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+> Module<&'x HbmTensor<bf16, Chips, m![R, In]>>
     for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<Joint<W>> }, In]>>,
@@ -365,7 +365,7 @@ impl<
     Chips: M,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         &Rows<
             bf16,
             Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
@@ -469,7 +469,7 @@ impl<
     Chips: M,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         &Rows<
             bf16,
             Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
@@ -585,7 +585,7 @@ impl<const N: usize> AxisName for Run<N> {
 struct Copy<Spans, const N: usize>(PhantomData<Spans>);
 
 impl<Spans: AxisName, const N: usize, R: AxisName, W: AxisName, Chips: M>
-    Op<(
+    Module<(
         (&HbmTensor<bf16, Chips, m![R, W]>, usize),
         (&mut flash::Tokens<Spans, flash::HeadPairs<W>, Chips>, usize),
     )> for Copy<Spans, N>
@@ -640,7 +640,7 @@ impl<
     K: AxisName,
     Chips: M,
 >
-    Op<
+    Module<
         &Rows<
             bf16,
             Packed<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS>,
@@ -699,7 +699,7 @@ impl<
     K: AxisName,
     Chips: M,
 >
-    Op<
+    Module<
         &Rows<
             bf16,
             Split<TEXT_LIVE, TEXT_ROWS, AUDIO_LIVE, AUDIO_ROWS, VIDEO_LIVE, VIDEO_ROWS, N>,
@@ -805,7 +805,7 @@ impl<
     Chips: M,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
@@ -869,7 +869,7 @@ impl<
     Chips: M,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
@@ -909,7 +909,7 @@ impl<
     Chips: M,
     const BITS: usize,
 >
-    Op<(
+    Module<(
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
         &Rows<bf16, Text<LIVE, ROWS>, W, Chips>,
@@ -1149,7 +1149,7 @@ where
     }
 }
 
-impl<Head: AxisName, Width: AxisName, Count: AxisName> Op<&Rows<f32, Count, Width>>
+impl<Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<f32, Count, Width>>
     for HeadNorm<Head>
 {
     type Output = Rows<f32, Count, Width>;
@@ -1165,7 +1165,7 @@ impl<Head: AxisName, Width: AxisName, Count: AxisName> Op<&Rows<f32, Count, Widt
 #[derive(DeviceSend)]
 pub struct Untiled<Head: AxisName>(pub HeadNorm<Head>);
 
-impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Op<&Rows<D, Count, Width>>
+impl<D: Scalar, Head: AxisName, Width: AxisName, Count: AxisName> Module<&Rows<D, Count, Width>>
     for Untiled<Head>
 {
     type Output = Rows<D, Count, Width>;
@@ -1310,7 +1310,7 @@ pub(crate) mod heads {
         Epsilon,
         const EPSILON: usize,
         Rotated,
-    > crate::Op<&HbmTensor<bf16, Chips, m![Count, Width]>>
+    > crate::Module<&HbmTensor<bf16, Chips, m![Count, Width]>>
         for super::HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
     where
         Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
@@ -1478,7 +1478,7 @@ pub(crate) mod heads {
         Epsilon,
         const EPSILON: usize,
         Rotated,
-    > crate::Op<Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>>
+    > crate::Module<Live<&HbmTensor<bf16, Chips, m![Count, Width]>, Count>>
         for super::HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
     where
         Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
@@ -1942,7 +1942,7 @@ pub(crate) mod heads {
         /// Every tile of `input` through `pass` into `output`, the next tile arriving while one
         /// computes and the tile before it storing.
         impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L, P>
-            crate::Op<(&L, &mut L)> for Strips<Count, Width, Head, P, Chips, Q>
+            crate::Module<(&L, &mut L)> for Strips<Count, Width, Head, P, Chips, Q>
         where
             L: Layout<Count, Width, Head, Chips, Order = Q>,
             P: Pass<Width, Head, Chips, Q>,
@@ -1981,7 +1981,7 @@ pub(crate) mod heads {
         }
 
         impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L, P>
-            crate::Op<(Live<&L, Count>, &mut L)> for Strips<Count, Width, Head, P, Chips, Q>
+            crate::Module<(Live<&L, Count>, &mut L)> for Strips<Count, Width, Head, P, Chips, Q>
         where
             L: Layout<Count, Width, Head, Chips, Order = Q>,
             P: Pass<Width, Head, Chips, Q>,
@@ -2046,7 +2046,7 @@ pub(crate) mod heads {
         }
 
         impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L, P>
-            crate::Op<((&L, &L), (&mut L, &mut L))> for Strips<Count, Width, Head, P, Chips, Q>
+            crate::Module<((&L, &L), (&mut L, &mut L))> for Strips<Count, Width, Head, P, Chips, Q>
         where
             L: Layout<Count, Width, Head, Chips, Order = Q>,
             P: Both<Width, Head, Chips, Q>,
@@ -2110,7 +2110,7 @@ pub(crate) mod heads {
         }
 
         impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, Q: M, L, P>
-            crate::Op<(Live<(&L, &L), Count>, (&mut L, &mut L))>
+            crate::Module<(Live<(&L, &L), Count>, (&mut L, &mut L))>
             for Strips<Count, Width, Head, P, Chips, Q>
         where
             L: Layout<Count, Width, Head, Chips, Order = Q>,
@@ -2231,7 +2231,7 @@ pub(crate) mod heads {
             Epsilon,
             const EPSILON: usize,
             Rotated,
-        > crate::Op<&Major<Count, Width, Head, Chips>>
+        > crate::Module<&Major<Count, Width, Head, Chips>>
             for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
         where
             Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
@@ -2362,7 +2362,7 @@ pub(crate) mod heads {
             Epsilon,
             const EPSILON: usize,
             Rotated,
-        > crate::Op<&Major<Count, Width, Head, Chips>>
+        > crate::Module<&Major<Count, Width, Head, Chips>>
             for Division<&HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>>
         where
             Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
@@ -2414,7 +2414,7 @@ pub(crate) mod heads {
         }
 
         impl<Head: AxisName, Width: AxisName, Count: AxisName, Chips: M, const EPSILON: usize>
-            crate::Op<&Major<Count, Width, Head, Chips>> for UnitDivision<Head, EPSILON>
+            crate::Module<&Major<Count, Width, Head, Chips>> for UnitDivision<Head, EPSILON>
         {
             type Output = Major<Count, Width, Head, Chips>;
 
@@ -2439,7 +2439,7 @@ pub(crate) mod heads {
 }
 
 impl<D: Scalar, W: AxisName, R: AxisName, H: AxisName>
-    Op<&(Rows<D, R, W>, Rows<D, R, W>, Rows<D, R, W>)> for Attention<PhantomData<H>, Scale>
+    Module<&(Rows<D, R, W>, Rows<D, R, W>, Rows<D, R, W>)> for Attention<PhantomData<H>, Scale>
 {
     type Output = Rows<D, R, W>;
 
@@ -2453,7 +2453,7 @@ impl<D: Scalar, W: AxisName, R: AxisName, H: AxisName>
 }
 
 impl<'k, 'v, D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
-    Op<(
+    Module<(
         &Rows<D, Q, W>,
         &&'k RowStorage<K, D>,
         &&'v RowStorage<K, D>,
@@ -2489,7 +2489,7 @@ impl<'k, 'v, D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
 }
 
 impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
-    Op<(&Rows<D, Q, W>, &KeyValue<RowStorage<K, D>>, &Read<'_>)>
+    Module<(&Rows<D, Q, W>, &KeyValue<RowStorage<K, D>>, &Read<'_>)>
     for Attention<PhantomData<H>, Scale>
 {
     type Output = Rows<D, Q, W>;
@@ -2506,7 +2506,6 @@ impl<D: Scalar, W: AxisName, K: AxisName, Q: AxisName, H: AxisName>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Module;
     use crate::ops::attention::flash::{Head as Dims, KeyCount, Span as KeySpan, Visible};
     use crate::ops::linear::Linear;
     use crate::ops::normalization::tests::random;
@@ -2687,8 +2686,6 @@ mod tests {
                         &'a Rows<bf16, S, W>,
                         (&'a Rotation<S>, &'a Visible<K>, &'a KeyCount<K>),
                     ),
-                    (),
-                    &'a mut (),
                     Output = Rows<bf16, S, W>,
                 >,
         {
@@ -2865,7 +2862,7 @@ mod tests {
         projection: &Projection<Linear<Input, Joint<W>>, Head>,
         rows: &Rows<bf16, R, Input>,
     ) -> Rows<bf16, R, Joint<W>> {
-        Op::forward(&projection.0, device, rows)
+        Module::forward(&projection.0, device, rows)
     }
 
     #[device(chip = 1)]
@@ -2874,7 +2871,7 @@ mod tests {
         projection: &Projection<Linear<Input, Joint<W>>, Head>,
         rows: &Rows<bf16, R, Input>,
     ) -> (Rows<bf16, R, W>, Rows<bf16, R, W>, Rows<bf16, R, W>) {
-        Op::forward(projection, device, rows)
+        Module::forward(projection, device, rows)
     }
 
     /// Each part a fused projection returns is its columns of the whole projection, bit for bit,
@@ -2890,7 +2887,7 @@ mod tests {
         norm: &HeadNorm<H>,
         input: &Rows<bf16, C, W>,
     ) -> Rows<bf16, C, W> {
-        Op::forward(norm, device, input)
+        Module::forward(norm, device, input)
     }
 
     #[device(chip = 1)]
@@ -2899,7 +2896,7 @@ mod tests {
         norm: &HeadNorm<H>,
         input: &heads::tiles::Major<C, W, H, m![1]>,
     ) -> heads::tiles::Major<C, W, H, m![1]> {
-        Op::forward(norm, device, input)
+        Module::forward(norm, device, input)
     }
 
     #[device(chip = 1)]
@@ -2908,7 +2905,7 @@ mod tests {
         norm: &HeadNorm<H>,
         input: &heads::tiles::Major<C, W, H, m![1]>,
     ) -> heads::tiles::Major<C, W, H, m![1]> {
-        Op::forward(&Division(norm), device, input)
+        Module::forward(&Division(norm), device, input)
     }
 
     /// Each head of each row is RMS-normalized alone, as the FP64 definition rounded once to BF16;
@@ -2937,16 +2934,12 @@ mod tests {
                     &'a Rows<bf16, S, W>,
                     (&'a Rotation<S>, &'a Visible<K>, &'a KeyCount<K>),
                 ),
-                (),
-                &'a mut (),
                 Output = Rows<bf16, S, W>,
             >,
     {
         Module::forward(
             attention,
             device,
-            (),
-            &mut (),
             (query, key, value, (rotation, visible, live)),
         )
     }
@@ -2973,7 +2966,7 @@ mod tests {
         visible: &Visible<Three>,
         live: &KeyCount<Three>,
     ) -> Rows<bf16, Envelope, PairWidth> {
-        Op::forward(
+        Module::forward(
             &Attention::<_, _> {
                 heads: PhantomData::<Two>,
                 scale: F32::<INVERSE_ROOT>,
@@ -3088,7 +3081,7 @@ mod envelope_tests {
     //! attention use the shared envelope preparation and are checked against independent FP64
     //! softmax values. This is an attention boundary contract, not an owning-refiner execution test.
 
-    use crate::Op;
+    use crate::Module;
     use crate::ops::attention::Attention;
     use crate::ops::attention::flash::{Head, KeyCount, Span, Visible};
     use crate::ops::index::packed;
@@ -3129,7 +3122,7 @@ mod envelope_tests {
     ) -> Rows
     where
         A: DeviceSend,
-        A: for<'a> Op<(&'a Rows, &'a Rows, &'a Rows, (&'a Mask, &'a B)), Output = Rows>,
+        A: for<'a> Module<(&'a Rows, &'a Rows, &'a Rows, (&'a Mask, &'a B)), Output = Rows>,
         B: DeviceSend,
     {
         attention.forward(device, (q, k, v, (mask, bound)))

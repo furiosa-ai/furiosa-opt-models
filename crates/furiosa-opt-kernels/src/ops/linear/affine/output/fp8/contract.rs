@@ -1,10 +1,9 @@
 use super::*;
-use crate::Op;
 
 /// The staged weight resident in the TRF.
 pub(super) struct Stage;
 
-impl<Hidden: AxisName, QWidth: AxisName> Op<&Weight<Hidden, QWidth>> for Stage {
+impl<Hidden: AxisName, QWidth: AxisName> Module<&Weight<Hidden, QWidth>> for Stage {
     type Output = Resident<Hidden, QWidth>;
 
     fn forward(&self, context: &mut Device, weight: &Weight<Hidden, QWidth>) -> Self::Output {
@@ -30,7 +29,7 @@ type Operands<'a, Hidden, QWidth, Capacity> = (
 );
 
 impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
-    Op<Operands<'a, Hidden, QWidth, Capacity>> for Pass<8>
+    Module<Operands<'a, Hidden, QWidth, Capacity>> for Pass<8>
 {
     type Output = ();
 
@@ -69,7 +68,7 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
 }
 
 impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
-    Op<Operands<'a, Hidden, QWidth, Capacity>> for Pass<32>
+    Module<Operands<'a, Hidden, QWidth, Capacity>> for Pass<32>
 {
     type Output = ();
 

@@ -1,4 +1,4 @@
-use crate::Op;
+use crate::Module;
 use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout};
 use furiosa_opt_std::prelude::*;
 
@@ -124,7 +124,7 @@ pub struct Paged<'l, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows:
     pub lengths: &'l BlockCounts<Rows, Windows>,
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Module<usize>
     for Envelope<Rows, KvHeads, Head, Windows>
 {
     type Output = Chunk<Rows, KvHeads, Head>;
@@ -139,7 +139,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<us
 }
 
 impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
-    Op<(usize, Pass<N>)> for Envelope<Rows, KvHeads, Head, Windows>
+    Module<(usize, Pass<N>)> for Envelope<Rows, KvHeads, Head, Windows>
 {
     type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
 
@@ -157,7 +157,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const
     }
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Module<usize>
     for Paged<'_, Rows, KvHeads, Head, Windows>
 {
     type Output = Chunk<Rows, KvHeads, Head>;
@@ -191,7 +191,7 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<us
 }
 
 impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
-    Op<(usize, Pass<N>)> for Paged<'_, Rows, KvHeads, Head, Windows>
+    Module<(usize, Pass<N>)> for Paged<'_, Rows, KvHeads, Head, Windows>
 {
     type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
 
@@ -294,13 +294,13 @@ impl<
     Windows: AxisName,
     Source,
     const SCALE: usize,
-> Op<History<'a, Rows, KvHeads, Groups, Head, Windows, Source>>
+> Module<History<'a, Rows, KvHeads, Groups, Head, Windows, Source>>
     for Windowed<KvHeads, Groups, Head, SCALE>
 where
-    Source: Op<usize, Output = Chunk<Rows, KvHeads, Head>>
-        + Op<(usize, Pass<32>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 32>>>
-        + Op<(usize, Pass<16>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 16>>>
-        + Op<(usize, Pass<8>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 8>>>,
+    Source: Module<usize, Output = Chunk<Rows, KvHeads, Head>>
+        + Module<(usize, Pass<32>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 32>>>
+        + Module<(usize, Pass<16>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 16>>>
+        + Module<(usize, Pass<8>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, 8>>>,
 {
     type Output = Attended<Rows, KvHeads, Groups, Head>;
 
@@ -400,7 +400,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         pass: Pass<N>,
         attended: &mut Attended<Rows, KvHeads, Groups, Head>,
     ) where
-        Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>>,
+        Source: Module<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>>,
     {
         let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>> = device
             .sub
@@ -518,7 +518,7 @@ fn attend<
 
 #[cfg(test)]
 mod tests {
-    use crate::Op;
+    use crate::Module;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 

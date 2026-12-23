@@ -14,7 +14,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::frames::{self, Blocks, Frames, Groups, LEAD, Pads, Phase, Stereo, Window};
 use super::{Chunks, Flit, Lag, Packet, Split, Term};
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::specialize::convolution::{Narrow, Strategy};
 use crate::tensor::form::Weight;
@@ -55,7 +55,7 @@ impl<Out: AxisName, const STRIDE: usize> Phased<Out, STRIDE> {
 }
 
 impl<Out: AxisName, const STRIDE: usize, S: Window, U: Window, X: M>
-    Op<(
+    Module<(
         &Frames<f32, Phased<Out, STRIDE>, S, X>,
         &mut Frames<f32, Out, U, X>,
     )> for Phased<Out, STRIDE>
@@ -240,7 +240,7 @@ where
 
 /// Three taps into every phase of every output channel in FP32, the phases then unfolded into
 /// consecutive rows.
-impl<'x, In, Out, const STRIDE: usize, S, P, X, T, B> Op<&'x Frames<f32, In, S, X>>
+impl<'x, In, Out, const STRIDE: usize, S, P, X, T, B> Module<&'x Frames<f32, In, S, X>>
     for ConvolutionTranspose<Coefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
 where
     In: AxisName,
@@ -283,7 +283,7 @@ pub type UpBand<X = Chip> = HbmTensor<bf16, X, m![Quad, Phase, Half, Split, Term
 /// `u[c, 2t + p] = sum_m w_p[m] x[c, clamp(t + m - 5)]`, then its Q10.21 fixed-point copy, for
 /// every row of each block; `input` repeats its edge samples over its padding rows.
 impl<'x, D: MaterializableScalar + FetchCast<bf16>, C: AxisName, S: Window, X: M, U>
-    Op<&'x Frames<D, C, S, X>> for ConvolutionTranspose<U, (), 2>
+    Module<&'x Frames<D, C, S, X>> for ConvolutionTranspose<U, (), 2>
 where
     U: Borrow<UpBand<X>>,
 {
@@ -377,7 +377,7 @@ mod tests {
             phased: &Frames<f32, Phased<Out, STRIDE>, S>,
         ) -> Frames<f32, Out, U> {
             let mut output = Frames::<f32, Out, U>::new();
-            crate::Op::forward(&Phased::<Out, STRIDE>::new(), device, (phased, &mut output));
+            crate::Module::forward(&Phased::<Out, STRIDE>::new(), device, (phased, &mut output));
             output
         }
 

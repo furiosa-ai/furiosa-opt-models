@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::linear::affine::output;
 
 /// A launch's attended rows in HBM: `Groups` query heads of `Head` features for each of `KvHeads`.
@@ -28,7 +27,7 @@ pub struct Landed<Hidden: AxisName, QWidth: AxisName, Rows: AxisName> {
 /// The projection begun before any attended row arrives: the place its weights and their channel
 /// scales land in, which they do when the landed projection is given back, e.g. during the layer
 /// before's last period.
-impl<Hidden: AxisName, QWidth: AxisName> Op<Begin<()>> for Stored<Hidden, QWidth> {
+impl<Hidden: AxisName, QWidth: AxisName> Module<Begin<()>> for Stored<Hidden, QWidth> {
     type Output = Landed<Hidden, QWidth, Span>;
 
     fn forward(&self, _: &mut Device, _: Begin<()>) -> Self::Output {
@@ -42,7 +41,7 @@ impl<Hidden: AxisName, QWidth: AxisName> Op<Begin<()>> for Stored<Hidden, QWidth
 }
 
 /// The weights and their channel scales written in the staged form the projection reads.
-impl<Hidden: AxisName, QWidth: AxisName> Op<&mut Landed<Hidden, QWidth, Span>>
+impl<Hidden: AxisName, QWidth: AxisName> Module<&mut Landed<Hidden, QWidth, Span>>
     for Stored<Hidden, QWidth>
 {
     type Output = ();
@@ -68,7 +67,7 @@ type Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head> = (
 
 /// A tile begun: its rows landed; given back, it takes its second step.
 impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
-    Op<Begin<Begin<Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>>>>
+    Module<Begin<Begin<Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>>>>
     for Stored<Hidden, QWidth>
 where
     Hidden: AxisName,
@@ -88,7 +87,7 @@ where
             Begin<Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>>,
         >,
     ) -> Self::Output {
-        let _ = Op::forward(
+        let _ = Module::forward(
             self,
             context,
             (&mut *landed, attended.into_value(), attended.with(())),
@@ -100,7 +99,7 @@ where
 /// A tile's second step: the passes and the exchange of one half of the clusters' partial sums;
 /// given back, it takes its last.
 impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
-    Op<Begin<Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>>>
+    Module<Begin<Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>>>
     for Stored<Hidden, QWidth>
 where
     Hidden: AxisName,
@@ -120,7 +119,7 @@ where
             Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>,
         >,
     ) -> Self::Output {
-        let _ = Op::forward(
+        let _ = Module::forward(
             self,
             context,
             (&mut *landed, attended.into_value(), attended.with(())),
@@ -130,9 +129,11 @@ where
 }
 
 /// A tile's last step, the sum: its rows.
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
-    Op<Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>>
-    for Stored<Hidden, QWidth>
+impl<'l, 'a, 'x, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<(
+        Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>,
+        &'x mut (),
+    )> for Stored<Hidden, QWidth>
 where
     Hidden: AxisName,
     QWidth: AxisName,
@@ -147,9 +148,12 @@ where
     fn forward(
         &self,
         context: &mut Device,
-        (landed, attended): Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>,
+        ((landed, attended), ()): (
+            Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>,
+            &'x mut (),
+        ),
     ) -> Self::Output {
-        match Op::forward(
+        match Module::forward(
             self,
             context,
             (landed, attended.into_value(), attended.with(())),
@@ -162,7 +166,7 @@ where
 
 /// One step of span tile `tile` of the attended rows; the sum once the third step gives it.
 impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
-    Op<(
+    Module<(
         &'l mut Landed<Hidden, QWidth, Span>,
         &'a Attended<Reach, KvHeads, Groups, Head>,
         Live<(), Capacity>,
@@ -195,7 +199,7 @@ where
             // SAFETY: QWidth is the same contiguous KV-head, query-group and head product.
             let attended: HbmTensor<bf16, Chip, m![Reach, QWidth]> =
                 unsafe { attended.view().alias() };
-            landed.first = Some(Op::forward(
+            landed.first = Some(Module::forward(
                 &ToDm::<Hidden>(PhantomData),
                 &mut *context,
                 output::ToDm::<QWidth, Rows, Reach> {
@@ -214,9 +218,9 @@ where
                 let (weight, channels) = &staged.weight;
                 let mut source = Source::new();
                 let mut scales = ReplicatedScales::new();
-                let resident = Op::forward(&contract::Stage, &mut *context, weight);
+                let resident = Module::forward(&contract::Stage, &mut *context, weight);
                 let waves = (rows + 31) / 32;
-                Op::forward(
+                Module::forward(
                     &quantize::First,
                     &mut *context,
                     (&in_dm, (&mut source, &mut scales)),
@@ -227,34 +231,34 @@ where
                 let single = if whole < 1 { 1 } else { 0 };
                 let mut partial = tiles::Partial::new();
                 if first > 0 {
-                    Op::forward(
+                    Module::forward(
                         &contract::Pass::<32>,
                         &mut *context,
                         ((&resident, &source), (&mut partial, 0)),
                     );
                 } else {
-                    Op::forward(
+                    Module::forward(
                         &contract::Pass::<8>,
                         &mut *context,
                         ((&resident, &source), (&mut partial, 0)),
                     );
                 }
                 if waves > 4 {
-                    Op::forward(
+                    Module::forward(
                         &quantize::All,
                         &mut *context,
                         ((&in_dm, (&mut source, &mut scales)), waves),
                     );
                 }
                 for block in 0..3 * whole / 4 {
-                    Op::forward(
+                    Module::forward(
                         &contract::Pass::<32>,
                         &mut *context,
                         ((&resident, &source), (&mut partial, block + 1)),
                     );
                 }
                 for wave in 0..(tail + 3 + first) % 4 {
-                    Op::forward(
+                    Module::forward(
                         &contract::Pass::<8>,
                         &mut *context,
                         (
@@ -263,12 +267,12 @@ where
                         ),
                     );
                 }
-                let scales = Op::forward(
+                let scales = Module::forward(
                     &scale::Gather::<m![16]>(PhantomData),
                     &mut *context,
                     &scales,
                 );
-                let partial = Op::forward(
+                let partial = Module::forward(
                     &scale::Rescale,
                     &mut *context,
                     (&partial, (&scales, channels), waves),

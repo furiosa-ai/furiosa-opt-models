@@ -9,16 +9,16 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 #[derive(DeviceSend, Load)]
 pub struct Shortcut<Project, Add>(pub Project, pub Add);
 
-impl<X, Y, Z, O, Project, Add, Env: Copy> Module<(&X, &Y), Env, &mut ()> for Shortcut<Project, Add>
+impl<X, Y, Z, O, Project, Add> Module<(&X, &Y)> for Shortcut<Project, Add>
 where
-    Project: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = Z>,
-    Add: for<'d, 'z, 'y> Module<(&'z Z, &'y Y), Env, &'d mut (), Output = O>,
+    Project: for<'x> Module<&'x X, Output = Z>,
+    Add: for<'z, 'y> Module<(&'z Z, &'y Y), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), (input, branch): (&X, &Y)) -> O {
-        let shortcut = self.0.forward(&mut *device, env, &mut (), input);
-        self.1.forward(device, env, &mut (), (&shortcut, branch))
+    fn forward(&self, device: &mut Device, (input, branch): (&X, &Y)) -> O {
+        let shortcut = self.0.forward(&mut *device, input);
+        self.1.forward(device, (&shortcut, branch))
     }
 }
 
@@ -35,31 +35,20 @@ pub struct Gated<Weight, Activation, Mask, Add> {
     pub add: Add,
 }
 
-/// The live rows the mask keeps are the env.
-impl<'e, X, Y, R, Weight, G, Activation, Mask, Add> Module<(&X, &Y), &'e R, &mut ()>
+/// The live rows the mask keeps accompany the residual and branch inputs.
+impl<'e, X, Y, R, Weight, G, Activation, Mask, Add> Module<(&X, &Y, &'e R)>
     for Gated<Weight, Activation, Mask, Add>
 where
-    Activation: for<'d, 'w> Module<&'w Weight, &'e R, &'d mut (), Output = G>,
-    Mask: for<'d, 'y> Module<(&'y Y, &'e R), &'e R, &'d mut (), Output = Y>,
-    Add: for<'d, 'x, 'y, 'g> Module<(&'x X, &'y Y, &'g G), &'e R, &'d mut (), Output = X>,
+    Activation: for<'w> Module<&'w Weight, Output = G>,
+    Mask: for<'y> Module<(&'y Y, &'e R), Output = Y>,
+    Add: for<'x, 'y, 'g> Module<(&'x X, &'y Y, &'g G), Output = X>,
 {
     type Output = X;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        rows: &'e R,
-        _: &mut (),
-        (input, branch): (&X, &Y),
-    ) -> X {
-        let branch = self
-            .mask
-            .forward(&mut *device, rows, &mut (), (branch, rows));
-        let gate = self
-            .activation
-            .forward(&mut *device, rows, &mut (), &self.gate);
-        self.add
-            .forward(device, rows, &mut (), (input, &branch, &gate))
+    fn forward(&self, device: &mut Device, (input, branch, rows): (&X, &Y, &'e R)) -> X {
+        let branch = self.mask.forward(&mut *device, (branch, rows));
+        let gate = self.activation.forward(&mut *device, &self.gate);
+        self.add.forward(device, (input, &branch, &gate))
     }
 }
 
@@ -74,20 +63,16 @@ pub struct Scaled<Weight, Activation, Add> {
     pub add: Add,
 }
 
-impl<X, Y, Weight, G, Activation, Add, Env: Copy> Module<(&X, &Y), Env, &mut ()>
-    for Scaled<Weight, Activation, Add>
+impl<X, Y, Weight, G, Activation, Add> Module<(&X, &Y)> for Scaled<Weight, Activation, Add>
 where
-    Activation: for<'d, 'w> Module<&'w Weight, Env, &'d mut (), Output = G>,
-    Add: for<'d, 'x, 'y, 'g> Module<(&'x X, &'y Y, &'g G), Env, &'d mut (), Output = X>,
+    Activation: for<'w> Module<&'w Weight, Output = G>,
+    Add: for<'x, 'y, 'g> Module<(&'x X, &'y Y, &'g G), Output = X>,
 {
     type Output = X;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), (input, branch): (&X, &Y)) -> X {
-        let gate = self
-            .activation
-            .forward(&mut *device, env, &mut (), &self.weight);
-        self.add
-            .forward(device, env, &mut (), (input, branch, &gate))
+    fn forward(&self, device: &mut Device, (input, branch): (&X, &Y)) -> X {
+        let gate = self.activation.forward(&mut *device, &self.weight);
+        self.add.forward(device, (input, branch, &gate))
     }
 }
 
@@ -102,10 +87,10 @@ mod tests {
     /// Each module records itself in the log it holds, so a test reads the order of the calls.
     struct Scale<'t>(i32, &'t RefCell<Vec<i32>>);
 
-    impl<E> Module<&i32, E, &mut ()> for Scale<'_> {
+    impl Module<&i32> for Scale<'_> {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: E, _: &mut (), input: &i32) -> i32 {
+        fn forward(&self, _: &mut Device, input: &i32) -> i32 {
             self.1.borrow_mut().push(self.0);
             input * self.0
         }
@@ -113,10 +98,10 @@ mod tests {
 
     struct Mask<'t>(&'t RefCell<Vec<i32>>);
 
-    impl<E> Module<(&i32, &i32), E, &mut ()> for Mask<'_> {
+    impl Module<(&i32, &i32)> for Mask<'_> {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: E, _: &mut (), (input, rows): (&i32, &i32)) -> i32 {
+        fn forward(&self, _: &mut Device, (input, rows): (&i32, &i32)) -> i32 {
             self.0.borrow_mut().push(10);
             input * rows
         }
@@ -124,16 +109,10 @@ mod tests {
 
     struct Add<'t>(&'t RefCell<Vec<i32>>);
 
-    impl<E> Module<(&i32, &i32, &i32), E, &mut ()> for Add<'_> {
+    impl Module<(&i32, &i32, &i32)> for Add<'_> {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: E,
-            _: &mut (),
-            (input, branch, gate): (&i32, &i32, &i32),
-        ) -> i32 {
+        fn forward(&self, _: &mut Device, (input, branch, gate): (&i32, &i32, &i32)) -> i32 {
             self.0.borrow_mut().push(20);
             input + branch * gate
         }
@@ -155,7 +134,7 @@ mod tests {
                 add: Add(trace),
             },
         );
-        let output = graph.forward(device, &3, &mut (), 7);
+        let output = graph.forward(device, (&7, &3));
         assert_eq!(output, 259);
         assert_eq!(*trace.borrow(), [2, 3, 10, 2, 20]);
     }

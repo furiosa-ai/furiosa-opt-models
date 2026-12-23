@@ -92,36 +92,24 @@ pub struct LiveNormalizedQkv<M>(
     pub M,
 );
 
-impl<'s, X, Q, K, V, NQ, NK, PS, QS, KS, P, QN, KN, Env: Copy, R: AxisName>
-    Module<&X, Env, &'s mut (PS, QS, KS)> for LiveNormalizedQkv<attention::NormalizedQkv<P, QN, KN>>
+impl<X, Q, K, V, NQ, NK, P, QN, KN, R: AxisName> Module<&X>
+    for LiveNormalizedQkv<attention::NormalizedQkv<P, QN, KN>>
 where
-    P: for<'x> Module<&'x X, Env, &'s mut PS, Output = Live<(Q, K, V), R>>,
-    QN: for<'x> Module<Live<&'x Q, R>, Env, &'s mut QS, Output = Live<NQ, R>>,
-    KN: for<'x> Module<Live<&'x K, R>, Env, &'s mut KS, Output = Live<NK, R>>,
+    P: for<'x> Module<&'x X, Output = Live<(Q, K, V), R>>,
+    QN: for<'x> Module<Live<&'x Q, R>, Output = Live<NQ, R>>,
+    KN: for<'x> Module<Live<&'x K, R>, Output = Live<NK, R>>,
 {
     type Output = Live<(NQ, NK, V), R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, query_norm, key_norm): &'s mut (PS, QS, KS),
-        input: &X,
-    ) -> Self::Output {
-        let projected = self
-            .0
-            .projection
-            .forward(&mut *device, env, projection, input);
+    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
+        let projected = self.0.projection.forward(&mut *device, input);
         let interval = projected.with(());
         let (query, key, value) = projected.into_value();
         let query = self
             .0
             .query_norm
-            .forward(&mut *device, env, query_norm, interval.with(&query));
-        let key = self
-            .0
-            .key_norm
-            .forward(device, env, key_norm, interval.with(&key));
+            .forward(&mut *device, interval.with(&query));
+        let key = self.0.key_norm.forward(device, interval.with(&key));
         interval.with((query.into_value(), key.into_value(), value))
     }
 }
@@ -129,10 +117,12 @@ where
 /// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = feedforward::Mlp<
-    Prefix<Named<"fc1", GroupedLinear<W, GateUp<F>, X>>>,
-    Prefix<SwiGlu>,
-    Prefix<Named<"fc2", GroupedLinear<F, W, X>>>,
+pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = Prefix<
+    feedforward::Mlp<
+        Named<"fc1", GroupedLinear<W, GateUp<F>, X>>,
+        SwiGlu,
+        Named<"fc2", GroupedLinear<F, W, X>>,
+    >,
 >;
 
 /// A quarter of every one of the eighteen modulation chunks on each chip.
@@ -155,7 +145,7 @@ pub type AdaptiveNorm<W = Width, X = Hbm> =
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct UnrolledRange;
 
-impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
+impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
     for Layers<C, UnrolledRange>
 where
     C: Collection<X, Env, &'s mut LayerState, Output = X>,
@@ -165,9 +155,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut [LayerState; N],
-        mut hidden: X,
+        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
     ) -> X {
         const { assert!(C::COUNT == N, "one state slot for each layer") };
         if N > 0 {
@@ -189,25 +177,16 @@ where
 #[residency(children(Blocks, FinalNorm))]
 pub struct RefinerStack<Blocks, FinalNorm>(pub Blocks, pub FinalNorm);
 
-impl<I, Blocks, FinalNorm> !crate::Op<I> for RefinerStack<Blocks, FinalNorm> {}
-
-impl<'s, I, Y, Z, BlocksState, FinalNormState, Blocks, FinalNorm, Env: Copy>
-    Module<I, Env, &'s mut (BlocksState, FinalNormState)> for RefinerStack<Blocks, FinalNorm>
+impl<Args, Y, Z, Blocks, FinalNorm> Module<Args> for RefinerStack<Blocks, FinalNorm>
 where
-    Blocks: Module<I, Env, &'s mut BlocksState, Output = Y>,
-    FinalNorm: for<'y> Module<&'y Y, Env, &'s mut FinalNormState, Output = Z>,
+    Blocks: Module<Args, Output = Y>,
+    FinalNorm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (blocks, final_norm): &'s mut (BlocksState, FinalNormState),
-        input: I,
-    ) -> Z {
-        let hidden = self.0.forward(&mut *device, env, blocks, input);
-        self.1.forward(device, env, final_norm, &hidden)
+    fn forward(&self, device: &mut Device, args: Args) -> Z {
+        let hidden = self.0.forward(&mut *device, args);
+        self.1.forward(device, &hidden)
     }
 }
 
@@ -225,57 +204,30 @@ pub struct RefinerBlock<Attention, FeedForward, Norm, Add> {
     pub mlp_add: Add,
 }
 
-impl<X, Attention, FeedForward, Norm, Add> !crate::Op<X>
-    for RefinerBlock<Attention, FeedForward, Norm, Add>
-{
-}
-
-impl<
-    's,
-    X,
-    N1,
-    A,
-    H,
-    N2,
-    F,
-    O,
-    AttentionState,
-    FeedForwardState,
-    Attention,
-    FeedForward,
-    Norm,
-    Add,
-    Env: Copy,
-> Module<X, Env, &'s mut (AttentionState, FeedForwardState)>
-    for RefinerBlock<Attention, FeedForward, Norm, Add>
+impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Add, Env>
+    Module<(X, Env, &'s mut AttentionState)> for RefinerBlock<Attention, FeedForward, Norm, Add>
 where
-    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = N1>
-        + for<'d, 'h> Module<&'h H, Env, &'d mut (), Output = N2>,
-    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
-    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
-    Add: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = H>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = O>,
+    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Output = F>,
+    Add: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (attention, feedforward): &'s mut (AttentionState, FeedForwardState),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let normalized = self.norm1.forward(&mut *device, env, &mut (), &input);
-        let branch = self.attn.forward(&mut *device, env, attention, &normalized);
-        let hidden = self
-            .attention_add
-            .forward(&mut *device, env, &mut (), (&input, &branch));
-        let normalized = self.norm2.forward(&mut *device, env, &mut (), &hidden);
+        let normalized = self.norm1.forward(&mut *device, &input);
         let branch = self
-            .mlp
-            .forward(&mut *device, env, feedforward, &normalized);
-        self.mlp_add
-            .forward(device, env, &mut (), (&hidden, &branch))
+            .attn
+            .forward(&mut *device, (&normalized, env, attention));
+        let hidden = self.attention_add.forward(&mut *device, (&input, &branch));
+        let normalized = self.norm2.forward(&mut *device, &hidden);
+        let branch = self.mlp.forward(&mut *device, &normalized);
+        self.mlp_add.forward(device, (&hidden, &branch))
     }
 }
 
@@ -288,23 +240,14 @@ pub struct Unpositioned<Qkv>(
     pub Qkv,
 );
 
-impl<I, Qkv> !crate::Op<I> for Unpositioned<Qkv> {}
-
-impl<'s, X, P, O, QkvState, Qkv, Env: Copy> Module<(X, P), Env, &'s mut ((), QkvState)>
-    for Unpositioned<Qkv>
+impl<X, P, O, Qkv> Module<(X, P)> for Unpositioned<Qkv>
 where
-    Qkv: Module<X, Env, &'s mut QkvState, Output = O>,
+    Qkv: Module<X, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((), qkv): &'s mut ((), QkvState),
-        (input, _): (X, P),
-    ) -> O {
-        self.0.forward(device, env, qkv, input)
+    fn forward(&self, device: &mut Device, (input, _): (X, P)) -> O {
+        self.0.forward(device, input)
     }
 }
 
@@ -460,7 +403,6 @@ mod tests {
             "transformer.blocks.0",
             WithSpans<transformer::Block<Width, Attended, Expanded, Time, X>>,
         >;
-        type State = ((), (((), (), ()), ()), ((), ((), ())));
         type Class = (usize, usize, usize, bool);
         const LIMIT: f64 = 1e-2;
         const POISON: u16 = 0x7fc1;
@@ -485,13 +427,14 @@ mod tests {
             let call = metadata.read();
             let context = joint::Context::new(&call, rotation, visible);
             let hidden = call.prefix().interval().with(input);
-            let mut state: State = Default::default();
             model
                 .forward(
                     device,
-                    (condition, (call.spans(), context.environment())),
-                    &mut state,
-                    hidden,
+                    (
+                        hidden,
+                        (condition, (call.spans(), context.environment())),
+                        &mut (),
+                    ),
                 )
                 .into_value()
         }
@@ -982,9 +925,6 @@ mod tests {
             "transformer.token_refiner",
             transformer::Refiner<Width, Attended, Expanded, X, Placement>,
         >;
-        type QkvState = ((), ((), (), ()));
-        type LayerState = ((QkvState, ()), ((), ((), ())));
-        type State = ([LayerState; 2], ());
         const LIMIT: f64 = 1e-2;
         const KEY_ROWS: usize = Spans::SIZE * KeySpan::SIZE;
 
@@ -998,16 +938,17 @@ mod tests {
             mask: &Mask,
             bound: &KeyCount<Spans, Chips>,
         ) -> Hidden {
-            let mut state: State = Default::default();
             model.forward(
                 device,
-                &attention::Context {
-                    positions: (),
-                    write: (),
-                    read: (mask, bound),
-                },
-                &mut state,
-                input,
+                (
+                    input,
+                    &attention::Context {
+                        positions: (),
+                        write: (),
+                        read: (mask, bound),
+                    },
+                    &mut [(); 2],
+                ),
             )
         }
 

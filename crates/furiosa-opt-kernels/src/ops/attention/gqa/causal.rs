@@ -1,6 +1,6 @@
 //! Causal grouped-query attention over contiguous prompt panels.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::attention::full::paged::chunks::Cache as Panel;
 use crate::ops::attention::gqa::shard::{Local, Partial, Partition};
@@ -52,7 +52,7 @@ impl<
     Head: AxisName,
     const SCALE: usize,
 >
-    Op<(
+    Module<(
         &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
         &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
         &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
@@ -94,7 +94,7 @@ impl<
     Head: AxisName,
     const SCALE: usize,
 >
-    Op<(
+    Module<(
         &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
         &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
         &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,

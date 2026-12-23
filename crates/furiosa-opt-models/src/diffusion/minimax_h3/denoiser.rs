@@ -127,25 +127,28 @@ impl<
             Loadable::<(
                 &mut Device,
                 &kernel::Embed<'_, '_>,
-                &request::Inputs<R, K, T, A, V>,
-                &mut (),
-                (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
+                (
+                    (&Times, (&Video<V>, &Audio<A>), &Hidden<T>),
+                    &request::Inputs<R, K, T, A, V>,
+                ),
             )>::load(kernel::embed, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
                 &kernel::Block<'_, '_>,
-                &request::Inputs<R, K, T, A, V>,
-                &mut (),
-                (Hidden<R>, &kernel::EmbeddedTime),
+                (
+                    (Hidden<R>, &kernel::EmbeddedTime),
+                    &request::Inputs<R, K, T, A, V>,
+                ),
             )>::load(kernel::block, device)
             .map_err(io::Error::other)?;
             Loadable::<(
                 &mut Device,
                 &kernel::Heads<'_, '_>,
-                &request::Inputs<R, K, T, A, V>,
-                &mut (),
-                (&Hidden<R>, &kernel::EmbeddedTime),
+                (
+                    (&Hidden<R>, &kernel::EmbeddedTime),
+                    &request::Inputs<R, K, T, A, V>,
+                ),
             )>::load(kernel::heads, device)
             .map_err(io::Error::other)?;
             cache::prime::<R, K, T, A, V>(device)
@@ -249,9 +252,10 @@ impl<
             let accepted = launches.submit_into(
                 kernel::Embed { model },
                 kernel::embed,
-                &state.request.inputs,
-                &mut (),
-                (timesteps, (video, audio), &state.text.rows),
+                (
+                    (timesteps, (video, audio), &state.text.rows),
+                    &state.request.inputs,
+                ),
                 &mut output,
             )?;
             flight.submitted(accepted);
@@ -280,9 +284,7 @@ impl<
                 let accepted = launches.submit_into(
                     kernel::Block { model },
                     kernel::block,
-                    &state.request.inputs,
-                    &mut (),
-                    (input, &time),
+                    ((input, &time), &state.request.inputs),
                     &mut output,
                 )?;
                 flight.submitted(accepted);
@@ -315,9 +317,7 @@ impl<
                     model: model.readout(),
                 },
                 kernel::heads,
-                &state.request.inputs,
-                &mut (),
-                (&input, &time),
+                ((&input, &time), &state.request.inputs),
                 &mut output,
             )?;
             flight.accepted(output.0.into_buffer(), Arc::clone(&accepted));

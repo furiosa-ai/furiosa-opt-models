@@ -13,81 +13,35 @@ pub struct Generative<Text, Image, Body, TextHead, ImageHead> {
 }
 
 /// Either modality's input beside its head's operand, the env telling the body to write or read
-/// its shared memory; the state holds each embedding's slot, the shared body's and each head's.
-impl<
-    's,
-    T,
-    I,
-    X,
-    Y,
-    U,
-    V,
-    H,
-    L,
-    O,
-    P,
-    TextState,
-    ImageState,
-    BodyState,
-    TextHeadState,
-    ImageHeadState,
-    Text,
-    Image,
-    Body,
-    TextHead,
-    ImageHead,
-    Env: Copy,
->
-    Module<
-        Either<(T, H), (I, L)>,
-        Env,
-        &'s mut (
-            TextState,
-            ImageState,
-            BodyState,
-            (TextHeadState, ImageHeadState),
-        ),
-    > for Generative<Text, Image, Body, TextHead, ImageHead>
+/// its shared memory; the state holds the shared body's slot.
+impl<'s, T, I, X, Y, U, V, H, L, O, P, BodyState, Text, Image, Body, TextHead, ImageHead, Env>
+    Module<(Either<(T, H), (I, L)>, Env, &'s mut BodyState)>
+    for Generative<Text, Image, Body, TextHead, ImageHead>
 where
-    Text: Module<T, Env, &'s mut TextState, Output = X>,
-    Image: Module<I, Env, &'s mut ImageState, Output = Y>,
-    Body: Module<X, Env, &'s mut BodyState, Output = U>
-        + Module<Y, Env, &'s mut BodyState, Output = V>,
-    TextHead: for<'x> Module<(&'x U, H), Env, &'s mut TextHeadState, Output = O>,
-    ImageHead: for<'x> Module<(&'x V, L), Env, &'s mut ImageHeadState, Output = P>,
+    Text: Module<T, Output = X>,
+    Image: Module<I, Output = Y>,
+    Body: Module<(X, Env, &'s mut BodyState), Output = U>
+        + Module<(Y, Env, &'s mut BodyState), Output = V>,
+    TextHead: for<'x> Module<(&'x U, H), Output = O>,
+    ImageHead: for<'x> Module<(&'x V, L), Output = P>,
 {
     type Output = Either<O, P>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (text, image, body, (text_head, image_head)): &'s mut (
-            TextState,
-            ImageState,
-            BodyState,
-            (TextHeadState, ImageHeadState),
-        ),
-        input: Either<(T, H), (I, L)>,
+        (input, env, body): (Either<(T, H), (I, L)>, Env, &'s mut BodyState),
     ) -> Self::Output {
         match input {
             Either::Left((input, head)) => {
-                let hidden = self.text.forward(&mut *device, env, text, input);
-                let hidden = self.body.forward(&mut *device, env, body, hidden);
-                Either::Left(
-                    self.heads
-                        .0
-                        .forward(device, env, text_head, (&hidden, head)),
-                )
+                let hidden = self.text.forward(&mut *device, input);
+                let hidden = self.body.forward(&mut *device, (hidden, env, body));
+                Either::Left(self.heads.0.forward(device, (&hidden, head)))
             }
             Either::Right((input, head)) => {
-                let hidden = self.image.forward(&mut *device, env, image, input);
-                let hidden = self.body.forward(&mut *device, env, body, hidden);
-                Either::Right(
-                    self.heads
-                        .1
-                        .forward(device, env, image_head, (&hidden, head)),
-                )
+                let hidden = self.image.forward(&mut *device, input);
+                let hidden = self.body.forward(&mut *device, (hidden, env, body));
+                Either::Right(self.heads.1.forward(device, (&hidden, head)))
             }
         }
     }
@@ -102,10 +56,10 @@ mod tests {
 
     struct Pass;
 
-    impl<Env> Module<f64, Env, &mut ()> for Pass {
+    impl Module<f64> for Pass {
         type Output = f64;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: f64) -> f64 {
+        fn forward(&self, _: &mut Device, input: f64) -> f64 {
             input
         }
     }
@@ -114,45 +68,39 @@ mod tests {
     /// (env `()`) leaves unchanged.
     struct Shared(f64);
 
-    impl Module<f64, &(), &mut f64> for Shared {
+    impl Module<(f64, &(), &mut f64)> for Shared {
         type Output = f64;
 
-        fn forward(&self, _: &mut Device, _: &(), cache: &mut f64, input: f64) -> Self::Output {
+        fn forward(&self, _: &mut Device, (input, _, cache): (f64, &(), &mut f64)) -> Self::Output {
             *cache += input * self.0;
             *cache
         }
     }
 
-    impl Module<f64, (), &mut f64> for Shared {
+    impl Module<(f64, (), &mut f64)> for Shared {
         type Output = f64;
 
-        fn forward(&self, _: &mut Device, (): (), cache: &mut f64, input: f64) -> Self::Output {
+        fn forward(&self, _: &mut Device, (input, (), cache): (f64, (), &mut f64)) -> Self::Output {
             *cache + input * self.0
         }
     }
 
     struct Text;
 
-    impl<Env> Module<(&f64, ()), Env, &mut ()> for Text {
+    impl Module<(&f64, ())> for Text {
         type Output = f64;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), (hidden, _): (&f64, ())) -> f64 {
+        fn forward(&self, _: &mut Device, (hidden, _): (&f64, ())) -> f64 {
             *hidden
         }
     }
 
     struct Image;
 
-    impl<Env> Module<(&f64, usize), Env, &mut ()> for Image {
+    impl Module<(&f64, usize)> for Image {
         type Output = Vec<f64>;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (hidden, size): (&f64, usize),
-        ) -> Self::Output {
+        fn forward(&self, _: &mut Device, (hidden, size): (&f64, usize)) -> Self::Output {
             iter::repeat_n(*hidden, size).collect()
         }
     }
@@ -169,18 +117,18 @@ mod tests {
             body: Shared(2.0),
             heads: (Text, Image),
         };
-        let mut state = ((), (), 10.0, ((), ()));
+        let mut state = 10.0;
         let text: Either<_, (f64, usize)> = Either::Left((3.0, ()));
         assert!(matches!(
-            model.forward(device, &(), &mut state, text),
+            model.forward(device, (text, &(), &mut state)),
             Either::Left(16.0)
         ));
         for _ in 0..2 {
             let image: Either<(f64, ()), _> = Either::Right((3.0, 2));
             assert!(
-                matches!(model.forward(device, (), &mut state, image), Either::Right(values) if values == [22.0, 22.0])
+                matches!(model.forward(device, (image, (), &mut state)), Either::Right(values) if values == [22.0, 22.0])
             );
         }
-        assert_eq!(state.2, 16.0);
+        assert_eq!(state, 16.0);
     }
 }

@@ -1,7 +1,7 @@
 //! Elementwise magnitude, preserving the source precision and physical layout.
 
 use super::{Float, Rows, Segment, Width, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Default, DeviceSend, Load, Residency)]
 pub struct Abs;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Abs {
+impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Abs {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -19,7 +19,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Abs {
 }
 
 /// One window, including an already rounded intermediate from another pointwise operation.
-impl<D: Float, S: M + 'static, Chips: M> Op<&Rows<D, S, Chips>> for Abs {
+impl<D: Float, S: M + 'static, Chips: M> Module<&Rows<D, S, Chips>> for Abs {
     type Output = Rows<D, S, Chips>;
 
     fn forward(&self, device: &mut Device, input: &Rows<D, S, Chips>) -> Self::Output {
@@ -51,7 +51,7 @@ fn magnitude<D: Float, S: M + 'static, Chips: M>(
 #[cfg(test)]
 mod tests {
     use super::Abs;
-    use crate::Op;
+    use crate::Module;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     type Input<D, S> = HbmTensor<D, m![1], S>;

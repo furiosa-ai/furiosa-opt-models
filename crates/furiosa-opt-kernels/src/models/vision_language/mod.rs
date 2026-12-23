@@ -193,11 +193,6 @@ pub struct AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Po
     pub pack: Pack,
 }
 
-impl<I, Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack> !crate::Op<I>
-    for AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack>
-{
-}
-
 impl<
     I,
     C0,
@@ -218,34 +213,32 @@ impl<
     InputProjection,
     Position,
     Pack,
-    Env: Copy,
-> Module<I, Env, &mut ()>
-    for AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack>
+> Module<I> for AudioFrontend<Conv0, Conv1, Conv2, Gelu, Flatten, InputProjection, Position, Pack>
 where
-    Conv0: for<'s> Module<I, Env, &'s mut (), Output = C0>,
-    Gelu: for<'x, 's> Module<&'x C0, Env, &'s mut (), Output = A0>
-        + for<'x, 's> Module<&'x C1, Env, &'s mut (), Output = A1>
-        + for<'x, 's> Module<&'x C2, Env, &'s mut (), Output = A2>,
-    Conv1: for<'x, 's> Module<&'x A0, Env, &'s mut (), Output = C1>,
-    Conv2: for<'x, 's> Module<&'x A1, Env, &'s mut (), Output = C2>,
-    Flatten: for<'x, 's> Module<&'x A2, Env, &'s mut (), Output = Flat>,
-    InputProjection: for<'x, 's> Module<&'x Flat, Env, &'s mut (), Output = Proj>,
-    Position: for<'x, 's> Module<&'x Proj, Env, &'s mut (), Output = Pos>,
-    Pack: for<'x, 's> Module<&'x Pos, Env, &'s mut (), Output = Out>,
+    Conv0: Module<I, Output = C0>,
+    Gelu: for<'x> Module<&'x C0, Output = A0>
+        + for<'x> Module<&'x C1, Output = A1>
+        + for<'x> Module<&'x C2, Output = A2>,
+    Conv1: for<'x> Module<&'x A0, Output = C1>,
+    Conv2: for<'x> Module<&'x A1, Output = C2>,
+    Flatten: for<'x> Module<&'x A2, Output = Flat>,
+    InputProjection: for<'x> Module<&'x Flat, Output = Proj>,
+    Position: for<'x> Module<&'x Proj, Output = Pos>,
+    Pack: for<'x> Module<&'x Pos, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let hidden = self.conv0.forward(&mut *device, env, &mut (), input);
-        let hidden = self.gelu.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.conv1.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.gelu.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.conv2.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.gelu.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.flatten.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.projection.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.position.forward(&mut *device, env, &mut (), &hidden);
-        self.pack.forward(device, env, &mut (), &hidden)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let hidden = self.conv0.forward(&mut *device, input);
+        let hidden = self.gelu.forward(&mut *device, &hidden);
+        let hidden = self.conv1.forward(&mut *device, &hidden);
+        let hidden = self.gelu.forward(&mut *device, &hidden);
+        let hidden = self.conv2.forward(&mut *device, &hidden);
+        let hidden = self.gelu.forward(&mut *device, &hidden);
+        let hidden = self.flatten.forward(&mut *device, &hidden);
+        let hidden = self.projection.forward(&mut *device, &hidden);
+        let hidden = self.position.forward(&mut *device, &hidden);
+        self.pack.forward(device, &hidden)
     }
 }
 
@@ -258,26 +251,17 @@ pub struct AudioHead<Norm, Up, Activation, Down> {
     pub mlp: feedforward::Mlp<Up, Activation, Down>,
 }
 
-impl<I, Norm, Up, Activation, Down> !crate::Op<I> for AudioHead<Norm, Up, Activation, Down> {}
-
-impl<'s, I, NormOut, Out, NormState, MlpState, Norm, Up, Activation, Down, Env: Copy>
-    Module<I, Env, &'s mut (NormState, MlpState)> for AudioHead<Norm, Up, Activation, Down>
+impl<I, NormOut, Out, Norm, Up, Activation, Down> Module<I>
+    for AudioHead<Norm, Up, Activation, Down>
 where
-    Norm: Module<I, Env, &'s mut NormState, Output = NormOut>,
-    feedforward::Mlp<Up, Activation, Down>:
-        for<'x> Module<&'x NormOut, Env, &'s mut MlpState, Output = Out>,
+    Norm: Module<I, Output = NormOut>,
+    feedforward::Mlp<Up, Activation, Down>: for<'x> Module<&'x NormOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (norm, mlp): &'s mut (NormState, MlpState),
-        input: I,
-    ) -> Out {
-        let normalized = self.norm.forward(&mut *device, env, norm, input);
-        self.mlp.forward(device, env, mlp, &normalized)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let normalized = self.norm.forward(&mut *device, input);
+        self.mlp.forward(device, &normalized)
     }
 }
 
@@ -725,26 +709,28 @@ pub struct StreamMultimodal<Embedding, Body> {
     pub body: Body,
 }
 
-impl<I, Embedding, Body> !crate::Op<I> for StreamMultimodal<Embedding, Body> {}
-
 impl<'s, Media, Tokens, Hidden, Out, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<(Media, Tokens), Env, &'s mut (EmbeddingState, BodyState)>
+    Module<((Media, Tokens), Env, &'s mut (EmbeddingState, BodyState))>
     for StreamMultimodal<Embedding, Body>
 where
-    Embedding: Module<Media, Env, &'s mut EmbeddingState, Output = Hidden>,
-    Body: Module<(Hidden, Tokens), Env, &'s mut BodyState, Output = Out>,
+    Embedding: Module<(Media, Env, &'s mut EmbeddingState), Output = Hidden>,
+    Body: Module<((Hidden, Tokens), Env, &'s mut BodyState), Output = Out>,
 {
     type Output = Out;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (embedding, body): &'s mut (EmbeddingState, BodyState),
-        (media, tokens): (Media, Tokens),
+        ((media, tokens), env, (embedding, body)): (
+            (Media, Tokens),
+            Env,
+            &'s mut (EmbeddingState, BodyState),
+        ),
     ) -> Out {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, media);
-        self.body.forward(device, env, body, (hidden, tokens))
+        let hidden = self
+            .embedding
+            .forward(&mut *device, (media, env, embedding));
+        self.body.forward(device, ((hidden, tokens), env, body))
     }
 }
 
@@ -1230,27 +1216,16 @@ pub struct NormalizedProjection<Projection, Norm> {
     pub norm: Norm,
 }
 
-impl<I, Projection, Norm> !crate::Op<I> for NormalizedProjection<Projection, Norm> {}
-
-impl<'s, I, Projected, Out, ProjectionState, NormState, Projection, Norm, Env: Copy>
-    Module<I, Env, &'s mut (ProjectionState, NormState)> for NormalizedProjection<Projection, Norm>
+impl<I, Projected, Out, Projection, Norm> Module<I> for NormalizedProjection<Projection, Norm>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = Projected>,
-    Norm: for<'x> Module<&'x Projected, Env, &'s mut NormState, Output = Out>,
+    Projection: Module<I, Output = Projected>,
+    Norm: for<'x> Module<&'x Projected, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, norm): &'s mut (ProjectionState, NormState),
-        input: I,
-    ) -> Out {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        self.norm.forward(device, env, norm, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let projected = self.projection.forward(&mut *device, input);
+        self.norm.forward(device, &projected)
     }
 }
 
@@ -1263,25 +1238,16 @@ pub struct CrossKeyValue<Key, Value> {
     pub value: Value,
 }
 
-impl<I, Key, Value> !crate::Op<I> for CrossKeyValue<Key, Value> {}
-
-impl<'x, 's, X, K, V, KeyState, ValueState, Key, Value, Env: Copy>
-    Module<&'x X, Env, &'s mut (KeyState, ValueState)> for CrossKeyValue<Key, Value>
+impl<'x, X, K, V, Key, Value> Module<&'x X> for CrossKeyValue<Key, Value>
 where
-    Key: Module<&'x X, Env, &'s mut KeyState, Output = K>,
-    Value: Module<&'x X, Env, &'s mut ValueState, Output = V>,
+    Key: Module<&'x X, Output = K>,
+    Value: Module<&'x X, Output = V>,
 {
     type Output = (K, V);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (key, value): &'s mut (KeyState, ValueState),
-        input: &'x X,
-    ) -> (K, V) {
-        let key = self.key.forward(&mut *device, env, key, input);
-        let value = self.value.forward(device, env, value, input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> (K, V) {
+        let key = self.key.forward(&mut *device, input);
+        let value = self.value.forward(device, input);
         (key, value)
     }
 }
@@ -1526,48 +1492,19 @@ pub struct PatchMerger<Norm, Shuffle, Up, Gelu, Down> {
     pub mlp: feedforward::Mlp<Up, Gelu, Down>,
 }
 
-impl<I, Norm, Shuffle, Up, Gelu, Down> !crate::Op<I>
-    for PatchMerger<Norm, Shuffle, Up, Gelu, Down>
-{
-}
-
-impl<
-    's,
-    I,
-    NormOut,
-    Shuffled,
-    Out,
-    NormState,
-    ShuffleState,
-    MlpState,
-    Norm,
-    Shuffle,
-    Up,
-    Gelu,
-    Down,
-    Env: Copy,
-> Module<I, Env, &'s mut (NormState, ShuffleState, MlpState)>
+impl<I, NormOut, Shuffled, Out, Norm, Shuffle, Up, Gelu, Down> Module<I>
     for PatchMerger<Norm, Shuffle, Up, Gelu, Down>
 where
-    Norm: Module<I, Env, &'s mut NormState, Output = NormOut>,
-    Shuffle: for<'x> Module<&'x NormOut, Env, &'s mut ShuffleState, Output = Shuffled>,
-    feedforward::Mlp<Up, Gelu, Down>:
-        for<'x> Module<&'x Shuffled, Env, &'s mut MlpState, Output = Out>,
+    Norm: Module<I, Output = NormOut>,
+    Shuffle: for<'x> Module<&'x NormOut, Output = Shuffled>,
+    feedforward::Mlp<Up, Gelu, Down>: for<'x> Module<&'x Shuffled, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (norm, shuffle, mlp): &'s mut (NormState, ShuffleState, MlpState),
-        input: I,
-    ) -> Out {
-        let normalized = self.norm.forward(&mut *device, env, norm, input);
-        let shuffled = self
-            .shuffle
-            .forward(&mut *device, env, shuffle, &normalized);
-        self.mlp.forward(device, env, mlp, &shuffled)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let normalized = self.norm.forward(&mut *device, input);
+        let shuffled = self.shuffle.forward(&mut *device, &normalized);
+        self.mlp.forward(device, &shuffled)
     }
 }
 
@@ -1742,25 +1679,16 @@ pub struct DualHead<Tokens, Function> {
     pub function: Function,
 }
 
-impl<I, Tokens, Function> !crate::Op<I> for DualHead<Tokens, Function> {}
-
-impl<'x, 's, X, TOut, FOut, TokensState, FunctionState, Tokens, Function, Env: Copy>
-    Module<&'x X, Env, &'s mut (TokensState, FunctionState)> for DualHead<Tokens, Function>
+impl<'x, X, TOut, FOut, Tokens, Function> Module<&'x X> for DualHead<Tokens, Function>
 where
-    Tokens: Module<&'x X, Env, &'s mut TokensState, Output = TOut>,
-    Function: Module<&'x X, Env, &'s mut FunctionState, Output = FOut>,
+    Tokens: Module<&'x X, Output = TOut>,
+    Function: Module<&'x X, Output = FOut>,
 {
     type Output = (TOut, FOut);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (tokens, function): &'s mut (TokensState, FunctionState),
-        input: &'x X,
-    ) -> (TOut, FOut) {
-        let token_out = self.tokens.forward(&mut *device, env, tokens, input);
-        let function_out = self.function.forward(device, env, function, input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> (TOut, FOut) {
+        let token_out = self.tokens.forward(&mut *device, input);
+        let function_out = self.function.forward(device, input);
         (token_out, function_out)
     }
 }
@@ -1807,27 +1735,14 @@ pub struct LayerFusions<Fusion> {
     pub fusion: Fusion,
 }
 
-impl<I, Fusion> !crate::Op<I> for LayerFusions<Fusion> {}
-
-impl<'s, I, O, FusionState, Fusion, const N: usize, Env: Copy>
-    Module<[I; N], Env, &'s mut [FusionState; N]> for LayerFusions<Fusion>
+impl<I, O, Fusion, const N: usize> Module<[I; N]> for LayerFusions<Fusion>
 where
-    Fusion: Module<I, Env, &'s mut FusionState, Output = O>,
+    Fusion: Module<I, Output = O>,
 {
     type Output = [O; N];
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: &'s mut [FusionState; N],
-        inputs: [I; N],
-    ) -> Self::Output {
-        let mut slots = state.iter_mut();
-        inputs.map(|input| {
-            let slot = slots.next().expect("one slot for each input");
-            self.fusion.forward(&mut *device, env, slot, input)
-        })
+    fn forward(&self, device: &mut Device, inputs: [I; N]) -> Self::Output {
+        inputs.map(|input| self.fusion.forward(&mut *device, input))
     }
 }
 

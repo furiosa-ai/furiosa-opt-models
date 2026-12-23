@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::vector::RowQuantize;
 use core::marker::PhantomData;
 
@@ -7,7 +6,7 @@ use core::marker::PhantomData;
 pub(super) struct FetchChannels;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName, D: MaterializableScalar + FetchCast<f32>>
-    Op<&'a Channels<Intermediate, Rows, D>> for FetchChannels
+    Module<&'a Channels<Intermediate, Rows, D>> for FetchChannels
 {
     type Output = ChannelScale<Intermediate, Rows>;
 
@@ -29,7 +28,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName, D: MaterializableScalar + Fetch
 /// The span rows' BF16 row scales, stored in HBM in the row order of each gate/up wave.
 pub(super) struct InputScales;
 
-impl<'a, Hidden: AxisName, Rows: AxisName> Op<&'a Owned<Hidden, Rows>> for InputScales {
+impl<'a, Hidden: AxisName, Rows: AxisName> Module<&'a Owned<Hidden, Rows>> for InputScales {
     type Output = Scales<Rows>;
 
     fn forward(&self, context: &mut Device, rows: &'a Owned<Hidden, Rows>) -> Self::Output {
@@ -72,7 +71,8 @@ impl<'a, Hidden: AxisName, Rows: AxisName> Op<&'a Owned<Hidden, Rows>> for Input
 pub(super) struct FetchRows;
 
 impl<'i, Intermediate: AxisName, Rows: AxisName, S: M, D: MaterializableScalar + FetchCast<f32>>
-    Op<DmTensorView<'i, D, Chip, Cluster<Intermediate>, S, m![Rows % (Rows / 8)]>> for FetchRows
+    Module<DmTensorView<'i, D, Chip, Cluster<Intermediate>, S, m![Rows % (Rows / 8)]>>
+    for FetchRows
 {
     type Output = VrfTensor<f32, Chip, Cluster<Intermediate>, S, m![Rows % (Rows / 8)]>;
 
@@ -109,7 +109,7 @@ type Tile<Hidden, Intermediate, Rows> = DmTensor<
 pub(super) struct Tiles<Intermediate>(pub(super) PhantomData<Intermediate>);
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(&'a gate::Normalized<Hidden, Rows, Chip>, (usize, usize))> for Tiles<Intermediate>
+    Module<(&'a gate::Normalized<Hidden, Rows, Chip>, (usize, usize))> for Tiles<Intermediate>
 {
     type Output = [Tile<Hidden, Intermediate, Rows>; 4];
 
@@ -205,7 +205,7 @@ impl<
     Intermediate: AxisName,
     Rows: AxisName,
     D: MaterializableScalar + FetchCast<f32>,
-> Op<(&'a InDm<Hidden, Intermediate, Rows, D>, usize)> for FetchTile
+> Module<(&'a InDm<Hidden, Intermediate, Rows, D>, usize)> for FetchTile
 {
     type Output = TileScale<Hidden, Intermediate, Rows>;
 
@@ -225,7 +225,7 @@ impl<
 pub(super) struct Quantize;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         &'a Tile<Hidden, Intermediate, Rows>,
         (&'a TileScale<Hidden, Intermediate, Rows>, usize),
         &'a mut Input<Hidden, Intermediate, Rows>,
@@ -263,7 +263,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
 pub(super) struct Fill;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(&'a Input<Hidden, Intermediate, Rows>, (usize, usize))> for Fill
+    Module<(&'a Input<Hidden, Intermediate, Rows>, (usize, usize))> for Fill
 {
     type Output = Lanes<Hidden, Intermediate, Rows>;
 

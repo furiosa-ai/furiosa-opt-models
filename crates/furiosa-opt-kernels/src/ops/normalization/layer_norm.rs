@@ -1,7 +1,7 @@
 //! `(x - mean(x)) / sqrt(var(x) + epsilon) * w + b` per row.
 
 use super::{Lines, Tile, TilePart, TileParts, TileRows};
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::F32;
@@ -110,7 +110,7 @@ where
 }
 
 impl<Width: AxisName, Rows: AxisName, const EPSILON: usize>
-    Op<&HbmTensor<f32, m![1], m![Rows, Width]>>
+    Module<&HbmTensor<f32, m![1], m![Rows, Width]>>
     for LayerNorm<HbmTensor<f32, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, EPSILON>
 {
     type Output = HbmTensor<f32, m![1], m![Rows, Width]>;
@@ -124,7 +124,8 @@ impl<Width: AxisName, Rows: AxisName, const EPSILON: usize>
 const VECTORS: usize = 2;
 
 /// The owned norm runs as its borrowed view.
-impl<D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize> Op<&HbmTensor<D, Chips, m![R, W]>>
+impl<D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize>
+    Module<&HbmTensor<D, Chips, m![R, W]>>
     for LayerNorm<HbmTensor<bf16, Chips, m![W]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
 where
     D: MaterializableScalar + FetchCast<f32>,
@@ -141,7 +142,7 @@ where
 /// Rows of `D` as `bf16((x - mean) / sqrt(var + eps) * w + b)`, the variance of the centered rows,
 /// FP32 inside, tile `t` computing while `t + 1` arrives and `t - 1` is stored.
 impl<'w, D, W: AxisName, R: AxisName, Chips: M, const EPSILON: usize>
-    Op<&HbmTensor<D, Chips, m![R, W]>>
+    Module<&HbmTensor<D, Chips, m![R, W]>>
     for LayerNorm<&'w HbmTensor<bf16, Chips, m![W]>, &'w HbmTensor<f32, Chips, m![1]>, EPSILON>
 where
     D: MaterializableScalar + FetchCast<f32>,
@@ -329,7 +330,7 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::LayerNorm;
-    use crate::Op;
+    use crate::Module;
     use crate::ops::normalization::tests::{random, residual};
     use crate::tensor::parallel::Chip;
     use crate::tests::DEVICE;

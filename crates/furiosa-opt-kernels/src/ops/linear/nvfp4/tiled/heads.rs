@@ -1,7 +1,7 @@
 //! Resident Q/K/V outputs stay in DM through rotation, then land in retained scratch.
 //! The current layer writes its live K/V rows through the native cache stage.
 use super::qkv::{self as qkv_resident, QkvProjection, Weight};
-use crate::Op;
+use crate::Module;
 #[cfg(test)]
 use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::QueryHeads};
 use crate::ops::normalization::span::{Owned, Span};

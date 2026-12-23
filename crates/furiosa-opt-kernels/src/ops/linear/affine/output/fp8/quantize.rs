@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::vector::Quantization;
 
 /// Only the activation quantizer differs: Qwen's BF16 partition scales or native FP32 token
@@ -15,7 +14,7 @@ pub trait Tokens {
         offset: usize,
         _rows: usize,
     ) {
-        Op::forward(
+        Module::forward(
             &contract::Pass::<8>,
             device,
             ((weight, input), (output, offset)),
@@ -50,7 +49,7 @@ impl Tokens for crate::tensor::form::fp8::Block {
         output: (&mut Source<H, Q, R>, &mut ReplicatedScales<H, Q, R>),
         _: usize,
     ) {
-        Op::forward(&First, device, (input, output));
+        Module::forward(&First, device, (input, output));
     }
     fn rest<H: AxisName, Q: AxisName, R: AxisName>(
         device: &mut Device,
@@ -58,7 +57,7 @@ impl Tokens for crate::tensor::form::fp8::Block {
         output: (&mut Source<H, Q, R>, &mut ReplicatedScales<H, Q, R>),
         rows: usize,
     ) {
-        Op::forward(&All, device, ((input, output), rows.div_ceil(32)));
+        Module::forward(&All, device, ((input, output), rows.div_ceil(32)));
     }
 }
 
@@ -81,7 +80,7 @@ impl Tokens for crate::tensor::form::fp8::Channel {
                 _ => channel::contract::<H, Q, R, 4>(device, weight, input, output),
             }
         } else {
-            Op::forward(
+            Module::forward(
                 &contract::Pass::<8>,
                 device,
                 ((weight, input), (output, offset)),
@@ -145,7 +144,7 @@ pub(super) type Quarter<Hidden, QWidth, Capacity> = Quantization<
 >;
 
 impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
-    Op<Operands<'a, Hidden, QWidth, Capacity>> for First
+    Module<Operands<'a, Hidden, QWidth, Capacity>> for First
 {
     type Output = ();
 
@@ -191,7 +190,7 @@ impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
 pub(super) struct All;
 
 impl<'a, Hidden: AxisName, QWidth: AxisName, Capacity: AxisName>
-    Op<(Operands<'a, Hidden, QWidth, Capacity>, usize)> for All
+    Module<(Operands<'a, Hidden, QWidth, Capacity>, usize)> for All
 {
     type Output = ();
 

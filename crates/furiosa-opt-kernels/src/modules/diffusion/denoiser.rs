@@ -48,42 +48,39 @@ impl<
     Body,
     Head,
 >
-    Module<
+    Module<(
         (I, &'x C, T),
         (BodyEnv, HeadEnv),
         &'s mut (EmbeddingState, ConditioningState, BodyState, HeadState),
-    > for Transformer<Embedding, Conditioning, Body, Head>
+    )> for Transformer<Embedding, Conditioning, Body, Head>
 where
-    Embedding: Module<(I, &'x C), (BodyEnv, HeadEnv), &'s mut EmbeddingState, Output = X>,
-    Conditioning: Module<(T, &'x C), (BodyEnv, HeadEnv), &'s mut ConditioningState, Output = K>,
-    Body: for<'k> Module<X, (&'k K, BodyEnv), &'s mut BodyState, Output = Y>,
-    Head: for<'y, 'k> Module<(&'y Y, &'k K), HeadEnv, &'s mut HeadState, Output = O>,
+    Embedding: Module<((I, &'x C), (BodyEnv, HeadEnv), &'s mut EmbeddingState), Output = X>,
+    Conditioning: Module<((T, &'x C), (BodyEnv, HeadEnv), &'s mut ConditioningState), Output = K>,
+    Body: for<'k> Module<(X, (&'k K, BodyEnv), &'s mut BodyState), Output = Y>,
+    Head: for<'y, 'k> Module<((&'y Y, &'k K), HeadEnv, &'s mut HeadState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: (BodyEnv, HeadEnv),
-        (embedding, conditioning, body, head): &'s mut (
-            EmbeddingState,
-            ConditioningState,
-            BodyState,
-            HeadState,
+        ((input, encoded, time), env, (embedding, conditioning, body, head)): (
+            (I, &'x C, T),
+            (BodyEnv, HeadEnv),
+            &'s mut (EmbeddingState, ConditioningState, BodyState, HeadState),
         ),
-        (input, encoded, time): (I, &'x C, T),
     ) -> Self::Output {
         let condition = self
             .conditioning
-            .forward(&mut *device, env, conditioning, (time, encoded));
+            .forward(&mut *device, ((time, encoded), env, conditioning));
         let hidden = self
             .embedding
-            .forward(&mut *device, env, embedding, (input, encoded));
+            .forward(&mut *device, ((input, encoded), env, embedding));
         let hidden = self
             .body
-            .forward(&mut *device, (&condition, env.0), body, hidden);
+            .forward(&mut *device, (hidden, (&condition, env.0), body));
         self.head
-            .forward(device, env.1, head, (&hidden, &condition))
+            .forward(device, ((&hidden, &condition), env.1, head))
     }
 }
 
@@ -97,16 +94,10 @@ impl<Width> Default for Time<Width> {
     }
 }
 
-impl<Width: AxisName, Env> Module<&HbmTensor<f32, m![1], m![1]>, Env, &mut ()> for Time<Width> {
+impl<Width: AxisName> Module<&HbmTensor<f32, m![1], m![1]>> for Time<Width> {
     type Output = Vector<Width>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: &HbmTensor<f32, m![1], m![1]>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![1]>) -> Self::Output {
         const { assert!(Width::SIZE % 2 == 0) };
         todo!(
             "NPU timestep cosine/sine embedding with period 10000 and half-width frequency divisor"
@@ -132,20 +123,18 @@ pub struct PackedEmbedding<Time, Trim, Media, Spans, Join> {
 
 /// The state holds the media embeddings' and the spans' slots.
 impl<'s, T, M, X, E, U, V, W, O, MediaState, SpansState, Time, Trim, Media, Spans, Join, Env: Copy>
-    Module<(T, M, X), Env, &'s mut (MediaState, SpansState)>
+    Module<((T, M, X), Env, &'s mut (MediaState, SpansState))>
     for PackedEmbedding<Time, Trim, Media, Spans, Join>
 where
-    Time: for<'d> Module<T, Env, &'d mut (), Output = E>,
-    Trim: for<'d, 'e> Module<&'e E, Env, &'d mut (), Output = U>,
-    Media: Module<M, Env, &'s mut MediaState, Output = (V, W)>,
-    Spans: for<'v> Module<(&'v V, &'v W), Env, &'s mut SpansState>,
-    Join: for<'d, 'p, 'v> Module<
+    Time: Module<T, Output = E>,
+    Trim: for<'e> Module<&'e E, Output = U>,
+    Media: Module<(M, Env, &'s mut MediaState), Output = (V, W)>,
+    Spans: for<'v> Module<((&'v V, &'v W), Env, &'s mut SpansState)>,
+    Join: for<'p, 'v> Module<
             (
-                &'p <Spans as Module<(&'v V, &'v W), Env, &'s mut SpansState>>::Output,
+                &'p <Spans as Module<((&'v V, &'v W), Env, &'s mut SpansState)>>::Output,
                 X,
             ),
-            Env,
-            &'d mut (),
             Output = O,
         >,
 {
@@ -154,17 +143,19 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (media_state, spans): &'s mut (MediaState, SpansState),
-        (times, media, text): (T, M, X),
+        ((times, media, text), env, (media_state, spans)): (
+            (T, M, X),
+            Env,
+            &'s mut (MediaState, SpansState),
+        ),
     ) -> Self::Output {
-        let embedded = self.time.forward(&mut *device, env, &mut (), times);
-        let time = self.trim.forward(&mut *device, env, &mut (), &embedded);
-        let media = self.media.forward(&mut *device, env, media_state, media);
+        let embedded = self.time.forward(&mut *device, times);
+        let time = self.trim.forward(&mut *device, &embedded);
+        let media = self.media.forward(&mut *device, (media, env, media_state));
         let spans = self
             .spans
-            .forward(&mut *device, env, spans, (&media.0, &media.1));
-        let hidden = self.join.forward(device, env, &mut (), (&spans, text));
+            .forward(&mut *device, ((&media.0, &media.1), env, spans));
+        let hidden = self.join.forward(device, (&spans, text));
         (hidden, time)
     }
 }
@@ -197,40 +188,37 @@ impl<
     Head,
     const N: usize,
     Env: Copy,
-> Module<(&X, I), (&'e E, Env), &'s mut [LayerState; N]>
+> Module<((&X, I), (&'e E, Env), &'s mut [LayerState; N])>
     for Control<Embedding, Projection, Add, [(Layer, Head); N]>
 where
-    Embedding: for<'d> Module<I, Env, &'d mut (), Output = A>,
-    Projection: for<'d, 'x> Module<&'x A, Env, &'d mut (), Output = Y>,
-    Add: for<'d, 'x, 'y> Module<(&'x X, &'y Y), Env, &'d mut (), Output = Y>,
-    Layer: Module<Y, (&'e E, Env), &'s mut LayerState, Output = Y>,
-    Head: for<'d, 'x> Module<&'x Y, Env, &'d mut (), Output = R>,
+    Embedding: Module<I, Output = A>,
+    Projection: for<'x> Module<&'x A, Output = Y>,
+    Add: for<'x, 'y> Module<(&'x X, &'y Y), Output = Y>,
+    Layer: Module<(Y, (&'e E, Env), &'s mut LayerState), Output = Y>,
+    Head: for<'x> Module<&'x Y, Output = R>,
 {
     type Output = [R; N];
 
     fn forward(
         &self,
         device: &mut Device,
-        (condition, env): (&'e E, Env),
-        state: &'s mut [LayerState; N],
-        (input, control): (&X, I),
+        ((input, control), (condition, env), state): (
+            (&X, I),
+            (&'e E, Env),
+            &'s mut [LayerState; N],
+        ),
     ) -> Self::Output {
-        let control = self.embedding.forward(&mut *device, env, &mut (), control);
-        let control = self
-            .projection
-            .forward(&mut *device, env, &mut (), &control);
-        let mut hidden = Some(
-            self.add
-                .forward(&mut *device, env, &mut (), (input, &control)),
-        );
+        let control = self.embedding.forward(&mut *device, control);
+        let control = self.projection.forward(&mut *device, &control);
+        let mut hidden = Some(self.add.forward(&mut *device, (input, &control)));
         let mut layers = state.iter_mut().zip(&self.layers);
         [(); N].map(|()| {
             let (slot, (layer, head)) = layers.next().expect("one slot for each control layer");
             let input = hidden
                 .take()
                 .expect("every layer hands its output to the next");
-            let output = layer.forward(&mut *device, (condition, env), slot, input);
-            let residual = head.forward(&mut *device, env, &mut (), &output);
+            let output = layer.forward(&mut *device, (input, (condition, env), slot));
+            let residual = head.forward(&mut *device, &output);
             hidden = Some(output);
             residual
         })
@@ -264,40 +252,38 @@ impl<
     Inject,
     const N: usize,
 >
-    Module<
+    Module<(
         (X, I),
         (&'e E, (ControlEnv, LayerEnv)),
         &'s mut (ControlState, [(LayerState, InjectState); N]),
-    > for Controlled<Control, [Layer; N], Inject>
+    )> for Controlled<Control, [Layer; N], Inject>
 where
-    Control: for<'x> Module<(&'x X, I), (&'e E, ControlEnv), &'s mut ControlState, Output = R>,
-    Layer: Module<X, (&'e E, LayerEnv), &'s mut LayerState, Output = X>,
-    Inject: for<'r> Module<(X, &'r R), (&'e E, LayerEnv), &'s mut InjectState, Output = X>,
+    Control: for<'x> Module<((&'x X, I), (&'e E, ControlEnv), &'s mut ControlState), Output = R>,
+    Layer: Module<(X, (&'e E, LayerEnv), &'s mut LayerState), Output = X>,
+    Inject: for<'r> Module<((X, &'r R), (&'e E, LayerEnv), &'s mut InjectState), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        (condition, (control_env, env)): (&'e E, (ControlEnv, LayerEnv)),
-        (control_state, layers): &'s mut (ControlState, [(LayerState, InjectState); N]),
-        (hidden, control): (X, I),
+        ((hidden, control), (condition, (control_env, env)), (control_state, layers)): (
+            (X, I),
+            (&'e E, (ControlEnv, LayerEnv)),
+            &'s mut (ControlState, [(LayerState, InjectState); N]),
+        ),
     ) -> X {
         let residuals = self.control.forward(
             &mut *device,
-            (condition, control_env),
-            control_state,
-            (&hidden, control),
+            ((&hidden, control), (condition, control_env), control_state),
         );
         layers.iter_mut().zip(&self.layers).fold(
             hidden,
             |hidden, ((layer_state, inject_state), layer)| {
-                let next = layer.forward(&mut *device, (condition, env), layer_state, hidden);
+                let next = layer.forward(&mut *device, (hidden, (condition, env), layer_state));
                 self.inject.forward(
                     &mut *device,
-                    (condition, env),
-                    inject_state,
-                    (next, &residuals),
+                    ((next, &residuals), (condition, env), inject_state),
                 )
             },
         )
@@ -325,41 +311,45 @@ impl<
     O,
     S,
     E,
-    FirstEnv: Copy,
-    SecondEnv: Copy,
+    FirstEnv,
+    SecondEnv,
     FirstState,
     SecondState,
     First,
     Join,
     Second,
     Select,
-> Module<(X, Y), (&'e E, (FirstEnv, SecondEnv)), &'s mut (FirstState, SecondState)>
-    for DualStream<First, Join, Second, Select>
+>
+    Module<(
+        (X, Y),
+        (&'e E, (FirstEnv, SecondEnv)),
+        &'s mut (FirstState, SecondState),
+    )> for DualStream<First, Join, Second, Select>
 where
-    First: Module<(X, Y), (&'e E, FirstEnv), &'s mut FirstState, Output = (X, Y)>,
-    Join:
-        for<'d, 'x> Module<&'x (X, Y), (&'e E, (FirstEnv, SecondEnv)), &'d mut (), Output = (Z, S)>,
-    Second: Module<Z, (&'e E, SecondEnv), &'s mut SecondState, Output = W>,
-    Select: for<'d, 'x> Module<(&'x W, S), (&'e E, (FirstEnv, SecondEnv)), &'d mut (), Output = O>,
+    First: Module<((X, Y), (&'e E, FirstEnv), &'s mut FirstState), Output = (X, Y)>,
+    Join: for<'x> Module<&'x (X, Y), Output = (Z, S)>,
+    Second: Module<(Z, (&'e E, SecondEnv), &'s mut SecondState), Output = W>,
+    Select: for<'x> Module<(&'x W, S), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: (&'e E, (FirstEnv, SecondEnv)),
-        (first, second): &'s mut (FirstState, SecondState),
-        hidden: (X, Y),
+        (hidden, (condition, (first_env, second_env)), (first, second)): (
+            (X, Y),
+            (&'e E, (FirstEnv, SecondEnv)),
+            &'s mut (FirstState, SecondState),
+        ),
     ) -> Self::Output {
-        let (condition, (first_env, second_env)) = env;
         let hidden = self
             .first
-            .forward(&mut *device, (condition, first_env), first, hidden);
-        let (hidden, spans) = self.join.forward(&mut *device, env, &mut (), &hidden);
+            .forward(&mut *device, (hidden, (condition, first_env), first));
+        let (hidden, spans) = self.join.forward(&mut *device, &hidden);
         let hidden = self
             .second
-            .forward(&mut *device, (condition, second_env), second, hidden);
-        self.select.forward(device, env, &mut (), (&hidden, spans))
+            .forward(&mut *device, (hidden, (condition, second_env), second));
+        self.select.forward(device, (&hidden, spans))
     }
 }
 
@@ -388,9 +378,9 @@ impl<
     Z,
     O,
     E,
-    ImageEnv: Copy,
-    TextEnv: Copy,
-    BodyEnv: Copy,
+    ImageEnv,
+    TextEnv,
+    BodyEnv,
     ImageState,
     TextState,
     BodyState,
@@ -398,38 +388,42 @@ impl<
     Text,
     Join,
     Body,
-> Module<(X, Y), (&'e E, (ImageEnv, TextEnv, BodyEnv)), &'s mut (ImageState, TextState, BodyState)>
-    for Refined<Image, Text, Join, Body>
+>
+    Module<(
+        (X, Y),
+        (&'e E, (ImageEnv, TextEnv, BodyEnv)),
+        &'s mut (ImageState, TextState, BodyState),
+    )> for Refined<Image, Text, Join, Body>
 where
-    Image: Module<X, (&'e E, ImageEnv), &'s mut ImageState, Output = A>,
-    Text: Module<Y, TextEnv, &'s mut TextState, Output = B>,
-    Join: for<'d, 'a, 'b> Module<
-            (&'a A, &'b B),
-            (&'e E, (ImageEnv, TextEnv, BodyEnv)),
-            &'d mut (),
-            Output = Z,
-        >,
-    Body: Module<Z, (&'e E, BodyEnv), &'s mut BodyState, Output = O>,
+    Image: Module<(X, (&'e E, ImageEnv), &'s mut ImageState), Output = A>,
+    Text: Module<(Y, TextEnv, &'s mut TextState), Output = B>,
+    Join: for<'a, 'b> Module<(&'a A, &'b B), Output = Z>,
+    Body: Module<(Z, (&'e E, BodyEnv), &'s mut BodyState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: (&'e E, (ImageEnv, TextEnv, BodyEnv)),
-        (image_state, text_state, body): &'s mut (ImageState, TextState, BodyState),
-        (image, text): (X, Y),
+        (
+            (image, text),
+            (condition, (image_env, text_env, body_env)),
+            (image_state, text_state, body),
+        ): (
+            (X, Y),
+            (&'e E, (ImageEnv, TextEnv, BodyEnv)),
+            &'s mut (ImageState, TextState, BodyState),
+        ),
     ) -> Self::Output {
-        let (condition, (image_env, text_env, body_env)) = env;
         let image = self
             .image
-            .forward(&mut *device, (condition, image_env), image_state, image);
-        let text = self.text.forward(&mut *device, text_env, text_state, text);
-        let hidden = self
-            .join
-            .forward(&mut *device, env, &mut (), (&image, &text));
+            .forward(&mut *device, (image, (condition, image_env), image_state));
+        let text = self
+            .text
+            .forward(&mut *device, (text, text_env, text_state));
+        let hidden = self.join.forward(&mut *device, (&image, &text));
         self.body
-            .forward(device, (condition, body_env), body, hidden)
+            .forward(device, (hidden, (condition, body_env), body))
     }
 }
 
@@ -444,26 +438,32 @@ pub struct Terminal<Body, Last> {
 
 /// The env holds the condition, then the body's reader and the last stage's; the state holds both
 /// stages' slots.
-impl<'s, 'e, X, Y, O, E, BodyEnv: Copy, LastEnv: Copy, BodyState, LastState, Body, Last>
-    Module<X, (&'e E, (BodyEnv, LastEnv)), &'s mut (BodyState, LastState)> for Terminal<Body, Last>
+impl<'s, 'e, X, Y, O, E, BodyEnv, LastEnv, BodyState, LastState, Body, Last>
+    Module<(
+        X,
+        (&'e E, (BodyEnv, LastEnv)),
+        &'s mut (BodyState, LastState),
+    )> for Terminal<Body, Last>
 where
-    Body: Module<X, (&'e E, BodyEnv), &'s mut BodyState, Output = Y>,
-    Last: for<'y> Module<&'y Y, (&'e E, LastEnv), &'s mut LastState, Output = O>,
+    Body: Module<(X, (&'e E, BodyEnv), &'s mut BodyState), Output = Y>,
+    Last: for<'y> Module<(&'y Y, (&'e E, LastEnv), &'s mut LastState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        (condition, (body_env, last_env)): (&'e E, (BodyEnv, LastEnv)),
-        (body, last): &'s mut (BodyState, LastState),
-        hidden: X,
+        (hidden, (condition, (body_env, last_env)), (body, last)): (
+            X,
+            (&'e E, (BodyEnv, LastEnv)),
+            &'s mut (BodyState, LastState),
+        ),
     ) -> Self::Output {
         let hidden = self
             .body
-            .forward(&mut *device, (condition, body_env), body, hidden);
+            .forward(&mut *device, (hidden, (condition, body_env), body));
         self.last
-            .forward(device, (condition, last_env), last, &hidden)
+            .forward(device, (&hidden, (condition, last_env), last))
     }
 }
 
@@ -479,22 +479,35 @@ pub struct Head<Modulation, Norm, Projection> {
     pub projection: Projection,
 }
 
-/// The state is the modulation's slot.
-impl<X, E, M, Y, O, S, Modulation, Norm, Projection, Env: Copy> Module<(&X, &E), Env, S>
+impl<X, E, M, Y, O, Modulation, Norm, Projection> Module<(&X, &E)>
     for Head<Modulation, Norm, Projection>
 where
-    Modulation: for<'x> Module<&'x E, Env, S, Output = M>,
-    Norm: for<'a, 'b, 's> Module<(&'a X, &'b M), Env, &'s mut (), Output = Y>,
-    Projection: for<'x, 's> Module<&'x Y, Env, &'s mut (), Output = O>,
+    Modulation: for<'x> Module<&'x E, Output = M>,
+    Norm: for<'a, 'b> Module<(&'a X, &'b M), Output = Y>,
+    Projection: for<'x> Module<&'x Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, (hidden, condition): (&X, &E)) -> O {
-        let modulation = self.modulation.forward(&mut *device, env, state, condition);
-        let hidden = self
-            .norm
-            .forward(&mut *device, env, &mut (), (hidden, &modulation));
-        self.projection.forward(device, env, &mut (), &hidden)
+    fn forward(&self, device: &mut Device, (hidden, condition): (&X, &E)) -> O {
+        let modulation = self.modulation.forward(&mut *device, condition);
+        let hidden = self.norm.forward(&mut *device, (hidden, &modulation));
+        self.projection.forward(device, &hidden)
+    }
+}
+
+impl<X, E, M, Y, O, Modulation, Norm, Projection, Env> Module<((&X, &E), Env, &mut ())>
+    for Head<Modulation, Norm, Projection>
+where
+    Self: for<'a, 'b> Module<(&'a X, &'b E), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((hidden, condition), _, _): ((&X, &E), Env, &mut ()),
+    ) -> O {
+        self.forward(device, (hidden, condition))
     }
 }
 
@@ -508,28 +521,36 @@ pub struct PairedHead<Video, Audio> {
     pub audio: Audio,
 }
 
-/// The state holds the video head's slot, then the audio head's.
-impl<'s, X, Y, E, V, A, VideoState, AudioState, Video, Audio, Env: Copy>
-    Module<(&(X, Y), &E), Env, &'s mut (VideoState, AudioState)> for PairedHead<Video, Audio>
+impl<X, Y, E, V, A, Video, Audio> Module<(&(X, Y), &E)> for PairedHead<Video, Audio>
 where
-    Video: for<'a, 'b> Module<(&'a X, &'b E), Env, &'s mut VideoState, Output = V>,
-    Audio: for<'a, 'b> Module<(&'a Y, &'b E), Env, &'s mut AudioState, Output = A>,
+    Video: for<'a, 'b> Module<(&'a X, &'b E), Output = V>,
+    Audio: for<'a, 'b> Module<(&'a Y, &'b E), Output = A>,
 {
     type Output = (V, A);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (video_state, audio_state): &'s mut (VideoState, AudioState),
         ((video, audio), condition): (&(X, Y), &E),
     ) -> Self::Output {
-        let video = self
-            .video
-            .forward(&mut *device, env, video_state, (video, condition));
-        let audio = self
-            .audio
-            .forward(device, env, audio_state, (audio, condition));
+        let video = self.video.forward(&mut *device, (video, condition));
+        let audio = self.audio.forward(device, (audio, condition));
         (video, audio)
+    }
+}
+
+impl<X, Y, E, V, A, Video, Audio, Env> Module<((&(X, Y), &E), Env, &mut ())>
+    for PairedHead<Video, Audio>
+where
+    Self: for<'a, 'b> Module<(&'a (X, Y), &'b E), Output = (V, A)>,
+{
+    type Output = (V, A);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((input, condition), _, _): ((&(X, Y), &E), Env, &mut ()),
+    ) -> Self::Output {
+        self.forward(device, (input, condition))
     }
 }

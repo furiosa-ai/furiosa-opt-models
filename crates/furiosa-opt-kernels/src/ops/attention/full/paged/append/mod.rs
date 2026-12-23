@@ -2,12 +2,12 @@ use furiosa_opt_std::prelude::*;
 
 use super::Attention;
 use super::chunks::{Cache, Chunks, Epoch, Record, Run, Runs, SlotTable};
+use crate::Module;
 use crate::ops::index::gather::Gather;
 use crate::tensor::cache::Block;
 use crate::tensor::cache::KeyValue;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
-use crate::{Module, Op};
 
 use super::chunks::Query;
 use std::marker::PhantomData;
@@ -90,7 +90,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
         // A tile's prefix is visible panels and its causal tile, so only that tile arrives, a
         // sixteenth of the group mask's bytes, and is placed on the diagonal of a zeroed mask.
-        let diagonal = Op::forward(&Diagonal, &mut *context, input);
+        let diagonal = Module::forward(&Diagonal, &mut *context, input);
         let mut mask = GroupMask::<KvHeads, Groups, Head, Self>::new();
         mask.view_mut().memset(0, &mut context.sub);
         #[unroll]
@@ -127,24 +127,24 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self> {
         let mut scores = history::PanelScores::<KvHeads, Groups, Half, Self>::new();
         let second = source.key(context, 1);
-        Op::forward(
+        Module::forward(
             &history::Score::<Half>(PhantomData),
             &mut *context,
             (attention, queries.group(), &first, &mut scores, 0),
         );
         let third = source.key(context, 2);
-        Op::forward(
+        Module::forward(
             &TailScore::<Tail3, { Tail3::SIZE }>(PhantomData),
             &mut *context,
             (attention, queries, &second, &mut scores, 1),
         );
         let fourth = source.key(context, 3);
-        Op::forward(
+        Module::forward(
             &TailScore::<Tail2, { Tail2::SIZE }>(PhantomData),
             &mut *context,
             (attention, queries, &third, &mut scores, 2),
         );
-        Op::forward(
+        Module::forward(
             &TailScore::<SingleTile, { SingleTile::SIZE }>(PhantomData),
             &mut *context,
             (attention, queries, &fourth, &mut scores, 3),
@@ -175,7 +175,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         };
         let mut probabilities = history::Keyed::<KvHeads, Groups, Half, Self>::new();
         let mut total = state::Running::<KvHeads, Groups, Self>::new();
-        Op::forward(
+        Module::forward(
             &panel::CausalSoftmax::<Cache, { Cache::SIZE }>(PhantomData),
             &mut *context,
             (
@@ -184,7 +184,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 0,
             ),
         );
-        Op::forward(
+        Module::forward(
             &panel::CausalSoftmax::<Keys256, { Keys256::SIZE }>(PhantomData),
             &mut *context,
             (
@@ -193,7 +193,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 1,
             ),
         );
-        Op::forward(
+        Module::forward(
             &panel::CausalSoftmax::<Keys384, { Keys384::SIZE }>(PhantomData),
             &mut *context,
             (
@@ -202,7 +202,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 2,
             ),
         );
-        Op::forward(
+        Module::forward(
             &panel::CausalSoftmax::<Keys512, { Keys512::SIZE }>(PhantomData),
             &mut *context,
             (
@@ -222,46 +222,46 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
             let mut partials = history::Partials::<KvHeads, Groups, Head, Half, Self>::new();
             let first = source.value(context, 0);
             let second = source.value(context, 1);
-            Op::forward(
+            Module::forward(
                 &history::Weigh::<Half>(PhantomData),
                 &mut *context,
                 (&probabilities, &first, &mut partials, 0),
             );
             let third = source.value(context, 2);
-            Op::forward(
+            Module::forward(
                 &TailWeigh::<Tail3, { Tail3::SIZE }>(PhantomData),
                 &mut *context,
                 (&probabilities, &second, &mut partials, 1),
             );
             let fourth = source.value(context, 3);
-            Op::forward(
+            Module::forward(
                 &TailWeigh::<Tail2, { Tail2::SIZE }>(PhantomData),
                 &mut *context,
                 (&probabilities, &third, &mut partials, 2),
             );
-            Op::forward(
+            Module::forward(
                 &TailWeigh::<SingleTile, { SingleTile::SIZE }>(PhantomData),
                 &mut *context,
                 (&probabilities, &fourth, &mut partials, 3),
             );
             partials
         };
-        Op::forward(
+        Module::forward(
             &state::SeedPrefix::<Span128, 1>(PhantomData),
             &mut *context,
             (&mut *carry, &partials, &total, 0),
         );
-        Op::forward(
+        Module::forward(
             &state::SeedPrefix::<Span256, 2>(PhantomData),
             &mut *context,
             (&mut *carry, &partials, &total, 1),
         );
-        Op::forward(
+        Module::forward(
             &state::SeedPrefix::<Span384, 3>(PhantomData),
             &mut *context,
             (&mut *carry, &partials, &total, 2),
         );
-        Op::forward(
+        Module::forward(
             &state::SeedPrefix::<Span512, 4>(PhantomData),
             &mut *context,
             (&mut *carry, &partials, &total, 3),
@@ -280,7 +280,7 @@ impl<
     Q: QueryTiles<KvHeads, Groups, Head>,
     const N: usize,
 >
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         &Q,
         &fresh::Keys<KvHeads, Groups, Head>,
@@ -301,7 +301,7 @@ impl<
             usize,
         ),
     ) {
-        Op::forward(
+        Module::forward(
             &history::ScoreTiles::<R>(PhantomData),
             context,
             (
@@ -330,7 +330,7 @@ impl<
 struct TailWeigh<R, const N: usize>(PhantomData<R>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, R: AxisName, const N: usize>
-    Op<(
+    Module<(
         &DmTensorView<
             '_,
             bf16,
@@ -363,7 +363,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, R: AxisName, const N: 
             usize,
         ),
     ) {
-        Op::forward(
+        Module::forward(
             &history::WeighTiles::<R>(PhantomData),
             context,
             (
@@ -401,7 +401,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, R: AxisName, const N: 
 struct Diagonal;
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName>
-    Op<&Input<'_, KvHeads, Groups, Head, All, W>> for Diagonal
+    Module<&Input<'_, KvHeads, Groups, Head, All, W>> for Diagonal
 {
     type Output = DmTensor<i8, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, m![Rows % 8, Cache]>;
 
@@ -446,7 +446,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         input: &Input<'_, KvHeads, Groups, Head, All, W>,
     ) -> GroupMask<KvHeads, Groups, Head, Self> {
         // SAFETY: unit tile and panel axes leave the tile's bytes in place.
-        unsafe { Op::forward(&Diagonal, context, input).reshape() }
+        unsafe { Module::forward(&Diagonal, context, input).reshape() }
     }
     fn to_dm<All: AxisName>(
         context: &mut Device,
@@ -481,7 +481,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
     ) -> history::PanelScores<KvHeads, Groups, Self::Fresh, Self> {
         let (source, first) = source;
         let mut scores = history::PanelScores::<KvHeads, Groups, Narrow, Self>::new();
-        Op::forward(
+        Module::forward(
             &ScoreBlock::<Narrow>(PhantomData),
             context,
             (
@@ -525,25 +525,25 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         let mut total = state::Running::<KvHeads, Groups, Self>::new();
         #[unroll]
         for t in 0..Self::SIZE {
-            Op::forward(
+            Module::forward(
                 &panel::Mask,
                 &mut *context,
                 ((score_rows.clone(), mask_rows.clone()), &mut masked, t),
             );
-            let top = Op::forward(&panel::Maximum::<Cache>(PhantomData), &mut *context, masked
+            let top = Module::forward(&panel::Maximum::<Cache>(PhantomData), &mut *context, masked
                     .view()
                     .tile::<
                         m![{ Symbol<Self> }],
                         1,
                         m![{ TileOf<Self> }, Rows % 8, { Symbol<Cache> }],
                     >(t));
-            Op::forward(
+            Module::forward(
                 &panel::Exponentiate,
                 &mut *context,
                 ((masked.view(), &top), (&mut probabilities, &mut total), t),
             );
             let lse = running.tile_mut(t);
-            Op::forward(
+            Module::forward(
                 &panel::Lse,
                 &mut *context,
                 (
@@ -557,7 +557,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 ),
             );
         }
-        let partials = Op::forward(
+        let partials = Module::forward(
             &WeighBlock::<Narrow>(PhantomData),
             &mut *context,
             (
@@ -565,7 +565,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
                 &probabilities,
             ),
         );
-        Op::forward(&state::Seed, context, (carry, &partials, &total));
+        Module::forward(&state::Seed, context, (carry, &partials, &total));
     }
     /// The panels of the tiles a single tile follows inside a block, each its own softmax.
     fn within<All: AxisName, W: AxisName>(
@@ -584,29 +584,30 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Group<KvHeads, Groups,
         let within = record.within();
         for r in 0..within.count() {
             let j = within.begin() + r;
-            let key = Op::forward(
+            let key = Module::forward(
                 &fresh::LoadKeys::<KvHeads, Groups, Head>(PhantomData),
                 &mut *context,
                 Cache::rows(input.key, input.start + j * 128),
             );
             let mut scores = Scores::<KvHeads, Groups>::new();
-            Op::forward(
+            Module::forward(
                 &fresh::FreshScores,
                 &mut *context,
                 (input.attention, query.clone(), &key, scores.view_mut()),
             );
-            let (probabilities, lse) = Op::forward(&panel::Normalize, &mut *context, scores.view());
-            let value = Op::forward(
+            let (probabilities, lse) =
+                Module::forward(&panel::Normalize, &mut *context, scores.view());
+            let value = Module::forward(
                 &fresh::LoadValues::<KvHeads, Groups, Head>(PhantomData),
                 &mut *context,
                 Cache::rows(input.value, input.start + j * 128),
             );
-            let partial = Op::forward(
+            let partial = Module::forward(
                 &panel::Weight,
                 &mut *context,
                 (probabilities.view(), &value),
             );
-            Op::forward(
+            Module::forward(
                 &state::Merge,
                 &mut *context,
                 (
@@ -761,31 +762,24 @@ impl<
     W: AxisName,
     H,
     S,
-    Env: Copy,
 >
-    Module<
+    Module<(
         (
-            (
-                Input<'_, KvHeads, Groups, Head, All, W>,
-                &Epoch<'_, Sequences, W>,
-            ),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
-            &mut Output<KvHeads, Groups, Head, All>,
-            ((&H, &mut S), usize),
+            Input<'_, KvHeads, Groups, Head, All, W>,
+            &Epoch<'_, Sequences, W>,
         ),
-        Env,
-        &mut (),
-    > for Attend
+        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        &mut Output<KvHeads, Groups, Head, All>,
+        ((&H, &mut S), usize),
+    )> for Attend
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         ((input, epoch), pool, output, ((boundary, state), keeps)): (
             (
                 Input<'_, KvHeads, Groups, Head, All, W>,
@@ -814,15 +808,11 @@ where
             let (key, value) = Module::forward(
                 &history::LastPanel,
                 &mut *context,
-                env,
-                &mut (),
                 ((pool, &entries, input.history), p),
             );
             (last_key, last_value) = Module::forward(
                 &history::Clean,
                 &mut *context,
-                env,
-                &mut (),
                 ((&key, &value), (input.slots, input.lanes, p)),
             );
         }
@@ -833,8 +823,6 @@ where
         for r in 0..runs.records::<TilePair>() {
             Pairs.forward(
                 &mut *context,
-                env,
-                &mut (),
                 (
                     &input,
                     (pool, &mut *output),
@@ -851,8 +839,6 @@ where
             let mut own = (DmTensor::new(), DmTensor::new());
             Grouped::<TileGroup>(PhantomData).forward(
                 &mut *context,
-                env,
-                &mut (),
                 (
                     &input,
                     (pool, &mut *output),
@@ -868,8 +854,6 @@ where
             let mut own = (DmTensor::new(), DmTensor::new());
             Grouped::<SingleTile>(PhantomData).forward(
                 &mut *context,
-                env,
-                &mut (),
                 (
                     &input,
                     (pool, &mut *output),
@@ -903,36 +887,29 @@ impl<
     W: AxisName,
     H,
     S,
-    Env: Copy,
 >
-    Module<
+    Module<(
+        &Input<'_, KvHeads, Groups, Head, All, W>,
         (
-            &Input<'_, KvHeads, Groups, Head, All, W>,
-            (
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
-                &mut Output<KvHeads, Groups, Head, All>,
-            ),
-            Committed<'_, KvHeads, Head, W>,
-            Record,
-            ((&H, &mut S), usize),
-            (
-                &mut Kept<KvHeads, Head, T::Fresh>,
-                &Kept<KvHeads, Head, Half>,
-            ),
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            &mut Output<KvHeads, Groups, Head, All>,
         ),
-        Env,
-        &mut (),
-    > for Grouped<T>
+        Committed<'_, KvHeads, Head, W>,
+        Record,
+        ((&H, &mut S), usize),
+        (
+            &mut Kept<KvHeads, Head, T::Fresh>,
+            &Kept<KvHeads, Head, Half>,
+        ),
+    )> for Grouped<T>
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (input, (pool, output), (runs, last), record, boundary, (own, previous)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
@@ -965,8 +942,6 @@ where
         Module::forward(
             &CausalBlock::<T>(PhantomData),
             &mut *context,
-            env,
-            &mut (),
             (
                 input,
                 (key, &mut source),
@@ -980,8 +955,6 @@ where
             Module::forward(
                 &Preceding::<Half, T>(PhantomData),
                 &mut *context,
-                env,
-                &mut (),
                 (
                     input.attention,
                     &mut Reuse::<KvHeads, Head, _>(previous),
@@ -996,8 +969,6 @@ where
             Module::forward(
                 &history::FoldBlock::<Double>(PhantomData),
                 &mut *context,
-                env,
-                &mut (),
                 (
                     input.attention,
                     (input.table, pool),
@@ -1010,8 +981,6 @@ where
         Module::forward(
             &Fold,
             &mut *context,
-            env,
-            &mut (),
             (
                 input,
                 pool,
@@ -1073,39 +1042,24 @@ where
 /// a 2048-key block) read once for both; with `keeps` 1 group 0 runs `boundary` `guest` times.
 struct Pairs;
 
-impl<
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    All: AxisName,
-    W: AxisName,
-    H,
-    S,
-    Env: Copy,
->
-    Module<
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: AxisName, H, S>
+    Module<(
+        &Input<'_, KvHeads, Groups, Head, All, W>,
         (
-            &Input<'_, KvHeads, Groups, Head, All, W>,
-            (
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
-                &mut Output<KvHeads, Groups, Head, All>,
-            ),
-            (Committed<'_, KvHeads, Head, W>, Record),
-            ((&H, &mut S), usize),
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+            &mut Output<KvHeads, Groups, Head, All>,
         ),
-        Env,
-        &mut (),
-    > for Pairs
+        (Committed<'_, KvHeads, Head, W>, Record),
+        ((&H, &mut S), usize),
+    )> for Pairs
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (input, (pool, output), ((runs, last), record), (boundary, keeps)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
@@ -1127,15 +1081,11 @@ where
             let (key, mut source) = Module::forward(
                 &ToDm::<0>,
                 &mut *context,
-                env,
-                &mut (),
                 (input, &mut kept, record, &mut queries),
             );
             Module::forward(
                 &CausalBlock::<TileGroup>(PhantomData),
                 &mut *context,
-                env,
-                &mut (),
                 (
                     input,
                     (key, &mut source),
@@ -1152,8 +1102,6 @@ where
             let (key, mut source) = Module::forward(
                 &ToDm::<1>,
                 &mut *context,
-                env,
-                &mut (),
                 (input, &mut own, record, &mut queries),
             );
             let queries = Paired::<_, 1>(&queries);
@@ -1178,15 +1126,11 @@ where
         let early = Module::forward(
             &history::Gathered::<Wide>(PhantomData),
             &mut *context,
-            env,
-            &mut (),
             ((input.table, pool, input.history), 0),
         );
         Module::forward(
             &Preceding::<Half, TileGroup>(PhantomData),
             &mut *context,
-            env,
-            &mut (),
             (
                 input.attention,
                 &mut Reuse::<KvHeads, Head, _>(&kept),
@@ -1207,8 +1151,6 @@ where
             Module::forward(
                 &history::FoldWide,
                 &mut *context,
-                env,
-                &mut (),
                 (
                     input.attention,
                     &early,
@@ -1220,8 +1162,6 @@ where
         Module::forward(
             &Fold,
             &mut *context,
-            env,
-            &mut (),
             (
                 input,
                 pool,
@@ -1398,7 +1338,7 @@ impl<
     W: AxisName,
     const G: usize,
 >
-    Op<(
+    Module<(
         &'a Input<'b, KvHeads, Groups, Head, All, W>,
         &'a mut Kept<KvHeads, Head, Half>,
         Record,
@@ -1445,7 +1385,7 @@ impl<
 struct Fold;
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: AxisName, W: AxisName>
-    Op<(
+    Module<(
         &Input<'_, KvHeads, Groups, Head, All, W>,
         (&Gather, Layer<&Blocks<KvHeads, Head>>),
         (Run, Committed<'_, KvHeads, Head, W>),
@@ -1474,12 +1414,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
     ) {
         let blocks = (input.table, pool);
         for b in 0..wide.count() {
-            let block = Op::forward(
+            let block = Module::forward(
                 &history::Gathered::<Wide>(PhantomData),
                 &mut *context,
                 (blocks, wide.begin() + b),
             );
-            Op::forward(
+            Module::forward(
                 &history::FoldWide,
                 &mut *context,
                 (
@@ -1492,7 +1432,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
         }
         let half = runs.half();
         for b in 0..half.count() {
-            Op::forward(
+            Module::forward(
                 &history::FoldBlock::<Half>(PhantomData),
                 &mut *context,
                 (
@@ -1506,7 +1446,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
         }
         let narrow = runs.narrow();
         for r in 0..narrow.count() {
-            Op::forward(
+            Module::forward(
                 &history::FoldBlock::<Narrow>(PhantomData),
                 &mut *context,
                 (
@@ -1522,17 +1462,17 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
         // and value fills and its mask serve every tile.
         let partial = runs.partial();
         for _ in 0..partial.count() {
-            let key = Op::forward(
+            let key = Module::forward(
                 &fresh::LoadKeys::<KvHeads, Groups, Head>(PhantomData),
                 &mut *context,
                 last.0.view(),
             );
-            let mask = Op::forward(
+            let mask = Module::forward(
                 &history::LastKeys::<KvHeads, Groups>(PhantomData),
                 &mut *context,
                 (input.lanes, input.slots, partial.begin()),
             );
-            let value = Op::forward(
+            let value = Module::forward(
                 &fresh::LoadValues::<KvHeads, Groups, Head>(PhantomData),
                 &mut *context,
                 last.1.view(),
@@ -1543,20 +1483,20 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, All: Axis
                     .view()
                     .tile::<m![{ Symbol<T> }], 1, TileRows<Head, T>>(i);
                 let mut scores = Scores::<KvHeads, Groups>::new();
-                Op::forward(
+                Module::forward(
                     &fresh::FreshScores,
                     &mut *context,
                     (input.attention, query, &key, scores.view_mut()),
                 );
-                let scores = Op::forward(&history::MaskScores, &mut *context, (&scores, &mask));
+                let scores = Module::forward(&history::MaskScores, &mut *context, (&scores, &mask));
                 let (probabilities, lse) =
-                    Op::forward(&panel::Normalize, &mut *context, scores.view());
-                let partial = Op::forward(
+                    Module::forward(&panel::Normalize, &mut *context, scores.view());
+                let partial = Module::forward(
                     &panel::Weight,
                     &mut *context,
                     (probabilities.view(), &value),
                 );
-                Op::forward(
+                Module::forward(
                     &state::Merge,
                     &mut *context,
                     (
@@ -1600,7 +1540,7 @@ impl<
     C: state::Tiles<KvHeads, Groups, Head>,
     R: state::Tiles<KvHeads, Groups, Head>,
 >
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         &mut S,
         &Q,
@@ -1621,7 +1561,7 @@ impl<
     ) {
         let key = source.key(context, 0);
         let mut scores = history::PanelScores::<KvHeads, Groups, P, T>::new();
-        Op::forward(
+        Module::forward(
             &ScoreBlock::<P>(PhantomData),
             &mut *context,
             (
@@ -1640,8 +1580,8 @@ impl<
         let mut total = state::Running::<KvHeads, Groups, T>::new();
         #[unroll]
         for t in 0..T::SIZE {
-            let top = Op::forward(&state::Operand, &mut *context, running.tile(t));
-            Op::forward(
+            let top = Module::forward(&state::Operand, &mut *context, running.tile(t));
+            Module::forward(
                 &panel::Exponentiate,
                 &mut *context,
                 (
@@ -1651,7 +1591,7 @@ impl<
                 ),
             );
         }
-        let partials = Op::forward(
+        let partials = Module::forward(
             &WeighBlock::<P>(PhantomData),
             &mut *context,
             (
@@ -1659,7 +1599,7 @@ impl<
                 &probabilities,
             ),
         );
-        Op::forward(
+        Module::forward(
             &state::Absorb,
             context,
             ((carry, running), &partials, &total),
@@ -1722,7 +1662,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             fresh::KeyStage<KvHeads>,
             m![Cache % 2, Head],
         > = Cache::rows(self.input.key, self.start + s * 128).to_dm(&mut context.tdma);
-        Op::forward(
+        Module::forward(
             &fresh::SwitchKeys,
             &mut *context,
             (
@@ -1738,7 +1678,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
         let values = Cache::rows(self.input.value, self.start + s * 128);
         let mut staged = fresh::Staged::<KvHeads, Head>::new();
-        Op::forward(
+        Module::forward(
             &fresh::StageValues,
             &mut *context,
             (values.clone(), staged.view_mut()),
@@ -1746,7 +1686,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
         // Rows past the chunk's last may hold any bits, and a key's zero probability times NaN is
         // NaN; only the chunk's last tile holds such rows.
         for _ in 0..self.record.cut(self.tile + s) {
-            Op::forward(
+            Module::forward(
                 &fresh::Cut,
                 &mut *context,
                 (
@@ -1755,7 +1695,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                 ),
             );
         }
-        Op::forward(
+        Module::forward(
             &fresh::TransposeValues,
             &mut *context,
             (
@@ -1776,7 +1716,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHea
     for Reuse<'_, KvHeads, Head, P>
 {
     fn key(&mut self, context: &mut Device, s: usize) -> fresh::Keys<KvHeads, Groups, Head> {
-        Op::forward(
+        Module::forward(
             &fresh::RegisterKeys::<Groups>(PhantomData),
             context,
             self.0
@@ -1786,7 +1726,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHea
         )
     }
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
-        Op::forward(
+        Module::forward(
             &fresh::RegisterValues::<Groups>(PhantomData),
             context,
             self.0
@@ -1811,7 +1751,7 @@ impl<
     F: FnMut(&mut Device, usize) -> fresh::Keys<KvHeads, Groups, Head>,
     Q: QueryTiles<KvHeads, Groups, Head>,
 >
-    Op<(
+    Module<(
         &Attention<KvHeads, Groups, Head>,
         (fresh::Keys<KvHeads, Groups, Head>, F, usize),
         &Q,
@@ -1833,14 +1773,14 @@ impl<
         #[unroll]
         for s in 1..P::Span::SIZE {
             let next = fill(context, first + s);
-            Op::forward(
+            Module::forward(
                 &history::Score::<P>(PhantomData),
                 &mut *context,
                 (attention, queries.group(), &key, &mut *scores, s - 1),
             );
             key = next;
         }
-        Op::forward(
+        Module::forward(
             &history::Score::<P>(PhantomData),
             context,
             (attention, queries.group(), &key, scores, P::Span::SIZE - 1),
@@ -1859,7 +1799,7 @@ impl<
     P: Panel,
     T: AxisName,
     F: FnMut(&mut Device, usize) -> fresh::Values<KvHeads, Groups, Head>,
-> Op<(F, &history::Keyed<KvHeads, Groups, P, T>)> for WeighBlock<P>
+> Module<(F, &history::Keyed<KvHeads, Groups, P, T>)> for WeighBlock<P>
 {
     type Output = history::Partials<KvHeads, Groups, Head, P, T>;
 
@@ -1878,14 +1818,14 @@ impl<
         #[unroll]
         for s in 1..P::Span::SIZE {
             let next = fill(context, s);
-            Op::forward(
+            Module::forward(
                 &history::Weigh::<P>(PhantomData),
                 &mut *context,
                 (&probabilities, &value, &mut partials, s - 1),
             );
             value = next;
         }
-        Op::forward(
+        Module::forward(
             &history::Weigh::<P>(PhantomData),
             &mut *context,
             (&probabilities, &value, &mut partials, P::Span::SIZE - 1),
@@ -1945,8 +1885,6 @@ mod tests {
         };
         Attend.forward(
             device,
-            (),
-            &mut (),
             (
                 (
                     Input::<KvHeads, G, Head, FixtureRows, Windows> {
@@ -1971,7 +1909,7 @@ mod tests {
                     },
                 ),
                 output,
-                ((&(), &mut ()), 0),
+                ((&super::super::Idle, &mut ()), 0),
             ),
         );
     }

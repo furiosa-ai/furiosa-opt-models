@@ -204,7 +204,7 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
         Rows: AxisName,
         Window: AxisName,
         Out: AxisName,
-        Affine<A, ()>: for<'o> crate::Op<
+        Affine<A, ()>: for<'o> crate::Module<
                 (
                     Live<(), Rows>,
                     &'i I,
@@ -212,7 +212,7 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
                 ),
                 Output = (),
             >,
-        Affine<B, ()>: for<'s, 'o> crate::Op<
+        Affine<B, ()>: for<'s, 'o> crate::Module<
                 (
                     Live<(), Window>,
                     &'s HbmTensor<bf16, Chip, m![Window, K]>,
@@ -227,7 +227,7 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
         for slot in 0..N {
             let term = self.terms[slot];
             let mut shrunk = HbmTensor::new();
-            crate::Op::forward(&term.lora_a, &mut *device, (live, input, &mut shrunk));
+            crate::Module::forward(&term.lora_a, &mut *device, (live, input, &mut shrunk));
             // SAFETY: a window's rows of a selection are contiguous, and no launch writes one.
             let selection: HbmTensor<bf16, Chip, m![Window, K]> = unsafe {
                 self.selections[slot]
@@ -240,10 +240,10 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
                     ]>(start / Window::SIZE)
                     .alias()
             };
-            let selected = crate::Op::forward(&Multiply, &mut *device, (&shrunk, &selection));
+            let selected = crate::Module::forward(&Multiply, &mut *device, (&shrunk, &selection));
             let mut update = HbmTensor::new();
-            crate::Op::forward(&term.lora_b, &mut *device, (rows, &selected, &mut update));
-            lines = crate::Op::forward(&Add, &mut *device, (&lines, &update));
+            crate::Module::forward(&term.lora_b, &mut *device, (rows, &selected, &mut update));
+            lines = crate::Module::forward(&Add, &mut *device, (&lines, &update));
         }
         lines
     }

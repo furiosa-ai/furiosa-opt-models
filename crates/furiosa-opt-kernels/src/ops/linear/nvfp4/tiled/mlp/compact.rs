@@ -1,6 +1,6 @@
 use super::super::compact as tile;
 use super::*;
-use crate::Op;
+use crate::Module;
 use crate::ops::pointwise::add::Add;
 
 axes![Term = 2];

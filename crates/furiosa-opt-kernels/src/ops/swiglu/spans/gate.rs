@@ -1,6 +1,6 @@
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use core::marker::PhantomData;
 
 pub(crate) type Normalized<Hidden, Rows, Chip> =
@@ -21,7 +21,7 @@ impl<
     Element: M,
     Partition: M,
     Output: M,
-> Op<DmTensorView<'i, bf16, Chip, Cluster, Slice, Element>>
+> Module<DmTensorView<'i, bf16, Chip, Cluster, Slice, Element>>
     for Pack<Rows, Hidden, Partition, Output>
 {
     type Output = DmTensor<bf16, Chip, Cluster, Partition, Output>;
@@ -61,7 +61,7 @@ type Packed<Hidden, Rows, Chip> = DmTensor<
 >;
 
 impl<'a, Hidden: AxisName, Rows: AxisName, Chip: M>
-    Op<(&'a Packed<Hidden, Rows, Chip>, (usize, usize))> for Store
+    Module<(&'a Packed<Hidden, Rows, Chip>, (usize, usize))> for Store
 {
     type Output = Normalized<Hidden, Rows, Chip>;
 

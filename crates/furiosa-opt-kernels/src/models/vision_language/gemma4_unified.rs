@@ -95,37 +95,24 @@ pub struct VisionEmbedder<Wide, Norm, Dense, Position> {
     pub pos_norm: Norm,
 }
 
-impl<I, Wide, Norm, Dense, Position> !crate::Op<I> for VisionEmbedder<Wide, Norm, Dense, Position> {}
-
-impl<'x, P, X, Y, Ln1, DenseOut, Ln2, Pos, Sum, Out, Wide, Norm, Dense, Position, Env: Copy>
-    Module<(&'x P, (&'x X, &'x Y)), Env, &mut ()> for VisionEmbedder<Wide, Norm, Dense, Position>
+impl<'x, P, X, Y, Ln1, DenseOut, Ln2, Pos, Sum, Out, Wide, Norm, Dense, Position>
+    Module<(&'x P, (&'x X, &'x Y))> for VisionEmbedder<Wide, Norm, Dense, Position>
 where
-    Wide: for<'s> Module<&'x P, Env, &'s mut (), Output = Ln1>,
-    Dense: for<'a, 's> Module<&'a Ln1, Env, &'s mut (), Output = DenseOut>,
-    Norm: for<'a, 's> Module<&'a DenseOut, Env, &'s mut (), Output = Ln2>
-        + for<'a, 's> Module<&'a Sum, Env, &'s mut (), Output = Out>,
-    Factorized<Position>: for<'s> Module<(&'x X, &'x Y), Env, &'s mut (), Output = Pos>,
-    Add: for<'a, 'b, 's> Module<(&'a Ln2, &'b Pos), Env, &'s mut (), Output = Sum>,
+    Wide: Module<&'x P, Output = Ln1>,
+    Dense: for<'a> Module<&'a Ln1, Output = DenseOut>,
+    Norm: for<'a> Module<&'a DenseOut, Output = Ln2> + for<'a> Module<&'a Sum, Output = Out>,
+    Factorized<Position>: Module<(&'x X, &'x Y), Output = Pos>,
+    Add: for<'a, 'b> Module<(&'a Ln2, &'b Pos), Output = Sum>,
 {
     type Output = Out;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (patches, positions): (&'x P, (&'x X, &'x Y)),
-    ) -> Out {
-        let hidden = self.patch_ln1.forward(&mut *device, env, &mut (), patches);
-        let hidden = self
-            .patch_dense
-            .forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.patch_ln2.forward(&mut *device, env, &mut (), &hidden);
-        let positions = self
-            .pos_embedding
-            .forward(&mut *device, env, &mut (), positions);
-        let hidden = Add.forward(&mut *device, env, &mut (), (&hidden, &positions));
-        self.pos_norm.forward(device, env, &mut (), &hidden)
+    fn forward(&self, device: &mut Device, (patches, positions): (&'x P, (&'x X, &'x Y))) -> Out {
+        let hidden = self.patch_ln1.forward(&mut *device, patches);
+        let hidden = self.patch_dense.forward(&mut *device, &hidden);
+        let hidden = self.patch_ln2.forward(&mut *device, &hidden);
+        let positions = self.pos_embedding.forward(&mut *device, positions);
+        let hidden = Add.forward(&mut *device, (&hidden, &positions));
+        self.pos_norm.forward(device, &hidden)
     }
 }
 
@@ -138,22 +125,19 @@ pub struct MultimodalEmbedder<Norm, Projection> {
     pub embedding_projection: Projection,
 }
 
-impl<I, Norm, Projection> !crate::Op<I> for MultimodalEmbedder<Norm, Projection> {}
-
-impl<X, Dest, Y, O, Norm, Projection, Env: Copy> Module<(X, Dest), Env, &mut ()>
-    for MultimodalEmbedder<Norm, Projection>
+impl<X, Dest, Y, O, Norm, Projection> Module<(X, Dest)> for MultimodalEmbedder<Norm, Projection>
 where
-    Norm: for<'s> Module<X, Env, &'s mut (), Output = Y>,
-    Projection: for<'s> Module<(Y, Dest), Env, &'s mut (), Output = O>,
+    Norm: Module<X, Output = Y>,
+    Projection: Module<(Y, Dest), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), (input, output): (X, Dest)) -> O {
-        let normalized =
-            self.embedding_pre_projection_norm
-                .forward(&mut *device, env, &mut (), input);
+    fn forward(&self, device: &mut Device, (input, output): (X, Dest)) -> O {
+        let normalized = self
+            .embedding_pre_projection_norm
+            .forward(&mut *device, input);
         self.embedding_projection
-            .forward(device, env, &mut (), (normalized, output))
+            .forward(device, (normalized, output))
     }
 }
 
@@ -201,38 +185,23 @@ struct AudioHf {
     rms_norm_eps: f64,
 }
 
-/// A composition, not an op.
-impl<X, V, I, A> !crate::Op<X> for Embedders<V, I, A> {}
-
-/// An image's or a video frame's patches into the caller's rows; the state holds the vision
-/// embedder's slot, then `embed_vision`'s.
-impl<'x, 's, R: AxisName, V, I, A, SV, SI, Env: Copy>
-    Module<
-        (
-            &'x Patches<R>,
-            &'x Offsets<R>,
-            &'x Offsets<R>,
-            &'x mut Rows<R>,
-        ),
-        Env,
-        &'s mut (SV, SI),
-    > for Embedders<V, I, A>
+/// An image's or a video frame's patches into the caller's rows.
+impl<'x, R: AxisName, V, I, A>
+    Module<(
+        &'x Patches<R>,
+        &'x Offsets<R>,
+        &'x Offsets<R>,
+        &'x mut Rows<R>,
+    )> for Embedders<V, I, A>
 where
-    V: Module<
-            (&'x Patches<R>, (&'x Offsets<R>, &'x Offsets<R>)),
-            Env,
-            &'s mut SV,
-            Output = Embedded<R>,
-        >,
-    I: for<'e> Module<(&'e Embedded<R>, &'x mut Rows<R>), Env, &'s mut SI, Output = ()>,
+    V: Module<(&'x Patches<R>, (&'x Offsets<R>, &'x Offsets<R>)), Output = Embedded<R>>,
+    I: for<'e> Module<(&'e Embedded<R>, &'x mut Rows<R>), Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (vision, image): &'s mut (SV, SI),
         (patches, x, y, output): (
             &'x Patches<R>,
             &'x Offsets<R>,
@@ -242,28 +211,76 @@ where
     ) {
         let embedded = self
             .vision_embedder
-            .forward(&mut *device, env, vision, (patches, (x, y)));
-        self.embed_vision
-            .forward(device, env, image, (&embedded, output));
+            .forward(&mut *device, (patches, (x, y)));
+        self.embed_vision.forward(device, (&embedded, output));
     }
 }
 
-/// Audio frames into the caller's rows; the state is `embed_audio`'s.
-impl<'x, 's, R: AxisName, V, I, A, SA, Env: Copy>
-    Module<(&'x Frames<R>, &'x mut Rows<R>), Env, &'s mut SA> for Embedders<V, I, A>
+impl<'x, 's, R: AxisName, V, I, A>
+    Module<(
+        (
+            &'x Patches<R>,
+            &'x Offsets<R>,
+            &'x Offsets<R>,
+            &'x mut Rows<R>,
+        ),
+        &'s mut ((), ()),
+    )> for Embedders<V, I, A>
 where
-    A: Module<(&'x Frames<R>, &'x mut Rows<R>), Env, &'s mut SA, Output = ()>,
+    Self: Module<
+            (
+                &'x Patches<R>,
+                &'x Offsets<R>,
+                &'x Offsets<R>,
+                &'x mut Rows<R>,
+            ),
+            Output = (),
+        >,
 {
     type Output = ();
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut SA,
-        input: (&'x Frames<R>, &'x mut Rows<R>),
+        (input, _): (
+            (
+                &'x Patches<R>,
+                &'x Offsets<R>,
+                &'x Offsets<R>,
+                &'x mut Rows<R>,
+            ),
+            &'s mut ((), ()),
+        ),
     ) {
-        self.embed_audio.forward(device, env, state, input);
+        self.forward(device, input);
+    }
+}
+
+/// Audio frames into the caller's rows.
+impl<'x, R: AxisName, V, I, A> Module<(&'x Frames<R>, &'x mut Rows<R>)> for Embedders<V, I, A>
+where
+    A: Module<(&'x Frames<R>, &'x mut Rows<R>), Output = ()>,
+{
+    type Output = ();
+
+    fn forward(&self, device: &mut Device, input: (&'x Frames<R>, &'x mut Rows<R>)) {
+        self.embed_audio.forward(device, input);
+    }
+}
+
+impl<'x, 's, R: AxisName, V, I, A> Module<((&'x Frames<R>, &'x mut Rows<R>), &'s mut ())>
+    for Embedders<V, I, A>
+where
+    Self: Module<(&'x Frames<R>, &'x mut Rows<R>), Output = ()>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _): ((&'x Frames<R>, &'x mut Rows<R>), &'s mut ()),
+    ) {
+        self.forward(device, input);
     }
 }
 

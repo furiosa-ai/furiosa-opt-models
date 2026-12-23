@@ -5,7 +5,6 @@ use super::{
     denoiser::{self, Audio, BlockSlots, EmbeddingSlots, HeadSlots, Times, Video},
     kernel, rows, stage,
 };
-use crate::Function;
 use crate::residency::{Completion, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
 use furiosa_opt_kernels::tensor::memory::alias;
@@ -70,9 +69,7 @@ impl<
                         model: &first.0.modulation.0,
                     },
                     kernel::modulate,
-                    (),
-                    &mut work.modulation,
-                    &time,
+                    (&time, &mut work.modulation),
                     &mut (),
                 )?;
                 flight.submitted(accepted);
@@ -85,9 +82,11 @@ impl<
                         model: &first.0.norm.0,
                     },
                     kernel::norm,
-                    &work.state.request.inputs,
-                    &mut probe,
-                    (&embedded, &work.modulation.0.0),
+                    (
+                        (&embedded, &work.modulation.0.0),
+                        &work.state.request.inputs,
+                        &mut probe,
+                    ),
                     &mut (),
                 )?;
                 flight.submitted(Arc::clone(&accepted));
@@ -96,25 +95,26 @@ impl<
             .await?;
 
         let statistics = if has_previous {
-            // These stateless modules have no weight tree. Function submits on the already
+            // These stateless modules have no weight tree. Launch directly on the already
             // bound device, and Flight records their completions before the lock is released.
             let totals_done = self.device().with_device(|device| {
                 let work = flight.held_mut();
                 let probe: Hidden<R> = alias(&work.probe, ..)?;
                 let previous: Hidden<R> = alias(&work.cache.probe, ..)?;
                 let accepted = Arc::new(
-                    Function::new(kernel::L1, kernel::l1)
-                        .prepare(
+                    launch(
+                        kernel::l1,
+                        (
                             device,
-                            &work.state.request.inputs,
-                            &mut (),
-                            (&probe, &previous),
-                        )
-                        .output(&mut work.totals)
-                        .submit()
-                        .accepted()
-                        .map(Completion::new)
-                        .map_err(io::Error::other)?,
+                            &kernel::L1,
+                            ((&probe, &previous), &work.state.request.inputs),
+                        ),
+                    )
+                    .output(&mut work.totals)
+                    .submit()
+                    .accepted()
+                    .map(Completion::new)
+                    .map_err(io::Error::other)?,
                 );
                 flight.submitted(Arc::clone(&accepted));
                 Ok(accepted)
@@ -177,18 +177,19 @@ impl<
                 let embedded: Hidden<R> = alias(&work.embedded, ..)?;
                 let mut residual: Hidden<R> = alias(&work.cache.residual, ..)?;
                 let accepted = Arc::new(
-                    Function::new(rows::Subtract, crate::entry::four)
-                        .prepare(
+                    launch(
+                        crate::entry::four,
+                        (
                             device,
-                            &work.state.request.inputs,
-                            &mut (),
-                            (&result, &embedded),
-                        )
-                        .output(&mut residual)
-                        .submit()
-                        .accepted()
-                        .map(Completion::new)
-                        .map_err(io::Error::other)?,
+                            &rows::Subtract,
+                            ((&result, &embedded), &work.state.request.inputs),
+                        ),
+                    )
+                    .output(&mut residual)
+                    .submit()
+                    .accepted()
+                    .map(Completion::new)
+                    .map_err(io::Error::other)?,
                 );
                 flight.submitted(accepted);
                 Ok(())
@@ -202,18 +203,19 @@ impl<
                 let residual: Hidden<R> = alias(&work.cache.residual, ..)?;
                 let mut output: Hidden<R> = alias(&work.hidden[0], ..)?;
                 let accepted = Arc::new(
-                    Function::new(rows::Add, crate::entry::four)
-                        .prepare(
+                    launch(
+                        crate::entry::four,
+                        (
                             device,
-                            &work.state.request.inputs,
-                            &mut (),
-                            (&embedded, &residual),
-                        )
-                        .output(&mut output)
-                        .submit()
-                        .accepted()
-                        .map(Completion::new)
-                        .map_err(io::Error::other)?,
+                            &rows::Add,
+                            ((&embedded, &residual), &work.state.request.inputs),
+                        ),
+                    )
+                    .output(&mut output)
+                    .submit()
+                    .accepted()
+                    .map(Completion::new)
+                    .map_err(io::Error::other)?,
                 );
                 flight.submitted(accepted);
                 Ok(())
@@ -226,13 +228,19 @@ impl<
             let probe: Hidden<R> = alias(&work.probe, ..)?;
             let mut retained: Hidden<R> = alias(&work.cache.probe, ..)?;
             let accepted = Arc::new(
-                Function::new(rows::Copy, crate::entry::four)
-                    .prepare(device, &work.state.request.inputs, &mut retained, &probe)
-                    .output(&mut ())
-                    .submit()
-                    .accepted()
-                    .map(Completion::new)
-                    .map_err(io::Error::other)?,
+                launch(
+                    crate::entry::four,
+                    (
+                        device,
+                        &rows::Copy,
+                        (&probe, &work.state.request.inputs, &mut retained),
+                    ),
+                )
+                .output(&mut ())
+                .submit()
+                .accepted()
+                .map(Completion::new)
+                .map_err(io::Error::other)?,
             );
             flight.submitted(accepted);
             Ok(())

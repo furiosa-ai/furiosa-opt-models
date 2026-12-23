@@ -14,39 +14,30 @@ pub struct Sampler<Predict, Update> {
     pub update: Update,
 }
 
-/// The state holds the prediction's slot and the update's; every step takes them again, so they
-/// hold no borrowed state. Each step's operands are the input's.
-impl<'c, X, Y, C, P, U, J, PredictState, UpdateState, Predict, Update, Env: Copy>
-    Module<(X, (&'c C, J)), Env, &mut (PredictState, UpdateState)> for Sampler<Predict, Update>
+/// The state holds the prediction's slot; every step takes it again, so it holds no borrowed state.
+impl<'c, X, Y, C, P, U, J, PredictState, Predict, Update, Env: Copy>
+    Module<((X, (&'c C, J)), Env, &mut PredictState)> for Sampler<Predict, Update>
 where
     J: IntoIterator<Item = (P, U)>,
-    Predict: for<'x, 's> Module<(&'x X, (&'c C, P)), Env, &'s mut PredictState, Output = Y>,
-    Update: for<'s> Module<(X, Y, U), Env, &'s mut UpdateState, Output = X>,
+    Predict: for<'x, 's> Module<((&'x X, (&'c C, P)), Env, &'s mut PredictState), Output = Y>,
+    Update: Module<(X, Y, U), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (prediction, update): &mut (PredictState, UpdateState),
-        (latent, (condition, steps)): (X, (&'c C, J)),
+        ((latent, (condition, steps)), env, prediction): ((X, (&'c C, J)), Env, &mut PredictState),
     ) -> Self::Output {
         steps
             .into_iter()
             .fold(latent, |latent, (predict, operands)| {
                 let predicted = self.predict.forward(
                     &mut *device,
-                    env,
-                    &mut *prediction,
-                    (&latent, (condition, predict)),
+                    ((&latent, (condition, predict)), env, &mut *prediction),
                 );
-                self.update.forward(
-                    &mut *device,
-                    env,
-                    &mut *update,
-                    (latent, predicted, operands),
-                )
+                self.update
+                    .forward(&mut *device, (latent, predicted, operands))
             })
     }
 }
@@ -60,20 +51,22 @@ pub struct Guider<Predict, Combine> {
 
 /// The state is one prediction slot a branch.
 impl<'c, X, Y, O, C, B, G, PredictState, Predict, Combine, const N: usize, Env: Copy>
-    Module<(&X, (&'c [C; N], ([B; N], G))), Env, &mut [PredictState; N]>
+    Module<((&X, (&'c [C; N], ([B; N], G))), Env, &mut [PredictState; N])>
     for Guider<Predict, Combine>
 where
-    Predict: for<'x, 's> Module<(&'x X, (&'c C, B)), Env, &'s mut PredictState, Output = Y>,
-    Combine: for<'d> Module<([Y; N], G), Env, &'d mut (), Output = O>,
+    Predict: for<'x, 's> Module<((&'x X, (&'c C, B)), Env, &'s mut PredictState), Output = Y>,
+    Combine: Module<([Y; N], G), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &mut [PredictState; N],
-        (latent, (conditions, (branches, guidance))): (&X, (&'c [C; N], ([B; N], G))),
+        ((latent, (conditions, (branches, guidance))), env, state): (
+            (&X, (&'c [C; N], ([B; N], G))),
+            Env,
+            &mut [PredictState; N],
+        ),
     ) -> O {
         const {
             assert!(N > 0, "guidance requires a prediction");
@@ -83,10 +76,9 @@ where
             let (condition, slot) = (&conditions[index], &mut state[index]);
             index += 1;
             self.predict
-                .forward(&mut *device, env, slot, (latent, (condition, branch)))
+                .forward(&mut *device, ((latent, (condition, branch)), env, slot))
         });
-        self.combine
-            .forward(device, env, &mut (), (predictions, guidance))
+        self.combine.forward(device, (predictions, guidance))
     }
 }
 
@@ -99,29 +91,33 @@ pub struct Experts<High, Low> {
 
 /// The state holds the high expert's slot and the low expert's; the selected one is used.
 impl<'s, 'c, X, C, H, L, O, HighState, LowState, High, Low, Env: Copy>
-    Module<(&X, (&'c C, Either<H, L>)), Env, &'s mut (HighState, LowState)> for Experts<High, Low>
+    Module<(
+        (&X, (&'c C, Either<H, L>)),
+        Env,
+        &'s mut (HighState, LowState),
+    )> for Experts<High, Low>
 where
-    High: for<'x> Module<(&'x X, (&'c C, H)), Env, &'s mut HighState, Output = O>,
-    Low: for<'x> Module<(&'x X, (&'c C, L)), Env, &'s mut LowState, Output = O>,
+    High: for<'x> Module<((&'x X, (&'c C, H)), Env, &'s mut HighState), Output = O>,
+    Low: for<'x> Module<((&'x X, (&'c C, L)), Env, &'s mut LowState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (high, low): &'s mut (HighState, LowState),
-        (latent, (condition, regime)): (&X, (&'c C, Either<H, L>)),
+        ((latent, (condition, regime)), env, (high, low)): (
+            (&X, (&'c C, Either<H, L>)),
+            Env,
+            &'s mut (HighState, LowState),
+        ),
     ) -> Self::Output {
         match regime {
-            Either::Left(operands) => {
-                self.high
-                    .forward(device, env, high, (latent, (condition, operands)))
-            }
-            Either::Right(operands) => {
-                self.low
-                    .forward(device, env, low, (latent, (condition, operands)))
-            }
+            Either::Left(operands) => self
+                .high
+                .forward(device, ((latent, (condition, operands)), env, high)),
+            Either::Right(operands) => self
+                .low
+                .forward(device, ((latent, (condition, operands)), env, low)),
         }
     }
 }
@@ -153,34 +149,41 @@ impl<
     Resample,
     Second,
     Env: Copy,
-> Module<(X, (&'c C, (J, U, K))), Env, &'s mut (FirstState, ResampleState, SecondState)>
-    for Cascade<First, Resample, Second>
+>
+    Module<(
+        (X, (&'c C, (J, U, K))),
+        Env,
+        &'s mut (FirstState, ResampleState, SecondState),
+    )> for Cascade<First, Resample, Second>
 where
-    First: Module<(X, (&'c C, J)), Env, &'s mut FirstState, Output = Y>,
-    Resample: for<'x> Module<(&'x Y, U), Env, &'s mut ResampleState, Output = Z>,
-    Second: Module<(Z, (&'c C, K)), Env, &'s mut SecondState, Output = O>,
+    First: Module<((X, (&'c C, J)), Env, &'s mut FirstState), Output = Y>,
+    Resample: for<'x> Module<((&'x Y, U), Env, &'s mut ResampleState), Output = Z>,
+    Second: Module<((Z, (&'c C, K)), Env, &'s mut SecondState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (first_state, resample_state, second_state): &'s mut (
-            FirstState,
-            ResampleState,
-            SecondState,
+        (
+            (latent, (condition, (first, resample, second))),
+            env,
+            (first_state, resample_state, second_state),
+        ): (
+            (X, (&'c C, (J, U, K))),
+            Env,
+            &'s mut (FirstState, ResampleState, SecondState),
         ),
-        (latent, (condition, (first, resample, second))): (X, (&'c C, (J, U, K))),
     ) -> Self::Output {
-        let latent =
-            self.first
-                .forward(&mut *device, env, first_state, (latent, (condition, first)));
+        let latent = self.first.forward(
+            &mut *device,
+            ((latent, (condition, first)), env, first_state),
+        );
         let latent = self
             .resample
-            .forward(&mut *device, env, resample_state, (&latent, resample));
+            .forward(&mut *device, ((&latent, resample), env, resample_state));
         self.second
-            .forward(device, env, second_state, (latent, (condition, second)))
+            .forward(device, ((latent, (condition, second)), env, second_state))
     }
 }
 
@@ -230,39 +233,23 @@ pub mod ddim {
 
     /// One DDIM step: `sqrt(p) c + sqrt(1 - p) e` with `c = clamp((x - sqrt(1 - a) e) / sqrt(a),
     /// ±limit)`, `a`/`p` the current/previous alphas (`terminal` past the end), `e` the noise.
-    impl<
-        S: M,
-        Training: AxisName,
-        X: Borrow<Values<S>>,
-        Y: Borrow<Values<S>>,
-        J: Borrow<Timestep>,
-        Env,
-    > Module<(X, Y, J), Env, &mut ()> for Update<S, Training>
+    impl<S: M, Training: AxisName, X: Borrow<Values<S>>, Y: Borrow<Values<S>>, J: Borrow<Timestep>>
+        Module<(X, Y, J)> for Update<S, Training>
     {
         type Output = Values<S>;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: (X, Y, J)) -> Self::Output {
+        fn forward(&self, _: &mut Device, _: (X, Y, J)) -> Self::Output {
             todo!("NPU DDIM step")
         }
     }
 
     /// The sample, the prediction and the timestep a launch's context holds.
-    impl<S: M, Training: AxisName, Env: Copy> Module<&mut Context<S, Timestep>, Env, &mut ()>
-        for Update<S, Training>
-    {
+    impl<S: M, Training: AxisName> Module<&mut Context<S, Timestep>> for Update<S, Training> {
         type Output = Values<S>;
 
-        fn forward(
-            &self,
-            device: &mut Device,
-            env: Env,
-            _: &mut (),
-            context: &mut Context<S, Timestep>,
-        ) -> Values<S> {
+        fn forward(&self, device: &mut Device, context: &mut Context<S, Timestep>) -> Values<S> {
             self.forward(
                 device,
-                env,
-                &mut (),
                 (&context.sample, &context.prediction, &context.timestep),
             )
         }
@@ -285,31 +272,23 @@ pub mod flow_match {
     #[derive(DeviceSend)]
     pub struct Update<S>(pub PhantomData<S>);
 
-    impl<S: M, X: Borrow<Values<S>>, Y: Borrow<Values<S>>, T: Borrow<Timestep>, Env>
-        Module<(X, Y, T), Env, &mut ()> for Update<S>
+    impl<S: M, X: Borrow<Values<S>>, Y: Borrow<Values<S>>, T: Borrow<Timestep>> Module<(X, Y, T)>
+        for Update<S>
     {
         type Output = Values<S>;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: (X, Y, T)) -> Self::Output {
+        fn forward(&self, _: &mut Device, _: (X, Y, T)) -> Self::Output {
             todo!("NPU Euler sample + (next_sigma - current_sigma) * velocity")
         }
     }
 
     /// The sample, the prediction and the timestep a launch's context holds.
-    impl<S: M, Env: Copy> Module<&mut Context<S, Timestep>, Env, &mut ()> for Update<S> {
+    impl<S: M> Module<&mut Context<S, Timestep>> for Update<S> {
         type Output = Values<S>;
 
-        fn forward(
-            &self,
-            device: &mut Device,
-            env: Env,
-            _: &mut (),
-            context: &mut Context<S, Timestep>,
-        ) -> Values<S> {
+        fn forward(&self, device: &mut Device, context: &mut Context<S, Timestep>) -> Values<S> {
             self.forward(
                 device,
-                env,
-                &mut (),
                 (&context.sample, &context.prediction, &context.timestep),
             )
         }

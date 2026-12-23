@@ -4,7 +4,7 @@
 //! - A tile spreads its features over the slices and its two halves over the clusters; its row
 //!   statistics reduce across slices, and per-feature operands stay in the slices that use them.
 
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::index::packed::{Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
@@ -52,7 +52,7 @@ impl<R: AxisName> Strips<R> {
     }
 }
 
-impl<R: AxisName, W: AxisName, X: M> Op<(&Tile<bf16, W, X>, &mut Rows<R, W, X>, usize)>
+impl<R: AxisName, W: AxisName, X: M> Module<(&Tile<bf16, W, X>, &mut Rows<R, W, X>, usize)>
     for Strips<R>
 {
     type Output = ();
@@ -77,7 +77,7 @@ impl<R: AxisName, W: AxisName, X: M> Op<(&Tile<bf16, W, X>, &mut Rows<R, W, X>, 
 }
 
 /// A written per-feature vector, widened.
-impl<Width: AxisName, const EPSILON: usize, X: M, T> Op<&Feature<bf16, Width, X>>
+impl<Width: AxisName, const EPSILON: usize, X: M, T> Module<&Feature<bf16, Width, X>>
     for FinalNorm<Width, EPSILON, X, T>
 {
     type Output = Operand<Width, X>;
@@ -123,7 +123,7 @@ impl<
     const EPSILON: usize,
     G,
 >
-    Op<(
+    Module<(
         &'x Rows<Packed<T, A, V>, Width, Chips>,
         &'m (Table<Width, Chips>, Table<Width, Chips>),
     )> for AdaptiveRms<Width, EPSILON, Chips, G>
@@ -169,7 +169,7 @@ impl<Width: AxisName, const EPSILON: usize, X: M> FinalNorm<Width, EPSILON, X> {
 pub type Shift<W, Chips = m![1]> = (HbmTensor<bf16, Chips, m![W]>, HbmTensor<bf16, Chips, m![W]>);
 
 impl<'x, 's, R: AxisName, Width: AxisName, const EPSILON: usize, X: M, T>
-    Op<(&'x Rows<R, Width, X>, &'s Shift<Width, X>)> for FinalNorm<Width, EPSILON, X, T>
+    Module<(&'x Rows<R, Width, X>, &'s Shift<Width, X>)> for FinalNorm<Width, EPSILON, X, T>
 where
     T: Borrow<HbmTensor<bf16, X, m![Width]>>,
 {

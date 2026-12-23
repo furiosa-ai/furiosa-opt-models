@@ -56,18 +56,10 @@ type Targets = (
 #[derive(DeviceSend)]
 struct Copies<const N: usize>;
 
-impl<'a, L: M, const N: usize, Env> Module<(&'a Pieces<L>, &'a mut Pieces<L>), Env, &mut ()>
-    for Copies<N>
-{
+impl<'a, L: M, const N: usize> Module<(&'a Pieces<L>, &'a mut Pieces<L>)> for Copies<N> {
     type Output = ();
 
-    fn forward(
-        &self,
-        context: &mut Device,
-        _: Env,
-        _: &mut (),
-        (from, to): (&'a Pieces<L>, &'a mut Pieces<L>),
-    ) {
+    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L>, &'a mut Pieces<L>)) {
         // A read of the length waits until every copy issued before it ends, so it is read once.
         let len = from.len();
         #[unroll]
@@ -82,16 +74,12 @@ impl<'a, L: M, const N: usize, Env> Module<(&'a Pieces<L>, &'a mut Pieces<L>), E
 }
 
 /// The single words, each into a destination of its own.
-impl<'a, Env> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES]), Env, &mut ()>
-    for Copies<PIECES>
-{
+impl<'a> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES])> for Copies<PIECES> {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        _: Env,
-        _: &mut (),
         (from, to): (&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES]),
     ) {
         let len = from.len();
@@ -213,11 +201,11 @@ fn place<const N: usize>(
     from: &Sources,
     to: &mut Targets,
 ) {
-    copies.forward(&mut *context, (), &mut (), (&from.0, &mut to.0));
-    copies.forward(&mut *context, (), &mut (), (&from.1, &mut to.1));
-    copies.forward(&mut *context, (), &mut (), (&from.2, &mut to.2));
-    copies.forward(&mut *context, (), &mut (), (&from.3, &mut to.3));
-    Copies::<PIECES>.forward(context, (), &mut (), (&from.4, &mut to.4));
+    copies.forward(&mut *context, (&from.0, &mut to.0));
+    copies.forward(&mut *context, (&from.1, &mut to.1));
+    copies.forward(&mut *context, (&from.2, &mut to.2));
+    copies.forward(&mut *context, (&from.3, &mut to.3));
+    Copies::<PIECES>.forward(context, (&from.4, &mut to.4));
 }
 
 #[cfg(test)]

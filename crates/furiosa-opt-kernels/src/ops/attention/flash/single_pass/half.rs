@@ -12,7 +12,7 @@ use super::{
     Landed, LoadScore, Maximum, Multiply, OnlineSoftmax, Peak, Product, Query, QuerySlices, Raise,
     Ready, Register, Rows, Span, Sweep, Tail, Tokens, Trip, Unit, Visibility, Weigh, Whole,
 };
-use crate::Op;
+use crate::Module;
 use crate::tensor::parallel::Chip;
 
 axes![HalfSpan = 1024];
@@ -129,7 +129,7 @@ struct Score<Chips: M>(KeyRegister<Chips>);
 
 struct LoadHalf;
 
-impl<Chips: M> Op<Key<Chips>> for LoadHalf {
+impl<Chips: M> Module<Key<Chips>> for LoadHalf {
     type Output = Score<Chips>;
 
     fn forward(&self, device: &mut Device, key: Key<Chips>) -> Self::Output {
@@ -156,7 +156,7 @@ impl<Chips: M> Op<Key<Chips>> for LoadHalf {
 
 struct CalculateHalf;
 
-impl<Chips: M> Op<(Score<Chips>, &Query<Chips>)> for CalculateHalf {
+impl<Chips: M> Module<(Score<Chips>, &Query<Chips>)> for CalculateHalf {
     type Output = Scores<Chips>;
 
     fn forward(
@@ -205,7 +205,7 @@ struct Weights<Chips: M> {
 
 struct RaiseHalf;
 
-impl<Chips: M> Op<(&Scores<Chips>, AgreedTop<Chips>, f32)> for RaiseHalf {
+impl<Chips: M> Module<(&Scores<Chips>, AgreedTop<Chips>, f32)> for RaiseHalf {
     type Output = Peak<Chips>;
 
     /// As [`Raise`] over the half span's keys.
@@ -244,7 +244,7 @@ impl<Chips: M> Op<(&Scores<Chips>, AgreedTop<Chips>, f32)> for RaiseHalf {
 
 struct WeighHalf;
 
-impl<Chips: M> Op<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for WeighHalf {
+impl<Chips: M> Module<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for WeighHalf {
     type Output = (
         Weights<Chips>,
         OnlineSoftmax<Chips, (Peak<Chips>, Peak<Chips>)>,
@@ -300,7 +300,7 @@ impl<Chips: M> Op<(OnlineSoftmax<Chips>, (Scores<Chips>, Peak<Chips>), f32)> for
 
 struct RegisterHalf;
 
-impl<Chips: M> Op<&Transposed<Chips>> for RegisterHalf {
+impl<Chips: M> Module<&Transposed<Chips>> for RegisterHalf {
     type Output = ValueRegister<Chips>;
 
     fn forward(&self, device: &mut Device, value: &Transposed<Chips>) -> Self::Output {
@@ -315,7 +315,7 @@ impl<Chips: M> Op<&Transposed<Chips>> for RegisterHalf {
 
 struct VisibleHalf;
 
-impl<Chips: M> Op<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
+impl<Chips: M> Module<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
     type Output = Transposed<Chips>;
 
     /// `value`, a span's half, channel-major with every absent key's values cleared, its mass
@@ -384,7 +384,7 @@ impl<Chips: M> Op<(&Key<Chips>, Seen<Chips>)> for VisibleHalf {
 
 struct MultiplyHalf;
 
-impl<Chips: M> Op<(Weights<Chips>, ValueRegister<Chips>)> for MultiplyHalf {
+impl<Chips: M> Module<(Weights<Chips>, ValueRegister<Chips>)> for MultiplyHalf {
     type Output = Product<Chips>;
 
     /// As the full span's products: every row's weighted values and mass, summed over the group's
@@ -434,7 +434,7 @@ impl<
     F: FnOnce(&mut Device) -> Landed<Chips>,
     S: FnOnce(&mut Device, &Attended<Chips>),
 >
-    Op<(
+    Module<(
         (Trip<Chips>, Query<Chips>, &mut super::Transposed<Chips>),
         (usize, F),
         S,

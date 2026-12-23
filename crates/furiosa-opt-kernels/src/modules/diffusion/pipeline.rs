@@ -32,36 +32,37 @@ impl<
     Denoise,
     Decode,
     Env: Copy,
-> Module<(I, (N, J)), Env, &'s mut (EncodeState, PrepareState, DenoiseState, DecodeState)>
-    for Pipeline<Encode, Prepare, Denoise, Decode>
+>
+    Module<(
+        (I, (N, J)),
+        Env,
+        &'s mut (EncodeState, PrepareState, DenoiseState, DecodeState),
+    )> for Pipeline<Encode, Prepare, Denoise, Decode>
 where
-    Encode: Module<I, Env, &'s mut EncodeState, Output = C>,
-    Prepare: for<'c> Module<(N, &'c C), Env, &'s mut PrepareState, Output = X>,
-    Denoise: for<'c> Module<(X, (&'c C, J)), Env, &'s mut DenoiseState, Output = Y>,
-    Decode: for<'y> Module<&'y Y, Env, &'s mut DecodeState, Output = O>,
+    Encode: Module<(I, Env, &'s mut EncodeState), Output = C>,
+    Prepare: for<'c> Module<((N, &'c C), Env, &'s mut PrepareState), Output = X>,
+    Denoise: for<'c> Module<((X, (&'c C, J)), Env, &'s mut DenoiseState), Output = Y>,
+    Decode: for<'y> Module<(&'y Y, Env, &'s mut DecodeState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (encode, prepare, denoise, decode): &'s mut (
-            EncodeState,
-            PrepareState,
-            DenoiseState,
-            DecodeState,
+        ((input, (noise, steps)), env, (encode, prepare, denoise, decode)): (
+            (I, (N, J)),
+            Env,
+            &'s mut (EncodeState, PrepareState, DenoiseState, DecodeState),
         ),
-        (input, (noise, steps)): (I, (N, J)),
     ) -> Self::Output {
-        let condition = self.encode.forward(&mut *device, env, encode, input);
+        let condition = self.encode.forward(&mut *device, (input, env, encode));
         let latent = self
             .prepare
-            .forward(&mut *device, env, prepare, (noise, &condition));
-        let latent =
-            self.denoise
-                .forward(&mut *device, env, denoise, (latent, (&condition, steps)));
-        self.decode.forward(device, env, decode, &latent)
+            .forward(&mut *device, ((noise, &condition), env, prepare));
+        let latent = self
+            .denoise
+            .forward(&mut *device, ((latent, (&condition, steps)), env, denoise));
+        self.decode.forward(device, (&latent, env, decode))
     }
 }
 
@@ -94,43 +95,42 @@ impl<
     Commit,
     const COUNT: usize,
     Env: Copy,
-> Module<[(C, N, J, K); COUNT], Env, &mut (H, ConditionState, PrepareState, DenoiseState)>
-    for Chunked<Condition, Prepare, Denoise, Commit>
+>
+    Module<(
+        [(C, N, J, K); COUNT],
+        Env,
+        &mut (H, ConditionState, PrepareState, DenoiseState),
+    )> for Chunked<Condition, Prepare, Denoise, Commit>
 where
-    Condition: for<'h, 's> Module<(&'h H, C), Env, &'s mut ConditionState, Output = E>,
-    Prepare: for<'e, 's> Module<(N, &'e E), Env, &'s mut PrepareState, Output = X>,
-    Denoise: for<'e, 's> Module<(X, (&'e E, J)), Env, &'s mut DenoiseState, Output = Y>,
-    Commit: for<'d, 'h, 'y> Module<(&'h mut H, &'y Y, K), Env, &'d mut (), Output = ()>,
+    Condition: for<'h, 's> Module<((&'h H, C), Env, &'s mut ConditionState), Output = E>,
+    Prepare: for<'e, 's> Module<((N, &'e E), Env, &'s mut PrepareState), Output = X>,
+    Denoise: for<'e, 's> Module<((X, (&'e E, J)), Env, &'s mut DenoiseState), Output = Y>,
+    Commit: for<'h, 'y> Module<(&'h mut H, &'y Y, K), Output = ()>,
 {
     type Output = [Y; COUNT];
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (history, condition, prepare, denoise): &mut (
-            H,
-            ConditionState,
-            PrepareState,
-            DenoiseState,
+        (chunks, env, (history, condition, prepare, denoise)): (
+            [(C, N, J, K); COUNT],
+            Env,
+            &mut (H, ConditionState, PrepareState, DenoiseState),
         ),
-        chunks: [(C, N, J, K); COUNT],
     ) -> Self::Output {
         chunks.map(|(context, noise, steps, commit)| {
-            let encoded =
-                self.condition
-                    .forward(&mut *device, env, &mut *condition, (&*history, context));
+            let encoded = self
+                .condition
+                .forward(&mut *device, ((&*history, context), env, &mut *condition));
             let latent = self
                 .prepare
-                .forward(&mut *device, env, &mut *prepare, (noise, &encoded));
+                .forward(&mut *device, ((noise, &encoded), env, &mut *prepare));
             let output = self.denoise.forward(
                 &mut *device,
-                env,
-                &mut *denoise,
-                (latent, (&encoded, steps)),
+                ((latent, (&encoded, steps)), env, &mut *denoise),
             );
             self.commit
-                .forward(&mut *device, env, &mut (), (&mut *history, &output, commit));
+                .forward(&mut *device, (&mut *history, &output, commit));
             output
         })
     }
@@ -146,20 +146,20 @@ mod tests {
 
     struct Encode;
 
-    impl<Env> Module<[f64; 2], Env, &mut ()> for Encode {
+    impl<Env> Module<([f64; 2], Env, &mut ())> for Encode {
         type Output = [f64; 2];
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: [f64; 2]) -> [f64; 2] {
+        fn forward(&self, _: &mut Device, (input, _, _): ([f64; 2], Env, &mut ())) -> [f64; 2] {
             input
         }
     }
 
     struct Prepare;
 
-    impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for Prepare {
+    impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for Prepare {
         type Output = X;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), (noise, _): (X, Y)) -> X {
+        fn forward(&self, _: &mut Device, ((noise, _), _, _): ((X, Y), Env, &mut ())) -> X {
             noise
         }
     }
@@ -171,15 +171,13 @@ mod tests {
 
     struct Embed;
 
-    impl<Env> Module<(&Latent, &f64), Env, &mut ()> for Embed {
+    impl<Env> Module<((&Latent, &f64), Env, &mut ())> for Embed {
         type Output = [f64; 2];
 
         fn forward(
             &self,
             _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (latent, condition): (&Latent, &f64),
+            ((latent, condition), _, _): ((&Latent, &f64), Env, &mut ()),
         ) -> Self::Output {
             [latent.value, *condition]
         }
@@ -187,10 +185,10 @@ mod tests {
 
     struct Time;
 
-    impl<Env> Module<(f64, &f64), Env, &mut ()> for Time {
+    impl<Env> Module<((f64, &f64), Env, &mut ())> for Time {
         type Output = f64;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), (time, _): (f64, &f64)) -> f64 {
+        fn forward(&self, _: &mut Device, ((time, _), _, _): ((f64, &f64), Env, &mut ())) -> f64 {
             time
         }
     }
@@ -198,15 +196,13 @@ mod tests {
     struct Layer;
 
     /// Reads its condition from the env and its prefix from its slot.
-    impl Module<[f64; 2], (&f64, ()), &mut f64> for Layer {
+    impl Module<([f64; 2], (&f64, ()), &mut f64)> for Layer {
         type Output = [f64; 2];
 
         fn forward(
             &self,
             _: &mut Device,
-            (time, ()): (&f64, ()),
-            prefix: &mut f64,
-            hidden: [f64; 2],
+            (hidden, (time, ()), prefix): ([f64; 2], (&f64, ()), &mut f64),
         ) -> Self::Output {
             [hidden[0] + hidden[1] + time + *prefix, hidden[1]]
         }
@@ -214,15 +210,13 @@ mod tests {
 
     struct Head;
 
-    impl<Env> Module<(&[f64; 2], &f64), Env, &mut ()> for Head {
+    impl<Env> Module<((&[f64; 2], &f64), Env, &mut ())> for Head {
         type Output = f64;
 
         fn forward(
             &self,
             _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (hidden, _): (&[f64; 2], &f64),
+            ((hidden, _), _, _): ((&[f64; 2], &f64), Env, &mut ()),
         ) -> f64 {
             hidden[0]
         }
@@ -234,47 +228,41 @@ mod tests {
 
     type Slot = ((), (), [f64; 1], ());
 
-    impl<Env> Module<(&Latent, (&f64, (f64, ()))), Env, &mut Slot> for Prediction {
+    impl<Env> Module<((&Latent, (&f64, (f64, ()))), Env, &mut Slot)> for Prediction {
         type Output = f64;
 
         fn forward(
             &self,
             device: &mut Device,
-            _: Env,
-            state: &mut Slot,
-            (latent, (condition, (time, ()))): (&Latent, (&f64, (f64, ()))),
+            ((latent, (condition, (time, ()))), _, state): (
+                (&Latent, (&f64, (f64, ()))),
+                Env,
+                &mut Slot,
+            ),
         ) -> f64 {
             self.0
-                .forward(device, ((), ()), state, (latent, condition, time))
+                .forward(device, ((latent, condition, time), ((), ()), state))
         }
     }
 
     struct Combine;
 
-    impl<Env> Module<([f64; 2], f64), Env, &mut ()> for Combine {
+    impl Module<([f64; 2], f64)> for Combine {
         type Output = f64;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (predictions, scale): ([f64; 2], f64),
-        ) -> f64 {
+        fn forward(&self, _: &mut Device, (predictions, scale): ([f64; 2], f64)) -> f64 {
             predictions[0] + scale * (predictions[1] - predictions[0])
         }
     }
 
     struct Update;
 
-    impl<Env> Module<(Latent, f64, f64), Env, &mut ()> for Update {
+    impl Module<(Latent, f64, f64)> for Update {
         type Output = Latent;
 
         fn forward(
             &self,
             _: &mut Device,
-            _: Env,
-            _: &mut (),
             (latent, prediction, delta): (Latent, f64, f64),
         ) -> Latent {
             let derivative = latent
@@ -290,10 +278,14 @@ mod tests {
     struct Decode;
 
     /// The decoder's history is its slot.
-    impl<Env> Module<&Latent, Env, &mut f64> for Decode {
+    impl<Env> Module<(&Latent, Env, &mut f64)> for Decode {
         type Output = ([f64; 2], Option<f64>);
 
-        fn forward(&self, _: &mut Device, _: Env, tail: &mut f64, latent: &Latent) -> Self::Output {
+        fn forward(
+            &self,
+            _: &mut Device,
+            (latent, _, tail): (&Latent, Env, &mut f64),
+        ) -> Self::Output {
             let waveform = [*tail, latent.value];
             *tail = latent.value;
             (waveform, latent.previous)
@@ -302,31 +294,23 @@ mod tests {
 
     struct Condition;
 
-    impl<Env> Module<(&i32, ()), Env, &mut ()> for Condition {
+    impl<Env> Module<((&i32, ()), Env, &mut ())> for Condition {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (prefix, _): (&i32, ()),
-        ) -> Self::Output {
+        fn forward(&self, _: &mut Device, ((prefix, _), _, _): ((&i32, ()), Env, &mut ())) -> i32 {
             *prefix
         }
     }
 
     struct Predict;
 
-    impl<Env> Module<(&i32, (&i32, ())), Env, &mut ()> for Predict {
+    impl<Env> Module<((&i32, (&i32, ())), Env, &mut ())> for Predict {
         type Output = i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (latent, (prefix, _)): (&i32, (&i32, ())),
+            ((latent, (prefix, _)), _, _): ((&i32, (&i32, ())), Env, &mut ()),
         ) -> Self::Output {
             latent + prefix
         }
@@ -334,32 +318,20 @@ mod tests {
 
     struct Advance;
 
-    impl<Env> Module<(i32, i32, ()), Env, &mut ()> for Advance {
+    impl Module<(i32, i32, ())> for Advance {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (_, prediction, _): (i32, i32, ()),
-        ) -> i32 {
+        fn forward(&self, _: &mut Device, (_, prediction, _): (i32, i32, ())) -> i32 {
             prediction
         }
     }
 
     struct Append;
 
-    impl<Env> Module<(&mut i32, &i32, ()), Env, &mut ()> for Append {
+    impl Module<(&mut i32, &i32, ())> for Append {
         type Output = ();
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (prefix, output, _): (&mut i32, &i32, ()),
-        ) {
+        fn forward(&self, _: &mut Device, (prefix, output, _): (&mut i32, &i32, ())) {
             *prefix += output;
         }
     }
@@ -391,27 +363,29 @@ mod tests {
         };
         let branches = [((), (), [2.0], ()), ((), (), [5.0], ())];
         for tail in [0.0, 100.0] {
-            let mut state = ((), (), (branches, ()), tail);
+            let mut state = ((), (), branches, tail);
             let steps = (0..2).map(|time| {
                 let time = f64::from(time);
                 (([(time, ()), (time, ())], 2.0), 0.1)
             });
             let (waveform, history) = model.forward(
                 device,
-                (),
-                &mut state,
                 (
-                    [1.0, 3.0],
                     (
-                        Latent {
-                            value: 10.0,
-                            previous: None,
-                        },
-                        steps,
+                        [1.0, 3.0],
+                        (
+                            Latent {
+                                value: 10.0,
+                                previous: None,
+                            },
+                            steps,
+                        ),
                     ),
+                    (),
+                    &mut state,
                 ),
             );
-            let ((), (), (slots, ()), last) = state;
+            let ((), (), slots, last) = state;
             assert_eq!(slots, branches);
             assert_eq!(waveform[0], tail);
             assert!((waveform[1] - 5.595_f64).abs() <= 1e-9);
@@ -435,8 +409,8 @@ mod tests {
             commit: Append,
         };
         let chunks = [1, 1].map(|noise| ((), noise, [((), ()), ((), ())], ()));
-        let mut state = (2, (), (), ((), ()));
-        let outputs = model.forward(device, (), &mut state, chunks);
+        let mut state = (2, (), (), ());
+        let outputs = model.forward(device, (chunks, (), &mut state));
         assert_eq!((state.0, outputs), (22, [5, 15]));
     }
 }

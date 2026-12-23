@@ -68,7 +68,7 @@ pub struct Operands<
 }
 
 impl<'a, R, Reach, Sequences, Slots, Heads, Groups, Head, F, Waves, W>
-    crate::Op<(
+    Module<(
         Live<(), R>,
         &mut &'a Operands<R, Reach, Sequences, Slots, Heads, Groups, Head, Waves, W>,
     )> for SplitHalf<Head, F>
@@ -114,8 +114,6 @@ where
         Module::forward(
             self,
             device,
-            (),
-            &mut (),
             group::Gather {
                 positions: &operands.batch.positions,
                 coefficients: &mut rotation.frequency,
@@ -135,29 +133,23 @@ where
 
 /// The latent context of a one-row step: one derivation of the step's history, then the row's
 /// logical position, slot, visible length and block IDs.
-impl<Rows: AxisName, A, B: AxisName, K: AxisName, Env: Copy>
-    Module<(Live<(), Rows>, &mut (A, History<Rows, B, K>)), Env, &mut ()>
-    for Preparation<Rows, latent::Prepare>
+impl<Rows: AxisName, A, B: AxisName, K: AxisName>
+    Module<(Live<(), Rows>, &mut (A, History<Rows, B, K>))> for Preparation<Rows, latent::Prepare>
 {
     type Output = Context<Slot, Slot, latent::History<B>>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (tiles, cache): (Live<(), Rows>, &mut (A, History<Rows, B, K>)),
     ) -> Self::Output {
         let history = &cache.1;
-        let logical = self.derive.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&history.segments, &history.blocks),
-        );
-        let (positions, write, read) =
-            self.geometry
-                .forward(device, env, &mut (), (tiles, (&logical, &history.blocks)));
+        let logical = self
+            .derive
+            .forward(&mut *device, (&history.segments, &history.blocks));
+        let (positions, write, read) = self
+            .geometry
+            .forward(device, (tiles, (&logical, &history.blocks)));
         Context {
             positions,
             write,
@@ -369,11 +361,10 @@ impl<
     Windows,
     D,
     X: Memory,
-    Env: Copy,
     Chips: M + 'static,
     Rotated: AxisName,
     Layer,
-> Module<(Live<(), Rows>, &mut (A, History<Rows, B, K, Chips>)), Env, &mut ()>
+> Module<(Live<(), Rows>, &mut (A, History<Rows, B, K, Chips>))>
     for Preparation<Rows, Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>, Chips, X>
 where
     Heads: AxisName,
@@ -381,22 +372,18 @@ where
     Rows: AxisName,
     Windows: AxisName,
     D: Scalar,
-    Derive<Rows, Chips, X>: for<'d, 'h> Module<
+    Derive<Rows, Chips, X>: for<'h> Module<
             (
                 &'h HbmTensor<i32, Chips, m![Rows, Fields]>,
                 &'h HbmTensor<i32, Chips, m![B]>,
             ),
-            Env,
-            &'d mut (),
             Output = Logical<Rows, Chips>,
         >,
-    Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>: for<'d, 'l, 'h> Module<
+    Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>: for<'l, 'h> Module<
             (
                 Live<(), Rows>,
                 (&'l Logical<Rows, Chips>, &'h History<Rows, B, K, Chips>),
             ),
-            Env,
-            &'d mut (),
             Output = Context<
                 Rotation<Rotated, Chips, Rows>,
                 HbmTensor<i32, Chips, m![Rows]>,
@@ -413,19 +400,13 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (tiles, cache): (Live<(), Rows>, &mut (A, History<Rows, B, K, Chips>)),
     ) -> Self::Output {
         let history = &cache.1;
-        let logical = self.derive.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&history.segments, &history.blocks),
-        );
-        self.geometry
-            .forward(device, env, &mut (), (tiles, (&logical, history)))
+        let logical = self
+            .derive
+            .forward(&mut *device, (&history.segments, &history.blocks));
+        self.geometry.forward(device, (tiles, (&logical, history)))
     }
 }
 
@@ -446,25 +427,20 @@ impl<
     G,
     Waves,
     W,
-    Env: Copy,
     Chips: M + 'static,
     Rotated: AxisName,
     Layer,
 >
-    Module<
-        (
-            Live<(), Rows>,
-            &mut (
-                A,
-                (
-                    History<Rows, B, K, Chips>,
-                    &'x paged::Work<S, Heads, G, Head, Waves, W>,
-                ),
+    Module<(
+        Live<(), Rows>,
+        &mut (
+            A,
+            (
+                History<Rows, B, K, Chips>,
+                &'x paged::Work<S, Heads, G, Head, Waves, W>,
             ),
         ),
-        Env,
-        &mut (),
-    >
+    )>
     for Preparation<Rows, Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>, Chips, X>
 where
     Heads: AxisName,
@@ -476,13 +452,11 @@ where
     G: AxisName,
     Waves: AxisName,
     W: AxisName,
-    Derive<Rows, Chips, X>: for<'d, 'h> Module<
+    Derive<Rows, Chips, X>: for<'h> Module<
             (
                 &'h HbmTensor<i32, Chips, m![Rows, Fields]>,
                 &'h HbmTensor<i32, Chips, m![B]>,
             ),
-            Env,
-            &'d mut (),
             Output = Logical<Rows, Chips>,
         >,
     X::Tensor<f32, Chips, m![Rows, Rotated]>: Borrow<HbmTensor<f32, Chips, m![Rows, Rotated]>>,
@@ -497,8 +471,6 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (_, cache): (
             Live<(), Rows>,
             &mut (
@@ -511,23 +483,17 @@ where
         ),
     ) -> Self::Output {
         let (history, work) = &cache.1;
-        let logical = self.derive.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&history.segments, &history.blocks),
-        );
+        let logical = self
+            .derive
+            .forward(&mut *device, (&history.segments, &history.blocks));
         let geometry = &self.geometry;
         let frequencies = geometry.frequencies.borrow();
         let positions =
             table::positions::<Rows, Rotated, _>(device, frequencies, &logical.positions);
         Context {
-            positions: geometry.coefficients.forward(
-                &mut *device,
-                env,
-                &mut (),
-                (frequencies, &positions),
-            ),
+            positions: geometry
+                .coefficients
+                .forward(&mut *device, (frequencies, &positions)),
             write: table::writes::<Rows, _>(
                 device,
                 &logical.slots,
@@ -548,19 +514,14 @@ impl<
     Windows,
     D,
     X: Memory,
-    Env: Copy,
     Chips: M + 'static,
     Rotated: AxisName,
     Layer,
 >
-    Module<
-        (
-            Live<(), Rows>,
-            (&Logical<Rows, Chips>, &History<G, B, K, Chips>),
-        ),
-        Env,
-        &mut (),
-    > for Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
+    Module<(
+        Live<(), Rows>,
+        (&Logical<Rows, Chips>, &History<G, B, K, Chips>),
+    )> for Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
 where
     Heads: AxisName,
     Head: AxisName,
@@ -584,8 +545,6 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (tiles, (logical, history)): (
             Live<(), Rows>,
             (&Logical<Rows, Chips>, &History<G, B, K, Chips>),
@@ -604,12 +563,9 @@ where
         let positions =
             table::positions::<Rows, Rotated, _>(device, frequencies, &logical.positions);
         Context {
-            positions: self.coefficients.forward(
-                &mut *device,
-                env,
-                &mut (),
-                (frequencies, &positions),
-            ),
+            positions: self
+                .coefficients
+                .forward(&mut *device, (frequencies, &positions)),
             write: table::writes::<Rows, _>(
                 device,
                 &logical.slots,

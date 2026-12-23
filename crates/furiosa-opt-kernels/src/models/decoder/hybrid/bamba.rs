@@ -46,17 +46,15 @@ pub type Model = language::Readout<Body<Function>, mamba::Head<Width, Vocabulary
 pub struct Body<Function>(pub Function);
 
 /// Attention layers read the step's positions and mask, recurrent layers its attended length; a
-/// layer's slot holds its history or recurrent state beside its feed-forward's.
+/// layer's slot holds its history or recurrent state.
 impl<Queries: AxisName, Keys: AxisName, Storage: BorrowMut<Cache>>
-    Module<&mut Input<Queries, Keys, Storage>, (), &mut ()> for Body<Function>
+    Module<&mut Input<Queries, Keys, Storage>> for Body<Function>
 {
     type Output = Rows<Width, Queries>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        _: &mut (),
         input: &mut Input<Queries, Keys, Storage>,
     ) -> Self::Output {
         let Input {
@@ -69,19 +67,17 @@ impl<Queries: AxisName, Keys: AxisName, Storage: BorrowMut<Cache>>
             let History { cache, write, read } = history;
             (cache.borrow_mut(), (&*write, &step.length), &*read)
         });
-        let attention = histories.each_mut().map(|(cache, write, read)| {
-            let cache = (&mut **cache, &*write, *read);
-            let attention = (Default::default(), cache, Default::default());
-            (attention, Default::default())
-        });
-        let recurrent = recurrent
+        let attention = histories
             .each_mut()
-            .map(|state| ((Default::default(), state), Default::default()));
+            .map(|(cache, write, read)| (&mut **cache, &*write, *read));
+        let recurrent = recurrent.each_mut();
         self.0.forward(
             device,
-            ((&step.positions, &step.mask), &step.length),
-            &mut (((), (attention, recurrent)), ()),
-            &*tokens,
+            (
+                &*tokens,
+                ((&step.positions, &step.mask), &step.length),
+                &mut (attention, recurrent),
+            ),
         )
     }
 }

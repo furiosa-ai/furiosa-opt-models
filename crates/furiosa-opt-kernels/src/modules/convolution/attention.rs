@@ -12,22 +12,34 @@ pub struct Projection<Project, Body, Restore> {
     pub restore: Restore,
 }
 
-/// A composition, not an op.
-impl<X, Project, Body, Restore> !crate::Op<&X> for Projection<Project, Body, Restore> {}
-
-/// The body takes the projected rows; the state is its slot.
-impl<X, Y, Z, S, O, BodyState, Project, Body, Restore, Env: Copy> Module<&X, Env, BodyState>
-    for Projection<Project, Body, Restore>
+impl<X, Y, Z, S, O, Project, Body, Restore> Module<&X> for Projection<Project, Body, Restore>
 where
-    Project: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = (Y, S)>,
-    Body: Module<Y, Env, BodyState, Output = Z>,
-    Restore: for<'d, 'z> Module<(&'z Z, S), Env, &'d mut (), Output = O>,
+    Project: for<'x> Module<&'x X, Output = (Y, S)>,
+    Body: Module<Y, Output = Z>,
+    Restore: for<'z> Module<(&'z Z, S), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, state: BodyState, input: &X) -> O {
-        let (hidden, shape) = self.project.forward(&mut *device, env, &mut (), input);
-        let hidden = self.body.forward(&mut *device, env, state, hidden);
-        self.restore.forward(device, env, &mut (), (&hidden, shape))
+    fn forward(&self, device: &mut Device, input: &X) -> O {
+        let (hidden, shape) = self.project.forward(&mut *device, input);
+        let hidden = self.body.forward(&mut *device, hidden);
+        self.restore.forward(device, (&hidden, shape))
+    }
+}
+
+/// The body takes the projected rows; the state is its slot.
+impl<X, Y, Z, S, O, BodyState, Project, Body, Restore, Env> Module<(&X, Env, BodyState)>
+    for Projection<Project, Body, Restore>
+where
+    Project: for<'x> Module<&'x X, Output = (Y, S)>,
+    Body: Module<(Y, Env, BodyState), Output = Z>,
+    Restore: for<'z> Module<(&'z Z, S), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, env, state): (&X, Env, BodyState)) -> O {
+        let (hidden, shape) = self.project.forward(&mut *device, input);
+        let hidden = self.body.forward(&mut *device, (hidden, env, state));
+        self.restore.forward(device, (&hidden, shape))
     }
 }

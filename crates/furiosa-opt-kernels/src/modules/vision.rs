@@ -22,30 +22,21 @@ pub struct Embedding<Project, Prefix, Position, Norm, Add> {
     pub add: Add,
 }
 
-/// A composition, not an op.
-impl<I, Project, Prefix, Position, Norm, Add> !crate::Op<I>
-    for Embedding<Project, Prefix, Position, Norm, Add>
-{
-}
-
-/// The state is the norm's slot.
-impl<I, X, Y, S, Project, Prefix, Position, Norm, Add, Env: Copy> Module<I, Env, S>
+impl<I, X, Y, Project, Prefix, Position, Norm, Add> Module<I>
     for Embedding<Project, Prefix, Position, Norm, Add>
 where
-    Project: for<'s> Module<I, Env, &'s mut (), Output = X>,
-    Prefix: for<'s> Module<X, Env, &'s mut (), Output = Position>,
-    Add: for<'a, 'b, 's> Module<(&'a Position, &'b Position), Env, &'s mut (), Output = Position>,
-    Norm: Module<Position, Env, S, Output = Y>,
+    Project: Module<I, Output = X>,
+    Prefix: Module<X, Output = Position>,
+    Add: for<'a, 'b> Module<(&'a Position, &'b Position), Output = Position>,
+    Norm: Module<Position, Output = Y>,
 {
     type Output = Y;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, input: I) -> Y {
-        let patches = self.project.forward(&mut *device, env, &mut (), input);
-        let hidden = self.prefix.forward(&mut *device, env, &mut (), patches);
-        let hidden = self
-            .add
-            .forward(&mut *device, env, &mut (), (&hidden, &self.position));
-        self.norm.forward(device, env, state, hidden)
+    fn forward(&self, device: &mut Device, input: I) -> Y {
+        let patches = self.project.forward(&mut *device, input);
+        let hidden = self.prefix.forward(&mut *device, patches);
+        let hidden = self.add.forward(&mut *device, (&hidden, &self.position));
+        self.norm.forward(device, hidden)
     }
 }
 
@@ -58,18 +49,14 @@ pub struct Prepend<Prefix, Concat> {
     pub concat: Concat,
 }
 
-/// A composition, not an op.
-impl<X, Prefix, Concat> !crate::Op<X> for Prepend<Prefix, Concat> {}
-
-impl<X, Prefix, Z, Concat, Env: Copy> Module<X, Env, &mut ()> for Prepend<Prefix, Concat>
+impl<X, Prefix, Z, Concat> Module<X> for Prepend<Prefix, Concat>
 where
-    Concat: for<'a, 'b, 's> Module<(&'a Prefix, &'b X), Env, &'s mut (), Output = Z>,
+    Concat: for<'a, 'b> Module<(&'a Prefix, &'b X), Output = Z>,
 {
     type Output = Z;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: X) -> Z {
-        self.concat
-            .forward(device, env, &mut (), (&self.prefix, &input))
+    fn forward(&self, device: &mut Device, input: X) -> Z {
+        self.concat.forward(device, (&self.prefix, &input))
     }
 }
 
@@ -92,34 +79,25 @@ pub struct Pool<Probe, Query, Key, Value, Attend, Project, Residual> {
     pub residual: Residual,
 }
 
-/// A composition, not an op.
-impl<X, Probe, Query, Key, Value, Attend, Project, Residual> !crate::Op<&X>
+impl<X, Probe, Q, K, V, A, Y, O, Query, Key, Value, Attend, Project, Residual> Module<&X>
     for Pool<Probe, Query, Key, Value, Attend, Project, Residual>
-{
-}
-
-/// The state is the residual transformation's slot.
-impl<X, Probe, Q, K, V, A, Y, O, S, Query, Key, Value, Attend, Project, Residual, Env: Copy>
-    Module<&X, Env, S> for Pool<Probe, Query, Key, Value, Attend, Project, Residual>
 where
-    Query: for<'x, 's> Module<&'x Probe, Env, &'s mut (), Output = Q>,
-    Key: for<'x, 's> Module<&'x X, Env, &'s mut (), Output = K>,
-    Value: for<'x, 's> Module<&'x X, Env, &'s mut (), Output = V>,
-    Attend: for<'a, 'b, 'c, 's> Module<(&'a Q, &'b K, &'c V), Env, &'s mut (), Output = A>,
-    Project: for<'x, 's> Module<&'x A, Env, &'s mut (), Output = Y>,
-    Residual: Module<Y, Env, S, Output = O>,
+    Query: for<'x> Module<&'x Probe, Output = Q>,
+    Key: for<'x> Module<&'x X, Output = K>,
+    Value: for<'x> Module<&'x X, Output = V>,
+    Attend: for<'a, 'b, 'c> Module<(&'a Q, &'b K, &'c V), Output = A>,
+    Project: for<'x> Module<&'x A, Output = Y>,
+    Residual: for<'y> Module<&'y Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, hidden: &X) -> O {
-        let query = self.query.forward(&mut *device, env, &mut (), &self.probe);
-        let key = self.key.forward(&mut *device, env, &mut (), hidden);
-        let value = self.value.forward(&mut *device, env, &mut (), hidden);
-        let attended = self
-            .attend
-            .forward(&mut *device, env, &mut (), (&query, &key, &value));
-        let pooled = self.project.forward(&mut *device, env, &mut (), &attended);
-        self.residual.forward(device, env, state, pooled)
+    fn forward(&self, device: &mut Device, hidden: &X) -> O {
+        let query = self.query.forward(&mut *device, &self.probe);
+        let key = self.key.forward(&mut *device, hidden);
+        let value = self.value.forward(&mut *device, hidden);
+        let attended = self.attend.forward(&mut *device, (&query, &key, &value));
+        let pooled = self.project.forward(&mut *device, &attended);
+        self.residual.forward(device, &pooled)
     }
 }
 
@@ -157,8 +135,7 @@ impl<
     Columns: AxisName,
     Width: AxisName,
     Bias,
-    Env,
-> Module<&HbmTensor<D, m![1], m![T, Channels, H, W]>, Env, &mut ()>
+> Module<&HbmTensor<D, m![1], m![T, Channels, H, W]>>
     for Patch<Channels, Width, Height, Columns, D, Bias>
 {
     type Output = Features<D, T, Grid<H, W, Height, Columns>, Width>;
@@ -166,8 +143,6 @@ impl<
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: &HbmTensor<D, m![1], m![T, Channels, H, W]>,
     ) -> Self::Output {
         todo!("NPU independent nonoverlapping patch projection for each image tile")
@@ -183,12 +158,12 @@ pub struct Positions<D: Scalar, A: AxisName, T: AxisName, W: AxisName> {
     pub gate: Gate,
 }
 
-impl<D: Scalar, A: AxisName, T: AxisName, W: AxisName, R: AxisName, Env>
-    Module<(&Features<D, T, R, W>, &Id), Env, &mut ()> for Positions<D, A, T, W>
+impl<D: Scalar, A: AxisName, T: AxisName, W: AxisName, R: AxisName>
+    Module<(&Features<D, T, R, W>, &Id)> for Positions<D, A, T, W>
 {
     type Output = Features<D, T, R, W>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: (&Self::Output, &Id)) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: (&Self::Output, &Id)) -> Self::Output {
         todo!()
     }
 }
@@ -204,12 +179,12 @@ pub struct GatedPosition<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: Ax
     pub gate: Gate,
 }
 
-impl<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: AxisName, Env>
-    Module<(&Features<D, T, R, W>, &Id), Env, &mut ()> for GatedPosition<D, A, T, R, W>
+impl<D: Scalar, A: AxisName, T: AxisName, R: AxisName, W: AxisName>
+    Module<(&Features<D, T, R, W>, &Id)> for GatedPosition<D, A, T, R, W>
 {
     type Output = Features<D, T, R, W>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: (&Self::Output, &Id)) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: (&Self::Output, &Id)) -> Self::Output {
         todo!()
     }
 }
@@ -221,18 +196,12 @@ pub struct Class<D: Scalar, W: AxisName> {
     pub embedding: HbmTensor<D, m![1], m![W]>,
 }
 
-impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName, Env>
-    Module<&Features<D, T, R, W>, Env, &mut ()> for Class<D, W>
+impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName> Module<&Features<D, T, R, W>>
+    for Class<D, W>
 {
     type Output = Features<D, T, Sum<Single, R>, W>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: &Features<D, T, R, W>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Features<D, T, R, W>) -> Self::Output {
         todo!()
     }
 }
@@ -241,18 +210,12 @@ impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName, Env>
 #[derive(DeviceSend)]
 pub struct Pad<Output>(pub PhantomData<Output>);
 
-impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName, Output: AxisName, Env>
-    Module<&Features<D, T, R, W>, Env, &mut ()> for Pad<Output>
+impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName, Output: AxisName>
+    Module<&Features<D, T, R, W>> for Pad<Output>
 {
     type Output = Features<D, T, Output, W>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: &Features<D, T, R, W>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Features<D, T, R, W>) -> Self::Output {
         const {
             assert!(Output::SIZE >= R::SIZE);
         }
@@ -264,23 +227,17 @@ impl<D: Scalar, T: AxisName, R: AxisName, W: AxisName, Output: AxisName, Env>
 #[derive(DeviceSend)]
 pub struct Merge<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
 
-impl<D: Scalar, Tiles: AxisName, Padded: AxisName, W: AxisName, Live: AxisName, const N: usize, Env>
-    Module<
-        (
-            &HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>,
-            &[HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>; N],
-        ),
-        Env,
-        &mut (),
-    > for Merge<Tiles, Live, Padded>
+impl<D: Scalar, Tiles: AxisName, Padded: AxisName, W: AxisName, Live: AxisName, const N: usize>
+    Module<(
+        &HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>,
+        &[HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>; N],
+    )> for Merge<Tiles, Live, Padded>
 {
     type Output = HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Live>>}, {Symbol<Captured<W,N>>}]>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (
             &HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>,
             &[HbmTensor<D, m![1], m![{Symbol<Rows<Tiles,Padded>>}, W]>; N],
@@ -298,19 +255,13 @@ impl<D: Scalar, Tiles: AxisName, Padded: AxisName, W: AxisName, Live: AxisName, 
 #[derive(DeviceSend)]
 pub struct Mask<Tiles, Live, Padded>(pub PhantomData<(Tiles, Live, Padded)>);
 
-impl<Tiles: AxisName, Live: AxisName, Padded: AxisName, Env>
-    Module<&HbmTensor<i32, m![1], m![Tiles]>, Env, &mut ()> for Mask<Tiles, Live, Padded>
+impl<Tiles: AxisName, Live: AxisName, Padded: AxisName> Module<&HbmTensor<i32, m![1], m![Tiles]>>
+    for Mask<Tiles, Live, Padded>
 {
     type Output =
         HbmTensor<f32, m![1], m![{Symbol<Rows<Tiles,Padded>>},{Symbol<Rows<Tiles,Padded>>}]>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: &HbmTensor<i32, m![1], m![Tiles]>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &HbmTensor<i32, m![1], m![Tiles]>) -> Self::Output {
         const {
             assert!(Live::SIZE <= Padded::SIZE);
         }
@@ -342,19 +293,11 @@ impl<
     H: AxisName,
     W: AxisName,
     Bias,
-    Env,
-> Module<&Image<Channels, H, W>, Env, &mut ()>
-    for Patch<Channels, Width, Height, Columns, f32, Bias>
+> Module<&Image<Channels, H, W>> for Patch<Channels, Width, Height, Columns, f32, Bias>
 {
     type Output = image::Rows<Width, Grid<H, W, Height, Columns>>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: &Image<Channels, H, W>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Image<Channels, H, W>) -> Self::Output {
         todo!(
             "NPU nonoverlapping image patch projection with optional bias in row-major grid order"
         )
@@ -380,12 +323,11 @@ impl<
     PatchWidth: AxisName,
     H: AxisName,
     W: AxisName,
-    Env,
-> Module<&Image<C, H, W>, Env, &mut ()> for SinCos<Width, PatchHeight, PatchWidth>
+> Module<&Image<C, H, W>> for SinCos<Width, PatchHeight, PatchWidth>
 {
     type Output = image::Rows<Width, Grid<H, W, PatchHeight, PatchWidth>>;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &Image<C, H, W>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
         const { assert!(Width::SIZE % 4 == 0) };
         todo!("NPU two-dimensional sine/cosine positions with half the channels per coordinate")
     }

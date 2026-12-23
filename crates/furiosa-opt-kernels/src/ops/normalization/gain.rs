@@ -2,7 +2,7 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Rms, Spread, rms_norm};
 use crate::load::Load;
-use crate::{Op, tensor::axis::Single};
+use crate::{Module, tensor::axis::Single};
 use furiosa_opt_std::prelude::*;
 
 /// A learned gain stored as its offset from one: the norm multiplies by `1 + w`, summed in FP32.
@@ -70,8 +70,8 @@ impl<Width: AxisName, Chips: M> Gain<Width, Chips> for () {
     }
 }
 
-impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>> Op<&HbmTensor<bf16, Chips, m![Width]>>
-    for Rms<Weight, Epsilon<Chips>>
+impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>>
+    Module<&HbmTensor<bf16, Chips, m![Width]>> for Rms<Weight, Epsilon<Chips>>
 {
     type Output = HbmTensor<bf16, Chips, m![Width]>;
 
@@ -88,7 +88,7 @@ impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>> Op<&HbmTensor<bf16, 
 }
 
 impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
-    Op<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
+    Module<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Width]>;
 
@@ -109,7 +109,7 @@ mod tests {
     use super::{Centered, Epsilon};
     use crate::ops::{attention::geometry::Hidden, normalization::tests::random};
     use crate::tests::DEVICE;
-    use crate::{Op, ops::normalization::Rms};
+    use crate::{Module, ops::normalization::Rms};
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
     type Width = Hidden<1024>;

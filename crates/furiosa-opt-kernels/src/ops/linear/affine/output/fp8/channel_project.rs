@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::linear::affine::output;
 
 /// A launch's attended rows in HBM: `Groups` query heads of `Head` features for each of `KvHeads`.
@@ -50,7 +49,7 @@ impl<
     QWidth: AxisName,
     F: quantize::Tokens,
     S: MaterializableScalar + FetchCast<f32>,
-> Op<Begin<Staged<Hidden, QWidth, S>>> for Stored<Hidden, QWidth, F, S>
+> Module<Begin<Staged<Hidden, QWidth, S>>> for Stored<Hidden, QWidth, F, S>
 {
     type Output = Landed<Hidden, QWidth, Span, F::Scale, S>;
 
@@ -69,7 +68,9 @@ impl<
 }
 
 /// Refill the same weight and channel-scale buffers after the preceding layer's final O pass.
-impl<H: AxisName, Q: AxisName> Op<&mut Landed<H, Q, Span, f32, bf16>> for channel::Stored<H, Q> {
+impl<H: AxisName, Q: AxisName> Module<&mut Landed<H, Q, Span, f32, bf16>>
+    for channel::Stored<H, Q>
+{
     type Output = ();
     fn forward(&self, device: &mut Device, landed: &mut Landed<H, Q, Span, f32, bf16>) {
         let (weight, scales) = &mut landed.staged.weight;
@@ -111,7 +112,7 @@ impl<H: AxisName, Q: AxisName, F: quantize::Tokens, S: MaterializableScalar + Fe
         let (weight, _) = &landed.staged.weight;
         let mut source = Source::new();
         let mut scales = ReplicatedScales::new();
-        let resident = Op::forward(&contract::Stage, &mut *context, weight);
+        let resident = Module::forward(&contract::Stage, &mut *context, weight);
         let waves = (rows + 31) / 32;
         F::first(context, &in_dm, (&mut source, &mut scales), rows);
         let (whole, tail) = (waves / 4, waves % 4);
@@ -120,7 +121,7 @@ impl<H: AxisName, Q: AxisName, F: quantize::Tokens, S: MaterializableScalar + Fe
         let single = if whole < 1 { 1 } else { 0 };
         let mut partial = tiles::Partial::new();
         if first > 0 {
-            Op::forward(
+            Module::forward(
                 &contract::Pass::<32>,
                 &mut *context,
                 ((&resident, &source), (&mut partial, 0)),
@@ -154,7 +155,7 @@ impl<
     F: quantize::Tokens,
     S: MaterializableScalar + FetchCast<f32>,
 >
-    Op<(
+    Module<(
         &'l mut Landed<Hidden, QWidth, Span, F::Scale, S>,
         &'a Attended<Reach, KvHeads, Groups, Head>,
         Live<(), Capacity>,
@@ -196,7 +197,7 @@ where
                     F::rest(context, &in_dm, (&mut source, &mut scales), rows);
                 }
                 for block in 0..3 * whole / 4 {
-                    Op::forward(
+                    Module::forward(
                         &contract::Pass::<32>,
                         &mut *context,
                         ((&resident, &source), (&mut partial, block + 1)),
@@ -272,7 +273,7 @@ impl<H: AxisName, Q: AxisName> channel::Stored<H, Q> {
         if rows > 256 {
             channel::decode_wave(device, weight, &source, &mut partial, 8, rows - 256);
         }
-        let scales = Op::forward(&scale::Gather::<m![8]>(PhantomData), &mut *device, &scales);
+        let scales = Module::forward(&scale::Gather::<m![8]>(PhantomData), &mut *device, &scales);
         let partial = scale::decode(device, &partial, &scales, channels, waves);
         let halves = exchange_halves(device, &partial, rows, waves);
         (residual, ahead, sum_halves(device, Some(halves), rows))
@@ -295,7 +296,7 @@ fn input_rows<
     const { assert!(KvHeads::SIZE * Groups::SIZE * Head::SIZE == Q::SIZE) };
     // SAFETY: Q is the same contiguous KV-head, query-group and head product.
     let attended: HbmTensor<bf16, Chip, m![Reach, Q]> = unsafe { attended.view().alias() };
-    Op::forward(
+    Module::forward(
         &ToDm::<H>(PhantomData),
         &mut *context,
         output::ToDm::<Q, Span, Reach> {
@@ -321,8 +322,8 @@ fn exchange<
     rows: usize,
     waves: usize,
 ) -> Second<Hidden, QWidth, Span> {
-    let scales = Op::forward(&scale::Gather::<P>(PhantomData), &mut *context, scales);
-    let partial = Op::forward(
+    let scales = Module::forward(&scale::Gather::<P>(PhantomData), &mut *context, scales);
+    let partial = Module::forward(
         &scale::Rescale,
         &mut *context,
         (partial, (&scales, channels), waves),

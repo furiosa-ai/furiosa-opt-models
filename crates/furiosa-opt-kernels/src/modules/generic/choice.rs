@@ -12,42 +12,52 @@ pub enum Either<A, B> {
     Right(B),
 }
 
-/// A composition, not an op.
-impl<I, A, B> !crate::Op<I> for Either<A, B> {}
+impl<I, J, O, A, B> Module<Either<I, J>> for (A, B)
+where
+    A: Module<I, Output = O>,
+    B: Module<J, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, input: Either<I, J>) -> Self::Output {
+        match input {
+            Either::Left(input) => self.0.forward(device, input),
+            Either::Right(input) => self.1.forward(device, input),
+        }
+    }
+}
 
 impl<'s, I, J, O, A, B, AState, BState, Env: Copy>
-    Module<Either<I, J>, Env, &'s mut (AState, BState)> for (A, B)
+    Module<(Either<I, J>, Env, &'s mut (AState, BState))> for (A, B)
 where
-    A: Module<I, Env, &'s mut AState, Output = O>,
-    B: Module<J, Env, &'s mut BState, Output = O>,
+    A: Module<(I, Env, &'s mut AState), Output = O>,
+    B: Module<(J, Env, &'s mut BState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (first, second): &'s mut (AState, BState),
-        input: Either<I, J>,
+        (input, env, (first, second)): (Either<I, J>, Env, &'s mut (AState, BState)),
     ) -> Self::Output {
         match input {
-            Either::Left(input) => self.0.forward(device, env, first, input),
-            Either::Right(input) => self.1.forward(device, env, second, input),
+            Either::Left(input) => self.0.forward(device, (input, env, first)),
+            Either::Right(input) => self.1.forward(device, (input, env, second)),
         }
     }
 }
 
-impl<I, E, S, O, A, B> Module<I, E, S> for Either<A, B>
+impl<Args, O, A, B> Module<Args> for Either<A, B>
 where
-    A: Module<I, E, S, Output = O>,
-    B: Module<I, E, S, Output = O>,
+    A: Module<Args, Output = O>,
+    B: Module<Args, Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> O {
+    fn forward(&self, device: &mut Device, args: Args) -> O {
         match self {
-            Self::Left(module) => module.forward(device, env, state, input),
-            Self::Right(module) => module.forward(device, env, state, input),
+            Self::Left(module) => module.forward(device, args),
+            Self::Right(module) => module.forward(device, args),
         }
     }
 }
@@ -68,10 +78,10 @@ mod tests {
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
         let input: Either<i32, i32> = Either::Right(7);
-        let output: i32 = (Scale(2), Scale(3)).forward(device, trace, &mut ((), ()), input);
+        let output: i32 = (Scale(2), Scale(3)).forward(device, (input, trace, &mut ((), ())));
         assert_eq!(output, 21);
         let selected: Either<Scale, Scale> = Either::Left(Scale(13));
-        assert_eq!(selected.forward(device, trace, &mut (), 2), 26);
+        assert_eq!(selected.forward(device, (2, trace, &mut ())), 26);
         assert_eq!(*trace.borrow(), [3, 13]);
     }
 }

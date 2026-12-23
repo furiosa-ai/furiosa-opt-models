@@ -2,7 +2,7 @@
 //! entry, derived on the device from its history's segment table and load-time coordinates.
 
 use super::{CACHED, Fields, Grid, LEN, Logical, Pairs, Quad, START, Segment, TABLE};
-use crate::Op;
+use crate::Module;
 use crate::load::{self, Checkpoint, Load, LoadError};
 use crate::tensor::cache::Block;
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
@@ -89,7 +89,7 @@ type Columns<R, Chips> =
 /// Each row's logical position, write slot, visible length and table entry, from the segment
 /// table of a history and its flat table of block IDs.
 impl<R: AxisName, B: AxisName, Chips: M + 'static, X: Memory>
-    Op<(
+    Module<(
         &HbmTensor<i32, Chips, m![R, Fields]>,
         &HbmTensor<i32, Chips, m![B]>,
     )> for Derive<R, Chips, X>

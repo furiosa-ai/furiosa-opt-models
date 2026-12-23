@@ -628,33 +628,26 @@ impl<
     W: AxisName,
     H,
     S,
-    Env: Copy,
 >
-    Module<
+    Module<(
         (
-            (
-                &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
-                &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
-                &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
-            ),
-            (&Invocation<Sequences, W>, usize),
-            (&Gather, Layer<&Blocks<KvHeads, Head>>),
-            &mut append::Output<KvHeads, Groups, Head, All>,
-            ((&H, &mut S), usize),
+            &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
+            &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
+            &HbmTensor<bf16, Chip, m![All, KvHeads, Head]>,
         ),
-        Env,
-        &mut (),
-    > for Attention<KvHeads, Groups, Head>
+        (&Invocation<Sequences, W>, usize),
+        (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        &mut append::Output<KvHeads, Groups, Head, All>,
+        ((&H, &mut S), usize),
+    )> for Attention<KvHeads, Groups, Head>
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         ((query, key, value), (invocation, live), pool, attended, ((boundary, state), keeps)): (
             (
                 &HbmTensor<bf16, Chip, m![All, KvHeads, Groups, Head]>,
@@ -700,8 +693,6 @@ where
             };
             append::Attend.forward(
                 &mut *context,
-                env,
-                &mut (),
                 (
                     (
                         append::Input {

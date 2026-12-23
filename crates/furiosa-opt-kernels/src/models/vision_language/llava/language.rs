@@ -50,24 +50,18 @@ type Linear<I, O> = Affine<HbmTensor<bf16, m![1], m![O, I]>, ()>;
 #[derive(Default, DeviceSend)]
 pub struct Attend;
 
-impl<Env>
-    Module<
-        (
-            &HbmTensor<bf16, m![1], m![Queries, Head]>,
-            &Blocks<Heads, Head>,
-            &Read<Windows>,
-        ),
-        Env,
-        &mut (),
-    > for Attend
+impl
+    Module<(
+        &HbmTensor<bf16, m![1], m![Queries, Head]>,
+        &Blocks<Heads, Head>,
+        &Read<Windows>,
+    )> for Attend
 {
     type Output = HbmTensor<bf16, m![1], m![Queries, Head]>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (
             &HbmTensor<bf16, m![1], m![Queries, Head]>,
             &Blocks<Heads, Head>,
@@ -97,21 +91,18 @@ pub struct HeadProjection {
     pub matrix: HeadMatrix,
 }
 
-impl<I> !crate::Op<I> for HeadProjection {}
-
-impl<I, Rows, Logits, Out, Env: Copy> Module<I, Env, &mut ()> for HeadProjection
+impl<I, Rows, Logits, Out> Module<I> for HeadProjection
 where
-    Reshape<m![Single, Hidden]>: for<'s> Module<I, Env, &'s mut (), Output = Rows>,
-    HeadMatrix: for<'x, 's> Module<&'x Rows, Env, &'s mut (), Output = Logits>,
-    Reshape<m![Vocabulary]>: for<'s> Module<Logits, Env, &'s mut (), Output = Out>,
+    Reshape<m![Single, Hidden]>: Module<I, Output = Rows>,
+    HeadMatrix: for<'x> Module<&'x Rows, Output = Logits>,
+    Reshape<m![Vocabulary]>: Module<Logits, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let rows =
-            Reshape::<m![Single, Hidden]>::default().forward(&mut *device, env, &mut (), input);
-        let logits = self.matrix.forward(&mut *device, env, &mut (), &rows);
-        Reshape::<m![Vocabulary]>::default().forward(device, env, &mut (), logits)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let rows = Reshape::<m![Single, Hidden]>::default().forward(&mut *device, input);
+        let logits = self.matrix.forward(&mut *device, &rows);
+        Reshape::<m![Vocabulary]>::default().forward(device, logits)
     }
 }
 

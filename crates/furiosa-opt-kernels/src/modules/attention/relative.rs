@@ -44,24 +44,17 @@ impl<
     Query: Borrow<Ids<Queries>>,
     Key: Borrow<Ids<Keys>>,
     const BIDIRECTIONAL: bool,
-    Env,
 >
-    Module<
-        (
-            &Positions<Query, Key>,
-            &HbmTensor<f32, m![1], m![Queries, Keys]>,
-        ),
-        Env,
-        &mut (),
-    > for Bias<Table<Buckets, Heads>, BIDIRECTIONAL>
+    Module<(
+        &Positions<Query, Key>,
+        &HbmTensor<f32, m![1], m![Queries, Keys]>,
+    )> for Bias<Table<Buckets, Heads>, BIDIRECTIONAL>
 {
     type Output = HbmTensor<f32, m![1], m![Heads, Queries, Keys]>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (
             &Positions<Query, Key>,
             &HbmTensor<f32, m![1], m![Queries, Keys]>,

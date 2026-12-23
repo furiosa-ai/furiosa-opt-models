@@ -21,7 +21,7 @@ use crate::ops::vector::Zip;
 use crate::tensor::axis::Rows;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::parallel::Chip;
-use crate::{Op, ops::pointwise::SwiGlu};
+use crate::{Module, ops::pointwise::SwiGlu};
 
 /// The slices a row's features spread over: the slices of a cluster over its half of the rows.
 impl<R: AxisName, U: AxisName> GateTile<R, U> {
@@ -87,7 +87,7 @@ type Tiled<'a, I, R, U, Chips> =
 
 /// `bf16(bf16(silu(gate)) * up)` of every row of `input` into `output`.
 impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
-    Op<(
+    Module<(
         &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
         &'y mut HbmTensor<bf16, Chips, m![R, I]>,
     )> for SwiGlu
@@ -144,7 +144,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
 /// `bf16(bf16(silu(gate)) * up)` of the tiles of `input` that hold the live rows `live`, into the
 /// same tiles of `output`; the later tiles are left as they were.
 impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
-    Op<(
+    Module<(
         &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
         &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         Live<(), Capacity>,
@@ -185,7 +185,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M, Capacity: AxisName>
 /// `bf16(bf16(silu(gate)) * up)` over a checked 256-row-block prefix. The allocation's
 /// tile geometry stays fixed, and the destination outside the returned interval is untouched.
 impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
-    Op<(
+    Module<(
         &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
         &'y mut HbmTensor<bf16, Chips, m![R, I]>,
     )> for SwiGlu
@@ -258,7 +258,8 @@ impl<'x, 'r, 'y, I: AxisName, R: AxisName, B: AxisName, Chips: M>
 
 /// The owned result carries only the work initialized by the checked prefix.
 impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, Chips: M>
-    Op<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>> for SwiGlu
+    Module<&'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>>
+    for SwiGlu
 {
     type Output = Live<HbmTensor<bf16, Chips, m![R, I]>, R>;
     fn forward(
@@ -267,7 +268,7 @@ impl<'x, 'r, I: AxisName, R: AxisName, B: AxisName, Chips: M>
         input: &'r BlockPrefix<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, R, B>,
     ) -> Self::Output {
         let mut output = HbmTensor::new();
-        Op::forward(self, device, (input, &mut output)).with(output)
+        Module::forward(self, device, (input, &mut output)).with(output)
     }
 }
 

@@ -23,7 +23,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::image::{self, Grid, Image};
 use crate::ops::linear;
@@ -68,7 +68,7 @@ pub type Bias<Out, X = Chip> = HbmTensor<f32, X, m![{ Symbol<Produced<Out>> }]>;
 
 /// The same length, taps `DILATION` samples apart and symmetric padding, in FP32; `input` holds
 /// zeros in its padding rows.
-impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B> Op<&'x Frames<D, In, S, X>>
+impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B> Module<&'x Frames<D, In, S, X>>
     for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION, P>
 where
     D: MaterializableScalar + FetchCast<bf16>,
@@ -215,8 +215,8 @@ pub type DownBand<X = Chip> = HbmTensor<bf16, X, m![Lane, Split, Term, Reach]>;
 
 /// `y[c, t] = sum_k f[k] x[c, clamp(2t + k - 5)]` for every row of each block, the result in the
 /// output span `S`; `input` repeats its edge samples over its padding rows.
-impl<'x, C: AxisName, S: Doubled, X: M, W> Op<(&'x Frames<bf16, C, S::Twice, X>, PhantomData<S>)>
-    for Convolution<W, (), 2>
+impl<'x, C: AxisName, S: Doubled, X: M, W>
+    Module<(&'x Frames<bf16, C, S::Twice, X>, PhantomData<S>)> for Convolution<W, (), 2>
 where
     W: Borrow<DownBand<X>>,
 {
@@ -372,7 +372,7 @@ where
 
 /// `y[t] = sum_k sum_c w[k, c] x[c, t + k - 3]` for seven taps, the input channels into one;
 /// `input` holds zeros in its padding rows.
-impl<'x, C: AxisName, S: Window, X: M, T> Op<&'x Frames<bf16, C, S, X>>
+impl<'x, C: AxisName, S: Window, X: M, T> Module<&'x Frames<bf16, C, S, X>>
     for Convolution<Band<C, X, T>>
 where
     T: Borrow<HbmTensor<bf16, X, m![Lane, Term, Lag, C]>>,
@@ -463,7 +463,8 @@ pub type Pixels<H, W> = Grid<H, W, Single, Single>;
 pub type Temporal<In, Out, Tap> = HbmTensor<f32, m![1], m![Out, In, Tap]>;
 
 /// Preserve temporal length with symmetric `Kernel::SIZE / 2` zero padding.
-impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName> Op<&HbmTensor<f32, m![1], m![I, T]>>
+impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
+    Module<&HbmTensor<f32, m![1], m![I, T]>>
     for Convolution<Temporal<I, Out, Tap>, Bias<Out, m![1]>>
 {
     type Output = HbmTensor<f32, m![1], m![Out, T]>;
@@ -475,7 +476,8 @@ impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName> Op<&HbmTensor<f32, 
 }
 
 /// Halve temporal length with a three-element kernel and one zero on each side.
-impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName> Op<&HbmTensor<f32, m![1], m![I, T]>>
+impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName>
+    Module<&HbmTensor<f32, m![1], m![I, T]>>
     for Convolution<Temporal<I, Out, Tap>, Bias<Out, m![1]>, 2>
 {
     type Output = HbmTensor<f32, m![1], m![Out, { Symbol<Half<T>> }]>;
@@ -490,7 +492,7 @@ impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName> Op<&HbmTensor<f32, 
 #[derive(Default, DeviceSend, Load)]
 pub struct Transpose;
 
-impl<C: AxisName, T: AxisName> Op<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
+impl<C: AxisName, T: AxisName> Module<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
     type Output = HbmTensor<f32, m![1], m![T, C]>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![C, T]>) -> Self::Output {
@@ -530,7 +532,7 @@ impl<K: AxisName> AxisName for KernelColumns<K> {
 }
 
 /// Preserve image dimensions with symmetric `Kernel::SIZE / 2` zero padding.
-impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Op<&Image<I, H, W>>
+impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Module<&Image<I, H, W>>
     for Convolution<Spatial<I, Out, Kernel>, Bias<Out, m![1]>>
 {
     type Output = Image<Out, H, W>;
@@ -542,7 +544,7 @@ impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Op<
 }
 
 /// Halve both image dimensions with a three-by-three kernel and bottom/right zero padding.
-impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Op<&Image<I, H, W>>
+impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Module<&Image<I, H, W>>
     for Convolution<Spatial<I, Out, Kernel>, Bias<Out, m![1]>, 2>
 {
     type Output = Image<Out, Half<H>, Half<W>>;
@@ -557,7 +559,7 @@ impl<I: AxisName, Out: AxisName, Kernel: AxisName, H: AxisName, W: AxisName> Op<
 #[derive(Default, DeviceSend, Load)]
 pub struct Upsample;
 
-impl<C: AxisName, H: AxisName, W: AxisName> Op<&Image<C, H, W>> for Upsample {
+impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Upsample {
     type Output = Image<C, Double<H>, Double<W>>;
 
     fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
@@ -569,7 +571,7 @@ impl<C: AxisName, H: AxisName, W: AxisName> Op<&Image<C, H, W>> for Upsample {
 #[derive(Default, DeviceSend, Load)]
 pub struct Flatten;
 
-impl<C: AxisName, H: AxisName, W: AxisName> Op<&Image<C, H, W>> for Flatten {
+impl<C: AxisName, H: AxisName, W: AxisName> Module<&Image<C, H, W>> for Flatten {
     type Output = (image::Rows<C, Pixels<H, W>>, PhantomData<(H, W)>);
 
     fn forward(&self, _: &mut Device, _: &Image<C, H, W>) -> Self::Output {
@@ -581,8 +583,8 @@ impl<C: AxisName, H: AxisName, W: AxisName> Op<&Image<C, H, W>> for Flatten {
 #[derive(Default, DeviceSend, Load)]
 pub struct Restore;
 
-impl<C: AxisName, H: AxisName, W: AxisName> Op<(&image::Rows<C, Pixels<H, W>>, PhantomData<(H, W)>)>
-    for Restore
+impl<C: AxisName, H: AxisName, W: AxisName>
+    Module<(&image::Rows<C, Pixels<H, W>>, PhantomData<(H, W)>)> for Restore
 {
     type Output = Image<C, H, W>;
 
@@ -610,7 +612,7 @@ impl<
     Tap: AxisName,
     S: Window,
     X: M,
-> Op<(&'x Frames<D, In, S, X>, usize)> for Dense<'_, In, Out, Tap, X>
+> Module<(&'x Frames<D, In, S, X>, usize)> for Dense<'_, In, Out, Tap, X>
 {
     type Output = Frames<f32, Out, S, X>;
 
@@ -1006,7 +1008,7 @@ pub(crate) mod tests {
     mod narrow {
         use super::super::Dense;
         use super::*;
-        use crate::Op;
+        use crate::Module;
         use crate::tests::DEVICE;
         type Rows = Span<4000, 16, 3990>;
         axes![In = 8, Out = 8, Tap = 11];
@@ -1046,7 +1048,7 @@ pub(crate) mod tests {
     mod split {
         use super::super::Dense;
         use super::*;
-        use crate::Op;
+        use crate::Module;
         use crate::tests::DEVICE;
         type Rows = Span<1040, 8, 1035>;
         axes![In = 512, Out = 512, Tap = 11];
@@ -1087,7 +1089,7 @@ pub(crate) mod tests {
     mod wide {
         use super::super::Dense;
         use super::*;
-        use crate::Op;
+        use crate::Module;
         use crate::tests::DEVICE;
         type Rows = Span<208, 8, 207>;
         axes![In = 1024, Out = 2560, Tap = 3];

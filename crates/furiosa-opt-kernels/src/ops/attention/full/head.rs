@@ -1,12 +1,13 @@
 use super::{GainBuilder, HeadNorm};
 use crate::Begin;
-use crate::Op;
+use crate::Module;
 use crate::load::{Context, Load, LoadError};
 use crate::modules::generic::Either;
 use crate::ops::normalization::span::kernel;
 use crate::ops::normalization::{self, Root, Scaled};
 use crate::specialize::normalization::whole;
 use crate::tensor::form::Weight;
+use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::F32;
 use furiosa_opt_std::prelude::*;
@@ -104,7 +105,7 @@ pub(crate) type Staged<Head, const EPSILON: usize> =
 /// A head norm with its replicated gain written once in DM, where its forward reads it.
 pub(crate) struct Stage;
 
-impl<Head: AxisName, const EPSILON: usize> Op<&Stored<Head, EPSILON>> for Stage {
+impl<Head: AxisName, const EPSILON: usize> Module<&Stored<Head, EPSILON>> for Stage {
     type Output = Staged<Head, EPSILON>;
 
     fn forward(&self, device: &mut Device, norm: &Stored<Head, EPSILON>) -> Self::Output {
@@ -117,42 +118,50 @@ impl<Head: AxisName, const EPSILON: usize> Op<&Stored<Head, EPSILON>> for Stage 
 }
 
 /// The head norm's gain written, as a front's norm writes it before any rows arrive.
-impl<Head: AxisName, const EPSILON: usize> Op<Begin<()>> for Stored<Head, EPSILON> {
+impl<Head: AxisName, Cap: AxisName, const EPSILON: usize> Module<(Begin<()>, Live<(), Cap>)>
+    for Stored<Head, EPSILON>
+{
     type Output = Staged<Head, EPSILON>;
 
-    fn forward(&self, device: &mut Device, _: Begin<()>) -> Self::Output {
+    fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), Cap>)) -> Self::Output {
         Stage.forward(device, self)
     }
 }
 
 /// An absent head norm, `()`, writes nothing before the rows arrive...
-impl Op<Begin<()>> for () {
+impl<Cap: AxisName> Module<(Begin<()>, Live<(), Cap>)> for () {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Begin<()>) {}
+    fn forward(&self, _: &mut Device, _: (Begin<()>, Live<(), Cap>)) {}
 }
 
 /// ...and leaves the head rows of a period as projected.
-impl<A, B> Op<Either<A, B>> for () {
+impl<A, B, Cap: AxisName> Module<(Either<A, B>, Live<(), Cap>)> for () {
     type Output = Either<A, B>;
 
-    fn forward(&self, _: &mut Device, rows: Either<A, B>) -> Self::Output {
+    fn forward(&self, _: &mut Device, (rows, _): (Either<A, B>, Live<(), Cap>)) -> Self::Output {
         rows
     }
 }
 
 /// ...or those of a group's tiles.
-impl<C: M, P: M, R: M> Op<DmTensor<bf16, Chip, C, P, R>> for () {
+impl<C: M, P: M, R: M, Cap: AxisName> Module<(DmTensor<bf16, Chip, C, P, R>, Live<(), Cap>)>
+    for ()
+{
     type Output = DmTensor<bf16, Chip, C, P, R>;
 
-    fn forward(&self, _: &mut Device, rows: DmTensor<bf16, Chip, C, P, R>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        (rows, _): (DmTensor<bf16, Chip, C, P, R>, Live<(), Cap>),
+    ) -> Self::Output {
         rows
     }
 }
 
 /// Rows of `L` heads of `K` rows each, normalized in one tile and left in their own layout.
 impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
-    Op<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>> for Staged<Head, EPSILON>
+    Module<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>> for Staged<Head, EPSILON>
 {
     type Output = DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>;
 
@@ -210,33 +219,64 @@ impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
     }
 }
 
-/// Rows of `L` heads of `K` rows each known up to a factor of each row and head, normalized as
-/// they are stored: the factor cancels but in epsilon.
-impl<Head: AxisName, L: M, K: M, C: M, P: M, const EPSILON: usize>
-    Op<Scaled<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>>> for Staged<Head, EPSILON>
+impl<Head: AxisName, L: M, K: M, C: M, P: M, Cap: AxisName, const EPSILON: usize>
+    Module<(
+        DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>,
+        Live<(), Cap>,
+    )> for Staged<Head, EPSILON>
 {
     type Output = DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        rows: Scaled<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>>,
+        (rows, _): (
+            DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>,
+            Live<(), Cap>,
+        ),
+    ) -> Self::Output {
+        self.forward(device, rows)
+    }
+}
+
+/// Rows of `L` heads of `K` rows each known up to a factor of each row and head, normalized as
+/// they are stored: the factor cancels but in epsilon.
+impl<Head: AxisName, L: M, K: M, C: M, P: M, Cap: AxisName, const EPSILON: usize>
+    Module<(
+        Scaled<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>>,
+        Live<(), Cap>,
+    )> for Staged<Head, EPSILON>
+{
+    type Output = DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, _): (
+            Scaled<DmTensor<bf16, Chip, C, P, m![{ L }, { K }, Head]>>,
+            Live<(), Cap>,
+        ),
     ) -> Self::Output {
         self.forward(device, rows.cancel())
     }
 }
 
 /// The head rows of a period of a pair of tiles or of a single tile.
-impl<Head: AxisName, A, B, OA, OB, const EPSILON: usize> Op<Either<A, B>> for Staged<Head, EPSILON>
+impl<Head: AxisName, A, B, OA, OB, Cap: AxisName, const EPSILON: usize>
+    Module<(Either<A, B>, Live<(), Cap>)> for Staged<Head, EPSILON>
 where
-    Self: Op<A, Output = OA> + Op<B, Output = OB>,
+    Self: Module<(A, Live<(), Cap>), Output = OA> + Module<(B, Live<(), Cap>), Output = OB>,
 {
     type Output = Either<OA, OB>;
 
-    fn forward(&self, device: &mut Device, rows: Either<A, B>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, tile): (Either<A, B>, Live<(), Cap>),
+    ) -> Self::Output {
         match rows {
-            Either::Left(rows) => Either::Left(self.forward(device, rows)),
-            Either::Right(rows) => Either::Right(self.forward(device, rows)),
+            Either::Left(rows) => Either::Left(self.forward(device, (rows, tile))),
+            Either::Right(rows) => Either::Right(self.forward(device, (rows, tile))),
         }
     }
 }

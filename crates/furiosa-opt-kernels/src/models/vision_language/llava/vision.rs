@@ -20,18 +20,20 @@ pub struct Encoder {
     pub select: SelectRow<Gather, Offsets>,
 }
 
-impl<I> !crate::Op<I> for Encoder {}
-
-impl<'s, I, HiddenOut, Out, BodyState, Env: Copy> Module<I, Env, &'s mut BodyState> for Encoder
+impl<'s, I, HiddenOut, Out, BodyState, Env> Module<(I, Env, &'s mut BodyState)> for Encoder
 where
-    Body: Module<I, Env, &'s mut BodyState, Output = HiddenOut>,
-    SelectRow<Gather, Offsets>: for<'x, 't> Module<&'x HiddenOut, Env, &'t mut (), Output = Out>,
+    Body: Module<(I, Env, &'s mut BodyState), Output = HiddenOut>,
+    SelectRow<Gather, Offsets>: for<'x> Module<&'x HiddenOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, state: &'s mut BodyState, input: I) -> Out {
-        let hidden = self.body.forward(&mut *device, env, state, input);
-        self.select.forward(device, env, &mut (), &hidden)
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, state): (I, Env, &'s mut BodyState),
+    ) -> Out {
+        let hidden = self.body.forward(&mut *device, (input, env, state));
+        self.select.forward(device, &hidden)
     }
 }
 
@@ -47,19 +49,16 @@ pub struct Projector {
     pub cast: Cast<bf16>,
 }
 
-impl<I> !crate::Op<I> for Projector {}
-
-impl<'s, I, HiddenOut, Out, MlpState, Env: Copy> Module<I, Env, &'s mut MlpState> for Projector
+impl<I, HiddenOut, Out> Module<I> for Projector
 where
-    Mlp<Linear<Embedding, Hidden>, Gelu, Linear<Hidden, Hidden>>:
-        Module<I, Env, &'s mut MlpState, Output = HiddenOut>,
-    Cast<bf16>: for<'x, 't> Module<&'x HiddenOut, Env, &'t mut (), Output = Out>,
+    Mlp<Linear<Embedding, Hidden>, Gelu, Linear<Hidden, Hidden>>: Module<I, Output = HiddenOut>,
+    Cast<bf16>: for<'x> Module<&'x HiddenOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, state: &'s mut MlpState, input: I) -> Out {
-        let hidden = self.mlp.forward(&mut *device, env, state, input);
-        self.cast.forward(device, env, &mut (), &hidden)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let hidden = self.mlp.forward(&mut *device, input);
+        self.cast.forward(device, &hidden)
     }
 }
 

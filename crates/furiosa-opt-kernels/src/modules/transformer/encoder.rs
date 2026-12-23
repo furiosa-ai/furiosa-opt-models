@@ -14,60 +14,58 @@ pub struct Encoder<Embedding, Layers, Norm> {
     pub norm: Norm,
 }
 
-/// The state holds the embedding's slot, one slot a layer and the norm's; the layers' slots hold no
-/// borrowed state, so each is lent by index.
+/// The state holds one slot per layer; each slot is lent by index.
 impl<
     's,
     I,
     Embedding,
     Layer,
     Norm,
-    EmbeddingState,
     LayerState,
-    NormState,
     D: MaterializableScalar,
     S: M,
     const COUNT: usize,
     Env: Copy,
 >
-    Module<
+    Module<(
         (
             I,
             &mut [HbmTensor<D, m![1], S>; COUNT],
             &mut HbmTensor<D, m![1], S>,
         ),
         Env,
-        &'s mut (EmbeddingState, [LayerState; COUNT], NormState),
-    > for Encoder<Embedding, [Layer; COUNT], Norm>
+        &'s mut [LayerState; COUNT],
+    )> for Encoder<Embedding, [Layer; COUNT], Norm>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = HbmTensor<D, m![1], S>>,
+    Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
     Layer: for<'t> Module<
-            HbmTensor<D, m![1], S>,
-            Env,
-            &'t mut LayerState,
+            (HbmTensor<D, m![1], S>, Env, &'t mut LayerState),
             Output = HbmTensor<D, m![1], S>,
         >,
-    Norm: Module<HbmTensor<D, m![1], S>, Env, &'s mut NormState, Output = HbmTensor<D, m![1], S>>,
+    Norm: Module<HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
 {
     type Output = HbmTensor<D, m![1], S>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (embedding, layers, norm): &'s mut (EmbeddingState, [LayerState; COUNT], NormState),
-        (input, features, last): (I, &mut [Self::Output; COUNT], &mut Self::Output),
+        ((input, features, last), env, layers): (
+            (I, &mut [Self::Output; COUNT], &mut Self::Output),
+            Env,
+            &'s mut [LayerState; COUNT],
+        ),
     ) -> Self::Output {
-        let mut hidden = self.embedding.forward(&mut *device, env, embedding, input);
+        let mut hidden = self.embedding.forward(&mut *device, input);
         if COUNT > 0 {
             #[unroll]
             for index in 0..COUNT {
-                Store.forward(&mut *device, env, &mut (), (&hidden, &mut features[index]));
-                hidden = self.layers[index].forward(&mut *device, env, &mut layers[index], hidden);
+                Store.forward(&mut *device, (&hidden, &mut features[index]));
+                hidden =
+                    self.layers[index].forward(&mut *device, (hidden, env, &mut layers[index]));
             }
         }
-        Store.forward(&mut *device, env, &mut (), (&hidden, last));
-        self.norm.forward(device, env, norm, hidden)
+        Store.forward(&mut *device, (&hidden, last));
+        self.norm.forward(device, hidden)
     }
 }
 
@@ -78,40 +76,38 @@ impl<
     Embedding,
     Layer,
     Norm,
-    EmbeddingState,
     LayerState,
-    NormState,
     D: MaterializableScalar,
     S: M,
     const DEPTH: usize,
     const COUNT: usize,
     Env: Copy,
 >
-    Module<
+    Module<(
         (I, (&[usize; COUNT], &mut [HbmTensor<D, m![1], S>; COUNT])),
         Env,
-        &'s mut (EmbeddingState, [LayerState; DEPTH], NormState),
-    > for Encoder<Embedding, [Layer; DEPTH], Norm>
+        &'s mut [LayerState; DEPTH],
+    )> for Encoder<Embedding, [Layer; DEPTH], Norm>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = HbmTensor<D, m![1], S>>,
+    Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
     Layer: for<'t> Module<
-            HbmTensor<D, m![1], S>,
-            Env,
-            &'t mut LayerState,
+            (HbmTensor<D, m![1], S>, Env, &'t mut LayerState),
             Output = HbmTensor<D, m![1], S>,
         >,
-    Norm: Module<HbmTensor<D, m![1], S>, Env, &'s mut NormState, Output = HbmTensor<D, m![1], S>>,
+    Norm: Module<HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
 {
     type Output = HbmTensor<D, m![1], S>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (embedding, layers, norm): &'s mut (EmbeddingState, [LayerState; DEPTH], NormState),
-        (input, (indices, features)): (I, (&[usize; COUNT], &mut [Self::Output; COUNT])),
+        ((input, (indices, features)), env, layers): (
+            (I, (&[usize; COUNT], &mut [Self::Output; COUNT])),
+            Env,
+            &'s mut [LayerState; DEPTH],
+        ),
     ) -> Self::Output {
-        let mut hidden = self.embedding.forward(&mut *device, env, embedding, input);
+        let mut hidden = self.embedding.forward(&mut *device, input);
         if DEPTH > 0 {
             #[unroll]
             #[expect(
@@ -123,31 +119,22 @@ where
                     #[unroll]
                     for capture in 0..COUNT {
                         if indices[capture] == index {
-                            Store.forward(
-                                &mut *device,
-                                env,
-                                &mut (),
-                                (&hidden, &mut features[capture]),
-                            );
+                            Store.forward(&mut *device, (&hidden, &mut features[capture]));
                         }
                     }
                 }
-                hidden = self.layers[index].forward(&mut *device, env, &mut layers[index], hidden);
+                hidden =
+                    self.layers[index].forward(&mut *device, (hidden, env, &mut layers[index]));
             }
         }
         if COUNT > 0 {
             #[unroll]
             for capture in 0..COUNT {
                 if indices[capture] == DEPTH {
-                    Store.forward(
-                        &mut *device,
-                        env,
-                        &mut (),
-                        (&hidden, &mut features[capture]),
-                    );
+                    Store.forward(&mut *device, (&hidden, &mut features[capture]));
                 }
             }
         }
-        self.norm.forward(device, env, norm, hidden)
+        self.norm.forward(device, hidden)
     }
 }

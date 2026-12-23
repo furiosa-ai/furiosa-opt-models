@@ -58,16 +58,10 @@ pub type Body = language::Normalized<
 
 /// Self-attention layers read the step's positions, cross layers the rows their gates keep; a
 /// layer's slot holds its cache, writes and history read, or for a cross layer its memory read.
-impl<Q: AxisName> Module<&mut Input<Q>, (), &mut ()> for Body {
+impl<Q: AxisName> Module<&mut Input<Q>> for Body {
     type Output = Rows<Hidden, Q>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: (),
-        _: &mut (),
-        input: &mut Input<Q>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &mut Input<Q>) -> Self::Output {
         let Input {
             tokens,
             step,
@@ -82,43 +76,30 @@ impl<Q: AxisName> Module<&mut Input<Q>, (), &mut ()> for Body {
                 offsets,
                 bias: &memory.bias,
             };
-            (
-                (
-                    Default::default(),
-                    (read, &memory.caches[index]),
-                    Default::default(),
-                ),
-                Default::default(),
-            )
+            (read, &memory.caches[index])
         });
         let mut histories = states
             .each_mut()
             .map(|(cache, write, offsets)| (cache, &*write, step.read(offsets)));
-        let text = histories.each_mut().map(|(cache, write, read)| {
-            let cache = (&mut **cache, *write, &*read);
-            let attention = (Default::default(), cache, Default::default());
-            (attention, Default::default())
-        });
+        let text = histories
+            .each_mut()
+            .map(|(cache, write, read)| (&mut **cache, *write, &*read));
         self.forward(
             device,
-            ((&step.positions, &()), &memory.rows),
-            &mut (((), (text, cross)), ()),
-            &*tokens,
+            (
+                &*tokens,
+                ((&step.positions, ()), &memory.rows),
+                &mut (text, cross),
+            ),
         )
     }
 }
 
 /// Without image memory only the text layers run, so no cross layer's slot is lent.
-impl<Q: AxisName> Module<&mut Input<Q, ()>, (), &mut ()> for Body {
+impl<Q: AxisName> Module<&mut Input<Q, ()>> for Body {
     type Output = Rows<Hidden, Q>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: (),
-        _: &mut (),
-        input: &mut Input<Q, ()>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &mut Input<Q, ()>) -> Self::Output {
         let Input {
             tokens,
             step,
@@ -128,32 +109,22 @@ impl<Q: AxisName> Module<&mut Input<Q, ()>, (), &mut ()> for Body {
         let mut histories = states
             .each_mut()
             .map(|(cache, write, offsets)| (cache, &*write, step.read(offsets)));
-        let text = histories.each_mut().map(|(cache, write, read)| {
-            let cache = (&mut **cache, *write, &*read);
-            let attention = (Default::default(), cache, Default::default());
-            (attention, Default::default())
-        });
-        let hidden = self.body.text().forward(
-            &mut *device,
-            (&step.positions, &()),
-            &mut ((), text),
-            &*tokens,
-        );
-        self.norm.forward(device, env, &mut (), &hidden)
+        let mut text = histories
+            .each_mut()
+            .map(|(cache, write, read)| (&mut **cache, *write, &*read));
+        let hidden = self
+            .body
+            .text()
+            .forward(&mut *device, (&*tokens, (&step.positions, ()), &mut text));
+        self.norm.forward(device, &hidden)
     }
 }
 
-impl<Q: AxisName> Module<&mut Input<Q>, (), &mut ()> for encoder::Model {
+impl<Q: AxisName> Module<&mut Input<Q>> for encoder::Model {
     type Output = Rows<Hidden, Q>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: (),
-        _: &mut (),
-        input: &mut Input<Q>,
-    ) -> Self::Output {
-        Module::forward(&self.decoder, device, env, &mut (), input)
+    fn forward(&self, device: &mut Device, input: &mut Input<Q>) -> Self::Output {
+        Module::forward(&self.decoder, device, input)
     }
 }
 
@@ -200,18 +171,16 @@ pub struct CrossKeyValue {
     pub value: Linear<Hidden, KvWidth>,
 }
 
-impl<I> !crate::Op<I> for CrossKeyValue {}
-
-impl<'x, X, K, V, Env: Copy> Module<&'x X, Env, &mut ()> for CrossKeyValue
+impl<'x, X, K, V> Module<&'x X> for CrossKeyValue
 where
-    Key: for<'s> Module<&'x X, Env, &'s mut (), Output = K>,
-    Linear<Hidden, KvWidth>: for<'s> Module<&'x X, Env, &'s mut (), Output = V>,
+    Key: Module<&'x X, Output = K>,
+    Linear<Hidden, KvWidth>: Module<&'x X, Output = V>,
 {
     type Output = (K, V);
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> (K, V) {
-        let key = self.key.forward(&mut *device, env, &mut (), input);
-        let value = self.value.forward(device, env, &mut (), input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> (K, V) {
+        let key = self.key.forward(&mut *device, input);
+        let value = self.value.forward(device, input);
         (key, value)
     }
 }
@@ -223,19 +192,16 @@ pub struct NormalizedProjection<Out: AxisName> {
     pub norm: full::Untiled<Head>,
 }
 
-impl<I, Out: AxisName> !crate::Op<I> for NormalizedProjection<Out> {}
-
-impl<I, Projected, Res, Out: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for NormalizedProjection<Out>
+impl<I, Projected, Res, Out: AxisName> Module<I> for NormalizedProjection<Out>
 where
-    Linear<Hidden, Out>: for<'s> Module<I, Env, &'s mut (), Output = Projected>,
-    full::Untiled<Head>: for<'x, 's> Module<&'x Projected, Env, &'s mut (), Output = Res>,
+    Linear<Hidden, Out>: Module<I, Output = Projected>,
+    full::Untiled<Head>: for<'x> Module<&'x Projected, Output = Res>,
 {
     type Output = Res;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Res {
-        let projected = self.linear.forward(&mut *device, env, &mut (), input);
-        self.norm.forward(device, env, &mut (), &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Res {
+        let projected = self.linear.forward(&mut *device, input);
+        self.norm.forward(device, &projected)
     }
 }
 
@@ -250,18 +216,16 @@ pub struct Logits {
     pub cast: Convert<f32>,
 }
 
-impl<I> !crate::Op<I> for Logits {}
-
-impl<I, Projected, Out, Env: Copy> Module<I, Env, &mut ()> for Logits
+impl<I, Projected, Out> Module<I> for Logits
 where
-    Linear<Hidden, Vocabulary>: for<'s> Module<I, Env, &'s mut (), Output = Projected>,
-    Convert<f32>: for<'x, 's> Module<&'x Projected, Env, &'s mut (), Output = Out>,
+    Linear<Hidden, Vocabulary>: Module<I, Output = Projected>,
+    Convert<f32>: for<'x> Module<&'x Projected, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let projected = self.linear.forward(&mut *device, env, &mut (), input);
-        self.cast.forward(device, env, &mut (), &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let projected = self.linear.forward(&mut *device, input);
+        self.cast.forward(device, &projected)
     }
 }
 

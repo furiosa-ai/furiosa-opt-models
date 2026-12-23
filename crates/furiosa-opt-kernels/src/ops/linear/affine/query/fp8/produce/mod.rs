@@ -25,7 +25,7 @@ pub struct Quantized<Hidden: AxisName, KvHeads: AxisName, All: AxisName> {
 /// The value projection begins the input its siblings read, as the periods' row scales lie in the
 /// slices of its heads: the launch's live rows `live`, before any span arrives.
 impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
-    crate::Module<Begin<()>, Live<(), All>, &mut ()>
+    Module<(Begin<()>, Live<(), All>)>
     for Affine<
         (
             Weight<Hidden, KvHeads, Head>,
@@ -36,13 +36,7 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
 {
     type Output = Launch<Hidden, Quantized<Hidden, KvHeads, All>, All>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        live: Live<(), All>,
-        _: &mut (),
-        _: Begin<()>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, (_, live): (Begin<()>, Live<(), All>)) -> Self::Output {
         Launch::new(
             live,
             Quantized {
@@ -55,7 +49,10 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
 
 /// The pairs begun: every pair's rows quantized and staged, and the first pair's rows copied.
 impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
-    Op<Begin<Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>>>
+    Module<(
+        Begin<Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>>,
+        Live<(), All>,
+    )>
     for Affine<
         (
             Weight<Hidden, KvHeads, Head>,
@@ -69,7 +66,10 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
     fn forward(
         &self,
         device: &mut Device,
-        Begin(next): Begin<Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>>,
+        (Begin(next), _): (
+            Begin<Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>>,
+            Live<(), All>,
+        ),
     ) {
         let Next {
             rows,
@@ -88,7 +88,10 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
 /// A pair of tiles, copied while the pair before it projected; it copies the next pair's rows, the
 /// last pair rows past the launch's pairs, which no period reads, so every pair does the same work.
 impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
-    Op<Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>>
+    Module<(
+        Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>,
+        Live<(), All>,
+    )>
     for Affine<
         (
             Weight<Hidden, KvHeads, Head>,
@@ -102,7 +105,10 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
     fn forward(
         &self,
         device: &mut Device,
-        next: Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>,
+        (next, _): (
+            Next<'_, TilePair, Hidden, Quantized<Hidden, KvHeads, All>, All>,
+            Live<(), All>,
+        ),
     ) -> Self::Output {
         let Next {
             staging, live, at, ..
@@ -115,7 +121,10 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
 
 /// The last single tile, copied and quantized alone.
 impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
-    Op<Next<'_, Single, Hidden, Quantized<Hidden, KvHeads, All>, All>>
+    Module<(
+        Next<'_, Single, Hidden, Quantized<Hidden, KvHeads, All>, All>,
+        Live<(), All>,
+    )>
     for Affine<
         (
             Weight<Hidden, KvHeads, Head>,
@@ -129,7 +138,10 @@ impl<Hidden: AxisName, KvHeads: AxisName, Head: AxisName, All: AxisName>
     fn forward(
         &self,
         device: &mut Device,
-        next: Next<'_, Single, Hidden, Quantized<Hidden, KvHeads, All>, All>,
+        (next, _): (
+            Next<'_, Single, Hidden, Quantized<Hidden, KvHeads, All>, All>,
+            Live<(), All>,
+        ),
     ) -> Self::Output {
         let Next {
             rows,

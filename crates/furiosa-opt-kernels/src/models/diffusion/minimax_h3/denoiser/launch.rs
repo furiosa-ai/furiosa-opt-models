@@ -41,18 +41,12 @@ pub type EncoderRows<'a, R> = (
     &'a HbmTensor<i32, Chips, m![R]>,
 );
 
-impl<'i, R: AxisName> Module<EncoderRows<'i, R>, (), &mut ()> for Condition<'_, '_> {
+impl<'i, R: AxisName> Module<EncoderRows<'i, R>> for Condition<'_, '_> {
     type Output = Hidden<R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: (),
-        _: &mut (),
-        source: EncoderRows<'i, R>,
-    ) -> Self::Output {
-        let encoded = crate::Op::forward(&Gather, &mut *device, source);
-        self.model.forward(device, (), &mut (), &encoded)
+    fn forward(&self, device: &mut Device, source: EncoderRows<'i, R>) -> Self::Output {
+        let encoded = Gather.forward(&mut *device, source);
+        self.model.forward(device, &encoded)
     }
 }
 
@@ -64,31 +58,27 @@ pub struct RefinerLayer<'a, 'w: 'a> {
         &'a transformer::RefinerLayer<Width, transformer::Attended, transformer::Expanded, &'w Hbm>,
 }
 
-type RefinerQkvState = ((), ((), (), ()));
-type RefinerLayerState = ((RefinerQkvState, ()), ((), ((), ())));
-
 impl<'e, const N: usize, K: AxisName>
-    Module<
+    Module<(
         Hidden<crate::ops::index::packed::Span<N, N>>,
         (&'e flash::Visible<K, Chips>, &'e flash::KeyCount<K, Chips>),
-        &mut (),
-    > for RefinerLayer<'_, '_>
+    )> for RefinerLayer<'_, '_>
 {
     type Output = Hidden<crate::ops::index::packed::Span<N, N>>;
     fn forward(
         &self,
         device: &mut Device,
-        (mask, bound): (&'e flash::Visible<K, Chips>, &'e flash::KeyCount<K, Chips>),
-        _: &mut (),
-        input: Hidden<crate::ops::index::packed::Span<N, N>>,
+        (input, (mask, bound)): (
+            Hidden<crate::ops::index::packed::Span<N, N>>,
+            (&'e flash::Visible<K, Chips>, &'e flash::KeyCount<K, Chips>),
+        ),
     ) -> Self::Output {
         let context = attention::Context {
             positions: (),
             write: (),
             read: (mask, bound),
         };
-        let mut state: RefinerLayerState = Default::default();
-        self.model.forward(device, &context, &mut state, input)
+        self.model.forward(device, (input, &context, &mut ()))
     }
 }
 
@@ -99,18 +89,16 @@ pub struct RefinerNorm<'a, 'w: 'a> {
     pub model: &'a transformer::Norm<Width, &'w Hbm>,
 }
 
-impl<'i, const N: usize> Module<&'i Hidden<crate::ops::index::packed::Span<N, N>>, (), &mut ()>
+impl<'i, const N: usize> Module<&'i Hidden<crate::ops::index::packed::Span<N, N>>>
     for RefinerNorm<'_, '_>
 {
     type Output = Hidden<crate::ops::index::packed::Span<N, N>>;
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        _: &mut (),
         input: &'i Hidden<crate::ops::index::packed::Span<N, N>>,
     ) -> Self::Output {
-        self.model.forward(device, (), &mut (), input)
+        self.model.forward(device, input)
     }
 }
 
@@ -127,55 +115,63 @@ pub struct Embed<'a, 'w: 'a> {
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
-    Module<StepInput<'i, T, A, V>, &'e request::Inputs<R, K, T, A, V>, &mut ()> for Embed<'_, '_>
+    Module<(StepInput<'i, T, A, V>, &'e request::Inputs<R, K, T, A, V>)> for Embed<'_, '_>
 {
     type Output = (Hidden<R>, EmbeddedTime);
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        _: &mut (),
-        input: StepInput<'i, T, A, V>,
+        (input, inputs): (StepInput<'i, T, A, V>, &'e request::Inputs<R, K, T, A, V>),
     ) -> Self::Output {
         PackedEmbedding {
             time: &self.model.time,
             trim: Trim,
-            media: (&self.model.video, &self.model.audio),
+            media: Stateless((&self.model.video, &self.model.audio)),
             spans: PassSpans,
-            join: JoinLiveRows,
+            join: JoinLiveRows(&inputs.rows),
         }
-        .forward(device, &inputs.rows, &mut (((), ()), ()), input)
+        .forward(device, (input, (), &mut ((), ())))
+    }
+}
+
+struct Stateless<M>(M);
+
+impl<I, O, Env, M: Module<I, Output = O>> Module<(I, Env, &mut ())> for Stateless<M> {
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, _, _): (I, Env, &mut ())) -> O {
+        self.0.forward(device, input)
     }
 }
 
 /// Leaves projected media spans unchanged before packing them with text rows.
 struct PassSpans;
 
-impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for PassSpans {
+impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for PassSpans {
     type Output = (X, Y);
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: (X, Y)) -> (X, Y) {
+    fn forward(&self, _: &mut Device, (input, _, _): ((X, Y), Env, &mut ())) -> (X, Y) {
         input
     }
 }
 
 /// Read the request's row plan and pack the projections with the conditioned text.
-struct JoinLiveRows;
+struct JoinLiveRows<'a, R: AxisName, T: AxisName, A: AxisName, V: AxisName>(
+    &'a RowInputs<R, T, A, V, Chips>,
+);
 
 impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName>
-    Module<(&(&Hidden<V>, &Hidden<A>), &Hidden<T>), &RowInputs<R, T, A, V, Chips>, &mut ()>
-    for JoinLiveRows
+    Module<(&(&Hidden<V>, &Hidden<A>), &Hidden<T>)> for JoinLiveRows<'_, R, T, A, V>
 {
     type Output = Hidden<R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &RowInputs<R, T, A, V, Chips>,
-        _: &mut (),
         ((video, audio), text): (&(&Hidden<V>, &Hidden<A>), &Hidden<T>),
     ) -> Self::Output {
-        crate::Op::forward(&Join, device, ((text, *audio, *video), &inputs.read())).into_value()
+        Join.forward(device, ((text, *audio, *video), &self.0.read()))
+            .into_value()
     }
 }
 
@@ -187,16 +183,19 @@ pub struct Block<'a, 'w: 'a> {
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
-    Module<(Hidden<R>, &'i EmbeddedTime), &'e request::Inputs<R, K, T, A, V>, &mut ()>
-    for Block<'_, '_>
+    Module<(
+        (Hidden<R>, &'i EmbeddedTime),
+        &'e request::Inputs<R, K, T, A, V>,
+    )> for Block<'_, '_>
 {
     type Output = Hidden<R>;
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        _: &mut (),
-        (hidden, time): (Hidden<R>, &'i EmbeddedTime),
+        ((hidden, time), inputs): (
+            (Hidden<R>, &'i EmbeddedTime),
+            &'e request::Inputs<R, K, T, A, V>,
+        ),
     ) -> Self::Output {
         let call = inputs.blocks.read();
         let context = joint::Context::new(&call, &inputs.rotation, &inputs.visible);
@@ -204,9 +203,11 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
         self.model
             .forward(
                 device,
-                (time, (call.spans(), context.environment())),
-                &mut state,
-                call.prefix().interval().with(hidden),
+                (
+                    call.prefix().interval().with(hidden),
+                    (time, (call.spans(), context.environment())),
+                    &mut state,
+                ),
             )
             .into_value()
     }
@@ -220,31 +221,34 @@ pub struct Heads<'a, 'w: 'a> {
 }
 
 impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
-    Module<(&'i Hidden<R>, &'i EmbeddedTime), &'e request::Inputs<R, K, T, A, V>, &mut ()>
-    for Heads<'_, '_>
+    Module<(
+        (&'i Hidden<R>, &'i EmbeddedTime),
+        &'e request::Inputs<R, K, T, A, V>,
+    )> for Heads<'_, '_>
 {
     type Output = (Video<V>, Audio<A>);
     fn forward(
         &self,
         device: &mut Device,
-        inputs: &'e request::Inputs<R, K, T, A, V>,
-        _: &mut (),
-        (hidden, time): (&'i Hidden<R>, &'i EmbeddedTime),
+        ((hidden, time), inputs): (
+            (&'i Hidden<R>, &'i EmbeddedTime),
+            &'e request::Inputs<R, K, T, A, V>,
+        ),
     ) -> Self::Output {
         let rows = inputs.rows.read();
         Pooler {
             body: SplitMedia,
             head: self.model,
         }
-        .forward(device, (), &mut ((), ((), ())), ((hidden, &rows), time))
+        .forward(device, ((hidden, &rows), time))
     }
 }
 
 /// Recover video and audio from the corresponding slots in the H3 packing plan.
 struct SplitMedia;
 
-impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName>
-    crate::Op<(&Hidden<R>, &RowPlan<R, T, A, V>)> for SplitMedia
+impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName> Module<(&Hidden<R>, &RowPlan<R, T, A, V>)>
+    for SplitMedia
 {
     type Output = (Hidden<V>, Hidden<A>);
 

@@ -1,7 +1,7 @@
 //! Runtime modulation spans, sharing the static block/strip arithmetic.
 
 use super::{AdaptiveRms, blocks::Block, rows};
-use crate::Op;
+use crate::Module;
 use crate::ops::index::packed::{Rows, SpanPlan, Table};
 use crate::ops::pointwise::gated;
 use crate::tensor::live::Live;
@@ -19,7 +19,7 @@ impl<
     const EDGE: usize,
     const TABLE_ROWS: [usize; 3],
 >
-    Op<(
+    Module<(
         &Rows<R, W, C>,
         &mut Rows<R, W, C>,
         &(Table<W, C>, Table<W, C>),
@@ -61,7 +61,7 @@ impl<
     const EDGE: usize,
     const TABLE_ROWS: [usize; 3],
 >
-    Op<(
+    Module<(
         &Rows<R, W, C>,
         &(Table<W, C>, Table<W, C>),
         &SpanPlan<R, EDGE, TABLE_ROWS>,
@@ -89,7 +89,7 @@ where
 /// Add the gated branch only within modulated spans. Guards are overwritten directly, including
 /// when their residual or branch contains NaN, and the allocation tail is untouched.
 impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
-    Op<(
+    Module<(
         &Rows<R, W, C>,
         &Rows<R, W, C>,
         &mut Rows<R, W, C>,
@@ -123,7 +123,7 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize
 }
 
 impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize; 3]>
-    Op<(
+    Module<(
         &Rows<R, W, C>,
         &Rows<R, W, C>,
         &Table<W, C>,

@@ -38,5 +38,5 @@ pub use furiosa_opt_kernels::load::{Checkpoint, Load, LoadError};
 pub use furiosa_opt_kernels::ops::attention::full::paged::Tiling;
 pub use furiosa_opt_kernels::tensor::memory::{Hbm, Host, Storage, Tensor};
 pub use load::Quantization;
+pub(crate) use module::entry;
 pub(crate) use module::entry::one as forward;
-pub(crate) use module::{Function, entry};

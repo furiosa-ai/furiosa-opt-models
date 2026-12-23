@@ -7,7 +7,7 @@
 //! - Every row of the input's envelope is projected. Candidates stage the rows' lanes once a
 //!   call; scores stage a 32-row tile's lanes each pass, the most a transposition takes.
 
-use crate::Op;
+use crate::Module;
 use crate::ops::index::gather;
 use crate::ops::linear::kernel::{self, Unrounded};
 use crate::ops::linear::{Affine, Groups};
@@ -125,7 +125,7 @@ pub(crate) type Column<Hidden, V> = m![
 
 /// Every row's logits into `candidates`, pass by pass while each pass is live.
 impl<'c, Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Op<(
+    Module<(
         &Spread<Hidden, Rows, Chips>,
         &mut Candidates<'c, Hidden, V, Rows, Chips>,
     )> for Affine<Matrix, Offset>
@@ -161,7 +161,7 @@ where
 
 /// Every row's scores into `scores`, a pass's columns while the pass is live.
 impl<Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
-    Op<(
+    Module<(
         &Spread<Hidden, Rows, Chips>,
         &mut HbmTensor<f32, Chips, m![Rows, V]>,
     )> for Affine<Matrix, Offset>
@@ -237,7 +237,7 @@ where
 
 /// Each row's scores of the padded vocabulary, as a borrowed tree's head projects them; every row
 /// of the envelope is projected.
-impl<'w, H: AxisName, V: AxisName, R: AxisName> Op<&mut gather::Rows<'_, bf16, H, R>>
+impl<'w, H: AxisName, V: AxisName, R: AxisName> Module<&mut gather::Rows<'_, bf16, H, R>>
     for Affine<&'w HbmTensor<bf16, Chip, m![V, H]>, &'w HbmTensor<f32, Chip, m![V]>>
 {
     type Output = HbmTensor<f32, Chip, m![R, V]>;
@@ -260,7 +260,7 @@ impl<'w, H: AxisName, V: AxisName, R: AxisName> Op<&mut gather::Rows<'_, bf16, H
 pub(crate) struct ToDm<Hidden>(pub(crate) PhantomData<Hidden>);
 
 impl<Hidden: AxisName, V: AxisName, D: MaterializableScalar, Chips: M + 'static>
-    Op<&HbmTensor<D, Chips, m![V]>> for ToDm<Hidden>
+    Module<&HbmTensor<D, Chips, m![V]>> for ToDm<Hidden>
 {
     type Output = Columns<Hidden, V, D, Chips>;
 
@@ -270,7 +270,7 @@ impl<Hidden: AxisName, V: AxisName, D: MaterializableScalar, Chips: M + 'static>
 }
 
 impl<Hidden: AxisName, R: AxisName, Chips: M + 'static>
-    Op<&gather::Rows<'_, bf16, Hidden, R, Chips>> for ToDm<Hidden>
+    Module<&gather::Rows<'_, bf16, Hidden, R, Chips>> for ToDm<Hidden>
 {
     type Output = Spread<Hidden, R, Chips>;
 

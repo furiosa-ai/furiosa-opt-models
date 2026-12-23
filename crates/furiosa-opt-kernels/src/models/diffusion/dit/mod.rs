@@ -46,36 +46,24 @@ pub struct Model {
     >,
 }
 
-impl<T: Borrow<Scalar>, Env: Copy> Module<(&Sample, (&Label, T)), Env, &mut ()> for Model {
+impl<T: Borrow<Scalar>, Env: Copy> Module<((&Sample, (&Label, T)), Env, &mut ())> for Model {
     type Output = Prediction;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (sample, (label, time)): (&Sample, (&Label, T)),
+        ((sample, (label, time)), _, _): ((&Sample, (&Label, T)), Env, &mut ()),
     ) -> Prediction {
         let condition = ConditioningInput {
             time: time.borrow(),
             label,
         };
-        let hidden =
-            self.embedding
-                .forward(&mut *device, env, &mut Default::default(), (sample, sample));
-        let hidden = self.layers.forward(
-            &mut *device,
-            (&condition, ()),
-            &mut Default::default(),
-            hidden,
-        );
-        let hidden = self.head.forward(
-            &mut *device,
-            env,
-            &mut Default::default(),
-            (&hidden, &condition),
-        );
-        self.unpatch.forward(device, env, &mut (), &hidden)
+        let hidden = self.embedding.forward(&mut *device, (sample, sample));
+        let hidden = self
+            .layers
+            .forward(&mut *device, (hidden, (&condition, ()), &mut [(); LAYERS]));
+        let hidden = self.head.forward(&mut *device, (&hidden, &condition));
+        self.unpatch.forward(device, &hidden)
     }
 }
 
@@ -102,59 +90,20 @@ pub struct Modulation<Packed: AxisName, Split> {
     pub split: Split,
 }
 
-impl<I, Packed: AxisName, Split> !crate::Op<I> for Modulation<Packed, Split> {}
-
-impl<
-    's,
-    I,
-    C,
-    A,
-    P,
-    O,
-    ConditioningState,
-    ActivationState,
-    ProjectionState,
-    SplitState,
-    Packed: AxisName,
-    Split,
-    Env: Copy,
->
-    Module<
-        I,
-        Env,
-        &'s mut (
-            ConditioningState,
-            (ActivationState, (ProjectionState, SplitState)),
-        ),
-    > for Modulation<Packed, Split>
+impl<I, C, A, P, O, Packed: AxisName, Split> Module<I> for Modulation<Packed, Split>
 where
-    Conditioning: Module<I, Env, &'s mut ConditioningState, Output = C>,
-    Silu: for<'c> Module<&'c C, Env, &'s mut ActivationState, Output = A>,
-    Linear<Hidden, Packed>: for<'a> Module<&'a A, Env, &'s mut ProjectionState, Output = P>,
-    Split: for<'p> Module<&'p P, Env, &'s mut SplitState, Output = O>,
+    Conditioning: Module<I, Output = C>,
+    Silu: for<'c> Module<&'c C, Output = A>,
+    Linear<Hidden, Packed>: for<'a> Module<&'a A, Output = P>,
+    Split: for<'p> Module<&'p P, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (conditioning, (activation, (projection, split))): &'s mut (
-            ConditioningState,
-            (ActivationState, (ProjectionState, SplitState)),
-        ),
-        input: I,
-    ) -> O {
-        let embedded = self
-            .conditioning
-            .forward(&mut *device, env, conditioning, input);
-        let activated = self
-            .activation
-            .forward(&mut *device, env, activation, &embedded);
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, &activated);
-        self.split.forward(device, env, split, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let embedded = self.conditioning.forward(&mut *device, input);
+        let activated = self.activation.forward(&mut *device, &embedded);
+        let projected = self.projection.forward(&mut *device, &activated);
+        self.split.forward(device, &projected)
     }
 }
 
@@ -165,20 +114,12 @@ pub struct TimeEmbedding {
     pub mlp: Mlp<Width<256>, Hidden, Hidden, Silu>,
 }
 
-impl<I> !crate::Op<I> for TimeEmbedding {}
-
-impl<'s, 'x, Env: Copy> Module<&'x Scalar, Env, &'s mut ((), ((), ((), ())))> for TimeEmbedding {
+impl<'x> Module<&'x Scalar> for TimeEmbedding {
     type Output = Vector<Hidden>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (time, mlp): &'s mut ((), ((), ((), ()))),
-        input: &'x Scalar,
-    ) -> Vector<Hidden> {
-        let embedded = self.time.forward(&mut *device, env, time, input);
-        self.mlp.forward(device, env, mlp, &embedded)
+    fn forward(&self, device: &mut Device, input: &'x Scalar) -> Vector<Hidden> {
+        let embedded = self.time.forward(&mut *device, input);
+        self.mlp.forward(device, &embedded)
     }
 }
 
@@ -188,20 +129,11 @@ pub type Conditioning = language::ConditionedEmbedding<
     Add,
 >;
 
-/// The state holds the time embedding's slots, then the label lookup's.
-impl<'s, Env: Copy> Module<&ConditioningInput<'_>, Env, &'s mut (((), ((), ((), ()))), ())>
-    for Conditioning
-{
+impl Module<&ConditioningInput<'_>> for Conditioning {
     type Output = Vector<Hidden>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: &'s mut (((), ((), ((), ()))), ()),
-        input: &ConditioningInput<'_>,
-    ) -> Self::Output {
-        self.forward(device, env, state, (input.time, input.label))
+    fn forward(&self, device: &mut Device, input: &ConditioningInput<'_>) -> Self::Output {
+        self.forward(device, (input.time, input.label))
     }
 }
 
@@ -252,18 +184,12 @@ pub struct Context {
 }
 
 /// The sample and the condition a launch's context holds, the class label before the time.
-impl<Env: Copy> Module<&mut Context, Env, &mut ()> for Model {
+impl Module<&mut Context> for Model {
     type Output = Prediction;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        context: &mut Context,
-    ) -> Prediction {
+    fn forward(&self, device: &mut Device, context: &mut Context) -> Prediction {
         let (time, label) = &context.condition;
-        self.forward(device, env, &mut (), (&context.sample, (label, time)))
+        self.forward(device, ((&context.sample, (label, time)), (), &mut ()))
     }
 }
 

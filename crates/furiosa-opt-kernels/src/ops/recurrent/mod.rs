@@ -1,6 +1,6 @@
 //! The selective scan: a state-space recurrence over live rows with caller-owned state.
 
-use crate::Op;
+use crate::Module;
 use furiosa_opt_std::prelude::*;
 
 /// Rows of features, a row a token.
@@ -21,7 +21,7 @@ pub struct SelectiveScan<Decay, Skip> {
 
 /// Mamba's scan: a time step and an `A_log` per feature, `B` and `C` per state.
 impl<Width: AxisName, State: AxisName, Count: AxisName>
-    Op<(
+    Module<(
         (
             &Rows<Width, Count>,
             &Rows<Width, Count>,
@@ -63,7 +63,7 @@ impl<
     Head: AxisName,
     Count: AxisName,
 >
-    Op<(
+    Module<(
         (
             &Rows<Width, Count>,
             &Rows<Heads, Count>,

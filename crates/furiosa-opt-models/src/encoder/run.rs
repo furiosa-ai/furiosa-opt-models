@@ -1,7 +1,7 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
 use super::{Clip, Image, LoadedHbm, LoadedHost, Served};
 use crate::decoder::Rows;
-use crate::{Function, Hbm, Tensor, entry};
+use crate::{Hbm, Tensor, entry};
 use furiosa_opt_kernels::Module;
 use furiosa_opt_kernels::load::{Checkpoint, Context, Load, LoadError};
 use furiosa_opt_kernels::models::vision_language::media as encoder_model;
@@ -208,9 +208,10 @@ trait EmbedsVision<E, R>:
     + Send
     + Sync
     + for<'x, 's> Module<
-        Patches<'x, E, R>,
-        (),
-        &'s mut <E as encoder_model::Vision>::VisionState,
+        (
+            Patches<'x, E, R>,
+            &'s mut <E as encoder_model::Vision>::VisionState,
+        ),
         Output = (),
     >
 where
@@ -228,9 +229,10 @@ where
         + Send
         + Sync
         + for<'x, 's> Module<
-            Patches<'x, E, R>,
-            (),
-            &'s mut <E as encoder_model::Vision>::VisionState,
+            (
+                Patches<'x, E, R>,
+                &'s mut <E as encoder_model::Vision>::VisionState,
+            ),
             Output = (),
         >,
 {
@@ -241,9 +243,10 @@ trait EmbedsAudio<E, R>:
     + Send
     + Sync
     + for<'x, 's> Module<
-        Frames<'x, E, R>,
-        (),
-        &'s mut <E as encoder_model::Audio>::AudioState,
+        (
+            Frames<'x, E, R>,
+            &'s mut <E as encoder_model::Audio>::AudioState,
+        ),
         Output = (),
     >
 where
@@ -261,9 +264,10 @@ where
         + Send
         + Sync
         + for<'x, 's> Module<
-            Frames<'x, E, R>,
-            (),
-            &'s mut <E as encoder_model::Audio>::AudioState,
+            (
+                Frames<'x, E, R>,
+                &'s mut <E as encoder_model::Audio>::AudioState,
+            ),
             Output = (),
         >,
 {
@@ -511,13 +515,8 @@ where
     let model: E::View<'_> =
         Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
     let input = (&patches, &x, &y, &mut rows);
-    Function::new(&model, entry::one)
-        .prepare(
-            device,
-            (),
-            &mut <E as encoder_model::Vision>::VisionState::default(),
-            input,
-        )
+    let mut state = <E as encoder_model::Vision>::VisionState::default();
+    furiosa_opt_std::prelude::launch(entry::one, (device, &model, (input, &mut state)))
         .output(&mut ())
         .submit()
         .accepted()
@@ -541,18 +540,16 @@ where
     let mut rows: LaunchTensor<R, <E as encoder_model::Encoder>::Text> = alias(&launch.output, ..)?;
     let model: E::View<'_> =
         Load::load(&mut Context::new(None), encoder).map_err(io::Error::other)?;
-    Function::new(&model, entry::one)
-        .prepare(
-            device,
-            (),
-            &mut <E as encoder_model::Audio>::AudioState::default(),
-            (&frames, &mut rows),
-        )
-        .output(&mut ())
-        .submit()
-        .accepted()
-        .map(drop)
-        .map_err(io::Error::other)?;
+    let mut state = <E as encoder_model::Audio>::AudioState::default();
+    furiosa_opt_std::prelude::launch(
+        entry::one,
+        (device, &model, ((&frames, &mut rows), &mut state)),
+    )
+    .output(&mut ())
+    .submit()
+    .accepted()
+    .map(drop)
+    .map_err(io::Error::other)?;
     launch.rows()
 }
 

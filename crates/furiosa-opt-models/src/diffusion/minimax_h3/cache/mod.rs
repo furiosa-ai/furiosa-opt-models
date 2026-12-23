@@ -70,49 +70,41 @@ pub(super) fn prime<
     Loadable::<(
         &mut Device,
         &kernel::Modulation<'_, '_>,
-        (),
-        &mut kernel::Modulations,
-        &stage::EmbeddedTime,
+        (&stage::EmbeddedTime, &mut kernel::Modulations),
     )>::load(kernel::modulate, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
         &kernel::Norm<'_, '_>,
-        &request::Inputs<R, K, T, A, V>,
-        &mut Hidden<R>,
-        (&Hidden<R>, &kernel::NormTables),
+        (
+            (&Hidden<R>, &kernel::NormTables),
+            &request::Inputs<R, K, T, A, V>,
+            &mut Hidden<R>,
+        ),
     )>::load(kernel::norm, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
         &kernel::L1,
-        &request::Inputs<R, K, T, A, V>,
-        &mut (),
-        (&Hidden<R>, &Hidden<R>),
+        ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
     )>::load(kernel::l1, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
         &rows::Add,
-        &request::Inputs<R, K, T, A, V>,
-        &mut (),
-        (&Hidden<R>, &Hidden<R>),
+        ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
     )>::load(crate::entry::four, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
         &rows::Subtract,
-        &request::Inputs<R, K, T, A, V>,
-        &mut (),
-        (&Hidden<R>, &Hidden<R>),
+        ((&Hidden<R>, &Hidden<R>), &request::Inputs<R, K, T, A, V>),
     )>::load(crate::entry::four, device)
     .map_err(io::Error::other)?;
     Loadable::<(
         &mut Device,
         &rows::Copy,
-        &request::Inputs<R, K, T, A, V>,
-        &mut Hidden<R>,
-        &Hidden<R>,
+        (&Hidden<R>, &request::Inputs<R, K, T, A, V>, &mut Hidden<R>),
     )>::load(crate::entry::four, device)
     .map_err(io::Error::other)?;
     Ok(())

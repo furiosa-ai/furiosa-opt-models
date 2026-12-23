@@ -1,6 +1,5 @@
 use super::*;
 use crate::Begin;
-use crate::Op;
 use crate::ops::normalization::span;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
@@ -10,7 +9,7 @@ use core::marker::PhantomData;
 pub(super) struct FetchScales;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<&'a Scale<Hidden, Intermediate, Rows>> for FetchScales
+    Module<&'a Scale<Hidden, Intermediate, Rows>> for FetchScales
 {
     type Output = PanelScale<Hidden, Intermediate, Rows>;
 
@@ -34,7 +33,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
 pub(super) struct Project;
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         (
             &'a Down<Hidden, Intermediate>,
             &'a Activation<Hidden, Intermediate, Rows>,
@@ -226,7 +225,7 @@ type Scaled<'a, Hidden, Intermediate, Rows> = (
 );
 
 impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
-    Op<Scaled<'a, Hidden, Intermediate, Rows>> for Rescale<Rows>
+    Module<Scaled<'a, Hidden, Intermediate, Rows>> for Rescale<Rows>
 {
     type Output = Partial<Hidden, Intermediate, Rows>;
 
@@ -292,7 +291,8 @@ type Spilled<Intermediate, Rows> = (
 
 /// A tile's product staged for the down projection, then the first down panel landed.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<Begin<Live<Halves<Intermediate, Rows>, Capacity>>> for DownWeights<Hidden, Intermediate>
+    Module<Begin<Live<Halves<Intermediate, Rows>, Capacity>>>
+    for DownWeights<Hidden, Intermediate>
 {
     type Output = Staging<Intermediate, Rows, Down<Hidden, Intermediate>>;
 
@@ -315,7 +315,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
 /// A tile's product staged for the down projection whose first down panel lands in a place of
 /// its own, which its exchange step reads.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<Begin<(Live<Halves<Intermediate, Rows>, Capacity>, ())>>
+    Module<Begin<(Live<Halves<Intermediate, Rows>, Capacity>, ())>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = Staging<Intermediate, Rows, ()>;
@@ -360,16 +360,21 @@ pub struct Ready<
 
 /// The down projection of a staged product, its second and third down panels landing between its
 /// first panels' work, and its row halves summed once exchanged.
-impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<Live<Staging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>>
-    for DownWeights<Hidden, Intermediate>
+impl<'x, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
+    Module<(
+        Live<Staging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>,
+        &'x mut (),
+    )> for DownWeights<Hidden, Intermediate>
 {
     type Output = Owned<Hidden, Rows>;
 
     fn forward(
         &self,
         context: &mut Device,
-        staging: Live<Staging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>,
+        (staging, ()): (
+            Live<Staging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>,
+            &'x mut (),
+        ),
     ) -> Self::Output {
         const { assert!(<m![{ Out<Intermediate> } / 64]>::SIZE == Panels::SIZE) };
         let (live, rows) = (staging.count::<axis::Rows<128>>(), staging.rows());
@@ -416,7 +421,7 @@ type Pending<Intermediate, Rows> = (
 /// landed beforehand and its third still to land, and with it a larger product's third input:
 /// that copy's cluster sync would hold back the third panel's transfer behind it.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName, F>
-    Op<Live<(Staging<Intermediate, Rows, F>, Down<Hidden, Intermediate>), Capacity>>
+    Module<Live<(Staging<Intermediate, Rows, F>, Down<Hidden, Intermediate>), Capacity>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = (
@@ -459,7 +464,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
 /// A down projection whose inputs landed, with its third weight panel, landed behind them, and a
 /// larger product's third input copied behind that panel.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, F>
-    Op<(
+    Module<(
         (
             Ready<Hidden, Intermediate, Rows, (), F>,
             Pending<Intermediate, Rows>,
@@ -497,7 +502,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, F>
 /// The down projection of a staged product whose weights and inputs landed, up to the exchange of
 /// its row halves.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<Begin<Live<Ready<Hidden, Intermediate, Rows>, Capacity>>>
+    Module<Begin<Live<Ready<Hidden, Intermediate, Rows>, Capacity>>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = Exchange<Hidden, Intermediate, Rows>;
@@ -526,7 +531,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
 /// The down projection of a staged product whose weights and inputs landed, its first weight
 /// panel in the place `first`, up to the exchange of its row halves.
 impl<'f, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<
+    Module<
         Begin<
             Live<
                 (
@@ -573,15 +578,21 @@ impl<'f, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: Axi
 }
 
 /// An exchange's row halves summed: the span's rows.
-impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<Live<Exchange<Hidden, Intermediate, Rows>, Capacity>> for DownWeights<Hidden, Intermediate>
+impl<'x, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
+    Module<(
+        Live<Exchange<Hidden, Intermediate, Rows>, Capacity>,
+        &'x mut (),
+    )> for DownWeights<Hidden, Intermediate>
 {
     type Output = Owned<Hidden, Rows>;
 
     fn forward(
         &self,
         context: &mut Device,
-        exchange: Live<Exchange<Hidden, Intermediate, Rows>, Capacity>,
+        (exchange, ()): (
+            Live<Exchange<Hidden, Intermediate, Rows>, Capacity>,
+            &'x mut (),
+        ),
     ) -> Self::Output {
         exchange.into_value().summed(context)
     }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::Op;
+use crate::Module;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::vector::{Silu as _, Zip};
 use crate::tensor::live::Live;
@@ -23,7 +23,7 @@ pub(super) type Halves<Intermediate, Rows> = DmTensor<
 /// `bf16(bf16(silu(gate)) * up)` of a span's gate and up projections, the live rows' row groups,
 /// in the order the down projection stages them.
 impl<Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<
+    Module<
         Live<
             (
                 Projection<Intermediate, Rows>,
@@ -77,7 +77,7 @@ impl<Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
 pub(crate) struct Multiply;
 
 impl<'a, Intermediate: AxisName, Rows: AxisName>
-    Op<(
+    Module<(
         (
             &'a Projection<Intermediate, Rows>,
             &'a Projection<Intermediate, Rows>,

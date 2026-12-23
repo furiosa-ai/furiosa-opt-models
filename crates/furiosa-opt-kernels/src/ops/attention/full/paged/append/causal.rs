@@ -1,6 +1,6 @@
 use super::*;
 use crate::Begin;
-use crate::{Module, Op};
+use crate::Module;
 
 /// Seeds a group's state from its own fresh keys under the block's causal mask.
 pub(super) struct CausalBlock<T>(pub(super) PhantomData<T>);
@@ -26,7 +26,7 @@ impl<
     W: AxisName,
     Q: QueryTiles<KvHeads, Groups, Head>,
 >
-    Op<
+    Module<
         Begin<(
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
@@ -69,7 +69,7 @@ impl<
     C: state::Tiles<KvHeads, Groups, Head>,
     R: state::Tiles<KvHeads, Groups, Head>,
 >
-    Op<(
+    Module<(
         Scored<KvHeads, Groups, Head, T>,
         (
             &mut Load<'_, '_, KvHeads, Groups, Head, All, W, T::Fresh>,
@@ -109,32 +109,25 @@ impl<
     G: Fn() -> usize,
     H,
     S,
-    Env: Copy,
 >
-    Module<
+    Module<(
+        &Input<'_, KvHeads, Groups, Head, All, W>,
         (
-            &Input<'_, KvHeads, Groups, Head, All, W>,
-            (
-                fresh::Keys<KvHeads, Groups, Head>,
-                &mut Load<'_, '_, KvHeads, Groups, Head, All, W, T::Fresh>,
-            ),
-            &Q,
-            (&mut C, &mut R),
-            (G, (&H, &mut S), usize),
+            fresh::Keys<KvHeads, Groups, Head>,
+            &mut Load<'_, '_, KvHeads, Groups, Head, All, W, T::Fresh>,
         ),
-        Env,
-        &mut (),
-    > for CausalBlock<T>
+        &Q,
+        (&mut C, &mut R),
+        (G, (&H, &mut S), usize),
+    )> for CausalBlock<T>
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = GroupMask<KvHeads, Groups, Head, T>;
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         (input, (key, source), queries, state, (guest, (boundary, place), keeps)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
@@ -149,16 +142,14 @@ where
         let scored = Module::forward(
             &self,
             &mut *context,
-            env,
-            &mut (),
             Begin((input, (key, &mut *source), queries)),
         );
         // Behind the block's key and mask loads, where a group's queue idles through its softmax.
         for _ in 0..keeps {
             for _ in 0..guest() {
-                boundary.forward(&mut *context, env, &mut (), &mut *place);
+                boundary.forward(&mut *context, &mut *place);
             }
         }
-        Module::forward(&self, context, env, &mut (), (scored, (source, state)))
+        Module::forward(&self, context, (scored, (source, state)))
     }
 }

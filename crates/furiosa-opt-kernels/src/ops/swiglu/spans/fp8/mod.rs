@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::Begin;
-use crate::Op;
+use crate::Module;
 use crate::load::{Context, Load, LoadError};
 use crate::modules::generic::collection::View;
 use crate::ops::normalization::span::Owned;
@@ -259,7 +259,7 @@ where
 type Channels<I, Rows, D = f32> = DmTensor<D, Chip, Cluster<I>, Slice<I, Rows>, m![{ Out<I> }]>;
 
 /// Gate/up weight pair `panel`, the weights of 1024 inputs, written on chip.
-impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
+impl<Hidden: AxisName, Intermediate: AxisName> Module<Begin<usize>>
     for GateUpWeights<Hidden, Intermediate>
 {
     type Output = GateUp<Hidden, Intermediate>;
@@ -270,7 +270,7 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
 }
 
 /// The first gate/up weight pair, which needs no rows: it is copied while the rows travel.
-impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<()>>
+impl<Hidden: AxisName, Intermediate: AxisName> Module<Begin<()>>
     for GateUpWeights<Hidden, Intermediate>
 {
     type Output = GateUp<Hidden, Intermediate>;
@@ -282,7 +282,7 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<()>>
 
 /// Down weight panel `panel`, the weights of 64 inputs of each slice's output block, written on
 /// chip.
-impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
+impl<Hidden: AxisName, Intermediate: AxisName> Module<Begin<usize>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = Down<Hidden, Intermediate>;
@@ -297,7 +297,7 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<usize>>
     }
 }
 
-impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<Begin<()>>>
+impl<Hidden: AxisName, Intermediate: AxisName> Module<Begin<Begin<()>>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = Down<Hidden, Intermediate>;
@@ -308,7 +308,7 @@ impl<Hidden: AxisName, Intermediate: AxisName> Op<Begin<Begin<()>>>
 }
 
 /// The first down weight panel written into its place.
-impl<Hidden: AxisName, Intermediate: AxisName> Op<&mut Down<Hidden, Intermediate>>
+impl<Hidden: AxisName, Intermediate: AxisName> Module<&mut Down<Hidden, Intermediate>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = ();

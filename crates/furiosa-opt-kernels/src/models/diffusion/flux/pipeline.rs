@@ -65,39 +65,33 @@ pub mod encode {
         Text: AxisName,
         Patches: AxisName,
         Env: Copy,
-    > Module<&mut Context<C, T, R>, Env, &'s mut (ClipState, T5State)> for Model<Clip, T5, Rotary>
+    > Module<(&mut Context<C, T, R>, Env, &'s mut (ClipState, T5State))> for Model<Clip, T5, Rotary>
     where
-        Clip: for<'i> Module<&'i mut C, Env, &'s mut ClipState, Output = Vector<Width<768>>>,
-        T5: for<'i> Module<&'i mut T, Env, &'s mut T5State, Output = Rows<Width<4096>, Text>>,
-        Rotary: for<'x, 'd> crate::Module<&'x R, Env, &'d mut (), Output = Phases<Patches, Text>>,
+        Clip: for<'i> Module<(&'i mut C, Env, &'s mut ClipState), Output = Vector<Width<768>>>,
+        T5: for<'i> Module<(&'i mut T, Env, &'s mut T5State), Output = Rows<Width<4096>, Text>>,
+        Rotary: for<'x> crate::Module<&'x R, Output = Phases<Patches, Text>>,
     {
         type Output = Condition<Text, Patches>;
 
         fn forward(
             &self,
             device: &mut Device,
-            env: Env,
-            (clip, t5): &'s mut (ClipState, T5State),
-            context: &mut Context<C, T, R>,
+            (context, env, (clip, t5)): (&mut Context<C, T, R>, Env, &'s mut (ClipState, T5State)),
         ) -> Self::Output {
             let pooled = self
                 .clip
-                .forward(&mut *device, env, clip, &mut context.clip);
-            let tokens = self.t5.forward(&mut *device, env, t5, &mut context.t5);
-            let phases = self
-                .rotary
-                .forward(device, env, &mut (), &context.coordinates);
+                .forward(&mut *device, (&mut context.clip, env, clip));
+            let tokens = self.t5.forward(&mut *device, (&mut context.t5, env, t5));
+            let phases = self.rotary.forward(device, &context.coordinates);
             (Encoded { tokens, pooled }, phases)
         }
     }
 
     impl<'s, Clip, T5, Rotary, C, T, R, S, Text: AxisName, Patches: AxisName, Env: Copy>
-        Module<Context<C, T, R>, Env, &'s mut S> for Model<Clip, T5, Rotary>
+        Module<(Context<C, T, R>, Env, &'s mut S)> for Model<Clip, T5, Rotary>
     where
         Self: for<'i> Module<
-                &'i mut Context<C, T, R>,
-                Env,
-                &'s mut S,
+                (&'i mut Context<C, T, R>, Env, &'s mut S),
                 Output = Condition<Text, Patches>,
             >,
     {
@@ -106,11 +100,9 @@ pub mod encode {
         fn forward(
             &self,
             device: &mut Device,
-            env: Env,
-            state: &'s mut S,
-            mut context: Context<C, T, R>,
+            (mut context, env, state): (Context<C, T, R>, Env, &'s mut S),
         ) -> Self::Output {
-            self.forward(device, env, state, &mut context)
+            self.forward(device, (&mut context, env, state))
         }
     }
 
@@ -118,12 +110,10 @@ pub mod encode {
     #[derive(Clone, Copy, Default, DeviceSend)]
     pub struct UnprojectedPool;
 
-    impl<X> !crate::Op<X> for UnprojectedPool {}
-
-    impl<X, Env> Module<X, Env, &mut ()> for UnprojectedPool {
+    impl<X> Module<X> for UnprojectedPool {
         type Output = X;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+        fn forward(&self, _: &mut Device, input: X) -> X {
             input
         }
     }
@@ -189,23 +179,14 @@ pub mod encode {
 #[derive(DeviceSend)]
 pub struct Prepare(pub Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>);
 
-impl<I> !crate::Op<I> for Prepare {}
-
-impl<'s, N, C, O, PackState, Env: Copy> Module<(N, C), Env, &'s mut ((), PackState)> for Prepare
+impl<N, C, O, Env> Module<((N, C), Env, &mut ())> for Prepare
 where
-    Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>:
-        for<'n> Module<&'n N, Env, &'s mut PackState, Output = O>,
+    Pack<Width<64>, Width<2>, Width<2>, ChannelFirst>: for<'n> Module<&'n N, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((), pack): &'s mut ((), PackState),
-        (noise, _): (N, C),
-    ) -> O {
-        self.0.forward(device, env, pack, &noise)
+    fn forward(&self, device: &mut Device, ((noise, _), _, _): ((N, C), Env, &mut ())) -> O {
+        self.0.forward(device, &noise)
     }
 }
 
@@ -226,16 +207,18 @@ pub mod predict {
     }
 
     impl<G: Guidance, P: Borrow<Context<G>>, Env: Copy>
-        Module<(&Sample, (&Condition, P)), Env, &mut ()> for Model<G>
+        Module<((&Sample, (&Condition, P)), Env, &mut ())> for Model<G>
     {
         type Output = Sample;
 
         fn forward(
             &self,
             device: &mut Device,
-            _: Env,
-            _: &mut (),
-            (sample, ((encoded, phases), context)): (&Sample, (&Condition, P)),
+            ((sample, ((encoded, phases), context)), _, _): (
+                (&Sample, (&Condition, P)),
+                Env,
+                &mut (),
+            ),
         ) -> Sample {
             let context = context.borrow();
             let guidance = G::map(&self.guidance, &mut *device, &context.guidance);
@@ -246,14 +229,11 @@ pub mod predict {
             };
             self.transformer.forward(
                 device,
-                (((&attention, ()), &attention), ()),
-                &mut (
-                    Default::default(),
-                    Default::default(),
-                    (Default::default(), [Default::default(); _]),
-                    Default::default(),
+                (
+                    (sample, encoded, (&context.time, &guidance)),
+                    (((&attention, ()), &attention), ()),
+                    &mut ((), (), (Default::default(), [Default::default(); _]), ()),
                 ),
-                (sample, encoded, (&context.time, &guidance)),
             )
         }
     }
@@ -279,21 +259,17 @@ pub mod predict {
     }
 
     /// The sample, condition and per-step values a launch's input holds.
-    impl<G: Guidance, Env: Copy> Module<&mut Input<G>, Env, &mut ()> for Model<G> {
+    impl<G: Guidance> Module<&mut Input<G>> for Model<G> {
         type Output = Sample;
 
-        fn forward(
-            &self,
-            device: &mut Device,
-            env: Env,
-            _: &mut (),
-            input: &mut Input<G>,
-        ) -> Sample {
+        fn forward(&self, device: &mut Device, input: &mut Input<G>) -> Sample {
             self.forward(
                 device,
-                env,
-                &mut (),
-                (&input.sample, (&input.condition, &input.context)),
+                (
+                    (&input.sample, (&input.condition, &input.context)),
+                    (),
+                    &mut (),
+                ),
             )
         }
     }
@@ -312,40 +288,32 @@ pub struct Decode {
     pub denormalize: Denormalize,
 }
 
-impl<I> !crate::Op<I> for Decode {}
-
-impl<'s, I, U, R, D, O, UnpatchState, RescaleState, DecoderState, DenormalizeState, Env: Copy>
-    Module<
-        I,
-        Env,
-        &'s mut (
-            UnpatchState,
-            (RescaleState, (DecoderState, DenormalizeState)),
-        ),
-    > for Decode
+impl<I, U, R, D, O> Module<I> for Decode
 where
     Unpatch<autoencoder::Channels<16>, Height, Columns, Width<2>, Width<2>, ChannelFirst>:
-        Module<I, Env, &'s mut UnpatchState, Output = U>,
-    Rescale: for<'u> Module<&'u U, Env, &'s mut RescaleState, Output = R>,
-    Decoder: for<'r> Module<&'r R, Env, &'s mut DecoderState, Output = D>,
-    Denormalize: for<'d> Module<&'d D, Env, &'s mut DenormalizeState, Output = O>,
+        Module<I, Output = U>,
+    Rescale: for<'u> Module<&'u U, Output = R>,
+    Decoder: for<'r> Module<&'r R, Output = D>,
+    Denormalize: for<'d> Module<&'d D, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (unpatch, (rescale, (decoder, denormalize))): &'s mut (
-            UnpatchState,
-            (RescaleState, (DecoderState, DenormalizeState)),
-        ),
-        input: I,
-    ) -> O {
-        let unpacked = self.unpatch.forward(&mut *device, env, unpatch, input);
-        let rescaled = self.rescale.forward(&mut *device, env, rescale, &unpacked);
-        let decoded = self.decoder.forward(&mut *device, env, decoder, &rescaled);
-        self.denormalize.forward(device, env, denormalize, &decoded)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let unpacked = self.unpatch.forward(&mut *device, input);
+        let rescaled = self.rescale.forward(&mut *device, &unpacked);
+        let decoded = self.decoder.forward(&mut *device, &rescaled);
+        self.denormalize.forward(device, &decoded)
+    }
+}
+
+impl<I, O, Env> Module<(I, Env, &mut ())> for Decode
+where
+    Self: Module<I, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, _, _): (I, Env, &mut ())) -> O {
+        self.forward(device, input)
     }
 }
 

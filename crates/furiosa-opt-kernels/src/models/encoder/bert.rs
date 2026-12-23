@@ -69,32 +69,27 @@ pub struct Encoder<Embedding, Layers> {
     pub layers: Layers,
 }
 
-/// The layers' attention reads the operands' bias in its context; the state holds the embedding's
-/// slot, then one a layer.
+/// The layers' attention reads the operands' bias in its context; the state holds one slot a layer.
 impl<
     's,
     'x,
     Embedding,
     Layer,
-    EmbeddingState,
     LayerState,
     Tokens,
     Width: AxisName,
     Count: AxisName,
     const LAYERS: usize,
-> Module<&'x Operands<Tokens, Count>, (), &'s mut (EmbeddingState, [LayerState; LAYERS])>
+> Module<(&'x Operands<Tokens, Count>, &'s mut [LayerState; LAYERS])>
     for Encoder<Embedding, [Layer; LAYERS]>
 where
-    Embedding: Module<
-            (&'x Tokens, &'x Ids<Count>, &'x Ids<Count>),
-            (),
-            &'s mut EmbeddingState,
-            Output = Rows<Width, Count>,
-        >,
+    Embedding: Module<(&'x Tokens, &'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
     Layer: for<'c> Module<
-            Rows<Width, Count>,
-            &'c attention::Context<&'static (), (), &'x Bias<Count>>,
-            &'s mut LayerState,
+            (
+                Rows<Width, Count>,
+                &'c attention::Context<&'static (), (), &'x Bias<Count>>,
+                &'s mut LayerState,
+            ),
             Output = Rows<Width, Count>,
         >,
 {
@@ -103,14 +98,10 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: (),
-        (embedding, layers): &'s mut (EmbeddingState, [LayerState; LAYERS]),
-        input: &'x Operands<Tokens, Count>,
+        (input, layers): (&'x Operands<Tokens, Count>, &'s mut [LayerState; LAYERS]),
     ) -> Self::Output {
         let hidden = self.embedding.forward(
             &mut *device,
-            env,
-            embedding,
             (&input.tokens, &input.positions, &input.segments),
         );
         let context = attention::Context {
@@ -118,7 +109,22 @@ where
             write: (),
             read: &input.bias,
         };
-        self.layers.forward(device, &context, layers, hidden)
+        self.layers.forward(device, (hidden, &context, layers))
+    }
+}
+
+impl<'x, Embedding, Layer, Tokens, Width: AxisName, Count: AxisName, const LAYERS: usize>
+    Module<&'x Operands<Tokens, Count>> for Encoder<Embedding, [Layer; LAYERS]>
+where
+    Self: for<'s> Module<
+            (&'x Operands<Tokens, Count>, &'s mut [(); LAYERS]),
+            Output = Rows<Width, Count>,
+        >,
+{
+    type Output = Rows<Width, Count>;
+
+    fn forward(&self, device: &mut Device, input: &'x Operands<Tokens, Count>) -> Self::Output {
+        self.forward(device, (input, &mut [(); LAYERS]))
     }
 }
 
@@ -160,21 +166,18 @@ pub struct Pooler<Width: AxisName> {
     pub activation: Tanh,
 }
 
-impl<I, Width: AxisName> !crate::Op<I> for Pooler<Width> {}
-
-impl<I, CastOut, DenseOut, Out, Width: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for Pooler<Width>
+impl<I, CastOut, DenseOut, Out, Width: AxisName> Module<I> for Pooler<Width>
 where
-    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
-    Linear<Width, Width, f32>: for<'x, 's> Module<&'x CastOut, Env, &'s mut (), Output = DenseOut>,
-    Tanh: for<'x, 's> Module<&'x DenseOut, Env, &'s mut (), Output = Out>,
+    Cast<f32>: Module<I, Output = CastOut>,
+    Linear<Width, Width, f32>: for<'x> Module<&'x CastOut, Output = DenseOut>,
+    Tanh: for<'x> Module<&'x DenseOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, env, &mut (), input);
-        let dense = self.dense.forward(&mut *device, env, &mut (), &cast);
-        self.activation.forward(device, env, &mut (), &dense)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, input);
+        let dense = self.dense.forward(&mut *device, &cast);
+        self.activation.forward(device, &dense)
     }
 }
 
@@ -185,19 +188,16 @@ pub struct Classifier<Width: AxisName, Labels: AxisName> {
     pub head: Linear<Width, Labels, f32>,
 }
 
-impl<I, Width: AxisName, Labels: AxisName> !crate::Op<I> for Classifier<Width, Labels> {}
-
-impl<I, Pooled, Out, Width: AxisName, Labels: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for Classifier<Width, Labels>
+impl<I, Pooled, Out, Width: AxisName, Labels: AxisName> Module<I> for Classifier<Width, Labels>
 where
-    Pooler<Width>: for<'s> Module<I, Env, &'s mut (), Output = Pooled>,
-    Linear<Width, Labels, f32>: for<'x, 's> Module<&'x Pooled, Env, &'s mut (), Output = Out>,
+    Pooler<Width>: Module<I, Output = Pooled>,
+    Linear<Width, Labels, f32>: for<'x> Module<&'x Pooled, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let pooled = self.pooler.forward(&mut *device, env, &mut (), input);
-        self.head.forward(device, env, &mut (), &pooled)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let pooled = self.pooler.forward(&mut *device, input);
+        self.head.forward(device, &pooled)
     }
 }
 
@@ -208,19 +208,17 @@ pub struct TokenClassifier<Width: AxisName, Labels: AxisName> {
     pub head: Linear<Width, Labels, f32>,
 }
 
-impl<I, Width: AxisName, Labels: AxisName> !crate::Op<I> for TokenClassifier<Width, Labels> {}
-
-impl<I, CastOut, Out, Width: AxisName, Labels: AxisName, Env: Copy> Module<I, Env, &mut ()>
+impl<I, CastOut, Out, Width: AxisName, Labels: AxisName> Module<I>
     for TokenClassifier<Width, Labels>
 where
-    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
-    Linear<Width, Labels, f32>: for<'x, 's> Module<&'x CastOut, Env, &'s mut (), Output = Out>,
+    Cast<f32>: Module<I, Output = CastOut>,
+    Linear<Width, Labels, f32>: for<'x> Module<&'x CastOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, env, &mut (), input);
-        self.head.forward(device, env, &mut (), &cast)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, input);
+        self.head.forward(device, &cast)
     }
 }
 
@@ -236,25 +234,22 @@ pub struct MaskedHead<Width: AxisName, Vocabulary: AxisName> {
     >,
 }
 
-impl<I, Width: AxisName, Vocabulary: AxisName> !crate::Op<I> for MaskedHead<Width, Vocabulary> {}
-
-impl<I, CastOut, Out, Width: AxisName, Vocabulary: AxisName, Env: Copy> Module<I, Env, &mut ()>
+impl<I, CastOut, Out, Width: AxisName, Vocabulary: AxisName> Module<I>
     for MaskedHead<Width, Vocabulary>
 where
-    Cast<f32>: for<'s> Module<I, Env, &'s mut (), Output = CastOut>,
+    Cast<f32>: Module<I, Output = CastOut>,
     language::MaskedHead<
         Linear<Width, Width, f32>,
         Gelu,
         Norm<Width, f32>,
         Linear<Width, Vocabulary, f32>,
-    >: for<'x, 's> Module<&'x CastOut, Env, &'s mut ((), ((), ((), ()))), Output = Out>,
+    >: for<'x> Module<&'x CastOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let cast = self.cast.forward(&mut *device, env, &mut (), input);
-        self.head
-            .forward(device, env, &mut ((), ((), ((), ()))), &cast)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let cast = self.cast.forward(&mut *device, input);
+        self.head.forward(device, &cast)
     }
 }
 

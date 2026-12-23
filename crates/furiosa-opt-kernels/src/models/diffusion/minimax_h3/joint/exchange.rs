@@ -36,27 +36,17 @@ where
     }
 }
 
-impl<I, L, G, const N: usize> !crate::Op<I> for ExchangedPrefix<'_, L, G, N> {}
-
-impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, E, State, O, const N: usize>
-    Module<&'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>, E, State>
-    for ExchangedPrefix<'_, L, G, N>
+impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, O, const N: usize>
+    Module<&'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>> for ExchangedPrefix<'_, L, G, N>
 where
     Parallel<N>: Placement,
-    L: for<'x, 'v> Module<
-            &'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>,
-            E,
-            State,
-            Output = Live<O, R>,
-        >,
+    L: for<'x, 'v> Module<&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, Output = Live<O, R>>,
 {
     type Output = Live<O, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: E,
-        state: State,
         input: &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
     ) -> Self::Output {
         let mut exchanged = Local::<R, W, N>::new();
@@ -66,7 +56,42 @@ where
             &mut exchanged,
         );
         self.operation
-            .forward(device, env, state, &input.prefix().with(&exchanged))
+            .forward(device, &input.prefix().with(&exchanged))
+    }
+}
+
+impl<'i, 'p, R: AxisName, W: AxisName, G: Extents, L, E, State, O, const N: usize>
+    Module<(
+        &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
+        E,
+        State,
+    )> for ExchangedPrefix<'_, L, G, N>
+where
+    Parallel<N>: Placement,
+    L: for<'x, 'v> Module<
+            (&'v BlockPrefix<&'x Local<R, W, N>, R, Rows<256>>, E, State),
+            Output = Live<O, R>,
+        >,
+{
+    type Output = Live<O, R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, env, state): (
+            &'p PrefixPlan<&'i Split<R, W, N>, R, G, Rows<256>>,
+            E,
+            State,
+        ),
+    ) -> Self::Output {
+        let mut exchanged = Local::<R, W, N>::new();
+        Exchange::<Parallel<N>>::default().write_prefix::<bf16, R, W, G, Rows<256>>(
+            device,
+            input,
+            &mut exchanged,
+        );
+        self.operation
+            .forward(device, (&input.prefix().with(&exchanged), env, state))
     }
 }
 
@@ -114,16 +139,15 @@ mod tests {
     /// witnesses that the view passes a non-Copy environment and mutable child state through.
     struct Writing<L>(L);
 
-    impl<I, L> !crate::Op<I> for Writing<L> {}
-
     impl<'i, 'p, 'e, 's, R: AxisName, I: AxisName, O: AxisName, L>
-        Module<&'p BlockPrefix<&'i Local<R, I>, R, B>, Reader<'e>, &'s mut State<R, O>>
-        for Writing<L>
+        Module<(
+            &'p BlockPrefix<&'i Local<R, I>, R, B>,
+            Reader<'e>,
+            &'s mut State<R, O>,
+        )> for Writing<L>
     where
-        L: for<'x, 'v, 'o, 'u> Module<
+        L: for<'x, 'v, 'o> Module<
                 (&'v BlockPrefix<&'x Local<R, I>, R, B>, &'o mut Local<R, O>),
-                (),
-                &'u mut (),
                 Output = Live<(), R>,
             >,
     {
@@ -132,14 +156,16 @@ mod tests {
         fn forward(
             &self,
             device: &mut Device,
-            env: Reader<'e>,
-            state: &'s mut State<R, O>,
-            input: &'p BlockPrefix<&'i Local<R, I>, R, B>,
+            (input, env, state): (
+                &'p BlockPrefix<&'i Local<R, I>, R, B>,
+                Reader<'e>,
+                &'s mut State<R, O>,
+            ),
         ) -> Self::Output {
             env.0
                 .view()
                 .to_hbm_view(&mut device.tdma, state.1.view_mut());
-            self.0.forward(device, (), &mut (), (input, &mut state.0))
+            self.0.forward(device, (input, &mut state.0))
         }
     }
 
@@ -154,7 +180,7 @@ mod tests {
     ) {
         let prefix = blocks.read().with(input);
         let model = Exchanged::<_, Parallel<4>>::new(Writing(&weights.operation));
-        ExchangedPrefix::<_, G, 4>::new(&model).forward(device, Reader(env), state, &prefix);
+        ExchangedPrefix::<_, G, 4>::new(&model).forward(device, (&prefix, Reader(env), state));
     }
 
     #[device(chip = 4)]
@@ -166,7 +192,7 @@ mod tests {
     ) -> Local<R, O> {
         let prefix = blocks.read().with(input);
         ExchangedPrefix::<_, ExtentRange<S, S, B>, 4>::new(weights)
-            .forward(device, (), &mut (), &prefix)
+            .forward(device, &prefix)
             .into_value()
     }
 

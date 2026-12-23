@@ -66,27 +66,24 @@ pub struct Frontend<M: AxisName, W: AxisName> {
     pub conv2: Convolution<Temporal<W, W, Kernel>, Bias<W, m![1]>, 2>,
 }
 
-impl<I, M: AxisName, W: AxisName> !crate::Op<I> for Frontend<M, W> {}
-
-impl<I, Conv1Out, Act1Out, Conv2Out, Act2Out, Out, M: AxisName, W: AxisName, Env: Copy>
-    Module<I, Env, &mut ()> for Frontend<M, W>
+impl<I, Conv1Out, Act1Out, Conv2Out, Act2Out, Out, M: AxisName, W: AxisName> Module<I>
+    for Frontend<M, W>
 where
-    Convolution<Temporal<M, W, Kernel>, Bias<W, m![1]>>:
-        for<'s> Module<I, Env, &'s mut (), Output = Conv1Out>,
-    Gelu: for<'x, 's> Module<&'x Conv1Out, Env, &'s mut (), Output = Act1Out>
-        + for<'x, 's> Module<&'x Conv2Out, Env, &'s mut (), Output = Act2Out>,
+    Convolution<Temporal<M, W, Kernel>, Bias<W, m![1]>>: Module<I, Output = Conv1Out>,
+    Gelu: for<'x> Module<&'x Conv1Out, Output = Act1Out>
+        + for<'x> Module<&'x Conv2Out, Output = Act2Out>,
     Convolution<Temporal<W, W, Kernel>, Bias<W, m![1]>, 2>:
-        for<'x, 's> Module<&'x Act1Out, Env, &'s mut (), Output = Conv2Out>,
-    Transpose: for<'x, 's> Module<&'x Act2Out, Env, &'s mut (), Output = Out>,
+        for<'x> Module<&'x Act1Out, Output = Conv2Out>,
+    Transpose: for<'x> Module<&'x Act2Out, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let hidden = self.conv1.forward(&mut *device, env, &mut (), input);
-        let hidden = Gelu.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = self.conv2.forward(&mut *device, env, &mut (), &hidden);
-        let hidden = Gelu.forward(&mut *device, env, &mut (), &hidden);
-        Transpose.forward(device, env, &mut (), &hidden)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let hidden = self.conv1.forward(&mut *device, input);
+        let hidden = Gelu.forward(&mut *device, &hidden);
+        let hidden = self.conv2.forward(&mut *device, &hidden);
+        let hidden = Gelu.forward(&mut *device, &hidden);
+        Transpose.forward(device, &hidden)
     }
 }
 
@@ -108,18 +105,16 @@ pub struct Query<W: AxisName> {
     pub scale: Scale,
 }
 
-impl<I, W: AxisName> !crate::Op<I> for Query<W> {}
-
-impl<I, Projected, Out, W: AxisName, Env: Copy> Module<I, Env, &mut ()> for Query<W>
+impl<I, Projected, Out, W: AxisName> Module<I> for Query<W>
 where
-    Linear<W, W>: for<'s> Module<I, Env, &'s mut (), Output = Projected>,
-    Scale: for<'x, 's> Module<&'x Projected, Env, &'s mut (), Output = Out>,
+    Linear<W, W>: Module<I, Output = Projected>,
+    Scale: for<'x> Module<&'x Projected, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let projected = self.projection.forward(&mut *device, env, &mut (), input);
-        self.scale.forward(device, env, &mut (), &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let projected = self.projection.forward(&mut *device, input);
+        self.scale.forward(device, &projected)
     }
 }
 
@@ -165,18 +160,16 @@ pub struct SourceKeyValue<W: AxisName> {
     pub value: Linear<W, W>,
 }
 
-impl<I, W: AxisName> !crate::Op<I> for SourceKeyValue<W> {}
-
-impl<'x, X, K, V, W: AxisName, Env: Copy> Module<&'x X, Env, &mut ()> for SourceKeyValue<W>
+impl<'x, X, K, V, W: AxisName> Module<&'x X> for SourceKeyValue<W>
 where
-    Linear<W, W, 0>: for<'s> Module<&'x X, Env, &'s mut (), Output = K>,
-    Linear<W, W>: for<'s> Module<&'x X, Env, &'s mut (), Output = V>,
+    Linear<W, W, 0>: Module<&'x X, Output = K>,
+    Linear<W, W>: Module<&'x X, Output = V>,
 {
     type Output = (K, V);
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: &'x X) -> (K, V) {
-        let key = self.key.forward(&mut *device, env, &mut (), input);
-        let value = self.value.forward(device, env, &mut (), input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> (K, V) {
+        let key = self.key.forward(&mut *device, input);
+        let value = self.value.forward(device, input);
         (key, value)
     }
 }

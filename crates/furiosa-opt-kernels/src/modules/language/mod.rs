@@ -61,18 +61,18 @@ pub struct Loop<Body, Norms> {
 }
 
 /// An iteration runs the body with its state slot, then the iteration's norm.
-impl<X, S, Body, Norm, const N: usize, Env: Copy> Collection<X, Env, S> for Loop<Body, [Norm; N]>
+impl<X, S, Body, Norm, const N: usize, Env> Collection<X, Env, S> for Loop<Body, [Norm; N]>
 where
-    Body: Module<X, Env, S, Output = X>,
-    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = X>,
+    Body: Module<(X, Env, S), Output = X>,
+    Norm: for<'x> Module<&'x X, Output = X>,
 {
     type Output = X;
 
     const COUNT: usize = N;
 
     fn apply(&self, device: &mut Device, env: Env, state: S, hidden: X, index: usize) -> X {
-        let hidden = self.body.forward(&mut *device, env, state, hidden);
-        self.norms[index].forward(device, env, &mut (), &hidden)
+        let hidden = self.body.forward(&mut *device, (hidden, env, state));
+        self.norms[index].forward(device, &hidden)
     }
 }
 
@@ -92,23 +92,16 @@ impl<Body, Norm> Normalized<Body, Norm> {
     }
 }
 
-impl<'s, I, Y, Z, BodyState, NormState, Body, Norm, Env: Copy>
-    Module<I, Env, &'s mut (BodyState, NormState)> for Normalized<Body, Norm>
+impl<Args, Y, Z, Body, Norm> Module<Args> for Normalized<Body, Norm>
 where
-    Body: Module<I, Env, &'s mut BodyState, Output = Y>,
-    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = Z>,
+    Body: Module<Args, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (body, norm): &'s mut (BodyState, NormState),
-        input: I,
-    ) -> Z {
-        let hidden = self.body.forward(&mut *device, env, body, input);
-        self.norm.forward(device, env, norm, &hidden)
+    fn forward(&self, device: &mut Device, args: Args) -> Z {
+        let hidden = self.body.forward(&mut *device, args);
+        self.norm.forward(device, &hidden)
     }
 }
 
@@ -140,10 +133,10 @@ mod tests {
 
     struct Step;
 
-    impl<Env> Module<i32, Env, &mut i32> for Step {
+    impl<Env> Module<(i32, Env, &mut i32)> for Step {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, state: &mut i32, hidden: i32) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
             *state += 1;
             hidden + *state
         }
@@ -151,10 +144,10 @@ mod tests {
 
     struct Scale(i32);
 
-    impl<Env> Module<&i32, Env, &mut ()> for Scale {
+    impl Module<&i32> for Scale {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), hidden: &i32) -> i32 {
+        fn forward(&self, _: &mut Device, hidden: &i32) -> i32 {
             hidden * self.0
         }
     }
@@ -172,7 +165,7 @@ mod tests {
             kind: Unrolled,
         };
         let mut state = [10, 20];
-        assert_eq!(iterations.forward(device, (), &mut state, 1), 135);
+        assert_eq!(iterations.forward(device, (1, (), &mut state)), 135);
         assert_eq!(state, [11, 21]);
     }
 }

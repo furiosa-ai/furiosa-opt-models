@@ -5,7 +5,7 @@
 use super::kernel::{Contraction, Tiling};
 use super::projection::{Block, Cluster, OneRow, Partials, Reduced, Slices};
 use crate::{
-    Op,
+    Module,
     tensor::{parallel::Chip, scalar},
 };
 use furiosa_opt_std::prelude::*;
@@ -24,7 +24,7 @@ pub mod tiled;
 pub(crate) type Vector<W> = HbmTensor<bf16, Chip, m![W]>;
 
 /// BF16 inputs enter the contraction as they are.
-impl<I: AxisName> Op<Half<I>> for W4A16 {
+impl<I: AxisName> Module<Half<I>> for W4A16 {
     type Output = Half<I>;
 
     fn forward(&self, _: &mut Device, input: Half<I>) -> Half<I> {
@@ -33,7 +33,7 @@ impl<I: AxisName> Op<Half<I>> for W4A16 {
 }
 
 /// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
-impl<I: AxisName, Y: Memory> Op<Half<I>> for W4A4<Y>
+impl<I: AxisName, Y: Memory> Module<Half<I>> for W4A4<Y>
 where
     Held<Y>: Borrow<Scale>,
 {
@@ -78,13 +78,13 @@ type Packet<I> = DmTensor<f32, Chip, Cluster, Halves<I>, m![1 # 8]>;
 type Elements<O> = m![O % ({ Block<O> }) = 4];
 type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
 
-impl<I: AxisName, O: AxisName, A, K, V, Y: Memory> Op<&Vector<I>>
+impl<I: AxisName, O: AxisName, A, K, V, Y: Memory> Module<&Vector<I>>
     for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
 where
     K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
     V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
     Held<Y>: Borrow<Scale>,
-    A: Op<Half<I>, Output = Half<I>>,
+    A: Module<Half<I>, Output = Half<I>>,
 {
     type Output = Vector<O>;
 

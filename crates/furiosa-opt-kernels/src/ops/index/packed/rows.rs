@@ -1,7 +1,7 @@
 //! Checked transfers from three source allocations into one row prefix.
 
 use super::{Join, Rows};
-use crate::Op;
+use crate::Module;
 use crate::tensor::{live::Live, scalar::Value};
 use core::{fmt, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
@@ -228,7 +228,7 @@ impl<R: AxisName, T: AxisName, A: AxisName, V: AxisName, C: M> RowInputs<R, T, A
 }
 
 impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
-    Op<(
+    Module<(
         (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
         &mut Rows<R, W, C>,
         &RowPlan<R, A, B, D>,
@@ -278,7 +278,7 @@ impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
 }
 
 impl<R: AxisName, A: AxisName, B: AxisName, D: AxisName, W: AxisName, C: M>
-    Op<(
+    Module<(
         (&Rows<A, W, C>, &Rows<B, W, C>, &Rows<D, W, C>),
         &RowPlan<R, A, B, D>,
     )> for Join

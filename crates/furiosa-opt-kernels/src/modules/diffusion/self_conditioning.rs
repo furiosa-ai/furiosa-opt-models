@@ -12,33 +12,52 @@ pub struct SelfConditioning<Norm, Signal, Add, Projection> {
     pub output: Projection,
 }
 
-/// The state is the signal's slot.
-impl<'p, X, Y, Z, S, Norm, Signal, Add, Projection, Env: Copy> Module<(X, Option<&'p X>), Env, S>
+impl<'p, X, Y, Z, Norm, Signal, Add, Projection> Module<(X, Option<&'p X>)>
     for SelfConditioning<Norm, Signal, Add, Projection>
 where
-    Norm: for<'x, 's> Module<&'x X, Env, &'s mut (), Output = Y>,
-    Signal: for<'x> Module<&'x Y, Env, S, Output = Z>,
-    Add: for<'a, 'b, 's> Module<(&'a X, &'b Z), Env, &'s mut (), Output = X>,
-    Projection: for<'x, 's> Module<&'x X, Env, &'s mut (), Output = X>,
+    Norm: for<'x> Module<&'x X, Output = Y>,
+    Signal: for<'x> Module<&'x Y, Output = Z>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Z), Output = X>,
+    Projection: for<'x> Module<&'x X, Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (hidden, previous): (X, Option<&'p X>)) -> Self::Output {
+        match previous {
+            None => hidden,
+            Some(previous) => {
+                let previous = self.norm.forward(&mut *device, previous);
+                let signal = self.signal.forward(&mut *device, &previous);
+                let hidden = self.add.forward(&mut *device, (&hidden, &signal));
+                self.output.forward(device, &hidden)
+            }
+        }
+    }
+}
+
+/// The state is the signal's slot.
+impl<'p, X, Y, Z, S, Norm, Signal, Add, Projection, Env> Module<((X, Option<&'p X>), Env, S)>
+    for SelfConditioning<Norm, Signal, Add, Projection>
+where
+    Norm: for<'x> Module<&'x X, Output = Y>,
+    Signal: for<'x> Module<(&'x Y, Env, S), Output = Z>,
+    Add: for<'a, 'b> Module<(&'a X, &'b Z), Output = X>,
+    Projection: for<'x> Module<&'x X, Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: S,
-        (hidden, previous): (X, Option<&'p X>),
+        ((hidden, previous), env, state): ((X, Option<&'p X>), Env, S),
     ) -> Self::Output {
         match previous {
             None => hidden,
             Some(previous) => {
-                let previous = self.norm.forward(&mut *device, env, &mut (), previous);
-                let signal = self.signal.forward(&mut *device, env, state, &previous);
-                let hidden = self
-                    .add
-                    .forward(&mut *device, env, &mut (), (&hidden, &signal));
-                self.output.forward(device, env, &mut (), &hidden)
+                let previous = self.norm.forward(&mut *device, previous);
+                let signal = self.signal.forward(&mut *device, (&previous, env, state));
+                let hidden = self.add.forward(&mut *device, (&hidden, &signal));
+                self.output.forward(device, &hidden)
             }
         }
     }
@@ -51,25 +70,46 @@ pub struct ConditionedEmbedding<Embedding, Conditioning> {
     pub conditioning: Conditioning,
 }
 
-/// The state holds the embedding's slot, then the self-conditioning's.
-impl<'s, 'x, I, X, EmbeddingState, ConditioningState, Embedding, Conditioning, Env: Copy>
-    Module<(I, Option<&'x X>), Env, &'s mut (EmbeddingState, ConditioningState)>
+impl<'x, I, X, Embedding, Conditioning> Module<(I, Option<&'x X>)>
     for ConditionedEmbedding<Embedding, Conditioning>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = X>,
-    Conditioning: Module<(X, Option<&'x X>), Env, &'s mut ConditioningState, Output = X>,
+    Embedding: Module<I, Output = X>,
+    Conditioning: Module<(X, Option<&'x X>), Output = X>,
+{
+    type Output = X;
+
+    fn forward(&self, device: &mut Device, (input, previous): (I, Option<&'x X>)) -> Self::Output {
+        let hidden = self.embedding.forward(&mut *device, input);
+        self.conditioning.forward(device, (hidden, previous))
+    }
+}
+
+/// The state holds the embedding's slot, then the self-conditioning's.
+impl<'s, 'x, I, X, EmbeddingState, ConditioningState, Embedding, Conditioning, Env: Copy>
+    Module<(
+        (I, Option<&'x X>),
+        Env,
+        &'s mut (EmbeddingState, ConditioningState),
+    )> for ConditionedEmbedding<Embedding, Conditioning>
+where
+    Embedding: Module<(I, Env, &'s mut EmbeddingState), Output = X>,
+    Conditioning: Module<((X, Option<&'x X>), Env, &'s mut ConditioningState), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (embedding, conditioning): &'s mut (EmbeddingState, ConditioningState),
-        (input, previous): (I, Option<&'x X>),
+        ((input, previous), env, (embedding, conditioning)): (
+            (I, Option<&'x X>),
+            Env,
+            &'s mut (EmbeddingState, ConditioningState),
+        ),
     ) -> Self::Output {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
+        let hidden = self
+            .embedding
+            .forward(&mut *device, (input, env, embedding));
         self.conditioning
-            .forward(device, env, conditioning, (hidden, previous))
+            .forward(device, ((hidden, previous), env, conditioning))
     }
 }

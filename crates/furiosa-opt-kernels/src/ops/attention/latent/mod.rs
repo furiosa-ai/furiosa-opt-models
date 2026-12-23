@@ -1,6 +1,6 @@
 //! Compressed attention retains one latent vector and a rotary key per cached token.
 
-use crate::Op;
+use crate::Module;
 use crate::ops::index::table::Logical;
 use crate::tensor::axis::Single;
 use crate::tensor::cache::Block;
@@ -70,7 +70,7 @@ pub struct Prepare;
 
 /// The latent read form of a one-row step from its logical rows and its history's flat table of
 /// block IDs: the row's logical position and slot, its visible length and its block IDs.
-impl<R: AxisName, B: AxisName> Op<(Live<(), R>, (&Logical<R>, &HbmTensor<i32, Chip, m![B]>))>
+impl<R: AxisName, B: AxisName> Module<(Live<(), R>, (&Logical<R>, &HbmTensor<i32, Chip, m![B]>))>
     for Prepare
 {
     type Output = (Slot, Slot, History<B>);
@@ -138,7 +138,7 @@ pub struct Key<H: AxisName, N: AxisName, V: AxisName, L: AxisName> {
     pub weight: HbmTensor<bf16, m![1], m![{ Symbol<ProjectionWidth<H, N, V>> }, L]>,
 }
 
-impl<H: AxisName, N: AxisName, V: AxisName, L: AxisName> Op<&Rows<H, N>> for Key<H, N, V, L> {
+impl<H: AxisName, N: AxisName, V: AxisName, L: AxisName> Module<&Rows<H, N>> for Key<H, N, V, L> {
     type Output = Rows<H, L>;
 
     fn forward(&self, _: &mut Device, _: &Rows<H, N>) -> Self::Output {
@@ -152,7 +152,7 @@ pub struct Value<H: AxisName, N: AxisName, V: AxisName, L: AxisName> {
     pub weight: HbmTensor<bf16, m![1], m![{ Symbol<ProjectionWidth<H, N, V>> }, L]>,
 }
 
-impl<H: AxisName, N: AxisName, V: AxisName, L: AxisName> Op<&Rows<H, L>> for Value<H, N, V, L> {
+impl<H: AxisName, N: AxisName, V: AxisName, L: AxisName> Module<&Rows<H, L>> for Value<H, N, V, L> {
     type Output = Rows<H, V>;
 
     fn forward(&self, _: &mut Device, _: &Rows<H, L>) -> Self::Output {
@@ -165,7 +165,7 @@ impl<H: AxisName, N: AxisName, V: AxisName, L: AxisName> Op<&Rows<H, L>> for Val
 pub struct Scatter;
 
 impl<L: AxisName, R: AxisName>
-    Op<(
+    Module<(
         &mut LatentKeyValue<L, R>,
         &Slot,
         (&Rows<Single, L>, &Rows<Single, R>),
@@ -199,7 +199,7 @@ pub struct Attention<H, L, R, T> {
 }
 
 impl<H: AxisName, L: AxisName, R: AxisName, T: AxisName>
-    Op<(
+    Module<(
         &Query<H, L, R>,
         &LatentKeyValue<L, R>,
         &History<Table<T>, ()>,
@@ -225,7 +225,7 @@ impl<H: AxisName, L: AxisName, R: AxisName, T: AxisName>
 }
 
 impl<H: AxisName, L: AxisName, R: AxisName, T: AxisName>
-    Op<(
+    Module<(
         &Query<H, L, R>,
         &LatentKeyValue<L, R>,
         &History<Table<T>, &Bias>,

@@ -12,30 +12,25 @@ pub struct HyperConnection<Mixer, Merge, Expand> {
 }
 
 /// The state is the layer's slot.
-impl<X, R, P, Q, S, Mixer, Merge, Expand, Env: Copy> Module<(X, R, P, Q), Env, S>
+impl<X, R, P, Q, S, Mixer, Merge, Expand, Env> Module<((X, R, P, Q), Env, S)>
     for HyperConnection<Mixer, Merge, Expand>
 where
-    Merge: for<'b, 'd> Module<(&'b X, &'b R, &'b P, &'b Q), Env, &'d mut (), Output = X>,
-    Mixer: Module<X, Env, S, Output = X>,
-    Expand: for<'x, 'd> Module<&'x X, Env, &'d mut (), Output = (R, P, Q)>,
+    Merge: for<'b> Module<(&'b X, &'b R, &'b P, &'b Q), Output = X>,
+    Mixer: Module<(X, Env, S), Output = X>,
+    Expand: for<'x> Module<&'x X, Output = (R, P, Q)>,
 {
     type Output = (X, R, P, Q);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: S,
-        values: (X, R, P, Q),
+        (values, env, state): ((X, R, P, Q), Env, S),
     ) -> Self::Output {
-        let hidden = self.merge.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&values.0, &values.1, &values.2, &values.3),
-        );
-        let hidden = self.mixer.forward(&mut *device, env, state, hidden);
-        let (residual, post, mix) = self.expand.forward(device, env, &mut (), &hidden);
+        let hidden = self
+            .merge
+            .forward(&mut *device, (&values.0, &values.1, &values.2, &values.3));
+        let hidden = self.mixer.forward(&mut *device, (hidden, env, state));
+        let (residual, post, mix) = self.expand.forward(device, &hidden);
         (hidden, residual, post, mix)
     }
 }
@@ -47,22 +42,19 @@ pub struct HyperBody<Expand, Body> {
     pub body: Body,
 }
 
-/// A composition, not an op.
-impl<X, Expand, Body> !crate::Op<X> for HyperBody<Expand, Body> {}
-
 /// The state is the body's slot.
-impl<X, R, P, Q, S, Expand, Body, Env: Copy> Module<X, Env, S> for HyperBody<Expand, Body>
+impl<X, R, P, Q, S, Expand, Body, Env> Module<(X, Env, S)> for HyperBody<Expand, Body>
 where
-    Expand: for<'x, 'd> Module<&'x X, Env, &'d mut (), Output = (R, P, Q)>,
-    Body: Module<(X, R, P, Q), Env, S, Output = (X, R, P, Q)>,
+    Expand: for<'x> Module<&'x X, Output = (R, P, Q)>,
+    Body: Module<((X, R, P, Q), Env, S), Output = (X, R, P, Q)>,
 {
     type Output = X;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, hidden: X) -> Self::Output {
-        let (residual, post, mix) = self.expand.forward(&mut *device, env, &mut (), &hidden);
-        let (hidden, _, _, _) =
-            self.body
-                .forward(device, env, state, (hidden, residual, post, mix));
+    fn forward(&self, device: &mut Device, (hidden, env, state): (X, Env, S)) -> Self::Output {
+        let (residual, post, mix) = self.expand.forward(&mut *device, &hidden);
+        let (hidden, _, _, _) = self
+            .body
+            .forward(device, ((hidden, residual, post, mix), env, state));
         hidden
     }
 }
@@ -76,21 +68,25 @@ pub struct StreamBody<Expand, Body, Reduce> {
 }
 
 /// The tokens every stream layer embeds are the input's; the state is the body's slot.
-impl<'t, X, T, S, Streams, Expand, Body, Reduce, Env: Copy> Module<(X, &'t T), Env, S>
+impl<'t, X, T, S, Streams, Expand, Body, Reduce, Env> Module<((X, &'t T), Env, S)>
     for StreamBody<Expand, Body, Reduce>
 where
-    Expand: for<'x, 'd> Module<&'x X, Env, &'d mut (), Output = Streams>,
-    Body: Module<(Streams, &'t T), Env, S, Output = (Streams, &'t T)>,
-    Reduce: for<'x, 'd> Module<&'x Streams, Env, &'d mut (), Output = X>,
+    Expand: for<'x> Module<&'x X, Output = Streams>,
+    Body: Module<((Streams, &'t T), Env, S), Output = (Streams, &'t T)>,
+    Reduce: for<'x> Module<&'x Streams, Output = X>,
 {
     type Output = X;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, (hidden, tokens): (X, &'t T)) -> X {
-        let streams = self.expand.forward(&mut *device, env, &mut (), &hidden);
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((hidden, tokens), env, state): ((X, &'t T), Env, S),
+    ) -> X {
+        let streams = self.expand.forward(&mut *device, &hidden);
         let (streams, _) = self
             .body
-            .forward(&mut *device, env, state, (streams, tokens));
-        self.reduce.forward(device, env, &mut (), &streams)
+            .forward(&mut *device, ((streams, tokens), env, state));
+        self.reduce.forward(device, &streams)
     }
 }
 
@@ -104,29 +100,25 @@ pub struct StreamLayer<Reduce, Embedding, Compute, Mix> {
 }
 
 /// The state is the layer's slot.
-impl<'t, X, T, Y, S, Streams, Reduce, Embedding, Compute, Mix, Env: Copy>
-    Module<(Streams, &'t T), Env, S> for StreamLayer<Reduce, Embedding, Compute, Mix>
+impl<'t, X, T, Y, S, Streams, Reduce, Embedding, Compute, Mix, Env>
+    Module<((Streams, &'t T), Env, S)> for StreamLayer<Reduce, Embedding, Compute, Mix>
 where
-    Reduce: for<'x, 'd> Module<&'x Streams, Env, &'d mut (), Output = X>,
-    Embedding: for<'d> Module<&'t T, Env, &'d mut (), Output = Y>,
-    Compute: Module<X, Env, S, Output = X>,
-    Mix: for<'b, 'd> Module<(&'b Streams, &'b X, &'b Y), Env, &'d mut (), Output = Streams>,
+    Reduce: for<'x> Module<&'x Streams, Output = X>,
+    Embedding: Module<&'t T, Output = Y>,
+    Compute: Module<(X, Env, S), Output = X>,
+    Mix: for<'b> Module<(&'b Streams, &'b X, &'b Y), Output = Streams>,
 {
     type Output = (Streams, &'t T);
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: S,
-        (streams, tokens): (Streams, &'t T),
+        ((streams, tokens), env, state): ((Streams, &'t T), Env, S),
     ) -> Self::Output {
-        let embedding = self.embedding.forward(&mut *device, env, &mut (), tokens);
-        let hidden = self.reduce.forward(&mut *device, env, &mut (), &streams);
-        let hidden = self.module.forward(&mut *device, env, state, hidden);
-        let streams = self
-            .mix
-            .forward(device, env, &mut (), (&streams, &hidden, &embedding));
+        let embedding = self.embedding.forward(&mut *device, tokens);
+        let hidden = self.reduce.forward(&mut *device, &streams);
+        let hidden = self.module.forward(&mut *device, (hidden, env, state));
+        let streams = self.mix.forward(device, (&streams, &hidden, &embedding));
         (streams, tokens)
     }
 }

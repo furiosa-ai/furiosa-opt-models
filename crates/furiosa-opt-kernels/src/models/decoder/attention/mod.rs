@@ -47,10 +47,10 @@ pub mod qwen3_moe;
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct NoPosition;
 
-impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for NoPosition {
+impl<X, Y> Module<(X, Y)> for NoPosition {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (heads, _): (X, Y)) -> X {
+    fn forward(&self, _: &mut Device, (heads, _): (X, Y)) -> X {
         heads
     }
 }
@@ -59,23 +59,16 @@ impl<X, Y, Env> Module<(X, Y), Env, &mut ()> for NoPosition {
 #[residency(children(Embedding, Norm))]
 pub struct NormalizedEmbedding<Embedding, Norm>(pub Embedding, pub Norm);
 
-impl<'s, I, Embedded, O, EmbeddingState, NormState, Embedding, Norm, Env: Copy>
-    Module<I, Env, &'s mut (EmbeddingState, NormState)> for NormalizedEmbedding<Embedding, Norm>
+impl<Args, Embedded, O, Embedding, Norm> Module<Args> for NormalizedEmbedding<Embedding, Norm>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = Embedded>,
-    Norm: for<'e> Module<&'e Embedded, Env, &'s mut NormState, Output = O>,
+    Embedding: Module<Args, Output = Embedded>,
+    Norm: for<'e> Module<&'e Embedded, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (embedding, norm): &'s mut (EmbeddingState, NormState),
-        input: I,
-    ) -> O {
-        let embedded = self.0.forward(&mut *device, env, embedding, input);
-        self.1.forward(device, env, norm, &embedded)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let embedded = self.0.forward(&mut *device, args);
+        self.1.forward(device, &embedded)
     }
 }
 
@@ -90,26 +83,18 @@ pub struct DualEmbedding<Text, Audio, Sum> {
     pub sum: Sum,
 }
 
-impl<'s, T, A, O, TextState, AudioState, SumState, Text, Audio, Sum, Env: Copy>
-    Module<(T, A), Env, &'s mut ((TextState, AudioState), SumState)>
-    for DualEmbedding<Text, Audio, Sum>
+impl<T, A, O, Text, Audio, Sum> Module<(T, A)> for DualEmbedding<Text, Audio, Sum>
 where
-    Text: Module<T, Env, &'s mut TextState>,
-    Audio: Module<A, Env, &'s mut AudioState>,
-    Sum: Module<(Text::Output, Audio::Output), Env, &'s mut SumState, Output = O>,
+    Text: Module<T>,
+    Audio: Module<A>,
+    Sum: Module<(Text::Output, Audio::Output), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((text_state, audio_state), sum_state): &'s mut ((TextState, AudioState), SumState),
-        (text, audio): (T, A),
-    ) -> O {
-        let text = self.text.forward(&mut *device, env, text_state, text);
-        let audio = self.audio.forward(&mut *device, env, audio_state, audio);
-        self.sum.forward(device, env, sum_state, (text, audio))
+    fn forward(&self, device: &mut Device, (text, audio): (T, A)) -> O {
+        let text = self.text.forward(&mut *device, text);
+        let audio = self.audio.forward(&mut *device, audio);
+        self.sum.forward(device, (text, audio))
     }
 }
 
@@ -122,24 +107,16 @@ pub struct ProjectedEncoder<Encoder, Projection> {
     pub projection: Projection,
 }
 
-impl<'s, I, Encoded, O, EncoderState, ProjectionState, Encoder, Projection, Env: Copy>
-    Module<I, Env, &'s mut (EncoderState, ProjectionState)>
-    for ProjectedEncoder<Encoder, Projection>
+impl<Args, Encoded, O, Encoder, Projection> Module<Args> for ProjectedEncoder<Encoder, Projection>
 where
-    Encoder: Module<I, Env, &'s mut EncoderState, Output = Encoded>,
-    Projection: for<'e> Module<&'e Encoded, Env, &'s mut ProjectionState, Output = O>,
+    Encoder: Module<Args, Output = Encoded>,
+    Projection: for<'e> Module<&'e Encoded, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (encoder, projection): &'s mut (EncoderState, ProjectionState),
-        input: I,
-    ) -> O {
-        let encoded = self.encoder.forward(&mut *device, env, encoder, input);
-        self.projection.forward(device, env, projection, &encoded)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let encoded = self.encoder.forward(&mut *device, args);
+        self.projection.forward(device, &encoded)
     }
 }
 
@@ -152,23 +129,16 @@ pub struct DepthEmbeddingInput<Embedding, Input> {
     pub input: Input,
 }
 
-impl<'s, I, Embedded, O, EmbeddingState, InputState, Embedding, Input, Env: Copy>
-    Module<I, Env, &'s mut (EmbeddingState, InputState)> for DepthEmbeddingInput<Embedding, Input>
+impl<Args, Embedded, O, Embedding, Input> Module<Args> for DepthEmbeddingInput<Embedding, Input>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = Embedded>,
-    Input: for<'e> Module<&'e Embedded, Env, &'s mut InputState, Output = O>,
+    Embedding: Module<Args, Output = Embedded>,
+    Input: for<'e> Module<&'e Embedded, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (embedding, input_state): &'s mut (EmbeddingState, InputState),
-        input: I,
-    ) -> O {
-        let embedded = self.embedding.forward(&mut *device, env, embedding, input);
-        self.input.forward(device, env, input_state, &embedded)
+    fn forward(&self, device: &mut Device, args: Args) -> O {
+        let embedded = self.embedding.forward(&mut *device, args);
+        self.input.forward(device, &embedded)
     }
 }
 
@@ -181,23 +151,16 @@ pub struct DualHead<First, Second> {
     pub second: Second,
 }
 
-impl<'x, 's, X, FirstState, SecondState, First, Second, Env: Copy>
-    Module<&'x X, Env, &'s mut (FirstState, SecondState)> for DualHead<First, Second>
+impl<'x, X, First, Second> Module<&'x X> for DualHead<First, Second>
 where
-    First: Module<&'x X, Env, &'s mut FirstState>,
-    Second: Module<&'x X, Env, &'s mut SecondState>,
+    First: Module<&'x X>,
+    Second: Module<&'x X>,
 {
     type Output = (First::Output, Second::Output);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (first, second): &'s mut (FirstState, SecondState),
-        input: &'x X,
-    ) -> Self::Output {
-        let first = self.first.forward(&mut *device, env, first, input);
-        let second = self.second.forward(device, env, second, input);
+    fn forward(&self, device: &mut Device, input: &'x X) -> Self::Output {
+        let first = self.first.forward(&mut *device, input);
+        let second = self.second.forward(device, input);
         (first, second)
     }
 }
@@ -213,26 +176,18 @@ pub struct MergedDualHead<First, Second, Merge> {
     pub merge: Merge,
 }
 
-impl<'x, 's, X, O, FirstState, SecondState, MergeState, First, Second, Merge, Env: Copy>
-    Module<&'x X, Env, &'s mut ((FirstState, SecondState), MergeState)>
-    for MergedDualHead<First, Second, Merge>
+impl<'x, X, O, First, Second, Merge> Module<&'x X> for MergedDualHead<First, Second, Merge>
 where
-    First: Module<&'x X, Env, &'s mut FirstState>,
-    Second: Module<&'x X, Env, &'s mut SecondState>,
-    Merge: Module<(First::Output, Second::Output), Env, &'s mut MergeState, Output = O>,
+    First: Module<&'x X>,
+    Second: Module<&'x X>,
+    Merge: Module<(First::Output, Second::Output), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((first, second), merge): &'s mut ((FirstState, SecondState), MergeState),
-        input: &'x X,
-    ) -> O {
-        let first = self.first.forward(&mut *device, env, first, input);
-        let second = self.second.forward(&mut *device, env, second, input);
-        self.merge.forward(device, env, merge, (first, second))
+    fn forward(&self, device: &mut Device, input: &'x X) -> O {
+        let first = self.first.forward(&mut *device, input);
+        let second = self.second.forward(&mut *device, input);
+        self.merge.forward(device, (first, second))
     }
 }
 
@@ -240,23 +195,16 @@ where
 #[residency(children(Norm, Scale))]
 pub struct ScaledQueryNorm<Norm, Scale>(pub Norm, pub Scale);
 
-impl<'s, I, Normalized, O, NormState, ScaleState, Norm, Scale, Env: Copy>
-    Module<I, Env, &'s mut (NormState, ScaleState)> for ScaledQueryNorm<Norm, Scale>
+impl<I, Normalized, O, Norm, Scale> Module<I> for ScaledQueryNorm<Norm, Scale>
 where
-    Norm: Module<I, Env, &'s mut NormState, Output = Normalized>,
-    Scale: for<'n> Module<&'n Normalized, Env, &'s mut ScaleState, Output = O>,
+    Norm: Module<I, Output = Normalized>,
+    Scale: for<'n> Module<&'n Normalized, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (norm, scale): &'s mut (NormState, ScaleState),
-        input: I,
-    ) -> O {
-        let normalized = self.0.forward(&mut *device, env, norm, input);
-        self.1.forward(device, env, scale, &normalized)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let normalized = self.0.forward(&mut *device, input);
+        self.1.forward(device, &normalized)
     }
 }
 
@@ -264,23 +212,16 @@ where
 #[residency(children(Gate, Activation))]
 pub struct ActivatedGate<Gate, Activation>(pub Gate, pub Activation);
 
-impl<'s, I, Projected, O, GateState, ActivationState, Gate, Activation, Env: Copy>
-    Module<I, Env, &'s mut (GateState, ActivationState)> for ActivatedGate<Gate, Activation>
+impl<I, Projected, O, Gate, Activation> Module<I> for ActivatedGate<Gate, Activation>
 where
-    Gate: Module<I, Env, &'s mut GateState, Output = Projected>,
-    Activation: for<'p> Module<&'p Projected, Env, &'s mut ActivationState, Output = O>,
+    Gate: Module<I, Output = Projected>,
+    Activation: for<'p> Module<&'p Projected, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (gate, activation): &'s mut (GateState, ActivationState),
-        input: I,
-    ) -> O {
-        let projected = self.0.forward(&mut *device, env, gate, input);
-        self.1.forward(device, env, activation, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.0.forward(&mut *device, input);
+        self.1.forward(device, &projected)
     }
 }
 
@@ -297,49 +238,28 @@ pub struct GatedAttention<Attention, Gate, Multiply, Project> {
     pub project: Project,
 }
 
-impl<
-    'x,
-    's,
-    X,
-    Heads,
-    GateOut,
-    Gated,
-    O,
-    AttentionState,
-    GateState,
-    MultiplyState,
-    ProjectState,
-    Attention,
-    Gate,
-    Multiply,
-    Project,
-    Env: Copy,
-> Module<&'x X, Env, &'s mut (((AttentionState, GateState), MultiplyState), ProjectState)>
+impl<'x, 's, X, Heads, GateOut, Gated, O, AttentionState, Attention, Gate, Multiply, Project, Env>
+    Module<(&'x X, Env, &'s mut AttentionState)>
     for GatedAttention<Attention, Gate, Multiply, Project>
 where
-    Attention: Module<&'x X, Env, &'s mut AttentionState, Output = Heads>,
-    Gate: Module<&'x X, Env, &'s mut GateState, Output = GateOut>,
-    Multiply: for<'a> Module<(&'a Heads, &'a GateOut), Env, &'s mut MultiplyState, Output = Gated>,
-    Project: for<'g> Module<&'g Gated, Env, &'s mut ProjectState, Output = O>,
+    Attention: Module<(&'x X, Env, &'s mut AttentionState), Output = Heads>,
+    Gate: Module<&'x X, Output = GateOut>,
+    Multiply: for<'a> Module<(&'a Heads, &'a GateOut), Output = Gated>,
+    Project: for<'g> Module<&'g Gated, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (((attention, gate), multiply), project): &'s mut (
-            ((AttentionState, GateState), MultiplyState),
-            ProjectState,
-        ),
-        input: &'x X,
+        (input, env, attention): (&'x X, Env, &'s mut AttentionState),
     ) -> O {
-        let heads = self.attention.forward(&mut *device, env, attention, input);
-        let gate = self.gate.forward(&mut *device, env, gate, input);
-        let gated = self
-            .multiply
-            .forward(&mut *device, env, multiply, (&heads, &gate));
-        self.project.forward(device, env, project, &gated)
+        let heads = self
+            .attention
+            .forward(&mut *device, (input, env, attention));
+        let gate = self.gate.forward(&mut *device, input);
+        let gated = self.multiply.forward(&mut *device, (&heads, &gate));
+        self.project.forward(device, &gated)
     }
 }
 
@@ -352,24 +272,17 @@ pub struct StreamEmbedding<Embedding, Body> {
     pub body: Body,
 }
 
-impl<'x, 's, X, Embedded, O, EmbeddingState, BodyState, Embedding, Body, Env: Copy>
-    Module<&'x X, Env, &'s mut ((EmbeddingState, ()), BodyState)>
+impl<'x, X, Embedded, O, BodyState, Embedding, Body, Env> Module<(&'x X, Env, BodyState)>
     for StreamEmbedding<Embedding, Body>
 where
-    Embedding: Module<&'x X, Env, &'s mut EmbeddingState, Output = Embedded>,
-    Body: Module<(Embedded, &'x X), Env, &'s mut BodyState, Output = O>,
+    Embedding: Module<&'x X, Output = Embedded>,
+    Body: Module<((Embedded, &'x X), Env, BodyState), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((embedding, ()), body): &'s mut ((EmbeddingState, ()), BodyState),
-        input: &'x X,
-    ) -> O {
-        let embedded = self.embedding.forward(&mut *device, env, embedding, input);
-        self.body.forward(device, env, body, (embedded, input))
+    fn forward(&self, device: &mut Device, (input, env, body): (&'x X, Env, BodyState)) -> O {
+        let embedded = self.embedding.forward(&mut *device, input);
+        self.body.forward(device, ((embedded, input), env, body))
     }
 }
 
@@ -2870,36 +2783,30 @@ mod tests {
     /// `x -> scale * x + shift`, the form of every unary leaf.
     struct Affine(i64, i64);
 
-    impl<Env> Module<&i64, Env, &mut ()> for Affine {
+    impl Module<&i64> for Affine {
         type Output = i64;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), x: &i64) -> i64 {
+        fn forward(&self, _: &mut Device, x: &i64) -> i64 {
             (self.0 * x + self.1).rem_euclid(P)
         }
     }
 
     struct Qkv;
 
-    impl<Env> Module<&i64, Env, &mut ()> for Qkv {
+    impl Module<&i64> for Qkv {
         type Output = (i64, i64, i64);
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), x: &i64) -> (i64, i64, i64) {
+        fn forward(&self, _: &mut Device, x: &i64) -> (i64, i64, i64) {
             (*x, 2 * x % P, 3 * x % P)
         }
     }
 
     struct Rotary;
 
-    impl<Env> Module<((i64, i64), &i64), Env, &mut ()> for Rotary {
+    impl Module<((i64, i64), &i64)> for Rotary {
         type Output = (i64, i64);
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            ((q, k), p): ((i64, i64), &i64),
-        ) -> (i64, i64) {
+        fn forward(&self, _: &mut Device, ((q, k), p): ((i64, i64), &i64)) -> (i64, i64) {
             ((q + 10 * p) % P, (k + 20 * p) % P)
         }
     }
@@ -2907,14 +2814,12 @@ mod tests {
     /// Keeps this call's key and value as the whole history.
     struct Write;
 
-    impl<Env> Module<(&mut (i64, i64), &(), (&i64, &i64)), Env, &mut ()> for Write {
+    impl Module<(&mut (i64, i64), &(), (&i64, &i64))> for Write {
         type Output = ();
 
         fn forward(
             &self,
             _: &mut Device,
-            _: Env,
-            _: &mut (),
             (cache, _, (key, value)): (&mut (i64, i64), &(), (&i64, &i64)),
         ) {
             *cache = (*key, *value);
@@ -2923,36 +2828,30 @@ mod tests {
 
     struct Attend;
 
-    impl<Env> Module<(&i64, &(i64, i64), &()), Env, &mut ()> for Attend {
+    impl Module<(&i64, &(i64, i64), &())> for Attend {
         type Output = i64;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (q, (k, v), _): (&i64, &(i64, i64), &()),
-        ) -> i64 {
+        fn forward(&self, _: &mut Device, (q, (k, v), _): (&i64, &(i64, i64), &())) -> i64 {
             (q * k + v) % P
         }
     }
 
     struct Add;
 
-    impl<Env> Module<(&i64, &i64), Env, &mut ()> for Add {
+    impl Module<(&i64, &i64)> for Add {
         type Output = i64;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), (x, y): (&i64, &i64)) -> i64 {
+        fn forward(&self, _: &mut Device, (x, y): (&i64, &i64)) -> i64 {
             (x + y) % P
         }
     }
 
     struct Multiply;
 
-    impl<Env> Module<(&i64, &i64), Env, &mut ()> for Multiply {
+    impl Module<(&i64, &i64)> for Multiply {
         type Output = i64;
 
-        fn forward(&self, _: &mut Device, _: Env, _: &mut (), (x, y): (&i64, &i64)) -> i64 {
+        fn forward(&self, _: &mut Device, (x, y): (&i64, &i64)) -> i64 {
             x * y % P
         }
     }
@@ -2960,16 +2859,10 @@ mod tests {
     /// Adds the selected multiple of a media feature to a token row.
     struct Merge;
 
-    impl<Env> Module<(&i64, &i64, &i64), Env, &mut ()> for Merge {
+    impl Module<(&i64, &i64, &i64)> for Merge {
         type Output = i64;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: Env,
-            _: &mut (),
-            (x, feature, selection): (&i64, &i64, &i64),
-        ) -> i64 {
+        fn forward(&self, _: &mut Device, (x, feature, selection): (&i64, &i64, &i64)) -> i64 {
             (x + selection * feature) % P
         }
     }
@@ -3014,21 +2907,12 @@ mod tests {
         output_norms: true,
     };
 
-    /// The state of a toy readout over one rotary and one NoPE layer: units beside each layer's
-    /// view of its cache in `caches`, `layer` building a layer's slot around the view. An
-    /// interleave's state does not name its slot counts, so they are written here.
-    fn state<'c, EmbeddingState: Default, LayerState, F: Fn(&'c mut (i64, i64)) -> LayerState>(
-        caches: &'c mut [(i64, i64); 2],
-        layer: F,
-    ) -> (
-        ((EmbeddingState, ([LayerState; 1], [LayerState; 1])), ()),
-        (),
-    ) {
+    /// The state of a toy readout over one rotary and one NoPE layer: each layer's view of its
+    /// cache in `caches`. An interleave's state does not name its slot counts, so they are written
+    /// here.
+    fn state(caches: &mut [(i64, i64); 2]) -> ([&mut (i64, i64); 1], [&mut (i64, i64); 1]) {
         let [first, second] = caches.each_mut();
-        (
-            ((Default::default(), ([layer(first)], [layer(second)])), ()),
-            (),
-        )
+        ([first], [second])
     }
 
     fn rotate(rotary: bool, (q, k): (i64, i64)) -> (i64, i64) {
@@ -3138,8 +3022,7 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut caches = Default::default();
-        let layer = |cache| (((Default::default(), cache, ()), ()), Default::default());
-        let logit = model.forward(&mut device, ENV, &mut state(&mut caches, layer), &TOKEN);
+        let logit = model.forward(&mut device, (&TOKEN, ENV, &mut state(&mut caches)));
         assert_eq!(logit, branch_reference(Placement::Output, [true, false]));
         for other in [
             branch_reference(Placement::Output, [true, true]),
@@ -3264,14 +3147,7 @@ mod tests {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let mut caches = Default::default();
-        let layer = |cache| {
-            let attention = (Default::default(), cache, ());
-            (
-                ((((attention, Default::default()), ()), ()), ()),
-                Default::default(),
-            )
-        };
-        let logit = model.forward(&mut device, ENV, &mut state(&mut caches, layer), &TOKEN);
+        let logit = model.forward(&mut device, (&TOKEN, ENV, &mut state(&mut caches)));
         assert_eq!(logit, gated_reference(UPSTREAM));
         for other in [
             Gating {
@@ -3343,16 +3219,11 @@ mod tests {
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let media = [(9, 1)];
         let mut caches = Default::default();
-        let layer = |cache| {
-            let attention = (Default::default(), cache, ());
-            (
-                ((((attention, Default::default()), ()), ()), ()),
-                Default::default(),
-            )
-        };
-        // Encoded media skip the image encoder and projector, so their slots are units.
-        let mut state = state::<(((), ()), (), (), ()), _, _>(&mut caches, layer);
-        let logit = model.forward(&mut device, ENV, &mut state, (&TOKEN, &media));
+        // Encoded media skip the image encoder and projector, so their slot is a unit.
+        let logit = model.forward(
+            &mut device,
+            ((&TOKEN, &media), ENV, &mut (), &mut state(&mut caches)),
+        );
         let merged = |embedded| {
             gated_reference(Gating {
                 embedded,

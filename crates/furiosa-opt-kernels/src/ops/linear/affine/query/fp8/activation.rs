@@ -1,5 +1,4 @@
 use super::*;
-use crate::Op;
 use crate::ops::vector::Quantization;
 use core::marker::PhantomData;
 
@@ -23,7 +22,7 @@ type Rows<Hidden, G> = Quantization<
 /// alone when the group is one tile.
 pub(crate) struct Quantize;
 
-impl<'a, Hidden: AxisName, G: Group> Op<(&'a InDm<Hidden, G>, usize)> for Quantize {
+impl<'a, Hidden: AxisName, G: Group> Module<(&'a InDm<Hidden, G>, usize)> for Quantize {
     type Output = Activation<Hidden, G>;
 
     fn forward(
@@ -65,7 +64,7 @@ impl<'a, Hidden: AxisName, G: Group> Op<(&'a InDm<Hidden, G>, usize)> for Quanti
 /// Each row's scale, in the slices of its head partition.
 pub(crate) struct RowScales<Hidden, Heads>(pub(crate) PhantomData<(Hidden, Heads)>);
 
-impl<'a, Hidden: AxisName, G: Group, Heads: AxisName> Op<&'a Scales<G>>
+impl<'a, Hidden: AxisName, G: Group, Heads: AxisName> Module<&'a Scales<G>>
     for RowScales<Hidden, Heads>
 {
     type Output = RowGroups<G, Heads>;
@@ -90,7 +89,7 @@ impl<'a, Hidden: AxisName, G: Group, Heads: AxisName> Op<&'a Scales<G>>
 /// the group is one tile.
 pub(crate) struct Fill<Heads>(pub(crate) PhantomData<Heads>);
 
-impl<'a, Hidden: AxisName, G: Group, Heads: AxisName> Op<(&'a Input<Hidden, G>, usize)>
+impl<'a, Hidden: AxisName, G: Group, Heads: AxisName> Module<(&'a Input<Hidden, G>, usize)>
     for Fill<Heads>
 {
     type Output = Lanes<Hidden, G, Heads>;

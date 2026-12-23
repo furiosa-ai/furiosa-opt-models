@@ -2,19 +2,20 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::modules::feedforward;
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{AxisName, Device, DeviceSend};
 
-/// Project `&Live<T, R>` to a borrowed checked-prefix operand for `M`.
+/// Project `&Live<T, R>` to borrowed checked-prefix operands for an MLP's leaves.
 ///
-/// The environment is `(&prefix, env)`. The child receives `&prefix.with(input.value())`,
-/// the remaining `env` and the state unchanged. Its owned [`Live`] result is returned directly;
-/// no tensor allocation, copy, repacking or metadata read is added.
+/// The input is `(&live, (&prefix, env))`. Each child receives `&prefix.with(hidden.value())`
+/// and returns an owned [`Live`] value directly; no tensor allocation, copy, repacking or
+/// metadata read is added.
 ///
 /// **Same-interval precondition:** request preparation must derive `prefix` and the input's
 /// initialized live interval from the same checked work geometry. The input must start at zero
-/// and have exactly `prefix.rows()` initialized rows; the child must preserve that interval.
+/// and have exactly `prefix.rows()` initialized rows; each child must preserve that interval.
 /// This adapter does not round, truncate or extend arbitrary live ranges. It does not check or
 /// assert the precondition on the device. Derive both readers once at the checked request
 /// boundary and preserve the interval through the composition.
@@ -28,24 +29,27 @@ pub struct Prefix<M>(
     pub M,
 );
 
-impl<I, M> !crate::Op<I> for Prefix<M> {}
-
-impl<'i, 'p, T, U, R: AxisName, B: AxisName, M, E, S>
-    Module<&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E), S> for Prefix<M>
+impl<'i, 'p, T, Y, Z, O, R: AxisName, B: AxisName, Up, Activation, Down, E>
+    Module<(&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E))>
+    for Prefix<feedforward::Mlp<Up, Activation, Down>>
 where
-    M: for<'v> Module<&'v BlockPrefix<&'i T, R, B>, E, S, Output = Live<U, R>>,
+    Up: for<'v> Module<&'v BlockPrefix<&'i T, R, B>, Output = Live<Y, R>>,
+    Activation: for<'y, 'v> Module<&'v BlockPrefix<&'y Y, R, B>, Output = Live<Z, R>>,
+    Down: for<'z, 'v> Module<&'v BlockPrefix<&'z Z, R, B>, Output = Live<O, R>>,
 {
-    type Output = Live<U, R>;
+    type Output = Live<O, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        (prefix, env): (&'p BlockPrefix<(), R, B>, E),
-        state: S,
-        input: &'i Live<T, R>,
+        (input, (prefix, _)): (&'i Live<T, R>, (&'p BlockPrefix<(), R, B>, E)),
     ) -> Self::Output {
-        let rows = prefix.with(input.value());
-        self.0.forward(device, env, state, &rows)
+        let hidden = self.0.up.forward(&mut *device, &prefix.with(input.value()));
+        let hidden = self
+            .0
+            .activation
+            .forward(&mut *device, &prefix.with(hidden.value()));
+        self.0.down.forward(device, &prefix.with(hidden.value()))
     }
 }
 

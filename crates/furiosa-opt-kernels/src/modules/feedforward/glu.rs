@@ -20,68 +20,23 @@ pub struct Glu<Gate, Activation, Up, Multiply, Down> {
     pub down_proj: Down,
 }
 
-impl<X, Gate, Activation, Up, Multiply, Down> !crate::Op<X>
+impl<'x, X, G, A, U, P, O, Gate, Activation, Up, Multiply, Down> Module<&'x X>
     for Glu<Gate, Activation, Up, Multiply, Down>
-{
-}
-
-impl<
-    's,
-    'x,
-    X,
-    G,
-    A,
-    U,
-    P,
-    O,
-    GateState,
-    ActivationState,
-    UpState,
-    MultiplyState,
-    DownState,
-    Gate,
-    Activation,
-    Up,
-    Multiply,
-    Down,
-    Env: Copy,
->
-    Module<
-        &'x X,
-        Env,
-        &'s mut (
-            ((GateState, ActivationState), UpState),
-            (MultiplyState, DownState),
-        ),
-    > for Glu<Gate, Activation, Up, Multiply, Down>
 where
-    Gate: Module<&'x X, Env, &'s mut GateState, Output = G>,
-    Activation: for<'g> Module<&'g G, Env, &'s mut ActivationState, Output = A>,
-    Up: Module<&'x X, Env, &'s mut UpState, Output = U>,
-    Multiply: for<'y> Module<(&'y A, &'y U), Env, &'s mut MultiplyState, Output = P>,
-    Down: for<'p> Module<&'p P, Env, &'s mut DownState, Output = O>,
+    Gate: Module<&'x X, Output = G>,
+    Activation: for<'g> Module<&'g G, Output = A>,
+    Up: Module<&'x X, Output = U>,
+    Multiply: for<'y> Module<(&'y A, &'y U), Output = P>,
+    Down: for<'p> Module<&'p P, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (((gate_state, activation_state), up_state), (multiply_state, down_state)): &'s mut (
-            ((GateState, ActivationState), UpState),
-            (MultiplyState, DownState),
-        ),
-        input: &'x X,
-    ) -> O {
-        let gate = self.gate_proj.forward(&mut *device, env, gate_state, input);
-        let gate = self
-            .activation
-            .forward(&mut *device, env, activation_state, &gate);
-        let up = self.up_proj.forward(&mut *device, env, up_state, input);
-        let prod = self
-            .multiply
-            .forward(&mut *device, env, multiply_state, (&gate, &up));
-        self.down_proj.forward(device, env, down_state, &prod)
+    fn forward(&self, device: &mut Device, input: &'x X) -> O {
+        let gate = self.gate_proj.forward(&mut *device, input);
+        let gate = self.activation.forward(&mut *device, &gate);
+        let up = self.up_proj.forward(&mut *device, input);
+        let prod = self.multiply.forward(&mut *device, (&gate, &up));
+        self.down_proj.forward(device, &prod)
     }
 }
 
@@ -109,9 +64,6 @@ pub(crate) mod tests {
         Multiply,
         Affine<HbmTensor<bf16, Chip, m![H, I]>, ()>,
     >;
-
-    /// The state slots of a gated MLP: one unit a child.
-    type Units = ((((), ()), ()), ((), ()));
 
     /// Each down row reads one channel in each of this many equal ranges of the intermediate width.
     const PARTS: usize = 8;
@@ -224,16 +176,11 @@ pub(crate) mod tests {
         input: &HbmTensor<bf16, Chip, m![R, H]>,
     ) -> HbmTensor<bf16, Chip, m![R, H]>
     where
-        Bf16<H, I>: for<'d, 'x> Module<
-                &'x Live<Spread<H, R>, R>,
-                (),
-                &'d mut Units,
-                Output = Live<Spread<H, R>, R>,
-            >,
+        Bf16<H, I>: for<'x> Module<&'x Live<Spread<H, R>, R>, Output = Live<Spread<H, R>, R>>,
     {
         let value = input.to_dm(&mut device.tdma);
         let input: Live<Spread<H, R>, R> = Live::<(), R>::read(rows).with(value);
-        mlp.forward(&mut *device, (), &mut Units::default(), &input)
+        mlp.forward(&mut *device, &input)
             .value()
             .to_hbm(&mut device.tdma)
     }
@@ -242,12 +189,7 @@ pub(crate) mod tests {
     /// all but one group.
     async fn check<H: AxisName, I: AxisName, R: AxisName>()
     where
-        Bf16<H, I>: for<'d, 'x> Module<
-                &'x Live<Spread<H, R>, R>,
-                (),
-                &'d mut Units,
-                Output = Live<Spread<H, R>, R>,
-            >,
+        Bf16<H, I>: for<'x> Module<&'x Live<Spread<H, R>, R>, Output = Live<Spread<H, R>, R>>,
     {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });

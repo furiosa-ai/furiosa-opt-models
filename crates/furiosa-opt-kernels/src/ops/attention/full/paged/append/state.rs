@@ -1,5 +1,5 @@
 use super::*;
-use crate::Op;
+use crate::Module;
 
 pub(crate) const PRESENT: TagGuard =
     TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
@@ -87,7 +87,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, E: M>
 pub(crate) struct Operand;
 
 impl<KvHeads: AxisName, Groups: AxisName, E: M>
-    Op<DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>> for Operand
+    Module<DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>> for Operand
 {
     type Output = Scalar<KvHeads, Groups>;
 
@@ -108,7 +108,7 @@ impl<KvHeads: AxisName, Groups: AxisName, E: M>
 struct Shift;
 
 impl<KvHeads: AxisName, Groups: AxisName, E: M>
-    Op<(
+    Module<(
         DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
         &Scalar<KvHeads, Groups>,
     )> for Shift
@@ -143,7 +143,7 @@ impl<KvHeads: AxisName, Groups: AxisName, E: M>
 struct Rescale<Head>(PhantomData<Head>);
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
-    Op<(
+    Module<(
         DmTensorView<'_, f32, Chip, Cluster<KvHeads>, Slice<KvHeads, Groups>, E>,
         &Scalar<KvHeads, Groups>,
     )> for Rescale<Head>
@@ -178,7 +178,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, E: M>
 pub(crate) struct Merge;
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: M>
-    Op<(
+    Module<(
         (
             &mut Carry<KvHeads, Groups, Head, T>,
             &mut Running<KvHeads, Groups, T>,
@@ -209,7 +209,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
     ) {
         let (carry, running, at) = state;
         let (partial, lse) = new;
-        let held = Op::forward(
+        let held = Module::forward(
             &Operand,
             &mut *context,
             running
@@ -226,7 +226,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
             .vector_clip(ClipBinaryOpF32::Max, &held)
             .vector_final()
             .to_vrf(&mut context.sub);
-        let old_mass = Op::forward(
+        let old_mass = Module::forward(
             &Shift,
             &mut *context,
             (
@@ -236,8 +236,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
                 &top,
             ),
         );
-        let new_mass = Op::forward(&Shift, &mut *context, (lse, &top));
-        let mass = Op::forward(&Operand, &mut *context, new_mass.view());
+        let new_mass = Module::forward(&Shift, &mut *context, (lse, &top));
+        let mass = Module::forward(&Operand, &mut *context, new_mass.view());
         let sum: Local<KvHeads, Groups> = context
             .main
             .begin(old_mass.view())
@@ -268,7 +268,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
                     .view_mut()
                     .tile::<m![{ Symbol<T> }], 1, TileStatisticSlot<T>>(at),
             );
-        let divisor = Op::forward(&Operand, &mut *context, sum.view());
+        let divisor = Module::forward(&Operand, &mut *context, sum.view());
         let share =
             |context: &mut Device, mass: &Local<KvHeads, Groups>| -> Scalar<KvHeads, Groups> {
                 context
@@ -285,7 +285,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
                     .to_vrf(&mut context.sub)
             };
         let old_share = share(context, &old_mass);
-        let old_value = Op::forward(
+        let old_value = Module::forward(
             &Rescale::<Head>(PhantomData),
             &mut *context,
             (
@@ -296,7 +296,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, T: AxisName, P: M, L: 
             ),
         );
         let new_share = share(context, &new_mass);
-        let new_value = Op::forward(
+        let new_value = Module::forward(
             &Rescale::<Head>(PhantomData),
             &mut *context,
             (partial, &new_share),
@@ -343,7 +343,7 @@ impl<
     T: AxisName,
     C: Tiles<KvHeads, Groups, Head>,
 >
-    Op<(
+    Module<(
         &mut C,
         &DmTensor<
             f32,
@@ -375,7 +375,7 @@ impl<
         type Panels<Head, T, S> = m![{ TileOf<T> }, { Symbol<S> }, Rows % 8, Head];
         #[unroll]
         for t in 0..T::SIZE {
-            let total = Op::forward(
+            let total = Module::forward(
                 &Operand,
                 &mut *context,
                 total
@@ -415,7 +415,7 @@ impl<
     C: Tiles<KvHeads, Groups, Head>,
     const PANELS: usize,
 >
-    Op<(
+    Module<(
         &mut C,
         &DmTensor<
             f32,
@@ -446,7 +446,7 @@ impl<
             usize,
         ),
     ) {
-        let total = Op::forward(
+        let total = Module::forward(
             &Operand,
             &mut *context,
             total
@@ -497,7 +497,7 @@ impl<
     C: Tiles<KvHeads, Groups, Head>,
     R: Tiles<KvHeads, Groups, Head>,
 >
-    Op<(
+    Module<(
         (&mut C, &mut R),
         &DmTensor<
             f32,
@@ -580,7 +580,7 @@ impl<
             .commit();
         #[unroll]
         for t in 0..T::SIZE {
-            let kept = Op::forward(
+            let kept = Module::forward(
                 &Operand,
                 &mut *context,
                 kept.view()
@@ -604,7 +604,7 @@ impl<
                 .vector_widen_concat::<m![Rows % 8, Head / 8], m![Head % 8]>()
                 .vector_final()
                 .to_vrf(&mut context.sub);
-            let divisor = Op::forward(
+            let divisor = Module::forward(
                 &Operand,
                 &mut *context,
                 mass.view()

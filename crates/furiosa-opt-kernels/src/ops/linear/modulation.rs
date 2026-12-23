@@ -1,7 +1,7 @@
 //! Projections of a time embedding into the modulation of packed rows: a layer's tables, a row
 //! per timestep and modality, and the final norm's shift and scale of one timestep.
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::index::packed::{Modality, Table, Timestep};
 use crate::ops::linear::kernel;
@@ -60,7 +60,8 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M>
 }
 
 impl<'x, In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T, B>
-    Op<&'x HbmTensor<f32, Chips, m![Timestep, In]>> for HeadModulation<In, W, TIMESTEP, Chips, T, B>
+    Module<&'x HbmTensor<f32, Chips, m![Timestep, In]>>
+    for HeadModulation<In, W, TIMESTEP, Chips, T, B>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>>,
@@ -215,7 +216,7 @@ impl<In: AxisName, W: AxisName, Chips: M, L: AxisName> Projection<In, W, Chips, 
 }
 
 impl<In: AxisName, W: AxisName, Chips: M, L: AxisName, T, B>
-    Op<(HbmTensorView<'_, f32, Chips, m![Timestep, In]>,)> for Projection<In, W, Chips, L, T, B>
+    Module<(HbmTensorView<'_, f32, Chips, m![Timestep, In]>,)> for Projection<In, W, Chips, L, T, B>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Outputs<L> }, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![{ Outputs<L> }, 1 # 8]>>,
@@ -240,8 +241,8 @@ where
     }
 }
 
-impl<'x, In: AxisName, W: AxisName, Chips: M, T, B> Op<&'x HbmTensor<f32, Chips, m![Timestep, In]>>
-    for Projection<In, W, Chips, W, T, B>
+impl<'x, In: AxisName, W: AxisName, Chips: M, T, B>
+    Module<&'x HbmTensor<f32, Chips, m![Timestep, In]>> for Projection<In, W, Chips, W, T, B>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Outputs<W> }, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![{ Outputs<W> }, 1 # 8]>>,
@@ -435,7 +436,7 @@ where
 /// Features split over `N` chips: each chip projects its part, and every table is written on every
 /// chip with the parts in chip order, one transfer from each chip to each chip.
 impl<'x, In: AxisName, W: AxisName, const N: usize, T, B>
-    Op<&'x HbmTensor<f32, Chips<N>, m![Timestep, In]>>
+    Module<&'x HbmTensor<f32, Chips<N>, m![Timestep, In]>>
     for Projection<In, W, Chips<N>, parallel::Part<W, N>, T, B>
 where
     T: Borrow<HbmTensor<bf16, Chips<N>, m![{ Outputs<parallel::Part<W, N>> }, In]>>,

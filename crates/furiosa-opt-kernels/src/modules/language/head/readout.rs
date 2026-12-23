@@ -33,7 +33,7 @@ impl<Capacity: AxisName> Selected<Capacity> {
             rows: &self.rows,
         };
         let rows = selection.fill(&mut *context, tile);
-        crate::Op::forward(&Store, &mut *context, &rows)
+        Store.forward(&mut *context, &rows)
     }
 
     /// The hidden values of the selected rows among a launch's normalized rows `hidden`, in
@@ -162,7 +162,7 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName> OnTile<Devic
 {
     fn run(&mut self, device: &mut Device, index: usize) {
         let rows = self.selection.gather::<R>(device, self.tile, index);
-        let selected = self.head.forward(device, (), &mut (), &rows);
+        let selected = self.head.forward(device, &rows);
         self.tokens.spill(device, &selected, (self.tile, index));
     }
 }
@@ -178,7 +178,7 @@ impl<Width: AxisName> Prepare<Width> for () {
 }
 impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, EPSILON, Chip> {
     fn apply<R: AxisName>(&self, device: &mut Device, rows: Spread<Width, R>) -> Spread<Width, R> {
-        crate::Op::forward(*self, device, &rows)
+        (*self).forward(device, &rows)
     }
 }
 
@@ -198,7 +198,7 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<W
     fn run(&mut self, device: &mut Device, index: usize) {
         let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);
         let rows = self.prepare.apply(device, rows);
-        let selected = self.head.forward(&mut *device, (), &mut (), &rows);
+        let selected = self.head.forward(&mut *device, &rows);
         self.tokens.spill(device, &selected, (self.tile, index));
     }
 }
@@ -214,12 +214,7 @@ impl<'a, Capacity: AxisName, R: AxisName>
         tokens: &'a reduction::Selected<R>,
         (tile, index): (Live<(), Capacity>, usize),
     ) {
-        Store.forward(
-            context,
-            (),
-            &mut (),
-            (tokens, (self, tile.start() / R::SIZE + index)),
-        );
+        Store.forward(context, (tokens, (self, tile.start() / R::SIZE + index)));
     }
 }
 

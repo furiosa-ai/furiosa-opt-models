@@ -1,7 +1,7 @@
 //! Projections of packed rows whose FP32 offsets join their sums before one rounding, and the
 //! projections of FP32 rows or coefficients through their BF16 high and low parts.
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::index::packed::Rows;
 use crate::ops::linear::Linear;
@@ -43,10 +43,11 @@ impl<In: AxisName, Out: AxisName, X: M> Biased<In, Out, X> {
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Matrix, Offset> Op<&'x Rows<R, In, X>>
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Matrix, Offset> Module<&'x Rows<R, In, X>>
     for Biased<In, Out, X, Matrix, Offset>
 where
-    Matrix: for<'o> Op<(&'x Rows<R, In, X>, &'o mut HbmTensor<f32, X, m![R, Out]>), Output = ()>,
+    Matrix:
+        for<'o> Module<(&'x Rows<R, In, X>, &'o mut HbmTensor<f32, X, m![R, Out]>), Output = ()>,
     Offset: Borrow<HbmTensor<f32, X, m![Out]>>,
 {
     type Output = Rows<R, Out, X>;
@@ -202,10 +203,10 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Matrix, Offset> Op<&'x Rows<R, In, X>>
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Matrix, Offset> Module<&'x Rows<R, In, X>>
     for Precise<In, Out, X, Matrix, Offset>
 where
-    Matrix: for<'o> Op<
+    Matrix: for<'o> Module<
             (
                 &'x Rows<R, In, X>,
                 &'o mut HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,
@@ -309,7 +310,7 @@ pub struct Embedding<
 
 /// One part of tile `at`'s rows, stored beside the other.
 impl<In: AxisName, R: AxisName, S: M, E: M, X: M>
-    Op<(
+    Module<(
         &DmTensor<bf16, X, Half, S, E>,
         &mut Rows<R, Sides<In>, X>,
         (usize, usize),
@@ -398,12 +399,12 @@ where
 
 /// Rows' high and low parts, side by side, project into the stacked sums.
 impl<'x, 'o, In: AxisName, Out: AxisName, R: AxisName, X: M, Matrix, Offset>
-    Op<(
+    Module<(
         &'x Rows<R, Sides<In>, X>,
         &'o mut HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,
     )> for Embedding<In, Out, X, Matrix, Offset>
 where
-    Matrix: Op<
+    Matrix: Module<
             (
                 &'x Rows<R, Sides<In>, X>,
                 &'o mut HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,
@@ -426,9 +427,9 @@ where
 }
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Matrix, Offset>
-    Op<&'x HbmTensor<f32, X, m![R, In]>> for Embedding<In, Out, X, Matrix, Offset>
+    Module<&'x HbmTensor<f32, X, m![R, In]>> for Embedding<In, Out, X, Matrix, Offset>
 where
-    Matrix: for<'p, 'o> Op<
+    Matrix: for<'p, 'o> Module<
             (
                 &'p Rows<R, Sides<In>, X>,
                 &'o mut HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,
@@ -591,7 +592,7 @@ where
 }
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, X: M, Coefficients, Offset>
-    Op<&'x HbmTensor<f32, X, m![R, In]>>
+    Module<&'x HbmTensor<f32, X, m![R, In]>>
     for ResidentEmbedding<In, Out, X, Linear<Sides<In>, Stacked<Out>, X, Coefficients>, Offset>
 where
     Coefficients: Borrow<HbmTensor<bf16, X, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>>,
@@ -756,7 +757,7 @@ impl AxisName for Sinusoid {
 
 /// FP32 sums of a stacked projection, their two halves added with the FP32 offset.
 impl<In: AxisName, Out: AxisName, X: M, R: AxisName, Matrix, Offset>
-    Op<(&HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,)>
+    Module<(&HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,)>
     for Embedding<In, Out, X, Matrix, Offset>
 where
     Offset: Borrow<HbmTensor<f32, X, m![Out]>>,
@@ -850,7 +851,7 @@ where
 }
 
 /// FP32 rows as their BF16 high and low parts, side by side.
-impl<In: AxisName, R: AxisName, X: M> Op<&HbmTensor<f32, X, m![R, In]>> for Sides<In> {
+impl<In: AxisName, R: AxisName, X: M> Module<&HbmTensor<f32, X, m![R, In]>> for Sides<In> {
     type Output = Rows<R, Sides<In>, X>;
 
     fn forward(&self, device: &mut Device, input: &HbmTensor<f32, X, m![R, In]>) -> Self::Output {
@@ -1011,35 +1012,27 @@ where
 
 /// The two projections are called as modules, so a child its family names runs as it does.
 impl<'x, Hidden: AxisName, Out: AxisName, R: AxisName, X: M, First, Second, Frequencies>
-    Op<&'x HbmTensor<f32, X, m![R, 1 # 8]>>
+    crate::Module<&'x HbmTensor<f32, X, m![R, 1 # 8]>>
     for TimeEmbedding<Hidden, Out, X, First, Second, Frequencies>
 where
-    First: for<'p, 'o, 'd> crate::Module<
+    First: for<'p, 'o> crate::Module<
             (
                 &'p Rows<R, Sides<Sinusoid>, X>,
                 &'o mut HbmTensor<f32, X, m![R, { Symbol<Stacked<Hidden>> }]>,
             ),
-            (),
-            &'d mut (),
             Output = (),
-        > + for<'p, 'd> crate::Module<
+        > + for<'p> crate::Module<
             (&'p HbmTensor<f32, X, m![R, { Symbol<Stacked<Hidden>> }]>,),
-            (),
-            &'d mut (),
             Output = HbmTensor<f32, X, m![R, Hidden]>,
         >,
-    Second: for<'p, 'o, 'd> crate::Module<
+    Second: for<'p, 'o> crate::Module<
             (
                 &'p Rows<R, Sides<Hidden>, X>,
                 &'o mut HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,
             ),
-            (),
-            &'d mut (),
             Output = (),
-        > + for<'p, 'd> crate::Module<
+        > + for<'p> crate::Module<
             (&'p HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]>,),
-            (),
-            &'d mut (),
             Output = HbmTensor<f32, X, m![R, Out]>,
         >,
     Frequencies: Borrow<HbmTensor<f32, X, m![Frequency]>>,
@@ -1119,19 +1112,13 @@ where
         }
         let first = Sides::<Sinusoid>::new().forward(&mut *device, &sinusoids);
         let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Hidden>> }]> = HbmTensor::new();
-        crate::Module::forward(&self.first, &mut *device, (), &mut (), (&first, &mut sums));
-        let hidden = crate::Module::forward(&self.first, &mut *device, (), &mut (), (&sums,));
+        crate::Module::forward(&self.first, &mut *device, (&first, &mut sums));
+        let hidden = crate::Module::forward(&self.first, &mut *device, (&sums,));
         let hidden = Silu.forward(&mut *device, &hidden);
         let second = Sides::<Hidden>::new().forward(&mut *device, &hidden);
         let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
-        crate::Module::forward(
-            &self.second,
-            &mut *device,
-            (),
-            &mut (),
-            (&second, &mut sums),
-        );
-        crate::Module::forward(&self.second, device, (), &mut (), (&sums,))
+        crate::Module::forward(&self.second, &mut *device, (&second, &mut sums));
+        crate::Module::forward(&self.second, device, (&sums,))
     }
 }
 

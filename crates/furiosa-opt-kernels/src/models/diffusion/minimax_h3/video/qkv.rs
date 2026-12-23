@@ -5,13 +5,13 @@ use core::marker::PhantomData;
 
 use super::parameters::rounded;
 use super::{AttentionWidth, Chips, HeadWidth, Heads, Hidden, Major, Normalized, Rotated};
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::modules::attention;
 use crate::ops::linear::{Affine, PerHead};
 use crate::ops::rotary::Rotary;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::memory::{Hbm, Memory};
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 use safetensors::Dtype;
@@ -32,24 +32,15 @@ pub struct Fused<C: M, T, B> {
     pub projection: attention::Projection<Part<C, T, B>>,
 }
 
-impl<I, C: M, T, B> !Op<I> for Fused<C, T, B> {}
-
-impl<C: M, T, B, E: Copy> Module<&Normalized<C>, E, &mut ()> for Fused<C, T, B>
+impl<C: M, T, B> Module<&Normalized<C>> for Fused<C, T, B>
 where
     T: Borrow<HbmTensor<bf16, C, WeightLayout>>,
     B: Borrow<HbmTensor<f32, C, BiasLayout>>,
 {
     type Output = (Major<C>, Major<C>, Major<C>);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: E,
-        _: &mut (),
-        input: &Normalized<C>,
-    ) -> Self::Output {
-        self.projection
-            .forward(device, env, &mut ((), (), ()), input)
+    fn forward(&self, device: &mut Device, input: &Normalized<C>) -> Self::Output {
+        self.projection.forward(device, input)
     }
 }
 

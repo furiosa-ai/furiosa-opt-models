@@ -21,39 +21,32 @@ pub struct ParallelMixer<Attention, Recurrent, Merge> {
     pub merge: Merge,
 }
 
-impl<
-    'x,
-    's,
-    X,
-    A,
-    R,
-    O,
-    AttentionState,
-    RecurrentState,
-    MergeState,
-    Attention,
-    Recurrent,
-    Merge,
-    Env: Copy,
-> Module<&'x X, Env, &'s mut ((AttentionState, RecurrentState), MergeState)>
+impl<'x, 's, X, A, R, O, AttentionState, RecurrentState, Attention, Recurrent, Merge, Env: Copy>
+    Module<(&'x X, Env, &'s mut (AttentionState, RecurrentState))>
     for ParallelMixer<Attention, Recurrent, Merge>
 where
-    Attention: Module<&'x X, Env, &'s mut AttentionState, Output = A>,
-    Recurrent: Module<&'x X, Env, &'s mut RecurrentState, Output = R>,
-    Merge: for<'a, 'r> Module<(&'a A, &'r R), Env, &'s mut MergeState, Output = O>,
+    Attention: Module<(&'x X, Env, &'s mut AttentionState), Output = A>,
+    Recurrent: Module<(&'x X, Env, &'s mut RecurrentState), Output = R>,
+    Merge: for<'a, 'r> Module<(&'a A, &'r R), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((attention, recurrent), merge): &'s mut ((AttentionState, RecurrentState), MergeState),
-        input: &'x X,
+        (input, env, (attention, recurrent)): (
+            &'x X,
+            Env,
+            &'s mut (AttentionState, RecurrentState),
+        ),
     ) -> O {
-        let attended = self.attention.forward(&mut *device, env, attention, input);
-        let mixed = self.recurrent.forward(&mut *device, env, recurrent, input);
-        self.merge.forward(device, env, merge, (&attended, &mixed))
+        let attended = self
+            .attention
+            .forward(&mut *device, (input, env, attention));
+        let mixed = self
+            .recurrent
+            .forward(&mut *device, (input, env, recurrent));
+        self.merge.forward(device, (&attended, &mixed))
     }
 }
 
@@ -63,25 +56,14 @@ pub struct BatchHead<Head> {
     pub head: Head,
 }
 
-impl<'s, I, O, HeadState, Head, const N: usize, Env: Copy>
-    Module<[I; N], Env, &'s mut [HeadState; N]> for BatchHead<Head>
+impl<I, O, Head, const N: usize> Module<[I; N]> for BatchHead<Head>
 where
-    Head: Module<I, Env, &'s mut HeadState, Output = O>,
+    Head: Module<I, Output = O>,
 {
     type Output = [O; N];
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: &'s mut [HeadState; N],
-        inputs: [I; N],
-    ) -> [O; N] {
-        let mut slots = state.iter_mut();
-        inputs.map(|input| {
-            let slot = slots.next().expect("one slot for each input");
-            self.head.forward(&mut *device, env, slot, input)
-        })
+    fn forward(&self, device: &mut Device, inputs: [I; N]) -> [O; N] {
+        inputs.map(|input| self.head.forward(&mut *device, input))
     }
 }
 

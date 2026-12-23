@@ -14,25 +14,23 @@ use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 
 /// Apply each layer in order with its own state slot, unrolled.
-impl<'s, X, LayerState, L, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
+impl<'s, X, LayerState, L, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
     for [L; N]
 where
-    L: Module<X, Env, &'s mut LayerState, Output = X>,
+    L: Module<(X, Env, &'s mut LayerState), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut [LayerState; N],
-        hidden: X,
+        (hidden, env, state): (X, Env, &'s mut [LayerState; N]),
     ) -> X {
         Layers {
             layers: self,
             kind: Unrolled,
         }
-        .forward(device, env, state, hidden)
+        .forward(device, (hidden, env, state))
     }
 }
 
@@ -55,7 +53,7 @@ pub struct Rolled;
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Unrolled;
 
-impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
+impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
     for Layers<C, Rolled>
 where
     C: Collection<X, Env, &'s mut LayerState, Output = X>,
@@ -65,9 +63,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut [LayerState; N],
-        mut hidden: X,
+        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
     ) -> X {
         const { assert!(C::COUNT == N, "one state slot for each layer") };
         if N > 0 {
@@ -79,7 +75,7 @@ where
     }
 }
 
-impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
+impl<'s, X, LayerState, C, const N: usize, Env: Copy> Module<(X, Env, &'s mut [LayerState; N])>
     for Layers<C, Unrolled>
 where
     C: Collection<X, Env, &'s mut LayerState, Output = X>,
@@ -89,9 +85,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut [LayerState; N],
-        mut hidden: X,
+        (mut hidden, env, state): (X, Env, &'s mut [LayerState; N]),
     ) -> X {
         const { assert!(C::COUNT == N, "one state slot for each layer") };
         if N > 0 {
@@ -125,13 +119,13 @@ pub(crate) trait Collection<X, Env, S> {
 }
 
 /// Each layer has its own parameters.
-impl<X, Env, S, L: Module<X, Env, S>, const N: usize> Collection<X, Env, S> for [L; N] {
+impl<X, Env, S, L: Module<(X, Env, S)>, const N: usize> Collection<X, Env, S> for [L; N] {
     type Output = L::Output;
 
     const COUNT: usize = N;
 
     fn apply(&self, device: &mut Device, env: Env, state: S, hidden: X, index: usize) -> L::Output {
-        self[index].forward(device, env, state, hidden)
+        self[index].forward(device, (hidden, env, state))
     }
 }
 
@@ -152,13 +146,15 @@ pub struct Repeat<Body, const N: usize> {
     pub body: Body,
 }
 
-impl<X, Env, S, Body: Module<X, Env, S>, const N: usize> Collection<X, Env, S> for Repeat<Body, N> {
+impl<X, Env, S, Body: Module<(X, Env, S)>, const N: usize> Collection<X, Env, S>
+    for Repeat<Body, N>
+{
     type Output = Body::Output;
 
     const COUNT: usize = N;
 
     fn apply(&self, device: &mut Device, env: Env, state: S, hidden: X, _: usize) -> Body::Output {
-        self.body.forward(device, env, state, hidden)
+        self.body.forward(device, (hidden, env, state))
     }
 }
 
@@ -172,10 +168,14 @@ mod tests {
     /// An attention that appends its input to the cache view its layer is lent.
     struct Attend;
 
-    impl<'v, 'c, E> Module<i32, E, &'v mut &'c mut Vec<i32>> for Attend {
+    impl<'v, 'c, E> Module<(i32, E, &'v mut &'c mut Vec<i32>)> for Attend {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: E, cache: &'v mut &'c mut Vec<i32>, x: i32) -> i32 {
+        fn forward(
+            &self,
+            _: &mut Device,
+            (x, _, cache): (i32, E, &'v mut &'c mut Vec<i32>),
+        ) -> i32 {
             cache.push(x);
             cache.iter().sum()
         }
@@ -183,10 +183,10 @@ mod tests {
 
     struct Double;
 
-    impl<E> Module<i32, E, &mut ()> for Double {
+    impl Module<i32> for Double {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: E, _: &mut (), x: i32) -> i32 {
+        fn forward(&self, _: &mut Device, x: i32) -> i32 {
             2 * x
         }
     }
@@ -199,16 +199,16 @@ mod tests {
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let stack = [Step, Step];
         let mut state = [Vec::new(), Vec::new()];
-        assert_eq!(stack.forward(device, (), &mut state, 1), 1);
-        assert_eq!(stack.forward(device, (), &mut state, 2), 4);
+        assert_eq!(stack.forward(device, (1, (), &mut state)), 1);
+        assert_eq!(stack.forward(device, (2, (), &mut state)), 4);
         assert_eq!(state, [vec![1, 2], vec![1, 3]]);
         let rolled = Layers {
             layers: [Step, Step],
             kind: Rolled,
         };
         let mut state = [Vec::new(), Vec::new()];
-        assert_eq!(rolled.forward(device, (), &mut state, 1), 1);
-        assert_eq!(rolled.forward(device, (), &mut state, 2), 4);
+        assert_eq!(rolled.forward(device, (1, (), &mut state)), 1);
+        assert_eq!(rolled.forward(device, (2, (), &mut state)), 4);
         assert_eq!(state, [vec![1, 2], vec![1, 3]]);
     }
 
@@ -218,10 +218,10 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         struct Accumulate;
-        impl<Env> Module<i32, Env, &mut i32> for Accumulate {
+        impl<Env> Module<(i32, Env, &mut i32)> for Accumulate {
             type Output = i32;
 
-            fn forward(&self, _: &mut Device, _: Env, state: &mut i32, hidden: i32) -> i32 {
+            fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
                 *state += hidden;
                 *state
             }
@@ -237,7 +237,7 @@ mod tests {
             kind: Unrolled,
         };
         let mut states = [[1, 10], [100, 1000]];
-        let output = graph.forward(device, (), &mut states, 2);
+        let output = graph.forward(device, (2, (), &mut states));
         assert_eq!(output, 1113);
         assert_eq!(states, [[3, 13], [113, 1113]]);
     }
@@ -249,19 +249,17 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         struct Layer;
-        impl<'v, 'c, E: Copy> Module<i32, E, &'v mut (&'c mut Vec<i32>, ())> for Layer {
+        impl<'v, 'c, E: Copy> Module<(i32, E, &'v mut (&'c mut Vec<i32>, ()))> for Layer {
             type Output = i32;
 
             fn forward(
                 &self,
                 device: &mut Device,
-                env: E,
-                (cache, _): &'v mut (&'c mut Vec<i32>, ()),
-                x: i32,
+                (x, env, (cache, _)): (i32, E, &'v mut (&'c mut Vec<i32>, ())),
             ) -> i32 {
-                let x = Attend.forward(&mut *device, env, cache, x);
-                let x = Double.forward(&mut *device, env, &mut (), x);
-                Double.forward(device, env, &mut (), x)
+                let x = Attend.forward(&mut *device, (x, env, cache));
+                let x = Double.forward(&mut *device, x);
+                Double.forward(device, x)
             }
         }
 
@@ -271,10 +269,10 @@ mod tests {
         };
         let mut first = [vec![1], vec![2]];
         let mut state = first.each_mut().map(|cache| (cache, ()));
-        assert_eq!(layers.forward(device, (), &mut state, 1), 40);
+        assert_eq!(layers.forward(device, (1, (), &mut state)), 40);
         let mut second = [Vec::new(), Vec::new()];
         let mut state = second.each_mut().map(|cache| (cache, ()));
-        assert_eq!(layers.forward(device, (), &mut state, 1), 16);
+        assert_eq!(layers.forward(device, (1, (), &mut state)), 16);
         assert_eq!(first, [vec![1, 1], vec![2, 8]]);
         assert_eq!(second, [vec![1], vec![4]]);
     }

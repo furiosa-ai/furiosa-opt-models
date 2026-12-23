@@ -53,7 +53,7 @@ impl<
     VideoMlp,
     AudioMlp,
 >
-    Module<
+    Module<(
         (X, Y),
         (
             &'e E,
@@ -69,7 +69,7 @@ impl<
             (VideoCrossState, AudioCrossState),
             (VideoMlpState, AudioMlpState),
         ),
-    >
+    )>
     for Coupled<
         VideoSelf,
         AudioSelf,
@@ -81,88 +81,94 @@ impl<
         AudioMlp,
     >
 where
-    VideoSelf: for<'a> Module<&'a X, (&'e E, VideoSelfEnv), &'s mut VideoSelfState, Output = X>,
-    AudioSelf: for<'a> Module<&'a Y, (&'e E, AudioSelfEnv), &'s mut AudioSelfState, Output = Y>,
-    VideoText: for<'a> Module<&'a X, (&'e E, VideoTextEnv), &'s mut VideoTextState, Output = X>,
-    AudioText: for<'a> Module<&'a Y, (&'e E, AudioTextEnv), &'s mut AudioTextState, Output = Y>,
+    VideoSelf: for<'a> Module<(&'a X, (&'e E, VideoSelfEnv), &'s mut VideoSelfState), Output = X>,
+    AudioSelf: for<'a> Module<(&'a Y, (&'e E, AudioSelfEnv), &'s mut AudioSelfState), Output = Y>,
+    VideoText: for<'a> Module<(&'a X, (&'e E, VideoTextEnv), &'s mut VideoTextState), Output = X>,
+    AudioText: for<'a> Module<(&'a Y, (&'e E, AudioTextEnv), &'s mut AudioTextState), Output = Y>,
     VideoCross: for<'a, 'b> Module<
-            (&'a X, &'b Y),
-            (&'e E, VideoCrossEnv),
-            &'s mut VideoCrossState,
+            (
+                (&'a X, &'b Y),
+                (&'e E, VideoCrossEnv),
+                &'s mut VideoCrossState,
+            ),
             Output = X,
         >,
     AudioCross: for<'a, 'b> Module<
-            (&'a Y, &'b X),
-            (&'e E, AudioCrossEnv),
-            &'s mut AudioCrossState,
+            (
+                (&'a Y, &'b X),
+                (&'e E, AudioCrossEnv),
+                &'s mut AudioCrossState,
+            ),
             Output = Y,
         >,
-    VideoMlp: for<'a> Module<&'a X, (&'e E, ()), &'s mut VideoMlpState, Output = X>,
-    AudioMlp: for<'a> Module<&'a Y, (&'e E, ()), &'s mut AudioMlpState, Output = Y>,
+    VideoMlp: for<'a> Module<(&'a X, (&'e E, ()), &'s mut VideoMlpState), Output = X>,
+    AudioMlp: for<'a> Module<(&'a Y, (&'e E, ()), &'s mut AudioMlpState), Output = Y>,
 {
     type Output = (X, Y);
 
     fn forward(
         &self,
         device: &mut Device,
-        (condition, ((vs, as_), (vt, at), (vc, ac))): (
-            &'e E,
+        (
+            (video, audio),
+            (condition, ((vs, as_), (vt, at), (vc, ac))),
             (
-                (VideoSelfEnv, AudioSelfEnv),
-                (VideoTextEnv, AudioTextEnv),
-                (VideoCrossEnv, AudioCrossEnv),
+                (video_self, audio_self),
+                (video_text, audio_text),
+                (video_cross, audio_cross),
+                (video_mlp, audio_mlp),
+            ),
+        ): (
+            (X, Y),
+            (
+                &'e E,
+                (
+                    (VideoSelfEnv, AudioSelfEnv),
+                    (VideoTextEnv, AudioTextEnv),
+                    (VideoCrossEnv, AudioCrossEnv),
+                ),
+            ),
+            &'s mut (
+                (VideoSelfState, AudioSelfState),
+                (VideoTextState, AudioTextState),
+                (VideoCrossState, AudioCrossState),
+                (VideoMlpState, AudioMlpState),
             ),
         ),
-        (
-            (video_self, audio_self),
-            (video_text, audio_text),
-            (video_cross, audio_cross),
-            (video_mlp, audio_mlp),
-        ): &'s mut (
-            (VideoSelfState, AudioSelfState),
-            (VideoTextState, AudioTextState),
-            (VideoCrossState, AudioCrossState),
-            (VideoMlpState, AudioMlpState),
-        ),
-        (video, audio): (X, Y),
     ) -> Self::Output {
-        let video =
-            self.self_attention
-                .0
-                .forward(&mut *device, (condition, vs), video_self, &video);
-        let audio =
-            self.self_attention
-                .1
-                .forward(&mut *device, (condition, as_), audio_self, &audio);
-        let video =
-            self.text_attention
-                .0
-                .forward(&mut *device, (condition, vt), video_text, &video);
-        let audio =
-            self.text_attention
-                .1
-                .forward(&mut *device, (condition, at), audio_text, &audio);
+        let video = self
+            .self_attention
+            .0
+            .forward(&mut *device, (&video, (condition, vs), video_self));
+        let audio = self
+            .self_attention
+            .1
+            .forward(&mut *device, (&audio, (condition, as_), audio_self));
+        let video = self
+            .text_attention
+            .0
+            .forward(&mut *device, (&video, (condition, vt), video_text));
+        let audio = self
+            .text_attention
+            .1
+            .forward(&mut *device, (&audio, (condition, at), audio_text));
         // Both cross-attention directions observe the same pair of pre-update hidden values.
         let next_video = self.cross_attention.0.forward(
             &mut *device,
-            (condition, vc),
-            video_cross,
-            (&video, &audio),
+            ((&video, &audio), (condition, vc), video_cross),
         );
         let next_audio = self.cross_attention.1.forward(
             &mut *device,
-            (condition, ac),
-            audio_cross,
-            (&audio, &video),
+            ((&audio, &video), (condition, ac), audio_cross),
         );
-        let video =
-            self.feedforward
-                .0
-                .forward(&mut *device, (condition, ()), video_mlp, &next_video);
+        let video = self
+            .feedforward
+            .0
+            .forward(&mut *device, (&next_video, (condition, ()), video_mlp));
         let audio = self
             .feedforward
             .1
-            .forward(device, (condition, ()), audio_mlp, &next_audio);
+            .forward(device, (&next_audio, (condition, ()), audio_mlp));
         (video, audio)
     }
 }

@@ -1,8 +1,9 @@
 use super::{HeadScales, Stored, ValueScale, Weight, Weights};
 use crate::Begin;
-use crate::Op;
+use crate::Module;
 use crate::ops::linear::Affine;
 use crate::tensor::form::fp8::Cancelled;
+use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -11,7 +12,7 @@ pub(crate) struct Panel<'a, Hidden: AxisName, Heads: AxisName, Head: AxisName>(
     pub(crate) &'a Stored<Hidden, Heads, Head>,
 );
 
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<&mut Weight<Hidden, Heads, Head>>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Module<&mut Weight<Hidden, Heads, Head>>
     for Panel<'_, Hidden, Heads, Head>
 {
     type Output = ();
@@ -27,7 +28,7 @@ pub(crate) struct Scales<'a, Hidden: AxisName, Heads: AxisName, Head: AxisName, 
 }
 
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, D: MaterializableScalar>
-    Op<&mut ValueScale<Hidden, Heads, Head, D>> for Scales<'_, Hidden, Heads, Head, D>
+    Module<&mut ValueScale<Hidden, Heads, Head, D>> for Scales<'_, Hidden, Heads, Head, D>
 {
     type Output = ();
 
@@ -44,7 +45,7 @@ pub(crate) struct Half<'a, Hidden: AxisName, Heads: AxisName, Head: AxisName, co
 );
 
 impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, const HALF: usize>
-    Op<&mut Weight<Hidden, Heads, Head>> for Half<'_, Hidden, Heads, Head, HALF>
+    Module<&mut Weight<Hidden, Heads, Head>> for Half<'_, Hidden, Heads, Head, HALF>
 {
     type Output = ();
 
@@ -67,12 +68,13 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, const HALF: usize>
 }
 
 /// The query projection begun: the first half of its weight's head dimension written to DM.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<Begin<()>>>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<Begin<()>>, Live<(), All>)>
     for Affine<Weights<Hidden, Heads, Head, Cancelled>, ()>
 {
     type Output = Begin<Weight<Hidden, Heads, Head>>;
 
-    fn forward(&self, device: &mut Device, _: Begin<Begin<()>>) -> Self::Output {
+    fn forward(&self, device: &mut Device, _: (Begin<Begin<()>>, Live<(), All>)) -> Self::Output {
         let mut weight = DmTensor::new();
         Half::<_, _, _, 0>(&self.weight.0).forward(device, &mut weight);
         Begin(weight)
@@ -80,7 +82,8 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<Begin<()>>>
 }
 
 /// The begun query projection's second half written.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<Weight<Hidden, Heads, Head>>>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<Weight<Hidden, Heads, Head>>, Live<(), All>)>
     for Affine<Weights<Hidden, Heads, Head, Cancelled>, ()>
 {
     type Output = Affine<Weight<Hidden, Heads, Head>, ()>;
@@ -88,7 +91,7 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<Weight<Hidden, 
     fn forward(
         &self,
         device: &mut Device,
-        Begin(mut weight): Begin<Weight<Hidden, Heads, Head>>,
+        (Begin(mut weight), _): (Begin<Weight<Hidden, Heads, Head>>, Live<(), All>),
     ) -> Self::Output {
         Half::<_, _, _, 1>(&self.weight.0).forward(device, &mut weight);
         Affine::new(weight, ())
@@ -96,12 +99,13 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<Weight<Hidden, 
 }
 
 /// The key projection written to DM.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<()>>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<()>, Live<(), All>)>
     for Affine<(Weights<Hidden, Heads, Head, Cancelled>, ()), ()>
 {
     type Output = Affine<(Weight<Hidden, Heads, Head>, ()), ()>;
 
-    fn forward(&self, device: &mut Device, _: Begin<()>) -> Self::Output {
+    fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         let mut weight = DmTensor::new();
         Panel(&self.weight.0.0).forward(device, &mut weight);
         Affine::new((weight, ()), ())
@@ -109,12 +113,13 @@ impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<()>>
 }
 
 /// The value projection written to DM with its head scales.
-impl<Hidden: AxisName, Heads: AxisName, Head: AxisName> Op<Begin<()>>
+impl<Hidden: AxisName, Heads: AxisName, Head: AxisName, All: AxisName>
+    Module<(Begin<()>, Live<(), All>)>
     for Affine<Weights<Hidden, Heads, Head, HeadScales<Heads, Head>>, ()>
 {
     type Output = Affine<(Weight<Hidden, Heads, Head>, ValueScale<Hidden, Heads, Head>), ()>;
 
-    fn forward(&self, device: &mut Device, _: Begin<()>) -> Self::Output {
+    fn forward(&self, device: &mut Device, _: (Begin<()>, Live<(), All>)) -> Self::Output {
         let (stored, scales) = (&self.weight.0, &self.weight.1);
         let (mut weight, mut scale) = (DmTensor::new(), DmTensor::new());
         Panel(stored).forward(&mut *device, &mut weight);

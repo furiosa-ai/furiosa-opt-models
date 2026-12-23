@@ -12,49 +12,25 @@ pub struct InputEmbedding<Tokens, Encoder, Project, Merge> {
     pub merge: Merge,
 }
 
-/// The encoder is a tower of its own, with an empty env; the state holds the tokens', the
-/// encoder's, the projector's and the merge's slots, which every image's pass reuses.
-impl<
-    's,
-    K,
-    I,
-    S,
-    X,
-    F,
-    Y,
-    TokenState,
-    EncoderState,
-    ProjectorState,
-    MergeState,
-    Tokens,
-    Encoder,
-    Project,
-    Merge,
-    const N: usize,
-    Env: Copy,
-> Module<(K, &mut [(I, S); N]), Env, &'s mut (TokenState, EncoderState, ProjectorState, MergeState)>
+/// The encoder is a tower of its own, with an empty env; the state holds the encoder's slot,
+/// which every image's pass reuses.
+impl<'s, K, I, S, X, F, Y, EncoderState, Tokens, Encoder, Project, Merge, const N: usize, Env>
+    Module<((K, &mut [(I, S); N]), Env, &'s mut EncoderState)>
     for InputEmbedding<Tokens, Encoder, Project, Merge>
 where
-    Tokens: Module<K, Env, &'s mut TokenState, Output = X>,
-    Encoder: for<'i, 't> Module<&'i mut I, (), &'t mut EncoderState, Output = F>,
-    Project: for<'x, 't> Module<&'x F, Env, &'t mut ProjectorState, Output = Y>,
-    Merge: for<'x, 'y, 'b, 't> Module<(&'x X, &'y Y, &'b S), Env, &'t mut MergeState, Output = X>,
+    Tokens: Module<K, Output = X>,
+    Encoder: for<'i, 't> Module<(&'i mut I, (), &'t mut EncoderState), Output = F>,
+    Project: for<'x> Module<&'x F, Output = Y>,
+    Merge: for<'x, 'y, 'b> Module<(&'x X, &'y Y, &'b S), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (tokens_state, encoder, projector, merge): &'s mut (
-            TokenState,
-            EncoderState,
-            ProjectorState,
-            MergeState,
-        ),
-        (tokens, images): (K, &mut [(I, S); N]),
+        ((tokens, images), _, encoder): ((K, &mut [(I, S); N]), Env, &'s mut EncoderState),
     ) -> X {
-        let mut hidden = self.tokens.forward(&mut *device, env, tokens_state, tokens);
+        let mut hidden = self.tokens.forward(&mut *device, tokens);
         if N > 0 {
             #[expect(
                 clippy::needless_range_loop,
@@ -63,55 +39,35 @@ where
             #[unroll]
             for index in 0..N {
                 let (image, selection) = &mut images[index];
-                let features = self.encoder.forward(&mut *device, (), &mut *encoder, image);
-                let features =
-                    self.projector
-                        .forward(&mut *device, env, &mut *projector, &features);
-                hidden = self.merge.forward(
-                    &mut *device,
-                    env,
-                    &mut *merge,
-                    (&hidden, &features, &*selection),
-                );
+                let features = self
+                    .encoder
+                    .forward(&mut *device, (image, (), &mut *encoder));
+                let features = self.projector.forward(&mut *device, &features);
+                hidden = self
+                    .merge
+                    .forward(&mut *device, (&hidden, &features, &*selection));
             }
         }
         hidden
     }
 }
 
-/// Encoded features skip the encoder and the projector; their slots are unused.
-impl<
-    's,
-    K,
-    Y,
-    S,
-    X,
-    TokenState,
-    EncoderState,
-    ProjectorState,
-    MergeState,
-    Tokens,
-    Encoder,
-    Project,
-    Merge,
-    const N: usize,
-    Env: Copy,
-> Module<(K, &[(Y, S); N]), Env, &'s mut (TokenState, EncoderState, ProjectorState, MergeState)>
+/// Encoded features skip the encoder and the projector; the encoder slot is unused.
+impl<'s, K, Y, S, X, EncoderState, Tokens, Encoder, Project, Merge, const N: usize, Env>
+    Module<((K, &[(Y, S); N]), Env, &'s mut EncoderState)>
     for InputEmbedding<Tokens, Encoder, Project, Merge>
 where
-    Tokens: Module<K, Env, &'s mut TokenState, Output = X>,
-    Merge: for<'x, 'y, 'b, 't> Module<(&'x X, &'y Y, &'b S), Env, &'t mut MergeState, Output = X>,
+    Tokens: Module<K, Output = X>,
+    Merge: for<'x, 'y, 'b> Module<(&'x X, &'y Y, &'b S), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (tokens_state, _, _, merge): &'s mut (TokenState, EncoderState, ProjectorState, MergeState),
-        (tokens, features): (K, &[(Y, S); N]),
+        ((tokens, features), _, _): ((K, &[(Y, S); N]), Env, &'s mut EncoderState),
     ) -> X {
-        let mut hidden = self.tokens.forward(&mut *device, env, tokens_state, tokens);
+        let mut hidden = self.tokens.forward(&mut *device, tokens);
         if N > 0 {
             #[expect(
                 clippy::needless_range_loop,
@@ -120,12 +76,9 @@ where
             #[unroll]
             for index in 0..N {
                 let (features, selection) = &features[index];
-                hidden = self.merge.forward(
-                    &mut *device,
-                    env,
-                    &mut *merge,
-                    (&hidden, features, selection),
-                );
+                hidden = self
+                    .merge
+                    .forward(&mut *device, (&hidden, features, selection));
             }
         }
         hidden
@@ -140,28 +93,24 @@ pub struct TokenEmbedding<Tokens, Media, Merge> {
     pub merge: Merge,
 }
 
-/// The state holds the token embedding's slot, then the media encoder's.
-impl<'s, T, I, S, X, Y, O, TokenState, MediaState, Tokens, Media, Merge, Env: Copy>
-    Module<(T, I, S), Env, &'s mut (TokenState, MediaState)>
-    for TokenEmbedding<Tokens, Media, Merge>
+/// The state holds the media encoder's slot.
+impl<'s, T, I, S, X, Y, O, MediaState, Tokens, Media, Merge, Env>
+    Module<((T, I, S), Env, &'s mut MediaState)> for TokenEmbedding<Tokens, Media, Merge>
 where
-    Tokens: Module<T, Env, &'s mut TokenState, Output = X>,
-    Media: Module<I, Env, &'s mut MediaState, Output = Y>,
-    Merge: for<'x, 'y, 'd> Module<(&'x X, &'y Y, S), Env, &'d mut (), Output = O>,
+    Tokens: Module<T, Output = X>,
+    Media: Module<(I, Env, &'s mut MediaState), Output = Y>,
+    Merge: for<'x, 'y> Module<(&'x X, &'y Y, S), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (token_state, media_state): &'s mut (TokenState, MediaState),
-        (tokens, media, spans): (T, I, S),
+        ((tokens, media, spans), env, media_state): ((T, I, S), Env, &'s mut MediaState),
     ) -> O {
-        let tokens = self.tokens.forward(&mut *device, env, token_state, tokens);
-        let media = self.media.forward(&mut *device, env, media_state, media);
-        self.merge
-            .forward(device, env, &mut (), (&tokens, &media, spans))
+        let tokens = self.tokens.forward(&mut *device, tokens);
+        let media = self.media.forward(&mut *device, (media, env, media_state));
+        self.merge.forward(device, (&tokens, &media, spans))
     }
 }
 
@@ -169,20 +118,13 @@ where
 #[derive(DeviceSend)]
 pub struct Replace<Selection>(pub Selection);
 
-/// The state is the selection's slot.
-impl<X, Y, S, T, Selection, Env: Copy> Module<(&X, &Y, &S), Env, T> for Replace<Selection>
+impl<X, Y, S, Selection> Module<(&X, &Y, &S)> for Replace<Selection>
 where
-    Selection: for<'y, 's> Module<(&'y Y, &'s S), Env, T, Output = X>,
+    Selection: for<'y, 's> Module<(&'y Y, &'s S), Output = X>,
 {
     type Output = X;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: T,
-        (_, source, selection): (&X, &Y, &S),
-    ) -> X {
-        self.0.forward(device, env, state, (source, selection))
+    fn forward(&self, device: &mut Device, (_, source, selection): (&X, &Y, &S)) -> X {
+        self.0.forward(device, (source, selection))
     }
 }

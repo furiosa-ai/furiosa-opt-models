@@ -117,7 +117,7 @@ where
     }
 }
 
-impl<H: AxisName, I: AxisName> Op<Begin<usize>> for GateUpWeights<H, I> {
+impl<H: AxisName, I: AxisName> Module<Begin<usize>> for GateUpWeights<H, I> {
     type Output = GateUp<H, I>;
     fn forward(&self, device: &mut Device, Begin(panel): Begin<usize>) -> Self::Output {
         stage_gate_up(device, &self.0, panel)
@@ -125,7 +125,7 @@ impl<H: AxisName, I: AxisName> Op<Begin<usize>> for GateUpWeights<H, I> {
 }
 
 impl<'a, H: AxisName, I: AxisName, R: AxisName, C: AxisName>
-    Op<(GateUp<H, I>, Live<&'a Owned<H, R>, C>)> for GateUpWeights<H, I>
+    Module<(GateUp<H, I>, Live<&'a Owned<H, R>, C>)> for GateUpWeights<H, I>
 {
     type Output = (Projection<I, R>, Projection<I, R>);
     fn forward(
@@ -137,7 +137,7 @@ impl<'a, H: AxisName, I: AxisName, R: AxisName, C: AxisName>
     }
 }
 
-impl<H: AxisName, I: AxisName> Op<Begin<()>> for GateUpWeights<H, I> {
+impl<H: AxisName, I: AxisName> Module<Begin<()>> for GateUpWeights<H, I> {
     type Output = GateUp<H, I>;
     fn forward(&self, device: &mut Device, _: Begin<()>) -> Self::Output {
         stage_gate_up(device, &self.0, 0)
@@ -167,7 +167,7 @@ pub struct Staging<I: AxisName, R: AxisName> {
 }
 
 impl<H: AxisName, I: AxisName, R: AxisName, C: AxisName>
-    Op<Begin<(Live<(Projection<I, R>, Projection<I, R>), C>, bool)>> for DownWeights<H, I>
+    Module<Begin<(Live<(Projection<I, R>, Projection<I, R>), C>, bool)>> for DownWeights<H, I>
 {
     type Output = Staging<I, R>;
     fn forward(
@@ -227,7 +227,7 @@ impl<H: AxisName, I: AxisName, R: AxisName, C: AxisName>
 }
 
 impl<H: AxisName, I: AxisName, R: AxisName, C: AxisName>
-    Op<(Live<Staging<I, R>, C>, &FullPanel<H>, FullPanel<H>)> for DownWeights<H, I>
+    Module<(Live<Staging<I, R>, C>, &FullPanel<H>, FullPanel<H>)> for DownWeights<H, I>
 {
     type Output = Owned<H, R>;
     fn forward(
@@ -241,7 +241,7 @@ impl<H: AxisName, I: AxisName, R: AxisName, C: AxisName>
 
 pub(crate) type FullPanel<H> = Down<H, Inputs<64>>;
 
-impl<H: AxisName, I: AxisName> Op<&mut FullPanel<H>> for DownWeights<H, I> {
+impl<H: AxisName, I: AxisName> Module<&mut FullPanel<H>> for DownWeights<H, I> {
     type Output = ();
     fn forward(&self, device: &mut Device, first: &mut FullPanel<H>) {
         stage_down::<H, I, 64>(device, self, 0, first);

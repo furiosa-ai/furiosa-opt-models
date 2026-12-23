@@ -7,7 +7,7 @@ use crate::load::Load;
 use crate::ops::pointwise::cast::convert;
 use crate::tensor::form::BlockScaled;
 use crate::{
-    Op,
+    Module,
     tensor::{parallel::Chip, scalar},
 };
 use furiosa_opt_std::prelude::*;
@@ -60,7 +60,7 @@ pub struct TensorScaled<
 
 /// Project one contiguous BF16 input row in output tiles of at least one eight-byte SRAM word.
 impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S>
-    Op<HbmTensorView<'_, bf16, Chips, m![I]>> for TensorScaled<I, Out, D, Chips, W, S>
+    Module<HbmTensorView<'_, bf16, Chips, m![I]>> for TensorScaled<I, Out, D, Chips, W, S>
 where
     f32: CastEngineCast<D>,
     W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
@@ -206,7 +206,7 @@ where
 }
 
 impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S>
-    Op<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
+    Module<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
 where
     f32: CastEngineCast<D>,
     W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
@@ -228,7 +228,7 @@ impl<
     Chips: M,
     W,
     S,
-> Op<&HbmTensor<bf16, Chips, m![Heads, Head]>> for TensorScaled<I, Out, D, Chips, W, S>
+> Module<&HbmTensor<bf16, Chips, m![Heads, Head]>> for TensorScaled<I, Out, D, Chips, W, S>
 where
     f32: CastEngineCast<D>,
     W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,

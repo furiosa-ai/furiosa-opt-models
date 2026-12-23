@@ -8,7 +8,6 @@
 #![feature(associated_type_defaults)]
 #![feature(adt_const_params, unsized_const_params)]
 #![feature(const_trait_impl)]
-#![feature(negative_impls, with_negative_coherence)]
 #![cfg_attr(test, feature(float_erf))]
 #![register_tool(furiosa_opt)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -18,7 +17,8 @@ extern crate self as furiosa_opt_kernels;
 
 pub mod load;
 mod module;
-pub use module::{Begin, Module, Op};
+pub(crate) use module::Begin;
+pub use module::Module;
 pub(crate) use modules::generic::Order;
 pub use modules::generic::{Branch, Interleave, Layers, Repeat, Rolled, Unrolled};
 pub(crate) use modules::generic::{Collection, Either};
@@ -85,44 +85,28 @@ pub mod tests {
     #[cfg(test)]
     pub(crate) static DEVICE: Mutex<()> = Mutex::const_new(());
 
-    /// Runs a module on one chip, on the env, state and input a test launches it with.
+    /// Runs a module on one chip, on the arguments a test launches it with.
     #[cfg(test)]
     #[device(chip = 1)]
-    pub(crate) fn forward<M, I, E, S, O>(
-        device: &mut Device,
-        module: &M,
-        env: E,
-        state: S,
-        input: I,
-    ) -> O
+    pub(crate) fn forward<M, Args, O>(device: &mut Device, module: &M, args: Args) -> O
     where
-        M: DeviceSend + Module<I, E, S, Output = O>,
-        I: DeviceSend,
-        E: DeviceSend,
-        S: DeviceSend,
+        M: DeviceSend + Module<Args, Output = O>,
+        Args: DeviceSend,
         O: DeviceOutput,
     {
-        module.forward(device, env, state, input)
+        module.forward(device, args)
     }
 
     /// `forward` on four chips.
     #[cfg(test)]
     #[device(chip = 4)]
-    pub(crate) fn four<M, I, E, S, O>(
-        device: &mut Device,
-        module: &M,
-        env: E,
-        state: S,
-        input: I,
-    ) -> O
+    pub(crate) fn four<M, Args, O>(device: &mut Device, module: &M, args: Args) -> O
     where
-        M: DeviceSend + Module<I, E, S, Output = O>,
-        I: DeviceSend,
-        E: DeviceSend,
-        S: DeviceSend,
+        M: DeviceSend + Module<Args, Output = O>,
+        Args: DeviceSend,
         O: DeviceOutput,
     {
-        module.forward(device, env, state, input)
+        module.forward(device, args)
     }
 
     /// The hub cache's directory of the files of checkpoint `repo` at `revision` that `include`

@@ -67,12 +67,10 @@ pub type ClipBody<C, H, W, P, D, I, A, const N: usize> = Body<
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct NoPrefix;
 
-impl<I> !crate::Op<I> for NoPrefix {}
-
-impl<X, Env> Module<X, Env, &mut ()> for NoPrefix {
+impl<X> Module<X> for NoPrefix {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+    fn forward(&self, _: &mut Device, input: X) -> X {
         input
     }
 }
@@ -81,12 +79,10 @@ impl<X, Env> Module<X, Env, &mut ()> for NoPrefix {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct NoNorm;
 
-impl<I> !crate::Op<I> for NoNorm {}
-
-impl<X, Env> Module<X, Env, &mut ()> for NoNorm {
+impl<X> Module<X> for NoNorm {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), input: X) -> X {
+    fn forward(&self, _: &mut Device, input: X) -> X {
         input
     }
 }
@@ -95,62 +91,56 @@ impl<X, Env> Module<X, Env, &mut ()> for NoNorm {
 #[derive(DeviceSend)]
 pub struct RowNorm<D: AxisName>(pub Norm<D>);
 
-impl<I, D: AxisName> !crate::Op<I> for RowNorm<D> {}
-
-impl<D: AxisName, R: AxisName, Env: Copy> Module<Rows<D, R>, Env, &mut ()> for RowNorm<D>
+impl<D: AxisName, R: AxisName> Module<Rows<D, R>> for RowNorm<D>
 where
-    Norm<D>: for<'x, 's> Module<&'x Rows<D, R>, Env, &'s mut (), Output = Rows<D, R>>,
+    Norm<D>: for<'x> Module<&'x Rows<D, R>, Output = Rows<D, R>>,
 {
     type Output = Rows<D, R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: Rows<D, R>,
-    ) -> Self::Output {
-        self.0.forward(device, env, &mut (), &input)
+    fn forward(&self, device: &mut Device, input: Rows<D, R>) -> Self::Output {
+        self.0.forward(device, &input)
     }
 }
 
 type Body<E, L, N> = transformer::Encoder<E, L, N>;
 
-/// Unmasked layers: the env is empty, the state the encoder's slots.
-impl<
-    's,
-    I,
-    Embedding,
-    Layer,
-    Norm,
-    EmbeddingState,
-    LayerState,
-    NormState,
-    D: AxisName,
-    R: AxisName,
-    const N: usize,
-> Module<&mut Context<I, D, R, N>, (), &'s mut (EmbeddingState, [LayerState; N], NormState)>
+/// Unmasked layers: the env is empty, the state the encoder's layer slots.
+impl<'s, I, Embedding, Layer, Norm, LayerState, D: AxisName, R: AxisName, const N: usize>
+    Module<(&mut Context<I, D, R, N>, (), &'s mut [LayerState; N])>
     for Body<Embedding, [Layer; N], Norm>
 where
-    Embedding: for<'x> crate::Module<&'x I, (), &'s mut EmbeddingState, Output = Rows<D, R>>,
-    Layer: for<'t> crate::Module<Rows<D, R>, (), &'t mut LayerState, Output = Rows<D, R>>,
-    Norm: crate::Module<Rows<D, R>, (), &'s mut NormState, Output = Rows<D, R>>,
+    Embedding: for<'x> Module<&'x I, Output = Rows<D, R>>,
+    Layer: for<'t> Module<(Rows<D, R>, (), &'t mut LayerState), Output = Rows<D, R>>,
+    Norm: Module<Rows<D, R>, Output = Rows<D, R>>,
 {
     type Output = Rows<D, R>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: (),
-        state: &'s mut (EmbeddingState, [LayerState; N], NormState),
-        context: &mut Context<I, D, R, N>,
+        (context, env, state): (&mut Context<I, D, R, N>, (), &'s mut [LayerState; N]),
     ) -> Self::Output {
         self.forward(
             device,
-            env,
-            state,
-            (&context.input, &mut context.features, &mut context.last),
+            (
+                (&context.input, &mut context.features, &mut context.last),
+                env,
+                state,
+            ),
         )
+    }
+}
+
+impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
+    Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
+where
+    Self:
+        for<'c, 's> Module<(&'c mut Context<I, D, R, N>, (), &'s mut [(); N]), Output = Rows<D, R>>,
+{
+    type Output = Rows<D, R>;
+
+    fn forward(&self, device: &mut Device, context: &mut Context<I, D, R, N>) -> Self::Output {
+        self.forward(device, (context, (), &mut [(); N]))
     }
 }
 
@@ -179,18 +169,16 @@ pub struct ClipHead<D: AxisName> {
     pub norm: Norm<D>,
 }
 
-impl<I, D: AxisName> !crate::Op<I> for ClipHead<D> {}
-
-impl<I, Selected, Out, D: AxisName, Env: Copy> Module<I, Env, &mut ()> for ClipHead<D>
+impl<I, Selected, Out, D: AxisName> Module<I> for ClipHead<D>
 where
-    language::SelectRow<Gather, Offset>: for<'s> Module<I, Env, &'s mut (), Output = Selected>,
-    Norm<D>: for<'x, 's> Module<&'x Selected, Env, &'s mut (), Output = Out>,
+    language::SelectRow<Gather, Offset>: Module<I, Output = Selected>,
+    Norm<D>: for<'x> Module<&'x Selected, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let selected = self.select.forward(&mut *device, env, &mut (), input);
-        self.norm.forward(device, env, &mut (), &selected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let selected = self.select.forward(&mut *device, input);
+        self.norm.forward(device, &selected)
     }
 }
 
@@ -201,19 +189,16 @@ pub struct ProjectedHead<D: AxisName, O: AxisName> {
     pub projection: Linear<D, O, 0>,
 }
 
-impl<I, D: AxisName, O: AxisName> !crate::Op<I> for ProjectedHead<D, O> {}
-
-impl<I, Pooled, Out, D: AxisName, O: AxisName, Env: Copy> Module<I, Env, &mut ()>
-    for ProjectedHead<D, O>
+impl<I, Pooled, Out, D: AxisName, O: AxisName> Module<I> for ProjectedHead<D, O>
 where
-    ClipHead<D>: for<'s> Module<I, Env, &'s mut (), Output = Pooled>,
-    Linear<D, O, 0>: for<'x, 's> Module<&'x Pooled, Env, &'s mut (), Output = Out>,
+    ClipHead<D>: Module<I, Output = Pooled>,
+    Linear<D, O, 0>: for<'x> Module<&'x Pooled, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(&self, device: &mut Device, env: Env, _: &mut (), input: I) -> Out {
-        let pooled = self.head.forward(&mut *device, env, &mut (), input);
-        self.projection.forward(device, env, &mut (), &pooled)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let pooled = self.head.forward(&mut *device, input);
+        self.projection.forward(device, &pooled)
     }
 }
 

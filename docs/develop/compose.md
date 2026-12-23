@@ -7,25 +7,24 @@ The worked example is Mistral NeMo ([`models/decoder/attention/mistral.rs`](http
 
 ## The `Module` contract
 
-A module computes in one `forward`.
-An op, a leaf operation that reads no env and holds no state, implements `Op` instead, and the blanket impl makes it a module of any env with the `&mut ()` state:
+Every leaf and composite implements one trait, `Module<Args>`, and computes in one `forward`:
 
 ```rust
 --8<-- "crates/furiosa-opt-kernels/src/module.rs:module"
 ```
 
-Each argument has one role:
+`self` holds weights and constants read from the checkpoint's config at load; `args` carries only what the call needs:
 
-| Argument | Holds | Bound |
+| Role in `args` | Holds | When present |
 | --- | --- | --- |
-| `self` | Weights, and constants read from the checkpoint's config | At load |
-| `env` | Facts of the call that any module may read, such as positions, block tables and live rows | Per call, copied to each child |
-| `state` | What the call lends for writing, such as KV cache blocks or recurrent state | Per call, borrowed |
-| `input` | The data flowing through, and destinations the caller owns behind `&mut` | Per call |
+| `input` | The data flowing through, and destinations the caller owns behind `&mut` | Every module |
+| `env` | Facts of the call that children read, such as positions, block tables and live rows | Composites that forward call context, as `(input, env)` or `(input, env, state)` |
+| `state` | What the call lends for writing, such as KV cache blocks or recurrent state | Stateful modules, as `(input, state)` or `(input, env, state)` |
 
 - A module owns its weights, never its state, so one loaded tree serves any number of requests.
-- A composite's state is its children's states: `&mut (BodyState, HeadState)` for `Readout<Body, Head>`, `&mut [LayerState; N]` for `N` layers. A stateless module takes `&mut ()`.
-- A composite passes `env` on as a generic `E`, so only the module that reads a fact names its type. Qwen3's base model, for example, prepares each call's attention context once and passes it to every layer as `env`.
+- A stateless module takes only its input (`Module<Input>`), without empty env or unit state placeholders.
+- A composite's state is its children's states: `&mut (BodyState, HeadState)` for a pair of stateful children, `&mut [LayerState; N]` for `N` layers.
+- A composite that forwards call context passes `env` on as a generic `Env`, so only the module that reads a fact names its type.
 - The tree below one `#[device]` entry fuses into one kernel.
 
 ## Four kinds of module
@@ -38,7 +37,7 @@ Each argument has one role:
 | Model definition | `models/` | `mistral::Model`, `qwen3::Catalog` |
 
 - Only leaves touch hardware.
-- A leaf is an `Op` unless it reads the call's env or has a module child; then it implements `Module` itself.
+- A leaf implements `Module<Args>` over only the operands it uses.
 - Combinators and relations hold no model constants; they take their children as type parameters.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
@@ -46,25 +45,25 @@ A composite module gives each child its part of the input and threads the output
 A relation is a composite whose children have named roles: [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs) computes `x + branch(norm(x))` from a norm, a branch and an add:
 
 ```rust
-impl<X, Y, Z, O, S, Norm, Branch, Add, Env: Copy> Module<X, Env, S> for Residual<Norm, Branch, Add>
+impl<X, Y, Z, O, Env, S, Norm, Branch, Add> Module<(X, Env, S)> for Residual<Norm, Branch, Add>
 where
-    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = Y>,
-    Branch: for<'y> Module<&'y Y, Env, S, Output = Z>,
-    Add: for<'d, 'x, 'z> Module<(&'x X, &'z Z), Env, &'d mut (), Output = O>,
+    Norm: for<'x> Module<&'x X, Output = Y>,
+    Branch: for<'y> Module<(&'y Y, Env, S), Output = Z>,
+    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, env: Env, state: S, input: X) -> O {
-        let normalized = self.0.forward(&mut *device, env, &mut (), &input);
-        let branch = self.1.forward(&mut *device, env, state, &normalized);
-        self.2.forward(device, env, &mut (), (&input, &branch))
+    fn forward(&self, device: &mut Device, (input, env, state): (X, Env, S)) -> O {
+        let normalized = self.0.forward(&mut *device, &input);
+        let branch = self.1.forward(&mut *device, (&normalized, env, state));
+        self.2.forward(device, (&input, &branch))
     }
 }
 ```
 
 ## Variant selection
 
-A module or an op has one impl for each operand type it takes, and the compiler picks the impl from the operand and child types.
+A module has one impl for each argument type it takes, and the compiler picks the impl from the argument and child types.
 Nothing dispatches at run time.
 These choices are types or values:
 
@@ -110,7 +109,7 @@ See [`modules/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.co
 
 ## The device entry
 
-`module::entry::one` is the single-chip `#[device]` entry that runs a module on the env, state and input of its launch:
+`module::entry::one` is the single-chip `#[device]` entry that runs a module on the arguments of its launch:
 
 ```rust
 --8<-- "crates/furiosa-opt-models/src/module.rs:entry"
@@ -147,7 +146,7 @@ A layer shape is cut at its attention, and its weights' landings are placed, onl
 - **A weight lands one part ahead of its use, never during an attention.** A paged attention's fold fills most of data memory: an MLP weight live there is refused at allocation. The next layer's projections land between this layer's MLP steps, the output projection's while the attention's last history is in flight.
 - **A device loop cannot carry a struct whose fields it also reads apart.** A period loop that carries a staging struct and reads the struct's own stored rows is refused with `Loop inputs/outputs contain duplicate tensor indices`; keep the rows in a place of their own.
 - **A capture-free closure is not a value on the device.** Passing one is refused with `unsupported aggregate constant`; split the step around the work instead.
-- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its env, so only the launches that run it compile it.
+- **A non-generic caller of device-only code fails the host build.** Host codegen monomorphizes tile sizes the device compile never reaches and fails their const checks; keep a root's `Module` impl generic in its state, so only the launches that run it compile it.
 
 ## The model registry
 
@@ -158,8 +157,8 @@ Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so
 
 ## On the host
 
-The engine runs a loaded tree through a `Function`, which binds a borrowed tree to its compiled entry.
-A `Function` is the host counterpart of `Module`: `Function::prepare` builds a launch whose submission returns once the device accepts it, and whose output stays a device tensor.
+The engine runs a loaded tree directly with `launch(entry::one, (device, &module, args))` (or `entry::four` on four chips).
+Submitting that launch returns once the device accepts it, and its output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
 [Architecture](../design/architecture.md#4-models-host-composition) states the engine's guarantees.
 

@@ -1,7 +1,7 @@
 //! Pairwise reduction and residual add in the layout used for the final HBM write.
 
 use super::{AllReduce, ChipMap};
-use crate::Op;
+use crate::Module;
 use crate::ops::index::panels::Count;
 use crate::ops::pointwise::{
     add::{Add, Term},
@@ -16,8 +16,8 @@ pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
     BlockPrefix<Hidden<R, W, N>, R, B>,
 );
 
-impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Op<BlockPrefix<Hidden<R, W, N>, R, B>>
-    for AllReduce<Parallel<N>>
+impl<R: AxisName, W: AxisName, B: AxisName, const N: usize>
+    Module<BlockPrefix<Hidden<R, W, N>, R, B>> for AllReduce<Parallel<N>>
 {
     type Output = Partial<R, W, B, N>;
 
@@ -28,7 +28,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Op<BlockPrefix<Hidde
 
 /// Residual and partial operands must share the same prefix block count; `residual` supplies it.
 impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
-    Op<(
+    Module<(
         &'x BlockPrefix<Hidden<R, W, N>, R, B>,
         &'z Partial<R, W, B, N>,
     )> for Add
@@ -44,7 +44,7 @@ impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
         ),
     ) -> Self::Output {
         let work = residual.with((residual.value(), partial.0.value()));
-        residual.with(Op::forward(&PackedAdd, device, &work))
+        residual.with(Module::forward(&PackedAdd, device, &work))
     }
 }
 
@@ -63,7 +63,7 @@ type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
 struct PackedAdd;
 
 impl<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>
-    Op<&BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
+    Module<&BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
 {
     type Output = Hidden<R, W, N>;
 

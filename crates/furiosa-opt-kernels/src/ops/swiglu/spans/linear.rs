@@ -20,19 +20,19 @@ type Lines<Rows, Width> = HbmTensor<bf16, Chip, m![Rows, Width]>;
 type Grouped<Rows, Width> = HbmTensor<bf16, Chip, m![Rows / 8, Width / 16, Rows % 8, Width % 16]>;
 
 /// The packed gate/up weights need nothing landed before a span's rows arrive.
-impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<Begin<()>, Env, &mut ()>
+impl<Hidden: AxisName, Intermediate: AxisName, T> Module<Begin<()>>
     for Linear<Hidden, GateUp<Intermediate>, Chip, T>
 where
     T: Matrix<In = Hidden, Out = GateUp<Intermediate>>,
 {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) {}
+    fn forward(&self, _: &mut Device, _: Begin<()>) {}
 }
 
 /// Nor anything before the projection's last step, which projects the rows alone.
-impl<'t, Hidden, Intermediate, Rows, Capacity, T, Env>
-    Module<Begin<((), Live<&'t Owned<Hidden, Rows>, Capacity>)>, Env, &mut ()>
+impl<'t, Hidden, Intermediate, Rows, Capacity, T>
+    Module<Begin<((), Live<&'t Owned<Hidden, Rows>, Capacity>)>>
     for Linear<Hidden, GateUp<Intermediate>, Chip, T>
 where
     Hidden: AxisName,
@@ -43,19 +43,12 @@ where
 {
     type Output = ();
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: Begin<((), Live<&'t Owned<Hidden, Rows>, Capacity>)>,
-    ) {
-    }
+    fn forward(&self, _: &mut Device, _: Begin<((), Live<&'t Owned<Hidden, Rows>, Capacity>)>) {}
 }
 
 /// The packed gate/up projection of a span's live rows, which move to HBM for it.
-impl<'t, Hidden, Intermediate, Rows, Capacity, T, Env: Copy>
-    Module<((), Live<&'t Owned<Hidden, Rows>, Capacity>), Env, &mut ()>
+impl<'t, 'x, Hidden, Intermediate, Rows, Capacity, T>
+    Module<(((), Live<&'t Owned<Hidden, Rows>, Capacity>), &'x mut ())>
     for Linear<Hidden, GateUp<Intermediate>, Chip, T>
 where
     Hidden: AxisName,
@@ -69,9 +62,7 @@ where
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
-        ((), normalized): ((), Live<&'t Owned<Hidden, Rows>, Capacity>),
+        (((), normalized), ()): (((), Live<&'t Owned<Hidden, Rows>, Capacity>), &'x mut ()),
     ) -> Lines<Rows, GateUp<Intermediate>> {
         let mut grouped = Grouped::<Rows, Hidden>::new();
         normalized
@@ -81,8 +72,6 @@ where
         let mut lines = Lines::new();
         self.affine.forward(
             &mut *context,
-            env,
-            &mut (),
             (
                 Live::all().subrange(0, normalized.rows()),
                 &grouped,
@@ -94,20 +83,18 @@ where
 }
 
 /// The packed gate/up projection of a span's live rows plus each adapter's update of them.
-impl<'s, 'a, 't, Hidden, Intermediate, Rows, Capacity, Env, A, B, K, const N: usize>
-    Module<
+impl<'s, 'a, 't, Hidden, Intermediate, Rows, Capacity, A, B, K, const N: usize>
+    Module<(
         ((), Live<&'t Owned<Hidden, Rows>, Capacity>),
-        Env,
         &'s mut lora::Adapters<'a, lora::Term<A, B>, HbmTensor<bf16, Chip, m![Capacity, K]>, N>,
-    > for Linear<Hidden, GateUp<Intermediate>, Chip>
+    )> for Linear<Hidden, GateUp<Intermediate>, Chip>
 where
     Hidden: AxisName,
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    Env: Copy,
     K: AxisName,
-    Affine<A, ()>: for<'i, 'o> crate::Op<
+    Affine<A, ()>: for<'i, 'o> Module<
             (
                 Live<(), Rows>,
                 &'i Grouped<Rows, Hidden>,
@@ -115,7 +102,7 @@ where
             ),
             Output = (),
         >,
-    Affine<B, ()>: for<'r, 'o> crate::Op<
+    Affine<B, ()>: for<'r, 'o> Module<
             (
                 Live<(), Rows>,
                 &'r HbmTensor<bf16, Chip, m![Rows, K]>,
@@ -129,14 +116,10 @@ where
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        adapters: &'s mut lora::Adapters<
-            'a,
-            lora::Term<A, B>,
-            HbmTensor<bf16, Chip, m![Capacity, K]>,
-            N,
-        >,
-        ((), normalized): ((), Live<&'t Owned<Hidden, Rows>, Capacity>),
+        (((), normalized), adapters): (
+            ((), Live<&'t Owned<Hidden, Rows>, Capacity>),
+            &'s mut lora::Adapters<'a, lora::Term<A, B>, HbmTensor<bf16, Chip, m![Capacity, K]>, N>,
+        ),
     ) -> Lines<Rows, GateUp<Intermediate>> {
         let mut grouped = Grouped::<Rows, Hidden>::new();
         normalized
@@ -146,35 +129,33 @@ where
         let live = Live::all().subrange(0, normalized.rows());
         let mut lines = Lines::new();
         self.affine
-            .forward(&mut *context, env, &mut (), (live, &grouped, &mut lines));
+            .forward(&mut *context, (live, &grouped, &mut lines));
         adapters.add(context, live, &grouped, normalized.start(), lines)
     }
 }
 
 /// `bf16(bf16(silu(gate)) * up)` of a span's live gate/up rows in HBM, a tile of them at a time;
 /// the rows of the tiles past them are unspecified.
-impl<Intermediate: AxisName, Rows: AxisName, Capacity: AxisName, Env: Copy>
-    Module<Live<Lines<Rows, GateUp<Intermediate>>, Capacity>, Env, &mut ()> for SwiGlu
+impl<Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
+    Module<Live<Lines<Rows, GateUp<Intermediate>>, Capacity>> for SwiGlu
 {
     type Output = Lines<Rows, Intermediate>;
 
     fn forward(
         &self,
         context: &mut Device,
-        _: Env,
-        _: &mut (),
         projected: Live<Lines<Rows, GateUp<Intermediate>>, Capacity>,
     ) -> Self::Output {
         let mut product = Lines::new();
         let live = projected.with(());
-        crate::Op::forward(self, context, (projected.value(), &mut product, live));
+        Module::forward(self, context, (projected.value(), &mut product, live));
         product
     }
 }
 
 /// The product, already in HBM, waits there for the down projection.
-impl<Hidden, Intermediate, Rows, Capacity, T, Env>
-    Module<Begin<Live<Lines<Rows, Intermediate>, Capacity>>, Env, &mut ()>
+impl<Hidden, Intermediate, Rows, Capacity, T>
+    Module<Begin<Live<Lines<Rows, Intermediate>, Capacity>>>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     Hidden: AxisName,
@@ -188,8 +169,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin(product): Begin<Live<Lines<Rows, Intermediate>, Capacity>>,
     ) -> Lines<Rows, Intermediate> {
         product.into_value()
@@ -198,41 +177,41 @@ where
 
 /// The dense down projection lands no weight panel ahead of its product: the contraction reads its
 /// slabs from HBM.
-impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<Begin<usize>, Env, &mut ()>
+impl<Hidden: AxisName, Intermediate: AxisName, T> Module<Begin<usize>>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     T: Matrix<In = Intermediate, Out = Hidden>,
 {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<usize>) {}
+    fn forward(&self, _: &mut Device, _: Begin<usize>) {}
 }
 
 /// Nor a place for its first panel before any product arrives.
-impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<Begin<Begin<()>>, Env, &mut ()>
+impl<Hidden: AxisName, Intermediate: AxisName, T> Module<Begin<Begin<()>>>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     T: Matrix<In = Intermediate, Out = Hidden>,
 {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<Begin<()>>) {}
+    fn forward(&self, _: &mut Device, _: Begin<Begin<()>>) {}
 }
 
 /// Nor anything into that place.
-impl<Hidden: AxisName, Intermediate: AxisName, T, Env> Module<&mut (), Env, &mut ()>
+impl<Hidden: AxisName, Intermediate: AxisName, T> Module<&mut ()>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     T: Matrix<In = Intermediate, Out = Hidden>,
 {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &mut ()) {}
+    fn forward(&self, _: &mut Device, _: &mut ()) {}
 }
 
 /// The product waits in HBM for the down projection whatever its first panel's place holds.
-impl<'f, Hidden, Intermediate, Rows, Capacity, T, Env>
-    Module<Begin<Live<(Lines<Rows, Intermediate>, &'f ()), Capacity>>, Env, &mut ()>
+impl<'f, Hidden, Intermediate, Rows, Capacity, T>
+    Module<Begin<Live<(Lines<Rows, Intermediate>, &'f ()), Capacity>>>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     Hidden: AxisName,
@@ -246,8 +225,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin(product): Begin<Live<(Lines<Rows, Intermediate>, &'f ()), Capacity>>,
     ) -> Lines<Rows, Intermediate> {
         product.into_value().0
@@ -255,8 +232,8 @@ where
 }
 
 /// The product, already in HBM, waits there for the down projection, no panel landed for it.
-impl<Hidden, Intermediate, Rows, Capacity, T, Env>
-    Module<Begin<(Live<Lines<Rows, Intermediate>, Capacity>, ())>, Env, &mut ()>
+impl<Hidden, Intermediate, Rows, Capacity, T>
+    Module<Begin<(Live<Lines<Rows, Intermediate>, Capacity>, ())>>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     Hidden: AxisName,
@@ -270,8 +247,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin((product, ())): Begin<(Live<Lines<Rows, Intermediate>, Capacity>, ())>,
     ) -> Lines<Rows, Intermediate> {
         product.into_value()
@@ -279,8 +254,8 @@ where
 }
 
 /// Nor does any of its input land before it projects: the product is the down projection's input.
-impl<Hidden, Intermediate, Rows, Capacity, T, Env>
-    Module<Live<(Lines<Rows, Intermediate>, ()), Capacity>, Env, &mut ()>
+impl<Hidden, Intermediate, Rows, Capacity, T>
+    Module<Live<(Lines<Rows, Intermediate>, ()), Capacity>>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     Hidden: AxisName,
@@ -294,8 +269,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         staged: Live<(Lines<Rows, Intermediate>, ()), Capacity>,
     ) -> Lines<Rows, Intermediate> {
         staged.into_value().0
@@ -303,7 +276,7 @@ where
 }
 
 /// Nor a weight panel after it.
-impl<Hidden, Intermediate, Rows, T, Env> Module<(Lines<Rows, Intermediate>, ()), Env, &mut ()>
+impl<Hidden, Intermediate, Rows, T> Module<(Lines<Rows, Intermediate>, ())>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     Hidden: AxisName,
@@ -316,8 +289,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         (product, ()): (Lines<Rows, Intermediate>, ()),
     ) -> Lines<Rows, Intermediate> {
         product
@@ -326,20 +297,18 @@ where
 
 /// The down projection of a span's live product rows plus each adapter's update of them, landed
 /// back on chip as the span's rows.
-impl<'s, 'a, Hidden, Intermediate, Rows, Capacity, Env, A, B, K, const N: usize>
-    Module<
+impl<'s, 'a, Hidden, Intermediate, Rows, Capacity, A, B, K, const N: usize>
+    Module<(
         Live<Lines<Rows, Intermediate>, Capacity>,
-        Env,
         &'s mut lora::Adapters<'a, lora::Term<A, B>, HbmTensor<bf16, Chip, m![Capacity, K]>, N>,
-    > for Linear<Intermediate, Hidden, Chip>
+    )> for Linear<Intermediate, Hidden, Chip>
 where
     Hidden: AxisName,
     Intermediate: AxisName,
     Rows: AxisName,
     Capacity: AxisName,
-    Env: Copy,
     K: AxisName,
-    Affine<A, ()>: for<'i, 'o> crate::Op<
+    Affine<A, ()>: for<'i, 'o> Module<
             (
                 Live<(), Rows>,
                 &'i Lines<Rows, Intermediate>,
@@ -347,7 +316,7 @@ where
             ),
             Output = (),
         >,
-    Affine<B, ()>: for<'r, 'o> crate::Op<
+    Affine<B, ()>: for<'r, 'o> Module<
             (
                 Live<(), Rows>,
                 &'r HbmTensor<bf16, Chip, m![Rows, K]>,
@@ -361,31 +330,23 @@ where
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        adapters: &'s mut lora::Adapters<
-            'a,
-            lora::Term<A, B>,
-            HbmTensor<bf16, Chip, m![Capacity, K]>,
-            N,
-        >,
-        product: Live<Lines<Rows, Intermediate>, Capacity>,
+        (product, adapters): (
+            Live<Lines<Rows, Intermediate>, Capacity>,
+            &'s mut lora::Adapters<'a, lora::Term<A, B>, HbmTensor<bf16, Chip, m![Capacity, K]>, N>,
+        ),
     ) -> Owned<Hidden, Rows> {
         let live = Live::all().subrange(0, product.rows());
         let mut projected = Lines::<Rows, Hidden>::new();
-        self.affine.forward(
-            &mut *context,
-            env,
-            &mut (),
-            (live, product.value(), &mut projected),
-        );
+        self.affine
+            .forward(&mut *context, (live, product.value(), &mut projected));
         let projected = adapters.add(context, live, product.value(), product.start(), projected);
         projected.to_dm(&mut context.tdma)
     }
 }
 
 /// The down projection of a span's live product rows, landed back on chip as the span's rows.
-impl<Hidden, Intermediate, Rows, Capacity, T, Env: Copy>
-    Module<Live<Lines<Rows, Intermediate>, Capacity>, Env, &mut ()>
+impl<'x, Hidden, Intermediate, Rows, Capacity, T>
+    Module<(Live<Lines<Rows, Intermediate>, Capacity>, &'x mut ())>
     for Linear<Intermediate, Hidden, Chip, T>
 where
     Hidden: AxisName,
@@ -400,15 +361,11 @@ where
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
-        product: Live<Lines<Rows, Intermediate>, Capacity>,
+        (product, ()): (Live<Lines<Rows, Intermediate>, Capacity>, &'x mut ()),
     ) -> Owned<Hidden, Rows> {
         let mut projected = Lines::<Rows, Hidden>::new();
         self.affine.forward(
             &mut *context,
-            env,
-            &mut (),
             (
                 Live::all().subrange(0, product.rows()),
                 product.value(),

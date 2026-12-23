@@ -1,7 +1,7 @@
 //! Rotary position embedding: each head's channel pairs rotated by the angles of its row's
 //! position.
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::modules::generic::collection::View;
 use crate::ops::pointwise::cast::Convert;
@@ -74,7 +74,7 @@ pub type Input<'a, Slice, Query, Key, Rows, Head> = (
 );
 
 impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisName>
-    crate::Op<Input<'a, Slice, Query, Key, Rows, Head>> for RotaryEmbedding<Query, Key, Rows>
+    crate::Module<Input<'a, Slice, Query, Key, Rows, Head>> for RotaryEmbedding<Query, Key, Rows>
 {
     type Output = (
         DmTensor<bf16, Chip, Cluster, Slice, m![{ RowGroups<Rows, Query> }, Head]>,
@@ -235,7 +235,7 @@ impl<'a, Slice: M, Query: AxisName, Key: AxisName, Rows: AxisName, Head: AxisNam
 struct Fetch<Count, Row>(PhantomData<(Count, Row)>);
 
 impl<Slice: M, Count: M, Element: M, Row: AxisName>
-    crate::Op<DmTensorView<'_, bf16, Chip, Cluster, Slice, Element>> for Fetch<Count, Row>
+    crate::Module<DmTensorView<'_, bf16, Chip, Cluster, Slice, Element>> for Fetch<Count, Row>
 {
     type Output = Coefficient<Slice, Count, Row>;
 
@@ -257,7 +257,7 @@ impl<Slice: M, Count: M, Element: M, Row: AxisName>
 struct RotateRows<Count, Group, Row>(PhantomData<(Count, Group, Row)>);
 
 impl<Slice: M, Count: M, Group: M, Row: AxisName, Input: M, Output: M>
-    crate::Op<(
+    crate::Module<(
         DmTensorView<'_, bf16, Chip, Cluster, Slice, Input>,
         DmTensorViewMut<'_, bf16, Chip, Cluster, Slice, Output>,
         &Coefficient<Slice, Count, Row>,
@@ -529,7 +529,7 @@ impl<Rotated: AxisName, Chip: M, T> Coefficients<Rotated, Chip, T> {
 }
 
 impl<Rows: AxisName, Rotated: AxisName, Chip: M, T>
-    crate::Op<(&Scalars<Rows, Rotated, Chip>, &Scalars<Rows, Rotated, Chip>)>
+    crate::Module<(&Scalars<Rows, Rotated, Chip>, &Scalars<Rows, Rotated, Chip>)>
     for Coefficients<Rotated, Chip, T>
 where
     T: Borrow<Parameters<Rotated, Chip>>,
@@ -551,7 +551,7 @@ where
 
 /// The rotation of the live rows only; a later row's rotation is unspecified.
 impl<Rows: AxisName, Rotated: AxisName, Chip: M, T>
-    crate::Op<(
+    crate::Module<(
         &Scalars<Rows, Rotated, Chip>,
         &Scalars<Rows, Rotated, Chip>,
         Live<(), Rows>,
@@ -633,7 +633,7 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use super::{Chip, RotaryEmbedding};
-    use crate::Op;
+    use crate::Module;
     use crate::ops::attention::{
         Heads,
         tests::{Head, KvHeads},
@@ -705,16 +705,10 @@ mod tests {
             }
         }
 
-        impl<'a> Module<Inputs<'a>, (), &'a mut Outputs> for Qk {
+        impl<'a> Module<(Inputs<'a>, &'a mut Outputs)> for Qk {
             type Output = ();
 
-            fn forward(
-                &self,
-                device: &mut Device,
-                _: (),
-                output: &'a mut Outputs,
-                input: Inputs<'a>,
-            ) {
+            fn forward(&self, device: &mut Device, (input, output): (Inputs<'a>, &'a mut Outputs)) {
                 let (query, key, positions, start, count) = input;
                 let interval = Live::<(), Count>::all()
                     .subrange(start.extent::<m![Count]>(), count.extent::<m![Count]>());
@@ -816,7 +810,7 @@ mod tests {
 
         #[device(chip = 4)]
         fn live_qk(device: &mut Device, module: &Qk, input: Inputs<'_>, output: &mut Outputs) {
-            module.forward(device, (), output, input);
+            module.forward(device, (input, output));
         }
 
         // Independent piecewise permutation, rather than calling the production pairing helper.
@@ -1447,7 +1441,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Rotary<Head, Rotate
 }
 
 impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    crate::Op<(
+    crate::Module<(
         (
             &'q HbmTensor<bf16, Chips, m![R, Width]>,
             &'k HbmTensor<bf16, Chips, m![R, Width]>,
@@ -1479,7 +1473,7 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 }
 
 impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    crate::Op<(
+    crate::Module<(
         (
             &'q tiles::Major<R, Width, Head, Chips>,
             &'k tiles::Major<R, Width, Head, Chips>,
@@ -1518,7 +1512,7 @@ impl<'q, 'k, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 /// The returned interval remains exactly the input interval; aligned intervals touch no
 /// surrounding rows. Empty work reads neither tensors nor coefficient tables.
 impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    crate::Op<(
+    crate::Module<(
         Live<
             (
                 &HbmTensor<bf16, Chips, m![R, Width]>,
@@ -1560,7 +1554,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
     /// Write rotated Q/K into caller-owned HBM storage. Only tiles intersecting the live
     /// interval are written; all other rows retain their bytes. The edge-padding contract
-    /// is the same as the HBM Live `Op` implementation. Input tiles and their coefficient
+    /// is the same as the HBM Live `Module` implementation. Input tiles and their coefficient
     /// tables prefetch together.
     pub fn write_live<Width: AxisName, R: AxisName>(
         &self,
@@ -1587,7 +1581,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
 struct Heads<Width, R, Head, Chips, Q>(PhantomData<(Width, R, Head, Chips, Q)>);
 
 impl<Head: AxisName, Chips: M, Width: AxisName, R: AxisName, Q: M, L>
-    crate::Op<(&L, &Rotation<Head, Chips, R>)> for Heads<Width, R, Head, Chips, Q>
+    crate::Module<(&L, &Rotation<Head, Chips, R>)> for Heads<Width, R, Head, Chips, Q>
 where
     L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
 {
@@ -1606,7 +1600,7 @@ where
 }
 
 impl<Head: AxisName, Chips: M, Width: AxisName, R: AxisName, Q: M, L>
-    crate::Op<((&L, &L), &Rotation<Head, Chips, R>)> for Heads<Width, R, Head, Chips, Q>
+    crate::Module<((&L, &L), &Rotation<Head, Chips, R>)> for Heads<Width, R, Head, Chips, Q>
 where
     L: tiles::Layout<R, Width, Head, Chips, Order = Q>,
 {
@@ -1627,7 +1621,7 @@ where
 }
 
 impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    crate::Op<(
+    crate::Module<(
         &(
             &HbmTensor<bf16, Chips, m![R, Width]>,
             &HbmTensor<bf16, Chips, m![R, Width]>,
@@ -1656,7 +1650,7 @@ impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 }
 
 impl<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
-    crate::Op<(
+    crate::Module<(
         &(
             &tiles::Major<R, Width, Head, Chips>,
             &tiles::Major<R, Width, Head, Chips>,
@@ -1700,7 +1694,7 @@ type TileCoefficients<Width, Head, Chips> = VrfTensor<
 struct FetchTiles<Width, Head, R, Chips>(PhantomData<(Width, Head, R, Chips)>);
 
 impl<Head: AxisName, R: AxisName, Chips: M, Width: AxisName>
-    crate::Op<(&Rotation<Head, Chips, R>, usize)> for FetchTiles<Width, Head, R, Chips>
+    crate::Module<(&Rotation<Head, Chips, R>, usize)> for FetchTiles<Width, Head, R, Chips>
 {
     type Output = (
         TileCoefficients<Width, Head, Chips>,
@@ -1759,7 +1753,7 @@ impl<Head: AxisName, R: AxisName, Chips: M, Width: AxisName>
 struct RotateTile<Head>(PhantomData<Head>);
 
 impl<Head: AxisName, Chips: M, Width: AxisName, Q: M>
-    crate::Op<(
+    crate::Module<(
         &tiles::Tile<bf16, Width, Head, Chips, Q>,
         &(
             TileCoefficients<Width, Head, Chips>,
@@ -1902,7 +1896,7 @@ pub struct Rotation<Rotated: AxisName, Chips: M = Chip, Rows: AxisName = axis::S
 }
 
 impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: MaterializableScalar, Chip: M>
-    crate::Op<(
+    crate::Module<(
         (
             HbmTensor<bf16, Chip, m![{ Q }, Head]>,
             HbmTensor<bf16, Chip, m![{ K }, Head]>,
@@ -1911,7 +1905,7 @@ impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: MaterializableScalar, Chi
     )> for Rotary<Head, Rotated, D, Chip>
 where
     f32: CastEngineCast<D>,
-    Convert<D>: Op<HeadTile<K, Head, bf16, Chip>, Output = HeadTile<K, Head, D, Chip>>,
+    Convert<D>: Module<HeadTile<K, Head, bf16, Chip>, Output = HeadTile<K, Head, D, Chip>>,
 {
     type Output = (
         HbmTensor<bf16, Chip, m![{ Q }, Head]>,
@@ -1942,7 +1936,7 @@ type HeadRows<Rows, Slice, Group, Head> =
 
 /// Each live row's query and key rotated by its own row of the rotation.
 impl<Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, Key: AxisName>
-    crate::Op<(
+    crate::Module<(
         (
             HeadRows<Rows, Slice, Query, Head>,
             HeadRows<Rows, Slice, Key, Head>,
@@ -1990,7 +1984,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
     where
         f32: CastEngineCast<Out>,
         Convert<Out>:
-            Op<HeadTile<Heads, Head, bf16, Chip>, Output = HeadTile<Heads, Head, Out, Chip>>,
+            Module<HeadTile<Heads, Head, bf16, Chip>, Output = HeadTile<Heads, Head, Out, Chip>>,
     {
         const {
             assert!(
@@ -2203,7 +2197,7 @@ impl<Head> Default for Adjacent<Head> {
     }
 }
 
-impl<Head: AxisName, W: AxisName, R: AxisName> crate::Op<(Qkv<W, R>, &Phases<R, Head>)>
+impl<Head: AxisName, W: AxisName, R: AxisName> crate::Module<(Qkv<W, R>, &Phases<R, Head>)>
     for Adjacent<Head>
 {
     type Output = Qkv<W, R>;
@@ -2224,7 +2218,7 @@ pub struct Axial<Head, First, Second, Third> {
 }
 
 impl<Head: AxisName, First: AxisName, Second: AxisName, Third: AxisName, R: AxisName>
-    crate::Op<&HbmTensor<f32, m![1], m![R, 3]>> for Axial<Head, First, Second, Third>
+    crate::Module<&HbmTensor<f32, m![1], m![R, 3]>> for Axial<Head, First, Second, Third>
 {
     type Output = Phases<R, Head>;
 
@@ -2250,7 +2244,9 @@ pub struct Frequencies<Head: AxisName> {
     pub amplitude: HbmTensor<f32, m![1], m![1]>,
 }
 
-impl<Head: AxisName, R: AxisName> crate::Op<&HbmTensor<i32, m![1], m![R]>> for Frequencies<Head> {
+impl<Head: AxisName, R: AxisName> crate::Module<&HbmTensor<i32, m![1], m![R]>>
+    for Frequencies<Head>
+{
     type Output = Phases<R, Head>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<i32, m![1], m![R]>) -> Self::Output {
@@ -2259,7 +2255,7 @@ impl<Head: AxisName, R: AxisName> crate::Op<&HbmTensor<i32, m![1], m![R]>> for F
 }
 
 impl<Head: AxisName, Q: AxisName, K: AxisName>
-    crate::Op<(
+    crate::Module<(
         &HbmTensor<bf16, m![1], m![Q, Head]>,
         &HbmTensor<bf16, m![1], m![K, Head]>,
         &Phases<axis::Single, Head>,
@@ -2345,7 +2341,7 @@ where
 }
 
 impl<D: Scalar, Head: AxisName, Q: AxisName, K: AxisName, R: AxisName>
-    crate::Op<(
+    crate::Module<(
         (HbmTensor<D, m![1], m![R, Q]>, HbmTensor<D, m![1], m![R, K]>),
         &HbmTensor<i32, m![1], m![R]>,
     )> for SplitHalf<Head>
@@ -2449,7 +2445,7 @@ impl<R: AxisName> PairFrequencies<R> {
 /// by position and written beside the projected heads.
 pub mod group {
     use super::SplitHalf;
-    use crate::Op;
+    use crate::Module;
     use crate::load::{Context, Load, LoadError};
     use crate::modules::generic::Either;
     use crate::ops::linear::query::group::Group;
@@ -2610,7 +2606,7 @@ pub mod group {
     /// The rotation with its coefficients filled into the register file.
     pub(crate) struct Stage;
 
-    impl<Head: AxisName, F: Coefficient> Op<&SplitHalf<Head, F>> for Stage {
+    impl<Head: AxisName, F: Coefficient> Module<&SplitHalf<Head, F>> for Stage {
         type Output = SplitHalf<Head, Registers<F::Cluster, F::Slice, F::Half>>;
 
         fn forward(&self, context: &mut Device, rotation: &SplitHalf<Head, F>) -> Self::Output {
@@ -2634,7 +2630,7 @@ pub mod group {
     pub(crate) struct ToDm<G, Heads>(pub(crate) PhantomData<(G, Heads)>);
 
     impl<G: Group, Heads: AxisName, Head: AxisName, S: AxisName, Half: AxisName>
-        Op<(&SplitHalf<Head, Rotation<S, Half>>, usize)> for ToDm<G, Heads>
+        Module<(&SplitHalf<Head, Rotation<S, Half>>, usize)> for ToDm<G, Heads>
     {
         type Output =
             SplitHalf<Head, Coefficients<Cluster<Heads>, fp8::QuerySlices<G, Heads>, Half>>;
@@ -2663,7 +2659,7 @@ pub mod group {
     /// The rotation of the keys of `KvHeads`: coefficients written in every slice of the queries,
     /// filled into the register file in the slices of the keys.
     impl<Head: AxisName, G: Group, QueryHeads: AxisName, KvHeads: AxisName, Half: AxisName>
-        Op<(
+        Module<(
             &SplitHalf<
                 Head,
                 Coefficients<Cluster<QueryHeads>, fp8::QuerySlices<G, QueryHeads>, Half>,
@@ -2703,7 +2699,7 @@ pub mod group {
     }
 
     impl<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>
-        Op<&DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>>
+        Module<&DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>>
         for SplitHalf<Head, Registers<C, P, Half>>
     {
         type Output = Rotated<C, P, Local, Half>;
@@ -2735,7 +2731,7 @@ pub mod group {
     }
 
     impl<Head: AxisName, Half: AxisName, Local: M, C: M, P: M>
-        Op<(
+        Module<(
             &DmTensor<bf16, Chip, C, P, m![{ Local }, Tile % 8, Head]>,
             &SplitHalf<Head, Registers<C, P, Half>>,
         )> for super::Rotary<Head>
@@ -2769,7 +2765,7 @@ pub mod group {
         Half: AxisName,
         R: AxisName,
     >
-        Op<(
+        Module<(
             (
                 Either<fp8::Queries<P, QueryHeads, Head>, fp8::Queries<G, QueryHeads, Head>>,
                 Either<fp8::Pairs<P, KvHeads, Head>, fp8::Pairs<G, KvHeads, Head>>,
@@ -2888,7 +2884,7 @@ pub mod group {
     }
 
     impl<Head: AxisName, Half: AxisName, All: AxisName, S: AxisName, F: Rotations<Half = Half>>
-        Op<Gather<'_, All, S, Half>> for SplitHalf<Head, F>
+        Module<Gather<'_, All, S, Half>> for SplitHalf<Head, F>
     {
         type Output = ();
 
@@ -3052,7 +3048,7 @@ pub mod group {
 /// NeoX rotation of a contiguous head prefix, preserving the remaining dimensions.
 pub mod prefix {
 
-    use crate::Op;
+    use crate::Module;
     use furiosa_opt_std::prelude::*;
     use std::marker::PhantomData;
 
@@ -3069,7 +3065,7 @@ pub mod prefix {
     }
 
     impl<Head: AxisName, Rotated: AxisName, Width: AxisName, KvWidth: AxisName, Count: AxisName>
-        Op<(
+        Module<(
             (Rows<Width, Count>, Rows<KvWidth, Count>),
             &HbmTensor<i32, m![1], m![Count]>,
         )> for Rotary<Head, Rotated>
@@ -3414,7 +3410,7 @@ mod frequencies {
 /// Each live row's queries times the FP32 temperature of its own position, rounded to BF16 once;
 /// the keys, and so the cache, keep their values.
 impl<'s, Head: AxisName, Rows: AxisName, Slice: M, Query: AxisName, K>
-    crate::Op<(
+    crate::Module<(
         (HeadRows<Rows, Slice, Query, Head>, K),
         &'s HbmTensor<f32, Chip, m![Rows, 1 # 8]>,
     )> for QueryScale

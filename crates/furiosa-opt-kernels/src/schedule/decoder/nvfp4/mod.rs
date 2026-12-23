@@ -2,6 +2,7 @@
 //! overlapped with the preceding MLP, O weights with attention's last history transfer,
 //! and the first MLP operands with O. The native cache stage writes fresh BF16 K/V
 //! around the current layer's attention, using the same retained-row flow as Qwen FP8.
+use crate::Module;
 use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::*};
 use crate::models::decoder::launch;
 use crate::modules::language::{Backbone, Normalized};
@@ -17,7 +18,6 @@ use crate::ops::pointwise::add::Add;
 use crate::tensor::cache;
 use crate::tensor::live::{Fill, Live, Spill};
 use crate::tensor::parallel::Chip;
-use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 mod prefetch;
@@ -25,20 +25,20 @@ type Capacity = launch::Capacity<Size>;
 type Reach = <Size as crate::specialize::attention::Decode>::Reach;
 type Slots = <Size as crate::specialize::attention::Decode>::Slots;
 
-impl<'i, 'a, 's, 'b, M: Mode, Env>
-    Module<
+impl<'i, 'a, 's, 'b, M: Mode>
+    Module<(
         &'i mut launch::Input<'a, Size>,
-        Env,
         launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-    > for ForCausalLM<M>
+    )> for ForCausalLM<M>
 {
     type Output = ();
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        state: launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
-        input: &'i mut launch::Input<'a, Size>,
+        (input, state): (
+            &'i mut launch::Input<'a, Size>,
+            launch::State<'s, Size, launch::Stack<'b, [launch::Layer; DEPTH]>>,
+        ),
     ) {
         if const { M::INVARIANT } {
             self.run::<true>(device, state, input);
@@ -57,7 +57,7 @@ impl<M: Mode> ForCausalLM<M> {
     ) {
         let causal = &self.model;
         let live = Live::<(), Capacity>::read(&input.count);
-        let (context, selected) = Op::forward(
+        let (context, selected) = Module::forward(
             &causal.model.rotary_emb,
             &mut *device,
             (live, &mut input.cache),
@@ -68,7 +68,7 @@ impl<M: Mode> ForCausalLM<M> {
             body: Backbone { embedding, body },
             norm,
         } = &causal.model.body;
-        Op::forward(
+        Module::forward(
             &embedding.0,
             &mut *device,
             embedding::Launch {
@@ -100,7 +100,7 @@ impl<M: Mode> ForCausalLM<M> {
                 rows: tile.rows(),
             }
             .load(device);
-            let rows = Op::forward(&gain, &mut *device, &rows);
+            let rows = Module::forward(&gain, &mut *device, &rows);
             heads::project::<
                 Hidden,
                 QWidth,
@@ -151,9 +151,10 @@ impl<M: Mode> ForCausalLM<M> {
             let deferred = Module::forward(
                 &attention.cache,
                 &mut *device,
-                (),
-                &mut pool,
-                (&retained, (&context.write, &context.read), live),
+                (
+                    (&retained, (&context.write, &context.read), live),
+                    &mut pool,
+                ),
             );
             // SAFETY: QWidth is exactly KvHeads * Groups * Head; only contiguous axes change.
             let queries = unsafe {
@@ -173,8 +174,6 @@ impl<M: Mode> ForCausalLM<M> {
             Module::forward(
                 &attention.attend,
                 &mut *device,
-                (),
-                &mut (),
                 (
                     &queries,
                     &history,
@@ -186,16 +185,14 @@ impl<M: Mode> ForCausalLM<M> {
             Module::forward(
                 &attention.cache,
                 &mut *device,
-                (),
-                &mut pool,
-                (deferred, &retained, &context.write),
+                ((deferred, &retained, &context.write), &mut pool),
             );
             // SAFETY: collapse the same head/group coordinates back into projection features.
             let attended = unsafe { attended.reshape::<Chip, m![Reach, QWidth]>() };
             for span in 0..spans {
                 let tile = live.tile::<Span>(span);
                 let mlp = feedforward;
-                let gain = Op::forward(&Stage, &mut *device, ff_norm);
+                let gain = Module::forward(&Stage, &mut *device, ff_norm);
                 let entry = mlp::stage(device, &mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
                 let (output, entry) = attention
                     .output
@@ -209,8 +206,8 @@ impl<M: Mode> ForCausalLM<M> {
                         entry,
                     );
                 let residual = tile.with(hidden.fill(&mut *device, tile));
-                let residual = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
-                let normalized = Op::forward(&gain, &mut *device, &residual);
+                let residual = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
+                let normalized = Module::forward(&gain, &mut *device, &residual);
                 let (output, (gain, projection)) = mlp::forward_prepared::<_, _, _, _, INVARIANT>(
                     device,
                     &mlp.gate_proj,
@@ -226,10 +223,10 @@ impl<M: Mode> ForCausalLM<M> {
                         rows: tile.rows(),
                     },
                 );
-                let output = Op::forward(&Add, &mut *device, (&residual, &tile.with(output)));
+                let output = Module::forward(&Add, &mut *device, (&residual, &tile.with(output)));
                 hidden.spill(&mut *device, output.value(), tile);
                 if index + 1 < DEPTH {
-                    let rows = Op::forward(&gain, &mut *device, &output);
+                    let rows = Module::forward(&gain, &mut *device, &output);
                     let qkv = &next_attention.qkv.projection;
                     heads::project::<
                         Hidden,
@@ -292,7 +289,7 @@ pub fn inspect_transition(
         },
     );
     let live = Live::<(), Span>::all().subrange(0, rows);
-    let normalized = Op::forward(&gain, &mut *device, &live.with(output));
+    let normalized = Module::forward(&gain, &mut *device, &live.with(output));
     let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
     kernel::consume::<_, _, _, _, _, false>(
         device,

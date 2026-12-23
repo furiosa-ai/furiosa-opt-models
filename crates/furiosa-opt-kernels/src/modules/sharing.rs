@@ -17,30 +17,23 @@ pub struct Conditioned<Join, Projection, Compute> {
     pub compute: Compute,
 }
 
-impl<X, Join, Projection, Compute> !crate::Op<X> for Conditioned<Join, Projection, Compute> {}
-
-impl<'s, X, Y, Z, O, JoinState, ProjectionState, ComputeState, Join, Projection, Compute, Env: Copy>
-    Module<X, Env, &'s mut ((JoinState, ProjectionState), ComputeState)>
-    for Conditioned<Join, Projection, Compute>
+impl<'s, X, Y, Z, O, ComputeState, Join, Projection, Compute, Env>
+    Module<(X, Env, &'s mut ComputeState)> for Conditioned<Join, Projection, Compute>
 where
-    Join: Module<X, Env, &'s mut JoinState, Output = Y>,
-    Projection: for<'y> Module<&'y Y, Env, &'s mut ProjectionState, Output = Z>,
-    Compute: Module<Z, Env, &'s mut ComputeState, Output = O>,
+    Join: Module<X, Output = Y>,
+    Projection: for<'y> Module<&'y Y, Output = Z>,
+    Compute: Module<(Z, Env, &'s mut ComputeState), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((join, projection), compute): &'s mut ((JoinState, ProjectionState), ComputeState),
-        input: X,
+        (input, env, compute): (X, Env, &'s mut ComputeState),
     ) -> O {
-        let joined = self.join.forward(&mut *device, env, join, input);
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, &joined);
-        self.compute.forward(device, env, compute, projected)
+        let joined = self.join.forward(&mut *device, input);
+        let projected = self.projection.forward(&mut *device, &joined);
+        self.compute.forward(device, (projected, env, compute))
     }
 }
 
@@ -64,20 +57,22 @@ impl<
     const A: usize,
     const R: usize,
     const ORDER: &'static [Branch],
-> Module<X, (AttentionEnv, RecurrentEnv), &mut ([C; A], [D; R])>
+> Module<(X, (AttentionEnv, RecurrentEnv), &mut ([C; A], [D; R]))>
     for ConditionedInterleave<[Attention; A], [Recurrent; R], ORDER>
 where
-    Attention: for<'b, 'c, 't> Module<(&'b X, &'c X), AttentionEnv, &'t mut C, Output = X>,
-    Recurrent: for<'b, 't> Module<&'b X, RecurrentEnv, &'t mut D, Output = X>,
+    Attention: for<'b, 'c, 't> Module<((&'b X, &'c X), AttentionEnv, &'t mut C), Output = X>,
+    Recurrent: for<'b, 't> Module<(&'b X, RecurrentEnv, &'t mut D), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        (attention_env, recurrent_env): (AttentionEnv, RecurrentEnv),
-        (attention, recurrent): &mut ([C; A], [D; R]),
-        original: X,
+        (original, (attention_env, recurrent_env), (attention, recurrent)): (
+            X,
+            (AttentionEnv, RecurrentEnv),
+            &mut ([C; A], [D; R]),
+        ),
     ) -> X {
         let order = const { Order::<A, R>::new(ORDER).positions.0 };
         let (mut a, mut r) = (0, 0);
@@ -92,19 +87,13 @@ where
                 hidden = Some(if a < A && order[a] == index {
                     let next = self.attention[a].forward(
                         &mut *device,
-                        attention_env,
-                        &mut attention[a],
-                        (input, &original),
+                        ((input, &original), attention_env, &mut attention[a]),
                     );
                     a += 1;
                     next
                 } else {
-                    let next = self.recurrent[r].forward(
-                        &mut *device,
-                        recurrent_env,
-                        &mut recurrent[r],
-                        input,
-                    );
+                    let next = self.recurrent[r]
+                        .forward(&mut *device, (input, recurrent_env, &mut recurrent[r]));
                     r += 1;
                     next
                 });

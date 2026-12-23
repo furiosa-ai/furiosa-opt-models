@@ -47,51 +47,25 @@ pub struct VideoDecoder<Embedding, Layers, Norm, Head> {
     pub head: Head,
 }
 
-impl<I, Embedding, Layers, Norm, Head> !crate::Op<I>
-    for VideoDecoder<Embedding, Layers, Norm, Head>
-{
-}
-
-impl<
-    's,
-    I,
-    E,
-    L,
-    N,
-    O,
-    EmbeddingState,
-    LayersState,
-    NormState,
-    HeadState,
-    Embedding,
-    Layers,
-    Norm,
-    Head,
-    Env: Copy,
-> Module<I, Env, &'s mut ((EmbeddingState, LayersState), (NormState, HeadState))>
-    for VideoDecoder<Embedding, Layers, Norm, Head>
+impl<'s, I, E, L, N, O, LayersState, Embedding, Layers, Norm, Head, Env>
+    Module<(I, Env, &'s mut LayersState)> for VideoDecoder<Embedding, Layers, Norm, Head>
 where
-    Embedding: Module<I, Env, &'s mut EmbeddingState, Output = E>,
-    Layers: Module<E, Env, &'s mut LayersState, Output = L>,
-    Norm: for<'l> Module<&'l L, Env, &'s mut NormState, Output = N>,
-    Head: for<'n> Module<&'n N, Env, &'s mut HeadState, Output = O>,
+    Embedding: Module<I, Output = E>,
+    Layers: Module<(E, Env, &'s mut LayersState), Output = L>,
+    Norm: for<'l> Module<&'l L, Output = N>,
+    Head: for<'n> Module<&'n N, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        ((embedding, layers), (norm, head)): &'s mut (
-            (EmbeddingState, LayersState),
-            (NormState, HeadState),
-        ),
-        input: I,
+        (input, env, layers): (I, Env, &'s mut LayersState),
     ) -> O {
-        let hidden = self.embedding.forward(&mut *device, env, embedding, input);
-        let hidden = self.layers.forward(&mut *device, env, layers, hidden);
-        let hidden = self.norm.forward(&mut *device, env, norm, &hidden);
-        self.head.forward(device, env, head, &hidden)
+        let hidden = self.embedding.forward(&mut *device, input);
+        let hidden = self.layers.forward(&mut *device, (hidden, env, layers));
+        let hidden = self.norm.forward(&mut *device, &hidden);
+        self.head.forward(device, &hidden)
     }
 }
 
@@ -105,25 +79,16 @@ pub struct VideoEmbedding<Input, Registers> {
     pub registers: Registers,
 }
 
-impl<I, Input, Registers> !crate::Op<I> for VideoEmbedding<Input, Registers> {}
-
-impl<'s, I, Y, O, InputState, RegistersState, Input, Registers, Env: Copy>
-    Module<I, Env, &'s mut (InputState, RegistersState)> for VideoEmbedding<Input, Registers>
+impl<I, Y, O, Input, Registers> Module<I> for VideoEmbedding<Input, Registers>
 where
-    Input: Module<I, Env, &'s mut InputState, Output = Y>,
-    Registers: Module<Y, Env, &'s mut RegistersState, Output = O>,
+    Input: Module<I, Output = Y>,
+    Registers: Module<Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (input_state, registers): &'s mut (InputState, RegistersState),
-        input: I,
-    ) -> O {
-        let embedded = self.input.forward(&mut *device, env, input_state, input);
-        self.registers.forward(device, env, registers, embedded)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let embedded = self.input.forward(&mut *device, input);
+        self.registers.forward(device, embedded)
     }
 }
 
@@ -139,55 +104,30 @@ pub struct VideoLayer<Attention, FeedForward, Norm, Scale> {
     pub scale2: Scale,
 }
 
-impl<X, Attention, FeedForward, Norm, Scale> !crate::Op<X>
-    for VideoLayer<Attention, FeedForward, Norm, Scale>
-{
-}
-
-impl<
-    's,
-    X,
-    N1,
-    A,
-    H,
-    N2,
-    F,
-    O,
-    AttentionState,
-    FeedForwardState,
-    Attention,
-    FeedForward,
-    Norm,
-    Scale,
-    Env: Copy,
-> Module<X, Env, &'s mut (AttentionState, FeedForwardState)>
-    for VideoLayer<Attention, FeedForward, Norm, Scale>
+impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Scale, Env>
+    Module<(X, Env, &'s mut AttentionState)> for VideoLayer<Attention, FeedForward, Norm, Scale>
 where
-    Norm: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = N1>
-        + for<'d, 'h> Module<&'h H, Env, &'d mut (), Output = N2>,
-    Attention: for<'y> Module<&'y N1, Env, &'s mut AttentionState, Output = A>,
-    FeedForward: for<'y> Module<&'y N2, Env, &'s mut FeedForwardState, Output = F>,
-    Scale: for<'d, 'x, 'a> Module<(&'x X, &'a A), Env, &'d mut (), Output = H>
-        + for<'d, 'h, 'f> Module<(&'h H, &'f F), Env, &'d mut (), Output = O>,
+    Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
+    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    FeedForward: for<'y> Module<&'y N2, Output = F>,
+    Scale: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
+        + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (attention, feedforward): &'s mut (AttentionState, FeedForwardState),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let normalized = self.norm1.forward(&mut *device, env, &mut (), &input);
-        let branch = self.attn.forward(&mut *device, env, attention, &normalized);
-        let hidden = self
-            .scale1
-            .forward(&mut *device, env, &mut (), (&input, &branch));
-        let normalized = self.norm2.forward(&mut *device, env, &mut (), &hidden);
-        let branch = self.ff.forward(&mut *device, env, feedforward, &normalized);
-        self.scale2
-            .forward(device, env, &mut (), (&hidden, &branch))
+        let normalized = self.norm1.forward(&mut *device, &input);
+        let branch = self
+            .attn
+            .forward(&mut *device, (&normalized, env, attention));
+        let hidden = self.scale1.forward(&mut *device, (&input, &branch));
+        let normalized = self.norm2.forward(&mut *device, &hidden);
+        let branch = self.ff.forward(&mut *device, &normalized);
+        self.scale2.forward(device, (&hidden, &branch))
     }
 }
 
@@ -220,8 +160,8 @@ type RegisterRows = m![{ Symbol<Run<REGISTER_ROWS>> }, Hidden];
 /// One FP32 pre-norm transformer layer, with independent attention and MLP scales.
 pub type Layer<C = Chips, X = Hbm> = VideoLayer<Attention<C, X>, Mlp<C, X>, Norm<C, X>, Add<C, X>>;
 
-/// Empty child states for attention and the feed-forward network, in layer order.
-pub type LayerState = ((((), ((), (), ())), ()), ((), ((), ())));
+/// Empty child state for attention, in layer order.
+pub type LayerState = ();
 
 /// Per-head projections, unit-gain Q/K normalization, one-span attention and output projection.
 pub type Attention<C = Chips, X = Hbm> = attention::Full<

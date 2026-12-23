@@ -15,7 +15,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::Attention;
 use crate::specialize::SLICES;
 use crate::tensor::parallel::Chip;
@@ -599,7 +599,7 @@ impl<
     L: AxisName,
     const LAST: usize,
     const WIDTH: usize,
-> crate::Op<(&Queries<R, Pairs, Chips>, &mut Queries<R, Pairs, Chips>)>
+> crate::Module<(&Queries<R, Pairs, Chips>, &mut Queries<R, Pairs, Chips>)>
     for Sweep<'_, Spans, Pairs, V, Chips, SCALE, L, LAST, WIDTH>
 {
     /// softmax(scale * QKᵀ)V of each `query` row over the visible keys of the first `live` spans
@@ -789,7 +789,7 @@ impl<
     N: Following<Chips, Groups, Head, Channel>,
     F: FnOnce(&mut Device) -> N,
     S: FnOnce(&mut Device, &Attended<Chips>),
-> Op<((Ready<Chips>, &mut ChannelMajor<Chips>), (usize, F), S)>
+> Module<((Ready<Chips>, &mut ChannelMajor<Chips>), (usize, F), S)>
     for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, L, LAST, WIDTH>>
 {
     type Output = N::Ready;
@@ -993,7 +993,7 @@ impl<
     T,
     S,
 >
-    Op<(
+    Module<(
         (
             OnlineSoftmax<Peak<Chips, G, R, GROUP>, Product<Chips, G, R, C, GROUP, SLICE>>,
             (
@@ -1085,7 +1085,7 @@ struct InDm<
 struct ToDm<U>(PhantomData<U>);
 
 impl<Chips: M, U: Unit<Pairs>, Q: AxisName, Spans: AxisName, Pairs: AxisName>
-    Op<(
+    Module<(
         (
             &Queries<Q, Pairs, Chips>,
             &Tokens<Spans, Pairs, Chips>,
@@ -1163,7 +1163,7 @@ impl<
     K: AxisName,
     const KEYS: usize,
 >
-    Op<(
+    Module<(
         Trip<Chips>,
         (&Query<Chips>, (&V, usize, &mut ChannelMajor<Chips>)),
         (
@@ -1231,7 +1231,7 @@ struct Score<
 
 struct LoadScore;
 
-impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize> Op<Key<Chips, G, H, K, KEYS>>
+impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize> Module<Key<Chips, G, H, K, KEYS>>
     for LoadScore
 {
     type Output = Score<Chips, G, H, K, KEYS>;
@@ -1260,7 +1260,7 @@ impl<
     K: AxisName,
     const KEYS: usize,
 >
-    Op<(
+    Module<(
         Score<Chips, G, H, K, KEYS>,
         &Query<Chips, G, R, H, GROUP, SLICE>,
     )> for Calculate
@@ -1366,7 +1366,7 @@ impl<
     S: stage::Stage,
     Stash: StashState,
     F,
-> Op<(&Scores<Chips, G, R, GROUP, K, KEYS>, f32, F)> for Raise
+> Module<(&Scores<Chips, G, R, GROUP, K, KEYS>, f32, F)> for Raise
 where
     F: for<'l> FnOnce(Raised<'l, Chips, G, R, GROUP>) -> Raised<'l, Chips, G, R, GROUP, S, Stash>,
 {
@@ -1421,7 +1421,7 @@ where
 struct Exp;
 
 impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: usize>
-    Op<(
+    Module<(
         &Scores<Chips, G, R, GROUP, K, KEYS>,
         &Top<Chips, G, R, GROUP, K, KEYS>,
         f32,
@@ -1460,7 +1460,7 @@ impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: u
 struct Weigh;
 
 impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: usize, Sum>
-    Op<(
+    Module<(
         OnlineSoftmax<Peak<Chips, G, R, GROUP>, Sum>,
         (
             Scores<Chips, G, R, GROUP, K, KEYS>,
@@ -1512,7 +1512,7 @@ impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: u
 struct Decay<const SLICE: usize = { SLICE_ROWS }>;
 
 impl<Chips: M, G: M, R: AxisName, const GROUP: usize, const SLICE: usize>
-    Op<(&Peak<Chips, G, R, GROUP>, &AgreedTop<Chips, G, R, GROUP>)> for Decay<SLICE>
+    Module<(&Peak<Chips, G, R, GROUP>, &AgreedTop<Chips, G, R, GROUP>)> for Decay<SLICE>
 {
     type Output = DecayOperand<Chips, G, R, GROUP, SLICE>;
 
@@ -1551,7 +1551,7 @@ impl<Chips: M, G: M, R: AxisName, const GROUP: usize, const SLICE: usize>
 struct Maximum;
 
 impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: usize>
-    Op<&Peak<Chips, G, R, GROUP, K, KEYS>> for Maximum
+    Module<&Peak<Chips, G, R, GROUP, K, KEYS>> for Maximum
 {
     type Output = AgreedTop<Chips, G, R, GROUP>;
 
@@ -1570,7 +1570,7 @@ impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: u
 struct Operand;
 
 impl<Chips: M, G: M, R: AxisName, const GROUP: usize, K: AxisName, const KEYS: usize>
-    Op<&Peak<Chips, G, R, GROUP, K, KEYS>> for Operand
+    Module<&Peak<Chips, G, R, GROUP, K, KEYS>> for Operand
 {
     type Output = Top<Chips, G, R, GROUP, K, KEYS>;
 
@@ -1595,7 +1595,7 @@ struct Values<Chips: M, K: AxisName = Span, const KEYS: usize = 64>(
 struct Register;
 
 impl<Chips: M, G: M, C: AxisName, K: AxisName, const KEYS: usize>
-    Op<&ChannelMajor<Chips, G, C, K, KEYS>> for Register
+    Module<&ChannelMajor<Chips, G, C, K, KEYS>> for Register
 {
     type Output = ValueRegister<Chips, G, C, K, KEYS>;
 
@@ -1617,7 +1617,7 @@ impl<Chips: M, G: M, C: AxisName, K: AxisName, const KEYS: usize>
 struct Transpose<const HEAD: usize>;
 
 impl<Chips: M, G: M, H: AxisName, C: AxisName, K: AxisName, const KEYS: usize, const HEAD: usize>
-    Op<(
+    Module<(
         &Key<Chips, G, H, K, KEYS>,
         &mut ChannelMajor<Chips, G, C, K, KEYS>,
     )> for Transpose<HEAD>
@@ -1656,7 +1656,7 @@ impl<Chips: M, G: M, H: AxisName, C: AxisName, K: AxisName, const KEYS: usize, c
 struct Keep<const WIDTH: usize>;
 
 impl<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize, const WIDTH: usize>
-    Op<(
+    Module<(
         &Key<Chips, Groups, Head, K, KEYS>,
         &Visible<Spans, Chips>,
         usize,
@@ -1697,7 +1697,7 @@ impl<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize, const WIDTH: usi
 struct Clear;
 
 impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>
-    Op<(&Key<Chips, G, H, K, KEYS>, &Seen<Chips, G, K, KEYS>)> for Clear
+    Module<(&Key<Chips, G, H, K, KEYS>, &Seen<Chips, G, K, KEYS>)> for Clear
 {
     type Output = Key<Chips, G, H, K, KEYS>;
 
@@ -1735,7 +1735,7 @@ impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>
 struct VisibleValues<const HEAD: usize>;
 
 impl<Chips: M, G: M, H: AxisName, C: AxisName, K: AxisName, const KEYS: usize, const HEAD: usize>
-    Op<(
+    Module<(
         (&Key<Chips, G, H, K, KEYS>, &Seen<Chips, G, K, KEYS>),
         &mut ChannelMajor<Chips, G, C, K, KEYS>,
     )> for VisibleValues<HEAD>
@@ -1782,7 +1782,7 @@ impl<
     K: AxisName,
     const KEYS: usize,
 >
-    Op<(
+    Module<(
         Weights<Chips, G, R, GROUP, K, KEYS>,
         ValueRegister<Chips, G, C, K, KEYS>,
         &mut Product<Chips, G, R, C, GROUP, SLICE>,
@@ -1849,7 +1849,7 @@ impl<
     const GROUP: usize,
     const SLICE: usize,
     const HEAD: usize,
-> Op<&Product<Chips, G, R, C, GROUP, SLICE>> for Average<H, HEAD>
+> Module<&Product<Chips, G, R, C, GROUP, SLICE>> for Average<H, HEAD>
 {
     type Output = Attended<Chips, G, R, H, GROUP, SLICE>;
 
@@ -1915,7 +1915,7 @@ impl<
 struct Absorb;
 
 impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>
-    Op<(
+    Module<(
         OnlineSoftmax<
             (Peak<Chips, G, R, GROUP>, Peak<Chips, G, R, GROUP>),
             Product<Chips, G, R, C, GROUP, SLICE>,
@@ -1963,7 +1963,7 @@ impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: 
 struct Accumulate;
 
 impl<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>
-    Op<(
+    Module<(
         &Product<Chips, G, R, C, GROUP, SLICE>,
         &Product<Chips, G, R, C, GROUP, SLICE>,
         &DecayOperand<Chips, G, R, GROUP, SLICE>,
@@ -2011,7 +2011,7 @@ impl<
     V: Visibility<Spans, Chips>,
     const BITS: usize,
 >
-    crate::Op<(
+    crate::Module<(
         &Queries<R, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,
         &Tokens<Spans, Pairs, Chips>,
@@ -2058,7 +2058,7 @@ mod one {
         Clear, Cluster, Duo, Following, Last, OnlineSoftmax, Register, Seen, Span, SpanStep,
         VisibleValues,
     };
-    use crate::Op;
+    use crate::Module;
     use crate::ops::attention::Attention;
     use crate::ops::rotary::Rotary;
     use crate::tensor::scalar::F32;
@@ -2083,7 +2083,7 @@ mod one {
     /// softmax(scale * QKᵀ)V of every head over the visible keys, `SCALE` the bits of the FP32
     /// scale: each trip of eight heads is a unit of one span, whose last-span step is its sweep.
     impl<Trips: AxisName, Heads: AxisName, Chips: M, const SCALE: usize>
-        Op<(
+        Module<(
             (
                 TokensView<'_, Trips, Chips>,
                 TokensView<'_, Trips, Chips>,
@@ -2213,7 +2213,7 @@ mod one {
     /// A trip of one span from `ready`, its values staged: weighed from the softmax's start, so
     /// its empty sum's decay is a no-op, while the trip it hands on is scored; `store` takes rows.
     impl<Chips: M, N: Following<Chips, Groups, Head, Channel>, S>
-        Op<((Ready<Chips>, N, &mut ChannelMajor<Chips>), S)> for Sweep<Chips>
+        Module<((Ready<Chips>, N, &mut ChannelMajor<Chips>), S)> for Sweep<Chips>
     where
         S: FnOnce(&mut Device, &Attended<Chips>),
     {
@@ -2262,7 +2262,7 @@ mod one {
     /// Bidirectional attention of a head-major 2,048-row tile over its visible keys, eight heads a
     /// trip, each row rotated by its own rotation; an absent key's row gets an output no row reads.
     impl<W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
-        Op<(
+        Module<(
             &Major<W, Chips>,
             &Major<W, Chips>,
             &Major<W, Chips>,
@@ -2319,7 +2319,7 @@ mod one {
 
     /// Bidirectional attention of a head-major tile, its operands lent as a layer's context.
     impl<'c, 'o, W: AxisName, Heads: AxisName, Chips: M, const BITS: usize>
-        Op<(
+        Module<(
             &Major<W, Chips>,
             &Major<W, Chips>,
             &Major<W, Chips>,
@@ -2346,7 +2346,7 @@ mod one {
 
 #[cfg(test)]
 mod tests {
-    use crate::Op;
+    use crate::Module;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 

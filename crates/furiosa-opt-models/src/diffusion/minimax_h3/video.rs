@@ -56,7 +56,7 @@ impl Input {
     }
 }
 
-type DecoderState = ((((), ()), [video::LayerState; video::DEPTH]), ((), ()));
+type DecoderState = [video::LayerState; video::DEPTH];
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
@@ -78,9 +78,7 @@ impl Decoder {
             Loadable::<(
                 &mut Device,
                 &&video::Decoder<Chips, &Hbm>,
-                &video::LayerContext<'_>,
-                &mut DecoderState,
-                &video::Latent,
+                (&video::Latent, &video::LayerContext<'_>, &mut DecoderState),
             )>::load(entry::four, device)
             .map_err(io::Error::other)?;
             video::Context::load(&mut furiosa_opt_kernels::load::Context::new(Some(device)))
@@ -212,16 +210,11 @@ impl Decoder {
         self.device.launch(ready, |launches, model| {
             let work = flight.held_mut();
             let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
-            let mut state: DecoderState = (
-                (((), ()), [video::LayerState::default(); video::DEPTH]),
-                ((), ()),
-            );
+            let mut state: DecoderState = [video::LayerState::default(); video::DEPTH];
             let accepted = launches.submit_into(
                 model,
                 entry::four,
-                &work.context.layer(),
-                &mut state,
-                &input,
+                (&input, &work.context.layer(), &mut state),
                 &mut output,
             )?;
             flight.accepted(output.into_buffer(), accepted);

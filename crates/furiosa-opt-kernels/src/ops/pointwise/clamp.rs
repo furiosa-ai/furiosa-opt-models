@@ -1,7 +1,7 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
 use super::{Float, Segment, Width, Window};
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::tensor::scalar::F32;
 use core::marker::PhantomData;
@@ -18,7 +18,7 @@ impl<Lower, Upper> Default for Clamp<Lower, Upper> {
 }
 
 impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
-    Op<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+    Module<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
 {
     type Output = HbmTensor<D, Chips, S>;
 
@@ -45,7 +45,7 @@ impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
 #[cfg(test)]
 mod tests {
     use super::Clamp;
-    use crate::Op;
+    use crate::Module;
     use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};

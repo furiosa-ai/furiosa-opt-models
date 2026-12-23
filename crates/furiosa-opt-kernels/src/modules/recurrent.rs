@@ -30,8 +30,7 @@ pub struct Mamba<Projection, Convolution, Selection, Time, Recurrence, Gate, Out
     pub output: Output,
 }
 
-/// The env is the segment lengths every recurrent layer reads; the state holds the selection's
-/// slot, the time steps' and the layer's state.
+/// The env is the segment lengths every recurrent layer reads; the state is the layer's state.
 impl<
     's,
     'c,
@@ -50,8 +49,6 @@ impl<
     V,
     W,
     O,
-    SelectionState,
-    TimeState,
     Projection,
     Convolution,
     Selection,
@@ -59,53 +56,36 @@ impl<
     Recurrence,
     Gate,
     Output,
-> Module<&X, &'e L, &'s mut (SelectionState, TimeState, &'c mut Ssm<H, R>)>
+> Module<(&X, &'e L, &'s mut &'c mut Ssm<H, R>)>
     for Mamba<Projection, Convolution, Selection, Time, Recurrence, Gate, Output>
 where
-    Projection: for<'x, 't> Module<&'x X, &'e L, &'t mut (), Output = (Y, G)>,
-    Convolution: for<'a, 'b, 't> Module<(&'a Y, &'e L, &'b mut H), &'e L, &'t mut (), Output = Z>,
-    Selection: for<'z> Module<&'z Z, &'e L, &'s mut SelectionState, Output = (K, B, C)>,
-    Time: for<'k> Module<&'k K, &'e L, &'s mut TimeState, Output = T>,
-    Recurrence: for<'a, 'b, 't> Module<
-            ((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R),
-            &'e L,
-            &'t mut (),
-            Output = V,
-        >,
-    Gate: for<'a, 'b, 't> Module<(&'a V, &'b G), &'e L, &'t mut (), Output = W>,
-    Output: for<'x, 't> Module<&'x W, &'e L, &'t mut (), Output = O>,
+    Projection: for<'x> Module<&'x X, Output = (Y, G)>,
+    Convolution: for<'a, 'b> Module<(&'a Y, &'e L, &'b mut H), Output = Z>,
+    Selection: for<'z> Module<&'z Z, Output = (K, B, C)>,
+    Time: for<'k> Module<&'k K, Output = T>,
+    Recurrence: for<'a, 'b> Module<((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R), Output = V>,
+    Gate: for<'a, 'b> Module<(&'a V, &'b G), Output = W>,
+    Output: for<'x> Module<&'x W, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        segments: &'e L,
-        (selection, time, state): &'s mut (SelectionState, TimeState, &'c mut Ssm<H, R>),
-        hidden: &X,
+        (hidden, segments, state): (&X, &'e L, &'s mut &'c mut Ssm<H, R>),
     ) -> O {
-        let env = segments;
-        let (hidden, gate) = self.projection.forward(&mut *device, env, &mut (), hidden);
-        let hidden = self.convolution.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&hidden, segments, &mut state.convolution),
-        );
-        let (rank, b, c) = self
-            .selection
-            .forward(&mut *device, env, selection, &hidden);
-        let time = self.time.forward(&mut *device, env, time, &rank);
+        let (hidden, gate) = self.projection.forward(&mut *device, hidden);
+        let hidden = self
+            .convolution
+            .forward(&mut *device, (&hidden, segments, &mut state.convolution));
+        let (rank, b, c) = self.selection.forward(&mut *device, &hidden);
+        let time = self.time.forward(&mut *device, &rank);
         let hidden = self.recurrence.forward(
             &mut *device,
-            env,
-            &mut (),
             ((&hidden, &time, &b, &c), segments, &mut state.recurrence),
         );
-        let hidden = self
-            .gate
-            .forward(&mut *device, env, &mut (), (&hidden, &gate));
-        self.output.forward(device, env, &mut (), &hidden)
+        let hidden = self.gate.forward(&mut *device, (&hidden, &gate));
+        self.output.forward(device, &hidden)
     }
 }
 
@@ -121,7 +101,7 @@ pub struct Mamba2<Projection, Time, Convolution, Recurrence, Gate, Output> {
     pub output: Output,
 }
 
-/// The env is the segment lengths; the state holds the time steps' slot and the layer's state.
+/// The env is the segment lengths; the state is the layer's state.
 impl<
     's,
     'c,
@@ -139,57 +119,40 @@ impl<
     V,
     W,
     O,
-    TimeState,
     Projection,
     Time,
     Convolution,
     Recurrence,
     Gate,
     Output,
-> Module<&X, &'e L, &'s mut (TimeState, &'c mut Ssm<H, R>)>
+> Module<(&X, &'e L, &'s mut &'c mut Ssm<H, R>)>
     for Mamba2<Projection, Time, Convolution, Recurrence, Gate, Output>
 where
-    Projection: for<'x, 't> Module<&'x X, &'e L, &'t mut (), Output = (Y, G)>,
-    Time: for<'x> Module<&'x X, &'e L, &'s mut TimeState, Output = T>,
-    Convolution:
-        for<'a, 'b, 't> Module<(&'a Y, &'e L, &'b mut H), &'e L, &'t mut (), Output = (Z, B, C)>,
-    Recurrence: for<'a, 'b, 't> Module<
-            ((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R),
-            &'e L,
-            &'t mut (),
-            Output = V,
-        >,
-    Gate: for<'a, 'b, 't> Module<(&'a V, &'b G), &'e L, &'t mut (), Output = W>,
-    Output: for<'x, 't> Module<&'x W, &'e L, &'t mut (), Output = O>,
+    Projection: for<'x> Module<&'x X, Output = (Y, G)>,
+    Time: for<'x> Module<&'x X, Output = T>,
+    Convolution: for<'a, 'b> Module<(&'a Y, &'e L, &'b mut H), Output = (Z, B, C)>,
+    Recurrence: for<'a, 'b> Module<((&'a Z, &'a T, &'a B, &'a C), &'e L, &'b mut R), Output = V>,
+    Gate: for<'a, 'b> Module<(&'a V, &'b G), Output = W>,
+    Output: for<'x> Module<&'x W, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        segments: &'e L,
-        (time, state): &'s mut (TimeState, &'c mut Ssm<H, R>),
-        input: &X,
+        (input, segments, state): (&X, &'e L, &'s mut &'c mut Ssm<H, R>),
     ) -> O {
-        let env = segments;
-        let (hidden, gate) = self.projection.forward(&mut *device, env, &mut (), input);
-        let time = self.time.forward(&mut *device, env, time, input);
-        let (hidden, b, c) = self.convolution.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&hidden, segments, &mut state.convolution),
-        );
+        let (hidden, gate) = self.projection.forward(&mut *device, input);
+        let time = self.time.forward(&mut *device, input);
+        let (hidden, b, c) = self
+            .convolution
+            .forward(&mut *device, (&hidden, segments, &mut state.convolution));
         let hidden = self.recurrence.forward(
             &mut *device,
-            env,
-            &mut (),
             ((&hidden, &time, &b, &c), segments, &mut state.recurrence),
         );
-        let hidden = self
-            .gate
-            .forward(&mut *device, env, &mut (), (&hidden, &gate));
-        self.output.forward(device, env, &mut (), &hidden)
+        let hidden = self.gate.forward(&mut *device, (&hidden, &gate));
+        self.output.forward(device, &hidden)
     }
 }
 
@@ -228,47 +191,31 @@ impl<
     Recurrence,
     Gate,
     Output,
-> Module<&X, &'e L, &'s mut &'c mut Ssm<H, R>>
+> Module<(&X, &'e L, &'s mut &'c mut Ssm<H, R>)>
     for GatedDelta<Projection, Convolution, Normalize, Recurrence, Gate, Output>
 where
-    Projection: for<'x, 't> Module<&'x X, &'e L, &'t mut (), Output = (Y, G, B, A)>,
-    Convolution:
-        for<'a, 'b, 't> Module<(&'a Y, &'e L, &'b mut H), &'e L, &'t mut (), Output = (Q, K, V)>,
-    Normalize: for<'t> Module<(Q, K), &'e L, &'t mut (), Output = (Q, K)>,
-    Recurrence: for<'a, 'b, 't> Module<
-            (&'a Q, &'a K, &'a V, &'a B, &'a A, &'e L, &'b mut R),
-            &'e L,
-            &'t mut (),
-            Output = U,
-        >,
-    Gate: for<'a, 'b, 't> Module<(&'a U, &'b G), &'e L, &'t mut (), Output = Z>,
-    Output: for<'x, 't> Module<&'x Z, &'e L, &'t mut (), Output = O>,
+    Projection: for<'x> Module<&'x X, Output = (Y, G, B, A)>,
+    Convolution: for<'a, 'b> Module<(&'a Y, &'e L, &'b mut H), Output = (Q, K, V)>,
+    Normalize: Module<(Q, K), Output = (Q, K)>,
+    Recurrence:
+        for<'a, 'b> Module<(&'a Q, &'a K, &'a V, &'a B, &'a A, &'e L, &'b mut R), Output = U>,
+    Gate: for<'a, 'b> Module<(&'a U, &'b G), Output = Z>,
+    Output: for<'x> Module<&'x Z, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        segments: &'e L,
-        state: &'s mut &'c mut Ssm<H, R>,
-        hidden: &X,
+        (hidden, segments, state): (&X, &'e L, &'s mut &'c mut Ssm<H, R>),
     ) -> O {
-        let env = segments;
-        let (hidden, gate, beta, decay) =
-            self.projection.forward(&mut *device, env, &mut (), hidden);
-        let (query, key, value) = self.convolution.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&hidden, segments, &mut state.convolution),
-        );
-        let (query, key) = self
-            .normalize
-            .forward(&mut *device, env, &mut (), (query, key));
+        let (hidden, gate, beta, decay) = self.projection.forward(&mut *device, hidden);
+        let (query, key, value) = self
+            .convolution
+            .forward(&mut *device, (&hidden, segments, &mut state.convolution));
+        let (query, key) = self.normalize.forward(&mut *device, (query, key));
         let hidden = self.recurrence.forward(
             &mut *device,
-            env,
-            &mut (),
             (
                 &query,
                 &key,
@@ -279,10 +226,8 @@ where
                 &mut state.recurrence,
             ),
         );
-        let hidden = self
-            .gate
-            .forward(&mut *device, env, &mut (), (&hidden, &gate));
-        self.output.forward(device, env, &mut (), &hidden)
+        let hidden = self.gate.forward(&mut *device, (&hidden, &gate));
+        self.output.forward(device, &hidden)
     }
 }
 
@@ -296,39 +241,29 @@ pub struct ShortConvolution<Projection, Multiply, Convolution, Output> {
 
 /// The env is the segment lengths; the state is the layer's convolution window.
 impl<'s, 'c, 'e, X, L, H, B, Y, C, Z, U, V, O, Projection, Multiply, Convolution, Output>
-    Module<&X, &'e L, &'s mut &'c mut H>
+    Module<(&X, &'e L, &'s mut &'c mut H)>
     for ShortConvolution<Projection, Multiply, Convolution, Output>
 where
-    Projection: for<'x, 't> Module<&'x X, &'e L, &'t mut (), Output = (B, Y, C)>,
-    Multiply: for<'a, 'b, 't> Module<(&'a B, &'b Y), &'e L, &'t mut (), Output = Z>
-        + for<'a, 'b, 't> Module<(&'a U, &'b C), &'e L, &'t mut (), Output = V>,
-    Convolution: for<'a, 'b, 't> Module<(&'a Z, &'e L, &'b mut H), &'e L, &'t mut (), Output = U>,
-    Output: for<'x, 't> Module<&'x V, &'e L, &'t mut (), Output = O>,
+    Projection: for<'x> Module<&'x X, Output = (B, Y, C)>,
+    Multiply: for<'a, 'b> Module<(&'a B, &'b Y), Output = Z>
+        + for<'a, 'b> Module<(&'a U, &'b C), Output = V>,
+    Convolution: for<'a, 'b> Module<(&'a Z, &'e L, &'b mut H), Output = U>,
+    Output: for<'x> Module<&'x V, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        segments: &'e L,
-        window: &'s mut &'c mut H,
-        hidden: &X,
+        (hidden, segments, window): (&X, &'e L, &'s mut &'c mut H),
     ) -> O {
-        let env = segments;
-        let (before, hidden, after) = self.projection.forward(&mut *device, env, &mut (), hidden);
+        let (before, hidden, after) = self.projection.forward(&mut *device, hidden);
+        let hidden = self.multiply.forward(&mut *device, (&before, &hidden));
         let hidden = self
-            .multiply
-            .forward(&mut *device, env, &mut (), (&before, &hidden));
-        let hidden = self.convolution.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&hidden, segments, &mut **window),
-        );
-        let hidden = self
-            .multiply
-            .forward(&mut *device, env, &mut (), (&hidden, &after));
-        self.output.forward(device, env, &mut (), &hidden)
+            .convolution
+            .forward(&mut *device, (&hidden, segments, &mut **window));
+        let hidden = self.multiply.forward(&mut *device, (&hidden, &after));
+        self.output.forward(device, &hidden)
     }
 }
 
@@ -344,34 +279,34 @@ pub struct Hierarchy<Initial, Low, High, Add, const LOW: usize, const HIGH: usiz
 /// The state holds the low module's slot, then the high module's; each update takes its slot
 /// again, so neither holds borrowed state.
 impl<X, LowState, HighState, Initial, Low, High, Add, const L: usize, const H: usize, Env: Copy>
-    Module<X, Env, &mut (LowState, HighState)> for Hierarchy<Initial, Low, High, Add, L, H>
+    Module<(X, Env, &mut (LowState, HighState))> for Hierarchy<Initial, Low, High, Add, L, H>
 where
-    Initial: for<'s> Module<(), Env, &'s mut (), Output = X>,
-    Low: for<'s> Module<X, Env, &'s mut LowState, Output = X>,
-    High: for<'s> Module<X, Env, &'s mut HighState, Output = X>,
-    Add: for<'a, 'b, 's> Module<(&'a X, &'b X), Env, &'s mut (), Output = X>,
+    Initial: Module<(), Output = X>,
+    Low: for<'s> Module<(X, Env, &'s mut LowState), Output = X>,
+    High: for<'s> Module<(X, Env, &'s mut HighState), Output = X>,
+    Add: for<'a, 'b> Module<(&'a X, &'b X), Output = X>,
 {
     type Output = X;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (low_state, high_state): &mut (LowState, HighState),
-        mut high: X,
+        (mut high, env, (low_state, high_state)): (X, Env, &mut (LowState, HighState)),
     ) -> X {
-        let mut low = self.initial.forward(&mut *device, env, &mut (), ());
+        let mut low = self.initial.forward(&mut *device, ());
         #[unroll]
         for _ in 0..H {
             #[unroll]
             for _ in 0..L {
-                let input = self.add.forward(&mut *device, env, &mut (), (&low, &high));
-                low = self.low.forward(&mut *device, env, &mut *low_state, input);
+                let input = self.add.forward(&mut *device, (&low, &high));
+                low = self
+                    .low
+                    .forward(&mut *device, (input, env, &mut *low_state));
             }
-            let input = self.add.forward(&mut *device, env, &mut (), (&high, &low));
+            let input = self.add.forward(&mut *device, (&high, &low));
             high = self
                 .high
-                .forward(&mut *device, env, &mut *high_state, input);
+                .forward(&mut *device, (input, env, &mut *high_state));
         }
         high
     }
@@ -413,8 +348,8 @@ impl<Intermediate: AxisName, Groups: AxisName, State: AxisName> AxisName
     const SIZE: usize = Intermediate::SIZE + 2 * Groups::SIZE * State::SIZE;
 }
 
-impl<Width: AxisName, Intermediate: AxisName, Count: AxisName, const BIAS: usize, Env>
-    Module<&Rows<Width, Count>, Env, &mut ()>
+impl<Width: AxisName, Intermediate: AxisName, Count: AxisName, const BIAS: usize>
+    Module<&Rows<Width, Count>>
     for Projection<
         HbmTensor<bf16, m![1], m![2, Intermediate, Width]>,
         [HbmTensor<bf16, m![1], m![2, Intermediate]>; BIAS],
@@ -422,7 +357,7 @@ impl<Width: AxisName, Intermediate: AxisName, Count: AxisName, const BIAS: usize
 {
     type Output = (Rows<Intermediate, Count>, Rows<Intermediate, Count>);
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &Rows<Width, Count>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Rows<Width, Count>) -> Self::Output {
         const { assert!(BIAS <= 1) };
         todo!("NPU input and gate projection")
     }
@@ -435,8 +370,7 @@ impl<
     State: AxisName,
     Count: AxisName,
     const BIAS: usize,
-    Env,
-> Module<&Rows<Width, Count>, Env, &mut ()>
+> Module<&Rows<Width, Count>>
     for Projection<
         HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }, Width]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Projected<Intermediate, Groups, State>> }]>; BIAS],
@@ -447,7 +381,7 @@ impl<
         Rows<Intermediate, Count>,
     );
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &Rows<Width, Count>) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &Rows<Width, Count>) -> Self::Output {
         const {
             assert!(BIAS <= 1);
         }
@@ -473,16 +407,12 @@ impl<Kernel: AxisName> AxisName for History<Kernel> {
     const SIZE: usize = Kernel::SIZE - 1;
 }
 
-impl<Width: AxisName, Kernel: AxisName, Count: AxisName, const BIAS: usize, Env>
-    Module<
-        (
-            &Rows<Width, Count>,
-            &Length,
-            &mut HbmTensor<f32, m![1], m![Width, Kernel]>,
-        ),
-        Env,
-        &mut (),
-    >
+impl<Width: AxisName, Kernel: AxisName, Count: AxisName, const BIAS: usize>
+    Module<(
+        &Rows<Width, Count>,
+        &Length,
+        &mut HbmTensor<f32, m![1], m![Width, Kernel]>,
+    )>
     for Convolution<
         HbmTensor<bf16, m![1], m![Width, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![Width]>; BIAS],
@@ -493,8 +423,6 @@ impl<Width: AxisName, Kernel: AxisName, Count: AxisName, const BIAS: usize, Env>
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (
             &Rows<Width, Count>,
             &Length,
@@ -514,21 +442,16 @@ impl<
     Kernel: AxisName,
     Count: AxisName,
     const BIAS: usize,
-    Env,
 >
-    Module<
-        (
-            &Rows<Channels<Intermediate, Groups, State>, Count>,
-            &Length,
-            &mut HbmTensor<
-                f32,
-                m![1],
-                m![{ Symbol<History<Kernel>> }, { Symbol<Channels<Intermediate, Groups, State>> }],
-            >,
-        ),
-        Env,
-        &mut (),
-    >
+    Module<(
+        &Rows<Channels<Intermediate, Groups, State>, Count>,
+        &Length,
+        &mut HbmTensor<
+            f32,
+            m![1],
+            m![{ Symbol<History<Kernel>> }, { Symbol<Channels<Intermediate, Groups, State>> }],
+        >,
+    )>
     for Convolution<
         HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }, 1, Kernel]>,
         [HbmTensor<bf16, m![1], m![{ Symbol<Channels<Intermediate, Groups, State>> }]>; BIAS],
@@ -543,8 +466,6 @@ impl<
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (
             &Rows<Channels<Intermediate, Groups, State>, Count>,
             &Length,
@@ -567,16 +488,14 @@ impl<
 #[derive(Default, DeviceSend)]
 pub struct Gate;
 
-impl<Width: AxisName, Count: AxisName, Env>
-    Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>), Env, &mut ()> for Gate
+impl<Width: AxisName, Count: AxisName> Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>)>
+    for Gate
 {
     type Output = Rows<Width, Count>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (&Rows<Width, Count, f32>, &Rows<Width, Count>),
     ) -> Self::Output {
         todo!("NPU FP32 SiLU gate multiplication, rounded once to BF16")
@@ -616,8 +535,8 @@ pub struct RmsNormGated<Weight, Epsilon, O> {
     pub order: PhantomData<O>,
 }
 
-impl<Width: AxisName, Count: AxisName, O: Order, Env>
-    Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>), Env, &mut ()>
+impl<Width: AxisName, Count: AxisName, O: Order>
+    Module<(&Rows<Width, Count, f32>, &Rows<Width, Count>)>
     for RmsNormGated<HbmTensor<bf16, m![1], m![Width]>, HbmTensor<f32, m![1], m![1]>, O>
 {
     type Output = Rows<Width, Count>;
@@ -625,8 +544,6 @@ impl<Width: AxisName, Count: AxisName, O: Order, Env>
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         _: (&Rows<Width, Count, f32>, &Rows<Width, Count>),
     ) -> Self::Output {
         todo!()

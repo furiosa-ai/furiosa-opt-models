@@ -63,26 +63,14 @@ impl<C, S, E> Default for Reorder<C, S, E> {
     }
 }
 
-impl<
-    D: Scalar,
-    Chip: M,
-    InputCluster: M,
-    InputSlices: M,
-    InputElements: M,
-    Chips: M,
-    S: M,
-    E: M,
-    Env,
-> Module<DmTensor<D, Chip, InputCluster, InputSlices, InputElements>, Env, &mut ()>
-    for Reorder<Chips, S, E>
+impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chips: M, S: M, E: M>
+    Module<DmTensor<D, Chip, InputCluster, InputSlices, InputElements>> for Reorder<Chips, S, E>
 {
     type Output = DmTensor<D, Chip, Chips, S, E>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        _: &mut (),
         input: DmTensor<D, Chip, InputCluster, InputSlices, InputElements>,
     ) -> Self::Output {
         let mut output = DmTensor::new();
@@ -101,42 +89,25 @@ impl<Output> Default for Reshape<Output> {
     }
 }
 
-impl<D: Scalar, Chips: M, Input: M, Output: M, Env> Module<HbmTensor<D, Chips, Input>, Env, &mut ()>
+impl<D: Scalar, Chips: M, Input: M, Output: M> Module<HbmTensor<D, Chips, Input>>
     for Reshape<Output>
 {
     type Output = HbmTensor<D, Chips, Output>;
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        input: HbmTensor<D, Chips, Input>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, input: HbmTensor<D, Chips, Input>) -> Self::Output {
         // SAFETY: only contiguous element coordinates change; reshape checks the size.
         unsafe { input.reshape() }
     }
 }
 
-impl<
-    D: Scalar,
-    Chips: M,
-    R: AxisName,
-    T: AxisName,
-    O: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
-    Env,
-> Module<BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>, Env, &mut ()>
-    for Reshape<m![Heads, Head]>
+impl<D: Scalar, Chips: M, R: AxisName, T: AxisName, O: AxisName, Heads: AxisName, Head: AxisName>
+    Module<BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>> for Reshape<m![Heads, Head]>
 {
     type Output = BlockPrefix<HbmTensor<D, Chips, m![R, Heads, Head]>, R, T>;
 
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         input: BlockPrefix<HbmTensor<D, Chips, m![R, O]>, R, T>,
     ) -> Self::Output {
         const { assert!(O::SIZE == Heads::SIZE * Head::SIZE) };
@@ -146,18 +117,12 @@ impl<
     }
 }
 
-impl<D: MaterializableScalar, Chip: M, Input: M, Output: M, Env>
-    Module<&HbmTensor<D, Chip, Input>, Env, &mut ()> for Reshape<Output>
+impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D, Chip, Input>>
+    for Reshape<Output>
 {
     type Output = HbmTensor<D, Chip, Output>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &mut (),
-        input: &HbmTensor<D, Chip, Input>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chip, Input>) -> Self::Output {
         let mut output = HbmTensor::new();
         // SAFETY: contiguous coordinates change without changing size or chip placement.
         unsafe { input.view().reshape::<Chip, Output>() }
@@ -176,18 +141,12 @@ impl<Output> Default for Relayout<Output> {
     }
 }
 
-impl<D: MaterializableScalar, Chip: M, Input: M, Output: M, Env>
-    Module<&HbmTensor<D, Chip, Input>, Env, &mut ()> for Relayout<Output>
+impl<D: MaterializableScalar, Chip: M, Input: M, Output: M> Module<&HbmTensor<D, Chip, Input>>
+    for Relayout<Output>
 {
     type Output = HbmTensor<D, Chip, Output>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &mut (),
-        input: &HbmTensor<D, Chip, Input>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chip, Input>) -> Self::Output {
         input.to_hbm(&mut device.tdma)
     }
 }
@@ -211,22 +170,15 @@ impl<
     Width: AxisName,
     Left: AxisName,
     Right: AxisName,
-    Env,
     Chips: M + 'static,
-> Module<&HbmTensor<D, Chips, m![Rows, Width]>, Env, &mut ()> for Split<Left, Right>
+> Module<&HbmTensor<D, Chips, m![Rows, Width]>> for Split<Left, Right>
 {
     type Output = (
         HbmTensor<D, Chips, m![Rows, Left]>,
         HbmTensor<D, Chips, m![Rows, Right]>,
     );
 
-    fn forward(
-        &self,
-        _: &mut Device,
-        _: Env,
-        _: &mut (),
-        _: &HbmTensor<D, Chips, m![Rows, Width]>,
-    ) -> Self::Output {
+    fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, m![Rows, Width]>) -> Self::Output {
         const { assert!(Width::SIZE == Left::SIZE + Right::SIZE) };
         todo!("NPU split of each row into its first L and remaining R feature columns")
     }

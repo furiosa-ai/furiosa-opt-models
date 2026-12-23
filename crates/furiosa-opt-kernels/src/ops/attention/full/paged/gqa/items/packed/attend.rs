@@ -3,33 +3,27 @@ use crate::Module;
 
 /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S, Env: Copy>
-    Module<
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S>
+    Module<(
         (
-            (
-                &HeadRows<Rows, KvHeads, Groups, Head>,
-                &mut HeadRows<Rows, KvHeads, Groups, Head>,
-            ),
-            (
-                &Packed<KvHeads, Head>,
-                Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
-            ),
-            ((&H, &mut S), usize),
+            &HeadRows<Rows, KvHeads, Groups, Head>,
+            &mut HeadRows<Rows, KvHeads, Groups, Head>,
         ),
-        Env,
-        &mut (),
-    > for Attention<KvHeads, Groups, Head>
+        (
+            &Packed<KvHeads, Head>,
+            Shape,
+            (&Gather, Layer<&Blocks<KvHeads, Head>>),
+        ),
+        ((&H, &mut S), usize),
+    )> for Attention<KvHeads, Groups, Head>
 where
-    H: for<'d, 's> Module<&'s mut S, Env, &'d mut (), Output = ()>,
+    H: for<'s> Module<&'s mut S, Output = ()>,
 {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        env: Env,
-        _: &mut (),
         ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
             (
                 &HeadRows<Rows, KvHeads, Groups, Head>,
@@ -63,7 +57,7 @@ where
             let in_dm: Self::PackedDm<
                 bf16,
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
-            > = pool.0.forward(&mut *context, env, &mut (), prefix);
+            > = pool.0.forward(&mut *context, prefix);
             // SAFETY: a slice's block rounds of four tokens each are its 64 slots in order.
             unsafe { in_dm.reshape() }
         };
@@ -226,7 +220,7 @@ where
                 let other = history(context, rest);
                 chain(context, &lanes, &in_dm, (rest - 1, &mut rounded));
                 for _ in 0..guests {
-                    boundary.forward(&mut *context, env, &mut (), &mut *state);
+                    boundary.forward(&mut *context, &mut *state);
                 }
                 chain(context, &lanes, &other, (rest, &mut rounded));
                 store(context, rest / 2, &rounded, attended.view_mut());
@@ -235,7 +229,7 @@ where
             // rows.
             for _ in 0..1 - rest % 2 {
                 for _ in 0..guests {
-                    boundary.forward(&mut *context, env, &mut (), &mut *state);
+                    boundary.forward(&mut *context, &mut *state);
                 }
                 chain(context, &lanes, &in_dm, (rest, &mut rounded));
                 last(context, rest, &rounded, attended.view_mut());

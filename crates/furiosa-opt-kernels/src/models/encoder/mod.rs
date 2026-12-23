@@ -17,12 +17,10 @@ pub mod vision;
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Unpositioned;
 
-impl<I> !crate::Op<I> for Unpositioned {}
-
-impl<Q, K, Env> Module<((Q, K), &()), Env, &mut ()> for Unpositioned {
+impl<Q, K> Module<((Q, K), &())> for Unpositioned {
     type Output = (Q, K);
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), (qk, _): ((Q, K), &())) -> (Q, K) {
+    fn forward(&self, _: &mut Device, (qk, _): ((Q, K), &())) -> (Q, K) {
         qk
     }
 }
@@ -30,31 +28,28 @@ impl<Q, K, Env> Module<((Q, K), &()), Env, &mut ()> for Unpositioned {
 /// Pre-norm transformer layer whose attention branch may omit its input normalization.
 pub struct OptionalPreNorm<Attention, Mlp, Norm, Add> {
     pub attention:
-        Either<residual::Residual<(), Attention, Add>, residual::Residual<Norm, Attention, Add>>,
+        Either<residual::Unnormed<Attention, Add>, residual::Residual<Norm, Attention, Add>>,
     pub mlp: residual::Residual<Norm, Mlp, Add>,
 }
 
-impl<I, Attention, Mlp, Norm, Add> !crate::Op<I> for OptionalPreNorm<Attention, Mlp, Norm, Add> {}
-
-impl<'s, X, H, O, AttentionState, MlpState, Attention, Mlp, Norm, Add, Env: Copy>
-    Module<X, Env, &'s mut (AttentionState, MlpState)>
-    for OptionalPreNorm<Attention, Mlp, Norm, Add>
+impl<'s, X, H, O, AttentionState, Attention, Mlp, Norm, Add, Env>
+    Module<(X, Env, &'s mut AttentionState)> for OptionalPreNorm<Attention, Mlp, Norm, Add>
 where
-    Either<residual::Residual<(), Attention, Add>, residual::Residual<Norm, Attention, Add>>:
-        Module<X, Env, &'s mut AttentionState, Output = H>,
-    residual::Residual<Norm, Mlp, Add>: Module<H, Env, &'s mut MlpState, Output = O>,
+    Either<residual::Unnormed<Attention, Add>, residual::Residual<Norm, Attention, Add>>:
+        Module<(X, Env, &'s mut AttentionState), Output = H>,
+    residual::Residual<Norm, Mlp, Add>: for<'h> Module<&'h H, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (attention, mlp): &'s mut (AttentionState, MlpState),
-        input: X,
+        (input, env, attention): (X, Env, &'s mut AttentionState),
     ) -> O {
-        let hidden = self.attention.forward(&mut *device, env, attention, input);
-        self.mlp.forward(device, env, mlp, hidden)
+        let hidden = self
+            .attention
+            .forward(&mut *device, (input, env, attention));
+        self.mlp.forward(device, &hidden)
     }
 }
 

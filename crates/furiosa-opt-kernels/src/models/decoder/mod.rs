@@ -109,25 +109,16 @@ pub struct GatheredLogits<Projection, P = Parallel<1>> {
     placement: PhantomData<P>,
 }
 
-impl<'s, I, O, ProjectionState, GatherState, Projection, P, Env: Copy>
-    Module<I, Env, &'s mut (ProjectionState, GatherState)> for GatheredLogits<Projection, P>
+impl<I, O, Projection, P> Module<I> for GatheredLogits<Projection, P>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState>,
-    AllGather<P>: Module<Projection::Output, Env, &'s mut GatherState, Output = O>,
+    Projection: Module<I>,
+    AllGather<P>: Module<Projection::Output, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, gather): &'s mut (ProjectionState, GatherState),
-        input: I,
-    ) -> O {
-        let partial = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        AllGather::<P>::default().forward(device, env, gather, partial)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let partial = self.projection.forward(&mut *device, input);
+        AllGather::<P>::default().forward(device, partial)
     }
 }
 
@@ -231,25 +222,20 @@ impl Query for QueryScale {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct Scaled<Op>(pub Op);
 
-impl<'x, Q, K, R, T, Y, Z, Op, Env: Copy> crate::Module<((Q, K), &'x (R, T)), Env, &mut ()>
-    for Scaled<Op>
+impl<'x, Q, K, R, T, Y, Z, Op> Module<((Q, K), &'x (R, T))> for Scaled<Op>
 where
-    Op: for<'d> crate::Module<((Q, K), &'x R), Env, &'d mut (), Output = Y>,
-    QueryScale: for<'d> crate::Module<(Y, &'x T), Env, &'d mut (), Output = Z>,
+    Op: Module<((Q, K), &'x R), Output = Y>,
+    QueryScale: Module<(Y, &'x T), Output = Z>,
 {
     type Output = Z;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (heads, (rotation, temperatures)): ((Q, K), &'x (R, T)),
     ) -> Z {
-        let rotated = self
-            .0
-            .forward(&mut *device, env, &mut (), (heads, rotation));
-        QueryScale.forward(device, env, &mut (), (rotated, temperatures))
+        let rotated = self.0.forward(&mut *device, (heads, rotation));
+        QueryScale.forward(device, (rotated, temperatures))
     }
 }
 
@@ -955,25 +941,16 @@ pub struct ProjectedHeads<Projection, View> {
     view: PhantomData<View>,
 }
 
-impl<'s, I, O, ProjectionState, ReshapeState, Projection, View, Env: Copy>
-    Module<I, Env, &'s mut (ProjectionState, ReshapeState)> for ProjectedHeads<Projection, View>
+impl<I, O, Projection, View> Module<I> for ProjectedHeads<Projection, View>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState>,
-    Reshape<View>: Module<Projection::Output, Env, &'s mut ReshapeState, Output = O>,
+    Projection: Module<I>,
+    Reshape<View>: Module<Projection::Output, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, reshape): &'s mut (ProjectionState, ReshapeState),
-        input: I,
-    ) -> O {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        Reshape::<View>::default().forward(device, env, reshape, projected)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        Reshape::<View>::default().forward(device, projected)
     }
 }
 
@@ -997,23 +974,16 @@ pub struct HeadNorm<Heads, Norm> {
     pub norm: Norm,
 }
 
-impl<'s, I, Y, Z, HeadsState, NormState, Heads, Norm, Env: Copy>
-    Module<I, Env, &'s mut (HeadsState, NormState)> for HeadNorm<Heads, Norm>
+impl<I, Y, Z, Heads, Norm> Module<I> for HeadNorm<Heads, Norm>
 where
-    Heads: Module<I, Env, &'s mut HeadsState, Output = Y>,
-    Norm: for<'y> Module<&'y Y, Env, &'s mut NormState, Output = Z>,
+    Heads: Module<I, Output = Y>,
+    Norm: for<'y> Module<&'y Y, Output = Z>,
 {
     type Output = Z;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (heads, norm): &'s mut (HeadsState, NormState),
-        input: I,
-    ) -> Z {
-        let projected = self.heads.forward(&mut *device, env, heads, input);
-        self.norm.forward(device, env, norm, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Z {
+        let projected = self.heads.forward(&mut *device, input);
+        self.norm.forward(device, &projected)
     }
 }
 

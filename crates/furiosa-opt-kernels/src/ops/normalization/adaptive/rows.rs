@@ -14,7 +14,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::ops::index::packed::{Group, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Squares};
 use crate::specialize::diffusion::{Run, Spread};
@@ -115,7 +115,7 @@ impl<E: AxisName, const ROWS: usize, const SLICES: usize> Lines<E, ROWS, SLICES>
 }
 
 impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<(
+    crate::Module<(
         &Rows<R, W, X>,
         usize,
         &mut Part<bf16, W, X, E, ROWS, SLICES>,
@@ -144,7 +144,7 @@ impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICE
     }
 }
 impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<(
+    crate::Module<(
         &Part<bf16, W, X, E, ROWS, SLICES>,
         &mut Rows<R, W, X>,
         usize,
@@ -175,7 +175,7 @@ impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICE
     }
 }
 impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<HbmTensorView<'_, bf16, X, m![W]>> for Lines<E, ROWS, SLICES>
+    crate::Module<HbmTensorView<'_, bf16, X, m![W]>> for Lines<E, ROWS, SLICES>
 {
     type Output = Operand<W, X, E, ROWS, SLICES>;
 
@@ -203,7 +203,7 @@ impl<
     const EPSILON: usize,
     G,
 >
-    crate::Op<(
+    crate::Module<(
         &Part<bf16, W, X, E, ROWS, SLICES>,
         &super::AdaptiveRms<W, EPSILON, X, G>,
     )> for Lines<E, ROWS, SLICES>
@@ -246,7 +246,7 @@ impl<
     }
 }
 impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<(
+    crate::Module<(
         &Part<bf16, W, X, E, ROWS, SLICES>,
         (
             &RowOperand<W, X, E, ROWS, SLICES>,
@@ -301,7 +301,7 @@ impl<
     const EPSILON: usize,
     G,
 >
-    crate::Op<(
+    crate::Module<(
         &Rows<R, W, X>,
         &mut Rows<R, W, X>,
         &super::AdaptiveRms<W, EPSILON, X, G>,
@@ -379,7 +379,7 @@ where
 }
 
 impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<(
+    crate::Module<(
         (
             &Part<bf16, W, X, E, ROWS, SLICES>,
             &Part<bf16, W, X, E, ROWS, SLICES>,
@@ -432,7 +432,7 @@ impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
 }
 
 impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<(
+    crate::Module<(
         &Rows<R, W, X>,
         &Rows<R, W, X>,
         &mut Rows<R, W, X>,
@@ -491,7 +491,7 @@ impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICE
 }
 
 impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    crate::Op<(
+    crate::Module<(
         (&Rows<R, W, X>, &Rows<R, W, X>),
         usize,
         &mut (

@@ -8,14 +8,11 @@ use furiosa_opt_std::prelude::{Device, DeviceSend};
 #[derive(Clone, DeviceSend)]
 pub struct Named<const NAME: &'static str, M>(pub M);
 
-/// A composition, not an op.
-impl<I, const NAME: &'static str, M> !crate::Op<I> for Named<NAME, M> {}
-
-impl<I, E, S, const NAME: &'static str, M: Module<I, E, S>> Module<I, E, S> for Named<NAME, M> {
+impl<const NAME: &'static str, Args, M: Module<Args>> Module<Args> for Named<NAME, M> {
     type Output = M::Output;
 
-    fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> M::Output {
-        self.0.forward(device, env, state, input)
+    fn forward(&self, device: &mut Device, args: Args) -> Self::Output {
+        self.0.forward(device, args)
     }
 }
 

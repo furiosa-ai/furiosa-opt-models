@@ -3,7 +3,7 @@
 use super::{
     Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
 };
-use crate::Op;
+use crate::Module;
 use crate::load::Load;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Zip;
@@ -16,7 +16,7 @@ use std::num::NonZeroUsize;
 #[derive(DeviceSend, Load)]
 pub struct Scale<Factor = HbmTensor<f32, m![1], m![1]>>(pub Factor);
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Scale {
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Scale {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
@@ -28,7 +28,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 #[derive(Default, DeviceSend, Load, Residency)]
 pub struct Multiply;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Multiply
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -48,7 +48,7 @@ impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor
 pub struct QueryScale;
 
 impl<'s, D: Float, S: M + 'static, K, Chips: M + 'static>
-    Op<(
+    Module<(
         (HbmTensor<D, Chips, S>, K),
         &'s HbmTensor<f32, Chips, m![Single, 1 # 8]>,
     )> for QueryScale
@@ -91,7 +91,7 @@ impl Temperature {
 pub struct RowScale;
 
 impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &HbmTensor<D, Chips, m![Rows, Width]>,
         &HbmTensor<D, Chips, m![Rows]>,
     )> for RowScale
@@ -110,7 +110,7 @@ impl<D: Scalar, Rows: AxisName, Width: AxisName, Chips: M + 'static>
     }
 }
 
-impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>>
+impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>>
     for Scale<HbmTensor<f32, Chips, m![1 # 8]>>
 {
     type Output = HbmTensor<D, Chips, S>;
@@ -168,7 +168,7 @@ axes![Factors = 2];
 /// The FP32 elementwise product of one launch's rows in feature slices, rounded once to BF16, both
 /// factors streamed interleaved so no row count fills the registers; it keeps their live rows.
 impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
-    Op<(
+    Module<(
         &'x Live<Spread<W, R, Chips>, R>,
         &'y Live<Spread<W, R, Chips>, R>,
     )> for Multiply

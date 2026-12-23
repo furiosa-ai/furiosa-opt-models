@@ -28,46 +28,30 @@ impl<Project> Pool<Project> {
     }
 }
 
-impl<Width: AxisName, Output: AxisName, Project, Env: Copy> Module<&Context<Width>, Env, &mut ()>
-    for Pool<Project>
+impl<Width: AxisName, Output: AxisName, Project> Module<&Context<Width>> for Pool<Project>
 where
-    Project: for<'d> Module<Rows<Width, Single>, Env, &'d mut (), Output = Rows<Output, Single>>,
+    Project: Module<Rows<Width, Single>, Output = Rows<Output, Single>>,
 {
     type Output = Rows<Output, Single>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        context: &Context<Width>,
-    ) -> Self::Output {
-        let selected = self.select.forward(
-            &mut *device,
-            env,
-            &mut (),
-            (&context.hidden, &context.offset),
-        );
-        self.project.forward(device, env, &mut (), selected)
+    fn forward(&self, device: &mut Device, context: &Context<Width>) -> Self::Output {
+        let selected = self
+            .select
+            .forward(&mut *device, (&context.hidden, &context.offset));
+        self.project.forward(device, selected)
     }
 }
 
-impl<Width: AxisName, Size: AxisName, Count: AxisName, Project, Env: Copy>
-    Module<(&Rows<Width, Count>, &Offset), Env, &mut ()> for Pool<Project>
+impl<Width: AxisName, Size: AxisName, Count: AxisName, Project>
+    Module<(&Rows<Width, Count>, &Offset)> for Pool<Project>
 where
-    Project: for<'d> Module<Rows<Width, Single>, Env, &'d mut (), Output = Rows<Size, Single>>,
+    Project: Module<Rows<Width, Single>, Output = Rows<Size, Single>>,
 {
     type Output = Rows<Size, Single>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        input: (&Rows<Width, Count>, &Offset),
-    ) -> Self::Output {
-        let selected = self.select.forward(&mut *device, env, &mut (), input);
-        self.project.forward(device, env, &mut (), selected)
+    fn forward(&self, device: &mut Device, input: (&Rows<Width, Count>, &Offset)) -> Self::Output {
+        let selected = self.select.forward(&mut *device, input);
+        self.project.forward(device, selected)
     }
 }
 

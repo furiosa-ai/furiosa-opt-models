@@ -29,10 +29,9 @@ pub type ChannelScaled<QWidth, Hidden, X = Hbm> = Weight<
 impl<W> Affine<W, ()> {
     /// Span tile `tile` of the `attended` rows projected through HBM into the span's rows: the
     /// tile's live rows only.
-    fn span<QWidth, Hidden, Capacity, Reach, KvHeads, Groups, Head, Env: Copy>(
+    fn span<QWidth, Hidden, Capacity, Reach, KvHeads, Groups, Head>(
         &self,
         device: &mut Device,
-        env: Env,
         attended: &Attended<Reach, KvHeads, Groups, Head>,
         tile: Live<(), Capacity>,
     ) -> Owned<Hidden, Span>
@@ -51,28 +50,28 @@ impl<W> Affine<W, ()> {
         let attended: HbmTensor<bf16, Chip, m![Reach, QWidth]> = unsafe { attended.view().alias() };
         let live = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
         let mut lines = HbmTensor::<bf16, Chip, m![Span, Hidden]>::new();
-        self.forward(&mut *device, env, &mut (), (live, &attended, &mut lines));
+        self.forward(&mut *device, (live, &attended, &mut lines));
         lines.fill(device, Live::all().subrange(0, tile.rows()))
     }
 }
 
 /// The dense projection lands nothing before the attended rows arrive: the contraction reads each
 /// span's weight slabs from HBM, so no live layer holds BF16 weights in DM.
-impl<Hidden: AxisName, QWidth: AxisName, Env> Module<Begin<()>, Env, &mut ()>
+impl<Hidden: AxisName, QWidth: AxisName> Module<Begin<()>>
     for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
 {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) {}
+    fn forward(&self, _: &mut Device, _: Begin<()>) {}
 }
 
 /// Nor does it stage anything while an attention's last history is in flight.
-impl<Hidden: AxisName, QWidth: AxisName, Env> Module<&mut (), Env, &mut ()>
+impl<Hidden: AxisName, QWidth: AxisName> Module<&mut ()>
     for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
 {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &mut ()) {}
+    fn forward(&self, _: &mut Device, _: &mut ()) {}
 }
 
 /// Span tile `attended` of the attended rows as the steps take it, with what the projection landed.
@@ -83,8 +82,8 @@ type Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head> = (
 
 /// The dense projection takes the block-scaled form's steps, its first two doing nothing: begun,
 /// a tile is given back for its second step...
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env>
-    Module<Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>, Env, &mut ()>
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>>
     for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
 where
     Hidden: AxisName,
@@ -100,8 +99,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin(tile): Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>,
     ) -> Self::Output {
         tile
@@ -109,8 +106,8 @@ where
 }
 
 /// ...and after it for its last.
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env>
-    Module<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>, Env, &mut ()>
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>
     for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
 where
     Hidden: AxisName,
@@ -126,8 +123,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin(tile): Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>,
     ) -> Self::Output {
         tile
@@ -135,9 +130,11 @@ where
 }
 
 /// A tile's last step: the tile's live rows projected, through HBM into the span's rows.
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env: Copy>
-    Module<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>, Env, &mut ()>
-    for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
+impl<'l, 'a, 'x, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<(
+        Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+        &'x mut (),
+    )> for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
 where
     Hidden: AxisName,
     QWidth: AxisName,
@@ -152,12 +149,13 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        ((), attended): Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+        (((), attended), ()): (
+            Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+            &'x mut (),
+        ),
     ) -> Self::Output {
         let tile = attended.with(());
-        Affine::new(&self.weight, ()).span(device, env, attended.into_value(), tile)
+        Affine::new(&self.weight, ()).span(device, attended.into_value(), tile)
     }
 }
 
@@ -175,17 +173,15 @@ impl<
     KvHeads,
     Groups,
     Head,
-    Env,
     A,
     B,
     K,
     const N: usize,
 >
-    Module<
+    Module<(
         Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
-        Env,
         &'s mut lora::Adapters<'t, lora::Term<A, B>, HbmTensor<bf16, Chip, m![Capacity, K]>, N>,
-    > for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
+    )> for Affine<HbmTensor<bf16, Chip, m![Hidden, QWidth]>, ()>
 where
     Hidden: AxisName,
     QWidth: AxisName,
@@ -194,9 +190,8 @@ where
     KvHeads: AxisName,
     Groups: AxisName,
     Head: AxisName,
-    Env: Copy,
     K: AxisName,
-    Affine<A, ()>: for<'i, 'o> crate::Op<
+    Affine<A, ()>: for<'i, 'o> Module<
             (
                 Live<(), Reach>,
                 &'i HbmTensor<bf16, Chip, m![Reach, QWidth]>,
@@ -204,7 +199,7 @@ where
             ),
             Output = (),
         >,
-    Affine<B, ()>: for<'r, 'o> crate::Op<
+    Affine<B, ()>: for<'r, 'o> Module<
             (
                 Live<(), Span>,
                 &'r HbmTensor<bf16, Chip, m![Span, K]>,
@@ -218,14 +213,10 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        adapters: &'s mut lora::Adapters<
-            't,
-            lora::Term<A, B>,
-            HbmTensor<bf16, Chip, m![Capacity, K]>,
-            N,
-        >,
-        ((), attended): Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+        (((), attended), adapters): (
+            Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+            &'s mut lora::Adapters<'t, lora::Term<A, B>, HbmTensor<bf16, Chip, m![Capacity, K]>, N>,
+        ),
     ) -> Self::Output {
         const { assert!(KvHeads::SIZE * Groups::SIZE * Head::SIZE == QWidth::SIZE) };
         let tile = attended.with(());
@@ -234,12 +225,7 @@ where
             unsafe { attended.into_value().view().alias() };
         let live = Live::<(), Reach>::all().subrange(tile.start(), tile.rows());
         let mut lines = HbmTensor::<bf16, Chip, m![Span, Hidden]>::new();
-        Affine::new(&self.weight, ()).forward(
-            &mut *device,
-            env,
-            &mut (),
-            (live, &attended, &mut lines),
-        );
+        Affine::new(&self.weight, ()).forward(&mut *device, (live, &attended, &mut lines));
         let lines = adapters.add(device, live, &attended, tile.start(), lines);
         lines.to_dm(&mut device.tdma)
     }
@@ -247,26 +233,22 @@ where
 
 /// The channel-scaled projection takes the dense projection's steps over its codes: it lands
 /// nothing before the attended rows arrive...
-impl<Hidden: AxisName, QWidth: AxisName, Env> Module<Begin<()>, Env, &mut ()>
-    for ChannelScaled<QWidth, Hidden>
-{
+impl<Hidden: AxisName, QWidth: AxisName> Module<Begin<()>> for ChannelScaled<QWidth, Hidden> {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: Begin<()>) {}
+    fn forward(&self, _: &mut Device, _: Begin<()>) {}
 }
 
 /// ...nor while an attention's last history is in flight...
-impl<Hidden: AxisName, QWidth: AxisName, Env> Module<&mut (), Env, &mut ()>
-    for ChannelScaled<QWidth, Hidden>
-{
+impl<Hidden: AxisName, QWidth: AxisName> Module<&mut ()> for ChannelScaled<QWidth, Hidden> {
     type Output = ();
 
-    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &mut ()) {}
+    fn forward(&self, _: &mut Device, _: &mut ()) {}
 }
 
 /// ...gives a begun tile back for its second step and after it for its last...
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env>
-    Module<Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>, Env, &mut ()>
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>>
     for ChannelScaled<QWidth, Hidden>
 where
     Hidden: AxisName,
@@ -282,16 +264,14 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin(tile): Begin<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>,
     ) -> Self::Output {
         tile
     }
 }
 
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env>
-    Module<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>, Env, &mut ()>
+impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>>
     for ChannelScaled<QWidth, Hidden>
 where
     Hidden: AxisName,
@@ -307,8 +287,6 @@ where
     fn forward(
         &self,
         _: &mut Device,
-        _: Env,
-        _: &mut (),
         Begin(tile): Begin<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>>,
     ) -> Self::Output {
         tile
@@ -317,9 +295,11 @@ where
 
 /// ...and projects the tile's live attended rows in the last, restoring each weight slab from its
 /// codes.
-impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head, Env: Copy>
-    Module<Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>, Env, &mut ()>
-    for ChannelScaled<QWidth, Hidden>
+impl<'l, 'a, 'x, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
+    Module<(
+        Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+        &'x mut (),
+    )> for ChannelScaled<QWidth, Hidden>
 where
     Hidden: AxisName,
     QWidth: AxisName,
@@ -334,11 +314,12 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        ((), attended): Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+        (((), attended), ()): (
+            Tile<'l, 'a, Capacity, Reach, KvHeads, Groups, Head>,
+            &'x mut (),
+        ),
     ) -> Self::Output {
         let tile = attended.with(());
-        Affine::new(self.held(), ()).span(device, env, attended.into_value(), tile)
+        Affine::new(self.held(), ()).span(device, attended.into_value(), tile)
     }
 }

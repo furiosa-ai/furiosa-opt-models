@@ -162,10 +162,10 @@ where
 }
 
 /// Each layer is a view of the stacked parameters, built when it runs.
-impl<X, Env, S, L: View<N, Layer: crate::Module<X, Env, S>>, const N: usize>
+impl<X, Env, S, L: View<N, Layer: crate::Module<(X, Env, S)>>, const N: usize>
     super::Collection<X, Env, S> for Stacked<L, N>
 {
-    type Output = <L::Layer as crate::Module<X, Env, S>>::Output;
+    type Output = <L::Layer as crate::Module<(X, Env, S)>>::Output;
 
     const COUNT: usize = N;
 
@@ -177,7 +177,7 @@ impl<X, Env, S, L: View<N, Layer: crate::Module<X, Env, S>>, const N: usize>
         hidden: X,
         index: usize,
     ) -> Self::Output {
-        crate::Module::forward(&self.layer(index), device, env, state, hidden)
+        crate::Module::forward(&self.layer(index), device, (hidden, env, state))
     }
 }
 
@@ -548,11 +548,11 @@ mod tests {
         }
     }
 
-    impl<Env: Copy> Module<Plane, Env, &mut ()> for Layer {
+    impl<Env> Module<(Plane, Env, &mut ())> for Layer {
         type Output = Plane;
 
-        fn forward(&self, device: &mut Device, env: Env, state: &mut (), rows: Plane) -> Plane {
-            self.0.forward(device, env, state, &rows)
+        fn forward(&self, device: &mut Device, (rows, _, _): (Plane, Env, &mut ())) -> Plane {
+            self.0.forward(device, &rows)
         }
     }
 
@@ -926,7 +926,7 @@ mod tests {
         C: DeviceSend + for<'s> Collection<Plane, (), &'s mut (), Output = Plane>,
     {
         let rows: Plane = input.to_dm(&mut device.tdma);
-        let rows = layers.forward(&mut *device, (), &mut [(); 2], rows);
+        let rows = layers.forward(&mut *device, (rows, (), &mut [(); 2]));
         rows.to_hbm(&mut device.tdma)
     }
 

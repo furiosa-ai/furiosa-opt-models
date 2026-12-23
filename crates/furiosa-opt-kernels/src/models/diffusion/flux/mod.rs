@@ -45,18 +45,10 @@ pub type Model<I, T, G> = diffusion::Transformer<
 
 /// The context holds every operand: both stages' attention position by its phases, and every
 /// part's slots are units.
-impl<I: AxisName, T: AxisName, G: Guidance, Env: Copy> Module<&Context<I, T, G>, Env, &mut ()>
-    for Model<I, T, G>
-{
+impl<I: AxisName, T: AxisName, G: Guidance> Module<&Context<I, T, G>> for Model<I, T, G> {
     type Output = Sample<I>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        _: &mut (),
-        context: &Context<I, T, G>,
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, context: &Context<I, T, G>) -> Self::Output {
         let attention = attention::Context {
             positions: &context.phases,
             write: (),
@@ -64,17 +56,14 @@ impl<I: AxisName, T: AxisName, G: Guidance, Env: Copy> Module<&Context<I, T, G>,
         };
         self.forward(
             device,
-            (((&attention, ()), &attention), ()),
-            &mut (
-                Default::default(),
-                Default::default(),
-                (Default::default(), [Default::default(); _]),
-                Default::default(),
-            ),
             (
-                &context.sample,
-                &context.encoded,
-                (&context.time, &context.guidance),
+                (
+                    &context.sample,
+                    &context.encoded,
+                    (&context.time, &context.guidance),
+                ),
+                (((&attention, ()), &attention), ()),
+                &mut ((), (), ([((), ()); LAYERS], [(); SINGLE_LAYERS]), ()),
             ),
         )
     }
@@ -89,7 +78,7 @@ pub struct Embedding {
     pub text: Linear<Joint, Width<3072>>,
 }
 
-impl<I: AxisName, T: AxisName, Env: Copy> Module<(&Sample<I>, &Encoded<T>), Env, &mut ()>
+impl<I: AxisName, T: AxisName, Env: Copy> Module<((&Sample<I>, &Encoded<T>), Env, &mut ())>
     for Embedding
 {
     type Output = (Hidden<T>, Hidden<I>);
@@ -97,12 +86,10 @@ impl<I: AxisName, T: AxisName, Env: Copy> Module<(&Sample<I>, &Encoded<T>), Env,
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (image, text): (&Sample<I>, &Encoded<T>),
+        ((image, text), _, _): ((&Sample<I>, &Encoded<T>), Env, &mut ()),
     ) -> Self::Output {
-        let text = self.text.forward(&mut *device, env, &mut (), &text.tokens);
-        let image = self.image.forward(device, env, &mut (), image);
+        let text = self.text.forward(&mut *device, &text.tokens);
+        let image = self.image.forward(device, image);
         (text, image)
     }
 }
@@ -120,26 +107,20 @@ pub struct Conditioning<G> {
     pub text: Mlp<Pooled, Width<3072>, Silu>,
 }
 
-impl<T: AxisName, G: Guidance, Env: Copy> Module<((&Scalar, &G::Input), &Encoded<T>), Env, &mut ()>
-    for Conditioning<G>
+impl<T: AxisName, G: Guidance, Env: Copy>
+    Module<(((&Scalar, &G::Input), &Encoded<T>), Env, &mut ())> for Conditioning<G>
 {
     type Output = Vector;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
-        ((time, guidance), text): ((&Scalar, &G::Input), &Encoded<T>),
+        (((time, guidance), text), _, _): (((&Scalar, &G::Input), &Encoded<T>), Env, &mut ()),
     ) -> Vector {
-        let time = self
-            .time
-            .forward(&mut *device, env, &mut Default::default(), time);
+        let time = self.time.forward(&mut *device, time);
         let time = self.guidance.add(&mut *device, (time, guidance));
-        let text = self
-            .text
-            .forward(&mut *device, env, &mut Default::default(), &text.pooled);
-        Add.forward(device, env, &mut (), (&time, &text))
+        let text = self.text.forward(&mut *device, &text.pooled);
+        Add.forward(device, (&time, &text))
     }
 }
 
@@ -150,25 +131,16 @@ pub struct TimeEmbedding {
     pub mlp: Mlp<Width<256>, Width<3072>, Silu>,
 }
 
-impl<I> !crate::Op<I> for TimeEmbedding {}
-
-impl<'s, I, E, O, TimeState, MlpState, Env: Copy> Module<I, Env, &'s mut (TimeState, MlpState)>
-    for TimeEmbedding
+impl<I, E, O> Module<I> for TimeEmbedding
 where
-    diffusion::Time<Width<256>>: Module<I, Env, &'s mut TimeState, Output = E>,
-    Mlp<Width<256>, Width<3072>, Silu>: for<'e> Module<&'e E, Env, &'s mut MlpState, Output = O>,
+    diffusion::Time<Width<256>>: Module<I, Output = E>,
+    Mlp<Width<256>, Width<3072>, Silu>: for<'e> Module<&'e E, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (time, mlp): &'s mut (TimeState, MlpState),
-        input: I,
-    ) -> O {
-        let embedded = self.time.forward(&mut *device, env, time, input);
-        self.mlp.forward(device, env, mlp, &embedded)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let embedded = self.time.forward(&mut *device, input);
+        self.mlp.forward(device, &embedded)
     }
 }
 
@@ -186,7 +158,7 @@ pub trait Guidance: DeviceSend {
     fn add(&self, device: &mut Device, input: (Vector, &Self::Input)) -> Vector;
 
     /// Applies `op` to a guidance value; an absent value stays absent.
-    fn map<O: for<'x, 's> crate::Module<&'x Scalar, (), &'s mut (), Output = Scalar>>(
+    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(
         op: &O,
         device: &mut Device,
         input: &Self::Input,
@@ -202,12 +174,7 @@ impl Guidance for () {
         time
     }
 
-    fn map<O: for<'x, 's> crate::Module<&'x Scalar, (), &'s mut (), Output = Scalar>>(
-        _: &O,
-        _: &mut Device,
-        (): &(),
-    ) {
-    }
+    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(_: &O, _: &mut Device, (): &()) {}
 }
 
 impl Guidance for TimeEmbedding {
@@ -216,16 +183,16 @@ impl Guidance for TimeEmbedding {
     const PRESENT: bool = true;
 
     fn add(&self, device: &mut Device, (time, input): (Vector, &Scalar)) -> Vector {
-        let guidance = self.forward(&mut *device, (), &mut Default::default(), input);
-        Add.forward(device, (), &mut (), (&time, &guidance))
+        let guidance = self.forward(&mut *device, input);
+        Add.forward(device, (&time, &guidance))
     }
 
-    fn map<O: for<'x, 's> crate::Module<&'x Scalar, (), &'s mut (), Output = Scalar>>(
+    fn map<O: for<'x> crate::Module<&'x Scalar, Output = Scalar>>(
         op: &O,
         device: &mut Device,
         input: &Scalar,
     ) -> Scalar {
-        op.forward(device, (), &mut (), input)
+        op.forward(device, input)
     }
 }
 
@@ -270,32 +237,18 @@ pub struct Modulation<O: AxisName, Split> {
     pub split: Split,
 }
 
-impl<I, O: AxisName, Split> !crate::Op<I> for Modulation<O, Split> {}
-
-impl<'s, I, A, P, Out, ActivationState, ProjectionState, SplitState, O: AxisName, Split, Env: Copy>
-    Module<I, Env, &'s mut (ActivationState, (ProjectionState, SplitState))>
-    for Modulation<O, Split>
+impl<I, A, P, Out, O: AxisName, Split> Module<I> for Modulation<O, Split>
 where
-    Silu: Module<I, Env, &'s mut ActivationState, Output = A>,
-    Linear<Width<3072>, O>: for<'a> Module<&'a A, Env, &'s mut ProjectionState, Output = P>,
-    Split: for<'p> Module<&'p P, Env, &'s mut SplitState, Output = Out>,
+    Silu: Module<I, Output = A>,
+    Linear<Width<3072>, O>: for<'a> Module<&'a A, Output = P>,
+    Split: for<'p> Module<&'p P, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (activation, (projection, split)): &'s mut (ActivationState, (ProjectionState, SplitState)),
-        input: I,
-    ) -> Out {
-        let activated = self
-            .activation
-            .forward(&mut *device, env, activation, input);
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, &activated);
-        self.split.forward(device, env, split, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let activated = self.activation.forward(&mut *device, input);
+        let projected = self.projection.forward(&mut *device, &activated);
+        self.split.forward(device, &projected)
     }
 }
 
@@ -312,19 +265,13 @@ pub type Projection = attention::NormalizedQkv<
 #[derive(Default, DeviceSend)]
 pub struct JoinQkv;
 
-impl<A: AxisName, B: AxisName, Env: Copy> Module<(&Qkv<A>, &Qkv<B>), Env, &mut ()> for JoinQkv {
+impl<A: AxisName, B: AxisName> Module<(&Qkv<A>, &Qkv<B>)> for JoinQkv {
     type Output = Qkv<sequence::Sum<A, B>>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        _: &mut (),
-        (first, second): (&Qkv<A>, &Qkv<B>),
-    ) -> Self::Output {
-        let query = sequence::Concat.forward(&mut *device, env, &mut (), (&first.0, &second.0));
-        let key = sequence::Concat.forward(&mut *device, env, &mut (), (&first.1, &second.1));
-        let value = sequence::Concat.forward(device, env, &mut (), (&first.2, &second.2));
+    fn forward(&self, device: &mut Device, (first, second): (&Qkv<A>, &Qkv<B>)) -> Self::Output {
+        let query = sequence::Concat.forward(&mut *device, (&first.0, &second.0));
+        let key = sequence::Concat.forward(&mut *device, (&first.1, &second.1));
+        let value = sequence::Concat.forward(device, (&first.2, &second.2));
         (query, key, value)
     }
 }
@@ -341,26 +288,16 @@ pub struct PositionedQkv<Qkv, Position> {
     pub position: Position,
 }
 
-impl<I, Qkv, Position> !crate::Op<I> for PositionedQkv<Qkv, Position> {}
-
-impl<'s, X, P, Y, O, QkvState, PositionState, Qkv, Position, Env: Copy>
-    Module<(X, P), Env, &'s mut ((QkvState, ()), PositionState)> for PositionedQkv<Qkv, Position>
+impl<X, P, Y, O, Qkv, Position> Module<(X, P)> for PositionedQkv<Qkv, Position>
 where
-    Qkv: Module<X, Env, &'s mut QkvState, Output = Y>,
-    Position: Module<(Y, P), Env, &'s mut PositionState, Output = O>,
+    Qkv: Module<X, Output = Y>,
+    Position: Module<(Y, P), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        ((qkv, ()), position): &'s mut ((QkvState, ()), PositionState),
-        (input, positions): (X, P),
-    ) -> O {
-        let projected = self.qkv.forward(&mut *device, env, qkv, input);
-        self.position
-            .forward(device, env, position, (projected, positions))
+    fn forward(&self, device: &mut Device, (input, positions): (X, P)) -> O {
+        let projected = self.qkv.forward(&mut *device, input);
+        self.position.forward(device, (projected, positions))
     }
 }
 
@@ -374,35 +311,23 @@ pub struct ActivatedUp<Projection, Activation> {
     pub activation: Activation,
 }
 
-impl<I, Projection, Activation> !crate::Op<I> for ActivatedUp<Projection, Activation> {}
-
-impl<'s, I, Y, O, ProjectionState, ActivationState, Projection, Activation, Env: Copy>
-    Module<I, Env, &'s mut (ProjectionState, ActivationState)>
-    for ActivatedUp<Projection, Activation>
+impl<I, Y, O, Projection, Activation> Module<I> for ActivatedUp<Projection, Activation>
 where
-    Projection: Module<I, Env, &'s mut ProjectionState, Output = Y>,
-    Activation: for<'y> Module<&'y Y, Env, &'s mut ActivationState, Output = O>,
+    Projection: Module<I, Output = Y>,
+    Activation: for<'y> Module<&'y Y, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, activation): &'s mut (ProjectionState, ActivationState),
-        input: I,
-    ) -> O {
-        let projected = self
-            .projection
-            .forward(&mut *device, env, projection, input);
-        self.activation.forward(device, env, activation, &projected)
+    fn forward(&self, device: &mut Device, input: I) -> O {
+        let projected = self.projection.forward(&mut *device, input);
+        self.activation.forward(device, &projected)
     }
 }
 
 type Single = diffusion::Single<
     Modulation<Width<9216>, SplitGate<Width<3072>>>,
     AdaptiveNorm,
-    attention::Full<PositionedQkv<Projection, rotary::Adjacent<Head>>, Attend, ()>,
+    attention::Unprojected<PositionedQkv<Projection, rotary::Adjacent<Head>>, Attend>,
     ActivatedUp<Linear<Width<3072>, Width<12288>>, NewGelu>,
     sequence::Columns<Width<15360>>,
     Linear<Width<15360>, Width<3072>>,
@@ -413,20 +338,15 @@ type Single = diffusion::Single<
 #[derive(Default, DeviceSend)]
 pub struct Join;
 
-impl<A: AxisName, B: AxisName, Env: Copy> Module<&(Hidden<A>, Hidden<B>), Env, &mut ()> for Join {
+impl<A: AxisName, B: AxisName> Module<&(Hidden<A>, Hidden<B>)> for Join {
     type Output = (Hidden<sequence::Sum<A, B>>, ());
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         (first, second): &(Hidden<A>, Hidden<B>),
     ) -> Self::Output {
-        (
-            sequence::Concat.forward(device, env, &mut (), (first, second)),
-            (),
-        )
+        (sequence::Concat.forward(device, (first, second)), ())
     }
 }
 
@@ -679,13 +599,12 @@ pub type Flux2Transformer2DModel<
             [diffusion::Single<
                 SingleModulation,
                 SingleNorm,
-                attention::Full<
+                attention::Unprojected<
                     PositionedQkv<
                         attention::NormalizedQkv<SingleQkv, SingleQueryNorm, SingleKeyNorm>,
                         Position,
                     >,
                     SingleAttend,
-                    (),
                 >,
                 ActivatedUp<SingleUp, SingleActivation>,
                 SingleJoin,
@@ -703,26 +622,22 @@ pub type Flux2Transformer2DModel<
 #[derive(Clone, DeviceSend)]
 pub struct ConditionBatch<Encoder>(pub Encoder);
 
-impl<I, Encoder> !crate::Op<I> for ConditionBatch<Encoder> {}
-
 impl<'s, I, O, Encoder, EncoderState, const N: usize, Env: Copy>
-    Module<[I; N], Env, &'s mut [EncoderState; N]> for ConditionBatch<Encoder>
+    Module<([I; N], Env, &'s mut [EncoderState; N])> for ConditionBatch<Encoder>
 where
-    Encoder: Module<I, Env, &'s mut EncoderState, Output = O>,
+    Encoder: Module<(I, Env, &'s mut EncoderState), Output = O>,
 {
     type Output = [O; N];
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        state: &'s mut [EncoderState; N],
-        inputs: [I; N],
+        (inputs, env, state): ([I; N], Env, &'s mut [EncoderState; N]),
     ) -> [O; N] {
         let mut slots = state.iter_mut();
         inputs.map(|input| {
             let slot = slots.next().expect("one slot for each input");
-            self.0.forward(&mut *device, env, slot, input)
+            self.0.forward(&mut *device, (input, env, slot))
         })
     }
 }

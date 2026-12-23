@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::linear::{Affine, Unrounded};
 use crate::tensor::memory::residency::Residency;
@@ -39,7 +39,7 @@ pub struct Folded<C: M = Chip, T = HbmTensor<bf16, C, Layout>, B = HbmTensor<f32
 }
 
 /// Delegate the split-BF16 contraction and FP32 output to the public projection operation.
-impl<'x, R: AxisName, C: M, T, B> Op<&'x HbmTensor<bf16, C, m![R, Parts]>> for Folded<C, T, B>
+impl<'x, R: AxisName, C: M, T, B> Module<&'x HbmTensor<bf16, C, m![R, Parts]>> for Folded<C, T, B>
 where
     T: Borrow<HbmTensor<bf16, C, Layout>>,
     B: Borrow<HbmTensor<f32, C, BiasLayout>>,
@@ -60,7 +60,7 @@ where
 }
 
 /// A composition can pass owned rows through the same borrowed execution path.
-impl<R: AxisName, C: M, T, B> Op<HbmTensor<bf16, C, m![R, Parts]>> for Folded<C, T, B>
+impl<R: AxisName, C: M, T, B> Module<HbmTensor<bf16, C, m![R, Parts]>> for Folded<C, T, B>
 where
     T: Borrow<HbmTensor<bf16, C, Layout>>,
     B: Borrow<HbmTensor<f32, C, BiasLayout>>,

@@ -7,7 +7,7 @@ pub use cache::{Cached, KeyValue};
 
 pub use cross::{Cross, PositionedCross, PositionedKeyValue, PositionedProjection};
 
-pub use full::Full;
+pub use full::{Full, Unprojected};
 
 pub use joint::Joint;
 
@@ -68,28 +68,23 @@ pub(crate) struct Paged<C, R>(C, R);
 
 impl<Q, K, V, C, O, M> Attend<Q, History<K, V, C>> for M
 where
-    M: for<'a, 's> Module<(&'a Q, &'a K, &'a V, C), (), &'s mut (), Output = O>,
+    M: for<'a> Module<(&'a Q, &'a K, &'a V, C), Output = O>,
 {
     type Output = O;
 
     fn attend(&self, device: &mut Device, (query, history): (&Q, History<K, V, C>)) -> O {
-        self.forward(
-            device,
-            (),
-            &mut (),
-            (query, &history.0, &history.1, history.2),
-        )
+        self.forward(device, (query, &history.0, &history.1, history.2))
     }
 }
 
 impl<Q, C, R, O, M> Attend<Q, Paged<C, R>> for M
 where
-    M: for<'a, 't> Module<(&'a Q, C, R), (), &'t mut (), Output = O>,
+    M: for<'a> Module<(&'a Q, C, R), Output = O>,
 {
     type Output = O;
 
     fn attend(&self, device: &mut Device, (query, history): (&Q, Paged<C, R>)) -> O {
-        self.forward(device, (), &mut (), (query, history.0, history.1))
+        self.forward(device, (query, history.0, history.1))
     }
 }
 
@@ -117,26 +112,18 @@ pub struct Projection<Query, Key = Query, Value = Key> {
     pub value: Value,
 }
 
-/// The state holds the query projection's slot, then the key's and the value's.
-impl<'s, X, Q, K, V, QueryState, KeyState, ValueState, Query, Key, Value, Env: Copy>
-    Module<&X, Env, &'s mut (QueryState, KeyState, ValueState)> for Projection<Query, Key, Value>
+impl<X, Q, K, V, Query, Key, Value> Module<&X> for Projection<Query, Key, Value>
 where
-    Query: for<'x> Module<&'x X, Env, &'s mut QueryState, Output = Q>,
-    Key: for<'x> Module<&'x X, Env, &'s mut KeyState, Output = K>,
-    Value: for<'x> Module<&'x X, Env, &'s mut ValueState, Output = V>,
+    Query: for<'x> Module<&'x X, Output = Q>,
+    Key: for<'x> Module<&'x X, Output = K>,
+    Value: for<'x> Module<&'x X, Output = V>,
 {
     type Output = (Q, K, V);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (query, key, value): &'s mut (QueryState, KeyState, ValueState),
-        input: &X,
-    ) -> Self::Output {
-        let query = self.query.forward(&mut *device, env, query, input);
-        let key = self.key.forward(&mut *device, env, key, input);
-        let value = self.value.forward(device, env, value, input);
+    fn forward(&self, device: &mut Device, input: &X) -> Self::Output {
+        let query = self.query.forward(&mut *device, input);
+        let key = self.key.forward(&mut *device, input);
+        let value = self.value.forward(device, input);
         (query, key, value)
     }
 }
@@ -153,83 +140,37 @@ pub struct NormalizedQkv<Projection, QueryNorm, KeyNorm> {
     pub key_norm: KeyNorm,
 }
 
-/// The state holds the projection's slot, then the query norm's and the key norm's.
-impl<
-    's,
-    X,
-    Q,
-    K,
-    V,
-    NormalizedQuery,
-    NormalizedKey,
-    ProjectionState,
-    QueryNormState,
-    KeyNormState,
-    Projection,
-    QueryNorm,
-    KeyNorm,
-    Env: Copy,
-> Module<&X, Env, &'s mut (ProjectionState, QueryNormState, KeyNormState)>
+impl<X, Q, K, V, NormalizedQuery, NormalizedKey, Projection, QueryNorm, KeyNorm> Module<&X>
     for NormalizedQkv<Projection, QueryNorm, KeyNorm>
 where
-    Projection: for<'x> Module<&'x X, Env, &'s mut ProjectionState, Output = (Q, K, V)>,
-    QueryNorm: for<'x> Module<&'x Q, Env, &'s mut QueryNormState, Output = NormalizedQuery>,
-    KeyNorm: for<'x> Module<&'x K, Env, &'s mut KeyNormState, Output = NormalizedKey>,
+    Projection: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    QueryNorm: for<'x> Module<&'x Q, Output = NormalizedQuery>,
+    KeyNorm: for<'x> Module<&'x K, Output = NormalizedKey>,
 {
     type Output = (NormalizedQuery, NormalizedKey, V);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection, query_norm, key_norm): &'s mut (ProjectionState, QueryNormState, KeyNormState),
-        hidden: &X,
-    ) -> Self::Output {
-        let (query, key, value) = self
-            .projection
-            .forward(&mut *device, env, projection, hidden);
-        let query = self
-            .query_norm
-            .forward(&mut *device, env, query_norm, &query);
-        let key = self.key_norm.forward(device, env, key_norm, &key);
+    fn forward(&self, device: &mut Device, hidden: &X) -> Self::Output {
+        let (query, key, value) = self.projection.forward(&mut *device, hidden);
+        let query = self.query_norm.forward(&mut *device, &query);
+        let key = self.key_norm.forward(device, &key);
         (query, key, value)
     }
 }
 
-/// Owned Q/K normalization when neither norm carries mutable state.
-impl<
-    's,
-    X,
-    Q,
-    K,
-    V,
-    NormalizedQuery,
-    NormalizedKey,
-    ProjectionState,
-    Projection,
-    QueryNorm,
-    KeyNorm,
-    Env: Copy,
-> Module<&X, Env, &'s mut (ProjectionState,)> for NormalizedQkv<Projection, QueryNorm, KeyNorm>
+/// Owned Q/K normalization when the norms consume projected Q and K by value.
+impl<X, Q, K, V, NormalizedQuery, NormalizedKey, Projection, QueryNorm, KeyNorm> Module<(&X,)>
+    for NormalizedQkv<Projection, QueryNorm, KeyNorm>
 where
-    Projection: for<'x> Module<&'x X, Env, &'s mut ProjectionState, Output = (Q, K, V)>,
-    QueryNorm: for<'u> Module<Q, Env, &'u mut (), Output = NormalizedQuery>,
-    KeyNorm: for<'u> Module<K, Env, &'u mut (), Output = NormalizedKey>,
+    Projection: for<'x> Module<&'x X, Output = (Q, K, V)>,
+    QueryNorm: Module<Q, Output = NormalizedQuery>,
+    KeyNorm: Module<K, Output = NormalizedKey>,
 {
     type Output = (NormalizedQuery, NormalizedKey, V);
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        (projection,): &'s mut (ProjectionState,),
-        hidden: &X,
-    ) -> Self::Output {
-        let (query, key, value) = self
-            .projection
-            .forward(&mut *device, env, projection, hidden);
-        let query = self.query_norm.forward(&mut *device, env, &mut (), query);
-        let key = self.key_norm.forward(device, env, &mut (), key);
+    fn forward(&self, device: &mut Device, (hidden,): (&X,)) -> Self::Output {
+        let (query, key, value) = self.projection.forward(&mut *device, hidden);
+        let query = self.query_norm.forward(&mut *device, query);
+        let key = self.key_norm.forward(device, key);
         (query, key, value)
     }
 }
@@ -248,64 +189,52 @@ pub struct Attention<Qkv, Cache, Attend, Project> {
     pub output: Project,
 }
 
-/// A composition, not an op.
-impl<X, Qkv, Cache, Attend, Project> !crate::Op<&X> for Attention<Qkv, Cache, Attend, Project> {}
-
 /// Projects `input`, takes the queries and history from the cache stage given `context`, attends,
-/// and projects under the routing `mask` or `()`; the state holds the three stages' slots in order.
-impl<'s, I, C, M, O, Y, R, H, QkvState, CacheState, ProjectState, Qkv, Cache, A, Project, Env: Copy>
-    Module<((I, C), M), Env, &'s mut (QkvState, CacheState, ProjectState)>
+/// and projects under the routing `mask` or `()`; the state belongs to the cache stage.
+impl<I, C, M, O, Y, R, H, CacheState, Qkv, Cache, A, Project> Module<(((I, C), M), CacheState)>
     for Attention<Qkv, Cache, A, Project>
 where
-    Qkv: Module<I, Env, &'s mut QkvState, Output = Y>,
-    Cache: Module<(Y, C), Env, &'s mut CacheState, Output = (R, H)>,
+    Qkv: Module<I, Output = Y>,
+    Cache: Module<((Y, C), CacheState), Output = (R, H)>,
     A: Attend<R, H>,
-    M: Routing<Project, A::Output, &'s mut ProjectState, Output = O>,
+    M: Routing<Project, A::Output, Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        (qkv, cache, output): &'s mut (QkvState, CacheState, ProjectState),
-        ((input, context), mask): ((I, C), M),
+        (((input, context), mask), cache): (((I, C), M), CacheState),
     ) -> O {
-        let projected = self.qkv.forward(&mut *device, env, qkv, input);
+        let projected = self.qkv.forward(&mut *device, input);
         let (query, history) = self
             .cache
-            .forward(&mut *device, env, cache, (projected, context));
+            .forward(&mut *device, ((projected, context), cache));
         let hidden = self.attend.attend(&mut *device, (&query, history));
-        mask.project(device, &self.output, output, &hidden)
+        mask.project(device, &self.output, &hidden)
     }
 }
 
 /// The output projection reads the attended values alone, or with a routing mask.
-trait Routing<Project, Hidden, S> {
+trait Routing<Project, Hidden> {
     type Output;
 
-    fn project(
-        self,
-        device: &mut Device,
-        output: &Project,
-        state: S,
-        hidden: &Hidden,
-    ) -> Self::Output;
+    fn project(self, device: &mut Device, output: &Project, hidden: &Hidden) -> Self::Output;
 }
 
-impl<P: for<'x> Module<&'x Y, (), S, Output = O>, Y, O, S> Routing<P, Y, S> for () {
+impl<P: for<'x> Module<&'x Y, Output = O>, Y, O> Routing<P, Y> for () {
     type Output = O;
 
-    fn project(self, device: &mut Device, output: &P, state: S, hidden: &Y) -> O {
-        output.forward(device, (), state, hidden)
+    fn project(self, device: &mut Device, output: &P, hidden: &Y) -> O {
+        output.forward(device, hidden)
     }
 }
 
-impl<M, P: for<'a, 'b> Module<(&'a Y, &'b M), (), S, Output = O>, Y, O, S> Routing<P, Y, S> for &M {
+impl<M, P: for<'a, 'b> Module<(&'a Y, &'b M), Output = O>, Y, O> Routing<P, Y> for &M {
     type Output = O;
 
-    fn project(self, device: &mut Device, output: &P, state: S, hidden: &Y) -> O {
-        output.forward(device, (), state, (hidden, self))
+    fn project(self, device: &mut Device, output: &P, hidden: &Y) -> O {
+        output.forward(device, (hidden, self))
     }
 }
 
@@ -314,32 +243,28 @@ mod tests {
     use super::*;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
+    use std::cell::Cell;
 
     /// Adds its multiple of the input to its slot and returns the slot.
-    struct Accumulate(i32);
+    struct Accumulate<'t>(i32, &'t Cell<i32>);
 
-    impl<E> Module<&i32, E, &mut i32> for Accumulate {
+    impl Module<&i32> for Accumulate<'_> {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, _: E, slot: &mut i32, input: &i32) -> i32 {
-            *slot += self.0 * input;
-            *slot
+        fn forward(&self, _: &mut Device, input: &i32) -> i32 {
+            let next = self.1.get() + self.0 * input;
+            self.1.set(next);
+            next
         }
     }
 
     /// Stores the key plus the value as the whole history.
     struct Store;
 
-    impl<E> Module<(&mut i32, &(), (&i32, &i32)), E, &mut ()> for Store {
+    impl Module<(&mut i32, &(), (&i32, &i32))> for Store {
         type Output = ();
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: E,
-            _: &mut (),
-            (cache, _, (key, value)): (&mut i32, &(), (&i32, &i32)),
-        ) {
+        fn forward(&self, _: &mut Device, (cache, _, (key, value)): (&mut i32, &(), (&i32, &i32))) {
             *cache = key + value;
         }
     }
@@ -347,16 +272,10 @@ mod tests {
     /// Scores a query against the history by their product.
     struct Score;
 
-    impl Module<(&i32, &i32, &()), (), &mut ()> for Score {
+    impl Module<(&i32, &i32, &())> for Score {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: (),
-            _: &mut (),
-            (query, history, _): (&i32, &i32, &()),
-        ) -> i32 {
+        fn forward(&self, _: &mut Device, (query, history, _): (&i32, &i32, &())) -> i32 {
             query * history
         }
     }
@@ -364,14 +283,12 @@ mod tests {
     /// Stores the key plus the value, times the write operand.
     struct Place;
 
-    impl<E> Module<(&mut i32, &i32, (&i32, &i32)), E, &mut ()> for Place {
+    impl Module<(&mut i32, &i32, (&i32, &i32))> for Place {
         type Output = ();
 
         fn forward(
             &self,
             _: &mut Device,
-            _: E,
-            _: &mut (),
             (cache, write, (key, value)): (&mut i32, &i32, (&i32, &i32)),
         ) {
             *cache = write * (key + value);
@@ -379,32 +296,20 @@ mod tests {
     }
 
     /// Scores a query against the history, plus the read operand.
-    impl Module<(&i32, &i32, &i32), (), &mut ()> for Score {
+    impl Module<(&i32, &i32, &i32)> for Score {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: (),
-            _: &mut (),
-            (query, history, read): (&i32, &i32, &i32),
-        ) -> i32 {
+        fn forward(&self, _: &mut Device, (query, history, read): (&i32, &i32, &i32)) -> i32 {
             query * history + read
         }
     }
 
     struct Unpositioned;
 
-    impl<E> Module<((i32, i32), &()), E, &mut ()> for Unpositioned {
+    impl Module<((i32, i32), &())> for Unpositioned {
         type Output = (i32, i32);
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            _: E,
-            _: &mut (),
-            (qk, _): ((i32, i32), &()),
-        ) -> (i32, i32) {
+        fn forward(&self, _: &mut Device, (qk, _): ((i32, i32), &())) -> (i32, i32) {
             qk
         }
     }
@@ -414,41 +319,42 @@ mod tests {
     fn projects_each_on_its_own_slot() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
+        let (q, k, v) = (Cell::new(0), Cell::new(100), Cell::new(1000));
         let projection = Projection {
-            query: Accumulate(1),
-            key: Accumulate(2),
-            value: Accumulate(3),
+            query: Accumulate(1, &q),
+            key: Accumulate(2, &k),
+            value: Accumulate(3, &v),
         };
-        let mut state = (0, 100, 1000);
-        let output = projection.forward(device, (), &mut state, &7);
-        assert_eq!((output, state), ((7, 114, 1021), (7, 114, 1021)));
+        let output = projection.forward(device, &7);
+        assert_eq!(
+            (output, (q.get(), k.get(), v.get())),
+            ((7, 114, 1021), (7, 114, 1021))
+        );
     }
 
-    /// Attention keeps its projections', cache's and output projection's state apart: a call reads
-    /// and updates each in its own slot of the state it is lent, and no other.
+    /// Attention keeps its projections', cache's and output projection's state apart.
     #[test]
     fn keeps_attention_state_independent() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
+        let (q, k, v, out) = (Cell::new(0), Cell::new(100), Cell::new(1000), Cell::new(5));
         let attention = Attention {
             qkv: Projection {
-                query: Accumulate(1),
-                key: Accumulate(2),
-                value: Accumulate(3),
+                query: Accumulate(1, &q),
+                key: Accumulate(2, &k),
+                value: Accumulate(3, &v),
             },
             cache: KeyValue {
                 write: Store,
                 read: (),
             },
             attend: Score,
-            output: Accumulate(10),
+            output: Accumulate(10, &out),
         };
         let mut cache = 0;
-        let mut state = ((0, 100, 1000), &mut cache, 5);
-        let output = attention.forward(device, (), &mut state, ((&7, (&(), &(), &())), ()));
-        let (projection, _, projected) = state;
+        let output = attention.forward(device, (((&7, (&(), &())), ()), &mut &mut cache));
         assert_eq!(
-            (output, projection, cache, projected),
+            (output, (q.get(), k.get(), v.get()), cache, out.get()),
             (79455, (7, 114, 1021), 1135, 79455)
         );
     }
@@ -458,12 +364,13 @@ mod tests {
     fn writes_and_reads_with_its_layers_operands() {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
+        let (q, k, v, out) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
         let attention = Attention {
             qkv: Positioned {
                 projection: Projection {
-                    query: Accumulate(1),
-                    key: Accumulate(2),
-                    value: Accumulate(3),
+                    query: Accumulate(1, &q),
+                    key: Accumulate(2, &k),
+                    value: Accumulate(3, &v),
                 },
                 positions: Unpositioned,
             },
@@ -472,11 +379,11 @@ mod tests {
                 read: (),
             },
             attend: Score,
-            output: Accumulate(10),
+            output: Accumulate(10, &out),
         };
         let (mut cache, write, read) = (0, 2, 5);
-        let mut state = ((0, 0, 0), (&mut cache, &write, &read), 0);
-        let output = attention.forward(device, (&(), &()), &mut state, &7);
+        let mut state = (&mut cache, &write, &read);
+        let output = attention.forward(device, (&7, (&(), ()), &mut state));
         assert_eq!((output, cache), (4950, 70));
     }
 }

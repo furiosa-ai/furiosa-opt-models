@@ -14,7 +14,7 @@ use core::marker::PhantomData;
 
 use super::Matrix;
 use super::kernel::{Contraction, Rounded, Tiling, Unrounded};
-use crate::Op;
+use crate::Module;
 use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
@@ -238,7 +238,7 @@ type Heads<I, O, R, H> = m![
     O % ({ Symbol<H> })
 ];
 
-impl<'s, 't, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Op<(&'s S, &'t mut T)>
+impl<'s, 't, I, O, R, Chips, Bias, Out, SourceOrder, SinkOrder, S, T> Module<(&'s S, &'t mut T)>
     for Projection<'_, I, O, R, Chips, Bias, Out>
 where
     I: AxisName,
@@ -273,7 +273,7 @@ where
 axes![Parts = 3];
 
 impl<'i, 'o, I: AxisName, O: AxisName, R: AxisName, Chips: M, W: AxisName>
-    Op<(
+    Module<(
         &'i HbmTensor<bf16, Chips, m![R, I]>,
         (
             &'o mut HbmTensor<bf16, Chips, m![R, W]>,
@@ -381,7 +381,8 @@ impl<
     SinkOrder,
     S,
     Store,
-> Op<(usize, &'s S, Store)> for Pass<'_, Projection<'_, I, O, R, Chips, Bias, Scalar>, D, SinkOrder>
+> Module<(usize, &'s S, Store)>
+    for Pass<'_, Projection<'_, I, O, R, Chips, Bias, Scalar>, D, SinkOrder>
 where
     D: Rounding,
     SourceOrder: M,

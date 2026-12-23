@@ -3,7 +3,6 @@
 use super::super::packing::DEFAULT_MAX_TEXT;
 use super::{self as text, Head};
 use crate::Module;
-use crate::Op;
 use crate::modules::attention;
 use crate::ops::{
     attention::gqa::causal,
@@ -55,10 +54,10 @@ pub struct Layer<'a, 'w: 'a> {
     pub mask: &'a DiagonalMask,
 }
 
-impl Module<&Tokens, (), &mut ()> for Embed<'_, '_> {
+impl Module<&Tokens> for Embed<'_, '_> {
     type Output = HiddenChunk;
 
-    fn forward(&self, device: &mut Device, _: (), _: &mut (), tokens: &Tokens) -> HiddenChunk {
+    fn forward(&self, device: &mut Device, tokens: &Tokens) -> HiddenChunk {
         let work = Work::read(&tokens.blocks).interval();
         let mut output = HbmTensor::new();
         for panel in 0..work.count::<KeyPanel>() {
@@ -71,33 +70,26 @@ impl Module<&Tokens, (), &mut ()> for Embed<'_, '_> {
                     .tile::<Panels, 1, PanelRow>(panel)
                     .alias()
             };
-            let rows = Module::forward(self.0, device, (), &mut (), (&ids, Live::all()));
-            let stored = Op::forward(&Store, device, &rows);
+            let rows = self.0.forward(device, (&ids, Live::all()));
+            let stored = Store.forward(device, &rows);
             panels::write(device, &mut output, panel, &stored);
         }
         output
     }
 }
 
-impl Module<HiddenChunk, &Tokens, &mut ()> for Layer<'_, '_> {
+impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
     type Output = HiddenChunk;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        tokens: &Tokens,
-        _: &mut (),
-        input: HiddenChunk,
-    ) -> HiddenChunk {
+    fn forward(&self, device: &mut Device, (input, tokens): (HiddenChunk, &Tokens)) -> HiddenChunk {
         let context = attention::Context {
             positions: self.rotation,
             write: (),
             read: self.mask,
         };
         let work = Work::read(&tokens.blocks);
-        let mut state = ((((((), ()), ((), ()), ((), ())),), ()), ());
         self.layer
-            .forward(device, &context, &mut state, work.with(input))
+            .forward(device, (work.with(input), &context, &mut ()))
             .into_value()
     }
 }
@@ -141,7 +133,7 @@ mod tests {
         table: &text::Embedding<P, &Hbm>,
         prompt: &Tokens,
     ) -> HiddenChunk {
-        Embed(table).forward(device, (), &mut (), prompt)
+        Embed(table).forward(device, prompt)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -233,7 +225,7 @@ mod tests {
             rotation,
             mask,
         }
-        .forward(device, prompt, &mut (), input)
+        .forward(device, (input, prompt))
     }
 
     #[tokio::test(flavor = "current_thread")]

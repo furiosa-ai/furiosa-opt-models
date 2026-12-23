@@ -96,7 +96,7 @@ impl SharedDevice {
 mod tests {
     use super::*;
     use crate::residency::cell::Cell;
-    use furiosa_opt_kernels::Op;
+    use furiosa_opt_kernels::Module;
     use furiosa_opt_kernels::load::{Context, Load};
     use furiosa_opt_kernels::tensor::parallel::Shard;
     use furiosa_opt_std::prelude::*;
@@ -125,7 +125,7 @@ mod tests {
     #[derive(DeviceSend)]
     struct Copy;
 
-    impl Op<&Values> for Copy {
+    impl Module<&Values> for Copy {
         type Output = Values;
 
         fn forward(&self, device: &mut Device, input: &Values) -> Values {
@@ -169,17 +169,10 @@ mod tests {
                     if caller_output {
                         let mut output =
                             Values::alloc(launches.device()).map_err(io::Error::other)?;
-                        launches.submit_into(
-                            Copy,
-                            crate::entry::four,
-                            (),
-                            &mut (),
-                            *input,
-                            &mut output,
-                        )?;
+                        launches.submit_into(Copy, crate::entry::four, *input, &mut output)?;
                         Ok(output)
                     } else {
-                        launches.forward(Copy, crate::entry::four, (), &mut (), *input)
+                        launches.forward(Copy, crate::entry::four, *input)
                     }
                 })
                 .unwrap();

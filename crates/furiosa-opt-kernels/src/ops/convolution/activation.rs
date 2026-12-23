@@ -10,7 +10,7 @@ use furiosa_opt_std::prelude::*;
 use super::Term;
 use super::frames::{Blocks, Phase, Row, Stereo, Upsampled, Window};
 use super::transpose::INTEGER;
-use crate::Op;
+use crate::Module;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -119,7 +119,8 @@ where
 
 /// `u + sin^2(alpha u) / (beta + 1e-9)` as `u + (1 - cos(2 pi frac(alpha u / pi))) / (2 beta)`,
 /// a shift pair dropping the fixed-point period count's integer bits.
-impl<'x, C: AxisName, S: Window, X: M, I, F> Op<&'x Upsampled<i32, C, S, X>> for Snake<C, X, I, F>
+impl<'x, C: AxisName, S: Window, X: M, I, F> Module<&'x Upsampled<i32, C, S, X>>
+    for Snake<C, X, I, F>
 where
     I: Borrow<HbmTensor<i32, X, m![C]>>,
     F: Borrow<HbmTensor<f32, X, m![C]>>,

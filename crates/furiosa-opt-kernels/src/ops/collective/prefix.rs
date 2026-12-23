@@ -114,6 +114,7 @@ mod tests {
     mod attention {
         //! Live attention with single-pass maximum updates and whole prefix exchange in one four-chip module call.
 
+        use crate::Module;
         use crate::ops::attention::Attention;
         use crate::ops::attention::flash::{Duo, Head, KeyCount, Queries, Span, Tokens, Visible};
         use crate::ops::collective::{Exchange, Pieces};
@@ -123,7 +124,6 @@ mod tests {
         use crate::tensor::parallel::{Parallel, Part, Shard};
         use crate::tensor::scalar::F32;
         use crate::tests::DEVICE;
-        use crate::{Module, Op};
         use furiosa_opt_std::prelude::*;
         use furiosa_opt_std::runtime::{HbmBuffer, launch};
         use std::marker::PhantomData;
@@ -158,15 +158,13 @@ mod tests {
         #[derive(DeviceSend)]
         struct AttentionExchange;
 
-        impl<'a> Module<Operands<'a>, (), &'a mut Output> for AttentionExchange {
+        impl<'a> Module<(Operands<'a>, &'a mut Output)> for AttentionExchange {
             type Output = ();
 
             fn forward(
                 &self,
                 device: &mut Device,
-                _: (),
-                output: &'a mut Output,
-                (query, key, value, visible, keys, work): Operands<'a>,
+                ((query, key, value, visible, keys, work), output): (Operands<'a>, &'a mut Output),
             ) {
                 const {
                     assert!(QueryRows::SIZE == 41984);
@@ -176,7 +174,7 @@ mod tests {
                 let checked = work.read();
                 let work = checked.prefix().rows();
                 let interval = Live::<(), QueryRows>::all().subrange(0, CHIPS * work);
-                let attended = Op::forward(
+                let attended = Module::forward(
                     &Attention::<
                         PhantomData<Heads>,
                         F32<SCALE>,
@@ -207,7 +205,7 @@ mod tests {
             inputs: Operands<'_>,
             output: &mut Output,
         ) {
-            module.forward(device, (), output, inputs);
+            module.forward(device, (inputs, output));
         }
 
         fn amplitude(row: usize, chip: usize, head: usize) -> f32 {

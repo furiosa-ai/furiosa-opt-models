@@ -1,13 +1,13 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
+use crate::Module;
 use crate::load::Load;
 use crate::modules::feedforward::glu::Glu;
 use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
 use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
 use crate::tensor::{form::sharded::Sharded, live::BlockPrefix, memory::residency::Residency};
-use crate::{Module, Op};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -183,7 +183,7 @@ impl<I: AxisName, O: AxisName, H: AxisName, R: AxisName, T: AxisName, C: M> Sink
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, W> Op<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+impl<I, O, WholeI, WholeO, H, R, T, C, W> Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
     for Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>
 where
     I: AxisName,
@@ -213,7 +213,7 @@ where
 }
 
 impl<I, O, WholeI, WholeO, Heads, Head, R, T, C, W>
-    Op<&BlockPrefix<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
+    Module<&BlockPrefix<HbmTensor<bf16, C, m![R, Heads, Head]>, R, T>>
     for Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>
 where
     I: AxisName,
@@ -248,7 +248,7 @@ where
 }
 
 impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, W>
-    Op<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
     for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>, OutBlock>
 where
     I: AxisName,
@@ -278,8 +278,8 @@ where
     }
 }
 
-impl<I, O, WholeI, WholeO, H, R, T, C, W, Down, Out, Env>
-    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>, Env, &mut ()>
+impl<I, O, WholeI, WholeO, H, R, T, C, W, Down, Out>
+    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
     for Glu<
         Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>,
         Silu,
@@ -297,10 +297,8 @@ where
     T: AxisName,
     C: M,
     W: Borrow<HbmTensor<bf16, C, m![O, I]>>,
-    Down: for<'x, 's> Module<
+    Down: for<'x> Module<
             &'x BlockPrefix<FeaturePanels<O, KeptOutputs<I, O, T>, R, T, C>, R, T>,
-            Env,
-            &'s mut (),
             Output = Out,
         >,
 {
@@ -309,8 +307,6 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
-        _: &mut (),
         input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
         let Glu {
@@ -327,7 +323,7 @@ where
             input.value(),
             &input.with(()),
         ));
-        down.forward(device, env, &mut (), &gated)
+        down.forward(device, &gated)
     }
 }
 
