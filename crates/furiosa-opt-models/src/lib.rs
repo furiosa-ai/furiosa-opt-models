@@ -31,7 +31,6 @@ pub mod inventory;
 pub mod load;
 mod module;
 pub mod registry;
-pub mod residency;
 pub mod tensor;
 
 pub use checkpoint::{Checkpoint, LoadError};

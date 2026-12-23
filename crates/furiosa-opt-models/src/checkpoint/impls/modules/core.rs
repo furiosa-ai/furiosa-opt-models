@@ -1,21 +1,14 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for core transformer,
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for core transformer,
 //! residual, generic layer, and language module combinators.
 
 use furiosa_opt_kernels::modules::{generic, language, residual, transformer};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 // transformer::PreNorm
-
-impl<Attention: Footprint, FeedForward: Footprint, Norm: Footprint, Add: Footprint> Footprint
-    for transformer::PreNorm<Attention, FeedForward, Norm, Add>
-{
-    const SIZE: usize =
-        Norm::SIZE + Attention::SIZE + Add::SIZE + Norm::SIZE + FeedForward::SIZE + Add::SIZE;
-}
 
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for transformer::PreNorm<Attention, FeedForward, Norm, Add>
@@ -64,7 +57,7 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     }
 }
 
-impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> Transfer
+impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Add: Tree> Tree
     for transformer::PreNorm<Attention, FeedForward, Norm, Add>
 {
     type In<X: Memory> =
@@ -182,17 +175,13 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 
 // transformer::Gated
 
-impl<L: Footprint> Footprint for transformer::Gated<L> {
-    const SIZE: usize = L::SIZE;
-}
-
 impl<L: Load> Load for transformer::Gated<L> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", L::load).map(Self))
     }
 }
 
-impl<L: Transfer> Transfer for transformer::Gated<L> {
+impl<L: Tree> Tree for transformer::Gated<L> {
     type In<X: Memory> = transformer::Gated<L::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -229,13 +218,6 @@ impl<L: Transfer> Transfer for transformer::Gated<L> {
 }
 
 // transformer::BranchNorm
-
-impl<Attention: Footprint, FeedForward: Footprint, Norm: Footprint, Add: Footprint> Footprint
-    for transformer::BranchNorm<Attention, FeedForward, Norm, Add>
-{
-    const SIZE: usize =
-        Attention::SIZE + Norm::SIZE + Add::SIZE + FeedForward::SIZE + Norm::SIZE + Add::SIZE;
-}
 
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for transformer::BranchNorm<Attention, FeedForward, Norm, Add>
@@ -287,7 +269,7 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     }
 }
 
-impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> Transfer
+impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Add: Tree> Tree
     for transformer::BranchNorm<Attention, FeedForward, Norm, Add>
 {
     type In<X: Memory> =
@@ -410,19 +392,6 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 
 // transformer::SandwichNorm
 
-impl<Attention: Footprint, FeedForward: Footprint, Norm: Footprint, Add: Footprint> Footprint
-    for transformer::SandwichNorm<Attention, FeedForward, Norm, Add>
-{
-    const SIZE: usize = Norm::SIZE
-        + Attention::SIZE
-        + Norm::SIZE
-        + Add::SIZE
-        + Norm::SIZE
-        + FeedForward::SIZE
-        + Norm::SIZE
-        + Add::SIZE;
-}
-
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for transformer::SandwichNorm<Attention, FeedForward, Norm, Add>
 {
@@ -486,7 +455,7 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     }
 }
 
-impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> Transfer
+impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Add: Tree> Tree
     for transformer::SandwichNorm<Attention, FeedForward, Norm, Add>
 {
     type In<X: Memory> =
@@ -646,22 +615,6 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 
 // transformer::PostNorm
 
-impl<
-    Attention: Footprint,
-    FeedForward: Footprint,
-    AttentionNorm: Footprint,
-    FeedForwardNorm: Footprint,
-    Add: Footprint,
-> Footprint for transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
-{
-    const SIZE: usize = Attention::SIZE
-        + Add::SIZE
-        + AttentionNorm::SIZE
-        + FeedForward::SIZE
-        + Add::SIZE
-        + FeedForwardNorm::SIZE;
-}
-
 impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: Load, Add: Load> Load
     for transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 {
@@ -706,13 +659,8 @@ impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: L
     }
 }
 
-impl<
-    Attention: Transfer,
-    FeedForward: Transfer,
-    AttentionNorm: Transfer,
-    FeedForwardNorm: Transfer,
-    Add: Transfer,
-> Transfer for transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
+impl<Attention: Tree, FeedForward: Tree, AttentionNorm: Tree, FeedForwardNorm: Tree, Add: Tree> Tree
+    for transformer::PostNorm<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 {
     type In<X: Memory> = transformer::PostNorm<
         Attention::In<X>,
@@ -853,23 +801,6 @@ impl<
 
 // transformer::ParallelResidual
 
-impl<
-    Attention: Footprint,
-    FeedForward: Footprint,
-    AttentionNorm: Footprint,
-    FeedForwardNorm: Footprint,
-    Add: Footprint,
-> Footprint
-    for transformer::ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
-{
-    const SIZE: usize = AttentionNorm::SIZE
-        + Attention::SIZE
-        + FeedForwardNorm::SIZE
-        + FeedForward::SIZE
-        + Add::SIZE
-        + Add::SIZE;
-}
-
 impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: Load, Add: Load> Load
     for transformer::ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 {
@@ -914,13 +845,7 @@ impl<Attention: Load, FeedForward: Load, AttentionNorm: Load, FeedForwardNorm: L
     }
 }
 
-impl<
-    Attention: Transfer,
-    FeedForward: Transfer,
-    AttentionNorm: Transfer,
-    FeedForwardNorm: Transfer,
-    Add: Transfer,
-> Transfer
+impl<Attention: Tree, FeedForward: Tree, AttentionNorm: Tree, FeedForwardNorm: Tree, Add: Tree> Tree
     for transformer::ParallelResidual<Attention, FeedForward, AttentionNorm, FeedForwardNorm, Add>
 {
     type In<X: Memory> = transformer::ParallelResidual<
@@ -1052,22 +977,6 @@ impl<
 
 // transformer::Routed
 
-impl<
-    AttentionNorm: Footprint,
-    Attention: Footprint,
-    FeedForwardNorm: Footprint,
-    FeedForward: Footprint,
-    Add: Footprint,
-> Footprint for transformer::Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
-{
-    const SIZE: usize = AttentionNorm::SIZE
-        + Attention::SIZE
-        + Add::SIZE
-        + FeedForwardNorm::SIZE
-        + FeedForward::SIZE
-        + Add::SIZE;
-}
-
 impl<AttentionNorm: Load, Attention: Load, FeedForwardNorm: Load, FeedForward: Load, Add: Load> Load
     for transformer::Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
 {
@@ -1112,13 +1021,8 @@ impl<AttentionNorm: Load, Attention: Load, FeedForwardNorm: Load, FeedForward: L
     }
 }
 
-impl<
-    AttentionNorm: Transfer,
-    Attention: Transfer,
-    FeedForwardNorm: Transfer,
-    FeedForward: Transfer,
-    Add: Transfer,
-> Transfer for transformer::Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
+impl<AttentionNorm: Tree, Attention: Tree, FeedForwardNorm: Tree, FeedForward: Tree, Add: Tree> Tree
+    for transformer::Routed<AttentionNorm, Attention, FeedForwardNorm, FeedForward, Add>
 {
     type In<X: Memory> = transformer::Routed<
         AttentionNorm::In<X>,
@@ -1259,12 +1163,6 @@ impl<
 
 // transformer::Partition
 
-impl<Split: Footprint, Left: Footprint, Right: Footprint, Merge: Footprint> Footprint
-    for transformer::Partition<Split, Left, Right, Merge>
-{
-    const SIZE: usize = Split::SIZE + Left::SIZE + Right::SIZE + Merge::SIZE;
-}
-
 impl<Split: Load, Left: Load, Right: Load, Merge: Load> Load
     for transformer::Partition<Split, Left, Right, Merge>
 {
@@ -1289,7 +1187,7 @@ impl<Split: Load, Left: Load, Right: Load, Merge: Load> Load
     }
 }
 
-impl<Split: Transfer, Left: Transfer, Right: Transfer, Merge: Transfer> Transfer
+impl<Split: Tree, Left: Tree, Right: Tree, Merge: Tree> Tree
     for transformer::Partition<Split, Left, Right, Merge>
 {
     type In<X: Memory> =
@@ -1361,17 +1259,13 @@ impl<Split: Transfer, Left: Transfer, Right: Transfer, Merge: Transfer> Transfer
 
 // transformer::Unmasked
 
-impl<Attention: Footprint> Footprint for transformer::Unmasked<Attention> {
-    const SIZE: usize = Attention::SIZE;
-}
-
 impl<Attention: Load> Load for transformer::Unmasked<Attention> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Attention::load).map(Self))
     }
 }
 
-impl<Attention: Transfer> Transfer for transformer::Unmasked<Attention> {
+impl<Attention: Tree> Tree for transformer::Unmasked<Attention> {
     type In<X: Memory> = transformer::Unmasked<Attention::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1409,12 +1303,6 @@ impl<Attention: Transfer> Transfer for transformer::Unmasked<Attention> {
 
 // residual::Residual
 
-impl<Norm: Footprint, Branch: Footprint, Add: Footprint> Footprint
-    for residual::Residual<Norm, Branch, Add>
-{
-    const SIZE: usize = Norm::SIZE + Branch::SIZE + Add::SIZE;
-}
-
 impl<Norm: Load, Branch: Load, Add: Load> Load for residual::Residual<Norm, Branch, Add> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1431,9 +1319,7 @@ impl<Norm: Load, Branch: Load, Add: Load> Load for residual::Residual<Norm, Bran
     }
 }
 
-impl<Norm: Transfer, Branch: Transfer, Add: Transfer> Transfer
-    for residual::Residual<Norm, Branch, Add>
-{
+impl<Norm: Tree, Branch: Tree, Add: Tree> Tree for residual::Residual<Norm, Branch, Add> {
     type In<X: Memory> = residual::Residual<Norm::In<X>, Branch::In<X>, Add::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1485,10 +1371,6 @@ impl<Norm: Transfer, Branch: Transfer, Add: Transfer> Transfer
 
 // residual::Unnormed
 
-impl<Branch: Footprint, Add: Footprint> Footprint for residual::Unnormed<Branch, Add> {
-    const SIZE: usize = Branch::SIZE + Add::SIZE;
-}
-
 impl<Branch: Load, Add: Load> Load for residual::Unnormed<Branch, Add> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1502,7 +1384,7 @@ impl<Branch: Load, Add: Load> Load for residual::Unnormed<Branch, Add> {
     }
 }
 
-impl<Branch: Transfer, Add: Transfer> Transfer for residual::Unnormed<Branch, Add> {
+impl<Branch: Tree, Add: Tree> Tree for residual::Unnormed<Branch, Add> {
     type In<X: Memory> = residual::Unnormed<Branch::In<X>, Add::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1547,10 +1429,6 @@ impl<Branch: Transfer, Add: Transfer> Transfer for residual::Unnormed<Branch, Ad
 
 // residual::Sum
 
-impl<Parts: Footprint, Merge: Footprint> Footprint for residual::Sum<Parts, Merge> {
-    const SIZE: usize = Parts::SIZE + Merge::SIZE;
-}
-
 impl<Parts: Load, Merge: Load> Load for residual::Sum<Parts, Merge> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1564,7 +1442,7 @@ impl<Parts: Load, Merge: Load> Load for residual::Sum<Parts, Merge> {
     }
 }
 
-impl<Parts: Transfer, Merge: Transfer> Transfer for residual::Sum<Parts, Merge> {
+impl<Parts: Tree, Merge: Tree> Tree for residual::Sum<Parts, Merge> {
     type In<X: Memory> = residual::Sum<Parts::In<X>, Merge::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1609,10 +1487,6 @@ impl<Parts: Transfer, Merge: Transfer> Transfer for residual::Sum<Parts, Merge> 
 
 // residual::Shortcut
 
-impl<Project: Footprint, Add: Footprint> Footprint for residual::Shortcut<Project, Add> {
-    const SIZE: usize = Project::SIZE + Add::SIZE;
-}
-
 impl<Project: Load, Add: Load> Load for residual::Shortcut<Project, Add> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1626,7 +1500,7 @@ impl<Project: Load, Add: Load> Load for residual::Shortcut<Project, Add> {
     }
 }
 
-impl<Project: Transfer, Add: Transfer> Transfer for residual::Shortcut<Project, Add> {
+impl<Project: Tree, Add: Tree> Tree for residual::Shortcut<Project, Add> {
     type In<X: Memory> = residual::Shortcut<Project::In<X>, Add::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1671,12 +1545,6 @@ impl<Project: Transfer, Add: Transfer> Transfer for residual::Shortcut<Project, 
 
 // residual::Gated
 
-impl<Weight: Footprint, Activation: Footprint, Mask: Footprint, Add: Footprint> Footprint
-    for residual::Gated<Weight, Activation, Mask, Add>
-{
-    const SIZE: usize = Weight::SIZE + Activation::SIZE + Mask::SIZE + Add::SIZE;
-}
-
 impl<Weight: Load, Activation: Load, Mask: Load, Add: Load> Load
     for residual::Gated<Weight, Activation, Mask, Add>
 {
@@ -1701,7 +1569,7 @@ impl<Weight: Load, Activation: Load, Mask: Load, Add: Load> Load
     }
 }
 
-impl<Weight: Transfer, Activation: Transfer, Mask: Transfer, Add: Transfer> Transfer
+impl<Weight: Tree, Activation: Tree, Mask: Tree, Add: Tree> Tree
     for residual::Gated<Weight, Activation, Mask, Add>
 {
     type In<X: Memory> = residual::Gated<Weight::In<X>, Activation::In<X>, Mask::In<X>, Add::In<X>>;
@@ -1779,12 +1647,6 @@ impl<Weight: Transfer, Activation: Transfer, Mask: Transfer, Add: Transfer> Tran
 
 // residual::Scaled
 
-impl<Weight: Footprint, Activation: Footprint, Add: Footprint> Footprint
-    for residual::Scaled<Weight, Activation, Add>
-{
-    const SIZE: usize = Weight::SIZE + Activation::SIZE + Add::SIZE;
-}
-
 impl<Weight: Load, Activation: Load, Add: Load> Load for residual::Scaled<Weight, Activation, Add> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1805,9 +1667,7 @@ impl<Weight: Load, Activation: Load, Add: Load> Load for residual::Scaled<Weight
     }
 }
 
-impl<Weight: Transfer, Activation: Transfer, Add: Transfer> Transfer
-    for residual::Scaled<Weight, Activation, Add>
-{
+impl<Weight: Tree, Activation: Tree, Add: Tree> Tree for residual::Scaled<Weight, Activation, Add> {
     type In<X: Memory> = residual::Scaled<Weight::In<X>, Activation::In<X>, Add::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1876,10 +1736,6 @@ impl<Weight: Transfer, Activation: Transfer, Add: Transfer> Transfer
 
 // generic::Layers
 
-impl<C: Footprint, K: Footprint> Footprint for generic::Layers<C, K> {
-    const SIZE: usize = C::SIZE + K::SIZE;
-}
-
 impl<C: Load, K: Load> Load for generic::Layers<C, K> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1893,7 +1749,7 @@ impl<C: Load, K: Load> Load for generic::Layers<C, K> {
     }
 }
 
-impl<C: Transfer, K: Transfer> Transfer for generic::Layers<C, K> {
+impl<C: Tree, K: Tree> Tree for generic::Layers<C, K> {
     type In<X: Memory> = generic::Layers<C::In<X>, K::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1938,17 +1794,13 @@ impl<C: Transfer, K: Transfer> Transfer for generic::Layers<C, K> {
 
 // generic::Rolled
 
-impl Footprint for generic::Rolled {
-    const SIZE: usize = 0;
-}
-
 impl Load for generic::Rolled {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for generic::Rolled {
+impl Tree for generic::Rolled {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1980,17 +1832,13 @@ impl Transfer for generic::Rolled {
 
 // generic::Unrolled
 
-impl Footprint for generic::Unrolled {
-    const SIZE: usize = 0;
-}
-
 impl Load for generic::Unrolled {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for generic::Unrolled {
+impl Tree for generic::Unrolled {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2022,21 +1870,13 @@ impl Transfer for generic::Unrolled {
 
 // generic::Interleave
 
-impl<C: Footprint, const ORDER: &'static [generic::Branch]> Footprint
-    for generic::Interleave<C, ORDER>
-{
-    const SIZE: usize = C::SIZE;
-}
-
 impl<C: Load, const ORDER: &'static [generic::Branch]> Load for generic::Interleave<C, ORDER> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("layers", "", C::load).map(|layers| Self { layers }))
     }
 }
 
-impl<C: Transfer, const ORDER: &'static [generic::Branch]> Transfer
-    for generic::Interleave<C, ORDER>
-{
+impl<C: Tree, const ORDER: &'static [generic::Branch]> Tree for generic::Interleave<C, ORDER> {
     type In<X: Memory> = generic::Interleave<C::In<X>, ORDER>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2074,10 +1914,6 @@ impl<C: Transfer, const ORDER: &'static [generic::Branch]> Transfer
 
 // language::Backbone
 
-impl<Embedding: Footprint, Body: Footprint> Footprint for language::Backbone<Embedding, Body> {
-    const SIZE: usize = Embedding::SIZE + Body::SIZE;
-}
-
 impl<Embedding: Load, Body: Load> Load for language::Backbone<Embedding, Body> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -2091,7 +1927,7 @@ impl<Embedding: Load, Body: Load> Load for language::Backbone<Embedding, Body> {
     }
 }
 
-impl<Embedding: Transfer, Body: Transfer> Transfer for language::Backbone<Embedding, Body> {
+impl<Embedding: Tree, Body: Tree> Tree for language::Backbone<Embedding, Body> {
     type In<X: Memory> = language::Backbone<Embedding::In<X>, Body::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2138,10 +1974,6 @@ impl<Embedding: Transfer, Body: Transfer> Transfer for language::Backbone<Embedd
 
 // language::Normalized
 
-impl<Body: Footprint, Norm: Footprint> Footprint for language::Normalized<Body, Norm> {
-    const SIZE: usize = Body::SIZE + Norm::SIZE;
-}
-
 impl<Body: Load, Norm: Load> Load for language::Normalized<Body, Norm> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -2155,7 +1987,7 @@ impl<Body: Load, Norm: Load> Load for language::Normalized<Body, Norm> {
     }
 }
 
-impl<Body: Transfer, Norm: Transfer> Transfer for language::Normalized<Body, Norm> {
+impl<Body: Tree, Norm: Tree> Tree for language::Normalized<Body, Norm> {
     type In<X: Memory> = language::Normalized<Body::In<X>, Norm::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2200,10 +2032,6 @@ impl<Body: Transfer, Norm: Transfer> Transfer for language::Normalized<Body, Nor
 
 // language::Readout
 
-impl<Body: Footprint, Head: Footprint> Footprint for language::Readout<Body, Head> {
-    const SIZE: usize = Body::SIZE + Head::SIZE;
-}
-
 impl<Body: Load, Head: Load> Load for language::Readout<Body, Head> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -2217,7 +2045,7 @@ impl<Body: Load, Head: Load> Load for language::Readout<Body, Head> {
     }
 }
 
-impl<Body: Transfer, Head: Transfer> Transfer for language::Readout<Body, Head> {
+impl<Body: Tree, Head: Tree> Tree for language::Readout<Body, Head> {
     type In<X: Memory> = language::Readout<Body::In<X>, Head::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2262,10 +2090,6 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Readout<Body, Head> 
 
 // language::FeatureHead
 
-impl<Body: Footprint, Head: Footprint> Footprint for language::FeatureHead<Body, Head> {
-    const SIZE: usize = Body::SIZE + Head::SIZE;
-}
-
 impl<Body: Load, Head: Load> Load for language::FeatureHead<Body, Head> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -2279,7 +2103,7 @@ impl<Body: Load, Head: Load> Load for language::FeatureHead<Body, Head> {
     }
 }
 
-impl<Body: Transfer, Head: Transfer> Transfer for language::FeatureHead<Body, Head> {
+impl<Body: Tree, Head: Tree> Tree for language::FeatureHead<Body, Head> {
     type In<X: Memory> = language::FeatureHead<Body::In<X>, Head::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2324,10 +2148,6 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::FeatureHead<Body, He
 
 // language::Pooler
 
-impl<Body: Footprint, Head: Footprint> Footprint for language::Pooler<Body, Head> {
-    const SIZE: usize = Body::SIZE + Head::SIZE;
-}
-
 impl<Body: Load, Head: Load> Load for language::Pooler<Body, Head> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -2341,7 +2161,7 @@ impl<Body: Load, Head: Load> Load for language::Pooler<Body, Head> {
     }
 }
 
-impl<Body: Transfer, Head: Transfer> Transfer for language::Pooler<Body, Head> {
+impl<Body: Tree, Head: Tree> Tree for language::Pooler<Body, Head> {
     type In<X: Memory> = language::Pooler<Body::In<X>, Head::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2386,10 +2206,6 @@ impl<Body: Transfer, Head: Transfer> Transfer for language::Pooler<Body, Head> {
 
 // language::SequenceHead
 
-impl<Pool: Footprint, Score: Footprint> Footprint for language::SequenceHead<Pool, Score> {
-    const SIZE: usize = Pool::SIZE + Score::SIZE;
-}
-
 impl<Pool: Load, Score: Load> Load for language::SequenceHead<Pool, Score> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -2403,7 +2219,7 @@ impl<Pool: Load, Score: Load> Load for language::SequenceHead<Pool, Score> {
     }
 }
 
-impl<Pool: Transfer, Score: Transfer> Transfer for language::SequenceHead<Pool, Score> {
+impl<Pool: Tree, Score: Tree> Tree for language::SequenceHead<Pool, Score> {
     type In<X: Memory> = language::SequenceHead<Pool::In<X>, Score::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -2448,12 +2264,6 @@ impl<Pool: Transfer, Score: Transfer> Transfer for language::SequenceHead<Pool, 
 
 // language::MaskedHead
 
-impl<Projection: Footprint, Activation: Footprint, Norm: Footprint, Head: Footprint> Footprint
-    for language::MaskedHead<Projection, Activation, Norm, Head>
-{
-    const SIZE: usize = Projection::SIZE + Activation::SIZE + Norm::SIZE + Head::SIZE;
-}
-
 impl<Projection: Load, Activation: Load, Norm: Load, Head: Load> Load
     for language::MaskedHead<Projection, Activation, Norm, Head>
 {
@@ -2478,7 +2288,7 @@ impl<Projection: Load, Activation: Load, Norm: Load, Head: Load> Load
     }
 }
 
-impl<Projection: Transfer, Activation: Transfer, Norm: Transfer, Head: Transfer> Transfer
+impl<Projection: Tree, Activation: Tree, Norm: Tree, Head: Tree> Tree
     for language::MaskedHead<Projection, Activation, Norm, Head>
 {
     type In<X: Memory> =
@@ -2564,12 +2374,6 @@ impl<Projection: Transfer, Activation: Transfer, Norm: Transfer, Head: Transfer>
 
 // language::ConditionedEmbedding
 
-impl<Embedding: Footprint, Condition: Footprint, Add: Footprint> Footprint
-    for language::ConditionedEmbedding<Embedding, Condition, Add>
-{
-    const SIZE: usize = Embedding::SIZE + Condition::SIZE + Add::SIZE;
-}
-
 impl<Embedding: Load, Condition: Load, Add: Load> Load
     for language::ConditionedEmbedding<Embedding, Condition, Add>
 {
@@ -2592,7 +2396,7 @@ impl<Embedding: Load, Condition: Load, Add: Load> Load
     }
 }
 
-impl<Embedding: Transfer, Condition: Transfer, Add: Transfer> Transfer
+impl<Embedding: Tree, Condition: Tree, Add: Tree> Tree
     for language::ConditionedEmbedding<Embedding, Condition, Add>
 {
     type In<X: Memory> =

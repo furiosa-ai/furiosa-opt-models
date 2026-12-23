@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for MiniMax H3 video
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for MiniMax H3 video
 //! decoder structs.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -29,19 +29,13 @@ use super::super::form::round_f32;
 use super::super::{HostReader, PairTarget, TripleTarget, ready_bytes, ready_vec};
 use crate::checkpoint::tensor::convert;
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 use crate::tensor::Dtype;
 
 const CHANNELS: usize = 24;
 
 // VideoDecoder
-
-impl<Embedding: Footprint, Layers: Footprint, Norm: Footprint, Head: Footprint> Footprint
-    for VideoDecoder<Embedding, Layers, Norm, Head>
-{
-    const SIZE: usize = Embedding::SIZE + Layers::SIZE + Norm::SIZE + Head::SIZE;
-}
 
 impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
     for VideoDecoder<Embedding, Layers, Norm, Head>
@@ -68,7 +62,7 @@ impl<Embedding: Load, Layers: Load, Norm: Load, Head: Load> Load
     }
 }
 
-impl<Embedding: Transfer, Layers: Transfer, Norm: Transfer, Head: Transfer> Transfer
+impl<Embedding: Tree, Layers: Tree, Norm: Tree, Head: Tree> Tree
     for VideoDecoder<Embedding, Layers, Norm, Head>
 {
     type In<X: Memory> = VideoDecoder<Embedding::In<X>, Layers::In<X>, Norm::In<X>, Head::In<X>>;
@@ -143,10 +137,6 @@ impl<Embedding: Transfer, Layers: Transfer, Norm: Transfer, Head: Transfer> Tran
 
 // VideoEmbedding
 
-impl<Input: Footprint, Registers: Footprint> Footprint for VideoEmbedding<Input, Registers> {
-    const SIZE: usize = Input::SIZE + Registers::SIZE;
-}
-
 impl<Input: Load, Registers: Load> Load for VideoEmbedding<Input, Registers> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -160,7 +150,7 @@ impl<Input: Load, Registers: Load> Load for VideoEmbedding<Input, Registers> {
     }
 }
 
-impl<Input: Transfer, Registers: Transfer> Transfer for VideoEmbedding<Input, Registers> {
+impl<Input: Tree, Registers: Tree> Tree for VideoEmbedding<Input, Registers> {
     type In<X: Memory> = VideoEmbedding<Input::In<X>, Registers::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -207,13 +197,6 @@ impl<Input: Transfer, Registers: Transfer> Transfer for VideoEmbedding<Input, Re
 
 // VideoLayer
 
-impl<Attention: Footprint, FeedForward: Footprint, Norm: Footprint, Scale: Footprint> Footprint
-    for VideoLayer<Attention, FeedForward, Norm, Scale>
-{
-    const SIZE: usize =
-        Norm::SIZE + Attention::SIZE + Scale::SIZE + Norm::SIZE + FeedForward::SIZE + Scale::SIZE;
-}
-
 impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
     for VideoLayer<Attention, FeedForward, Norm, Scale>
 {
@@ -244,7 +227,7 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Scale: Load> Load
     }
 }
 
-impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Scale: Transfer> Transfer
+impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Scale: Tree> Tree
     for VideoLayer<Attention, FeedForward, Norm, Scale>
 {
     type In<X: Memory> =
@@ -334,10 +317,6 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Scale: Transfer
 
 // video::input::Folded
 
-impl<C: M, T: Footprint, B: Footprint> Footprint for Folded<C, T, B> {
-    const SIZE: usize = T::SIZE + B::SIZE;
-}
-
 impl<C: M + 'static, T, B> Load for Folded<C, T, B>
 where
     (T, B): PairTarget<bf16, m![{ C }, { InputLayout }], f32, m![{ C }, { InputBiasLayout }]>,
@@ -354,7 +333,7 @@ where
     }
 }
 
-impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
+impl<C: M, T: Tree, B: Tree> Tree for Folded<C, T, B> {
     type In<X: Memory> = Folded<C, T::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -493,12 +472,6 @@ fn split_bf16(value: f32) -> [bf16; 2] {
 
 // video::parameters::Dense
 
-impl<In: AxisName, Out: AxisName, C: M, T: Footprint, B: Footprint> Footprint
-    for Dense<In, Out, C, T, B>
-{
-    const SIZE: usize = T::SIZE + Bf16Rounded::<C, m![Out], B>::SIZE;
-}
-
 impl<In: AxisName, Out: AxisName, C: M, T, B> Load for Dense<In, Out, C, T, B>
 where
     T: Load,
@@ -524,9 +497,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
-    for Dense<In, Out, C, T, B>
-{
+impl<In: AxisName, Out: AxisName, C: M, T: Tree, B: Tree> Tree for Dense<In, Out, C, T, B> {
     type In<X: Memory> = Dense<In, Out, C, T::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -545,22 +516,17 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
         })
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, OutTier: Memory, O: ZipOp<'a, Base, Patch, OutTier>>(
+    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
         base: &'a Self::In<Base>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<OutTier>, LoadError> {
+    ) -> Result<Self::In<Dst>, LoadError> {
         let weight = path.push("weight", |p| {
-            T::zip::<Base, Patch, OutTier, O>(&base.weight, &patch.weight, op, p)
+            T::zip::<Base, Patch, Dst, O>(&base.weight, &patch.weight, op, p)
         })?;
         let bias = path.push("bias", |p| {
-            Bf16Rounded::<C, m![Out], B>::zip::<Base, Patch, OutTier, O>(
-                &base.bias,
-                &patch.bias,
-                op,
-                p,
-            )
+            Bf16Rounded::<C, m![Out], B>::zip::<Base, Patch, Dst, O>(&base.bias, &patch.bias, op, p)
         })?;
         Ok(Dense {
             weight,
@@ -591,12 +557,6 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
 
 // video::parameters::Readout
 
-impl<In: AxisName, Out: AxisName, C: M, T: Footprint, B: Footprint> Footprint
-    for Readout<In, Out, C, T, B>
-{
-    const SIZE: usize = Dense::<In, Out, C, T, B>::SIZE;
-}
-
 impl<In: AxisName, Out: AxisName, C: M, T, B> Load for Readout<In, Out, C, T, B>
 where
     Dense<In, Out, C, T, B>: Load,
@@ -606,9 +566,7 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
-    for Readout<In, Out, C, T, B>
-{
+impl<In: AxisName, Out: AxisName, C: M, T: Tree, B: Tree> Tree for Readout<In, Out, C, T, B> {
     type In<X: Memory> = Readout<In, Out, C, T::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -622,14 +580,14 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
         .map(Readout)
     }
 
-    fn zip<'a, Base: Memory, Patch: Memory, OutTier: Memory, O: ZipOp<'a, Base, Patch, OutTier>>(
+    fn zip<'a, Base: Memory, Patch: Memory, Dst: Memory, O: ZipOp<'a, Base, Patch, Dst>>(
         base: &'a Self::In<Base>,
         patch: &'a Self::In<Patch>,
         op: &mut O,
         path: &mut Path,
-    ) -> Result<Self::In<OutTier>, LoadError> {
+    ) -> Result<Self::In<Dst>, LoadError> {
         path.push("0", |p| {
-            Dense::<In, Out, C, T, B>::zip::<Base, Patch, OutTier, O>(&base.0, &patch.0, op, p)
+            Dense::<In, Out, C, T, B>::zip::<Base, Patch, Dst, O>(&base.0, &patch.0, op, p)
         })
         .map(Readout)
     }
@@ -648,10 +606,6 @@ impl<In: AxisName, Out: AxisName, C: M, T: Transfer, B: Transfer> Transfer
 
 // video::parameters::Scale
 
-impl<C: M, T: Footprint> Footprint for Scale<C, T> {
-    const SIZE: usize = Bf16Rounded::<C, m![Hidden], T, Gate>::SIZE;
-}
-
 impl<C: M, T> Load for Scale<C, T>
 where
     Bf16Rounded<C, m![Hidden], T, Gate>: Load,
@@ -664,7 +618,7 @@ where
     }
 }
 
-impl<C: M, T: Transfer> Transfer for Scale<C, T> {
+impl<C: M, T: Tree> Tree for Scale<C, T> {
     type In<X: Memory> = Scale<C, T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -714,10 +668,6 @@ impl<C: M, T: Transfer> Transfer for Scale<C, T> {
 
 // video::parameters::FinalNorm
 
-impl<C: M, T: Footprint, E: Footprint> Footprint for FinalNorm<C, T, E> {
-    const SIZE: usize = T::SIZE + T::SIZE + E::SIZE;
-}
-
 impl<C: M, T, E> Load for FinalNorm<C, T, E>
 where
     LayerNorm<T, E, EPSILON>: Load,
@@ -737,7 +687,7 @@ where
     }
 }
 
-impl<C: M, T: Transfer, E: Transfer> Transfer for FinalNorm<C, T, E> {
+impl<C: M, T: Tree, E: Tree> Tree for FinalNorm<C, T, E> {
     type In<X: Memory> = FinalNorm<C, T::In<X>, E::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -812,10 +762,6 @@ impl<C: M, T: Transfer, E: Transfer> Transfer for FinalNorm<C, T, E> {
 
 // video::qkv::Fused
 
-impl<C: M, T: Footprint, B: Footprint> Footprint for Fused<C, T, B> {
-    const SIZE: usize = 3 * (T::SIZE + B::SIZE);
-}
-
 impl<C: M + 'static, T, B> Load for Fused<C, T, B>
 where
     (T, T, T): TripleTarget<bf16, QkvWeightLayout, bf16, QkvWeightLayout, bf16, QkvWeightLayout>,
@@ -841,7 +787,7 @@ where
     }
 }
 
-impl<C: M, T: Transfer, B: Transfer> Transfer for Fused<C, T, B> {
+impl<C: M, T: Tree, B: Tree> Tree for Fused<C, T, B> {
     type In<X: Memory> = Fused<C, T::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

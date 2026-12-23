@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for media encoder
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for media encoder
 //! root structs.
 
 use furiosa_opt_kernels::models::vision_language::gemma4_unified::{
@@ -8,16 +8,10 @@ use furiosa_opt_kernels::ops::embedding::Factorized;
 use furiosa_opt_kernels::tensor::memory::Memory;
 
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 // Embedders
-
-impl<Vision: Footprint, Image: Footprint, Audio: Footprint> Footprint
-    for Embedders<Vision, Image, Audio>
-{
-    const SIZE: usize = Vision::SIZE + Image::SIZE + Audio::SIZE;
-}
 
 impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, Audio> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
@@ -42,9 +36,7 @@ impl<Vision: Load, Image: Load, Audio: Load> Load for Embedders<Vision, Image, A
     }
 }
 
-impl<Vision: Transfer, Image: Transfer, Audio: Transfer> Transfer
-    for Embedders<Vision, Image, Audio>
-{
+impl<Vision: Tree, Image: Tree, Audio: Tree> Tree for Embedders<Vision, Image, Audio> {
     type In<X: Memory> = Embedders<Vision::In<X>, Image::In<X>, Audio::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -120,12 +112,6 @@ impl<Vision: Transfer, Image: Transfer, Audio: Transfer> Transfer
 
 // VisionEmbedder
 
-impl<Wide: Footprint, Norm: Footprint, Dense: Footprint, Position: Footprint> Footprint
-    for VisionEmbedder<Wide, Norm, Dense, Position>
-{
-    const SIZE: usize = Wide::SIZE + Dense::SIZE + Norm::SIZE + Position::SIZE + Norm::SIZE;
-}
-
 impl<Wide: Load, Norm: Load, Dense: Load, Position: Load> Load
     for VisionEmbedder<Wide, Norm, Dense, Position>
 {
@@ -161,7 +147,7 @@ impl<Wide: Load, Norm: Load, Dense: Load, Position: Load> Load
     }
 }
 
-impl<Wide: Transfer, Norm: Transfer, Dense: Transfer, Position: Transfer> Transfer
+impl<Wide: Tree, Norm: Tree, Dense: Tree, Position: Tree> Tree
     for VisionEmbedder<Wide, Norm, Dense, Position>
 {
     type In<X: Memory> = VisionEmbedder<Wide::In<X>, Norm::In<X>, Dense::In<X>, Position::In<X>>;
@@ -271,10 +257,6 @@ impl<Wide: Transfer, Norm: Transfer, Dense: Transfer, Position: Transfer> Transf
 
 // MultimodalEmbedder
 
-impl<Norm: Footprint, Projection: Footprint> Footprint for MultimodalEmbedder<Norm, Projection> {
-    const SIZE: usize = Norm::SIZE + Projection::SIZE;
-}
-
 impl<Norm: Load, Projection: Load> Load for MultimodalEmbedder<Norm, Projection> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -301,7 +283,7 @@ impl<Norm: Load, Projection: Load> Load for MultimodalEmbedder<Norm, Projection>
     }
 }
 
-impl<Norm: Transfer, Projection: Transfer> Transfer for MultimodalEmbedder<Norm, Projection> {
+impl<Norm: Tree, Projection: Tree> Tree for MultimodalEmbedder<Norm, Projection> {
     type In<X: Memory> = MultimodalEmbedder<Norm::In<X>, Projection::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

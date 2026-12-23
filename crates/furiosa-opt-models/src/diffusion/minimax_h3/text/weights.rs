@@ -1,13 +1,12 @@
 //! Bind the checked pipeline documents to the public encoder tree without a second tensor owner.
 
-use super::{Cells, DEFAULT_MAX_TEXT, P, text};
-use crate::checkpoint::{Load, LoadError, Loader};
+use super::{DEFAULT_MAX_TEXT, P, text};
+use crate::checkpoint::{Load, LoadError, Loader, to_host};
 use crate::config::minimax_h3::Inputs;
-use crate::residency::to_cells;
-use crate::tensor::Storage;
+use crate::tensor::{Host, Storage};
 
 pub(crate) struct Weights {
-    pub(super) body: text::Body<P, Cells>,
+    pub(super) body: text::Body<P, Host>,
     pub(super) capacity: usize,
 }
 
@@ -72,7 +71,7 @@ impl Weights {
                 })
             })
         })?;
-        let body = to_cells::<text::Body<P>>(&staged)?;
+        let body = to_host::<text::Body<P>>(&staged)?;
         Ok(Self { body, capacity })
     }
 }

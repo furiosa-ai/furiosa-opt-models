@@ -222,7 +222,7 @@ pub trait Model: Send + Sync {
         })
     }
 
-    /// Open `checkpoint` in `Storage` as a tier-typed adapter of this decoder without a device.
+    /// Open `checkpoint` in `Storage` as a memory-typed adapter of this decoder without a device.
     fn open_adapter(_: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
         Err(LoadError::Unsupported {
             name: "adapters".into(),
@@ -230,7 +230,7 @@ pub trait Model: Send + Sync {
         })
     }
 
-    /// Load `checkpoint` into HBM as a tier-typed adapter supporting host/HBM transfer.
+    /// Load `checkpoint` into HBM as a memory-typed adapter supporting host/HBM transfer.
     fn load_adapter(
         checkpoint: &Checkpoint,
         device: &mut Device,
@@ -285,7 +285,7 @@ impl<D: Model> Instance<D> {
     }
 }
 
-/// Host-tier loaded decoder weights supporting HBM upload and checkpoint deltas.
+/// Host-memory loaded decoder weights supporting HBM upload and checkpoint deltas.
 pub(crate) trait LoadedHost: Send + Sync {
     fn limits(&self) -> Limits;
 
@@ -338,7 +338,7 @@ pub(crate) trait Served: Send + Sync {
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
     fn adapters(&self) -> Option<adapters::Loader>;
 
-    /// Open `checkpoint` in `Storage` as a tier-typed adapter of this decoder.
+    /// Open `checkpoint` in `Storage` as a memory-typed adapter of this decoder.
     fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
 
     /// Stage this decoder's weights strictly from `checkpoint` at `scope` into host memory.
@@ -663,28 +663,28 @@ impl Backing {
     fn storage(&self) -> (&dyn Served, &Checkpoint) {
         match self {
             Self::Storage { served, checkpoint } => (served.as_ref(), checkpoint),
-            Self::Host(_) | Self::Hbm(_) => unreachable!("storage tier holds a checkpoint"),
+            Self::Host(_) | Self::Hbm(_) => unreachable!("storage memory holds a checkpoint"),
         }
     }
 
     fn host(&self) -> &dyn LoadedHost {
         match self {
             Self::Host(loaded) => loaded.as_ref(),
-            Self::Storage { .. } | Self::Hbm(_) => unreachable!("host tier holds host weights"),
+            Self::Storage { .. } | Self::Hbm(_) => unreachable!("host memory holds host weights"),
         }
     }
 
     fn hbm(&self) -> &load::HbmWeights<Box<dyn Loaded>> {
         match self {
             Self::Hbm(loaded) => loaded,
-            Self::Storage { .. } | Self::Host(_) => unreachable!("HBM tier holds loaded weights"),
+            Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
         }
     }
 
     fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn Loaded>> {
         match self {
             Self::Hbm(loaded) => loaded,
-            Self::Storage { .. } | Self::Host(_) => unreachable!("HBM tier holds loaded weights"),
+            Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
         }
     }
 
@@ -816,7 +816,7 @@ fn score_labels(checkpoint: &Checkpoint, scope: &str) -> Result<usize, LoadError
     checked_labels(&name, count)
 }
 
-/// Decoder root parameterized by memory tier ([`Storage`], [`Host`], or [`Hbm`]).
+/// Decoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Decoder<M = Hbm> {
     architecture: &'static str,
     implementation: &'static Implementation,
@@ -829,7 +829,7 @@ pub struct Decoder<M = Hbm> {
     num_labels: Option<usize>,
     config: Config,
     backing: Backing,
-    _tier: PhantomData<M>,
+    _memory: PhantomData<M>,
 }
 
 impl Decoder<Storage> {
@@ -903,7 +903,7 @@ impl Decoder<Storage> {
                     served,
                     checkpoint: checkpoint.clone(),
                 },
-                _tier: PhantomData,
+                _memory: PhantomData,
             })
         })
     }
@@ -937,7 +937,7 @@ impl<M> Decoder<M> {
             num_labels: self.num_labels,
             config: self.config.clone(),
             backing,
-            _tier: PhantomData,
+            _memory: PhantomData,
         }
     }
 
@@ -1001,7 +1001,7 @@ impl<M> Decoder<M> {
         self.backing.adapters()
     }
 
-    /// Open `checkpoint` in `Storage` as a tier-typed LoRA adapter for this decoder without
+    /// Open `checkpoint` in `Storage` as a memory-typed LoRA adapter for this decoder without
     /// opening a device.
     pub fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
         self.backing.open_adapter(checkpoint)
@@ -1157,10 +1157,10 @@ pub trait Adapting<S: Geometry + Decode + 'static> {
     /// `checkpoint`, a PEFT LoRA checkpoint, loaded onto `device` as an adapter.
     fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError>;
 
-    /// Open `checkpoint` in `Storage` as a tier-typed adapter without opening a device.
+    /// Open `checkpoint` in `Storage` as a memory-typed adapter without opening a device.
     fn open_adapter(checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
 
-    /// Load `checkpoint` into HBM as a tier-typed adapter supporting host/HBM transfer.
+    /// Load `checkpoint` into HBM as a memory-typed adapter supporting host/HBM transfer.
     fn load_adapter(
         checkpoint: &Checkpoint,
         device: &mut Device,

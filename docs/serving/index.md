@@ -161,7 +161,7 @@ Both servers reuse the cache rows of a prompt prefix they computed before, as lo
 
 ## Offload the KV cache to host memory
 
-Both servers copy the cache blocks of computed prompts to a tier of host memory, and copy them back into the device cache when a later prompt shares a prefix whose blocks the device has evicted, instead of computing it again:
+Both servers copy the cache blocks of computed prompts to host memory, and copy them back into the device cache when a later prompt shares a prefix whose blocks the device has evicted, instead of computing it again:
 
 === "vLLM"
 
@@ -169,12 +169,12 @@ Both servers copy the cache blocks of computed prompts to a tier of host memory,
     vllm serve Qwen/Qwen3-0.6B --kv-offloading-size 16
     ```
 
-    `--kv-offloading-size` sets the host tier in GiB, as on a GPU.
+    `--kv-offloading-size` sets the host cache in GiB, as on a GPU.
     The platform serves it through the plugin's `RNGDOffloadingConnector` instead of vLLM's `OffloadingConnector`, which copies with CUDA streams; vLLM's scheduler still decides what to store, load and evict.
     Options of vLLM's CPU offloading, such as `blocks_per_chunk` and `eviction_policy`, go in `--kv-transfer-config '{"kv_connector_extra_config": {...}}'` beside the size.
     vLLM completes a transfer once the worker of each rank reports it, and one worker drives every chip, so offloading serves one chip a replica.
     It also serves one replica: with data parallelism vLLM ranks each replica's worker among all of them.
-    Sleep mode frees the cache storage the host tier copies, so startup refuses `--enable-sleep-mode` beside offloading.
+    Sleep mode frees the cache storage the host cache copies, so startup refuses `--enable-sleep-mode` beside offloading.
     The `vllm:kv_offload_store_bytes` and `vllm:kv_offload_load_bytes` metrics count the bytes moved each way.
 
 === "SGLang"
@@ -183,9 +183,9 @@ Both servers copy the cache blocks of computed prompts to a tier of host memory,
     python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B --enable-hierarchical-cache --hicache-ratio 2
     ```
 
-    `--hicache-ratio` sizes the host tier as a multiple of the device cache, `--hicache-size` in GB; SGLang sizes it from the free host memory only for the device pools it builds itself, so one of them is required.
-    The memory saver frees the cache storage the host tier copies, so startup refuses `--enable-memory-saver` beside the hierarchical cache.
-    A `/generate` response reports reused tokens by tier in `meta_info.cached_tokens_details`.
+    `--hicache-ratio` sizes the host cache as a multiple of the device cache, `--hicache-size` in GB; SGLang sizes it from the free host memory only for the device pools it builds itself, so one of them is required.
+    The memory saver frees the cache storage the host cache copies, so startup refuses `--enable-memory-saver` beside the hierarchical cache.
+    A `/generate` response reports reused tokens by cache level in `meta_info.cached_tokens_details`.
 
 Only the attention cache moves, so both servers refuse offloading at startup for a model with recurrent state, and vLLM also for one with encoder memory; the [vLLM](vllm.md#options) and [SGLang](sglang.md#options) option pages name the other refused settings.
 A failed copy poisons the memory it touched, and neither server recovers once it observes the failure, so vLLM's `kv_load_failure_policy` takes only `fail`.

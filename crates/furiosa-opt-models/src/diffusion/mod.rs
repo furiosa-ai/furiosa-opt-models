@@ -3,21 +3,78 @@
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::load;
 use crate::registry::{Implementation, Pipeline as RegistryPipeline};
-use crate::residency::{SharedDevice, block_on};
 use crate::{Hbm, Host, Storage};
-use furiosa_opt_std::Placement;
+use furiosa_opt_std::prelude::{Device, Placement};
 use std::collections::BTreeMap;
 use std::io;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub(crate) mod minimax_h3;
+mod work;
 
 pub use minimax_h3::metadata::{FrameworkMetadata, NormalizedMetadata, VideoLayout};
 pub use minimax_h3::runtime::{
     AudioOutput, Decoded, Encoded, HostOutput, Input as StepInput, Output as StepOutput,
     PreparedAudio, PreparedStep, PreparedText, PreparedVideo, VideoDecoding,
 };
+pub(crate) use work::Completion;
+pub use work::block_on;
+
+type Access = dyn for<'a> Fn(&'a mut (dyn FnMut(&mut Device) + 'a)) + Send + Sync;
+
+/// Serializes access to an already opened device owned by the caller.
+#[derive(Clone)]
+pub struct SharedDevice {
+    access: Arc<Access>,
+    placement: Placement,
+}
+
+impl SharedDevice {
+    /// Wraps an already opened device without extracting, moving, or reopening it.
+    pub fn new<T: Send + 'static>(
+        shared: Arc<Mutex<T>>,
+        device: fn(&mut T) -> &mut Device,
+    ) -> Self {
+        fn erase(
+            call: impl for<'a> Fn(&'a mut (dyn FnMut(&mut Device) + 'a)) + Send + Sync + 'static,
+        ) -> Arc<Access> {
+            Arc::new(call)
+        }
+        let placement = {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            device(&mut *guard).placement().clone()
+        };
+        let access = erase(move |visit| {
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            visit(device(&mut *guard));
+        });
+        Self { access, placement }
+    }
+
+    pub fn placement(&self) -> &Placement {
+        &self.placement
+    }
+
+    /// Submits or inspects work while holding the bound device lock.
+    pub fn with_device<R>(&self, call: impl FnOnce(&mut Device) -> io::Result<R>) -> io::Result<R> {
+        let mut call = Some(call);
+        let mut result = None;
+        let placement = &self.placement;
+        (self.access)(&mut |device| {
+            let output = if device.placement() != placement {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the bound device placement changed",
+                ))
+            } else {
+                call.take().expect("access invokes visitor once")(device)
+            };
+            result = Some(output);
+        });
+        result.expect("access invokes visitor once")
+    }
+}
 
 /// Topology and optional noise-schedule boundary of a diffusion pipeline.
 #[non_exhaustive]
@@ -36,11 +93,11 @@ enum Backing {
     Hbm(Arc<minimax_h3::Pipeline>),
 }
 
-/// Diffusion pipeline root parameterized by memory tier ([`Storage`], [`Host`], or [`Hbm`]).
+/// Diffusion pipeline root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Diffusion<M = Hbm> {
     config: Config,
     backing: Backing,
-    _tier: PhantomData<M>,
+    _memory: PhantomData<M>,
 }
 
 impl<M> Diffusion<M> {
@@ -76,21 +133,21 @@ impl Diffusion<Storage> {
                 checkpoint: checkpoint.clone(),
                 inputs,
             },
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 
     /// Load and validate all pipeline weights into host memory without opening a device.
     pub fn to_host(&self) -> Result<Diffusion<Host>, LoadError> {
         let Backing::Storage { checkpoint, inputs } = &self.backing else {
-            unreachable!("storage tier holds a checkpoint and checked documents")
+            unreachable!("Storage holds a checkpoint and checked documents")
         };
         let prepared =
             <minimax_h3::Pipeline as RegistryPipeline>::prepare(checkpoint, inputs.clone())?;
         Ok(Diffusion {
             config: self.config,
             backing: Backing::Host(prepared),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 
@@ -106,7 +163,7 @@ impl Diffusion<Host> {
     pub fn to_hbm(self, device: SharedDevice) -> Result<Diffusion<Hbm>, LoadError> {
         self.check_placement(device.placement())?;
         let Backing::Host(prepared) = self.backing else {
-            unreachable!("host tier holds prepared host weights")
+            unreachable!("Host holds prepared host weights")
         };
         let pipeline = block_on(prepared.place(device)).map_err(|error| match error.kind() {
             io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => LoadError::InvalidData {
@@ -137,7 +194,7 @@ impl Diffusion<Host> {
         Ok(Diffusion {
             config: self.config,
             backing: Backing::Hbm(pipeline),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 }
@@ -175,7 +232,7 @@ impl Diffusion<Hbm> {
 
     fn pipeline(&self) -> &Arc<minimax_h3::Pipeline> {
         let Backing::Hbm(pipeline) = &self.backing else {
-            unreachable!("HBM tier holds a placed pipeline")
+            unreachable!("Hbm holds a placed pipeline")
         };
         pipeline
     }
@@ -251,7 +308,7 @@ impl AudioVae {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioVae, Config, Denoiser, Diffusion, Text, VideoVae};
+    use super::{AudioVae, Config, Denoiser, Diffusion, SharedDevice, Text, VideoVae};
     use crate::checkpoint::{Checkpoint, LoadError};
     use crate::{Hbm, Host, Storage};
     use serde_json::json;
@@ -265,6 +322,7 @@ mod tests {
     /// opening a device, and diffusion types satisfy `Send + Sync`.
     #[test]
     fn rejects_non_diffusion() {
+        assert_send_sync::<SharedDevice>();
         assert_send_sync::<Diffusion<Storage>>();
         assert_send_sync::<Diffusion<Host>>();
         assert_send_sync::<Diffusion<Hbm>>();

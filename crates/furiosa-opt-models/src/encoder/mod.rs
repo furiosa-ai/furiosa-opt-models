@@ -11,123 +11,6 @@
 //! form needs its own typed capability; the runtime API does not erase distinct media into a generic
 //! container.
 
-macro_rules! define_encoder {
-    (
-        name: $name:ident,
-        modality: $modality:literal,
-        input: $input:ty,
-        param: $param:ident,
-        serve: $serve:path,
-    ) => {
-        #[doc = concat!("Three-tier ", $modality, " encoder root ([`Storage`], [`Host`], or [`Hbm`]).")]
-        pub struct $name<M = Hbm> {
-            config: Config,
-            backing: Backing<$input>,
-            _tier: std::marker::PhantomData<M>,
-        }
-
-        impl<M> $name<M> {
-            #[doc = concat!("Topology and input/output widths of this ", $modality, " encoder.")]
-            pub fn config(&self) -> &Config {
-                &self.config
-            }
-
-            fn with_backing<N>(&self, backing: Backing<$input>) -> $name<N> {
-                $name {
-                    config: self.config,
-                    backing,
-                    _tier: std::marker::PhantomData,
-                }
-            }
-        }
-
-        impl $name<Storage> {
-            #[doc = concat!("Validate `checkpoint`'s ", $modality, " config and `options` without opening a device.")]
-            pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
-                let (config, backing) = Backing::open(checkpoint, options, $modality, $serve)?;
-                Ok(Self {
-                    config,
-                    backing,
-                    _tier: std::marker::PhantomData,
-                })
-            }
-
-            #[doc = concat!("Stage this ", $modality, " encoder's weights into host memory.")]
-            pub fn to_host(&self) -> Result<$name<Host>, LoadError> {
-                let (served, scope, checkpoint) = self.backing.storage();
-                Ok(self.with_backing(Backing::Host(served.load_host(checkpoint, scope)?)))
-            }
-
-            #[doc = concat!("Load this ", $modality, " encoder's weights into HBM of `device`.")]
-            pub fn to_hbm(&self, device: &mut Device) -> Result<$name<Hbm>, LoadError> {
-                let (served, scope, checkpoint) = self.backing.storage();
-                let loaded = served.load_hbm(device, checkpoint, scope)?;
-                Ok(self.with_backing(Backing::Hbm(crate::load::HbmWeights::new(loaded))))
-            }
-        }
-
-        impl $name<Host> {
-            #[doc = concat!("Upload this ", $modality, " encoder's host weights into HBM of `device`.")]
-            pub fn to_hbm(&self, device: &mut Device) -> Result<$name<Hbm>, LoadError> {
-                let loaded = self.backing.host().to_hbm(device)?;
-                Ok(self.with_backing(Backing::Hbm(crate::load::HbmWeights::new(loaded))))
-            }
-
-            #[doc = concat!("Build a new host ", $modality, " encoder replacing leaves in `delta` zero-copy.")]
-            pub fn replace(&self, delta: &Checkpoint) -> Result<$name<Host>, LoadError> {
-                Ok(self.with_backing(Backing::Host(self.backing.host().replace(delta)?)))
-            }
-
-            #[doc = concat!("Overwrite this host ", $modality, " encoder atomically from `delta`.")]
-            pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
-                *self = self.replace(delta)?;
-                Ok(())
-            }
-        }
-
-        impl $name<Hbm> {
-            #[doc = concat!("Download this ", $modality, " encoder's HBM weights into host memory.")]
-            pub fn to_host(&self, device: &mut Device) -> Result<$name<Host>, LoadError> {
-                let loaded = self.backing.hbm().check_load()?.to_host(device)?;
-                Ok(self.with_backing(Backing::Host(loaded)))
-            }
-
-            #[doc = concat!("Build a new HBM ", $modality, " encoder replacing leaves in `delta` zero-copy.")]
-            pub fn replace(
-                &self,
-                device: &mut Device,
-                delta: &Checkpoint,
-            ) -> Result<$name<Hbm>, LoadError> {
-                let backing = self
-                    .backing
-                    .hbm()
-                    .replace(|loaded| loaded.replace(device, delta))?;
-                Ok(self.with_backing(Backing::Hbm(backing)))
-            }
-
-            #[doc = concat!("Overwrite this HBM ", $modality, " encoder in place from `delta`, refusing shared aliases.")]
-            pub fn overwrite(
-                &mut self,
-                device: &mut Device,
-                delta: &Checkpoint,
-            ) -> Result<(), LoadError> {
-                self.backing
-                    .hbm_mut()
-                    .overwrite(|loaded| loaded.overwrite(device, delta))
-            }
-
-            #[doc = concat!("Embed `", stringify!($param), "` into rows of the language model's width.")]
-            pub async fn forward(
-                &self,
-                device: &mut Device,
-                $param: &[$input],
-            ) -> io::Result<Vec<Tensor<Hbm>>> {
-                self.backing.hbm().check_io()?.embed(device, $param).await
-            }
-        }
-    };
-}
-
 mod plan;
 mod run;
 
@@ -140,23 +23,194 @@ use crate::registry::Implementation;
 use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::*;
 use std::io;
+use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 
-define_encoder! {
-    name: Vision,
-    modality: "vision",
-    input: Image,
-    param: images,
-    serve: Implementation::serve_vision,
+/// Vision encoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
+pub struct Vision<M = Hbm> {
+    config: Config,
+    backing: Backing<Image>,
+    _memory: PhantomData<M>,
 }
 
-define_encoder! {
-    name: Audio,
-    modality: "audio",
-    input: Clip,
-    param: clips,
-    serve: Implementation::serve_audio,
+impl<M> Vision<M> {
+    /// Topology and input/output widths of this vision encoder.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn with_backing<N>(&self, backing: Backing<Image>) -> Vision<N> {
+        Vision {
+            config: self.config,
+            backing,
+            _memory: PhantomData,
+        }
+    }
+}
+
+impl Vision<Storage> {
+    /// Validate `checkpoint`'s vision config and `options` without opening a device.
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+        let (config, backing) =
+            Backing::open(checkpoint, options, "vision", Implementation::serve_vision)?;
+        Ok(Self {
+            config,
+            backing,
+            _memory: PhantomData,
+        })
+    }
+
+    /// Stage this vision encoder's weights into host memory.
+    pub fn to_host(&self) -> Result<Vision<Host>, LoadError> {
+        Ok(self.with_backing(self.backing.load_host()?))
+    }
+
+    /// Load this vision encoder's weights into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Vision<Hbm>, LoadError> {
+        Ok(self.with_backing(self.backing.load_hbm(device)?))
+    }
+}
+
+impl Vision<Host> {
+    /// Upload this vision encoder's host weights into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Vision<Hbm>, LoadError> {
+        Ok(self.with_backing(self.backing.upload(device)?))
+    }
+
+    /// Build a new host vision encoder replacing leaves in `delta` zero-copy.
+    pub fn replace(&self, delta: &Checkpoint) -> Result<Vision<Host>, LoadError> {
+        Ok(self.with_backing(self.backing.replace_host(delta)?))
+    }
+
+    /// Overwrite this host vision encoder atomically from `delta`.
+    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
+        *self = self.replace(delta)?;
+        Ok(())
+    }
+}
+
+impl Vision<Hbm> {
+    /// Download this vision encoder's HBM weights into host memory.
+    pub fn to_host(&self, device: &mut Device) -> Result<Vision<Host>, LoadError> {
+        Ok(self.with_backing(self.backing.download(device)?))
+    }
+
+    /// Build a new HBM vision encoder replacing leaves in `delta` zero-copy.
+    pub fn replace(
+        &self,
+        device: &mut Device,
+        delta: &Checkpoint,
+    ) -> Result<Vision<Hbm>, LoadError> {
+        Ok(self.with_backing(self.backing.replace_hbm(device, delta)?))
+    }
+
+    /// Overwrite this HBM vision encoder in place from `delta`, refusing shared aliases.
+    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+        self.backing.overwrite_hbm(device, delta)
+    }
+
+    /// Embed `images` into rows of the language model's width.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        images: &[Image],
+    ) -> io::Result<Vec<Tensor<Hbm>>> {
+        self.backing.embed(device, images).await
+    }
+}
+
+/// Audio encoder root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
+pub struct Audio<M = Hbm> {
+    config: Config,
+    backing: Backing<Clip>,
+    _memory: PhantomData<M>,
+}
+
+impl<M> Audio<M> {
+    /// Topology and input/output widths of this audio encoder.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn with_backing<N>(&self, backing: Backing<Clip>) -> Audio<N> {
+        Audio {
+            config: self.config,
+            backing,
+            _memory: PhantomData,
+        }
+    }
+}
+
+impl Audio<Storage> {
+    /// Validate `checkpoint`'s audio config and `options` without opening a device.
+    pub fn open(checkpoint: &Checkpoint, options: Options) -> Result<Self, LoadError> {
+        let (config, backing) =
+            Backing::open(checkpoint, options, "audio", Implementation::serve_audio)?;
+        Ok(Self {
+            config,
+            backing,
+            _memory: PhantomData,
+        })
+    }
+
+    /// Stage this audio encoder's weights into host memory.
+    pub fn to_host(&self) -> Result<Audio<Host>, LoadError> {
+        Ok(self.with_backing(self.backing.load_host()?))
+    }
+
+    /// Load this audio encoder's weights into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Audio<Hbm>, LoadError> {
+        Ok(self.with_backing(self.backing.load_hbm(device)?))
+    }
+}
+
+impl Audio<Host> {
+    /// Upload this audio encoder's host weights into HBM of `device`.
+    pub fn to_hbm(&self, device: &mut Device) -> Result<Audio<Hbm>, LoadError> {
+        Ok(self.with_backing(self.backing.upload(device)?))
+    }
+
+    /// Build a new host audio encoder replacing leaves in `delta` zero-copy.
+    pub fn replace(&self, delta: &Checkpoint) -> Result<Audio<Host>, LoadError> {
+        Ok(self.with_backing(self.backing.replace_host(delta)?))
+    }
+
+    /// Overwrite this host audio encoder atomically from `delta`.
+    pub fn overwrite(&mut self, delta: &Checkpoint) -> Result<(), LoadError> {
+        *self = self.replace(delta)?;
+        Ok(())
+    }
+}
+
+impl Audio<Hbm> {
+    /// Download this audio encoder's HBM weights into host memory.
+    pub fn to_host(&self, device: &mut Device) -> Result<Audio<Host>, LoadError> {
+        Ok(self.with_backing(self.backing.download(device)?))
+    }
+
+    /// Build a new HBM audio encoder replacing leaves in `delta` zero-copy.
+    pub fn replace(
+        &self,
+        device: &mut Device,
+        delta: &Checkpoint,
+    ) -> Result<Audio<Hbm>, LoadError> {
+        Ok(self.with_backing(self.backing.replace_hbm(device, delta)?))
+    }
+
+    /// Overwrite this HBM audio encoder in place from `delta`, refusing shared aliases.
+    pub fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+        self.backing.overwrite_hbm(device, delta)
+    }
+
+    /// Embed `clips` into rows of the language model's width.
+    pub async fn forward(
+        &self,
+        device: &mut Device,
+        clips: &[Clip],
+    ) -> io::Result<Vec<Tensor<Hbm>>> {
+        self.backing.embed(device, clips).await
+    }
 }
 
 /// An image or a video's frames as a processor gives them: merged patches in HBM, one row each,
@@ -257,30 +311,69 @@ impl<I> Backing<I> {
             checkpoint,
         } = self
         else {
-            unreachable!("storage tier holds a checkpoint");
+            unreachable!("storage memory holds a checkpoint");
         };
         (served.as_ref(), scope, checkpoint)
     }
 
     fn host(&self) -> &dyn LoadedHost<I> {
         let Self::Host(loaded) = self else {
-            unreachable!("host tier holds host weights");
+            unreachable!("host memory holds host weights");
         };
         loaded.as_ref()
     }
 
     fn hbm(&self) -> &load::HbmWeights<Box<dyn LoadedHbm<I>>> {
         let Self::Hbm(loaded) = self else {
-            unreachable!("HBM tier holds device weights");
+            unreachable!("HBM memory holds device weights");
         };
         loaded
     }
 
     fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn LoadedHbm<I>>> {
         let Self::Hbm(loaded) = self else {
-            unreachable!("HBM tier holds device weights");
+            unreachable!("HBM memory holds device weights");
         };
         loaded
+    }
+
+    fn load_host(&self) -> Result<Self, LoadError> {
+        let (served, scope, checkpoint) = self.storage();
+        Ok(Self::Host(served.load_host(checkpoint, scope)?))
+    }
+
+    fn load_hbm(&self, device: &mut Device) -> Result<Self, LoadError> {
+        let (served, scope, checkpoint) = self.storage();
+        let loaded = served.load_hbm(device, checkpoint, scope)?;
+        Ok(Self::Hbm(load::HbmWeights::new(loaded)))
+    }
+
+    fn upload(&self, device: &mut Device) -> Result<Self, LoadError> {
+        let loaded = self.host().to_hbm(device)?;
+        Ok(Self::Hbm(load::HbmWeights::new(loaded)))
+    }
+
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Self, LoadError> {
+        Ok(Self::Host(self.host().replace(delta)?))
+    }
+
+    fn download(&self, device: &mut Device) -> Result<Self, LoadError> {
+        let loaded = self.hbm().check_load()?.to_host(device)?;
+        Ok(Self::Host(loaded))
+    }
+
+    fn replace_hbm(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, LoadError> {
+        let backing = self.hbm().replace(|loaded| loaded.replace(device, delta))?;
+        Ok(Self::Hbm(backing))
+    }
+
+    fn overwrite_hbm(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+        self.hbm_mut()
+            .overwrite(|loaded| loaded.overwrite(device, delta))
+    }
+
+    async fn embed(&self, device: &mut Device, inputs: &[I]) -> io::Result<Vec<Tensor<Hbm>>> {
+        self.hbm().check_io()?.embed(device, inputs).await
     }
 }
 
@@ -322,13 +415,13 @@ impl Options {
     }
 }
 
-/// Host-tier loaded encoder weights supporting HBM upload and checkpoint deltas.
+/// Host-memory loaded encoder weights supporting HBM upload and checkpoint deltas.
 pub(crate) trait LoadedHost<I>: Send + Sync {
     fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn LoadedHbm<I>>, LoadError>;
     fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost<I>>, LoadError>;
 }
 
-/// HBM-tier loaded encoder weights supporting execution, host download, and checkpoint deltas.
+/// HBM-memory loaded encoder weights supporting execution, host download, and checkpoint deltas.
 pub(crate) trait LoadedHbm<I>: Send + Sync {
     fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost<I>>, LoadError>;
     fn replace(
@@ -344,7 +437,7 @@ pub(crate) trait LoadedHbm<I>: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
 }
 
-/// Stateless modality backend stored in the storage tier of [`Vision`] or [`Audio`].
+/// Stateless modality backend stored in the storage memory of [`Vision`] or [`Audio`].
 pub(crate) trait Served<I>: Send + Sync {
     fn input_width(&self) -> usize;
     fn output_width(&self) -> usize;

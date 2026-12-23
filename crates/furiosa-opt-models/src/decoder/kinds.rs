@@ -1,6 +1,6 @@
-//! Three-tier decoder roots: [`CausalLM`] serves token generation and [`Classifier`] serves
-//! sequence scoring, each validating config in `Storage`, staging weights in `Host`, and serving
-//! `forward` calls in `Hbm`.
+//! Decoder roots ([`Storage`], [`Host`], or [`Hbm`]): [`CausalLM`] serves token generation and
+//! [`Classifier`] serves sequence scoring, each validating config in `Storage`, staging weights in
+//! `Host`, and serving `forward` calls in `Hbm`.
 
 use super::{Batch, Cache, Config, Decoder, Options, Output};
 use crate::checkpoint::{Checkpoint, LoadError};
@@ -8,7 +8,7 @@ use crate::{Hbm, Host, Storage, Tensor};
 use furiosa_opt_std::prelude::Device;
 use std::io;
 
-/// Causal language model root parameterized by memory tier ([`Storage`], [`Host`], or [`Hbm`]).
+/// Causal language model root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct CausalLM<M = Hbm> {
     decoder: Decoder<M>,
     config: Config,
@@ -160,7 +160,7 @@ pub mod classifier {
     }
 }
 
-/// Sequence classifier root parameterized by memory tier ([`Storage`], [`Host`], or [`Hbm`]).
+/// Sequence classifier root parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Classifier<M = Hbm> {
     decoder: Decoder<M>,
     config: classifier::Config,

@@ -1,8 +1,13 @@
-//! Resident denoising stages for uncached and TeaCache steps, with bounded accepted work.
+//! Denoising stages for uncached and TeaCache steps, with bounded accepted work.
 
-use super::{cache, condition, flight::Flight, kernel, request, weights::Component};
+use super::{
+    cache, condition,
+    flight::{self, Flight},
+    kernel, request,
+};
 use crate::Hbm;
-use crate::residency::{Launches, Resident, SharedDevice};
+use crate::checkpoint::borrow;
+use crate::diffusion::SharedDevice;
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::{self as model, DEPTH},
@@ -39,10 +44,7 @@ impl<R: AxisName, K: AxisName, T: AxisName, A, V> State<R, K, T, A, V> {
 }
 
 pub(super) struct Denoiser<R, K, T, A, V> {
-    _owner: Component<model::Denoiser>,
-    embedding: Resident<model::Embeddings>,
-    blocks: [Resident<model::Block>; DEPTH],
-    heads: Resident<model::Heads>,
+    model: Arc<model::Denoiser<Hbm>>,
     device: SharedDevice,
     shape: std::marker::PhantomData<(R, K, T, A, V)>,
 }
@@ -117,14 +119,8 @@ impl<
     V: AxisName + Send + Sync,
 > Denoiser<R, K, T, A, V>
 {
-    /// Borrow stages of the placed tree. Embeddings, each block and heads launch separately;
-    /// the same compiled block entry serves all 50 layers.
-    /// Prime common and TeaCache entries before sizing the encoder's resident prefix.
-    pub(super) async fn from_resident(
-        owner: Component<model::Denoiser>,
-        device: SharedDevice,
-    ) -> io::Result<Self> {
-        device.admit(owner.resident())?.landed().await?;
+    /// Primes common and TeaCache denoising entries on `device` for already uploaded weights.
+    pub(super) fn new(model: Arc<model::Denoiser<Hbm>>, device: SharedDevice) -> io::Result<Self> {
         device.with_device(|device| {
             Loadable::<(
                 &mut Device,
@@ -155,19 +151,8 @@ impl<
             .map_err(io::Error::other)?;
             cache::prime::<R, K, T, A, V>(device)
         })?;
-        let resident = owner.resident();
-        let embedding = resident.part::<model::Embeddings>("embeddings", |tree| &tree.embeddings);
-        let blocks = std::array::from_fn(|at| {
-            resident.part::<model::Block>(&format!("blocks.layers.{at}"), |tree| {
-                &tree.blocks.layers[at]
-            })
-        });
-        let heads = resident.part::<model::Heads>("heads", |tree| &tree.heads);
         Ok(Self {
-            _owner: owner,
-            embedding,
-            blocks,
-            heads,
+            model,
             device,
             shape: std::marker::PhantomData,
         })
@@ -200,8 +185,7 @@ impl<
             audio: &work.audio,
             output: &mut work.hidden[0],
             time: &mut work.time,
-        })
-        .await?;
+        })?;
         self.submit_blocks(&mut flight, |at, work| {
             let [even, odd] = &mut work.hidden;
             let (input, output) = if at % 2 == 0 {
@@ -215,16 +199,14 @@ impl<
                 time: &work.time,
                 output,
             }
-        })
-        .await?;
+        })?;
         self.submit_heads(&mut flight, |work| HeadSlots {
             state: work.state.as_ref(),
             input: &work.hidden[DEPTH % 2],
             time: &work.time,
             video: &mut work.velocities.0,
             audio: &mut work.velocities.1,
-        })
-        .await?;
+        })?;
         Ok(flight)
     }
 
@@ -234,61 +216,67 @@ impl<
     }
 
     /// Submit embeddings into joined rows and timestep slots before the block chain.
-    pub(super) async fn submit_embeddings<W>(
+    pub(super) fn submit_embeddings<W>(
         &self,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> EmbeddingSlots<'a, State<R, K, T, A, V>, A, V>,
     ) -> io::Result<()> {
-        let ready = self.device.admit(&self.embedding)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let EmbeddingSlots {
-                state,
-                timesteps,
-                video,
-                audio,
-                output: hidden,
-                time,
-            } = slots(flight.held_mut());
-            let mut output: (Hidden<R>, kernel::EmbeddedTime) =
-                (alias(hidden, ..)?, alias(time.buffer(), ..)?);
-            let accepted = launches.submit_into(
-                kernel::Embed { model },
-                kernel::embed,
-                (
-                    (timesteps, (video, audio), &state.text.rows),
-                    &state.request.inputs,
-                ),
-                &mut output,
-            )?;
+        self.device.with_device(|device| {
+            let model = borrow::<model::Embeddings>(&self.model.embeddings);
+            let accepted = {
+                let EmbeddingSlots {
+                    state,
+                    timesteps,
+                    video,
+                    audio,
+                    output: hidden,
+                    time,
+                } = slots(flight.held_mut());
+                let mut output: (Hidden<R>, kernel::EmbeddedTime) =
+                    (alias(hidden, ..)?, alias(time.buffer(), ..)?);
+                flight::submit_into(
+                    device,
+                    kernel::Embed { model: &model },
+                    kernel::embed,
+                    (
+                        (timesteps, (video, audio), &state.text.rows),
+                        &state.request.inputs,
+                    ),
+                    &mut output,
+                )?
+            };
             flight.submitted(accepted);
             Ok(())
         })
     }
 
     /// Submit all blocks in layer order using their selected input, time and output slots.
-    pub(super) async fn submit_blocks<W>(
+    pub(super) fn submit_blocks<W>(
         &self,
         flight: &mut Flight<W>,
         mut slots: impl for<'a> FnMut(usize, &'a mut W) -> BlockSlots<'a, State<R, K, T, A, V>>,
     ) -> io::Result<()> {
-        for (at, block) in self.blocks.iter().enumerate() {
-            let ready = self.device.admit(block)?.landed().await?;
-            self.device.launch(ready, |launches, model| {
-                let BlockSlots {
-                    state,
-                    input,
-                    time,
-                    output,
-                } = slots(at, flight.held_mut());
-                let input: Hidden<R> = alias(input, ..)?;
-                let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
-                let mut output: Hidden<R> = alias(output, ..)?;
-                let accepted = launches.submit_into(
-                    kernel::Block { model },
-                    kernel::block,
-                    ((input, &time), &state.request.inputs),
-                    &mut output,
-                )?;
+        for at in 0..DEPTH {
+            self.device.with_device(|device| {
+                let model = borrow::<model::Block>(&self.model.blocks.layers[at]);
+                let accepted = {
+                    let BlockSlots {
+                        state,
+                        input,
+                        time,
+                        output,
+                    } = slots(at, flight.held_mut());
+                    let input: Hidden<R> = alias(input, ..)?;
+                    let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+                    let mut output: Hidden<R> = alias(output, ..)?;
+                    flight::submit_into(
+                        device,
+                        kernel::Block { model: &model },
+                        kernel::block,
+                        ((input, &time), &state.request.inputs),
+                        &mut output,
+                    )?
+                };
                 flight.submitted(accepted);
                 Ok(())
             })?;
@@ -297,44 +285,50 @@ impl<
     }
 
     /// Submit media heads from the selected final rows and retain both velocity outputs.
-    pub(super) async fn submit_heads<W>(
+    pub(super) fn submit_heads<W>(
         &self,
         flight: &mut Flight<W>,
         slots: impl for<'a> FnOnce(&'a mut W) -> HeadSlots<'a, State<R, K, T, A, V>>,
     ) -> io::Result<()> {
-        let ready = self.device.admit(&self.heads)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let HeadSlots {
-                state,
-                input,
-                time,
-                video,
-                audio,
-            } = slots(flight.held_mut());
-            let input: Hidden<R> = alias(input, ..)?;
-            let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
-            let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
-            let accepted = launches.submit_into(
-                kernel::Heads {
-                    model: model.readout(),
-                },
-                kernel::heads,
-                ((&input, &time), &state.request.inputs),
-                &mut output,
-            )?;
-            flight.accepted(output.0.into_buffer(), Arc::clone(&accepted));
-            flight.accepted(output.1.into_buffer(), accepted);
+        self.device.with_device(|device| {
+            let model = borrow::<model::Heads>(&self.model.heads);
+            let (video, audio, accepted) = {
+                let HeadSlots {
+                    state,
+                    input,
+                    time,
+                    video,
+                    audio,
+                } = slots(flight.held_mut());
+                let input: Hidden<R> = alias(input, ..)?;
+                let time: kernel::EmbeddedTime = alias(time.buffer(), ..)?;
+                let mut output: (Video<V>, Audio<A>) = (alias(video, ..)?, alias(audio, ..)?);
+                let accepted = flight::submit_into(
+                    device,
+                    kernel::Heads {
+                        model: model.readout(),
+                    },
+                    kernel::heads,
+                    ((&input, &time), &state.request.inputs),
+                    &mut output,
+                )?;
+                (output.0.into_buffer(), output.1.into_buffer(), accepted)
+            };
+            flight.accepted(video, Arc::clone(&accepted));
+            flight.accepted(audio, accepted);
             Ok(())
         })
     }
 
-    /// TeaCache probes the first block without exposing the denoiser's resident stage bindings.
-    pub(super) async fn with_first_block<O>(
+    /// TeaCache probes the first block without exposing the denoiser's stage bindings.
+    pub(super) fn with_first_block<O>(
         &self,
-        call: impl for<'m, 'w> FnOnce(&mut Launches<'_>, &'m model::Block<&'w Hbm>) -> io::Result<O>,
+        call: impl for<'m, 'w> FnOnce(&mut Device, &'m model::Block<&'w Hbm>) -> io::Result<O>,
     ) -> io::Result<O> {
-        let ready = self.device.admit(&self.blocks[0])?.landed().await?;
-        self.device.launch(ready, call)
+        self.device.with_device(|device| {
+            let first = borrow::<model::Block>(&self.model.blocks.layers[0]);
+            call(device, &first)
+        })
     }
 
     /// Measure call storage beside the separately retained request state. Allocate the same

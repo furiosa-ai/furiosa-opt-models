@@ -40,9 +40,9 @@ _M = typing_extensions.TypeVar("_M", default="Hbm")
 @typing.final
 class Audio(typing.Generic[_M]):
     r"""
-    Three-tier audio encoder root (`Audio[Storage]`, `Audio[Host]`, or `Audio[Hbm]`): validates
-    config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds
-    audio clips in `Hbm`.
+    Audio encoder root (`Audio[Storage]`, `Audio[Host]`, or `Audio[Hbm]`): validates config in
+    `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds audio
+    clips in `Hbm`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -99,7 +99,7 @@ class Audio(typing.Generic[_M]):
         """
     def replace(self, delta: Checkpoint) -> Audio[_M]:
         r"""
-        Build a new audio encoder in the same tier replacing leaves present in `delta` and sharing
+        Build a new audio encoder in the same memory replacing leaves present in `delta` and sharing
         untouched leaves zero-copy.
 
         Raises:
@@ -134,9 +134,9 @@ class Audio(typing.Generic[_M]):
 @typing.final
 class CausalLM(typing.Generic[_M]):
     r"""
-    Three-tier causal language model root (`CausalLM[Storage]`, `CausalLM[Host]`, or
-    `CausalLM[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
-    `to_hbm(device)`, and serves batches via `forward` or `__call__` in `Hbm`.
+    Causal language model root (`CausalLM[Storage]`, `CausalLM[Host]`, or `CausalLM[Hbm]`):
+    validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
+    and serves batches via `forward` or `__call__` in `Hbm`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -238,7 +238,7 @@ class CausalLM(typing.Generic[_M]):
         """
     def replace(self, delta: Checkpoint) -> CausalLM[_M]:
         r"""
-        Build a new causal language model in the same tier replacing leaves present in `delta` and
+        Build a new causal language model in the same memory replacing leaves present in `delta` and
         sharing untouched leaves zero-copy.
 
         Raises:
@@ -319,9 +319,9 @@ class Checkpoint:
 @typing.final
 class Classifier(typing.Generic[_M]):
     r"""
-    Three-tier sequence classifier root (`Classifier[Storage]`, `Classifier[Host]`, or
-    `Classifier[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
-    `to_hbm(device)`, and scores batches via `forward` or `__call__` in `Hbm`.
+    Sequence classifier root (`Classifier[Storage]`, `Classifier[Host]`, or `Classifier[Hbm]`):
+    validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
+    and scores batches via `forward` or `__call__` in `Hbm`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -428,7 +428,7 @@ class Classifier(typing.Generic[_M]):
         """
     def replace(self, delta: Checkpoint) -> Classifier[_M]:
         r"""
-        Build a new sequence classifier in the same tier replacing leaves present in `delta` and
+        Build a new sequence classifier in the same memory replacing leaves present in `delta` and
         sharing untouched leaves zero-copy.
 
         Raises:
@@ -465,9 +465,9 @@ class Classifier(typing.Generic[_M]):
 @typing.final
 class Decoder(typing.Generic[_M]):
     r"""
-    Three-tier decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates
-    config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves
-    requests via `forward` or `__call__` in `Hbm`.
+    Decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates config in
+    `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves requests
+    via `forward` or `__call__` in `Hbm`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -572,7 +572,7 @@ class Decoder(typing.Generic[_M]):
         """
     def replace(self, delta: Checkpoint) -> Decoder[_M]:
         r"""
-        Build a new decoder in the same tier replacing leaves present in `delta` and sharing
+        Build a new decoder in the same memory replacing leaves present in `delta` and sharing
         untouched leaves zero-copy.
 
         Raises:
@@ -667,9 +667,9 @@ class Device:
 @typing.final
 class Diffusion(typing.Generic[_M]):
     r"""
-    Three-tier diffusion pipeline root (`Diffusion[Storage]`, `Diffusion[Host]`, or
-    `Diffusion[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
-    `to_hbm(device)`, and exposes component views in `Hbm`.
+    Diffusion pipeline root (`Diffusion[Storage]`, `Diffusion[Host]`, or `Diffusion[Hbm]`):
+    validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
+    and exposes component views in `Hbm`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -737,7 +737,7 @@ class Diffusion(typing.Generic[_M]):
 @typing.final
 class Hbm:
     r"""
-    Memory tier marker for tensors, buffers, and models resident in device HBM.
+    Memory marker for tensors, buffers, and models resident in device HBM.
     """
 
     ...
@@ -798,7 +798,7 @@ class HbmBuffer:
 @typing.final
 class Host:
     r"""
-    Memory tier marker for tensors and buffers resident in host memory.
+    Memory marker for tensors and buffers resident in host memory.
     """
 
     ...
@@ -910,7 +910,7 @@ class Placement:
 @typing.final
 class Storage:
     r"""
-    Memory tier marker for checkpoints and unallocated model roots on storage.
+    Memory marker for checkpoints and unallocated model roots on storage.
     """
 
     ...
@@ -939,7 +939,7 @@ class Submitted:
 @typing.final
 class Tensor(typing.Generic[_M]):
     r"""
-    Three-tier runtime-typed tensor (`Tensor[Storage]`, `Tensor[Host]`, or `Tensor[Hbm]`) of dtype
+    Runtime-typed tensor (`Tensor[Storage]`, `Tensor[Host]`, or `Tensor[Hbm]`) of dtype
     `bool`, `uint8`, `int8`, `int16`, `int32`, `int64`, `float16`, `bfloat16`, `float32`,
     `float64`, `float8_e4m3fn` or `float8_e5m2`.
     """
@@ -1080,9 +1080,9 @@ class Tensor(typing.Generic[_M]):
 @typing.final
 class Vision(typing.Generic[_M]):
     r"""
-    Three-tier vision encoder root (`Vision[Storage]`, `Vision[Host]`, or `Vision[Hbm]`): validates
-    config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds
-    images in `Hbm`.
+    Vision encoder root (`Vision[Storage]`, `Vision[Host]`, or `Vision[Hbm]`): validates config
+    in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds images
+    in `Hbm`.
     """
     @classmethod
     def __class_getitem__(cls, key: typing.Any) -> typing.Any: ...
@@ -1139,8 +1139,8 @@ class Vision(typing.Generic[_M]):
         """
     def replace(self, delta: Checkpoint) -> Vision[_M]:
         r"""
-        Build a new vision encoder in the same tier replacing leaves present in `delta` and sharing
-        untouched leaves zero-copy.
+        Build a new vision encoder in the same memory replacing leaves present in `delta` and
+        sharing untouched leaves zero-copy.
 
         Raises:
             TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.

@@ -1,8 +1,49 @@
 //! Accepted row launches keep their input and request buffers until every reader ends.
 
-use crate::residency::Completion;
-use furiosa_opt_std::prelude::HbmBuffer;
+use crate::diffusion::Completion;
+use furiosa_opt_std::prelude::{Device, DeviceFn, DeviceSend, HbmBuffer, launch};
+use furiosa_opt_std::runtime::DeviceOutput;
 use std::{io, sync::Arc};
+
+/// Submits a launch allocating a fresh output on `device`, returning both output and completion.
+pub(super) fn submit<M, F, Args, O>(
+    device: &mut Device,
+    module: M,
+    entry: F,
+    args: Args,
+) -> io::Result<(O, Arc<Completion>)>
+where
+    M: DeviceSend,
+    Args: DeviceSend,
+    O: DeviceOutput,
+    F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, Args), Output = O>,
+{
+    let mut output = O::alloc(device).map_err(io::Error::other)?;
+    let work = submit_into(device, module, entry, args, &mut output)?;
+    Ok((output, work))
+}
+
+/// Submits a launch into caller-owned `output` storage and returns its completion handle.
+pub(super) fn submit_into<M, F, Args, O>(
+    device: &mut Device,
+    module: M,
+    entry: F,
+    args: Args,
+    output: &mut O,
+) -> io::Result<Arc<Completion>>
+where
+    M: DeviceSend,
+    Args: DeviceSend,
+    O: DeviceOutput,
+    F: Copy + for<'d, 'm> DeviceFn<(&'d mut Device, &'m M, Args), Output = O>,
+{
+    let accepted = launch(entry, (device, &module, args))
+        .output(output)
+        .submit()
+        .accepted()
+        .map_err(io::Error::other)?;
+    Ok(Arc::new(Completion::new(accepted)))
+}
 
 /// One layer's inputs and accepted outputs. On cancellation or submission/execution failure,
 /// Drop drains the accepted work before Rust releases any held input, cache or metadata owner.

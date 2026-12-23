@@ -1,8 +1,13 @@
 //! Request-level conditioning with separate projection, refiner-layer and final-norm launches.
 //! Runtime prompt padding and distribution supply chip-local text rows for denoising.
 
-use super::{flight::Flight, kernel, weights::Component};
-use crate::residency::{Resident, SharedDevice, block_on};
+use super::{
+    flight::{self, Flight},
+    kernel,
+};
+use crate::Hbm;
+use crate::checkpoint::borrow;
+use crate::diffusion::{SharedDevice, block_on};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     denoiser::Denoiser,
@@ -32,21 +37,14 @@ pub(super) struct Text<T: AxisName> {
 
 /// An internal view. External component views additionally retain the complete pipeline owner.
 pub(super) struct Conditioner<const N: usize, T: AxisName> {
-    _owner: Component<Denoiser>,
-    projection: Resident<Projection>,
-    layers: [Resident<Layer>; 2],
-    norm: Resident<Norm>,
+    model: Arc<Denoiser<Hbm>>,
     device: SharedDevice,
     shape: std::marker::PhantomData<T>,
 }
 
 impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
-    /// Borrow the resident stages and shared device. Prime each stage's entry before measuring
-    /// the encoder's resident-prefix memory grant.
-    pub(super) async fn from_resident(
-        owner: Component<Denoiser>,
-        device: SharedDevice,
-    ) -> io::Result<Self> {
+    /// Validates text capacity and primes conditioning entries for already uploaded denoiser weights.
+    pub(super) fn new(model: Arc<Denoiser<Hbm>>, device: SharedDevice) -> io::Result<Self> {
         let capacity = Capacity::new(N)?;
         if N > DEFAULT_MAX_TEXT
             || !N.is_multiple_of(64)
@@ -56,20 +54,6 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
                 "compiled text conditioning shapes do not hold the configured capacity",
             ));
         }
-        let resident = owner.resident();
-        let projection =
-            resident.part::<Projection>("embeddings.text", |tree| &tree.embeddings.text);
-        let layers = std::array::from_fn(|at| {
-            resident.part::<Layer>(&format!("refiner.blocks.layers.{at}"), |tree| {
-                &tree.refiner.0.0.layers[at]
-            })
-        });
-        let norm = resident.part::<Norm>("refiner.final_norm", |tree| &tree.refiner.1.0);
-        device.admit(&projection)?.landed().await?;
-        for layer in &layers {
-            device.admit(layer)?.landed().await?;
-        }
-        device.admit(&norm)?.landed().await?;
         device.with_device(|device| {
             Loadable::<(
                 &mut Device,
@@ -100,10 +84,7 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
             Ok(())
         })?;
         Ok(Self {
-            _owner: owner,
-            projection,
-            layers,
-            norm,
+            model,
             device,
             shape: std::marker::PhantomData,
         })
@@ -124,48 +105,59 @@ impl<const N: usize, T: AxisName + Send + Sync> Conditioner<N, T> {
         let workspace = self
             .device
             .with_device(|device| Workspace::allocate(device, metadata))?;
-        let mut flight = Flight::new(workspace, self.layers.len() + 2);
-        let ready = self.device.admit(&self.projection)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let work = flight.held_mut();
-            let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
-            let accepted = launches.submit_into(
-                kernel::Condition { model },
-                kernel::condition,
-                (&work.metadata.rows, &work.metadata.offsets),
-                &mut output,
-            )?;
+        let layers = self.model.refiner.0.0.layers.len();
+        let mut flight = Flight::new(workspace, layers + 2);
+        self.device.with_device(|device| {
+            let model = borrow::<Projection>(&self.model.embeddings.text);
+            let accepted = {
+                let work = flight.held_mut();
+                let mut output: Hidden<N> = alias(&work.hidden[0], ..)?;
+                flight::submit_into(
+                    device,
+                    kernel::Condition { model: &model },
+                    kernel::condition,
+                    (&work.metadata.rows, &work.metadata.offsets),
+                    &mut output,
+                )?
+            };
             flight.submitted(accepted);
             Ok(())
         })?;
-        for (at, layer) in self.layers.iter().enumerate() {
-            let ready = self.device.admit(layer)?.landed().await?;
-            self.device.launch(ready, |launches, model| {
-                let work = flight.held_mut();
-                let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
-                let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
-                let accepted = launches.submit_into(
-                    kernel::RefinerLayer { model },
-                    kernel::refine,
-                    (input, (&work.metadata.visible, &work.metadata.bound)),
-                    &mut output,
-                )?;
+        for at in 0..layers {
+            self.device.with_device(|device| {
+                let model = borrow::<Layer>(&self.model.refiner.0.0.layers[at]);
+                let accepted = {
+                    let work = flight.held_mut();
+                    let input: Hidden<N> = alias(&work.hidden[at % 2], ..)?;
+                    let mut output: Hidden<N> = alias(&work.hidden[(at + 1) % 2], ..)?;
+                    flight::submit_into(
+                        device,
+                        kernel::RefinerLayer { model: &model },
+                        kernel::refine,
+                        (input, (&work.metadata.visible, &work.metadata.bound)),
+                        &mut output,
+                    )?
+                };
                 flight.submitted(accepted);
                 Ok(())
             })?;
         }
-        let ready = self.device.admit(&self.norm)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let work = flight.held_mut();
-            let input: Hidden<N> = alias(&work.hidden[self.layers.len() % 2], ..)?;
-            let mut output: Hidden<N> = alias(&work.refined, ..)?;
-            let accepted = launches.submit_into(
-                kernel::RefinerNorm { model },
-                kernel::refine_norm,
-                &input,
-                &mut output,
-            )?;
-            flight.accepted(output.into_buffer(), accepted);
+        self.device.with_device(|device| {
+            let model = borrow::<Norm>(&self.model.refiner.1.0);
+            let (output, accepted) = {
+                let work = flight.held_mut();
+                let input: Hidden<N> = alias(&work.hidden[layers % 2], ..)?;
+                let mut output: Hidden<N> = alias(&work.refined, ..)?;
+                let accepted = flight::submit_into(
+                    device,
+                    kernel::RefinerNorm { model: &model },
+                    kernel::refine_norm,
+                    &input,
+                    &mut output,
+                )?;
+                (output.into_buffer(), accepted)
+            };
+            flight.accepted(output, accepted);
             Ok(())
         })?;
         let hidden = completed(flight).await?;

@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for normalization,
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for normalization,
 //! embedding, rotary, and attention ops.
 
 use std::borrow::Cow;
@@ -25,18 +25,11 @@ use rayon::prelude::*;
 
 use super::super::{HostReader, HostTarget, ready_vec};
 use crate::checkpoint::{
-    Checkpoint, Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer,
-    ZipOp,
+    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 use crate::tensor::{Dtype, dtype};
 
 // RmsNorm
-
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Footprint> Footprint
-    for RmsNorm<Width, EPSILON, Chips, Parameter>
-{
-    const SIZE: usize = Parameter::SIZE;
-}
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Load> Load
     for RmsNorm<Width, EPSILON, Chips, Parameter>
@@ -46,7 +39,7 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Load> Load
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Transfer> Transfer
+impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Tree> Tree
     for RmsNorm<Width, EPSILON, Chips, Parameter>
 {
     type In<X: Memory> = RmsNorm<Width, EPSILON, Chips, Parameter::In<X>>;
@@ -88,12 +81,6 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Transfer> Trans
 
 // UnitRmsNorm
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Footprint> Footprint
-    for UnitRmsNorm<Width, EPSILON, Chips, T>
-{
-    const SIZE: usize = T::SIZE;
-}
-
 impl<Width: AxisName, const EPSILON: usize, Chips: M + 'static, T> Load
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
@@ -114,7 +101,7 @@ where
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
+impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 {
     type In<X: Memory> = UnitRmsNorm<Width, EPSILON, Chips, T::In<X>>;
@@ -167,12 +154,6 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
 
 // LayerNorm
 
-impl<W: Footprint, Epsilon: Footprint, const EPSILON: usize> Footprint
-    for LayerNorm<W, Epsilon, EPSILON>
-{
-    const SIZE: usize = W::SIZE + W::SIZE + Epsilon::SIZE;
-}
-
 impl<W: Load, Epsilon, const EPSILON: usize> Load for LayerNorm<W, Epsilon, EPSILON>
 where
     Epsilon: HostTarget<f32, m![{ m![1] }, { m![1] }]>,
@@ -191,9 +172,7 @@ where
     }
 }
 
-impl<W: Transfer, Epsilon: Transfer, const EPSILON: usize> Transfer
-    for LayerNorm<W, Epsilon, EPSILON>
-{
+impl<W: Tree, Epsilon: Tree, const EPSILON: usize> Tree for LayerNorm<W, Epsilon, EPSILON> {
     type In<X: Memory> = LayerNorm<W::In<X>, Epsilon::In<X>, EPSILON>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -247,12 +226,6 @@ impl<W: Transfer, Epsilon: Transfer, const EPSILON: usize> Transfer
 
 // AdaptiveRms
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Footprint> Footprint
-    for AdaptiveRms<Width, EPSILON, Chips, T>
-{
-    const SIZE: usize = T::SIZE;
-}
-
 impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
     for AdaptiveRms<Width, EPSILON, Chips, T>
 {
@@ -264,7 +237,7 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
+impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
     for AdaptiveRms<Width, EPSILON, Chips, T>
 {
     type In<X: Memory> = AdaptiveRms<Width, EPSILON, Chips, T::In<X>>;
@@ -316,12 +289,6 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
 
 // FinalNorm
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Footprint> Footprint
-    for FinalNorm<Width, EPSILON, Chips, T>
-{
-    const SIZE: usize = T::SIZE;
-}
-
 impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
     for FinalNorm<Width, EPSILON, Chips, T>
 {
@@ -333,7 +300,7 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Load> Load
     }
 }
 
-impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
+impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
     for FinalNorm<Width, EPSILON, Chips, T>
 {
     type In<X: Memory> = FinalNorm<Width, EPSILON, Chips, T::In<X>>;
@@ -385,17 +352,13 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Transfer> Transfer
 
 // PerRow
 
-impl<Norm: Footprint> Footprint for PerRow<Norm> {
-    const SIZE: usize = Norm::SIZE;
-}
-
 impl<Norm: Load> Load for PerRow<Norm> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Norm::load).map(Self))
     }
 }
 
-impl<Norm: Transfer> Transfer for PerRow<Norm> {
+impl<Norm: Tree> Tree for PerRow<Norm> {
     type In<X: Memory> = PerRow<Norm::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -487,12 +450,6 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
     }))
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: Footprint> Footprint
-    for Embedding<Vocabulary, Hidden, Chips, Parameter>
-{
-    const SIZE: usize = Parameter::SIZE;
-}
-
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
@@ -508,7 +465,7 @@ where
     }
 }
 
-impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: Transfer> Transfer
+impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: Tree> Tree
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 {
     type In<X: Memory> = Embedding<Vocabulary, Hidden, Chips, Parameter::In<X>>;
@@ -550,10 +507,6 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter: Transfer> Tran
 
 // Factorized
 
-impl<Table: Footprint> Footprint for Factorized<Table> {
-    const SIZE: usize = Table::SIZE;
-}
-
 impl<Table: Load> Load for Factorized<Table> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -563,7 +516,7 @@ impl<Table: Load> Load for Factorized<Table> {
     }
 }
 
-impl<Table: Transfer> Transfer for Factorized<Table> {
+impl<Table: Tree> Tree for Factorized<Table> {
     type In<X: Memory> = Factorized<Table::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -601,12 +554,6 @@ impl<Table: Transfer> Transfer for Factorized<Table> {
 
 // Rotary
 
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Footprint
-    for Rotary<Head, Rotated, D, Chips>
-{
-    const SIZE: usize = 0;
-}
-
 impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
     for Rotary<Head, Rotated, D, Chips>
 {
@@ -615,7 +562,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Load
     }
 }
 
-impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Transfer
+impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Tree
     for Rotary<Head, Rotated, D, Chips>
 {
     type In<X: Memory> = Self;
@@ -647,13 +594,9 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chips: M> Transfer
     }
 }
 
-// SplitHalf (Footprint and Transfer only; decoder.rs owns config-derived TableIn Load)
+// SplitHalf (Tree only; decoder.rs owns config-derived TableIn Load)
 
-impl<Head: AxisName, Frequency: Footprint> Footprint for SplitHalf<Head, Frequency> {
-    const SIZE: usize = Frequency::SIZE;
-}
-
-impl<Head: AxisName, Frequency: Transfer> Transfer for SplitHalf<Head, Frequency> {
+impl<Head: AxisName, Frequency: Tree> Tree for SplitHalf<Head, Frequency> {
     type In<X: Memory> = SplitHalf<Head, Frequency::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -699,10 +642,6 @@ impl<Head: AxisName, Frequency: Transfer> Transfer for SplitHalf<Head, Frequency
 
 // Component
 
-impl<T: Footprint> Footprint for Component<T> {
-    const SIZE: usize = T::SIZE + T::SIZE;
-}
-
 impl<T: Load> Load for Component<T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -716,7 +655,7 @@ impl<T: Load> Load for Component<T> {
     }
 }
 
-impl<T: Transfer> Transfer for Component<T> {
+impl<T: Tree> Tree for Component<T> {
     type In<X: Memory> = Component<T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -761,10 +700,6 @@ impl<T: Transfer> Transfer for Component<T> {
 
 // Coefficients
 
-impl<Rotated: AxisName, Chips: M, T: Footprint> Footprint for Coefficients<Rotated, Chips, T> {
-    const SIZE: usize = Component::<T>::SIZE + Component::<T>::SIZE + T::SIZE;
-}
-
 impl<Rotated: AxisName, Chips: M, T: Load> Load for Coefficients<Rotated, Chips, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -786,7 +721,7 @@ impl<Rotated: AxisName, Chips: M, T: Load> Load for Coefficients<Rotated, Chips,
     }
 }
 
-impl<Rotated: AxisName, Chips: M, T: Transfer> Transfer for Coefficients<Rotated, Chips, T> {
+impl<Rotated: AxisName, Chips: M, T: Tree> Tree for Coefficients<Rotated, Chips, T> {
     type In<X: Memory> = Coefficients<Rotated, Chips, T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -854,12 +789,6 @@ impl<Rotated: AxisName, Chips: M, T: Transfer> Transfer for Coefficients<Rotated
 
 // Attention
 
-impl<Heads: Footprint, Scale: Footprint, const STRATEGY: Strategy, const FLASH: Flash> Footprint
-    for Attention<Heads, Scale, STRATEGY, FLASH>
-{
-    const SIZE: usize = Heads::SIZE + Scale::SIZE;
-}
-
 impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Load
     for Attention<Heads, Scale, STRATEGY, FLASH>
 {
@@ -875,7 +804,7 @@ impl<Heads: Load, Scale: Load, const STRATEGY: Strategy, const FLASH: Flash> Loa
     }
 }
 
-impl<Heads: Transfer, Scale: Transfer, const STRATEGY: Strategy, const FLASH: Flash> Transfer
+impl<Heads: Tree, Scale: Tree, const STRATEGY: Strategy, const FLASH: Flash> Tree
     for Attention<Heads, Scale, STRATEGY, FLASH>
 {
     type In<X: Memory> = Attention<Heads::In<X>, Scale::In<X>, STRATEGY, FLASH>;
@@ -1012,18 +941,6 @@ fn head_gain<Head: AxisName, Rotated: AxisName, Chips: M>(
 
 impl<
     Head: AxisName,
-    Chips: M,
-    Parameter: Footprint,
-    Epsilon: Footprint,
-    const EPSILON: usize,
-    Rotated,
-> Footprint for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
-{
-    const SIZE: usize = Parameter::SIZE + Epsilon::SIZE;
-}
-
-impl<
-    Head: AxisName,
     Chips: M + 'static,
     Parameter,
     Epsilon,
@@ -1053,14 +970,8 @@ where
     }
 }
 
-impl<
-    Head: AxisName,
-    Chips: M,
-    Parameter: Transfer,
-    Epsilon: Transfer,
-    const EPSILON: usize,
-    Rotated,
-> Transfer for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+impl<Head: AxisName, Chips: M, Parameter: Tree, Epsilon: Tree, const EPSILON: usize, Rotated> Tree
+    for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
 {
     type In<X: Memory> = HeadNorm<Head, Chips, Parameter::In<X>, Epsilon::In<X>, EPSILON, Rotated>;
 
@@ -1200,12 +1111,6 @@ fn joint_qkv<
     }))
 }
 
-impl<L: Footprint, Head, Rotated, const SOURCE: QkvSource> Footprint
-    for Projection<L, Head, Rotated, SOURCE>
-{
-    const SIZE: usize = L::SIZE;
-}
-
 impl<
     In: AxisName,
     W: AxisName,
@@ -1232,7 +1137,7 @@ where
     }
 }
 
-impl<L: Transfer, Head, Rotated, const SOURCE: QkvSource> Transfer
+impl<L: Tree, Head, Rotated, const SOURCE: QkvSource> Tree
     for Projection<L, Head, Rotated, SOURCE>
 {
     type In<X: Memory> = Projection<L::In<X>, Head, Rotated, SOURCE>;
@@ -1272,17 +1177,13 @@ impl<L: Transfer, Head, Rotated, const SOURCE: QkvSource> Transfer
 
 // full::UnitDivision
 
-impl<Head: AxisName, const EPSILON: usize> Footprint for UnitDivision<Head, EPSILON> {
-    const SIZE: usize = 0;
-}
-
 impl<Head: AxisName, const EPSILON: usize> Load for UnitDivision<Head, EPSILON> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
 
-impl<Head: AxisName, const EPSILON: usize> Transfer for UnitDivision<Head, EPSILON> {
+impl<Head: AxisName, const EPSILON: usize> Tree for UnitDivision<Head, EPSILON> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1314,17 +1215,13 @@ impl<Head: AxisName, const EPSILON: usize> Transfer for UnitDivision<Head, EPSIL
 
 // full::Joined
 
-impl<P: Footprint> Footprint for FullJoined<P> {
-    const SIZE: usize = P::SIZE;
-}
-
 impl<P: Load> Load for FullJoined<P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", P::load).map(Self))
     }
 }
 
-impl<P: Transfer> Transfer for FullJoined<P> {
+impl<P: Tree> Tree for FullJoined<P> {
     type In<X: Memory> = FullJoined<P::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1369,18 +1266,6 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> Footprint for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    const SIZE: usize = 0;
-}
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
 > Load for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
@@ -1395,7 +1280,7 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     const SCALE: usize,
-> Transfer for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+> Tree for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
     type In<X: Memory> = Self;
 
@@ -1428,17 +1313,13 @@ impl<
 
 // attention::Split and attention::Packed
 
-impl<Width, KvHeads, Groups, Head> Footprint for Split<Width, KvHeads, Groups, Head> {
-    const SIZE: usize = 0;
-}
-
 impl<Width, KvHeads, Groups, Head> Load for Split<Width, KvHeads, Groups, Head> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self::new()))
     }
 }
 
-impl<Width, KvHeads, Groups, Head> Transfer for Split<Width, KvHeads, Groups, Head> {
+impl<Width, KvHeads, Groups, Head> Tree for Split<Width, KvHeads, Groups, Head> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1559,14 +1440,6 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
     }))
 }
 
-impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Footprint
-    for Packed<KvHeads, S, X, D>
-where
-    X::Tensor<D, m![1], S>: Footprint,
-{
-    const SIZE: usize = <X::Tensor<D, m![1], S>>::SIZE;
-}
-
 impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load
     for Packed<KvHeads, S, X, D>
 where
@@ -1580,7 +1453,7 @@ where
     }
 }
 
-impl<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar> Transfer
+impl<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar> Tree
     for Packed<KvHeads, S, Hbm, D>
 {
     type In<X: Memory> = Packed<KvHeads, S, X, D>;

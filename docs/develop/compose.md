@@ -123,7 +123,7 @@ Each launch compiles the entry for its module and argument types, so a model add
 ## Weights and loading
 
 A model's weights are the leaves of its tree.
-`furiosa-opt-models` owns all checkpoint loading and tier transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Storage>` or `T<Delta>`) and leaf-level `Transfer` (stage 2: `Storage -> Host / Hbm`, `Host <-> Hbm`, `borrow`, `replace`, `overwrite`).
+`furiosa-opt-models` owns all checkpoint loading and memory transfers in [`checkpoint/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/mod.rs) via a crate-internal `Load` trait (stage 1: `Checkpoint -> T<Storage>` or `T<Delta>`) and leaf-level `Tree` (stage 2: `Storage -> Host / Hbm`, `Host <-> Hbm`, `borrow`, `replace`, `overwrite`).
 
 - **The model and its weights are one type.** A tree is generic over its memory ([`memory.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/tensor/memory.rs)): `T<Hbm>` owns its leaves in HBM, and a call borrows it as `T<&Hbm>`, which kernels run on.
 - **Direct HBM loads keep nothing on host.** `Storage -> Hbm` streams one leaf at a time from mmap through kernel layout packing into HBM without retaining host copies. Dropping the tree frees that HBM.

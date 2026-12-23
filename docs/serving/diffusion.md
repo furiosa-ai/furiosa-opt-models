@@ -148,13 +148,6 @@ cargo furiosa-opt test -p furiosa-opt-kernels --release --lib \
   -- --exact --test-threads 1
 ```
 
-Use a host with four free chips and page-locked memory from `/dev/dma_heap/system` to run the full residency group.
-
-```bash
-cargo furiosa-opt test -p furiosa-opt-models --release --lib residency:: \
-  -- --test-threads 1
-```
-
 #### Framework generation
 
 Each frontend runs one opt-in full-generation case with the same text prompt, seed, 50 denoising steps, shift settings, and output profile. The cases check the generated video/audio container rather than compare numerical values.

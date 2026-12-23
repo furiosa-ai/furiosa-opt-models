@@ -1,9 +1,8 @@
 //! A short native W8A8 continuation through the engine's checkpoint and request boundaries.
-use furiosa_opt_kernels::models::decoder::attention::llama::fp8::ForCausalLM;
 use furiosa_opt_models::decoder::{
-    Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Hbm, Tensor, Tiling};
+use furiosa_opt_models::{Checkpoint, Decoder, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
 use safetensors::Dtype;
 use std::process::{Command, Stdio};
@@ -46,10 +45,10 @@ fn checkpoint() -> Checkpoint {
 #[test]
 fn continues_the_prompt_with_token_dynamic_fp8() {
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Instance::new(
-        checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
-        Tiling::Adaptive,
-    );
+    let model = Decoder::<Storage>::open(&checkpoint(), decoder::Options::new())
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -66,12 +65,7 @@ fn continues_the_prompt_with_token_dynamic_fp8() {
             ] {
                 let count = (prompt.len() + expected.len()).div_ceil(16);
                 let blocks: Vec<u32> = (0..count as u32).rev().collect();
-                let cache = Cache::new(
-                    &device,
-                    &<ForCausalLM as Model>::limits(Tiling::Adaptive).cache,
-                    count,
-                )
-                .unwrap();
+                let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
                 let (mut ids, mut cached, mut generated) = (prompt, 0, Vec::new());
                 for _ in expected {
                     let bytes: Vec<_> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();

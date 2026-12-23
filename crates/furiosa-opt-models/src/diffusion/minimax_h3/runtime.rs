@@ -9,8 +9,8 @@ use super::{
 };
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::config::minimax_h3::Inputs;
+use crate::diffusion::{SharedDevice, block_on};
 use crate::registry::Class;
-use crate::residency::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{
     embeddings::{Chips, Condition, Latent, Patch, Width},
     packing::{Capacity, DEFAULT_GATHER_ROWS, DEFAULT_MAX_TEXT, Modality},
@@ -55,8 +55,7 @@ impl Prepared {
                 bytes: usize::MAX,
                 beside: 0,
             },
-        )
-        .await?;
+        )?;
         Ok(Arc::new(Pipeline {
             core,
             state: Arc::new(Mutex::new(state)),
@@ -68,13 +67,12 @@ impl Prepared {
 /// Serialized framework component facade retaining the complete four-chip core.
 pub struct Pipeline {
     core: Arc<Core>,
-    // Serialize component calls. The DeviceContext lock is never held across core await points.
+    // Serialize component calls; the SharedDevice lock is never held across core await points.
     state: Arc<Mutex<State>>,
     decision: Decision,
 }
 
-// The binding drives a complete call outside the DeviceContext mutex. SharedDevice locks only
-// submissions and ordinary completed DMA boundaries; completion waits release that lock.
+// SharedDevice locks only submissions and synchronous DMA boundaries; completion waits release it.
 impl Pipeline {
     pub const CHIPS: usize = Chips::SIZE;
 

@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for custom-load
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for custom-load
 //! head, LoRA, and MoE routing modules.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -18,8 +18,7 @@ use safetensors::tensor::TensorView;
 
 use super::super::{HostReader, HostTarget, ready_vec};
 use crate::checkpoint::{
-    Checkpoint, Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer,
-    ZipOp, lay_out,
+    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp, lay_out,
 };
 use crate::tensor::{Delta, Source, Storage};
 
@@ -84,12 +83,6 @@ fn vocab_table<V: AxisName, H: AxisName>(
     }))
 }
 
-impl<H: AxisName, V: AxisName, Head: Footprint, Select: Footprint> Footprint
-    for Greedy<H, V, Head, Select>
-{
-    const SIZE: usize = Head::SIZE + Select::SIZE;
-}
-
 impl<H: AxisName, V: AxisName, W, B, I> Load for Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>
 where
     W: HostTarget<bf16, m![V, H]>,
@@ -124,9 +117,7 @@ where
     }
 }
 
-impl<H: AxisName, V: AxisName, Head: Transfer, Select: Transfer> Transfer
-    for Greedy<H, V, Head, Select>
-{
+impl<H: AxisName, V: AxisName, Head: Tree, Select: Tree> Tree for Greedy<H, V, Head, Select> {
     type In<X: Memory> = Greedy<H, V, Head::In<X>, Select::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -286,11 +277,6 @@ fn classifier_bias(
     ))
 }
 
-impl<H: AxisName> Footprint for Classifier<H, Hbm> {
-    const SIZE: usize =
-        COLUMNS * (HbmTensor::<f32, m![1], m![H]>::size() + HbmTensor::<f32, m![1], m![4]>::size());
-}
-
 impl<H: AxisName> Load for Classifier<H, Storage> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -387,7 +373,7 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
     }
 }
 
-impl<H: AxisName> Transfer for Classifier<H, Hbm> {
+impl<H: AxisName> Tree for Classifier<H, Hbm> {
     type In<X: Memory> = Classifier<H, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -615,10 +601,6 @@ fn lora_term<In: AxisName, Out: AxisName, K: AxisName>(
     }
 }
 
-impl<A: Footprint, B: Footprint> Footprint for Term<A, B> {
-    const SIZE: usize = A::SIZE + B::SIZE;
-}
-
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>
 {
@@ -647,7 +629,7 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
+impl<A: Tree, B: Tree> Tree for Term<A, B> {
     type In<X: Memory> = Term<A::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -700,10 +682,6 @@ impl<A: Transfer, B: Transfer> Transfer for Term<A, B> {
     }
 }
 
-impl<T: Footprint> Footprint for GateUp<T> {
-    const SIZE: usize = T::SIZE;
-}
-
 impl<In: AxisName, Out: AxisName, K: AxisName> Load
     for GateUp<Term<Source<bf16, Chip, m![K, In]>, Source<bf16, Chip, m![Out, K]>>>
 {
@@ -745,7 +723,7 @@ impl<In: AxisName, Out: AxisName, K: AxisName> Load
     }
 }
 
-impl<T: Transfer> Transfer for GateUp<T> {
+impl<T: Tree> Tree for GateUp<T> {
     type In<X: Memory> = GateUp<T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -777,10 +755,6 @@ impl<T: Transfer> Transfer for GateUp<T> {
 
 // MoE TopK, Normalize, and Reduce
 
-impl<Experts, Selected, C, Ranks: Footprint> Footprint for TopK<Experts, Selected, C, Ranks> {
-    const SIZE: usize = Ranks::SIZE;
-}
-
 impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, Selected, C, Ranks>
 where
     Ranks: HostTarget<i32, m![{ C }, { m![Experts] }]>,
@@ -801,7 +775,7 @@ where
     }
 }
 
-impl<Experts, Selected, C, Ranks: Transfer> Transfer for TopK<Experts, Selected, C, Ranks> {
+impl<Experts, Selected, C, Ranks: Tree> Tree for TopK<Experts, Selected, C, Ranks> {
     type In<X: Memory> = TopK<Experts, Selected, C, Ranks::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -837,17 +811,13 @@ impl<Experts, Selected, C, Ranks: Transfer> Transfer for TopK<Experts, Selected,
     }
 }
 
-impl Footprint for Normalize {
-    const SIZE: usize = 0;
-}
-
 impl Load for Normalize {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Normalize {
+impl Tree for Normalize {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -877,17 +847,13 @@ impl Transfer for Normalize {
     }
 }
 
-impl<P> Footprint for Reduce<P> {
-    const SIZE: usize = 0;
-}
-
 impl<P> Load for Reduce<P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self::default()))
     }
 }
 
-impl<P> Transfer for Reduce<P> {
+impl<P> Tree for Reduce<P> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

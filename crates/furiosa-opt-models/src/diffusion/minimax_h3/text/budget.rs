@@ -1,4 +1,4 @@
-//! Resident-prefix selection from measured per-chip allocations, with a three-layer streaming
+//! HBM-resident prefix selection from measured per-chip allocations, with a three-layer streaming
 //! window and enough transient space for either encoding or another pipeline stage.
 
 use std::io;
@@ -11,7 +11,7 @@ pub(crate) struct Limits {
     pub beside: usize,
 }
 
-/// Resident prefix selected from measured per-chip allocation costs.
+/// HBM-resident prefix selected from measured per-chip allocation costs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fit {
     pub resident: usize,

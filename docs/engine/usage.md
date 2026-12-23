@@ -18,7 +18,7 @@ decoder = storage.to_hbm(device)  # (3)!
 
 1. Checks the options against the checkpoint's config and tensor names in `Storage`, without reading any weight or opening a device.
 2. Opens chip 0 and its PEs 0 to 7.
-3. Loads the weights into the device's HBM and returns the `Hbm`-tier `Decoder`.
+3. Loads the weights into the device's HBM and returns the `Hbm` `Decoder`.
 
 `decoder.output` is `Output.TOKENS`: a call returns the greedy token ID of each row it keeps.
 A sequence classifier's `output` is `Output.SCORES` instead, and `decoder.num_labels` gives the score head's label count, the leading columns of each score row.
@@ -75,7 +75,7 @@ The adapters use these helpers where their framework's request and cache represe
 ## Draft with another decoder
 
 `furiosa_opt_engine.speculative.DraftSession` runs a causal draft model over framework-owned token
-and block tables. An adapter passes the loaded `Hbm`-tier draft `Decoder` to `propose` with each
+and block tables. An adapter passes the loaded `Hbm` draft `Decoder` to `propose` with each
 request's full known-token source, the prefix the target cache guarantees, one block table per
 draft-cache group and its requested draft count. A token source can read lazily from framework
 storage, so the adapter need not copy the whole token matrix.
@@ -144,6 +144,6 @@ An adapter never changes: a call reads it where it lies, so binding it on a sequ
 ## Errors and limits
 
 Opening a `Decoder`, `CausalLM`, `Classifier`, `Vision`, `Audio`, or `Diffusion` model in `Storage` raises `ValueError` for a config that no listed model serves and `NotImplementedError` for an architecture or option the model list refuses, before any weight is read.
-`forward` raises `TypeError` on a `Storage`- or `Host`-tier model, `ValueError` for a batch that breaks a rule of the call, such as exceeding `AdapterSpec.SLOTS` distinct adapters, and `NotImplementedError` for one that asks for what the model does not serve, before anything reaches the device.
+`forward` raises `TypeError` on a `Storage` or `Host` model, `ValueError` for a batch that breaks a rule of the call, such as exceeding `AdapterSpec.SLOTS` distinct adapters, and `NotImplementedError` for one that asks for what the model does not serve, before anything reaches the device.
 A launch that fails on the device raises `RuntimeError` from `forward`, or later from `wait()` or `to_host()` of a tensor it writes.
 Then restart the process, load the model and replay each sequence's tokens into a new cache.

@@ -58,3 +58,15 @@ impl RegistryPipeline for Pipeline {
         Ok(())
     }
 }
+
+fn load_error_to_io(error: LoadError) -> std::io::Error {
+    match error {
+        LoadError::InvalidData { .. } => {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+        }
+        LoadError::Unsupported { .. } => {
+            std::io::Error::new(std::io::ErrorKind::Unsupported, error)
+        }
+        other => std::io::Error::other(other),
+    }
+}

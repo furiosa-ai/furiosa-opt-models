@@ -1,10 +1,10 @@
-//! Three-tier diffusion root and component views retaining one placed pipeline and device context.
+//! Diffusion root and component views retaining one placed pipeline and device context.
 
 use super::Checkpoint;
 use crate::Error;
 use crate::tensor::{Device, Tensor};
 use furiosa_opt_models::diffusion as engine;
-use furiosa_opt_models::residency::{SharedDevice, block_on};
+use furiosa_opt_models::diffusion::{SharedDevice, block_on};
 use furiosa_opt_models::{self as root, Dtype};
 use numpy::IntoPyArray;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
@@ -81,7 +81,7 @@ fn normalize_metadata(py: Python<'_>, data: &Bound<'_, PyDict>) -> PyResult<Py<P
     Ok(result.unbind())
 }
 
-enum DiffusionTier {
+enum DiffusionMemory {
     Storage(root::Diffusion<root::Storage>),
     Host {
         config: engine::Config,
@@ -94,19 +94,19 @@ enum DiffusionTier {
     },
 }
 
-/// Three-tier diffusion pipeline root (`Diffusion[Storage]`, `Diffusion[Host]`, or
-/// `Diffusion[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
-/// `to_hbm(device)`, and exposes component views in `Hbm`.
+/// Diffusion pipeline root (`Diffusion[Storage]`, `Diffusion[Host]`, or `Diffusion[Hbm]`):
+/// validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
+/// and exposes component views in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(crate) struct Diffusion(DiffusionTier);
+pub(crate) struct Diffusion(DiffusionMemory);
 
 impl Diffusion {
     fn config(&self) -> &engine::Config {
         match &self.0 {
-            DiffusionTier::Storage(model) => model.config(),
-            DiffusionTier::Host { config, .. } => config,
-            DiffusionTier::Hbm { inner, .. } => inner.config(),
+            DiffusionMemory::Storage(model) => model.config(),
+            DiffusionMemory::Host { config, .. } => config,
+            DiffusionMemory::Hbm { inner, .. } => inner.config(),
         }
     }
 
@@ -118,14 +118,14 @@ impl Diffusion {
         &Arc<Mutex<HashSet<ThreadId>>>,
     )> {
         match &self.0 {
-            DiffusionTier::Hbm {
+            DiffusionMemory::Hbm {
                 inner,
                 device,
                 callers,
             } => Ok((inner, device, callers)),
-            DiffusionTier::Storage(_) | DiffusionTier::Host { .. } => Err(PyTypeError::new_err(
-                "diffusion pipeline is not in HBM; call to_hbm(device) first",
-            )),
+            DiffusionMemory::Storage(_) | DiffusionMemory::Host { .. } => Err(
+                PyTypeError::new_err("diffusion pipeline is not in HBM; call to_hbm(device) first"),
+            ),
         }
     }
 }
@@ -143,7 +143,7 @@ impl Diffusion {
     #[gen_stub(override_return_type(type_repr = "Diffusion[Storage]"))]
     fn open(checkpoint: &Checkpoint) -> Result<Self, Error> {
         let inner = root::Diffusion::<root::Storage>::open(&checkpoint.0)?;
-        Ok(Self(DiffusionTier::Storage(inner)))
+        Ok(Self(DiffusionMemory::Storage(inner)))
     }
 
     /// The chips the diffusion pipeline runs on.
@@ -162,8 +162,8 @@ impl Diffusion {
     #[getter]
     fn max_num_seqs(&self) -> Option<usize> {
         match &self.0 {
-            DiffusionTier::Hbm { inner, .. } => Some(inner.max_num_seqs()),
-            DiffusionTier::Storage(_) | DiffusionTier::Host { .. } => None,
+            DiffusionMemory::Hbm { inner, .. } => Some(inner.max_num_seqs()),
+            DiffusionMemory::Storage(_) | DiffusionMemory::Host { .. } => None,
         }
     }
 
@@ -176,17 +176,17 @@ impl Diffusion {
     #[gen_stub(override_return_type(type_repr = "Diffusion[Host]"))]
     fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
         match &self.0 {
-            DiffusionTier::Storage(model) => {
+            DiffusionMemory::Storage(model) => {
                 let host = py.detach(|| model.to_host())?;
-                Ok(Self(DiffusionTier::Host {
+                Ok(Self(DiffusionMemory::Host {
                     config: *host.config(),
                     inner: Mutex::new(Some(host)),
                 }))
             }
-            DiffusionTier::Host { .. } => {
+            DiffusionMemory::Host { .. } => {
                 Err(PyTypeError::new_err("diffusion pipeline is already in Host").into())
             }
-            DiffusionTier::Hbm { .. } => Err(PyNotImplementedError::new_err(
+            DiffusionMemory::Hbm { .. } => Err(PyNotImplementedError::new_err(
                 "diffusion pipeline weights stay on the device they loaded onto",
             )
             .into()),
@@ -203,12 +203,14 @@ impl Diffusion {
     #[gen_stub(override_return_type(type_repr = "Diffusion[Hbm]"))]
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> Result<Self, Error> {
         let loaded = match &self.0 {
-            DiffusionTier::Storage(model) => {
-                let shared = py.detach(|| SharedDevice::bind(device.shared.clone()));
+            DiffusionMemory::Storage(model) => {
+                let shared =
+                    py.detach(|| SharedDevice::new(device.shared.clone(), |cx| &mut cx.device));
                 py.detach(|| model.to_hbm(shared))?
             }
-            DiffusionTier::Host { inner, .. } => {
-                let shared = py.detach(|| SharedDevice::bind(device.shared.clone()));
+            DiffusionMemory::Host { inner, .. } => {
+                let shared =
+                    py.detach(|| SharedDevice::new(device.shared.clone(), |cx| &mut cx.device));
                 let host = {
                     let mut host = inner.lock().unwrap_or_else(PoisonError::into_inner);
                     let staged = host.as_ref().ok_or_else(|| {
@@ -221,11 +223,11 @@ impl Diffusion {
                 };
                 py.detach(|| host.to_hbm(shared))?
             }
-            DiffusionTier::Hbm { .. } => {
+            DiffusionMemory::Hbm { .. } => {
                 return Err(PyTypeError::new_err("diffusion pipeline is already in HBM").into());
             }
         };
-        Ok(Self(DiffusionTier::Hbm {
+        Ok(Self(DiffusionMemory::Hbm {
             inner: loaded,
             device: device.clone(),
             callers: Arc::default(),

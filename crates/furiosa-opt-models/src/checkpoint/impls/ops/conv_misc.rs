@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for convolution,
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for convolution,
 //! reduction, index, pointwise, mapping, and collective ops.
 
 use std::f64::consts::PI;
@@ -40,8 +40,7 @@ use crate::checkpoint::impls::{
     HostReader, RawPairTarget, RawReader, RawTarget, TripleTarget, ready_vec,
 };
 use crate::checkpoint::{
-    Checkpoint, Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer,
-    ZipOp,
+    Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 fn ready_raw<D: Copy + Send + Sync + 'static>(values: Vec<D>) -> RawReader<D> {
@@ -238,12 +237,6 @@ fn learned_registers<
 
 // Convolution
 
-impl<W: Footprint, B: Footprint, const STRIDE: usize, const DILATION: usize, P> Footprint
-    for Convolution<W, B, STRIDE, DILATION, P>
-{
-    const SIZE: usize = W::SIZE + B::SIZE;
-}
-
 impl<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static, T, B, const D: usize, P> Load
     for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
 where
@@ -285,7 +278,7 @@ impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Convolution<Band<
     }
 }
 
-impl<W: Transfer, B: Transfer, const STRIDE: usize, const DILATION: usize, P> Transfer
+impl<W: Tree, B: Tree, const STRIDE: usize, const DILATION: usize, P> Tree
     for Convolution<W, B, STRIDE, DILATION, P>
 {
     type In<X: Memory> = Convolution<W::In<X>, B::In<X>, STRIDE, DILATION, P>;
@@ -340,12 +333,6 @@ impl<W: Transfer, B: Transfer, const STRIDE: usize, const DILATION: usize, P> Tr
 
 // ConvolutionTranspose
 
-impl<W: Footprint, B: Footprint, const STRIDE: usize, P> Footprint
-    for ConvolutionTranspose<W, B, STRIDE, P>
-{
-    const SIZE: usize = W::SIZE + B::SIZE;
-}
-
 impl<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static, T, B, P> Load
     for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
 where
@@ -367,9 +354,7 @@ where
     }
 }
 
-impl<W: Transfer, B: Transfer, const STRIDE: usize, P> Transfer
-    for ConvolutionTranspose<W, B, STRIDE, P>
-{
+impl<W: Tree, B: Tree, const STRIDE: usize, P> Tree for ConvolutionTranspose<W, B, STRIDE, P> {
     type In<X: Memory> = ConvolutionTranspose<W::In<X>, B::In<X>, STRIDE, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -422,10 +407,6 @@ impl<W: Transfer, B: Transfer, const STRIDE: usize, P> Transfer
 
 // Snake
 
-impl<C: AxisName, X: M, I: Footprint, F: Footprint> Footprint for Snake<C, X, I, F> {
-    const SIZE: usize = I::SIZE + I::SIZE + F::SIZE;
-}
-
 impl<C: AxisName, X: M + 'static, I, F> Load for Snake<C, X, I, F>
 where
     (I, I, F): TripleTarget<
@@ -450,7 +431,7 @@ where
     }
 }
 
-impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F> {
+impl<C: AxisName, X: M, I: Tree, F: Tree> Tree for Snake<C, X, I, F> {
     type In<T: Memory> = Snake<C, X, I::In<T>, F::In<T>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -512,10 +493,6 @@ impl<C: AxisName, X: M, I: Transfer, F: Transfer> Transfer for Snake<C, X, I, F>
 
 // Waveform
 
-impl<C: AxisName, X: M, T: Footprint> Footprint for Waveform<C, X, T> {
-    const SIZE: usize = T::SIZE;
-}
-
 impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Waveform<C, X, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -528,7 +505,7 @@ impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Waveform<C, X, T>
     }
 }
 
-impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
+impl<C: AxisName, X: M, T: Tree> Tree for Waveform<C, X, T> {
     type In<R: Memory> = Waveform<C, X, T::In<R>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -572,17 +549,13 @@ impl<C: AxisName, X: M, T: Transfer> Transfer for Waveform<C, X, T> {
 
 // Lift
 
-impl Footprint for Lift {
-    const SIZE: usize = 0;
-}
-
 impl Load for Lift {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Lift {
+impl Tree for Lift {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -614,17 +587,13 @@ impl Transfer for Lift {
 
 // convolution::residual::Sum
 
-impl Footprint for ResidualSum {
-    const SIZE: usize = 0;
-}
-
 impl Load for ResidualSum {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for ResidualSum {
+impl Tree for ResidualSum {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -656,17 +625,13 @@ impl Transfer for ResidualSum {
 
 // convolution::residual::Mean
 
-impl<P> Footprint for ResidualMean<P> {
-    const SIZE: usize = 0;
-}
-
 impl<P> Load for ResidualMean<P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
 
-impl<P> Transfer for ResidualMean<P> {
+impl<P> Tree for ResidualMean<P> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -698,10 +663,6 @@ impl<P> Transfer for ResidualMean<P> {
 
 // Argmax
 
-impl<V: AxisName, Chips: M, Indices: Footprint> Footprint for Argmax<V, Chips, Indices> {
-    const SIZE: usize = Indices::SIZE;
-}
-
 impl<V: AxisName, Chips: M, Indices: RawTarget<i32>> Load for Argmax<V, Chips, Indices> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -721,7 +682,7 @@ impl<V: AxisName, Chips: M, Indices: RawTarget<i32>> Load for Argmax<V, Chips, I
     }
 }
 
-impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Indices> {
+impl<V: AxisName, Chips: M, Indices: Tree> Tree for Argmax<V, Chips, Indices> {
     type In<X: Memory> = Argmax<V, Chips, Indices::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -767,17 +728,13 @@ impl<V: AxisName, Chips: M, Indices: Transfer> Transfer for Argmax<V, Chips, Ind
 
 // Scatter
 
-impl Footprint for Scatter {
-    const SIZE: usize = 0;
-}
-
 impl Load for Scatter {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Scatter {
+impl Tree for Scatter {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -813,18 +770,6 @@ impl<
     W: AxisName,
     const AT: usize,
     const N: usize,
-    Chips: M,
-    T: Footprint,
-    const SHAPE: RegisterShape,
-> Footprint for Registers<W, AT, N, Chips, T, SHAPE>
-{
-    const SIZE: usize = T::SIZE;
-}
-
-impl<
-    W: AxisName,
-    const AT: usize,
-    const N: usize,
     Chips: M + 'static,
     T: RawTarget<f32>,
     const SHAPE: RegisterShape,
@@ -843,14 +788,8 @@ impl<
     }
 }
 
-impl<
-    W: AxisName,
-    const AT: usize,
-    const N: usize,
-    Chips: M,
-    T: Transfer,
-    const SHAPE: RegisterShape,
-> Transfer for Registers<W, AT, N, Chips, T, SHAPE>
+impl<W: AxisName, const AT: usize, const N: usize, Chips: M, T: Tree, const SHAPE: RegisterShape>
+    Tree for Registers<W, AT, N, Chips, T, SHAPE>
 {
     type In<X: Memory> = Registers<W, AT, N, Chips, T::In<X>, SHAPE>;
 
@@ -895,17 +834,13 @@ impl<
 
 // Gather
 
-impl Footprint for Gather {
-    const SIZE: usize = 0;
-}
-
 impl Load for Gather {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Gather {
+impl Tree for Gather {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -936,17 +871,6 @@ impl Transfer for Gather {
 }
 
 // Derive
-
-impl<Rows: AxisName, Chips: M + 'static, X: Memory> Footprint for Derive<Rows, Chips, X>
-where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Footprint,
-    X::Tensor<i32, Chips, Grid<Rows>>: Footprint,
-    X::Tensor<i32, Chips, Pairs<Rows>>: Footprint,
-{
-    const SIZE: usize = <X::Tensor<i32, Chips, m![Rows, 1 # 8]> as Footprint>::SIZE
-        + <X::Tensor<i32, Chips, Grid<Rows>> as Footprint>::SIZE
-        + <X::Tensor<i32, Chips, Pairs<Rows>> as Footprint>::SIZE;
-}
 
 impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
 where
@@ -987,7 +911,7 @@ where
     }
 }
 
-impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
+impl<Rows: AxisName, Chips: M + 'static> Tree for Derive<Rows, Chips, Hbm> {
     type In<X: Memory> = Derive<Rows, Chips, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1027,17 +951,13 @@ impl<Rows: AxisName, Chips: M + 'static> Transfer for Derive<Rows, Chips, Hbm> {
 
 // pointwise::add::Add
 
-impl Footprint for Add {
-    const SIZE: usize = 0;
-}
-
 impl Load for Add {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Add {
+impl Tree for Add {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1069,17 +989,13 @@ impl Transfer for Add {
 
 // pointwise::activation
 
-impl Footprint for Relu {
-    const SIZE: usize = 0;
-}
-
 impl Load for Relu {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Relu {
+impl Tree for Relu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1107,10 +1023,6 @@ impl Transfer for Relu {
     ) -> Result<(), LoadError> {
         Ok(())
     }
-}
-
-impl Footprint for QuickGelu {
-    const SIZE: usize = 0;
 }
 
 impl Load for QuickGelu {
@@ -1119,7 +1031,7 @@ impl Load for QuickGelu {
     }
 }
 
-impl Transfer for QuickGelu {
+impl Tree for QuickGelu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1147,10 +1059,6 @@ impl Transfer for QuickGelu {
     ) -> Result<(), LoadError> {
         Ok(())
     }
-}
-
-impl Footprint for Gelu {
-    const SIZE: usize = 0;
 }
 
 impl Load for Gelu {
@@ -1159,7 +1067,7 @@ impl Load for Gelu {
     }
 }
 
-impl Transfer for Gelu {
+impl Tree for Gelu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1187,10 +1095,6 @@ impl Transfer for Gelu {
     ) -> Result<(), LoadError> {
         Ok(())
     }
-}
-
-impl Footprint for NewGelu {
-    const SIZE: usize = 0;
 }
 
 impl Load for NewGelu {
@@ -1199,7 +1103,7 @@ impl Load for NewGelu {
     }
 }
 
-impl Transfer for NewGelu {
+impl Tree for NewGelu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1227,10 +1131,6 @@ impl Transfer for NewGelu {
     ) -> Result<(), LoadError> {
         Ok(())
     }
-}
-
-impl Footprint for Silu {
-    const SIZE: usize = 0;
 }
 
 impl Load for Silu {
@@ -1239,7 +1139,7 @@ impl Load for Silu {
     }
 }
 
-impl Transfer for Silu {
+impl Tree for Silu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1267,10 +1167,6 @@ impl Transfer for Silu {
     ) -> Result<(), LoadError> {
         Ok(())
     }
-}
-
-impl Footprint for Sigmoid {
-    const SIZE: usize = 0;
 }
 
 impl Load for Sigmoid {
@@ -1279,7 +1175,7 @@ impl Load for Sigmoid {
     }
 }
 
-impl Transfer for Sigmoid {
+impl Tree for Sigmoid {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1309,17 +1205,13 @@ impl Transfer for Sigmoid {
     }
 }
 
-impl Footprint for Tanh {
-    const SIZE: usize = 0;
-}
-
 impl Load for Tanh {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Tanh {
+impl Tree for Tanh {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1351,17 +1243,13 @@ impl Transfer for Tanh {
 
 // pointwise::multiply
 
-impl<Factor: Footprint> Footprint for Scale<Factor> {
-    const SIZE: usize = Factor::SIZE;
-}
-
 impl<Factor: Load> Load for Scale<Factor> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Factor::load).map(Self))
     }
 }
 
-impl<Factor: Transfer> Transfer for Scale<Factor> {
+impl<Factor: Tree> Tree for Scale<Factor> {
     type In<X: Memory> = Scale<Factor::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1397,17 +1285,13 @@ impl<Factor: Transfer> Transfer for Scale<Factor> {
     }
 }
 
-impl Footprint for Multiply {
-    const SIZE: usize = 0;
-}
-
 impl Load for Multiply {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Multiply {
+impl Tree for Multiply {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1437,17 +1321,13 @@ impl Transfer for Multiply {
     }
 }
 
-impl Footprint for QueryScale {
-    const SIZE: usize = 0;
-}
-
 impl Load for QueryScale {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for QueryScale {
+impl Tree for QueryScale {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1479,17 +1359,13 @@ impl Transfer for QueryScale {
 
 // pointwise::gated::Add
 
-impl Footprint for GatedAdd {
-    const SIZE: usize = 0;
-}
-
 impl Load for GatedAdd {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for GatedAdd {
+impl Tree for GatedAdd {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1521,17 +1397,13 @@ impl Transfer for GatedAdd {
 
 // pointwise::SwiGlu
 
-impl Footprint for SwiGlu {
-    const SIZE: usize = 0;
-}
-
 impl Load for SwiGlu {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for SwiGlu {
+impl Tree for SwiGlu {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1563,17 +1435,13 @@ impl Transfer for SwiGlu {
 
 // pointwise::cast::Convert
 
-impl<D> Footprint for Convert<D> {
-    const SIZE: usize = 0;
-}
-
 impl<D> Load for Convert<D> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
 
-impl<D> Transfer for Convert<D> {
+impl<D> Tree for Convert<D> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1605,17 +1473,13 @@ impl<D> Transfer for Convert<D> {
 
 // pointwise::rescale::Denormalize
 
-impl Footprint for Denormalize {
-    const SIZE: usize = 0;
-}
-
 impl Load for Denormalize {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Denormalize {
+impl Tree for Denormalize {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1647,17 +1511,13 @@ impl Transfer for Denormalize {
 
 // pointwise::softplus::Softplus
 
-impl Footprint for Softplus {
-    const SIZE: usize = 0;
-}
-
 impl Load for Softplus {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Softplus {
+impl Tree for Softplus {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1689,17 +1549,13 @@ impl Transfer for Softplus {
 
 // pointwise::clamp::Clamp
 
-impl<Lower, Upper> Footprint for Clamp<Lower, Upper> {
-    const SIZE: usize = 0;
-}
-
 impl<Lower, Upper> Load for Clamp<Lower, Upper> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
 
-impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
+impl<Lower, Upper> Tree for Clamp<Lower, Upper> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1731,17 +1587,13 @@ impl<Lower, Upper> Transfer for Clamp<Lower, Upper> {
 
 // pointwise::subtract::Subtract
 
-impl Footprint for Subtract {
-    const SIZE: usize = 0;
-}
-
 impl Load for Subtract {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Subtract {
+impl Tree for Subtract {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1773,17 +1625,13 @@ impl Transfer for Subtract {
 
 // pointwise::abs::Abs
 
-impl Footprint for Abs {
-    const SIZE: usize = 0;
-}
-
 impl Load for Abs {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for Abs {
+impl Tree for Abs {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1815,17 +1663,13 @@ impl Transfer for Abs {
 
 // pointwise::sum::Sum
 
-impl<F: Footprint> Footprint for PointwiseSum<F> {
-    const SIZE: usize = F::SIZE;
-}
-
 impl<F: Load> Load for PointwiseSum<F> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", F::load).map(Self))
     }
 }
 
-impl<F: Transfer> Transfer for PointwiseSum<F> {
+impl<F: Tree> Tree for PointwiseSum<F> {
     type In<X: Memory> = PointwiseSum<F::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1863,17 +1707,13 @@ impl<F: Transfer> Transfer for PointwiseSum<F> {
 
 // tensor::mapping::Reshape
 
-impl<Output> Footprint for Reshape<Output> {
-    const SIZE: usize = 0;
-}
-
 impl<Output> Load for Reshape<Output> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
 
-impl<Output> Transfer for Reshape<Output> {
+impl<Output> Tree for Reshape<Output> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1905,17 +1745,13 @@ impl<Output> Transfer for Reshape<Output> {
 
 // tensor::mapping::Split
 
-impl<Left, Right> Footprint for Split<Left, Right> {
-    const SIZE: usize = 0;
-}
-
 impl<Left, Right> Load for Split<Left, Right> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self(PhantomData)))
     }
 }
 
-impl<Left, Right> Transfer for Split<Left, Right> {
+impl<Left, Right> Tree for Split<Left, Right> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1947,17 +1783,13 @@ impl<Left, Right> Transfer for Split<Left, Right> {
 
 // ops::collective::AllGather
 
-impl<P, Strategy> Footprint for AllGather<P, Strategy> {
-    const SIZE: usize = 0;
-}
-
 impl<P, Strategy> Load for AllGather<P, Strategy> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self::default()))
     }
 }
 
-impl<P, Strategy> Transfer for AllGather<P, Strategy> {
+impl<P, Strategy> Tree for AllGather<P, Strategy> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1989,17 +1821,13 @@ impl<P, Strategy> Transfer for AllGather<P, Strategy> {
 
 // ops::collective::AllReduce
 
-impl<P> Footprint for AllReduce<P> {
-    const SIZE: usize = 0;
-}
-
 impl<P> Load for AllReduce<P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self::default()))
     }
 }
 
-impl<P> Transfer for AllReduce<P> {
+impl<P> Tree for AllReduce<P> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

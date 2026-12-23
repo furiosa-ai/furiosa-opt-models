@@ -1,5 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for diffusion model
-//! components.
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for diffusion model components.
 
 mod audio;
 mod denoiser;

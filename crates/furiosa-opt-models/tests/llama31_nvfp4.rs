@@ -1,9 +1,8 @@
 //! A short W4A16 continuation through the engine, with inline input and expected tokens.
-use furiosa_opt_kernels::models::decoder::attention::llama::nvfp4::ForCausalLM;
 use furiosa_opt_models::decoder::{
-    self, Batch, Cache, History, Input, Instance, Keep, Mask, Model, Position, Sequence, cache,
+    self, Batch, Cache, History, Input, Keep, Mask, Position, Sequence, cache,
 };
-use furiosa_opt_models::{Checkpoint, Decoder, Hbm, Storage, Tensor, Tiling};
+use furiosa_opt_models::{Checkpoint, Decoder, Hbm, Storage, Tensor};
 use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
 use safetensors::Dtype;
 use std::{
@@ -91,10 +90,10 @@ async fn tokens(device: &mut Device, buffer: Tensor<Hbm>) -> Vec<i32> {
 #[test]
 fn continues_the_prompt_with_w4a16_tokens() {
     let mut device = furiosa_opt_kernels::tests::open(Topology { chips: 1, pes: 8 });
-    let model = Instance::new(
-        checkpoint().load::<ForCausalLM>(&mut device).unwrap(),
-        Tiling::Adaptive,
-    );
+    let model = Decoder::<Storage>::open(&checkpoint(), decoder::Options::new())
+        .unwrap()
+        .to_hbm(&mut device)
+        .unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -103,12 +102,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
         for chunk in [1, PROMPT.len()] {
             let count = (PROMPT.len() + CONTINUATION.len()).div_ceil(16);
             let blocks: Vec<u32> = (0..count as u32).rev().collect();
-            let cache = Cache::new(
-                &device,
-                &<ForCausalLM as Model>::limits(Tiling::Adaptive).cache,
-                count,
-            )
-            .unwrap();
+            let cache = Cache::new(&device, &model.limits().cache, count).unwrap();
             let (mut cached, mut selected) = (0, 0);
             for ids in PROMPT.chunks(chunk) {
                 let call = batch(
@@ -117,12 +111,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
                     vec![sequence(ids.len(), cached, &blocks, Keep::Last)],
                 )
                 .await;
-                let output: Tensor<Hbm> = model
-                    .forward(&mut device, &cache, &call)
-                    .await
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
+                let output = model.forward(&mut device, &cache, &call).await.unwrap();
                 selected = tokens(&mut device, output).await[0];
                 cached += ids.len();
             }
@@ -134,12 +123,7 @@ fn continues_the_prompt_with_w4a16_tokens() {
                     vec![sequence(1, cached, &blocks, Keep::Last)],
                 )
                 .await;
-                let output: Tensor<Hbm> = model
-                    .forward(&mut device, &cache, &call)
-                    .await
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
+                let output = model.forward(&mut device, &cache, &call).await.unwrap();
                 selected = tokens(&mut device, output).await[0];
                 got.push(selected);
                 cached += 1;

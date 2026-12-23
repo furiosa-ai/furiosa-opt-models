@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for attention and
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for attention and
 //! feed-forward module structs.
 
 use furiosa_opt_kernels::modules::attention::{
@@ -9,16 +9,10 @@ use furiosa_opt_kernels::modules::feedforward::{ExpertMlp, Mlp, Moe, Routed};
 use furiosa_opt_kernels::tensor::memory::Memory;
 
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 // Attention
-
-impl<Qkv: Footprint, Cache: Footprint, Attend: Footprint, Project: Footprint> Footprint
-    for Attention<Qkv, Cache, Attend, Project>
-{
-    const SIZE: usize = Qkv::SIZE + Cache::SIZE + Attend::SIZE + Project::SIZE;
-}
 
 impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
     for Attention<Qkv, Cache, Attend, Project>
@@ -44,7 +38,7 @@ impl<Qkv: Load, Cache: Load, Attend: Load, Project: Load> Load
     }
 }
 
-impl<Qkv: Transfer, Cache: Transfer, Attend: Transfer, Project: Transfer> Transfer
+impl<Qkv: Tree, Cache: Tree, Attend: Tree, Project: Tree> Tree
     for Attention<Qkv, Cache, Attend, Project>
 {
     type In<X: Memory> = Attention<Qkv::In<X>, Cache::In<X>, Attend::In<X>, Project::In<X>>;
@@ -119,10 +113,6 @@ impl<Qkv: Transfer, Cache: Transfer, Attend: Transfer, Project: Transfer> Transf
 
 // Positioned
 
-impl<Proj: Footprint, Position: Footprint> Footprint for Positioned<Proj, Position> {
-    const SIZE: usize = Proj::SIZE + Position::SIZE;
-}
-
 impl<Proj: Load, Position: Load> Load for Positioned<Proj, Position> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -139,7 +129,7 @@ impl<Proj: Load, Position: Load> Load for Positioned<Proj, Position> {
     }
 }
 
-impl<Proj: Transfer, Position: Transfer> Transfer for Positioned<Proj, Position> {
+impl<Proj: Tree, Position: Tree> Tree for Positioned<Proj, Position> {
     type In<X: Memory> = Positioned<Proj::In<X>, Position::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -194,12 +184,6 @@ impl<Proj: Transfer, Position: Transfer> Transfer for Positioned<Proj, Position>
 
 // NormalizedQkv
 
-impl<Proj: Footprint, QueryNorm: Footprint, KeyNorm: Footprint> Footprint
-    for NormalizedQkv<Proj, QueryNorm, KeyNorm>
-{
-    const SIZE: usize = Proj::SIZE + QueryNorm::SIZE + KeyNorm::SIZE;
-}
-
 impl<Proj: Load, QueryNorm: Load, KeyNorm: Load> Load for NormalizedQkv<Proj, QueryNorm, KeyNorm> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -220,9 +204,7 @@ impl<Proj: Load, QueryNorm: Load, KeyNorm: Load> Load for NormalizedQkv<Proj, Qu
     }
 }
 
-impl<Proj: Transfer, QueryNorm: Transfer, KeyNorm: Transfer> Transfer
-    for NormalizedQkv<Proj, QueryNorm, KeyNorm>
-{
+impl<Proj: Tree, QueryNorm: Tree, KeyNorm: Tree> Tree for NormalizedQkv<Proj, QueryNorm, KeyNorm> {
     type In<X: Memory> = NormalizedQkv<Proj::In<X>, QueryNorm::In<X>, KeyNorm::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -293,12 +275,6 @@ impl<Proj: Transfer, QueryNorm: Transfer, KeyNorm: Transfer> Transfer
 
 // Projection
 
-impl<Query: Footprint, Key: Footprint, Value: Footprint> Footprint
-    for Projection<Query, Key, Value>
-{
-    const SIZE: usize = Query::SIZE + Key::SIZE + Value::SIZE;
-}
-
 impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -315,7 +291,7 @@ impl<Query: Load, Key: Load, Value: Load> Load for Projection<Query, Key, Value>
     }
 }
 
-impl<Query: Transfer, Key: Transfer, Value: Transfer> Transfer for Projection<Query, Key, Value> {
+impl<Query: Tree, Key: Tree, Value: Tree> Tree for Projection<Query, Key, Value> {
     type In<X: Memory> = Projection<Query::In<X>, Key::In<X>, Value::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -367,10 +343,6 @@ impl<Query: Transfer, Key: Transfer, Value: Transfer> Transfer for Projection<Qu
 
 // KeyValue
 
-impl<Write: Footprint, Read: Footprint> Footprint for KeyValue<Write, Read> {
-    const SIZE: usize = Write::SIZE + Read::SIZE;
-}
-
 impl<Write: Load, Read: Load> Load for KeyValue<Write, Read> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -384,7 +356,7 @@ impl<Write: Load, Read: Load> Load for KeyValue<Write, Read> {
     }
 }
 
-impl<Write: Transfer, Read: Transfer> Transfer for KeyValue<Write, Read> {
+impl<Write: Tree, Read: Tree> Tree for KeyValue<Write, Read> {
     type In<X: Memory> = KeyValue<Write::In<X>, Read::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -429,12 +401,6 @@ impl<Write: Transfer, Read: Transfer> Transfer for KeyValue<Write, Read> {
 
 // Full
 
-impl<Qkv: Footprint, Attend: Footprint, Project: Footprint> Footprint
-    for Full<Qkv, Attend, Project>
-{
-    const SIZE: usize = Qkv::SIZE + Attend::SIZE + Project::SIZE;
-}
-
 impl<Qkv: Load, Attend: Load, Project: Load> Load for Full<Qkv, Attend, Project> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -455,7 +421,7 @@ impl<Qkv: Load, Attend: Load, Project: Load> Load for Full<Qkv, Attend, Project>
     }
 }
 
-impl<Qkv: Transfer, Attend: Transfer, Project: Transfer> Transfer for Full<Qkv, Attend, Project> {
+impl<Qkv: Tree, Attend: Tree, Project: Tree> Tree for Full<Qkv, Attend, Project> {
     type In<X: Memory> = Full<Qkv::In<X>, Attend::In<X>, Project::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -519,10 +485,6 @@ impl<Qkv: Transfer, Attend: Transfer, Project: Transfer> Transfer for Full<Qkv, 
 
 // Unprojected
 
-impl<Qkv: Footprint, Attend: Footprint> Footprint for Unprojected<Qkv, Attend> {
-    const SIZE: usize = Qkv::SIZE + Attend::SIZE;
-}
-
 impl<Qkv: Load, Attend: Load> Load for Unprojected<Qkv, Attend> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -536,7 +498,7 @@ impl<Qkv: Load, Attend: Load> Load for Unprojected<Qkv, Attend> {
     }
 }
 
-impl<Qkv: Transfer, Attend: Transfer> Transfer for Unprojected<Qkv, Attend> {
+impl<Qkv: Tree, Attend: Tree> Tree for Unprojected<Qkv, Attend> {
     type In<X: Memory> = Unprojected<Qkv::In<X>, Attend::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -583,12 +545,6 @@ impl<Qkv: Transfer, Attend: Transfer> Transfer for Unprojected<Qkv, Attend> {
 
 // Mlp
 
-impl<Up: Footprint, Activation: Footprint, Down: Footprint> Footprint
-    for Mlp<Up, Activation, Down>
-{
-    const SIZE: usize = Up::SIZE + Activation::SIZE + Down::SIZE;
-}
-
 impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -609,7 +565,7 @@ impl<Up: Load, Activation: Load, Down: Load> Load for Mlp<Up, Activation, Down> 
     }
 }
 
-impl<Up: Transfer, Activation: Transfer, Down: Transfer> Transfer for Mlp<Up, Activation, Down> {
+impl<Up: Tree, Activation: Tree, Down: Tree> Tree for Mlp<Up, Activation, Down> {
     type In<X: Memory> = Mlp<Up::In<X>, Activation::In<X>, Down::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -676,12 +632,6 @@ impl<Up: Transfer, Activation: Transfer, Down: Transfer> Transfer for Mlp<Up, Ac
 
 // Glu
 
-impl<Gate: Footprint, Activation: Footprint, Up: Footprint, Multiply: Footprint, Down: Footprint>
-    Footprint for Glu<Gate, Activation, Up, Multiply, Down>
-{
-    const SIZE: usize = Gate::SIZE + Activation::SIZE + Up::SIZE + Multiply::SIZE + Down::SIZE;
-}
-
 impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     for Glu<Gate, Activation, Up, Multiply, Down>
 {
@@ -714,8 +664,8 @@ impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     }
 }
 
-impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Down: Transfer>
-    Transfer for Glu<Gate, Activation, Up, Multiply, Down>
+impl<Gate: Tree, Activation: Tree, Up: Tree, Multiply: Tree, Down: Tree> Tree
+    for Glu<Gate, Activation, Up, Multiply, Down>
 {
     type In<X: Memory> =
         Glu<Gate::In<X>, Activation::In<X>, Up::In<X>, Multiply::In<X>, Down::In<X>>;
@@ -808,10 +758,6 @@ impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Dow
 
 // Moe
 
-impl<R: Footprint, Shared: Footprint, Add: Footprint> Footprint for Moe<R, Shared, Add> {
-    const SIZE: usize = R::SIZE + Shared::SIZE + Add::SIZE;
-}
-
 impl<R: Load, Shared: Load, Add: Load> Load for Moe<R, Shared, Add> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -832,7 +778,7 @@ impl<R: Load, Shared: Load, Add: Load> Load for Moe<R, Shared, Add> {
     }
 }
 
-impl<R: Transfer, Shared: Transfer, Add: Transfer> Transfer for Moe<R, Shared, Add> {
+impl<R: Tree, Shared: Tree, Add: Tree> Tree for Moe<R, Shared, Add> {
     type In<X: Memory> = Moe<R::In<X>, Shared::In<X>, Add::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -894,12 +840,6 @@ impl<R: Transfer, Shared: Transfer, Add: Transfer> Transfer for Moe<R, Shared, A
 
 // Routed
 
-impl<Router: Footprint, Experts: Footprint, Weighting: Footprint> Footprint
-    for Routed<Router, Experts, Weighting>
-{
-    const SIZE: usize = Router::SIZE + Experts::SIZE + Weighting::SIZE;
-}
-
 impl<Router: Load, Experts: Load, Weighting: Load> Load for Routed<Router, Experts, Weighting> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -920,9 +860,7 @@ impl<Router: Load, Experts: Load, Weighting: Load> Load for Routed<Router, Exper
     }
 }
 
-impl<Router: Transfer, Experts: Transfer, Weighting: Transfer> Transfer
-    for Routed<Router, Experts, Weighting>
-{
+impl<Router: Tree, Experts: Tree, Weighting: Tree> Tree for Routed<Router, Experts, Weighting> {
     type In<X: Memory> = Routed<Router::In<X>, Experts::In<X>, Weighting::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -988,12 +926,6 @@ impl<Router: Transfer, Experts: Transfer, Weighting: Transfer> Transfer
 
 // ExpertMlp
 
-impl<Gate: Footprint, Activation: Footprint, Up: Footprint, Multiply: Footprint, Down: Footprint>
-    Footprint for ExpertMlp<Gate, Activation, Up, Multiply, Down>
-{
-    const SIZE: usize = Gate::SIZE + Activation::SIZE + Up::SIZE + Multiply::SIZE + Down::SIZE;
-}
-
 impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     for ExpertMlp<Gate, Activation, Up, Multiply, Down>
 {
@@ -1022,8 +954,8 @@ impl<Gate: Load, Activation: Load, Up: Load, Multiply: Load, Down: Load> Load
     }
 }
 
-impl<Gate: Transfer, Activation: Transfer, Up: Transfer, Multiply: Transfer, Down: Transfer>
-    Transfer for ExpertMlp<Gate, Activation, Up, Multiply, Down>
+impl<Gate: Tree, Activation: Tree, Up: Tree, Multiply: Tree, Down: Tree> Tree
+    for ExpertMlp<Gate, Activation, Up, Multiply, Down>
 {
     type In<X: Memory> =
         ExpertMlp<Gate::In<X>, Activation::In<X>, Up::In<X>, Multiply::In<X>, Down::In<X>>;

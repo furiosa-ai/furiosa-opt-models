@@ -1,21 +1,24 @@
 //! One retained pipeline owner with exclusive, separately owned request state.
 
 use super::{
-    audio, cache, condition, condition::Conditioner, denoiser, memory, request, text, video,
-    weights,
+    audio, cache, condition, condition::Conditioner, denoiser, load_error_to_io, memory, request,
+    text, video, weights,
 };
-use crate::residency::{SharedDevice, block_on};
+use crate::checkpoint::upload;
+use crate::config::minimax_h3::Inputs;
+use crate::diffusion::{SharedDevice, block_on};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::embeddings::{Chips, Condition, Width};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::packing::{Capacity, PARTS, Plan};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::request::Envelope;
+use furiosa_opt_kernels::models::diffusion::minimax_h3::{
+    audio as model_audio, denoiser as model_denoiser, video as model_video,
+};
 use furiosa_opt_std::prelude::*;
 use std::{io, sync::Arc};
 
-/// Resident denoiser and decoder weights, the streamed encoder and their shared device context.
-/// Compiled axes bound storage; each request still supplies its actual valid text count.
-/// Public component views must retain this owner, including when the caller drops its pipeline.
+/// HBM denoiser and decoder weights, streamed encoder, and their shared device context.
 pub(super) struct Pipeline<const N: usize, R, K, T: AxisName, A, V> {
-    weights: Arc<weights::Weights>,
+    inputs: Inputs,
     envelope: Envelope<R, K>,
     device: SharedDevice,
     encoder: Arc<text::Encoder>,
@@ -35,12 +38,9 @@ impl<
     V: AxisName + Send + Sync,
 > Pipeline<N, R, K, T, A, V>
 {
-    /// Assemble prepared weights on the shared device. Prime every component's entries before
-    /// selecting the encoder prefix. Measure actual call allocations and reserve the maximum
-    /// completed prompt memo while sizing the encoder.
-    /// `limits.beside` can additionally reserve a caller's larger external stage.
-    /// Model loading and framework option parsing remain separate checked boundaries.
-    pub(super) async fn from_prepared(
+    /// Uploads prepared weights to `device`, primes entries, measures call workspaces, and sizes
+    /// the text encoder prefix.
+    pub(super) fn from_prepared(
         prepared: weights::Prepared,
         device: SharedDevice,
         limits: text::Limits,
@@ -52,24 +52,37 @@ impl<
             ));
         }
         let capacity = Capacity::new(N)?;
-        // Refuse incompatible allocations before placing any weight. The maximum text plan
-        // also checks the largest source spans; shorter requests derive their own work later.
         let envelope = Envelope::<R, K>::new(capacity)?;
         let maximum = envelope.check_maximum::<T, A, V>()?;
-        let weights::Prepared { weights, text } = prepared;
-        device.upload(weights.resident())?;
-        device.admit(weights.resident())?.landed().await?;
-        let conditioner = Conditioner::from_resident(weights.denoiser(), device.clone()).await?;
-        let denoiser =
-            denoiser::Denoiser::from_resident(weights.denoiser(), device.clone()).await?;
-        let video = video::Decoder::from_resident(weights.video(), device.clone()).await?;
-        let audio = audio::Decoder::from_resident(weights.audio(), device.clone()).await?;
+        let weights::Prepared {
+            inputs,
+            denoiser: host_denoiser,
+            video: host_video,
+            audio: host_audio,
+            text,
+        } = prepared;
+        let denoiser_weights = Arc::new(device.with_device(|device| {
+            upload::<model_denoiser::Denoiser>(&host_denoiser, device).map_err(load_error_to_io)
+        })?);
+        drop(host_denoiser);
+        let video_weights = Arc::new(device.with_device(|device| {
+            upload::<model_video::Decoder>(&host_video, device).map_err(load_error_to_io)
+        })?);
+        drop(host_video);
+        let audio_weights = Arc::new(device.with_device(|device| {
+            upload::<model_audio::Decoder>(&host_audio, device).map_err(load_error_to_io)
+        })?);
+        drop(host_audio);
+        let conditioner = Conditioner::new(Arc::clone(&denoiser_weights), device.clone())?;
+        let denoiser = denoiser::Denoiser::new(denoiser_weights, device.clone())?;
+        let video = video::Decoder::new(video_weights, device.clone())?;
+        let audio = audio::Decoder::new(audio_weights, device.clone())?;
         let reserved = device.with_device(|device| {
             let prepared = request::Prepared::<R, K, T, A, V>::new(
                 &envelope,
                 maximum,
                 &vec![[0.0; 3]; maximum.key_count()],
-                weights.inputs().transformer().rope_theta(),
+                inputs.transformer().rope_theta(),
             )?;
             let request = block_on(request::Request::upload(prepared, device))?;
             let rows = block_on(
@@ -99,12 +112,10 @@ impl<
             beside: limits.beside.max(memory.call()),
             ..limits
         };
-        // This real allocation set subtracts the memo's cost while the encoder chooses its
-        // prefix. It is retired before returning; later framework calls retain the real memo.
-        let encoder = Arc::new(text::Encoder::from_prepared(text, device.clone(), limits).await?);
+        let encoder = Arc::new(text::Encoder::from_prepared(text, device.clone(), limits)?);
         drop(reserved);
         Ok(Arc::new(Self {
-            weights,
+            inputs,
             envelope,
             device,
             encoder,
@@ -167,7 +178,7 @@ impl<
             &self.envelope,
             plan,
             positions,
-            self.weights.inputs().transformer().rope_theta(),
+            self.inputs.transformer().rope_theta(),
         )?;
         let encoded = self.device.with_device(|device| {
             let source = HostBuffer::from(bf16::to_buf(encoded).repeat(PARTS));

@@ -7,9 +7,9 @@ mod stitch;
 
 use stitch::{FrameCount, Stitch};
 
-use super::{flight::Flight, weights::Component};
-use crate::checkpoint::host_to_hbm;
-use crate::residency::{SharedDevice, block_on};
+use super::flight::{self, Flight};
+use crate::checkpoint::{borrow, host_to_hbm};
+use crate::diffusion::{SharedDevice, block_on};
 use crate::tensor::alias;
 use crate::{Hbm, entry};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::video::{
@@ -63,20 +63,17 @@ type DecoderState = [video::LayerState; video::DEPTH];
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    owner: Component<video::Decoder>,
+    model: Arc<video::Decoder<Chips, Hbm>>,
     context: Arc<video::Context>,
     device: SharedDevice,
 }
 
 impl Decoder {
-    /// Load the decoder entry, including its persistent scratch, and the tile metadata
-    /// before sizing the encoder's memory grant.
-    /// The pipeline has already placed these weights on the shared device context.
-    pub(super) async fn from_resident(
-        owner: Component<video::Decoder>,
+    /// Primes the four-chip video decoder entry and uploads tile rotation metadata on `device`.
+    pub(super) fn new(
+        model: Arc<video::Decoder<Chips, Hbm>>,
         device: SharedDevice,
     ) -> io::Result<Self> {
-        device.admit(owner.resident())?.landed().await?;
         let context = device.with_device(|device| {
             Loadable::<(
                 &mut Device,
@@ -87,7 +84,7 @@ impl Decoder {
             load_context(device).map(Arc::new)
         })?;
         Ok(Self {
-            owner,
+            model,
             context,
             device,
         })
@@ -206,19 +203,23 @@ impl Decoder {
     ) -> io::Result<Flight<Arc<Workspace>>> {
         let input: video::Latent = alias(&workspace.inputs[slot], ..)?;
         input.ready().await.map_err(io::Error::other)?;
-        let ready = self.device.admit(self.owner.resident())?.landed().await?;
         let mut flight = Flight::new(workspace, 1);
-        self.device.launch(ready, |launches, model| {
-            let work = flight.held_mut();
-            let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
-            let mut state: DecoderState = [video::LayerState::default(); video::DEPTH];
-            let accepted = launches.submit_into(
-                model,
-                entry::four,
-                (&input, &work.context.layer(), &mut state),
-                &mut output,
-            )?;
-            flight.accepted(output.into_buffer(), accepted);
+        self.device.with_device(|device| {
+            let model = borrow::<video::Decoder>(&self.model);
+            let (pixels, accepted) = {
+                let work = flight.held_mut();
+                let mut output: video::Pixels = alias(&work.pixels[slot], ..)?;
+                let mut state: DecoderState = [video::LayerState::default(); video::DEPTH];
+                let accepted = flight::submit_into(
+                    device,
+                    &model,
+                    entry::four,
+                    (&input, &work.context.layer(), &mut state),
+                    &mut output,
+                )?;
+                (output.into_buffer(), accepted)
+            };
+            flight.accepted(pixels, accepted);
             Ok(())
         })?;
         Ok(flight)

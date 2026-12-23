@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for denoiser,
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for denoiser,
 //! embedding, transformer, and text projection wrappers.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -17,14 +17,10 @@ use furiosa_opt_kernels::modules::diffusion::PairedHead;
 use furiosa_opt_kernels::tensor::mapping::Reshape;
 
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 // Model
-
-impl<E: Footprint, R: Footprint, B: Footprint, H: Footprint> Footprint for Model<E, R, B, H> {
-    const SIZE: usize = E::SIZE + R::SIZE + B::SIZE + H::SIZE;
-}
 
 impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
@@ -48,7 +44,7 @@ impl<E: Load, R: Load, B: Load, H: Load> Load for Model<E, R, B, H> {
     }
 }
 
-impl<E: Transfer, R: Transfer, B: Transfer, H: Transfer> Transfer for Model<E, R, B, H> {
+impl<E: Tree, R: Tree, B: Tree, H: Tree> Tree for Model<E, R, B, H> {
     type In<X: Memory> = Model<E::In<X>, R::In<X>, B::In<X>, H::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -119,10 +115,6 @@ impl<E: Transfer, R: Transfer, B: Transfer, H: Transfer> Transfer for Model<E, R
 
 // TiedHeads
 
-impl<T: Footprint> Footprint for TiedHeads<T> {
-    const SIZE: usize = T::SIZE;
-}
-
 impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -141,7 +133,7 @@ impl<V: Load, A: Load> Load for TiedHeads<Named<"final_layer", PairedHead<V, A>>
     }
 }
 
-impl<T: Transfer> Transfer for TiedHeads<T> {
+impl<T: Tree> Tree for TiedHeads<T> {
     type In<X: Memory> = TiedHeads<T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -173,17 +165,13 @@ impl<T: Transfer> Transfer for TiedHeads<T> {
 
 // WithSpans
 
-impl<M: Footprint> Footprint for WithSpans<M> {
-    const SIZE: usize = M::SIZE;
-}
-
 impl<M: Load> Load for WithSpans<M> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", M::load).map(Self))
     }
 }
 
-impl<M: Transfer> Transfer for WithSpans<M> {
+impl<M: Tree> Tree for WithSpans<M> {
     type In<X: Memory> = WithSpans<M::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -215,12 +203,6 @@ impl<M: Transfer> Transfer for WithSpans<M> {
 
 // Embeddings
 
-impl<Text: Footprint, Video: Footprint, Audio: Footprint, Time: Footprint> Footprint
-    for Embeddings<Text, Video, Audio, Time>
-{
-    const SIZE: usize = Text::SIZE + Video::SIZE + Audio::SIZE + Time::SIZE;
-}
-
 impl<Text: Load, Video: Load, Audio: Load, Time: Load> Load
     for Embeddings<Text, Video, Audio, Time>
 {
@@ -245,7 +227,7 @@ impl<Text: Load, Video: Load, Audio: Load, Time: Load> Load
     }
 }
 
-impl<Text: Transfer, Video: Transfer, Audio: Transfer, Time: Transfer> Transfer
+impl<Text: Tree, Video: Tree, Audio: Tree, Time: Tree> Tree
     for Embeddings<Text, Video, Audio, Time>
 {
     type In<X: Memory> = Embeddings<Text::In<X>, Video::In<X>, Audio::In<X>, Time::In<X>>;
@@ -316,17 +298,13 @@ impl<Text: Transfer, Video: Transfer, Audio: Transfer, Time: Transfer> Transfer
 
 // LiveNormalizedQkv
 
-impl<M: Footprint> Footprint for LiveNormalizedQkv<M> {
-    const SIZE: usize = M::SIZE;
-}
-
 impl<M: Load> Load for LiveNormalizedQkv<M> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", M::load).map(Self))
     }
 }
 
-impl<M: Transfer> Transfer for LiveNormalizedQkv<M> {
+impl<M: Tree> Tree for LiveNormalizedQkv<M> {
     type In<X: Memory> = LiveNormalizedQkv<M::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -358,10 +336,6 @@ impl<M: Transfer> Transfer for LiveNormalizedQkv<M> {
 
 // RefinerStack
 
-impl<Blocks: Footprint, FinalNorm: Footprint> Footprint for RefinerStack<Blocks, FinalNorm> {
-    const SIZE: usize = Blocks::SIZE + FinalNorm::SIZE;
-}
-
 impl<Blocks: Load, FinalNorm: Load> Load for RefinerStack<Blocks, FinalNorm> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -375,7 +349,7 @@ impl<Blocks: Load, FinalNorm: Load> Load for RefinerStack<Blocks, FinalNorm> {
     }
 }
 
-impl<Blocks: Transfer, FinalNorm: Transfer> Transfer for RefinerStack<Blocks, FinalNorm> {
+impl<Blocks: Tree, FinalNorm: Tree> Tree for RefinerStack<Blocks, FinalNorm> {
     type In<X: Memory> = RefinerStack<Blocks::In<X>, FinalNorm::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -420,13 +394,6 @@ impl<Blocks: Transfer, FinalNorm: Transfer> Transfer for RefinerStack<Blocks, Fi
 
 // RefinerBlock
 
-impl<Attention: Footprint, FeedForward: Footprint, Norm: Footprint, Add: Footprint> Footprint
-    for RefinerBlock<Attention, FeedForward, Norm, Add>
-{
-    const SIZE: usize =
-        Norm::SIZE + Attention::SIZE + Add::SIZE + Norm::SIZE + FeedForward::SIZE + Add::SIZE;
-}
-
 impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     for RefinerBlock<Attention, FeedForward, Norm, Add>
 {
@@ -462,7 +429,7 @@ impl<Attention: Load, FeedForward: Load, Norm: Load, Add: Load> Load
     }
 }
 
-impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> Transfer
+impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Add: Tree> Tree
     for RefinerBlock<Attention, FeedForward, Norm, Add>
 {
     type In<X: Memory> =
@@ -559,17 +526,13 @@ impl<Attention: Transfer, FeedForward: Transfer, Norm: Transfer, Add: Transfer> 
 
 // Unpositioned
 
-impl<Qkv: Footprint> Footprint for Unpositioned<Qkv> {
-    const SIZE: usize = Qkv::SIZE;
-}
-
 impl<Qkv: Load> Load for Unpositioned<Qkv> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Qkv::load).map(Self))
     }
 }
 
-impl<Qkv: Transfer> Transfer for Unpositioned<Qkv> {
+impl<Qkv: Tree> Tree for Unpositioned<Qkv> {
     type In<X: Memory> = Unpositioned<Qkv::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -601,17 +564,13 @@ impl<Qkv: Transfer> Transfer for Unpositioned<Qkv> {
 
 // UnrolledRange
 
-impl Footprint for UnrolledRange {
-    const SIZE: usize = 0;
-}
-
 impl Load for UnrolledRange {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for UnrolledRange {
+impl Tree for UnrolledRange {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -643,17 +602,13 @@ impl Transfer for UnrolledRange {
 
 // Prefix
 
-impl<M: Footprint> Footprint for Prefix<M> {
-    const SIZE: usize = M::SIZE;
-}
-
 impl<M: Load> Load for Prefix<M> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", M::load).map(Self))
     }
 }
 
-impl<M: Transfer> Transfer for Prefix<M> {
+impl<M: Tree> Tree for Prefix<M> {
     type In<X: Memory> = Prefix<M::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -685,10 +640,6 @@ impl<M: Transfer> Transfer for Prefix<M> {
 
 // BlockedHeadProjection
 
-impl<Projection: Footprint, View> Footprint for BlockedHeadProjection<Projection, View> {
-    const SIZE: usize = Projection::SIZE;
-}
-
 impl<Projection: Load, View> Load for BlockedHeadProjection<Projection, View> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -701,7 +652,7 @@ impl<Projection: Load, View> Load for BlockedHeadProjection<Projection, View> {
     }
 }
 
-impl<Projection: Transfer, View> Transfer for BlockedHeadProjection<Projection, View> {
+impl<Projection: Tree, View> Tree for BlockedHeadProjection<Projection, View> {
     type In<X: Memory> = BlockedHeadProjection<Projection::In<X>, View>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -752,17 +703,13 @@ impl<Projection: Transfer, View> Transfer for BlockedHeadProjection<Projection, 
 
 // DeferredQkv
 
-impl<Qkv: Footprint> Footprint for DeferredQkv<Qkv> {
-    const SIZE: usize = Qkv::SIZE;
-}
-
 impl<Qkv: Load> Load for DeferredQkv<Qkv> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Qkv::load).map(Self))
     }
 }
 
-impl<Qkv: Transfer> Transfer for DeferredQkv<Qkv> {
+impl<Qkv: Tree> Tree for DeferredQkv<Qkv> {
     type In<X: Memory> = DeferredQkv<Qkv::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

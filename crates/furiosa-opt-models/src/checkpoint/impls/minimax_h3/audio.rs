@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for MiniMax H3 audio
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for MiniMax H3 audio
 //! decoder and BigVGAN structs.
 
 use furiosa_opt_kernels::Named;
@@ -14,25 +14,12 @@ use furiosa_opt_std::prelude::*;
 
 use super::super::{HostReader, HostTarget, ready_vec};
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 const PROJECTED: usize = 2048;
 
 // StageChain
-
-impl<
-    S0: Footprint,
-    S1: Footprint,
-    S2: Footprint,
-    S3: Footprint,
-    S4: Footprint,
-    S5: Footprint,
-    S6: Footprint,
-> Footprint for StageChain<S0, S1, S2, S3, S4, S5, S6>
-{
-    const SIZE: usize = S0::SIZE + S1::SIZE + S2::SIZE + S3::SIZE + S4::SIZE + S5::SIZE + S6::SIZE;
-}
 
 impl<S0: Load, S1: Load, S2: Load, S3: Load, S4: Load, S5: Load, S6: Load> Load
     for StageChain<S0, S1, S2, S3, S4, S5, S6>
@@ -72,15 +59,8 @@ impl<S0: Load, S1: Load, S2: Load, S3: Load, S4: Load, S5: Load, S6: Load> Load
     }
 }
 
-impl<
-    S0: Transfer,
-    S1: Transfer,
-    S2: Transfer,
-    S3: Transfer,
-    S4: Transfer,
-    S5: Transfer,
-    S6: Transfer,
-> Transfer for StageChain<S0, S1, S2, S3, S4, S5, S6>
+impl<S0: Tree, S1: Tree, S2: Tree, S3: Tree, S4: Tree, S5: Tree, S6: Tree> Tree
+    for StageChain<S0, S1, S2, S3, S4, S5, S6>
 {
     type In<X: Memory> =
         StageChain<S0::In<X>, S1::In<X>, S2::In<X>, S3::In<X>, S4::In<X>, S5::In<X>, S6::In<X>>;
@@ -178,10 +158,6 @@ impl<
 
 // WaveformHead
 
-impl<Activation: Footprint, Waveform: Footprint> Footprint for WaveformHead<Activation, Waveform> {
-    const SIZE: usize = Activation::SIZE + Waveform::SIZE;
-}
-
 impl<Activation: Load, Waveform: Load> Load for WaveformHead<Activation, Waveform> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -198,7 +174,7 @@ impl<Activation: Load, Waveform: Load> Load for WaveformHead<Activation, Wavefor
     }
 }
 
-impl<Activation: Transfer, Waveform: Transfer> Transfer for WaveformHead<Activation, Waveform> {
+impl<Activation: Tree, Waveform: Tree> Tree for WaveformHead<Activation, Waveform> {
     type In<X: Memory> = WaveformHead<Activation::In<X>, Waveform::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -263,10 +239,6 @@ impl<Activation: Transfer, Waveform: Transfer> Transfer for WaveformHead<Activat
 
 // Folded
 
-impl<C: M, T: Footprint, B: Footprint> Footprint for Folded<C, T, B> {
-    const SIZE: usize = Coefficients::<Lifted, C1024, K7, C, T>::SIZE + B::SIZE;
-}
-
 impl<C: M + 'static, T, B> Load for Folded<C, T, B>
 where
     T: HostTarget<bf16, m![{ C }, { Layout }]>,
@@ -287,7 +259,7 @@ where
     }
 }
 
-impl<C: M, T: Transfer, B: Transfer> Transfer for Folded<C, T, B> {
+impl<C: M, T: Tree, B: Tree> Tree for Folded<C, T, B> {
     type In<X: Memory> = Folded<C, T::In<X>, B::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -428,12 +400,6 @@ impl Fold {
 
 // BigVGAN
 
-impl<Normalization: Footprint, Convolution: Footprint, Stages: Footprint, Waveform: Footprint>
-    Footprint for BigVGAN<Normalization, Convolution, Stages, Waveform>
-{
-    const SIZE: usize = Normalization::SIZE + Convolution::SIZE + Stages::SIZE + Waveform::SIZE;
-}
-
 impl<Normalization: Load, Convolution: Load, Stages: Load, Waveform: Load> Load
     for BigVGAN<Normalization, Convolution, Stages, Waveform>
 {
@@ -460,7 +426,7 @@ impl<Normalization: Load, Convolution: Load, Stages: Load, Waveform: Load> Load
     }
 }
 
-impl<Normalization: Transfer, Convolution: Transfer, Stages: Transfer, Waveform: Transfer> Transfer
+impl<Normalization: Tree, Convolution: Tree, Stages: Tree, Waveform: Tree> Tree
     for BigVGAN<Normalization, Convolution, Stages, Waveform>
 {
     type In<X: Memory> =
@@ -555,12 +521,6 @@ impl<Normalization: Transfer, Convolution: Transfer, Stages: Transfer, Waveform:
 
 // BigVganStage
 
-impl<Upsample: Footprint, Narrow: Footprint, Medium: Footprint, Wide: Footprint, Average: Footprint>
-    Footprint for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
-{
-    const SIZE: usize = Upsample::SIZE + Narrow::SIZE + Medium::SIZE + Wide::SIZE + Average::SIZE;
-}
-
 impl<Upsample: Load, Narrow: Load, Medium: Load, Wide: Load, Average: Load> Load
     for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
 {
@@ -589,8 +549,8 @@ impl<Upsample: Load, Narrow: Load, Medium: Load, Wide: Load, Average: Load> Load
     }
 }
 
-impl<Upsample: Transfer, Narrow: Transfer, Medium: Transfer, Wide: Transfer, Average: Transfer>
-    Transfer for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
+impl<Upsample: Tree, Narrow: Tree, Medium: Tree, Wide: Tree, Average: Tree> Tree
+    for BigVganStage<Upsample, Narrow, Medium, Wide, Average>
 {
     type In<X: Memory> =
         BigVganStage<Upsample::In<X>, Narrow::In<X>, Medium::In<X>, Wide::In<X>, Average::In<X>>;
@@ -678,23 +638,6 @@ impl<Upsample: Transfer, Narrow: Transfer, Medium: Transfer, Wide: Transfer, Ave
 
 // AmpBlock
 
-impl<
-    Activation: Footprint,
-    First: Footprint,
-    Second: Footprint,
-    Third: Footprint,
-    Undilated: Footprint,
-    Add: Footprint,
-> Footprint for AmpBlock<Activation, First, Second, Third, Undilated, Add>
-{
-    const SIZE: usize = 6 * Activation::SIZE
-        + First::SIZE
-        + Second::SIZE
-        + Third::SIZE
-        + 3 * Undilated::SIZE
-        + 3 * Add::SIZE;
-}
-
 impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, Add: Load> Load
     for AmpBlock<Activation, First, Second, Third, Undilated, Add>
 {
@@ -717,14 +660,8 @@ impl<Activation: Load, First: Load, Second: Load, Third: Load, Undilated: Load, 
     }
 }
 
-impl<
-    Activation: Transfer,
-    First: Transfer,
-    Second: Transfer,
-    Third: Transfer,
-    Undilated: Transfer,
-    Add: Transfer,
-> Transfer for AmpBlock<Activation, First, Second, Third, Undilated, Add>
+impl<Activation: Tree, First: Tree, Second: Tree, Third: Tree, Undilated: Tree, Add: Tree> Tree
+    for AmpBlock<Activation, First, Second, Third, Undilated, Add>
 {
     type In<X: Memory> = AmpBlock<
         Activation::In<X>,
@@ -852,17 +789,6 @@ impl<
 
 // AmpUnit
 
-impl<
-    Activation: Footprint,
-    Dilated: Footprint,
-    Next: Footprint,
-    Undilated: Footprint,
-    Add: Footprint,
-> Footprint for AmpUnit<Activation, Dilated, Next, Undilated, Add>
-{
-    const SIZE: usize = Activation::SIZE + Dilated::SIZE + Next::SIZE + Undilated::SIZE + Add::SIZE;
-}
-
 impl<Activation: Load, Dilated: Load, Next: Load, Undilated: Load, Add: Load> Load
     for AmpUnit<Activation, Dilated, Next, Undilated, Add>
 {
@@ -891,8 +817,8 @@ impl<Activation: Load, Dilated: Load, Next: Load, Undilated: Load, Add: Load> Lo
     }
 }
 
-impl<Activation: Transfer, Dilated: Transfer, Next: Transfer, Undilated: Transfer, Add: Transfer>
-    Transfer for AmpUnit<Activation, Dilated, Next, Undilated, Add>
+impl<Activation: Tree, Dilated: Tree, Next: Tree, Undilated: Tree, Add: Tree> Tree
+    for AmpUnit<Activation, Dilated, Next, Undilated, Add>
 {
     type In<X: Memory> =
         AmpUnit<Activation::In<X>, Dilated::In<X>, Next::In<X>, Undilated::In<X>, Add::In<X>>;

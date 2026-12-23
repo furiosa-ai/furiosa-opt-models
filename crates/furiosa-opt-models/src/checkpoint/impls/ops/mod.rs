@@ -1,5 +1,5 @@
-//! Stage-1 [`Load`](crate::checkpoint::Load), Stage-2 [`Transfer`](crate::checkpoint::Transfer),
-//! and [`Footprint`](crate::checkpoint::Footprint) implementations for kernel ops.
+//! Stage-1 [`Load`](crate::checkpoint::Load) and Stage-2 [`Tree`](crate::checkpoint::Tree)
+//! implementations for kernel ops.
 
 mod conv_misc;
 mod linear;

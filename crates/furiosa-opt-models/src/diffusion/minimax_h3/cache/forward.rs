@@ -1,11 +1,12 @@
 //! TeaCache launch sequencing with accepted readers and their storage retained through completion.
 
+use super::super::flight;
 use super::{
     Denoiser, Flight, Hidden, Retained, Statistics, Workspace,
     denoiser::{self, Audio, BlockSlots, EmbeddingSlots, HeadSlots, Times, Video},
     kernel, rows, stage,
 };
-use crate::residency::{Completion, block_on};
+use crate::diffusion::{Completion, block_on};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{denoiser::DEPTH, embeddings::Chips};
 use furiosa_opt_std::prelude::*;
@@ -57,27 +58,30 @@ impl<
             audio: &work.audio,
             output: &mut work.embedded,
             time: &mut work.time,
-        })
-        .await?;
+        })?;
 
-        let probe_done = self
-            .with_first_block(|launches, first| {
+        let probe_done = self.with_first_block(|device, first| {
+            let accepted = {
                 let work = flight.held_mut();
                 let time: stage::EmbeddedTime = alias(work.time.buffer(), ..)?;
-                let accepted = launches.submit_into(
+                flight::submit_into(
+                    device,
                     kernel::Modulation {
                         model: &first.0.modulation.0,
                     },
                     kernel::modulate,
                     (&time, &mut work.modulation),
                     &mut (),
-                )?;
-                flight.submitted(accepted);
+                )?
+            };
+            flight.submitted(accepted);
 
+            let accepted = {
                 let work = flight.held_mut();
                 let embedded: Hidden<R> = alias(&work.embedded, ..)?;
                 let mut probe: Hidden<R> = alias(&work.probe, ..)?;
-                let accepted = launches.submit_into(
+                flight::submit_into(
+                    device,
                     kernel::Norm {
                         model: &first.0.norm.0,
                     },
@@ -88,11 +92,11 @@ impl<
                         &mut probe,
                     ),
                     &mut (),
-                )?;
-                flight.submitted(Arc::clone(&accepted));
-                Ok(accepted)
-            })
-            .await?;
+                )?
+            };
+            flight.submitted(Arc::clone(&accepted));
+            Ok(accepted)
+        })?;
 
         let statistics = if has_previous {
             // These stateless modules have no weight tree. Launch directly on the already
@@ -169,8 +173,7 @@ impl<
                     time: &work.time,
                     output,
                 }
-            })
-            .await?;
+            })?;
             self.device().with_device(|device| {
                 let work = flight.held_mut();
                 let result: Hidden<R> = alias(&work.hidden[(DEPTH - 1) % 2], ..)?;
@@ -252,8 +255,7 @@ impl<
             time: &work.time,
             video: &mut work.velocities.0,
             audio: &mut work.velocities.1,
-        })
-        .await?;
+        })?;
         Ok((flight, cache))
     }
 }

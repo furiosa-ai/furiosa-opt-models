@@ -3,9 +3,10 @@
 //! The host adapter packs channel-major latents into time-major rows, launches the complete
 //! decoder once and trims waveform padding per channel. Numerical work stays in the Module tree.
 
-use super::{flight::Flight, weights::Component};
+use super::flight::{self, Flight};
 use crate::Hbm;
-use crate::residency::{Resident, SharedDevice, block_on};
+use crate::checkpoint::borrow;
+use crate::diffusion::{SharedDevice, block_on};
 use crate::tensor::alias;
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{audio, embeddings::Chips};
 use furiosa_opt_kernels::ops::convolution::{
@@ -13,7 +14,7 @@ use furiosa_opt_kernels::ops::convolution::{
     input::Latent as Channels,
 };
 use furiosa_opt_std::prelude::*;
-use std::io;
+use std::{io, sync::Arc};
 
 /// Contiguous FP32 architecture latents, before time-major packing and allocation padding.
 pub(super) const INPUT_SHAPE: [usize; 3] = [Stereo::SIZE, Channels::SIZE, audio::Latent::SAMPLES];
@@ -23,20 +24,16 @@ pub(super) const OUTPUT_SHAPE: [usize; 3] = [Stereo::SIZE, 1, audio::Samples::SA
 
 /// Internal component view; an exposed view additionally retains the complete pipeline owner.
 pub(super) struct Decoder {
-    _owner: Component<audio::Decoder>,
-    decoder: Resident<audio::Decoder>,
+    model: Arc<audio::Decoder<Chips, Hbm>>,
     device: SharedDevice,
 }
 
 impl Decoder {
-    /// Bind placed weights and prime the shared four-chip decoder entry before sizing
-    /// the encoder's resident-prefix grant. The cloned resident view shares the existing cells;
-    /// this adapter neither opens a device nor loads or uploads a second weight tree.
-    pub(super) async fn from_resident(
-        owner: Component<audio::Decoder>,
+    /// Primes the four-chip audio decoder entry on `device` for already uploaded weights.
+    pub(super) fn new(
+        model: Arc<audio::Decoder<Chips, Hbm>>,
         device: SharedDevice,
     ) -> io::Result<Self> {
-        device.admit(owner.resident())?.landed().await?;
         device.with_device(|device| {
             Loadable::<(&mut Device, &&audio::Decoder<Chips, &Hbm>, &audio::Input)>::load(
                 kernel::decode,
@@ -44,12 +41,7 @@ impl Decoder {
             )
             .map_err(io::Error::other)
         })?;
-        let decoder = owner.resident().clone();
-        Ok(Self {
-            _owner: owner,
-            decoder,
-            device,
-        })
+        Ok(Self { model, device })
     }
 
     /// Pack and upload checked contiguous FP32 `[2,32,207]` latents without changing values
@@ -71,15 +63,21 @@ impl Decoder {
     /// Consume uploaded device operands and return as soon as the decoder launch is accepted.
     pub(super) async fn decode(&self, input: Prepared) -> io::Result<Output> {
         let mut flight = Flight::new(input.0, 1);
-        let ready = self.device.admit(&self.decoder)?.landed().await?;
-        self.device.launch(ready, |launches, model| {
-            let work = flight.held_mut();
-            let mut waveform: audio::Output = alias(&work.waveform, ..)?;
-            let accepted =
-                launches.submit_into(model, kernel::decode, &work.input, &mut waveform)?;
-            // Record immediately after acceptance. Flight retains the input and
-            // output allocation through completion, cancellation and execution failure.
-            flight.accepted(waveform.into_buffer(), accepted);
+        self.device.with_device(|device| {
+            let model = borrow::<audio::Decoder>(&self.model);
+            let (waveform, accepted) = {
+                let work = flight.held_mut();
+                let mut waveform: audio::Output = alias(&work.waveform, ..)?;
+                let accepted = flight::submit_into(
+                    device,
+                    &model,
+                    kernel::decode,
+                    &work.input,
+                    &mut waveform,
+                )?;
+                (waveform.into_buffer(), accepted)
+            };
+            flight.accepted(waveform, accepted);
             Ok(())
         })?;
         Ok(Output(flight))

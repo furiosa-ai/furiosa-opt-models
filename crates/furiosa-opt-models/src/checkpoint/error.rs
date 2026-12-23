@@ -1,4 +1,4 @@
-//! Errors reported when parsing a checkpoint or transferring leaves between memory tiers.
+//! Errors reported when parsing a checkpoint or transferring leaves between memory spaces.
 
 use std::collections::BTreeSet;
 use std::error::Error;

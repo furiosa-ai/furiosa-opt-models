@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for diffusion,
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for diffusion,
 //! tensor-parallel, and convolution module combinators.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -18,27 +18,10 @@ use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
 use super::super::{RawPairTarget, RawReader};
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 
 // Adaptive
-
-impl<
-    Modulation: Footprint,
-    Attention: Footprint,
-    FeedForward: Footprint,
-    Norm: Footprint,
-    Gate: Footprint,
-    FeedForwardNorm: Footprint,
-> Footprint for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
-{
-    const SIZE: usize = Modulation::SIZE
-        + Attention::SIZE
-        + FeedForward::SIZE
-        + Norm::SIZE
-        + FeedForwardNorm::SIZE
-        + Gate::SIZE;
-}
 
 impl<
     Modulation: Load,
@@ -90,13 +73,13 @@ impl<
 }
 
 impl<
-    Modulation: Transfer,
-    Attention: Transfer,
-    FeedForward: Transfer,
-    Norm: Transfer,
-    Gate: Transfer,
-    FeedForwardNorm: Transfer,
-> Transfer for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
+    Modulation: Tree,
+    Attention: Tree,
+    FeedForward: Tree,
+    Norm: Tree,
+    Gate: Tree,
+    FeedForwardNorm: Tree,
+> Tree for Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>
 {
     type In<X: Memory> = Adaptive<
         Modulation::In<X>,
@@ -219,12 +202,6 @@ impl<
 
 // Head
 
-impl<Modulation: Footprint, Norm: Footprint, Projection: Footprint> Footprint
-    for Head<Modulation, Norm, Projection>
-{
-    const SIZE: usize = Modulation::SIZE + Norm::SIZE + Projection::SIZE;
-}
-
 impl<Modulation: Load, Norm: Load, Projection: Load> Load for Head<Modulation, Norm, Projection> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -245,9 +222,7 @@ impl<Modulation: Load, Norm: Load, Projection: Load> Load for Head<Modulation, N
     }
 }
 
-impl<Modulation: Transfer, Norm: Transfer, Projection: Transfer> Transfer
-    for Head<Modulation, Norm, Projection>
-{
+impl<Modulation: Tree, Norm: Tree, Projection: Tree> Tree for Head<Modulation, Norm, Projection> {
     type In<X: Memory> = Head<Modulation::In<X>, Norm::In<X>, Projection::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -321,10 +296,6 @@ impl<Modulation: Transfer, Norm: Transfer, Projection: Transfer> Transfer
 
 // PairedHead
 
-impl<Video: Footprint, Audio: Footprint> Footprint for PairedHead<Video, Audio> {
-    const SIZE: usize = Video::SIZE + Audio::SIZE;
-}
-
 impl<Video: Load, Audio: Load> Load for PairedHead<Video, Audio> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -338,7 +309,7 @@ impl<Video: Load, Audio: Load> Load for PairedHead<Video, Audio> {
     }
 }
 
-impl<Video: Transfer, Audio: Transfer> Transfer for PairedHead<Video, Audio> {
+impl<Video: Tree, Audio: Tree> Tree for PairedHead<Video, Audio> {
     type In<X: Memory> = PairedHead<Video::In<X>, Audio::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -383,17 +354,13 @@ impl<Video: Transfer, Audio: Transfer> Transfer for PairedHead<Video, Audio> {
 
 // DropExtra
 
-impl Footprint for DropExtra {
-    const SIZE: usize = 0;
-}
-
 impl Load for DropExtra {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl Transfer for DropExtra {
+impl Tree for DropExtra {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -425,17 +392,13 @@ impl Transfer for DropExtra {
 
 // RowParallel
 
-impl<L: Footprint, P: Placement> Footprint for RowParallel<L, P> {
-    const SIZE: usize = L::SIZE;
-}
-
 impl<L: Load, P: Placement> Load for RowParallel<L, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("operation", "", L::load).map(Self::new))
     }
 }
 
-impl<L: Transfer, P: Placement> Transfer for RowParallel<L, P> {
+impl<L: Tree, P: Placement> Tree for RowParallel<L, P> {
     type In<X: Memory> = RowParallel<L::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -475,17 +438,13 @@ impl<L: Transfer, P: Placement> Transfer for RowParallel<L, P> {
 
 // Gathered
 
-impl<L: Footprint, P: Placement, Strategy> Footprint for Gathered<L, P, Strategy> {
-    const SIZE: usize = L::SIZE;
-}
-
 impl<L: Load, P: Placement, Strategy> Load for Gathered<L, P, Strategy> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("operation", "", L::load).map(Self::new))
     }
 }
 
-impl<L: Transfer, P: Placement, Strategy> Transfer for Gathered<L, P, Strategy> {
+impl<L: Tree, P: Placement, Strategy> Tree for Gathered<L, P, Strategy> {
     type In<X: Memory> = Gathered<L::In<X>, P, Strategy>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -525,17 +484,13 @@ impl<L: Transfer, P: Placement, Strategy> Transfer for Gathered<L, P, Strategy> 
 
 // Exchanged
 
-impl<L: Footprint, P: Placement> Footprint for Exchanged<L, P> {
-    const SIZE: usize = L::SIZE;
-}
-
 impl<L: Load, P: Placement> Load for Exchanged<L, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("operation", "", L::load).map(Self::new))
     }
 }
 
-impl<L: Transfer, P: Placement> Transfer for Exchanged<L, P> {
+impl<L: Tree, P: Placement> Tree for Exchanged<L, P> {
     type In<X: Memory> = Exchanged<L::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -575,12 +530,6 @@ impl<L: Transfer, P: Placement> Transfer for Exchanged<L, P> {
 
 // Normalized
 
-impl<Norm: Footprint, Activation: Footprint, Conv: Footprint> Footprint
-    for Normalized<Norm, Activation, Conv>
-{
-    const SIZE: usize = Norm::SIZE + Activation::SIZE + Conv::SIZE;
-}
-
 impl<Norm: Load, Activation: Load, Conv: Load> Load for Normalized<Norm, Activation, Conv> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -601,9 +550,7 @@ impl<Norm: Load, Activation: Load, Conv: Load> Load for Normalized<Norm, Activat
     }
 }
 
-impl<Norm: Transfer, Activation: Transfer, Conv: Transfer> Transfer
-    for Normalized<Norm, Activation, Conv>
-{
+impl<Norm: Tree, Activation: Tree, Conv: Tree> Tree for Normalized<Norm, Activation, Conv> {
     type In<X: Memory> = Normalized<Norm::In<X>, Activation::In<X>, Conv::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -672,12 +619,6 @@ impl<Norm: Transfer, Activation: Transfer, Conv: Transfer> Transfer
 
 // Branch
 
-impl<First: Footprint, Norm: Footprint, Activation: Footprint, Second: Footprint> Footprint
-    for Branch<First, Norm, Activation, Second>
-{
-    const SIZE: usize = First::SIZE + Norm::SIZE + Activation::SIZE + Second::SIZE;
-}
-
 impl<First: Load, Norm: Load, Activation: Load, Second: Load> Load
     for Branch<First, Norm, Activation, Second>
 {
@@ -702,7 +643,7 @@ impl<First: Load, Norm: Load, Activation: Load, Second: Load> Load
     }
 }
 
-impl<First: Transfer, Norm: Transfer, Activation: Transfer, Second: Transfer> Transfer
+impl<First: Tree, Norm: Tree, Activation: Tree, Second: Tree> Tree
     for Branch<First, Norm, Activation, Second>
 {
     type In<X: Memory> = Branch<First::In<X>, Norm::In<X>, Activation::In<X>, Second::In<X>>;
@@ -782,12 +723,6 @@ impl<First: Transfer, Norm: Transfer, Activation: Transfer, Second: Transfer> Tr
 
 // Scale
 
-impl<Downsample: Footprint, Inner: Footprint, Upsample: Footprint> Footprint
-    for Scale<Downsample, Inner, Upsample>
-{
-    const SIZE: usize = Downsample::SIZE + Inner::SIZE + Upsample::SIZE;
-}
-
 impl<Downsample: Load, Inner: Load, Upsample: Load> Load for Scale<Downsample, Inner, Upsample> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -808,9 +743,7 @@ impl<Downsample: Load, Inner: Load, Upsample: Load> Load for Scale<Downsample, I
     }
 }
 
-impl<Downsample: Transfer, Inner: Transfer, Upsample: Transfer> Transfer
-    for Scale<Downsample, Inner, Upsample>
-{
+impl<Downsample: Tree, Inner: Tree, Upsample: Tree> Tree for Scale<Downsample, Inner, Upsample> {
     type In<X: Memory> = Scale<Downsample::In<X>, Inner::In<X>, Upsample::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -879,10 +812,6 @@ impl<Downsample: Transfer, Inner: Transfer, Upsample: Transfer> Transfer
 
 // Stage
 
-impl<Layers: Footprint, Resample: Footprint> Footprint for Stage<Layers, Resample> {
-    const SIZE: usize = Layers::SIZE + Resample::SIZE;
-}
-
 impl<Layers: Load, Resample: Load> Load for Stage<Layers, Resample> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -896,7 +825,7 @@ impl<Layers: Load, Resample: Load> Load for Stage<Layers, Resample> {
     }
 }
 
-impl<Layers: Transfer, Resample: Transfer> Transfer for Stage<Layers, Resample> {
+impl<Layers: Tree, Resample: Tree> Tree for Stage<Layers, Resample> {
     type In<X: Memory> = Stage<Layers::In<X>, Resample::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -945,12 +874,6 @@ impl<Layers: Transfer, Resample: Transfer> Transfer for Stage<Layers, Resample> 
 
 // ConvNext
 
-impl<Conv: Footprint, Norm: Footprint, FeedForward: Footprint, Add: Footprint> Footprint
-    for ConvNext<Conv, Norm, FeedForward, Add>
-{
-    const SIZE: usize = Conv::SIZE + Norm::SIZE + FeedForward::SIZE + Add::SIZE;
-}
-
 impl<Conv: Load, Norm: Load, FeedForward: Load, Add: Load> Load
     for ConvNext<Conv, Norm, FeedForward, Add>
 {
@@ -975,7 +898,7 @@ impl<Conv: Load, Norm: Load, FeedForward: Load, Add: Load> Load
     }
 }
 
-impl<Conv: Transfer, Norm: Transfer, FeedForward: Transfer, Add: Transfer> Transfer
+impl<Conv: Tree, Norm: Tree, FeedForward: Tree, Add: Tree> Tree
     for ConvNext<Conv, Norm, FeedForward, Add>
 {
     type In<X: Memory> = ConvNext<Conv::In<X>, Norm::In<X>, FeedForward::In<X>, Add::In<X>>;
@@ -1055,12 +978,6 @@ impl<Conv: Transfer, Norm: Transfer, FeedForward: Transfer, Add: Transfer> Trans
 
 // Stack
 
-impl<First: Footprint, Layer: Footprint, const REPEATS: usize> Footprint
-    for Stack<First, Layer, REPEATS>
-{
-    const SIZE: usize = First::SIZE + <[Layer; REPEATS] as Footprint>::SIZE;
-}
-
 impl<First: Load, Layer: Load, const REPEATS: usize> Load for Stack<First, Layer, REPEATS> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1074,9 +991,7 @@ impl<First: Load, Layer: Load, const REPEATS: usize> Load for Stack<First, Layer
     }
 }
 
-impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
-    for Stack<First, Layer, REPEATS>
-{
+impl<First: Tree, Layer: Tree, const REPEATS: usize> Tree for Stack<First, Layer, REPEATS> {
     type In<X: Memory> = Stack<First::In<X>, Layer::In<X>, REPEATS>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -1086,7 +1001,7 @@ impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
     ) -> Result<Self::In<To>, LoadError> {
         let first = path.push("first", |p| First::map::<From, To, O>(&from.first, op, p))?;
         let layers = path.push("layers", |p| {
-            <[Layer; REPEATS] as Transfer>::map::<From, To, O>(&from.layers, op, p)
+            <[Layer; REPEATS] as Tree>::map::<From, To, O>(&from.layers, op, p)
         })?;
         Ok(Stack { first, layers })
     }
@@ -1101,7 +1016,7 @@ impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
             First::zip::<Base, Patch, Out, O>(&base.first, &patch.first, op, p)
         })?;
         let layers = path.push("layers", |p| {
-            <[Layer; REPEATS] as Transfer>::zip::<Base, Patch, Out, O>(
+            <[Layer; REPEATS] as Tree>::zip::<Base, Patch, Out, O>(
                 &base.layers,
                 &patch.layers,
                 op,
@@ -1121,7 +1036,7 @@ impl<First: Transfer, Layer: Transfer, const REPEATS: usize> Transfer
             First::overwrite::<Target, Patch, O>(&mut target.first, &patch.first, op, p)
         })?;
         path.push("layers", |p| {
-            <[Layer; REPEATS] as Transfer>::overwrite::<Target, Patch, O>(
+            <[Layer; REPEATS] as Tree>::overwrite::<Target, Patch, O>(
                 &mut target.layers,
                 &patch.layers,
                 op,
@@ -1193,12 +1108,6 @@ fn filter_bands<X: M>(
     ))
 }
 
-impl<C: AxisName, X: M, U: Footprint, D: Footprint, I: Footprint, F: Footprint> Footprint
-    for AntiAliased<C, X, U, D, I, F>
-{
-    const SIZE: usize = U::SIZE + I::SIZE + I::SIZE + F::SIZE + D::SIZE;
-}
-
 impl<C: AxisName, X: M + 'static, U, D, I, F> Load for AntiAliased<C, X, U, D, I, F>
 where
     (U, D): RawPairTarget<bf16, bf16>,
@@ -1227,9 +1136,7 @@ where
     }
 }
 
-impl<C: AxisName, X: M, U: Transfer, D: Transfer, I: Transfer, F: Transfer> Transfer
-    for AntiAliased<C, X, U, D, I, F>
-{
+impl<C: AxisName, X: M, U: Tree, D: Tree, I: Tree, F: Tree> Tree for AntiAliased<C, X, U, D, I, F> {
     type In<T: Memory> = AntiAliased<C, X, U::In<T>, D::In<T>, I::In<T>, F::In<T>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

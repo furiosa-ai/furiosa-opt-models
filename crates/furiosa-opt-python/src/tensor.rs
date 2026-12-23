@@ -818,7 +818,7 @@ impl State {
     }
 }
 
-enum TensorTier {
+enum TensorMemory {
     Storage(furiosa_opt_models::Tensor<furiosa_opt_models::Storage>),
     Host {
         buffer: Arc<Mutex<prelude::HostBuffer>>,
@@ -833,12 +833,12 @@ enum TensorTier {
     },
 }
 
-/// Three-tier runtime-typed tensor (`Tensor[Storage]`, `Tensor[Host]`, or `Tensor[Hbm]`) of dtype
+/// Runtime-typed tensor (`Tensor[Storage]`, `Tensor[Host]`, or `Tensor[Hbm]`) of dtype
 /// `bool`, `uint8`, `int8`, `int16`, `int32`, `int64`, `float16`, `bfloat16`, `float32`,
 /// `float64`, `float8_e4m3fn` or `float8_e5m2`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(super) struct Tensor(TensorTier);
+pub(super) struct Tensor(TensorMemory);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -847,8 +847,8 @@ impl Tensor {
     #[getter]
     fn shape(&self) -> Vec<usize> {
         match &self.0 {
-            TensorTier::Storage(tensor) => tensor.shape().to_vec(),
-            TensorTier::Host { shape, .. } | TensorTier::Hbm { shape, .. } => shape.clone(),
+            TensorMemory::Storage(tensor) => tensor.shape().to_vec(),
+            TensorMemory::Host { shape, .. } | TensorMemory::Hbm { shape, .. } => shape.clone(),
         }
     }
 
@@ -856,8 +856,8 @@ impl Tensor {
     #[getter]
     fn dtype(&self) -> Element {
         match &self.0 {
-            TensorTier::Storage(tensor) => Element(tensor.dtype()),
-            TensorTier::Host { dtype, .. } | TensorTier::Hbm { dtype, .. } => Element(*dtype),
+            TensorMemory::Storage(tensor) => Element(tensor.dtype()),
+            TensorMemory::Host { dtype, .. } | TensorMemory::Hbm { dtype, .. } => Element(*dtype),
         }
     }
 
@@ -1069,7 +1069,7 @@ impl Tensor {
         if bytes > buffer.inner.size() {
             return Err(PyValueError::new_err("tensor exceeds device storage"));
         }
-        Ok(Self(TensorTier::Hbm {
+        Ok(Self(TensorMemory::Hbm {
             buffer: buffer.inner.alias(..bytes).map_err(Error::from)?,
             shape,
             dtype: dtype.0,
@@ -1159,7 +1159,7 @@ impl Tensor {
         #[gen_stub(override_type(type_repr = "Tensor[Host] | None"))] out: Option<&Tensor>,
     ) -> PyResult<Py<PyAny>> {
         match &self.0 {
-            TensorTier::Storage(inner) => {
+            TensorMemory::Storage(inner) => {
                 if out.is_some() {
                     return Err(PyTypeError::new_err(
                         "to_host() on a Storage tensor does not accept out",
@@ -1167,7 +1167,7 @@ impl Tensor {
                 }
                 Py::new(py, Self::storage_to_host(inner, py)?).map(Py::into_any)
             }
-            TensorTier::Hbm {
+            TensorMemory::Hbm {
                 buffer,
                 shape,
                 dtype,
@@ -1188,7 +1188,7 @@ impl Tensor {
                 let _ = Self::submit_to_host(py, buffer, shape, *dtype, context, &host)?;
                 Py::new(py, host).map(Py::into_any)
             }
-            TensorTier::Host { .. } => Err(PyTypeError::new_err("tensor is already in Host")),
+            TensorMemory::Host { .. } => Err(PyTypeError::new_err("tensor is already in Host")),
         }
     }
 
@@ -1213,9 +1213,11 @@ impl Tensor {
         #[gen_stub(override_type(type_repr = "Tensor[Hbm] | None"))] out: Option<&Tensor>,
     ) -> PyResult<Py<PyAny>> {
         match &self.0 {
-            TensorTier::Hbm { .. } => Err(PyTypeError::new_err("tensor is already in Hbm")),
-            TensorTier::Storage(inner) => Self::storage_to_host(inner, py)?.to_hbm(py, device, out),
-            TensorTier::Host {
+            TensorMemory::Hbm { .. } => Err(PyTypeError::new_err("tensor is already in Hbm")),
+            TensorMemory::Storage(inner) => {
+                Self::storage_to_host(inner, py)?.to_hbm(py, device, out)
+            }
+            TensorMemory::Host {
                 buffer,
                 shape,
                 dtype,
@@ -1245,7 +1247,7 @@ impl Tensor {
         let row = Element(dtype).bytes(&shape[1..])?;
         let mut sliced = shape.to_vec();
         sliced[0] = rows.slicelength;
-        Ok(Self(TensorTier::Hbm {
+        Ok(Self(TensorMemory::Hbm {
             buffer: buffer
                 .alias(start * row..(start + rows.slicelength) * row)
                 .map_err(Error::from)?,
@@ -1260,14 +1262,14 @@ impl Tensor {
     pub(super) fn from_storage(
         tensor: furiosa_opt_models::Tensor<furiosa_opt_models::Storage>,
     ) -> Self {
-        Self(TensorTier::Storage(tensor))
+        Self(TensorMemory::Storage(tensor))
     }
 
     pub(super) fn as_storage(
         &self,
     ) -> PyResult<&furiosa_opt_models::Tensor<furiosa_opt_models::Storage>> {
         match &self.0 {
-            TensorTier::Storage(tensor) => Ok(tensor),
+            TensorMemory::Storage(tensor) => Ok(tensor),
             _ => Err(PyTypeError::new_err("expected a Storage Tensor")),
         }
     }
@@ -1277,7 +1279,7 @@ impl Tensor {
         shape: Vec<usize>,
         dtype: Dtype,
     ) -> Self {
-        Self(TensorTier::Host {
+        Self(TensorMemory::Host {
             buffer: Arc::new(Mutex::new(buffer)),
             shape,
             dtype,
@@ -1286,7 +1288,7 @@ impl Tensor {
 
     pub(super) fn as_host(&self) -> PyResult<(&Arc<Mutex<prelude::HostBuffer>>, &[usize], Dtype)> {
         match &self.0 {
-            TensorTier::Host {
+            TensorMemory::Host {
                 buffer,
                 shape,
                 dtype,
@@ -1307,7 +1309,7 @@ impl Tensor {
 
     pub(super) fn as_hbm(&self) -> PyResult<(&prelude::HbmBuffer, &[usize], Dtype, &Shared)> {
         match &self.0 {
-            TensorTier::Hbm {
+            TensorMemory::Hbm {
                 buffer,
                 shape,
                 dtype,
@@ -1338,7 +1340,7 @@ impl Tensor {
     ) -> Self {
         let shape = tensor.shape().to_vec();
         let dtype = tensor.dtype();
-        Self(TensorTier::Hbm {
+        Self(TensorMemory::Hbm {
             buffer: tensor.into_buffer(),
             shape,
             dtype,

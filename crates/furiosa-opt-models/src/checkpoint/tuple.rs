@@ -1,4 +1,4 @@
-//! Structural [`Load`], [`Transfer`], and [`Footprint`] impls for weightless markers,
+//! Structural [`Load`] and [`Tree`] impls for weightless markers,
 //! [`Named`], fixed-size arrays, optional subtrees, and tuples up to arity 6.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
@@ -6,13 +6,7 @@ use std::marker::PhantomData;
 
 use furiosa_opt_kernels::Named;
 
-use super::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
-};
-
-impl Footprint for () {
-    const SIZE: usize = 0;
-}
+use super::{Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp};
 
 impl Load for () {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
@@ -20,7 +14,7 @@ impl Load for () {
     }
 }
 
-impl Transfer for () {
+impl Tree for () {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -48,10 +42,6 @@ impl Transfer for () {
     ) -> Result<(), LoadError> {
         Ok(())
     }
-}
-
-impl<T: ?Sized> Footprint for PhantomData<T> {
-    const SIZE: usize = 0;
 }
 
 impl<T: ?Sized> Load for PhantomData<T> {
@@ -60,7 +50,7 @@ impl<T: ?Sized> Load for PhantomData<T> {
     }
 }
 
-impl<T: ?Sized> Transfer for PhantomData<T> {
+impl<T: ?Sized> Tree for PhantomData<T> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -90,17 +80,13 @@ impl<T: ?Sized> Transfer for PhantomData<T> {
     }
 }
 
-impl<const NAME: &'static str, T: Footprint> Footprint for Named<NAME, T> {
-    const SIZE: usize = T::SIZE;
-}
-
 impl<const NAME: &'static str, T: Load> Load for Named<NAME, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field(NAME, NAME, T::load).map(Named))
     }
 }
 
-impl<const NAME: &'static str, T: Transfer> Transfer for Named<NAME, T> {
+impl<const NAME: &'static str, T: Tree> Tree for Named<NAME, T> {
     type In<X: Memory> = Named<NAME, T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -136,10 +122,6 @@ impl<const NAME: &'static str, T: Transfer> Transfer for Named<NAME, T> {
     }
 }
 
-impl<T: Footprint, const N: usize> Footprint for [T; N] {
-    const SIZE: usize = N * T::SIZE;
-}
-
 impl<T: Load, const N: usize> Load for [T; N] {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -161,7 +143,7 @@ impl<T: Load, const N: usize> Load for [T; N] {
     }
 }
 
-impl<T: Transfer, const N: usize> Transfer for [T; N] {
+impl<T: Tree, const N: usize> Tree for [T; N] {
     type In<X: Memory> = [T::In<X>; N];
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -216,7 +198,7 @@ impl<T: Transfer, const N: usize> Transfer for [T; N] {
     }
 }
 
-impl<T: Transfer> Transfer for Option<T> {
+impl<T: Tree> Tree for Option<T> {
     type In<X: Memory> = Option<T::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -238,7 +220,7 @@ impl<T: Transfer> Transfer for Option<T> {
         match (base, patch) {
             (Some(b), Some(d)) => T::zip::<Base, Patch, Out, O>(b, d, op, path).map(Some),
             (None, None) => Ok(None),
-            _ => panic!("mismatched Option variants in Transfer::zip"),
+            _ => panic!("mismatched Option variants in Tree::zip"),
         }
     }
 
@@ -251,13 +233,9 @@ impl<T: Transfer> Transfer for Option<T> {
         match (target, patch) {
             (Some(t), Some(d)) => T::overwrite::<Target, Patch, O>(t, d, op, path),
             (None, None) => Ok(()),
-            _ => panic!("mismatched Option variants in Transfer::overwrite"),
+            _ => panic!("mismatched Option variants in Tree::overwrite"),
         }
     }
-}
-
-impl<A: Footprint, B: Footprint> Footprint for (A, B) {
-    const SIZE: usize = A::SIZE + B::SIZE;
 }
 
 impl<A: Load, B: Load> Load for (A, B) {
@@ -274,7 +252,7 @@ impl<A: Load, B: Load> Load for (A, B) {
     }
 }
 
-impl<A: Transfer, B: Transfer> Transfer for (A, B) {
+impl<A: Tree, B: Tree> Tree for (A, B) {
     type In<X: Memory> = (A::In<X>, B::In<X>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -317,10 +295,6 @@ impl<A: Transfer, B: Transfer> Transfer for (A, B) {
     }
 }
 
-impl<A: Footprint, B: Footprint, C: Footprint> Footprint for (A, B, C) {
-    const SIZE: usize = A::SIZE + B::SIZE + C::SIZE;
-}
-
 impl<A: Load, B: Load, C: Load> Load for (A, B, C) {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -336,7 +310,7 @@ impl<A: Load, B: Load, C: Load> Load for (A, B, C) {
     }
 }
 
-impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
+impl<A: Tree, B: Tree, C: Tree> Tree for (A, B, C) {
     type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -386,10 +360,6 @@ impl<A: Transfer, B: Transfer, C: Transfer> Transfer for (A, B, C) {
     }
 }
 
-impl<A: Footprint, B: Footprint, C: Footprint, D: Footprint> Footprint for (A, B, C, D) {
-    const SIZE: usize = A::SIZE + B::SIZE + C::SIZE + D::SIZE;
-}
-
 impl<A: Load, B: Load, C: Load, D: Load> Load for (A, B, C, D) {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -406,7 +376,7 @@ impl<A: Load, B: Load, C: Load, D: Load> Load for (A, B, C, D) {
     }
 }
 
-impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, D) {
+impl<A: Tree, B: Tree, C: Tree, D: Tree> Tree for (A, B, C, D) {
     type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -463,12 +433,6 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer> Transfer for (A, B, C, 
     }
 }
 
-impl<A: Footprint, B: Footprint, C: Footprint, D: Footprint, E: Footprint> Footprint
-    for (A, B, C, D, E)
-{
-    const SIZE: usize = A::SIZE + B::SIZE + C::SIZE + D::SIZE + E::SIZE;
-}
-
 impl<A: Load, B: Load, C: Load, D: Load, E: Load> Load for (A, B, C, D, E) {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -486,7 +450,7 @@ impl<A: Load, B: Load, C: Load, D: Load, E: Load> Load for (A, B, C, D, E) {
     }
 }
 
-impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer for (A, B, C, D, E) {
+impl<A: Tree, B: Tree, C: Tree, D: Tree, E: Tree> Tree for (A, B, C, D, E) {
     type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -550,12 +514,6 @@ impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer> Transfer f
     }
 }
 
-impl<A: Footprint, B: Footprint, C: Footprint, D: Footprint, E: Footprint, F: Footprint> Footprint
-    for (A, B, C, D, E, F)
-{
-    const SIZE: usize = A::SIZE + B::SIZE + C::SIZE + D::SIZE + E::SIZE + F::SIZE;
-}
-
 impl<A: Load, B: Load, C: Load, D: Load, E: Load, F: Load> Load for (A, B, C, D, E, F) {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -574,9 +532,7 @@ impl<A: Load, B: Load, C: Load, D: Load, E: Load, F: Load> Load for (A, B, C, D,
     }
 }
 
-impl<A: Transfer, B: Transfer, C: Transfer, D: Transfer, E: Transfer, F: Transfer> Transfer
-    for (A, B, C, D, E, F)
-{
+impl<A: Tree, B: Tree, C: Tree, D: Tree, E: Tree, F: Tree> Tree for (A, B, C, D, E, F) {
     type In<X: Memory> = (A::In<X>, B::In<X>, C::In<X>, D::In<X>, E::In<X>, F::In<X>);
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(

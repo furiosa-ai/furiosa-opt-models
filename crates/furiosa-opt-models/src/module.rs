@@ -40,7 +40,7 @@ pub(crate) mod entry {
 #[cfg(test)]
 mod tests {
     use super::entry;
-    use crate::residency::Completion;
+    use crate::diffusion::Completion;
     use furiosa_opt_kernels::Module;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::DeviceOutput;

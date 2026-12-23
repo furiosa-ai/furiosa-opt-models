@@ -117,12 +117,6 @@ struct Context {
     runtime: Runtime,
 }
 
-impl furiosa_opt_models::residency::DeviceContext for Context {
-    fn device(&mut self) -> &mut Device {
-        &mut self.device
-    }
-}
-
 impl Context {
     /// Opens a device on the first of `placements` that is free, with the runtime that drives it.
     fn open(placements: impl ToPlacements) -> Result<Shared, Error> {

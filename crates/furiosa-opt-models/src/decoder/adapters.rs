@@ -250,21 +250,21 @@ impl AdapterBacking {
     fn storage(&self) -> &StagedSource {
         match self {
             Self::Storage(source) => source.as_ref(),
-            Self::Host(_) | Self::Hbm(_) => unreachable!("storage tier holds a checkpoint"),
+            Self::Host(_) | Self::Hbm(_) => unreachable!("storage memory holds a checkpoint"),
         }
     }
 
     fn host(&self) -> &dyn LoadedHostAdapter {
         match self {
             Self::Host(loaded) => loaded.as_ref(),
-            Self::Storage(_) | Self::Hbm(_) => unreachable!("host tier holds host weights"),
+            Self::Storage(_) | Self::Hbm(_) => unreachable!("host memory holds host weights"),
         }
     }
 
     fn hbm(&self) -> &dyn LoadedHbmAdapter {
         match self {
             Self::Hbm(loaded) => loaded.as_ref(),
-            Self::Storage(_) | Self::Host(_) => unreachable!("HBM tier holds device weights"),
+            Self::Storage(_) | Self::Host(_) => unreachable!("HBM memory holds device weights"),
         }
     }
 
@@ -352,29 +352,29 @@ impl<A: Send + Sync + 'static> LoadedHbmAdapter for OpaqueHbm<A> {
     }
 }
 
-/// A LoRA adapter parameterized by memory tier ([`Storage`], [`Host`], or [`Hbm`]).
+/// A LoRA adapter parameterized by memory ([`Storage`], [`Host`], or [`Hbm`]).
 pub struct Adapter<M = Hbm> {
     backing: AdapterBacking,
-    _tier: PhantomData<M>,
+    _memory: PhantomData<M>,
 }
 
 impl<M> Clone for Adapter<M> {
     fn clone(&self) -> Self {
         Self {
             backing: self.backing.clone(),
-            _tier: PhantomData,
+            _memory: PhantomData,
         }
     }
 }
 
 impl<M> fmt::Debug for Adapter<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let tier = match self.backing {
+        let memory = match self.backing {
             AdapterBacking::Storage(_) => "Storage",
             AdapterBacking::Host(_) => "Host",
             AdapterBacking::Hbm(_) => "Hbm",
         };
-        formatter.debug_tuple("Adapter").field(&tier).finish()
+        formatter.debug_tuple("Adapter").field(&memory).finish()
     }
 }
 
@@ -402,7 +402,7 @@ impl Adapter<Storage> {
                 served: Arc::new(TypedServed::<T>(PhantomData)),
                 checkpoint: checkpoint.clone(),
             })),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 
@@ -412,7 +412,7 @@ impl Adapter<Storage> {
         let loaded = source.served.load_host(&source.checkpoint)?;
         Ok(Adapter {
             backing: AdapterBacking::Host(loaded),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 
@@ -422,7 +422,7 @@ impl Adapter<Storage> {
         let loaded = source.served.load_hbm(&source.checkpoint, device)?;
         Ok(Adapter {
             backing: AdapterBacking::Hbm(loaded),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 }
@@ -433,7 +433,7 @@ impl Adapter<Host> {
         let loaded = self.backing.host().to_hbm(device)?;
         Ok(Adapter {
             backing: AdapterBacking::Hbm(loaded),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 }
@@ -443,7 +443,7 @@ impl Adapter<Hbm> {
     pub fn new<A: Send + Sync + 'static>(tree: A) -> Self {
         Self {
             backing: AdapterBacking::Hbm(Arc::new(OpaqueHbm(tree))),
-            _tier: PhantomData,
+            _memory: PhantomData,
         }
     }
 
@@ -454,7 +454,7 @@ impl Adapter<Hbm> {
     {
         Self {
             backing: AdapterBacking::Hbm(Arc::new(TypedHbm::<T> { tree })),
-            _tier: PhantomData,
+            _memory: PhantomData,
         }
     }
 
@@ -463,7 +463,7 @@ impl Adapter<Hbm> {
         let loaded = self.backing.hbm().to_host(device)?;
         Ok(Adapter {
             backing: AdapterBacking::Host(loaded),
-            _tier: PhantomData,
+            _memory: PhantomData,
         })
     }
 
@@ -586,10 +586,10 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
-    /// Three-tier adapters transition across `Storage`, `Host`, and `Hbm`, preserve handle
+    /// Adapters transition across `Storage`, `Host`, and `Hbm`, preserve handle
     /// identity under `PartialEq`, and refuse invalid configs or mismatched model downcasts.
     #[test]
-    fn transitions_adapter_across_memory_tiers() -> io::Result<()> {
+    fn transitions_adapter_across_memories() -> io::Result<()> {
         assert_send_sync::<Adapter<Storage>>();
         assert_send_sync::<Adapter<Host>>();
         assert_send_sync::<Adapter<Hbm>>();

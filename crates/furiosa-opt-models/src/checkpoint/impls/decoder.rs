@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for decoder root
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for decoder root
 //! structs and config-derived rotary/paging tables.
 
 use std::f32::consts::FRAC_PI_2;
@@ -27,19 +27,13 @@ use serde::Deserialize;
 
 use crate::checkpoint::quantization::nvfp4_scales;
 use crate::checkpoint::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
+    Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
 use crate::config;
 use crate::config::scaling::{Spectra, Spectrum};
 use crate::tensor::{Delta, Source, Storage};
 
 // ForCausalLM
-
-impl<G: Geometry, Inner: Footprint, Head: Footprint, P> Footprint
-    for ForCausalLM<G, Inner, Head, P>
-{
-    const SIZE: usize = Inner::SIZE + Head::SIZE;
-}
 
 impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Head, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
@@ -74,7 +68,7 @@ impl<G: Geometry, Inner: Load, Head: Load, P> Load for ForCausalLM<G, Inner, Hea
     }
 }
 
-impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G, Inner, Head, P> {
+impl<G: Geometry, Inner: Tree, Head: Tree, P> Tree for ForCausalLM<G, Inner, Head, P> {
     type In<X: Memory> = ForCausalLM<G, Inner::In<X>, Head::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -131,10 +125,6 @@ impl<G: Geometry, Inner: Transfer, Head: Transfer, P> Transfer for ForCausalLM<G
 
 // Model
 
-impl<G: Geometry, Body: Footprint, Rotary: Footprint, P> Footprint for Model<G, Body, Rotary, P> {
-    const SIZE: usize = Body::SIZE + Rotary::SIZE;
-}
-
 impl<G: Geometry, Body: Load, Rotary: Load, P> Load for Model<G, Body, Rotary, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -153,7 +143,7 @@ impl<G: Geometry, Body: Load, Rotary: Load, P> Load for Model<G, Body, Rotary, P
     }
 }
 
-impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Body, Rotary, P> {
+impl<G: Geometry, Body: Tree, Rotary: Tree, P> Tree for Model<G, Body, Rotary, P> {
     type In<X: Memory> = Model<G, Body::In<X>, Rotary::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -210,12 +200,6 @@ impl<G: Geometry, Body: Transfer, Rotary: Transfer, P> Transfer for Model<G, Bod
 
 // ForSequenceClassification
 
-impl<G: Geometry, Inner: Footprint, Score: Footprint, P> Footprint
-    for ForSequenceClassification<G, Inner, Score, P>
-{
-    const SIZE: usize = Inner::SIZE + Score::SIZE;
-}
-
 impl<G: Geometry, Inner: Load, Score: Load, P> Load
     for ForSequenceClassification<G, Inner, Score, P>
 {
@@ -234,7 +218,7 @@ impl<G: Geometry, Inner: Load, Score: Load, P> Load
     }
 }
 
-impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
+impl<G: Geometry, Inner: Tree, Score: Tree, P> Tree
     for ForSequenceClassification<G, Inner, Score, P>
 {
     type In<X: Memory> = ForSequenceClassification<G, Inner::In<X>, Score::In<X>, P>;
@@ -291,10 +275,6 @@ impl<G: Geometry, Inner: Transfer, Score: Transfer, P> Transfer
 
 // GatheredLogits
 
-impl<Projection: Footprint, P> Footprint for GatheredLogits<Projection, P> {
-    const SIZE: usize = Projection::SIZE;
-}
-
 impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -307,7 +287,7 @@ impl<Projection: Load, P> Load for GatheredLogits<Projection, P> {
     }
 }
 
-impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
+impl<Projection: Tree, P> Tree for GatheredLogits<Projection, P> {
     type In<X: Memory> = GatheredLogits<Projection::In<X>, P>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -358,10 +338,6 @@ impl<Projection: Transfer, P> Transfer for GatheredLogits<Projection, P> {
 
 // ProjectedHeads
 
-impl<Projection: Footprint, View> Footprint for ProjectedHeads<Projection, View> {
-    const SIZE: usize = Projection::SIZE;
-}
-
 impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -374,7 +350,7 @@ impl<Projection: Load, View> Load for ProjectedHeads<Projection, View> {
     }
 }
 
-impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
+impl<Projection: Tree, View> Tree for ProjectedHeads<Projection, View> {
     type In<X: Memory> = ProjectedHeads<Projection::In<X>, View>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -425,10 +401,6 @@ impl<Projection: Transfer, View> Transfer for ProjectedHeads<Projection, View> {
 
 // HeadNorm
 
-impl<Heads: Footprint, Norm: Footprint> Footprint for HeadNorm<Heads, Norm> {
-    const SIZE: usize = Heads::SIZE + Norm::SIZE;
-}
-
 impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -442,7 +414,7 @@ impl<Heads: Load, Norm: Load> Load for HeadNorm<Heads, Norm> {
     }
 }
 
-impl<Heads: Transfer, Norm: Transfer> Transfer for HeadNorm<Heads, Norm> {
+impl<Heads: Tree, Norm: Tree> Tree for HeadNorm<Heads, Norm> {
     type In<X: Memory> = HeadNorm<Heads::In<X>, Norm::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -487,17 +459,13 @@ impl<Heads: Transfer, Norm: Transfer> Transfer for HeadNorm<Heads, Norm> {
 
 // Scaled
 
-impl<Op: Footprint> Footprint for Scaled<Op> {
-    const SIZE: usize = Op::SIZE;
-}
-
 impl<Op: Load> Load for Scaled<Op> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| l.field("0", "", Op::load).map(Self))
     }
 }
 
-impl<Op: Transfer> Transfer for Scaled<Op> {
+impl<Op: Tree> Tree for Scaled<Op> {
     type In<X: Memory> = Scaled<Op::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -535,10 +503,6 @@ impl<Op: Transfer> Transfer for Scaled<Op> {
 
 // qwen3::fp8::ForCausalLM
 
-impl<Inner: Footprint> Footprint for qwen3::fp8::ForCausalLM<Inner> {
-    const SIZE: usize = Inner::SIZE;
-}
-
 impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -548,7 +512,7 @@ impl<Inner: Load> Load for qwen3::fp8::ForCausalLM<Inner> {
     }
 }
 
-impl<Inner: Transfer> Transfer for qwen3::fp8::ForCausalLM<Inner> {
+impl<Inner: Tree> Tree for qwen3::fp8::ForCausalLM<Inner> {
     type In<X: Memory> = qwen3::fp8::ForCausalLM<Inner::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -586,10 +550,6 @@ impl<Inner: Transfer> Transfer for qwen3::fp8::ForCausalLM<Inner> {
 
 // llama::fp8::ForCausalLM
 
-impl<Inner: Footprint> Footprint for llama::fp8::ForCausalLM<Inner> {
-    const SIZE: usize = Inner::SIZE;
-}
-
 impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -599,7 +559,7 @@ impl<Inner: Load> Load for llama::fp8::ForCausalLM<Inner> {
     }
 }
 
-impl<Inner: Transfer> Transfer for llama::fp8::ForCausalLM<Inner> {
+impl<Inner: Tree> Tree for llama::fp8::ForCausalLM<Inner> {
     type In<X: Memory> = llama::fp8::ForCausalLM<Inner::In<X>>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -659,10 +619,6 @@ fn validate_calibration(loader: &mut Loader<'_>) -> Result<llama::nvfp4::Calibra
     children.node(all_ok.then_some(llama::nvfp4::Calibration))
 }
 
-impl Footprint for llama::nvfp4::Calibration {
-    const SIZE: usize = 0;
-}
-
 impl Load for llama::nvfp4::Calibration {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| match l.is_optional() {
@@ -672,7 +628,7 @@ impl Load for llama::nvfp4::Calibration {
     }
 }
 
-impl Transfer for llama::nvfp4::Calibration {
+impl Tree for llama::nvfp4::Calibration {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -702,13 +658,6 @@ impl Transfer for llama::nvfp4::Calibration {
     }
 }
 
-impl<Mode: llama::nvfp4::Mode, X: Memory> Footprint for llama::nvfp4::ForCausalLM<Mode, X>
-where
-    Nvfp4Inner<X>: Footprint,
-{
-    const SIZE: usize = Nvfp4Inner::<X>::SIZE + llama::nvfp4::Calibration::SIZE;
-}
-
 impl<Mode: llama::nvfp4::Mode, X: Memory> Load for llama::nvfp4::ForCausalLM<Mode, X>
 where
     Nvfp4Inner<X>: Load,
@@ -730,7 +679,7 @@ where
     }
 }
 
-impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm> {
+impl<Mode: llama::nvfp4::Mode> Tree for llama::nvfp4::ForCausalLM<Mode, Hbm> {
     type In<X: Memory> = llama::nvfp4::ForCausalLM<Mode, X>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -739,7 +688,7 @@ impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm>
         path: &mut Path,
     ) -> Result<Self::In<To>, LoadError> {
         let model = path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Transfer>::map::<From, To, O>(&from.model, op, p)
+            <Nvfp4Inner<Hbm> as Tree>::map::<From, To, O>(&from.model, op, p)
         })?;
         let calibration = path.push("calibration", |p| {
             llama::nvfp4::Calibration::map::<From, To, O>(&from.calibration, op, p)
@@ -758,12 +707,7 @@ impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm>
         path: &mut Path,
     ) -> Result<Self::In<Out>, LoadError> {
         let model = path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Transfer>::zip::<Base, Patch, Out, O>(
-                &base.model,
-                &patch.model,
-                op,
-                p,
-            )
+            <Nvfp4Inner<Hbm> as Tree>::zip::<Base, Patch, Out, O>(&base.model, &patch.model, op, p)
         })?;
         let calibration = path.push("calibration", |p| {
             llama::nvfp4::Calibration::zip::<Base, Patch, Out, O>(
@@ -787,7 +731,7 @@ impl<Mode: llama::nvfp4::Mode> Transfer for llama::nvfp4::ForCausalLM<Mode, Hbm>
         path: &mut Path,
     ) -> Result<(), LoadError> {
         path.push("model", |p| {
-            <Nvfp4Inner<Hbm> as Transfer>::overwrite::<Target, Patch, O>(
+            <Nvfp4Inner<Hbm> as Tree>::overwrite::<Target, Patch, O>(
                 &mut target.model,
                 &patch.model,
                 op,
@@ -928,33 +872,6 @@ fn paging_windows<Rows: AxisName, Windows: AxisName, Chips: M>(
         })
         .collect::<Vec<_>>()
         .repeat(Chips::SIZE)
-}
-
-impl<
-    Heads: AxisName,
-    Head: AxisName,
-    Rows: AxisName,
-    Windows: AxisName,
-    D,
-    X: Memory,
-    Chips: M + 'static,
-    Rotated: AxisName,
-    Layer,
-> Footprint for key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>
-where
-    X::Tensor<f32, Chips, m![Rows, Rotated]>: Footprint,
-    X::Tensor<f32, Chips, m![Rotated]>: Footprint,
-    X::Tensor<i32, Chips, m![1]>: Footprint,
-    X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]>: Footprint,
-    X::Tensor<i32, Chips, m![Rows]>: Footprint,
-    X::Tensor<f32, Chips, m![Rows, Cache]>: Footprint,
-{
-    const SIZE: usize = <X::Tensor<f32, Chips, m![Rows, Rotated]> as Footprint>::SIZE
-        + 5 * <X::Tensor<f32, Chips, m![Rotated]> as Footprint>::SIZE
-        + <X::Tensor<i32, Chips, m![1]> as Footprint>::SIZE
-        + 2 * <X::Tensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Footprint>::SIZE
-        + <X::Tensor<i32, Chips, m![Rows]> as Footprint>::SIZE
-        + <X::Tensor<f32, Chips, m![Rows, Cache]> as Footprint>::SIZE;
 }
 
 impl<
@@ -1126,7 +1043,7 @@ impl<
     Chips: M + 'static,
     Rotated: AxisName,
     Layer,
-> Transfer for key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated, Layer>
+> Tree for key_value::Paging<Heads, Head, Rows, Windows, D, Hbm, Chips, Rotated, Layer>
 {
     type In<X: Memory> = key_value::Paging<Heads, Head, Rows, Windows, D, X, Chips, Rotated, Layer>;
 
@@ -1138,14 +1055,14 @@ impl<
         let coefficients = path.push("coefficients", |p| {
             let low = p.push("low", |p| {
                 let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
                         &from.coefficients.low.phase,
                         op,
                         p,
                     )
                 })?;
                 let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
                         &from.coefficients.low.sign,
                         op,
                         p,
@@ -1155,14 +1072,14 @@ impl<
             })?;
             let high = p.push("high", |p| {
                 let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
                         &from.coefficients.high.phase,
                         op,
                         p,
                     )
                 })?;
                 let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
                         &from.coefficients.high.sign,
                         op,
                         p,
@@ -1171,7 +1088,7 @@ impl<
                 Ok::<_, LoadError>(Component { phase, sign })
             })?;
             let amplitude = p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::map::<From, To, O>(
+                <HbmTensor<f32, Chips, m![Rotated]> as Tree>::map::<From, To, O>(
                     &from.coefficients.amplitude,
                     op,
                     p,
@@ -1185,36 +1102,32 @@ impl<
             })
         })?;
         let frequencies = path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Transfer>::map::<From, To, O>(
+            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Tree>::map::<From, To, O>(
                 &from.frequencies,
                 op,
                 p,
             )
         })?;
         let window = path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Transfer>::map::<From, To, O>(&from.window, op, p)
+            <HbmTensor<i32, Chips, m![1]> as Tree>::map::<From, To, O>(&from.window, op, p)
         })?;
         let starts = path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::map::<From, To, O>(
+            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::map::<From, To, O>(
                 &from.starts,
                 op,
                 p,
             )
         })?;
         let rows = path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::map::<From, To, O>(
+            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::map::<From, To, O>(
                 &from.rows, op, p,
             )
         })?;
         let zeros = path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Transfer>::map::<From, To, O>(&from.zeros, op, p)
+            <HbmTensor<i32, Chips, m![Rows]> as Tree>::map::<From, To, O>(&from.zeros, op, p)
         })?;
         let slots = path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Transfer>::map::<From, To, O>(
-                &from.slots,
-                op,
-                p,
-            )
+            <HbmTensor<f32, Chips, m![Rows, Cache]> as Tree>::map::<From, To, O>(&from.slots, op, p)
         })?;
         Ok(key_value::Paging {
             frequencies,
@@ -1237,7 +1150,7 @@ impl<
         let coefficients = path.push("coefficients", |p| {
             let low = p.push("low", |p| {
                 let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::zip::<Base, Patch, Out, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
                         &base.coefficients.low.phase,
                         &patch.coefficients.low.phase,
                         op,
@@ -1245,7 +1158,7 @@ impl<
                     )
                 })?;
                 let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::zip::<Base, Patch, Out, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
                         &base.coefficients.low.sign,
                         &patch.coefficients.low.sign,
                         op,
@@ -1256,7 +1169,7 @@ impl<
             })?;
             let high = p.push("high", |p| {
                 let phase = p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::zip::<Base, Patch, Out, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
                         &base.coefficients.high.phase,
                         &patch.coefficients.high.phase,
                         op,
@@ -1264,7 +1177,7 @@ impl<
                     )
                 })?;
                 let sign = p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::zip::<Base, Patch, Out, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
                         &base.coefficients.high.sign,
                         &patch.coefficients.high.sign,
                         op,
@@ -1274,7 +1187,7 @@ impl<
                 Ok::<_, LoadError>(Component { phase, sign })
             })?;
             let amplitude = p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::zip::<Base, Patch, Out, O>(
+                <HbmTensor<f32, Chips, m![Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
                     &base.coefficients.amplitude,
                     &patch.coefficients.amplitude,
                     op,
@@ -1289,7 +1202,7 @@ impl<
             })
         })?;
         let frequencies = path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Transfer>::zip::<Base, Patch, Out, O>(
+            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Tree>::zip::<Base, Patch, Out, O>(
                 &base.frequencies,
                 &patch.frequencies,
                 op,
@@ -1297,7 +1210,7 @@ impl<
             )
         })?;
         let window = path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Transfer>::zip::<Base, Patch, Out, O>(
+            <HbmTensor<i32, Chips, m![1]> as Tree>::zip::<Base, Patch, Out, O>(
                 &base.window,
                 &patch.window,
                 op,
@@ -1305,7 +1218,7 @@ impl<
             )
         })?;
         let starts = path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::zip::<
+            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::zip::<
                 Base,
                 Patch,
                 Out,
@@ -1313,7 +1226,7 @@ impl<
             >(&base.starts, &patch.starts, op, p)
         })?;
         let rows = path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::zip::<
+            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::zip::<
                 Base,
                 Patch,
                 Out,
@@ -1321,7 +1234,7 @@ impl<
             >(&base.rows, &patch.rows, op, p)
         })?;
         let zeros = path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Transfer>::zip::<Base, Patch, Out, O>(
+            <HbmTensor<i32, Chips, m![Rows]> as Tree>::zip::<Base, Patch, Out, O>(
                 &base.zeros,
                 &patch.zeros,
                 op,
@@ -1329,7 +1242,7 @@ impl<
             )
         })?;
         let slots = path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Transfer>::zip::<Base, Patch, Out, O>(
+            <HbmTensor<f32, Chips, m![Rows, Cache]> as Tree>::zip::<Base, Patch, Out, O>(
                 &base.slots,
                 &patch.slots,
                 op,
@@ -1357,7 +1270,7 @@ impl<
         path.push("coefficients", |p| {
             p.push("low", |p| {
                 p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::overwrite::<Target, Patch, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
                         &mut target.coefficients.low.phase,
                         &patch.coefficients.low.phase,
                         op,
@@ -1365,7 +1278,7 @@ impl<
                     )
                 })?;
                 p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::overwrite::<Target, Patch, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
                         &mut target.coefficients.low.sign,
                         &patch.coefficients.low.sign,
                         op,
@@ -1375,7 +1288,7 @@ impl<
             })?;
             p.push("high", |p| {
                 p.push("phase", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::overwrite::<Target, Patch, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
                         &mut target.coefficients.high.phase,
                         &patch.coefficients.high.phase,
                         op,
@@ -1383,7 +1296,7 @@ impl<
                     )
                 })?;
                 p.push("sign", |p| {
-                    <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::overwrite::<Target, Patch, O>(
+                    <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
                         &mut target.coefficients.high.sign,
                         &patch.coefficients.high.sign,
                         op,
@@ -1392,7 +1305,7 @@ impl<
                 })
             })?;
             p.push("amplitude", |p| {
-                <HbmTensor<f32, Chips, m![Rotated]> as Transfer>::overwrite::<Target, Patch, O>(
+                <HbmTensor<f32, Chips, m![Rotated]> as Tree>::overwrite::<Target, Patch, O>(
                     &mut target.coefficients.amplitude,
                     &patch.coefficients.amplitude,
                     op,
@@ -1401,7 +1314,7 @@ impl<
             })
         })?;
         path.push("frequencies", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Transfer>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chips, m![Rows, Rotated]> as Tree>::overwrite::<Target, Patch, O>(
                 &mut target.frequencies,
                 &patch.frequencies,
                 op,
@@ -1409,7 +1322,7 @@ impl<
             )
         })?;
         path.push("window", |p| {
-            <HbmTensor<i32, Chips, m![1]> as Transfer>::overwrite::<Target, Patch, O>(
+            <HbmTensor<i32, Chips, m![1]> as Tree>::overwrite::<Target, Patch, O>(
                 &mut target.window,
                 &patch.window,
                 op,
@@ -1417,21 +1330,21 @@ impl<
             )
         })?;
         path.push("starts", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::overwrite::<
+            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::overwrite::<
                 Target,
                 Patch,
                 O,
             >(&mut target.starts, &patch.starts, op, p)
         })?;
         path.push("rows", |p| {
-            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Transfer>::overwrite::<
+            <HbmTensor<i32, Chips, m![Windows, { Packets<Rows> }]> as Tree>::overwrite::<
                 Target,
                 Patch,
                 O,
             >(&mut target.rows, &patch.rows, op, p)
         })?;
         path.push("zeros", |p| {
-            <HbmTensor<i32, Chips, m![Rows]> as Transfer>::overwrite::<Target, Patch, O>(
+            <HbmTensor<i32, Chips, m![Rows]> as Tree>::overwrite::<Target, Patch, O>(
                 &mut target.zeros,
                 &patch.zeros,
                 op,
@@ -1439,7 +1352,7 @@ impl<
             )
         })?;
         path.push("slots", |p| {
-            <HbmTensor<f32, Chips, m![Rows, Cache]> as Transfer>::overwrite::<Target, Patch, O>(
+            <HbmTensor<f32, Chips, m![Rows, Cache]> as Tree>::overwrite::<Target, Patch, O>(
                 &mut target.slots,
                 &patch.slots,
                 op,

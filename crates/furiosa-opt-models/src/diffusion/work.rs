@@ -1,12 +1,11 @@
-//! Shared observation of accepted device work for parameter admission and retirement.
+//! Shared observation of accepted device work.
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{self, Poll, Wake, Waker};
 use std::{future::Future, panic, pin::Pin};
 
-/// Device work on a parameter's copy, its upload or a launch that reads it: any number of waiters
-/// await it, and each sees its result once it ended.
-pub struct Completion {
+/// Accepted device work: any number of waiters await it and observe its terminal result.
+pub(crate) struct Completion {
     work: Mutex<Work>,
     waiters: Arc<Waiters>,
 }
@@ -18,13 +17,13 @@ enum Work {
     Ended(Result<(), String>),
 }
 
-/// The tasks waiting for one piece of work, woken together whenever the work may have moved on.
+/// Tasks waiting on one piece of work, woken together whenever progress occurs.
 #[derive(Default)]
 struct Waiters(Mutex<Vec<Waker>>);
 
 impl Completion {
-    /// Track accepted work. Dropping a waiter does not cancel the submitted device work.
-    pub fn new(
+    /// Tracks accepted work; dropping a waiter does not cancel submitted device work.
+    pub(crate) fn new(
         work: impl Future<Output = Result<(), furiosa_opt_std::Error>> + Send + 'static,
     ) -> Self {
         Self {
@@ -33,19 +32,19 @@ impl Completion {
         }
     }
 
-    /// Resolves with the work's result once it ended. A device-task panic is retained as a
-    /// failure too, so cleanup never polls that terminal runtime future a second time.
-    pub fn ended(&self) -> impl Future<Output = Result<(), String>> + Send + '_ {
+    /// Resolves with the work's result once it ends, caching any device-task panic as an error.
+    pub(crate) fn ended(&self) -> impl Future<Output = Result<(), String>> + Send + '_ {
         std::future::poll_fn(|context| self.poll(context))
     }
 
-    /// Blocks this thread until the work ends; the device runtime's worker wakes it.
-    pub fn wait(&self) -> Result<(), String> {
+    /// Blocks this thread until the work ends.
+    pub(crate) fn wait(&self) -> Result<(), String> {
         block_on(self.ended())
     }
 
-    /// The work's result once it ended, without waiting.
-    pub fn result(&self) -> Option<Result<(), String>> {
+    /// Returns the work's result if already finished, without waiting.
+    #[cfg(test)]
+    pub(crate) fn result(&self) -> Option<Result<(), String>> {
         match self.poll(&mut task::Context::from_waker(Waker::noop())) {
             Poll::Ready(ended) => Some(ended),
             Poll::Pending => None,
@@ -55,12 +54,10 @@ impl Completion {
     fn poll(&self, context: &mut task::Context<'_>) -> Poll<Result<(), String>> {
         let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
         if let Work::Running(running) = &mut *work {
-            // Register before polling, so a wake during the poll reaches this waiter. A cached
-            // result needs no registration and must not keep its caller's executor alive.
+            // Register before polling so wakes during the poll reach this waiter.
             self.waiters.register(context.waker());
             let waker = Waker::from(self.waiters.clone());
-            // The SDK consumes a launch before reporting a device-task panic. Cache it as an
-            // error rather than leaving a consumed future for a later waiter or eviction.
+            // Cache a device-task panic as an error so cleanup never polls a consumed future again.
             let polled = panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 running
                     .as_mut()
@@ -92,11 +89,9 @@ impl Completion {
     }
 }
 
-/// Polls `future` on this thread to its end, parking the thread between wakes.
+/// Polls `future` on this thread until completion, parking between wakes.
 ///
-/// Synchronous callers use this outside their device-context lock. It does not enter an
-/// executor, so host preparation may still drive its own synchronous source reads.
-/// Each call owns its notification state: a nested wait cannot consume its caller's wake.
+/// Each call owns its notification state so a nested wait cannot consume its caller's wake.
 pub fn block_on<F: Future>(future: F) -> F::Output {
     #[derive(Default)]
     struct Notify {
@@ -193,14 +188,13 @@ mod tests {
         });
         let rescue = rescue_waker.recv_timeout(Duration::from_secs(5)).unwrap();
         let value = result.recv_timeout(Duration::from_secs(5));
-        // A regression must fail without leaving a permanently parked test thread.
+        // Unpark on regression so a failing test never hangs.
         rescue.wake();
         worker.join().unwrap();
         assert_eq!(value.unwrap(), 42);
     }
 
-    /// Request cleanup may synchronously drain accepted work while its caller is being polled
-    /// by an executor. A wake from the device worker must reach the nested wait without panic.
+    /// Synchronous draining inside an async caller receives wakes without panicking.
     #[test]
     fn drains_from_an_async_caller() {
         let ready = Arc::new(AtomicBool::new(false));
@@ -258,7 +252,7 @@ mod tests {
         }
     }
 
-    /// A late device failure remains available to eviction after earlier readers observed it.
+    /// A late device failure remains observable to later readers.
     #[test]
     fn retains_failure_for_later_readers() {
         let work = Completion::new(std::future::ready(Err(furiosa_opt_std::Error::Invalid(
@@ -270,7 +264,7 @@ mod tests {
         assert_eq!(futures_executor::block_on(work.ended()), Err(first));
     }
 
-    /// Cancelling a request's waiter leaves the accepted launch observable by eviction.
+    /// Dropping a waiter leaves the accepted launch observable to later waiters.
     #[test]
     fn dropping_a_waiter_keeps_the_work() {
         let ready = Arc::new(AtomicBool::new(false));
@@ -311,7 +305,7 @@ mod tests {
         }
     }
 
-    /// Like the SDK's panicked launch, this future cannot be polled after its terminal panic.
+    /// A panicked work future becomes one retained error and is never polled again.
     #[test]
     fn a_panicked_work_future_becomes_one_retained_failure() {
         let mut polls = 0;

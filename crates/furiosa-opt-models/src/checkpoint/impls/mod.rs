@@ -1,4 +1,4 @@
-//! Stage-1 [`Load`], Stage-2 [`Transfer`], and [`Footprint`] implementations for kernel trees.
+//! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for kernel trees.
 //!
 //! - Every implementation is plain Rust with zero macros.
 //! - [`HostTarget`], [`PairTarget`], and [`TripleTarget`] adapt single-layer checkpoint parsers
@@ -16,10 +16,7 @@ use furiosa_opt_std::prelude::{
     AxisName, HostBuffer, HostTensor, M, MaterializableScalar, Pair, bf16, m,
 };
 
-use super::{
-    Children, Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp,
-    lay_out,
-};
+use super::{Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp, lay_out};
 use crate::tensor::Source;
 
 mod decoder;
@@ -68,7 +65,7 @@ pub(super) trait RawTarget<D: MaterializableScalar + Copy + Send + Sync + 'stati
         parse: impl FnMut(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
     ) -> Result<Self, LoadError>;
 
-    /// Builds a derived constant leaf; returns `None` in delta tiers so updates skip it.
+    /// Builds a derived constant leaf; returns `None` in `Delta` memory so updates skip it.
     fn from_raw_const(
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<RawReader<D>, LoadError>,
@@ -268,17 +265,13 @@ impl<C: M, S: M, E: M, T: RawTarget<f32>> RawTarget<f32> for Bf16Rounded<C, S, T
     }
 }
 
-impl<const BITS: usize> Footprint for F32<BITS> {
-    const SIZE: usize = 0;
-}
-
 impl<const BITS: usize> Load for F32<BITS> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|_| Ok(Self))
     }
 }
 
-impl<const BITS: usize> Transfer for F32<BITS> {
+impl<const BITS: usize> Tree for F32<BITS> {
     type In<X: Memory> = Self;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -508,7 +501,7 @@ pub(super) trait HostTarget<D: MaterializableScalar, E: M + 'static>: Sized {
         parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,
     ) -> Result<Self, LoadError>;
 
-    /// Builds a derived constant leaf; returns `None` in delta tiers so updates skip it.
+    /// Builds a derived constant leaf; returns `None` in `Delta` memory so updates skip it.
     fn from_const(
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<D, E>, LoadError>,

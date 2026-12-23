@@ -1,4 +1,4 @@
-//! Checkpoints, memory tier markers (`Storage`, `Host`, `Hbm`), and three-tier model roots
+//! Checkpoints, memory markers (`Storage`, `Host`, `Hbm`), and model roots
 //! (`Decoder`, `CausalLM`, `Classifier`, `Diffusion`, `Vision`, `Audio`).
 //!
 //! A framework opens a `Checkpoint`, validates a model root in `Storage` without a device, then
@@ -22,17 +22,17 @@ use std::sync::{PoisonError, RwLock};
 pub(super) mod diffusion;
 pub(crate) use diffusion::Diffusion;
 
-/// Memory tier marker for checkpoints and unallocated model roots on storage.
+/// Memory marker for checkpoints and unallocated model roots on storage.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct Storage;
 
-/// Memory tier marker for tensors and buffers resident in host memory.
+/// Memory marker for tensors and buffers resident in host memory.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct Host;
 
-/// Memory tier marker for tensors, buffers, and models resident in device HBM.
+/// Memory marker for tensors, buffers, and models resident in device HBM.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct Hbm;
@@ -123,12 +123,16 @@ impl Checkpoint {
 
 type Load<T> = Result<T, engine::LoadError>;
 
-trait Tiered {
+trait Placed {
     const KIND: &'static str;
     type Storage: Send + Sync;
     type Host: Send + Sync;
     type Hbm: Send + Sync;
+    type Meta;
 
+    fn storage_meta(model: &Self::Storage) -> Self::Meta;
+    fn host_meta(model: &Self::Host) -> Self::Meta;
+    fn hbm_meta(model: &Self::Hbm) -> Self::Meta;
     fn storage_to_host(model: &Self::Storage) -> Load<Self::Host>;
     fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host>;
     fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm>;
@@ -147,7 +151,7 @@ trait Tiered {
     ) -> Load<()>;
 }
 
-enum ModelTier<T: Tiered> {
+enum ModelMemory<T: Placed> {
     Storage(T::Storage),
     Host(RwLock<T::Host>),
     Hbm {
@@ -156,15 +160,27 @@ enum ModelTier<T: Tiered> {
     },
 }
 
-impl<T: Tiered> ModelTier<T> {
-    fn tier_error(detail: &str) -> Error {
+impl<T: Placed> ModelMemory<T> {
+    fn memory_error(detail: &str) -> Error {
         PyTypeError::new_err(format!("{} {detail}", T::KIND)).into()
+    }
+
+    fn meta(&self) -> T::Meta {
+        match self {
+            Self::Storage(model) => T::storage_meta(model),
+            Self::Host(inner) => {
+                T::host_meta(&inner.read().unwrap_or_else(PoisonError::into_inner))
+            }
+            Self::Hbm { inner, .. } => {
+                T::hbm_meta(&inner.read().unwrap_or_else(PoisonError::into_inner))
+            }
+        }
     }
 
     fn to_host(&self, py: Python<'_>) -> Result<Self, Error> {
         let host = match self {
             Self::Storage(model) => py.detach(|| T::storage_to_host(model))?,
-            Self::Host(_) => return Err(Self::tier_error("is already in Host")),
+            Self::Host(_) => return Err(Self::memory_error("is already in Host")),
             Self::Hbm { inner, context } => py.detach(|| {
                 let model = inner.read().unwrap_or_else(PoisonError::into_inner);
                 let mut shared = context.lock().unwrap_or_else(PoisonError::into_inner);
@@ -185,7 +201,7 @@ impl<T: Tiered> ModelTier<T> {
                 let mut context = device.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 T::host_to_hbm(&model, &mut context.device)
             })?,
-            Self::Hbm { .. } => return Err(Self::tier_error("is already in HBM")),
+            Self::Hbm { .. } => return Err(Self::memory_error("is already in HBM")),
         };
         Ok(Self::Hbm {
             inner: RwLock::new(inner),
@@ -195,7 +211,9 @@ impl<T: Tiered> ModelTier<T> {
 
     fn replace(&self, py: Python<'_>, delta: &Checkpoint) -> Result<Self, Error> {
         match self {
-            Self::Storage(_) => Err(Self::tier_error("is in Storage; load to Host or HBM first")),
+            Self::Storage(_) => Err(Self::memory_error(
+                "is in Storage; load to Host or HBM first",
+            )),
             Self::Host(model) => {
                 let replaced = py.detach(|| {
                     let model = model.read().unwrap_or_else(PoisonError::into_inner);
@@ -219,7 +237,9 @@ impl<T: Tiered> ModelTier<T> {
 
     fn overwrite(&self, py: Python<'_>, delta: &Checkpoint) -> Result<(), Error> {
         match self {
-            Self::Storage(_) => Err(Self::tier_error("is in Storage; load to Host or HBM first")),
+            Self::Storage(_) => Err(Self::memory_error(
+                "is in Storage; load to Host or HBM first",
+            )),
             Self::Host(model) => {
                 py.detach(|| {
                     let mut model = model.write().unwrap_or_else(PoisonError::into_inner);
@@ -241,89 +261,314 @@ impl<T: Tiered> ModelTier<T> {
     fn hbm(&self) -> Result<(&RwLock<T::Hbm>, &Shared), Error> {
         match self {
             Self::Hbm { inner, context } => Ok((inner, context)),
-            Self::Storage(_) | Self::Host(_) => {
-                Err(Self::tier_error("is not in HBM; call to_hbm(device) first"))
-            }
+            Self::Storage(_) | Self::Host(_) => Err(Self::memory_error(
+                "is not in HBM; call to_hbm(device) first",
+            )),
         }
     }
 }
 
-macro_rules! impl_tiered {
-    ($marker:ident, $engine:ident, $kind:literal) => {
-        struct $marker;
-
-        impl Tiered for $marker {
-            const KIND: &'static str = $kind;
-            type Storage = engine::$engine<engine::Storage>;
-            type Host = engine::$engine<engine::Host>;
-            type Hbm = engine::$engine<engine::Hbm>;
-
-            fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
-                model.to_host()
-            }
-            fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
-                model.to_host(device)
-            }
-            fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
-                model.to_hbm(device)
-            }
-            fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
-                model.to_hbm(device)
-            }
-            fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
-                model.replace(delta)
-            }
-            fn replace_hbm(
-                model: &Self::Hbm,
-                device: &mut NpuDevice,
-                delta: &engine::Checkpoint,
-            ) -> Load<Self::Hbm> {
-                model.replace(device, delta)
-            }
-            fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
-                model.overwrite(delta)
-            }
-            fn overwrite_hbm(
-                model: &mut Self::Hbm,
-                device: &mut NpuDevice,
-                delta: &engine::Checkpoint,
-            ) -> Load<()> {
-                model.overwrite(device, delta)
-            }
-        }
-    };
+struct DecoderMeta {
+    architecture: &'static str,
+    size: &'static str,
+    precision: Element,
+    chips: usize,
+    kv_cache: Element,
+    cache: CacheSpec,
+    window: usize,
+    rows: usize,
+    prompt_slots: Option<usize>,
+    output: Output,
+    num_labels: Option<usize>,
+    adapters: Option<AdapterSpec>,
 }
 
-impl_tiered!(DecoderModel, Decoder, "decoder");
-impl_tiered!(CausalModel, CausalLM, "causal language model");
-impl_tiered!(ClassifierModel, Classifier, "sequence classifier");
-impl_tiered!(VisionModel, Vision, "vision encoder");
-impl_tiered!(AudioModel, Audio, "audio encoder");
-
-macro_rules! on_tier {
-    ($tier:expr, $inner:ident => $body:expr) => {
-        match &$tier {
-            ModelTier::Storage($inner) => $body,
-            ModelTier::Host(inner) => {
-                let model = inner.read().unwrap_or_else(PoisonError::into_inner);
-                let $inner = &*model;
-                $body
-            }
-            ModelTier::Hbm { inner, .. } => {
-                let model = inner.read().unwrap_or_else(PoisonError::into_inner);
-                let $inner = &*model;
-                $body
-            }
+impl DecoderMeta {
+    fn of<M>(model: &engine::Decoder<M>) -> Self {
+        let limits = model.limits();
+        Self {
+            architecture: model.architecture(),
+            size: model.size(),
+            precision: Element(model.precision()),
+            chips: model.chips(),
+            kv_cache: Element(model.kv_cache()),
+            cache: CacheSpec::of(model),
+            window: limits.window,
+            rows: limits.rows,
+            prompt_slots: limits.prompt_slots,
+            output: model.output().into(),
+            num_labels: model.num_labels(),
+            adapters: AdapterSpec::of(model),
         }
-    };
+    }
 }
 
-/// Three-tier decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates
-/// config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves
-/// requests via `forward` or `__call__` in `Hbm`.
+struct DecoderModel;
+
+impl Placed for DecoderModel {
+    const KIND: &'static str = "decoder";
+    type Storage = engine::Decoder<engine::Storage>;
+    type Host = engine::Decoder<engine::Host>;
+    type Hbm = engine::Decoder<engine::Hbm>;
+    type Meta = DecoderMeta;
+
+    fn storage_meta(model: &Self::Storage) -> Self::Meta {
+        DecoderMeta::of(model)
+    }
+    fn host_meta(model: &Self::Host) -> Self::Meta {
+        DecoderMeta::of(model)
+    }
+    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
+        DecoderMeta::of(model)
+    }
+    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+        model.to_host()
+    }
+    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+        model.to_host(device)
+    }
+    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
+        model.replace(delta)
+    }
+    fn replace_hbm(
+        model: &Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<Self::Hbm> {
+        model.replace(device, delta)
+    }
+    fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
+        model.overwrite(delta)
+    }
+    fn overwrite_hbm(
+        model: &mut Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<()> {
+        model.overwrite(device, delta)
+    }
+}
+
+struct CausalModel;
+
+impl Placed for CausalModel {
+    const KIND: &'static str = "causal language model";
+    type Storage = engine::CausalLM<engine::Storage>;
+    type Host = engine::CausalLM<engine::Host>;
+    type Hbm = engine::CausalLM<engine::Hbm>;
+    type Meta = DecoderMeta;
+
+    fn storage_meta(model: &Self::Storage) -> Self::Meta {
+        DecoderMeta::of(model.model())
+    }
+    fn host_meta(model: &Self::Host) -> Self::Meta {
+        DecoderMeta::of(model.model())
+    }
+    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
+        DecoderMeta::of(model.model())
+    }
+    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+        model.to_host()
+    }
+    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+        model.to_host(device)
+    }
+    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
+        model.replace(delta)
+    }
+    fn replace_hbm(
+        model: &Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<Self::Hbm> {
+        model.replace(device, delta)
+    }
+    fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
+        model.overwrite(delta)
+    }
+    fn overwrite_hbm(
+        model: &mut Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<()> {
+        model.overwrite(device, delta)
+    }
+}
+
+struct ClassifierModel;
+
+impl Placed for ClassifierModel {
+    const KIND: &'static str = "sequence classifier";
+    type Storage = engine::Classifier<engine::Storage>;
+    type Host = engine::Classifier<engine::Host>;
+    type Hbm = engine::Classifier<engine::Hbm>;
+    type Meta = DecoderMeta;
+
+    fn storage_meta(model: &Self::Storage) -> Self::Meta {
+        DecoderMeta::of(model.model())
+    }
+    fn host_meta(model: &Self::Host) -> Self::Meta {
+        DecoderMeta::of(model.model())
+    }
+    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
+        DecoderMeta::of(model.model())
+    }
+    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+        model.to_host()
+    }
+    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+        model.to_host(device)
+    }
+    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
+        model.replace(delta)
+    }
+    fn replace_hbm(
+        model: &Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<Self::Hbm> {
+        model.replace(device, delta)
+    }
+    fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
+        model.overwrite(delta)
+    }
+    fn overwrite_hbm(
+        model: &mut Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<()> {
+        model.overwrite(device, delta)
+    }
+}
+
+struct VisionModel;
+
+impl Placed for VisionModel {
+    const KIND: &'static str = "vision encoder";
+    type Storage = engine::Vision<engine::Storage>;
+    type Host = engine::Vision<engine::Host>;
+    type Hbm = engine::Vision<engine::Hbm>;
+    type Meta = engine::encoder::Config;
+
+    fn storage_meta(model: &Self::Storage) -> Self::Meta {
+        *model.config()
+    }
+    fn host_meta(model: &Self::Host) -> Self::Meta {
+        *model.config()
+    }
+    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
+        *model.config()
+    }
+    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+        model.to_host()
+    }
+    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+        model.to_host(device)
+    }
+    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
+        model.replace(delta)
+    }
+    fn replace_hbm(
+        model: &Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<Self::Hbm> {
+        model.replace(device, delta)
+    }
+    fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
+        model.overwrite(delta)
+    }
+    fn overwrite_hbm(
+        model: &mut Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<()> {
+        model.overwrite(device, delta)
+    }
+}
+
+struct AudioModel;
+
+impl Placed for AudioModel {
+    const KIND: &'static str = "audio encoder";
+    type Storage = engine::Audio<engine::Storage>;
+    type Host = engine::Audio<engine::Host>;
+    type Hbm = engine::Audio<engine::Hbm>;
+    type Meta = engine::encoder::Config;
+
+    fn storage_meta(model: &Self::Storage) -> Self::Meta {
+        *model.config()
+    }
+    fn host_meta(model: &Self::Host) -> Self::Meta {
+        *model.config()
+    }
+    fn hbm_meta(model: &Self::Hbm) -> Self::Meta {
+        *model.config()
+    }
+    fn storage_to_host(model: &Self::Storage) -> Load<Self::Host> {
+        model.to_host()
+    }
+    fn hbm_to_host(model: &Self::Hbm, device: &mut NpuDevice) -> Load<Self::Host> {
+        model.to_host(device)
+    }
+    fn storage_to_hbm(model: &Self::Storage, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn host_to_hbm(model: &Self::Host, device: &mut NpuDevice) -> Load<Self::Hbm> {
+        model.to_hbm(device)
+    }
+    fn replace_host(model: &Self::Host, delta: &engine::Checkpoint) -> Load<Self::Host> {
+        model.replace(delta)
+    }
+    fn replace_hbm(
+        model: &Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<Self::Hbm> {
+        model.replace(device, delta)
+    }
+    fn overwrite_host(model: &mut Self::Host, delta: &engine::Checkpoint) -> Load<()> {
+        model.overwrite(delta)
+    }
+    fn overwrite_hbm(
+        model: &mut Self::Hbm,
+        device: &mut NpuDevice,
+        delta: &engine::Checkpoint,
+    ) -> Load<()> {
+        model.overwrite(device, delta)
+    }
+}
+
+/// Decoder root (`Decoder[Storage]`, `Decoder[Host]`, or `Decoder[Hbm]`): validates config in
+/// `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and serves requests
+/// via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(super) struct Decoder(ModelTier<DecoderModel>);
+pub(super) struct Decoder(ModelMemory<DecoderModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -372,79 +617,79 @@ impl Decoder {
             adapters,
         )?;
         let inner = engine::Decoder::<engine::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelTier::Storage(inner)))
+        Ok(Self(ModelMemory::Storage(inner)))
     }
 
     /// The upstream architecture name the decoder implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        on_tier!(self.0, inner => inner.architecture())
+        self.0.meta().architecture
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        on_tier!(self.0, inner => inner.size())
+        self.0.meta().size
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        Element(on_tier!(self.0, inner => inner.precision()))
+        self.0.meta().precision
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        on_tier!(self.0, inner => inner.chips())
+        self.0.meta().chips
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        Element(on_tier!(self.0, inner => inner.kv_cache()))
+        self.0.meta().kv_cache
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        on_tier!(self.0, inner => CacheSpec::of(inner))
+        self.0.meta().cache
     }
 
     /// Positions a request reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        on_tier!(self.0, inner => inner.limits().window)
+        self.0.meta().window
     }
 
     /// Rows of one call at most, across its requests.
     #[getter]
     fn rows(&self) -> usize {
-        on_tier!(self.0, inner => inner.limits().rows)
+        self.0.meta().rows
     }
 
     /// Multi-row requests per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        on_tier!(self.0, inner => inner.limits().prompt_slots)
+        self.0.meta().prompt_slots
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        on_tier!(self.0, inner => inner.output().into())
+        self.0.meta().output
     }
 
     /// Number of score labels when this decoder has a sequence score head, or None.
     #[getter]
     fn num_labels(&self) -> Option<usize> {
-        on_tier!(self.0, inner => inner.num_labels())
+        self.0.meta().num_labels
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        on_tier!(self.0, inner => AdapterSpec::of(inner))
+        self.0.meta().adapters
     }
 
     /// Stage this decoder's weights from `Storage` or download them from `Hbm` into host memory.
@@ -469,7 +714,7 @@ impl Decoder {
         self.0.to_hbm(py, device).map(Self)
     }
 
-    /// Build a new decoder in the same tier replacing leaves present in `delta` and sharing
+    /// Build a new decoder in the same memory replacing leaves present in `delta` and sharing
     /// untouched leaves zero-copy.
     ///
     /// Raises:
@@ -516,12 +761,12 @@ impl Decoder {
     }
 }
 
-/// Three-tier causal language model root (`CausalLM[Storage]`, `CausalLM[Host]`, or
-/// `CausalLM[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
-/// `to_hbm(device)`, and serves batches via `forward` or `__call__` in `Hbm`.
+/// Causal language model root (`CausalLM[Storage]`, `CausalLM[Host]`, or `CausalLM[Hbm]`):
+/// validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
+/// and serves batches via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(super) struct CausalLM(ModelTier<CausalModel>);
+pub(super) struct CausalLM(ModelMemory<CausalModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -571,73 +816,73 @@ impl CausalLM {
             adapters,
         )?;
         let inner = engine::CausalLM::<engine::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelTier::Storage(inner)))
+        Ok(Self(ModelMemory::Storage(inner)))
     }
 
     /// The upstream architecture name the causal language model implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        on_tier!(self.0, model => model.model().architecture())
+        self.0.meta().architecture
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        on_tier!(self.0, model => model.model().size())
+        self.0.meta().size
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        Element(on_tier!(self.0, model => model.model().precision()))
+        self.0.meta().precision
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        on_tier!(self.0, model => model.model().chips())
+        self.0.meta().chips
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        Element(on_tier!(self.0, model => model.model().kv_cache()))
+        self.0.meta().kv_cache
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        on_tier!(self.0, model => CacheSpec::of(model.model()))
+        self.0.meta().cache
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        on_tier!(self.0, model => model.model().limits().window)
+        self.0.meta().window
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
     fn rows(&self) -> usize {
-        on_tier!(self.0, model => model.model().limits().rows)
+        self.0.meta().rows
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        on_tier!(self.0, model => model.model().limits().prompt_slots)
+        self.0.meta().prompt_slots
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        on_tier!(self.0, model => model.model().output().into())
+        self.0.meta().output
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        on_tier!(self.0, model => AdapterSpec::of(model.model()))
+        self.0.meta().adapters
     }
 
     /// Stage this causal language model's weights from `Storage` or download them from `Hbm` into
@@ -663,7 +908,7 @@ impl CausalLM {
         self.0.to_hbm(py, device).map(Self)
     }
 
-    /// Build a new causal language model in the same tier replacing leaves present in `delta` and
+    /// Build a new causal language model in the same memory replacing leaves present in `delta` and
     /// sharing untouched leaves zero-copy.
     ///
     /// Raises:
@@ -707,12 +952,12 @@ impl CausalLM {
     }
 }
 
-/// Three-tier sequence classifier root (`Classifier[Storage]`, `Classifier[Host]`, or
-/// `Classifier[Hbm]`): validates config in `Storage`, stages weights in `Host`, loads weights via
-/// `to_hbm(device)`, and scores batches via `forward` or `__call__` in `Hbm`.
+/// Sequence classifier root (`Classifier[Storage]`, `Classifier[Host]`, or `Classifier[Hbm]`):
+/// validates config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`,
+/// and scores batches via `forward` or `__call__` in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(super) struct Classifier(ModelTier<ClassifierModel>);
+pub(super) struct Classifier(ModelMemory<ClassifierModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -762,79 +1007,89 @@ impl Classifier {
             adapters,
         )?;
         let inner = engine::Classifier::<engine::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelTier::Storage(inner)))
+        Ok(Self(ModelMemory::Storage(inner)))
     }
 
     /// The upstream architecture name the sequence classifier implements.
     #[getter]
     fn architecture(&self) -> &'static str {
-        on_tier!(self.0, model => model.model().architecture())
+        self.0.meta().architecture
     }
 
     /// The checkpoint's size, as the hub spells it, such as `0.6B`.
     #[getter]
     fn size(&self) -> &'static str {
-        on_tier!(self.0, model => model.model().size())
+        self.0.meta().size
     }
 
     /// The dtype of the projection weights.
     #[getter]
     fn precision(&self) -> Element {
-        Element(on_tier!(self.0, model => model.model().precision()))
+        self.0.meta().precision
     }
 
     /// The chips the model runs on.
     #[getter]
     fn chips(&self) -> usize {
-        on_tier!(self.0, model => model.model().chips())
+        self.0.meta().chips
     }
 
     /// The dtype the cache stores keys and values in.
     #[getter]
     fn kv_cache(&self) -> Element {
-        Element(on_tier!(self.0, model => model.model().kv_cache()))
+        self.0.meta().kv_cache
     }
 
     /// The cache the model's calls read.
     #[getter]
     fn cache(&self) -> CacheSpec {
-        on_tier!(self.0, model => CacheSpec::of(model.model()))
+        self.0.meta().cache
     }
 
     /// Positions a sequence reaches at most: the context the model attends.
     #[getter]
     fn window(&self) -> usize {
-        on_tier!(self.0, model => model.model().limits().window)
+        self.0.meta().window
     }
 
     /// Rows of one call at most, across its sequences.
     #[getter]
     fn rows(&self) -> usize {
-        on_tier!(self.0, model => model.model().limits().rows)
+        self.0.meta().rows
     }
 
     /// Multi-row sequences per call, or None when only the row budget applies.
     #[getter]
     fn prompt_slots(&self) -> Option<usize> {
-        on_tier!(self.0, model => model.model().limits().prompt_slots)
+        self.0.meta().prompt_slots
     }
 
     /// What a call returns of each kept row.
     #[getter]
     fn output(&self) -> Output {
-        on_tier!(self.0, model => model.model().output().into())
+        self.0.meta().output
     }
 
     /// Number of score labels.
     #[getter]
     fn num_labels(&self) -> usize {
-        on_tier!(self.0, model => model.num_labels())
+        match &self.0 {
+            ModelMemory::Storage(model) => model.num_labels(),
+            ModelMemory::Host(inner) => inner
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .num_labels(),
+            ModelMemory::Hbm { inner, .. } => inner
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .num_labels(),
+        }
     }
 
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
-        on_tier!(self.0, model => AdapterSpec::of(model.model()))
+        self.0.meta().adapters
     }
 
     /// Stage this sequence classifier's weights from `Storage` or download them from `Hbm` into
@@ -860,7 +1115,7 @@ impl Classifier {
         self.0.to_hbm(py, device).map(Self)
     }
 
-    /// Build a new sequence classifier in the same tier replacing leaves present in `delta` and
+    /// Build a new sequence classifier in the same memory replacing leaves present in `delta` and
     /// sharing untouched leaves zero-copy.
     ///
     /// Raises:
@@ -904,12 +1159,12 @@ impl Classifier {
     }
 }
 
-/// Three-tier vision encoder root (`Vision[Storage]`, `Vision[Host]`, or `Vision[Hbm]`): validates
-/// config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds
-/// images in `Hbm`.
+/// Vision encoder root (`Vision[Storage]`, `Vision[Host]`, or `Vision[Hbm]`): validates config
+/// in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds images
+/// in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(super) struct Vision(ModelTier<VisionModel>);
+pub(super) struct Vision(ModelMemory<VisionModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -932,25 +1187,25 @@ impl Vision {
     ) -> Result<Self, Error> {
         let opts = encoder_options(chips, architecture)?;
         let inner = engine::Vision::<engine::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelTier::Storage(inner)))
+        Ok(Self(ModelMemory::Storage(inner)))
     }
 
     /// The number of BF16 values in each image or video patch row.
     #[getter]
     fn input_width(&self) -> usize {
-        on_tier!(self.0, inner => inner.config().input)
+        self.0.meta().input
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
     fn output_width(&self) -> usize {
-        on_tier!(self.0, inner => inner.config().output)
+        self.0.meta().output
     }
 
     /// The chips the vision encoder runs on.
     #[getter]
     fn chips(&self) -> usize {
-        on_tier!(self.0, inner => inner.config().chips)
+        self.0.meta().chips
     }
 
     /// Stage this vision encoder's weights from `Storage` or download them from `Hbm` into host
@@ -976,8 +1231,8 @@ impl Vision {
         self.0.to_hbm(py, device).map(Self)
     }
 
-    /// Build a new vision encoder in the same tier replacing leaves present in `delta` and sharing
-    /// untouched leaves zero-copy.
+    /// Build a new vision encoder in the same memory replacing leaves present in `delta` and
+    /// sharing untouched leaves zero-copy.
     ///
     /// Raises:
     ///     TypeError: This vision encoder is in `Storage`; load to `Host` or `Hbm` first.
@@ -1035,12 +1290,12 @@ impl Vision {
     }
 }
 
-/// Three-tier audio encoder root (`Audio[Storage]`, `Audio[Host]`, or `Audio[Hbm]`): validates
-/// config in `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds
-/// audio clips in `Hbm`.
+/// Audio encoder root (`Audio[Storage]`, `Audio[Host]`, or `Audio[Hbm]`): validates config in
+/// `Storage`, stages weights in `Host`, loads weights via `to_hbm(device)`, and embeds audio
+/// clips in `Hbm`.
 #[gen_stub_pyclass]
 #[pyclass(frozen, generic, module = "engine")]
-pub(super) struct Audio(ModelTier<AudioModel>);
+pub(super) struct Audio(ModelMemory<AudioModel>);
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -1063,25 +1318,25 @@ impl Audio {
     ) -> Result<Self, Error> {
         let opts = encoder_options(chips, architecture)?;
         let inner = engine::Audio::<engine::Storage>::open(&checkpoint.0, opts)?;
-        Ok(Self(ModelTier::Storage(inner)))
+        Ok(Self(ModelMemory::Storage(inner)))
     }
 
     /// The number of BF16 values in each audio frame.
     #[getter]
     fn input_width(&self) -> usize {
-        on_tier!(self.0, inner => inner.config().input)
+        self.0.meta().input
     }
 
     /// The number of BF16 values in each output row.
     #[getter]
     fn output_width(&self) -> usize {
-        on_tier!(self.0, inner => inner.config().output)
+        self.0.meta().output
     }
 
     /// The chips the audio encoder runs on.
     #[getter]
     fn chips(&self) -> usize {
-        on_tier!(self.0, inner => inner.config().chips)
+        self.0.meta().chips
     }
 
     /// Stage this audio encoder's weights from `Storage` or download them from `Hbm` into host
@@ -1107,7 +1362,7 @@ impl Audio {
         self.0.to_hbm(py, device).map(Self)
     }
 
-    /// Build a new audio encoder in the same tier replacing leaves present in `delta` and sharing
+    /// Build a new audio encoder in the same memory replacing leaves present in `delta` and sharing
     /// untouched leaves zero-copy.
     ///
     /// Raises:
@@ -1255,7 +1510,7 @@ mod tests {
 
     /// A config that Python's `json` writes with a `NaN` is refused with `ValueError` and where it
     /// stops parsing, loaded layers are a range of consecutive ones, `Checkpoint` exposes `keys`,
-    /// `__getitem__`, and `from_tensors`, and `Storage`-tier models refuse `replace`, `overwrite`,
+    /// `__getitem__`, and `from_tensors`, and `Storage` models refuse `replace`, `overwrite`,
     /// and `forward` with `TypeError`.
     #[test]
     fn refuses_configs_and_layers_it_cannot_read() {
@@ -1393,7 +1648,7 @@ for call in (
     except TypeError:
         pass
     else:
-        raise AssertionError('Storage-tier model call must raise TypeError')
+        raise AssertionError('Storage model call must raise TypeError')
 ";
             py.run(code, Some(&scope), None).unwrap();
         });

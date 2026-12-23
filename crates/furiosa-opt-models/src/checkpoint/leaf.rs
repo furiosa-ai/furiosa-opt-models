@@ -13,22 +13,12 @@ use std::sync::Arc;
 
 use furiosa_opt_kernels::tensor::memory::{Hbm, StackedTensor};
 use furiosa_opt_std::prelude::{
-    Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar, Pair, Scalar, m, same_layout,
+    Device, HbmBuffer, HbmTensor, HostTensor, M, MaterializableScalar, Pair, m, same_layout,
 };
 use tokio::task;
 
-use super::{Footprint, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Transfer, ZipOp};
+use super::{LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp};
 use crate::tensor::{Delta, Host, Source, Storage};
-
-impl<D: Scalar, C: M, S: M> Footprint for HbmTensor<D, C, S> {
-    const SIZE: usize = HbmTensor::<D, C, S>::size();
-}
-
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Footprint
-    for StackedTensor<D, C, S, N>
-{
-    const SIZE: usize = N * HbmTensor::<D, C, S>::size();
-}
 
 /// Stage 1: validates the tensor or config at `loader`'s current name and captures a lazy
 /// [`Source`], resolving tied leaves through `loader`'s tie table.
@@ -79,7 +69,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Source<D, C, S> {
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTensor<D, C, S> {
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Tree for HbmTensor<D, C, S> {
     type In<X: Memory> = X::Tensor<D, C, S>;
 
     fn map<'a, From: Memory, To: Memory, O: LeafOp<'a, From, To>>(
@@ -109,7 +99,7 @@ impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Transfer for HbmTe
     }
 }
 
-impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Transfer
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Tree
     for StackedTensor<D, C, S, N>
 {
     type In<X: Memory> = X::Layered<N, D, C, S>;
@@ -181,8 +171,7 @@ impl TieCache {
     }
 }
 
-/// Materializes `source` through `build`, deduplicating tied leaves via `ties` (used by `Cells`
-/// residency loaders and custom Stage-2 host backends).
+/// Materializes `source` through `build`, deduplicating tied leaves via `ties`.
 pub(crate) fn map_source<D, C, S, V>(
     source: &Source<D, C, S>,
     ties: &mut TieCache,

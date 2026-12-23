@@ -1,10 +1,13 @@
-//! Four-chip text encoding through independently resident layers of one retained weight tree.
+//! Four-chip text encoding with an HBM-resident layer prefix and streamed tail layers.
 
-use super::flight::Flight;
+use super::flight::{self, Flight};
+use super::load_error_to_io;
+use crate::Hbm;
+use crate::checkpoint::{borrow, upload};
 use crate::config::minimax_h3::TextEncoder;
+use crate::diffusion::{SharedDevice, block_on};
 use crate::entry;
-use crate::residency::{Cells, Resident, SharedDevice, block_on};
-use crate::tensor::alias;
+use crate::tensor::{Host, alias};
 use furiosa_opt_kernels::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
 use furiosa_opt_kernels::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_kernels::tensor::parallel::Parallel;
@@ -24,35 +27,28 @@ mod weights;
 
 type P = Parallel<4>;
 
-/// The embedding and layers retain their shared parameter cells. Construction
-/// measures actual allocation costs before selecting the prefix; no payload estimate decides fit.
+/// Text encoder owning an HBM prefix of layers and host copies of the remaining streamed layers.
 pub(crate) struct Encoder {
-    embedding: Resident<text::Embedding>,
+    embedding: text::Embedding<P, Hbm>,
     rotation: RotationTable,
     mask: DiagonalMask,
-    layers: [Resident<text::Layer>; text::LAYERS],
+    resident: Vec<text::Layer<P, Hbm>>,
+    streamed: Vec<text::Layer<P, Host>>,
     device: SharedDevice,
     capacity: usize,
     fit: Fit,
 }
 
 impl Encoder {
-    /// Retain and pin prepared sources once. The pipeline loads its resident weights and primes
-    /// its other compiled entries first; `limits.beside` reserves their transient request storage.
-    /// Encoder entries are primed before measuring free memory, so their persistent allocations
-    /// cannot be mistaken for space available to resident layers.
-    pub(crate) async fn from_prepared(
+    /// Primes encoder entries, measures HBM allocations, and uploads the fitting layer prefix.
+    pub(crate) fn from_prepared(
         weights: Weights,
         device: SharedDevice,
         limits: Limits,
     ) -> io::Result<Self> {
         let Weights { body, capacity } = weights;
-        let owner = Resident::<text::Body>::new(body);
-        let embedding = owner.part::<text::Embedding>("embedding", |tree| &tree.embedding.0);
-        let layers: [_; text::LAYERS] = std::array::from_fn(|at| {
-            owner.part::<text::Layer>(&format!("layers.{at}"), |tree| &tree.body.layers[at])
-        });
-        owner.pin()?;
+        let host_embedding = body.embedding.0;
+        let mut host_layers = Vec::from(body.body.layers);
         device.with_device(|device| {
             Loadable::<(&mut Device, &Embed<'_, '_>, &Tokens)>::load(entry::four, device)
                 .map_err(io::Error::other)?;
@@ -64,26 +60,25 @@ impl Encoder {
             Ok(())
         })?;
         let available = || device.with_device(|device| Ok(device.memory().usage().available));
-        // The loaded kernels' persistent allocations already hold their intermediates.
-        // The request budget adds the prompt image and two hidden-row buffers.
         let start = available()?;
         let mask = diagonal_mask::<ChunkRows>();
         let [low, high] = rotation_table(TextEncoder::ROPE_THETA);
-        let (mask, rotation) = device.with_device(|device| {
+        let (mask, rotation, embedding) = device.with_device(|device| {
             let mask =
                 block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
             let low =
                 block_on(low.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
             let high =
                 block_on(high.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
-            Ok((mask, (low, high)))
+            let embedding =
+                upload::<text::Embedding<P>>(&host_embedding, device).map_err(load_error_to_io)?;
+            Ok((mask, (low, high), embedding))
         })?;
-        device.upload(&embedding)?;
-        // Each admission is awaited outside the shared device context lock.
-        device.admit(&embedding)?.landed().await?;
+        drop(host_embedding);
         let embedded = available()?;
-        device.upload(&layers[0])?;
-        device.admit(&layers[0])?.landed().await?;
+        let layer0 = device.with_device(|device| {
+            upload::<text::Layer<P>>(&host_layers[0], device).map_err(load_error_to_io)
+        })?;
         let layered = available()?;
         let request_bytes = device.with_device(request::workspace_bytes)?;
         let fixed = start
@@ -92,83 +87,106 @@ impl Encoder {
         let layer = embedded
             .checked_sub(layered)
             .ok_or_else(|| io::Error::other("encoder layer allocation accounting changed"))?;
-        let fit = Fit::measured(limits, start, fixed, layer, request_bytes, layers.len())?;
-        for layer in layers[..fit.resident].iter().skip(1) {
-            device.upload(layer)?;
-            device.admit(layer)?.landed().await?;
+        let fit = Fit::measured(
+            limits,
+            start,
+            fixed,
+            layer,
+            request_bytes,
+            host_layers.len(),
+        )?;
+        let mut resident = Vec::with_capacity(fit.resident);
+        if fit.resident > 0 {
+            resident.push(layer0);
+            for host in &host_layers[1..fit.resident] {
+                let uploaded = device.with_device(|device| {
+                    upload::<text::Layer<P>>(host, device).map_err(load_error_to_io)
+                })?;
+                resident.push(uploaded);
+            }
+        } else {
+            drop(layer0);
         }
-        if fit.resident == 0 {
-            layers[0].to_host()?;
-        }
+        let streamed = host_layers.split_off(fit.resident);
         Ok(Self {
             embedding,
             rotation,
             mask,
-            layers,
+            resident,
+            streamed,
             device,
             capacity,
             fit,
         })
     }
 
-    /// Check the actual formatted prompt and upload its IDs and work bounds.
-    /// Device execution consumes these operands without another prompt transfer.
+    /// Validates formatted prompt tokens and uploads prompt IDs and work bounds to HBM.
     pub(crate) fn prepare(&self, tokens: &[i32]) -> io::Result<Prepared> {
         let prepared = request::Prepared::new(tokens, self.capacity)?;
-        let request = Arc::new(self.device.with_device(|device| {
-            // This initial transfer has no kernel readers yet. No dependent kernel or weight
-            // completion is waited under this lock.
-            block_on(request::Request::upload(device, prepared))
-        })?);
+        let request = Arc::new(
+            self.device
+                .with_device(|device| block_on(request::Request::upload(device, prepared)))?,
+        );
         Ok(Prepared(request))
     }
 
-    /// Consume uploaded prompt operands. The last flight and eviction window belong to the
-    /// result, so a wait observes readiness without releasing the pipeline's request lease.
+    /// Runs the embedding and all encoder layers, prefetching each streamed layer into HBM.
     pub(crate) async fn encode(self: &Arc<Self>, prepared: Prepared) -> io::Result<Output> {
         let request = prepared.0;
-        let window = Window::new(Arc::clone(self));
-        if self.fit.resident == 0 {
-            self.device.upload(&self.layers[0])?;
-        }
-        let ready = self.device.admit(&self.embedding)?.landed().await?;
         let mut flight = Flight::new(Arc::clone(&request), 1);
-        self.device.launch(ready, |launches, embedding| {
+        self.device.with_device(|device| {
+            let embedding = borrow::<text::Embedding<P>>(&self.embedding);
             let (output, work) =
-                launches.submit(Embed(embedding), entry::four, request.tokens())?;
+                flight::submit(device, Embed(&embedding), entry::four, request.tokens())?;
             flight.accepted(output.into_buffer(), work);
             Ok(())
         })?;
+        let mut next = if self.fit.resident == 0 {
+            Some(self.upload_streamed(0)?)
+        } else {
+            None
+        };
         let mut rows = flight.finish().await?;
-        for (at, layer) in self.layers.iter().enumerate() {
-            // At most the preceding/current/next streamed layer is resident. Prefetch precedes
-            // waiting for the current layer's own upload and the shared input's readiness.
-            if at + 1 >= self.fit.resident && at + 1 < text::LAYERS {
-                self.device.upload(&self.layers[at + 1])?;
-            }
-            let ready = self.device.admit(layer)?.landed().await?;
+        for at in 0..text::LAYERS {
+            let current = if at < self.resident.len() {
+                None
+            } else {
+                next.take()
+            };
             let input: HiddenChunk = alias(&rows[0], ..)?;
-            let mut flight = Flight::new((rows, Arc::clone(&request)), 1);
-            self.device.launch(ready, |launches, layer| {
-                let (output, work) = launches.submit(
-                    Layer {
-                        layer,
-                        rotation: &self.rotation,
-                        mask: &self.mask,
-                    },
-                    entry::four,
-                    (input, request.tokens()),
-                )?;
+            let mut flight = Flight::new((rows, Arc::clone(&request), current), 1);
+            self.device.with_device(|device| {
+                let (output, work) = {
+                    let hbm = if at < self.resident.len() {
+                        &self.resident[at]
+                    } else {
+                        flight
+                            .held_mut()
+                            .2
+                            .as_ref()
+                            .expect("streamed layer uploaded before launch")
+                    };
+                    let layer = borrow::<text::Layer<P>>(hbm);
+                    flight::submit(
+                        device,
+                        Layer {
+                            layer: &layer,
+                            rotation: &self.rotation,
+                            mask: &self.mask,
+                        },
+                        entry::four,
+                        (input, request.tokens()),
+                    )?
+                };
                 flight.accepted(output.into_buffer(), work);
                 Ok(())
             })?;
-            if at > self.fit.resident {
-                self.layers[at - 1].to_host()?;
+            if at + 1 >= self.resident.len() && at + 1 < text::LAYERS {
+                next = Some(self.upload_streamed(at + 1)?);
             }
             if at + 1 == text::LAYERS {
                 return Ok(Output {
                     flight,
-                    window,
                     rows: request.rows(),
                 });
             }
@@ -176,16 +194,24 @@ impl Encoder {
         }
         unreachable!("the encoder contains layers")
     }
+
+    fn upload_streamed(&self, at: usize) -> io::Result<text::Layer<P, Hbm>> {
+        let host = &self.streamed[at - self.resident.len()];
+        self.device
+            .with_device(|device| upload::<text::Layer<P>>(host, device).map_err(load_error_to_io))
+    }
 }
 
 /// Prompt metadata uploaded at the explicit preparation boundary.
 pub(crate) struct Prepared(Arc<request::Request>);
 
-/// Device rows plus their final readers and streamed-weight retirement. Field order drains
-/// readers before the eviction window is dropped, including a partially read result.
+/// Encoded device rows retaining final readers and any final streamed layer until drained.
 pub(crate) struct Output {
-    flight: Flight<(Vec<HbmBuffer>, Arc<request::Request>)>,
-    window: Window,
+    flight: Flight<(
+        Vec<HbmBuffer>,
+        Arc<request::Request>,
+        Option<text::Layer<P, Hbm>>,
+    )>,
     rows: usize,
 }
 
@@ -195,51 +221,16 @@ impl Output {
     }
 
     pub(crate) async fn finish(self) -> io::Result<Vec<HbmBuffer>> {
-        let Self {
-            flight,
-            mut window,
-            rows,
-        } = self;
+        let Self { flight, rows } = self;
         let chunks = flight.finish().await?;
         let row_bytes = text::Hidden::SIZE * size_of::<bf16>();
-        let rows = (0..rows)
+        (0..rows)
             .map(|at| {
                 let start = at * row_bytes;
                 chunks[0]
                     .alias(start..start + row_bytes)
                     .map_err(io::Error::other)
             })
-            .collect::<io::Result<Vec<_>>>()?;
-        if window.owner.fit.resident < text::LAYERS {
-            window.owner.layers[text::LAYERS - 1].to_host()?;
-        }
-        window.finished = true;
-        Ok(rows)
-    }
-}
-
-/// On cancellation or partial failure, retire all possibly prefetched copies. The owner keeps
-/// resident cells alive; declare this guard before a Flight so reader cleanup runs first.
-struct Window {
-    owner: Arc<Encoder>,
-    finished: bool,
-}
-
-impl Window {
-    fn new(owner: Arc<Encoder>) -> Self {
-        Self {
-            owner,
-            finished: false,
-        }
-    }
-}
-
-impl Drop for Window {
-    fn drop(&mut self) {
-        if !self.finished {
-            for layer in &self.owner.layers[self.owner.fit.resident..] {
-                let _ = layer.to_host();
-            }
-        }
+            .collect()
     }
 }

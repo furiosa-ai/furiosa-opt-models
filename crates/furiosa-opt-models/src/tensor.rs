@@ -1,4 +1,4 @@
-//! Host and storage memory tiers for model weight trees and runtime-typed tensors.
+//! Host and storage memory markers for model weight trees and runtime-typed tensors.
 //!
 //! - [`Storage`] keeps validated lazy [`Source`] leaf recipes with no materialized weight bytes.
 //! - [`Host`] keeps shared, kernel-laid-out host tensors (`Arc<HostTensor<..>>`).
@@ -134,7 +134,7 @@ impl Clone for TensorBacking {
     }
 }
 
-/// A runtime-typed tensor in tier `M`: its backing buffer, logical shape, and element dtype.
+/// A runtime-typed tensor in memory `M`: its backing buffer, logical shape, and element dtype.
 pub struct Tensor<M = Hbm> {
     backing: TensorBacking,
     shape: Vec<usize>,
