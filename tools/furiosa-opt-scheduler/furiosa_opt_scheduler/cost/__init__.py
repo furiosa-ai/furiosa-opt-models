@@ -15,15 +15,18 @@ from .events import (
     fold_trips,
     parse_op_id,
 )
+from .fabric import CycleError, Fabric, estimate_fluid, simulate_fluid
 from .floor import Floor, FloorScope, Resource, WorkTotals, floor
 from .timeline import Convergence, Timeline, TimelineSpan, branch_levels, estimate, simulate
 
 __all__ = [
     "Convergence",
     "Coord",
+    "CycleError",
     "Engine",
     "Event",
     "EventGraph",
+    "Fabric",
     "Floor",
     "FloorScope",
     "Resource",
@@ -36,9 +39,11 @@ __all__ = [
     "dm_bytes",
     "duration",
     "estimate",
+    "estimate_fluid",
     "expand",
     "floor",
     "fold_trips",
     "parse_op_id",
     "simulate",
+    "simulate_fluid",
 ]

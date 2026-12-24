@@ -73,9 +73,15 @@ class WalkState:
                 case vs.RawTensorOpStmt(ops=ops):
                     if len(ops) == 1:
                         self.walk_tensor_op(ops, origin, spans, si)
+                case vs.RawScalarLoad(src=src):
+                    if src is not None:
+                        for tr in self.trackers:
+                            tr.use(src, si, origin)
                 case vs.RawScalarFromTensor(tensor=tensor):
                     for tr in self.trackers:
                         tr.use(tensor, si, origin)
+                case vs.RawScalarExpr():
+                    pass
                 case vs.RawReturn(values=values):
                     for rv in values:
                         for tr in self.trackers:

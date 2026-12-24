@@ -32,8 +32,9 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
     def elems_of(shape: RawVisaShape | None) -> int:
         return shape.elements()[0] if shape is not None else 0
 
-    unit = wk.ComputeUnit.SUB if args.is_main_context is False else wk.ComputeUnit.MAIN
     fsrc = args.fetch or args.fetch_args
+    context = args if args.is_main_context is not None or fsrc is None else fsrc
+    unit = wk.ComputeUnit.SUB if context.is_main_context is False else wk.ComputeUnit.MAIN
     sw: tuple[wk.Switch, ...] = ()
     if fsrc is not None and fsrc.broadcast_kind not in (
         VisaBroadcast.DIRECT,

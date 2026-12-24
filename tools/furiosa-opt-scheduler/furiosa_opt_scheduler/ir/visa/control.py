@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from .. import work
 from ..mapping import Mapping
@@ -35,6 +35,7 @@ __all__ = [
     "Var",
     "Widen",
     "parse_expr",
+    "scalar_vars",
 ]
 
 Code = Literal["Add", "Sub", "Mul", "Div", "Rem", "Lt", "Le", "Gt", "Ge", "Eq", "Ne"]
@@ -210,3 +211,16 @@ def parse_expr(raw: RawExpr | int | None) -> Expr | None:
         n = parse_expr(raw.ternary.else_expr)
         return Select(c, y, n) if c is not None and y is not None and n is not None else None
     return None
+
+
+def scalar_vars(node: JsonValue) -> frozenset[int]:
+    """Collects every `{"Var": id}` leaf of a dumped scalar expression, whatever its operators."""
+    match node:
+        case {"Var": int(var)}:
+            return frozenset((var,))
+        case dict():
+            return frozenset[int]().union(*map(scalar_vars, node.values()))
+        case list():
+            return frozenset[int]().union(*map(scalar_vars, node))
+        case _:
+            return frozenset()

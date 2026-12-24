@@ -6,7 +6,7 @@ import math
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field
+from pydantic import AliasChoices, BeforeValidator, Field
 
 from ..mapping import Mapping, Scalar
 from ..mapping.nodes import RawDict
@@ -16,24 +16,25 @@ from .broadcast import RawBroadcastSpec as BcastSpec
 from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
 from .control import RawGatherPrefix
 from .meta import RawStatementMeta
-from .ve import (
-    RawAlias,
-    RawForBound,
-    RawIntConst,
-    RawLaunchConfig,
+from .scalars import (
+    RawBufferSource,
+    RawExtent,
     RawOtherStmt,
-    RawOutputSpec,
     RawPhi,
-    RawRedistSource,
     RawReturn,
+    RawScalarExpr,
     RawScalarFromTensor,
+    RawScalarLoad,
+    RawScalarPhi,
 )
+from .ve import RawAlias, RawForBound, RawIntConst, RawLaunchConfig, RawOutputSpec, RawRedistSource
 
 __all__ = [
-    "IN_SLICE_AXES", "SLICE_AXES", "STMT_TAGS", "RawAlias", "RawBranch", "RawContractionArgs",
-    "RawDecl", "RawFetchArgs", "RawFor", "RawForBound", "RawIntConst", "RawLaunchConfig",
-    "RawOpArgs", "RawOtherStmt", "RawOutputSpec", "RawPhi", "RawRedistSource", "RawReturn",
-    "RawScalarFromTensor", "RawStatement", "RawStatementKind", "RawTensorOp", "RawTensorOpStmt",
+    "IN_SLICE_AXES", "SLICE_AXES", "STMT_TAGS", "RawAlias", "RawBranch", "RawBufferSource",
+    "RawContractionArgs", "RawDecl", "RawExtent", "RawFetchArgs", "RawFor", "RawForBound",
+    "RawIntConst", "RawLaunchConfig", "RawOpArgs", "RawOtherStmt", "RawOutputSpec", "RawPhi",
+    "RawRedistSource", "RawReturn", "RawScalarExpr", "RawScalarFromTensor", "RawScalarLoad",
+    "RawScalarPhi", "RawStatement", "RawStatementKind", "RawTensorOp", "RawTensorOpStmt",
     "RawTransposeArgs", "RawVeArgs", "RawVeSignature", "RawVisaDocument", "RawVisaFunction",
     "RawVisaShape", "VisaAxisLevel", "VisaBroadcast", "VisaOpKind", "VisaRegion", "unwrap_stmt",
 ]  # fmt: skip
@@ -43,7 +44,10 @@ class VisaOpKind(StrEnum):
     DMA, DMA_GATHER, DMA_SCATTER, STO_TRF = "Dma", "DmaGather", "DmaScatter", "StoTrf"
     STO_VRF, TU, PCIE_DMA, ALL_REDUCE = "StoVrf", "Tu", "PcieDma", "AllReduce"
     COLLECTIVE, LOW_LEVEL_RESHAPE = "Collective", "LowLevelReshape"
+    LOW_LEVEL_SLICE, MEMSET = "LowLevelSlice", "Memset"
+    BUFFER_SELECT, BUFFER_WRITE = "BufferSelect", "BufferWrite"
     TENSOR_DMA_SRAM_REDISTRIBUTE = "TensorDmaSramRedistribute"
+    TENSOR_DMA_DRAM_CHIP_SHUFFLE = "TensorDmaDramChipShuffle"
 
 
 class VisaRegion(StrEnum):
@@ -118,7 +122,9 @@ class RawOpArgs(InputModel):
     values_shape: RawVisaShape | None = None
     updates_shape: RawVisaShape | None = None
     indices_shape: RawVisaShape | None = None
+    shape: RawVisaShape | None = None
     element_type: str = ""
+    dma_engine_type: str | None = None
     broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT
     is_main_context: bool | None = None
     fetch: RawFetchArgs | None = None
@@ -130,17 +136,22 @@ class RawOpArgs(InputModel):
 
 
 RawInputElem = int | InputModel | None
-RawInputValue = int | tuple[RawInputElem, ...] | InputModel | None
+RawInputValue = int | tuple[RawInputElem, ...] | RawExtent | None
 
 
 class RawTensorOp(InputModel):
     args: RawOpArgs = Field(default_factory=RawOpArgs)
+    dma_engine_type: str | None = None
+    source_chips: tuple[int, ...] = ()
     input: int | None = None
     updates: int | None = None
+    update: int | None = None
     indices: int | None = None
     table: int | None = None
     valid_length: int | None = None
     prefix: RawGatherPrefix | None = None
+    extent: RawExtent | None = None
+    candidates: RawBufferSource | None = None
     inputs: dict[str, RawInputValue] | tuple[RawInputElem, ...] | None = None
     output: int | RawOutputSpec | None = None
     result: int | RawOutputSpec | None = None
@@ -153,10 +164,22 @@ class RawTensorOp(InputModel):
         out = self.output if self.output is not None else self.result
         return out.write_view_target() if isinstance(out, RawOutputSpec) else None
 
+    def read_vars(self) -> tuple[int, ...]:
+        """Lists the tensors read; scalar operands and the written target are not reads."""
+        slots = self.inputs.items() if isinstance(self.inputs, dict) else (("", self.inputs),)
+        listed = (
+            v for name, slot in slots if name != "reduce_depth"
+            for v in (slot if isinstance(slot, tuple) else (slot,))
+        )  # fmt: skip
+        lengths = self.prefix.lengths if self.prefix is not None else None
+        found = (self.input, self.updates, self.indices, lengths, self.extent, *listed)
+        ids = (v.cluster if isinstance(v, RawExtent) else v for v in found)
+        return tuple(v for v in ids if isinstance(v, int))
+
     def input_vars(self) -> tuple[int, ...]:
         ex = tuple(self.inputs.values()) if isinstance(self.inputs, dict) else self.inputs or ()
         vs = (
-            self.input, self.updates, self.indices, self.table,
+            self.input, self.updates, self.update, self.indices, self.table,
             self.valid_length, *ex, self.write_view_target(),
         )  # fmt: skip
         return tuple(
@@ -165,7 +188,8 @@ class RawTensorOp(InputModel):
 
 
 STMT_TAGS = frozenset({
-    "Alias", "AliasMut", "Decl", "TensorOp", "ScalarFromTensor", "Return", "For", "Branch",
+    "Alias", "AliasMut", "Decl", "TensorOp", "ScalarLoad", "ScalarFromTensor",
+    "ScalarExpr", "Return", "For", "Branch",
 })  # fmt: skip
 
 
@@ -189,7 +213,10 @@ class RawFor(InputModel):
     extent: RawForBound | int | None = None
     count: int | None = None
     iterations: int | None = None
-    phi_functions: tuple[RawPhi, ...] = ()
+    phi_functions: tuple[RawPhi, ...] = Field(
+        default=(), validation_alias=AliasChoices("phi_functions", "loop_carried")
+    )
+    scalar_phis: tuple[RawScalarPhi, ...] = ()
     inner: tuple[RawStatement, ...] = ()
 
 
@@ -199,6 +226,7 @@ class RawBranch(InputModel):
     then_branch: tuple[RawStatement, ...] = ()
     else_branch: tuple[RawStatement, ...] = ()
     phi_functions: tuple[RawPhi, ...] = ()
+    scalar_phis: tuple[RawScalarPhi, ...] = ()
 
 
 def unwrap_stmt(value: object) -> object:
@@ -219,8 +247,8 @@ def unwrap_stmt(value: object) -> object:
 
 
 RawStatementKind = Annotated[
-    RawAlias | RawDecl | RawTensorOpStmt | RawScalarFromTensor
-    | RawReturn | RawFor | RawBranch | RawOtherStmt,
+    RawAlias | RawDecl | RawTensorOpStmt | RawScalarLoad | RawScalarFromTensor
+    | RawScalarExpr | RawReturn | RawFor | RawBranch | RawOtherStmt,
     Field(discriminator="kind"),
     BeforeValidator(unwrap_stmt),
 ]  # fmt: skip

@@ -9,6 +9,15 @@ from pydantic import Field
 
 from ..schema import InputModel
 from .control import RawExpr, RawIntConst, RawTile
+from .scalars import (
+    RawOtherStmt,
+    RawPhi,
+    RawReturn,
+    RawScalarExpr,
+    RawScalarFromTensor,
+    RawScalarLoad,
+    RawScalarPhi,
+)
 
 __all__ = [
     "RawAlias",
@@ -23,7 +32,10 @@ __all__ = [
     "RawRedistSource",
     "RawResultRef",
     "RawReturn",
+    "RawScalarExpr",
     "RawScalarFromTensor",
+    "RawScalarLoad",
+    "RawScalarPhi",
     "RawTile",
     "RawVauArgs",
     "RawVauAxisMeta",
@@ -189,12 +201,16 @@ class RawWriteView(InputModel):
 class RawOutputSpec(InputModel):
     fresh: int | RawResultRef | None = Field(default=None, alias="Fresh")
     write_view: RawWriteView | None = Field(default=None, alias="WriteView")
+    var: int | None = None
 
     def output_var(self) -> int | None:
         if isinstance(self.fresh, int):
             return self.fresh
-        v = self.write_view
-        return self.fresh.result if self.fresh is not None else (v.result if v else None)
+        if self.fresh is not None:
+            return self.fresh.result
+        if self.write_view is not None:
+            return self.write_view.result
+        return self.var
 
     def write_view_target(self) -> int | None:
         return self.write_view.target if self.write_view is not None else None
@@ -208,29 +224,6 @@ class RawAlias(InputModel):
     src: int | None = None
     var: int | None = None
     tiles: tuple[RawTile, ...] = ()
-
-
-class RawScalarFromTensor(InputModel):
-    kind: Literal["ScalarFromTensor"] = "ScalarFromTensor"
-    var: int | None = None
-    tensor: int | None = None
-    limit: int | None = None
-
-
-class RawReturn(InputModel):
-    kind: Literal["Return"] = "Return"
-    values: tuple[int, ...] = ()
-
-
-class RawOtherStmt(InputModel):
-    kind: Literal["Other"] = "Other"
-    tag: str = ""
-
-
-class RawPhi(InputModel):
-    lhs: int | None = None
-    rhs1: int | None = None
-    rhs2: int | None = None
 
 
 class RawLaunchConfig(InputModel):

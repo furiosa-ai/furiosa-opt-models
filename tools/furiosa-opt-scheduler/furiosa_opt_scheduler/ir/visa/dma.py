@@ -1,0 +1,149 @@
+"""DMA, collective, redistribution, and SRAM allocation lowering for `--dump-visa` ops."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from .. import work as wk
+from ..mapping import Mapping, Scalar
+from . import schema as vs
+from .arms import write_burst
+from .broadcast import Placement, RemapLayout
+from .schema import RawTensorOp, RawVisaShape, VisaRegion
+from .tu import shape_axes
+from .ve import is_cross_chip_redist, is_cross_cluster_redist
+
+__all__ = [
+    "DmaChannel",
+    "lower_dma",
+    "lower_redist",
+    "resolve_dma_engine",
+    "sram_alloc",
+]
+
+DmaChannel = Literal[wk.Engine.TDMA, wk.Engine.PDMA]
+
+
+def resolve_dma_engine(raw: str | None, default: DmaChannel = wk.Engine.TDMA) -> DmaChannel:
+    """Maps VISA `dma_engine_type` wire values (`Pdma`/`Pcie`, `Tdma`/`Tensor`) to `Engine`."""
+    if not raw:
+        return default
+    norm = raw.strip().lower()
+    if norm in ("pdma", "pcie"):
+        return wk.Engine.PDMA
+    if norm in ("tdma", "tensor"):
+        return wk.Engine.TDMA
+    return default
+
+
+def bytes_of(shape: RawVisaShape | None, elem_type: Scalar | str | None) -> tuple[int, int]:
+    """Returns `(total_bytes, in_slice_bytes)` for `shape`, or `(0, 0)` when absent."""
+    return shape.byte_size(elem_type) if shape is not None else (0, 0)
+
+
+def chip_of(shape: RawVisaShape | None) -> Mapping | None:
+    """Returns the `Chip`-level mapping of `shape`, if present."""
+    return shape.mappings.get(vs.VisaAxisLevel.CHIP) if shape is not None else None
+
+
+def lower_dma(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
+    """Lowers a `VisaOpKind.DMA` op honoring `dma_engine_type` (`Tdma`/`Pdma`)."""
+    args = op.args
+    eng = op.dma_engine_type or args.dma_engine_type
+    total_b, slice_b = bytes_of(args.input_shape, args.input_element_type)
+    ax = shape_axes(args.input_shape, args.output_shape)
+    o_et = args.output_element_type or args.input_element_type
+    out_b, out_sl = bytes_of(args.output_shape, o_et)
+    hbm_ch = resolve_dma_engine(eng, wk.Engine.TDMA)
+    match (args.input_buffer_type, args.output_buffer_type):
+        case (VisaRegion.DRAM, VisaRegion.DRAM):
+            ic, oc = chip_of(args.input_shape), chip_of(args.output_shape)
+            if chips > 1 and ic is not None and oc is not None and ic != oc:
+                egress = out_b - total_b if out_b > total_b else total_b
+                link_ch = resolve_dma_engine(eng, wk.Engine.PDMA)
+                return (wk.Link(origin, egress, chips, wk.LinkKind.PCIE, link_ch, ax),)
+            return (wk.Hbm(origin, total_b, max(slice_b, 1), wk.HbmDirection.RW, hbm_ch, axes=ax),)
+        case (VisaRegion.DRAM, _):
+            pl = Placement.of(args.output_shape)
+            reps = max(1, out_b // total_b) if total_b > 0 and out_b > total_b else 1
+            in_s, out_s = args.input_shape, args.output_shape
+            in_m = in_s.mappings.get(vs.VisaAxisLevel.IN_SLICE) if in_s else None
+            out_m = out_s.mappings.get(vs.VisaAxisLevel.IN_SLICE) if out_s else None
+            burst = (
+                write_burst(out_s, in_s, o_et, out_sl or slice_b)
+                if (in_m and out_m and (in_m.axes() & out_m.axes()))
+                else max(slice_b, 1)
+            )
+            return (wk.Hbm(
+                origin, total_b, burst, wk.HbmDirection.READ, hbm_ch,
+                pl.clusters, pl.pes, pl.slices, reps, axes=ax,
+            ),)  # fmt: skip
+        case (_, VisaRegion.DRAM):
+            pl = Placement.of(args.input_shape)
+            reps = max(1, total_b // out_b) if out_b > 0 and total_b > out_b else 1
+            burst = write_burst(
+                args.input_shape, args.output_shape, args.input_element_type, slice_b
+            )
+            return (wk.Hbm(
+                origin, total_b, burst, wk.HbmDirection.WRITE, hbm_ch,
+                pl.clusters, pl.pes, pl.slices, reps, axes=ax,
+            ),)  # fmt: skip
+        case _:
+            rm = RemapLayout.between(args.input_shape, args.output_shape)
+            fanout = max(1, out_b // total_b) if total_b > 0 and out_b > total_b else 1
+            return (wk.Sram(
+                origin, max(total_b, out_b), rm.pes, rm.cross_cluster,
+                active_slices=rm.slices, cross_pe=rm.cross_pe, fanout=fanout, axes=ax,
+            ),)  # fmt: skip
+
+
+def lower_redist(op: RawTensorOp, origin: str, chips: int) -> tuple[wk.Item, ...]:
+    """Lowers `TensorDmaSramRedistribute` to cross-chip `Link` or on-chip `Sram`."""
+    args = op.args
+    eng = op.dma_engine_type or args.dma_engine_type
+    shape = args.output_shape or args.input_shape
+    elem = args.output_element_type or args.input_element_type or args.element_type
+    total_b, _ = bytes_of(shape, elem)
+    ax = shape_axes(args.input_shape, args.output_shape)
+    ic, oc = chip_of(args.input_shape), chip_of(args.output_shape)
+    if is_cross_chip_redist(args.sources, chips) or (
+        chips > 1 and ic is not None and oc is not None and ic != oc
+    ):
+        ch = resolve_dma_engine(eng, wk.Engine.PDMA)
+        return (wk.Link(origin, total_b, chips, wk.LinkKind.CHIP_SYNC, ch, ax),)
+    pl = Placement.of(shape)
+    cross_cl = (
+        is_cross_cluster_redist(args.sources, chips)
+        if args.sources
+        else RemapLayout.between(args.input_shape, args.output_shape).cross_cluster
+        if (args.input_shape is not None and args.output_shape is not None)
+        else bool(pl.clusters and pl.clusters > 1)
+    )
+    return (wk.Sram(origin, total_b, pl.pes or 8, cross_cl, active_slices=pl.slices, axes=ax),)
+
+
+def sram_alloc(
+    origin: str, shape: RawVisaShape | None, elem_type: str | None, *, allocated_slices: int = 0
+) -> wk.Allocation | None:
+    """Projects one on-chip VISA shape onto a 256-byte-aligned per-active-slice `Allocation`."""
+    if shape is None:
+        return None
+    match shape.region:
+        case VisaRegion.TRF | VisaRegion.VRF:
+            _, slice_b = shape.padded_byte_size(elem_type)
+            axes = tuple(sorted({ax for m in shape.mappings.values() for ax in m.axes()}))
+            mem = wk.MemorySpace.TRF if shape.region is VisaRegion.TRF else wk.MemorySpace.VRF
+            return wk.Allocation(origin, mem, slice_b, slice_b, axes, slice_b)
+        case VisaRegion.SRAM | VisaRegion.DM:
+            if not shape.mappings:
+                return None
+            _, in_slice_b = shape.padded_byte_size(elem_type)
+            slices = allocated_slices or shape.slice_counts()[0]
+            axes = tuple(sorted({ax for m in shape.mappings.values() for ax in m.axes()}))
+            live_b = in_slice_b * slices
+            aligned = ((in_slice_b + 255) // 256) * 256 if in_slice_b else 0
+            return wk.Allocation(
+                origin, wk.MemorySpace.DM, max(live_b, aligned * slices), live_b, axes, aligned,
+            )  # fmt: skip
+        case _:
+            return None
