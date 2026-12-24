@@ -17,7 +17,7 @@ from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.visa.ir import OpWork, VisaIr
 from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.optimization.csp import Optimal, ProvenInfeasible, solve_program
-from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.result import Err, Ok, Result
 from furiosa_opt_scheduler.search.certificate import (
     Bounded as CertBounded,
 )
@@ -26,11 +26,12 @@ from furiosa_opt_scheduler.search.certificate import (
     LeafProof,
     RegionSolved,
     RegretBound,
+    Violations,
 )
 from furiosa_opt_scheduler.search.certificate import (
     Optimal as CertOptimal,
 )
-from furiosa_opt_scheduler.search.certify import certify
+from furiosa_opt_scheduler.search.certify import Certified, certify
 from furiosa_opt_scheduler.search.check import check_solution
 from furiosa_opt_scheduler.search.program import (
     Capacity,
@@ -562,7 +563,7 @@ def test_check7_exp8_fold_boundary_rf_carry_fails_inside_and_passes_outside() ->
             MethodVars({sc.OpId(0): mc, sc.OpId(1): mc, sc.OpId(2): mc}),
         )
 
-        def t_k(oid):
+        def t_k(oid: int):
             return (64, 0, 0, False) if fold_of[sc.OpId(oid)] is not None else (0, 0, 0, False)
 
         params = Parameters(
@@ -862,7 +863,7 @@ def test_certify_rejects_reversed_rf_pair_without_reorder_and_mutation_matrix() 
 
     def run_cert(
         deriv: tuple[rw.Rewrite, ...], sol: Solution, target_ir: sc.ScheduleIr
-    ) -> Err | Ok:
+    ) -> Result[Certified, Violations]:
         leaf = LeafProof(env, deriv, sol, res.corner_targets)
         cert = Certificate(leaf, res.dual_lower, res.primal_upper, res.pruned)
         out = (

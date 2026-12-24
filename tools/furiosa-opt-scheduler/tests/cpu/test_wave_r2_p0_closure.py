@@ -18,7 +18,7 @@ from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.visa.ir import VisaIr
 from furiosa_opt_scheduler.machine import Duration, Interval, Machine
 from furiosa_opt_scheduler.optimization.csp import Optimal, ProvenInfeasible, solve_program
-from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.result import Err, Ok, Result
 from furiosa_opt_scheduler.search.certificate import (
     Bounded as CertBounded,
 )
@@ -27,11 +27,12 @@ from furiosa_opt_scheduler.search.certificate import (
     LeafProof,
     RegionSolved,
     RegretBound,
+    Violations,
 )
 from furiosa_opt_scheduler.search.certificate import (
     Optimal as CertOptimal,
 )
-from furiosa_opt_scheduler.search.certify import certify
+from furiosa_opt_scheduler.search.certify import Certified, certify
 from furiosa_opt_scheduler.search.check import check_solution
 from furiosa_opt_scheduler.search.check_edges import ActiveEdge, edge_demand_spans
 from furiosa_opt_scheduler.search.program import (
@@ -138,7 +139,7 @@ def run_leaf_cert(
     env: Envelope,
     mach: Machine,
     leaf_ctx: tuple[RegionSolved, tuple[rw.Rewrite, ...], Solution, sc.ScheduleIr],
-) -> Ok | Err:
+) -> Result[Certified, Violations]:
     """Certifies a single-leaf outcome built from `(res, deriv, sol, target_ir)`."""
     res, deriv, sol, target_ir = leaf_ctx
     leaf = LeafProof(env, deriv, sol, res.corner_targets)
@@ -200,7 +201,7 @@ def test_p0_1_checker_imports_zero_catalog_dominance_or_solver() -> None:
 
 def test_p0_2_lowering_rejects_unselected_input_conversion_and_missing_ranks() -> None:
     """P0-2: lowering rejects unwitnessed input conversion and missing occurrence ranks."""
-    sched, visa, env, mach, res, dm, trf, op0 = make_rf_pair_baseline()
+    sched, visa, env, mach, res, _, trf, _ = make_rf_pair_baseline()
     dm_rev = make_dm(16, 64, reverse_axes=True)
     prog = build_program(sched, visa, env, mach)
     bad_lc0 = LayoutChoice({sc.ValId(0): dm_rev}, trf)
@@ -315,7 +316,7 @@ def test_p0_5_certify_enforces_exact_ordered_corners_targets_and_objective_equal
 
     def cert_with(
         ct: tuple[tuple[Shape, Duration], ...], dual: float, primal: float, *, opt: bool
-    ) -> Ok | Err:
+    ) -> Result[Certified, Violations]:
         leaf = LeafProof(env, res.derivation, sol, ct, dual, primal)
         cert = Certificate(leaf, dual, primal, res.pruned)
         out = (
@@ -473,7 +474,7 @@ def test_p0_3_multiconsumer_insert_transfer_enforces_precedence_and_liveness() -
     op1_dur = base_tm.ends[1] - base_tm.starts[1]
     edge_dur = 2363
 
-    def build_shared_cert(op0_start: int, op1_start: int) -> Ok | Err:
+    def build_shared_cert(op0_start: int, op1_start: int) -> Result[Certified, Violations]:
         period = max(edge_dur, op0_start + op0_dur, op1_start + op1_dur)
         tm = ShapeTiming(
             shape=0,
