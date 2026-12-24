@@ -150,7 +150,7 @@ def test_p0_2_wrapped_edge_overflow_rejected() -> None:
         MethodVars({OpId(0): mc, OpId(1): mc}),
     )
     params = Parameters(
-        (Shape({"A": 8}),),
+        (Shape((("A", 8),)),),
         {
             OpId(0): {(0, 0, 0, False): (ticks_cost(9),)},
             OpId(1): {(0, 0, 0, False): (ticks_cost(1),)},
@@ -211,7 +211,7 @@ def test_p0_2_edge_engine_collision_rejected() -> None:
         MethodVars({OpId(0): mc, OpId(1): mc, OpId(2): mc}),
     )
     params = Parameters(
-        (Shape({"A": 8}),),
+        (Shape((("A", 8),)),),
         {
             OpId(0): {(0, 0, 0, False): (ticks_cost(2),)},
             OpId(1): {(0, 0, 0, False): (ticks_cost(1),)},
@@ -274,7 +274,7 @@ def test_p0_2_edge_only_memory_pool_in_capacities() -> None:
         MethodVars({OpId(0): mc, OpId(1): mc}),
     )
     params = Parameters(
-        (Shape({"A": 8}),),
+        (Shape((("A", 8),)),),
         {
             OpId(0): {(0, 0, 0, False): (ticks_cost(1),)},
             OpId(1): {(0, 0, 0, False): (ticks_cost(1),)},
@@ -318,7 +318,7 @@ def test_p0_2_two_edges_same_op_pair_both_checked() -> None:
         MethodVars({OpId(0): mc, OpId(1): mc}),
     )
     params = Parameters(
-        (Shape({"A": 8}),),
+        (Shape((("A", 8),)),),
         {
             OpId(0): {(0, 0, 0, False): (ticks_cost(1),)},
             OpId(1): {(0, 0, 0, False): (ticks_cost(1),)},
@@ -619,7 +619,7 @@ def test_p0_4_synthetic_zero_add_carry_copy_have_nonzero_duration() -> None:
         element=Pair(left=Symbol(symbol="R", size=64), right=Symbol(symbol="O", size=128)),
     )
     visa = VisaIr(function="f", chips=1, ops={})
-    ctx = TilePriceCtx(0, 0, "", 1, Shape({"R": 64, "O": 128}), Machine(), Compiler.ideal())
+    ctx = TilePriceCtx(0, 0, "", 1, Shape((("R", 64), ("O", 128))), Machine(), Compiler.ideal())
     zero_op = Op(
         id=OpId(10),
         op=OpName.ZERO,
@@ -701,8 +701,8 @@ def test_p0_6_static_axis_extent_expanded_in_estimate_and_floor() -> None:
         ops={OpId(0): OpWork((work.Ve("op:0", 1_000_000, 2, ComputeUnit.MAIN),))},
     )
     m = Machine()
-    sh_no_mid = Shape({"RowTile": 64})
-    sh_with_mid = Shape({"RowTile": 64, "Mid": 12288})
+    sh_no_mid = Shape((("RowTile", 64),))
+    sh_with_mid = Shape((("RowTile", 64), ("Mid", 12288)))
     assert len(expand(sched, visa, sh_no_mid, machine=m).events) == 3
     assert estimate(sched, sh_no_mid, m, visa=visa).total.upper.microseconds == pytest.approx(
         estimate(sched, sh_with_mid, m, visa=visa).total.upper.microseconds
@@ -951,7 +951,7 @@ def test_p0_1_certify_rejects_swapped_exclusive_engine_reorder() -> None:
     assert isinstance(res, RegionSolved)
     tm = res.solution.sequence.timings[0]
     first, second = (OpId(0), OpId(1)) if tm.starts[0] < tm.starts[1] else (OpId(1), OpId(0))
-    swap_rule = rw.Reorder((), (second, first))
+    swap_rule = rw.Reorder("", (second, first))
     mut_deriv = (*res.derivation, swap_rule)
     mut_sched_res = rw.apply(res.schedule, swap_rule, m)
     assert isinstance(mut_sched_res, Ok)
@@ -1022,7 +1022,7 @@ def test_exp6_k4_padded_switch_sharding_legal_pad_order() -> None:
         },
     )
     m = Machine()
-    sh = Shape({"H": 2048, "RowTile": 64})
+    sh = Shape((("H", 2048), ("RowTile", 64)))
     chs = slice_factor_choices(sw_op, sched, visa, sh, m)
     eff = {"H": 2048, "RowTile": 64}
     k4_hits = [

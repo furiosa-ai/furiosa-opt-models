@@ -203,7 +203,9 @@ def test_cpsat_solves_dm_ppn_tight_multi_weight_fixture() -> None:
             TensorVars({o: (lc,) for o in op_ids}, ()),
             MethodVars({o: (DirectMethod(tu=ComputeUnit.MAIN),) for o in op_ids}),
         ),
-        Parameters((Shape({"Row": 16}),), costs, {}, (200_000,), {dm_r: 32, tdma_r: 1, main_r: 1}),
+        Parameters(
+            (Shape((("Row", 16),)),), costs, {}, (200_000,), {dm_r: 32, tdma_r: 1, main_r: 1}
+        ),
         (*precs, *caps),
         Objective(ObjectiveMetric.STEADY_STATE_PERIOD, (Duration(100.0),)),
     )
@@ -250,7 +252,7 @@ def test_cpsat_solves_outer_shift_with_hoist_and_inner_rf_prefix() -> None:
             MethodVars({OpId(0): (TdmaMethod(),), OpId(1): (DirectMethod(tu=ComputeUnit.MAIN),)}),
         ),
         Parameters(
-            (Shape({"Row": 16}),), costs_a, {}, (200_000,), {dm_r: 65536, tdma_r: 1, main_r: 1}
+            (Shape((("Row", 16),)),), costs_a, {}, (200_000,), {dm_r: 65536, tdma_r: 1, main_r: 1}
         ),
         (*precs_a, *caps_a, Coupling(0, 0, CouplingKind.SHIFT_IMPLIES_HOIST)),
         Objective(ObjectiveMetric.STEADY_STATE_PERIOD, (Duration(50.0),)),
@@ -324,7 +326,7 @@ def test_cpsat_solves_outer_shift_with_hoist_and_inner_rf_prefix() -> None:
             ),
         ),
         Parameters(
-            (Shape({"Row": 512}),), costs_b, {}, (300_000,), {trf_r: 65536, main_r: 1, sub_r: 1}
+            (Shape((("Row", 512),)),), costs_b, {}, (300_000,), {trf_r: 65536, main_r: 1, sub_r: 1}
         ),
         (*precs_b, *caps_b),
         Objective(ObjectiveMetric.STEADY_STATE_PERIOD, (Duration(90.0),)),
@@ -468,7 +470,7 @@ def test_bcast_shard_cache_keys_on_symbol_sizes() -> None:
         body=(op0, op1),
     )
     visa = VisaIr(function="f", chips=1, ops={})
-    m, sh = Machine(), Shape({"H": 2048})
+    m, sh = Machine(), Shape((("H", 2048),))
     bulk = all_tensor_choices(sched, visa, sh, m)
     single = tensor_choices(op1, sched, visa, sh, m)
     bulk_sizes = sorted(tuple(sorted(c.out_layout.axis_sizes().items())) for c in bulk[OpId(1)])
@@ -530,7 +532,7 @@ def test_switch_derivation_and_method_match_factorized_route() -> None:
         },
     )
     m, eff = Machine(), {"H": 2048, "RowTile": 64}
-    chs = slice_factor_choices(sw_op, sched, visa, Shape(eff), m)
+    chs = slice_factor_choices(sw_op, sched, visa, Shape(tuple(eff.items())), m)
     k4 = next(
         c
         for c in chs
@@ -547,6 +549,7 @@ def test_switch_derivation_and_method_match_factorized_route() -> None:
         is not None
         and isinstance(fr[0], InterTranspose)
     )
+    assert isinstance(k4.out_layout, Dm)
     exp_sw = factorized_route(
         (src_dm.slice, k4.out_layout.slice),
         (src_dm.element, k4.out_layout.element),
@@ -684,7 +687,7 @@ def test_synth_ve_uses_elements_and_vrf_slots_and_wires_events_floor() -> None:
         body=(dummy_op, add_op, zero_op),
     )
     visa = VisaIr(function="f", chips=1, ops={OpId(0): OpWork(())})
-    sh = Shape({"R": 16, "C": 256})
+    sh = Shape((("R", 16), ("C", 256)))
     eg = expand(sched, visa, sh, machine=m)
     assert any(ev.op_id == OpId(1) and isinstance(ev.item, work.Ve) for ev in eg.events)
     assert any(ev.op_id == OpId(2) and isinstance(ev.item, work.Sram) for ev in eg.events)
