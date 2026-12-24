@@ -760,31 +760,54 @@ impl<
                 "RmsNorm gain cluster count must match input"
             );
             assert!(
-                S::FULL_CLUSTER,
-                "Direct<Sub> inter-slice RmsNorm requires full-cluster reduction"
-            );
-            assert!(
                 !S::CROSS_CLUSTER || C::SIZE == 2,
                 "cross-cluster RmsNorm requires 2 clusters"
             );
         }
         // SAFETY: equivalent physical cluster count; broadcast gain carries identical values per cluster.
         let gain = unsafe { gain.view().reshape::<Chips, C, S, m![Width % ({ Part })]>() };
-        let reduced: DmTensor<f32, Chips, C, Reduced, m![{ RowTile }, 1 # 8]> =
-            Squares::<
-                PartLanes<Width, RowTile, Part>,
-                Width,
-                RowTile,
-                m![Width / ({ Part })],
-                EPSILON,
-            >::of(&mut device.sub, input.view())
-            .vector_inter_slice_reduce::<Reduced, RowTile>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        // SAFETY: every slice holds the same reduced row variance.
-        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
-            unsafe { reduced.reshape() };
+        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> = if const { S::FULL_CLUSTER }
+        {
+            let reduced: DmTensor<f32, Chips, C, Reduced, m![{ RowTile }, 1 # 8]> =
+                Squares::<
+                    PartLanes<Width, RowTile, Part>,
+                    Width,
+                    RowTile,
+                    m![Width / ({ Part })],
+                    EPSILON,
+                >::of(&mut device.sub, input.view())
+                .vector_inter_slice_reduce::<Reduced, RowTile>(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            // SAFETY: every slice holds the same reduced row variance.
+            unsafe { reduced.reshape() }
+        } else {
+            let partial: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                Squares::<
+                    PartLanes<Width, RowTile, Part>,
+                    Width,
+                    RowTile,
+                    m![Width / ({ Part })],
+                    EPSILON,
+                >::of(&mut device.sub, input.view())
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            device
+                .sub
+                .begin(partial.view())
+                .fetch::<RowTile, m![1 # 8]>()
+                .collect::<RowTile, m![1 # 8]>()
+                .vector_init()
+                .vector_inter_slice_reduce_span(
+                    InterSliceReduceOpF32::Add,
+                    const { S::REDUCE_SLICES.trailing_zeros() as usize },
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+        };
         let variance = if const { S::CROSS_CLUSTER } {
             let remote: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
                 variance.view().cluster_swap().to_dm(&mut device.tdma);

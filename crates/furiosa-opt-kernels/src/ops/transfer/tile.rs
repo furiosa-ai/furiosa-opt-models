@@ -704,6 +704,315 @@ where
     }
 }
 
+impl<'a, D, Chips, Rows, ColTile, ColElem, Cluster, Slice, Elem>
+    Module<(
+        &'a HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>,
+        (usize, usize),
+    )> for Transfer<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    Rows: AxisName,
+    ColTile: ConstMapping + 'static,
+    ColElem: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: LeadingAxis + ConstMapping + 'static,
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (src, (row_tile, col_tile)): (
+            &'a HbmTensor<D, Chips, Pair<Symbol<Rows>, Pair<ColTile, ColElem>>>,
+            (usize, usize),
+        ),
+    ) -> Self::Output {
+        type Inner<CT, CE> = Pair<CT, CE>;
+        type TileRows<R, C, S, E, CT, CE> = Symbol<CapTileRows<R, C, S, E, Inner<CT, CE>>>;
+        check_dm_bounds::<Cluster, Slice>();
+        const {
+            let rows = CapTileRows::<Rows, Cluster, Slice, Elem, Inner<ColTile, ColElem>>::SIZE;
+            assert!(
+                rows > 0 && Rows::SIZE.is_multiple_of(rows) && ColTile::SIZE > 0,
+                "inner-axis HBM tile load requires valid row and column tile extents"
+            );
+        }
+        let r_idx = row_tile
+            % const {
+                Rows::SIZE
+                    / CapTileRows::<Rows, Cluster, Slice, Elem, Inner<ColTile, ColElem>>::SIZE
+            };
+        let c_idx = col_tile % ColTile::SIZE;
+        // SAFETY: Rows divides by TileRows; preserves exact element count and row-major order.
+        unsafe {
+            src.view().reshape::<Chips, m![
+                Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ColTile, ColElem> }),
+                { CapTileFactor<Rows, Cluster, Slice, Elem, Inner<ColTile, ColElem>> },
+                { ColTile },
+                { ColElem }
+            ]>()
+        }
+        .tile::<m![Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ColTile, ColElem> })], 1, m![
+            Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ColTile, ColElem> })
+                = 1 # (Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ColTile, ColElem> })),
+            { CapTileFactor<Rows, Cluster, Slice, Elem, Inner<ColTile, ColElem>> },
+            { ColTile },
+            { ColElem }
+        ]>(r_idx)
+        .tile::<ColTile, 1, m![
+            Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ColTile, ColElem> })
+                = 1 # (Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ColTile, ColElem> })),
+            { CapTileFactor<Rows, Cluster, Slice, Elem, Inner<ColTile, ColElem>> },
+            { ColTile } = 1 # ({ Symbol<SizeOf<ColTile>> }),
+            { ColElem }
+        ]>(c_idx)
+        .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, D, Chips, ClA, ClB, Outer, Rows, Inner, Cluster, Slice, Elem>
+    Module<(
+        &'a HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+        (usize, usize),
+    )> for Transfer<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    ClA: ConstMapping + 'static,
+    ClB: Count + 'static,
+    Outer: ConstMapping + 'static,
+    Rows: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: LeadingAxis + ConstMapping + 'static,
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (src, (outer_idx, row_tile)): (
+            &'a HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+            (usize, usize),
+        ),
+    ) -> Self::Output {
+        type Cl<A, B> = Stride<A, B>;
+        type Known<A, B, O, I> = Pair<Cl<A, B>, Pair<O, I>>;
+        type TileRows<R, C, S, E, A, B, O, I> = Symbol<CapTileRows<R, C, S, E, Known<A, B, O, I>>>;
+        type TileFac<R, C, S, E, A, B, O, I> = CapTileFactor<R, C, S, E, Known<A, B, O, I>>;
+        check_dm_bounds::<Cluster, Slice>();
+        const {
+            let rows =
+                CapTileRows::<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>::SIZE;
+            assert!(
+                rows > 0 && Rows::SIZE.is_multiple_of(rows) && Outer::SIZE > 0,
+                "cluster-prefixed 2D HBM tile load requires valid outer and row tile extents"
+            );
+        }
+        let o_idx = outer_idx % Outer::SIZE;
+        let r_idx = row_tile
+            % const {
+                Rows::SIZE
+                    / CapTileRows::<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>::SIZE
+            };
+        // SAFETY: Rows divides by TileRows; preserves exact element count and row-major order.
+        unsafe {
+            src.view().reshape::<Chips, m![
+                { Cl<ClA, ClB> },
+                { Outer },
+                Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> }),
+                { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+                { Inner }
+            ]>()
+        }
+        .tile::<Outer, 1, m![
+            { Cl<ClA, ClB> },
+            { Outer } = 1 # ({ Symbol<SizeOf<Outer>> }),
+            Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> }),
+            { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+            { Inner }
+        ]>(o_idx)
+        .tile::<
+            m![Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> })],
+            1,
+            m![
+                { Cl<ClA, ClB> },
+                { Outer } = 1 # ({ Symbol<SizeOf<Outer>> }),
+                Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> })
+                    = 1 # (Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> })),
+                { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+                { Inner }
+            ],
+        >(r_idx)
+        .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, D, Chips, ClA, ClB, Outer, Rows, Inner, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+        (usize, usize),
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )>
+    for Transfer<
+        HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+        Tdma,
+    >
+where
+    D: MaterializableScalar,
+    Chips: M,
+    ClA: ConstMapping + 'static,
+    ClB: Count + 'static,
+    Outer: ConstMapping + 'static,
+    Rows: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: LeadingAxis + ConstMapping + 'static,
+{
+    type Output =
+        HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, (outer_idx, row_tile), src): (
+            HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+            (usize, usize),
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        type Cl<A, B> = Stride<A, B>;
+        type Known<A, B, O, I> = Pair<Cl<A, B>, Pair<O, I>>;
+        type TileRows<R, C, S, E, A, B, O, I> = Symbol<CapTileRows<R, C, S, E, Known<A, B, O, I>>>;
+        type TileFac<R, C, S, E, A, B, O, I> = CapTileFactor<R, C, S, E, Known<A, B, O, I>>;
+        const {
+            let rows =
+                CapTileRows::<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>::SIZE;
+            assert!(
+                rows > 0 && Rows::SIZE.is_multiple_of(rows) && Outer::SIZE > 0,
+                "cluster-prefixed 2D HBM tile store requires valid outer and row tile extents"
+            );
+        }
+        let o_idx = outer_idx % Outer::SIZE;
+        let r_idx = row_tile
+            % const {
+                Rows::SIZE
+                    / CapTileRows::<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>::SIZE
+            };
+        // SAFETY: Rows divides by TileRows; preserves exact element count and row-major order.
+        let view = unsafe {
+            dst.view_mut().reshape::<Chips, m![
+                { Cl<ClA, ClB> },
+                { Outer },
+                Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> }),
+                { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+                { Inner }
+            ]>()
+        }
+        .tile::<Outer, 1, m![
+            { Cl<ClA, ClB> },
+            { Outer } = 1 #{!} ({ Symbol<SizeOf<Outer>> }),
+            Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> }),
+            { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+            { Inner }
+        ]>(o_idx)
+        .tile::<
+            m![Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> })],
+            1,
+            m![
+                { Cl<ClA, ClB> },
+                { Outer } = 1 #{!} ({ Symbol<SizeOf<Outer>> }),
+                Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> })
+                    = 1 #{!} (Rows / ({ TileRows<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> })),
+                { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+                { Inner }
+            ],
+        >(r_idx);
+        src.view().to_hbm_view(&mut device.tdma, view);
+        dst
+    }
+}
+
+impl<'a, const COUNT: usize, D, Chips, ClA, ClB, Outer, Rows, Inner, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+        SubRange<COUNT>,
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )>
+    for Transfer<
+        HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+        Tdma,
+    >
+where
+    D: MaterializableScalar,
+    Chips: M,
+    ClA: ConstMapping + 'static,
+    ClB: Count + 'static,
+    Outer: ConstMapping + 'static,
+    Rows: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: LeadingAxis + ConstMapping + 'static,
+{
+    type Output =
+        HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, SubRange(row_tile), src): (
+            HbmTensor<D, Chips, Pair<Stride<ClA, ClB>, Pair<Outer, Pair<Symbol<Rows>, Inner>>>>,
+            SubRange<COUNT>,
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        type Cl<A, B> = Stride<A, B>;
+        type Known<A, B, O, I> = Pair<Cl<A, B>, Pair<O, I>>;
+        type TileFac<R, C, S, E, A, B, O, I> = CapTileFactor<R, C, S, E, Known<A, B, O, I>>;
+        const {
+            assert!(
+                COUNT > 0 && Rows::SIZE.is_multiple_of(COUNT),
+                "cluster-prefixed row-tile store requires COUNT dividing Rows"
+            );
+            assert!(
+                CapTileRows::<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>::SIZE
+                    == COUNT,
+                "cluster-prefixed row-tile store COUNT must match DM tile rows"
+            );
+        }
+        let r_idx = row_tile % const { Rows::SIZE / COUNT };
+        // SAFETY: Rows divides by COUNT; preserves exact element count and row-major order.
+        let view = unsafe {
+            dst.view_mut().reshape::<Chips, m![
+                { Cl<ClA, ClB> },
+                { Outer },
+                Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>> }),
+                { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+                { Inner }
+            ]>()
+        }
+        .tile::<
+            m![Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>> })],
+            1,
+            m![
+                { Cl<ClA, ClB> },
+                { Outer },
+                Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>> })
+                    = 1 #{!} (Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<ClA, ClB, Outer, Inner>>> })),
+                { TileFac<Rows, Cluster, Slice, Elem, ClA, ClB, Outer, Inner> },
+                { Inner }
+            ],
+        >(r_idx);
+        src.view().to_hbm_view(&mut device.tdma, view);
+        dst
+    }
+}
+
 impl<'a, D, Chips, Cap, Inner, Cluster, Slice, Elem>
     Module<(
         HbmTensor<D, Chips, Pair<Symbol<Cap>, Inner>>,

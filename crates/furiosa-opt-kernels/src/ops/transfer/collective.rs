@@ -361,6 +361,10 @@ impl ChipPermutation for Swap4 {
 #[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
 pub struct SlicePrefix<const OFF: usize, const LEN: usize>;
 
+/// Runtime-offset fixed-length row window `[offset..offset + LEN]` for looped HBM collectives.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileWindow<const LEN: usize>(pub usize);
+
 /// Pure inter-chip permutation (`Tdma` DM->DM, `Pdma` HBM->HBM, or `ChipSlice` fused DM half-shard).
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Peer<Permutation, Dst, Method: TransferMethod = Tdma>(
@@ -714,6 +718,171 @@ where
     ) -> Self::Output {
         slice_gather::<E, _, _, _, _, _, _, OFF, LEN>(device, &mut dst, src, prefix);
         dst
+    }
+}
+
+impl<'a, D, X, R, T, DX, DE, E, const LEN: usize>
+    Module<(
+        HbmTensor<D, DX, DE>,
+        &'a HbmTensor<D, X, Pair<R, T>>,
+        TileWindow<LEN>,
+    )> for Transfer<HbmTensor<D, DX, DE>, AllGather<E>>
+where
+    D: MaterializableScalar,
+    X: M + 'static,
+    R: M + 'static,
+    T: M + 'static,
+    DX: M,
+    DE: M,
+    E: HbmDma,
+    AllGather<E>: TransferMethod,
+{
+    type Output = HbmTensor<D, DX, DE>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, src, TileWindow(offset)): (
+            HbmTensor<D, DX, DE>,
+            &'a HbmTensor<D, X, Pair<R, T>>,
+            TileWindow<LEN>,
+        ),
+    ) -> Self::Output {
+        window_gather::<E, _, _, _, _, _, _, LEN>(device, &mut dst, src, offset);
+        dst
+    }
+}
+
+impl<D, ChipAxis, LocalHeads, JoinedRows, Head, LocalRows, FullW, E>
+    Module<&HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>>
+    for Transfer<HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>, AllToAll<E>>
+where
+    D: MaterializableScalar,
+    ChipAxis: AxisName,
+    LocalHeads: AxisName,
+    JoinedRows: AxisName,
+    Head: AxisName,
+    LocalRows: AxisName,
+    FullW: AxisName,
+    E: HbmDma,
+    AllToAll<E>: TransferMethod,
+{
+    type Output = HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(ChipAxis::SIZE, 2 | 4 | 8),
+                "AllToAll requires 2, 4, or 8 chips"
+            );
+            assert!(
+                JoinedRows::SIZE == ChipAxis::SIZE * LocalRows::SIZE,
+                "AllToAll JoinedRows must equal ChipAxis * LocalRows"
+            );
+            assert!(
+                FullW::SIZE == ChipAxis::SIZE * LocalHeads::SIZE * Head::SIZE,
+                "AllToAll FullW must equal ChipAxis * LocalHeads * Head"
+            );
+        }
+        let mut out = Self::Output::new();
+        // SAFETY: `JoinedRows == PeerAxis * LocalRows` in chip order.
+        let src = unsafe {
+            input.view().reshape::<
+                m![ChipAxis],
+                m![LocalHeads, { Symbol<PeerAxis<m![ChipAxis]>> }, LocalRows, Head],
+            >()
+        };
+        // SAFETY: each peer chip holds `[LocalRows, ChipAxis, LocalHeads, Head]` contiguously.
+        let dst = unsafe {
+            out.view_mut().reshape::<
+                m![{ Symbol<PeerAxis<m![ChipAxis]>> }],
+                m![LocalRows, ChipAxis, LocalHeads, Head],
+            >()
+        };
+        E::copy(device, src, dst);
+        out
+    }
+}
+
+impl<'a, D, ChipAxis, LocalHeads, JoinedRows, Head, LocalRows, FullW, E, const LEN: usize>
+    Module<(
+        HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>,
+        &'a HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>,
+        TileWindow<LEN>,
+    )> for Transfer<HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>, AllToAll<E>>
+where
+    D: MaterializableScalar,
+    ChipAxis: AxisName,
+    LocalHeads: AxisName,
+    JoinedRows: AxisName,
+    Head: AxisName,
+    LocalRows: AxisName,
+    FullW: AxisName,
+    E: HbmDma,
+    AllToAll<E>: TransferMethod,
+{
+    type Output = HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut out, input, TileWindow(offset)): (
+            HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>,
+            &'a HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>,
+            TileWindow<LEN>,
+        ),
+    ) -> Self::Output {
+        type WinTop<R, const L: usize> =
+            Padding<Resize<R, Broadcast<L>>, Symbol<SizeOf<R>>, { PaddingKind::Top }>;
+        type WinBot<R, const L: usize> =
+            Padding<Resize<R, Broadcast<L>>, Symbol<SizeOf<R>>, { PaddingKind::Bottom }>;
+        const {
+            assert!(
+                matches!(ChipAxis::SIZE, 2 | 4 | 8),
+                "AllToAll requires 2, 4, or 8 chips"
+            );
+            assert!(
+                JoinedRows::SIZE == ChipAxis::SIZE * LocalRows::SIZE,
+                "AllToAll JoinedRows must equal ChipAxis * LocalRows"
+            );
+            assert!(
+                FullW::SIZE == ChipAxis::SIZE * LocalHeads::SIZE * Head::SIZE,
+                "AllToAll FullW must equal ChipAxis * LocalHeads * Head"
+            );
+            assert!(
+                LEN > 0 && LocalRows::SIZE.is_multiple_of(LEN),
+                "AllToAll TileWindow length must divide LocalRows"
+            );
+        }
+        // SAFETY: `JoinedRows == PeerAxis * LocalRows` in chip order.
+        let src = unsafe {
+            input.view().reshape::<
+                m![ChipAxis],
+                m![LocalHeads, { Symbol<PeerAxis<m![ChipAxis]>> }, LocalRows, Head],
+            >()
+        }
+        .tile::<m![LocalRows], LEN, m![
+            LocalHeads,
+            { Symbol<PeerAxis<m![ChipAxis]>> },
+            { WinTop<m![LocalRows], LEN> },
+            Head
+        ]>(offset);
+        // SAFETY: each peer chip holds `[LocalRows, ChipAxis, LocalHeads, Head]` contiguously.
+        let dst = unsafe {
+            out.view_mut().reshape::<
+                m![{ Symbol<PeerAxis<m![ChipAxis]>> }],
+                m![LocalRows, ChipAxis, LocalHeads, Head],
+            >()
+        }
+        .tile::<m![LocalRows], LEN, m![{ WinBot<m![LocalRows], LEN> }, ChipAxis, LocalHeads, Head]>(
+            offset,
+        );
+        E::copy(device, src, dst);
+        out
     }
 }
 
@@ -2014,6 +2183,72 @@ fn slice_gather<E, D, X, R, T, DX, DE, const OFF: usize, const LEN: usize>(
         2 => slice_gather_n::<2, E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix),
         4 => slice_gather_n::<4, E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix),
         8 => slice_gather_n::<8, E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix),
+        _ => panic!("AllGather supports 2, 4, or 8 chips"),
+    }
+}
+
+fn window_gather_n<const N: usize, E, D, X, R, T, DX, DE, const LEN: usize>(
+    device: &mut Device,
+    dst: &mut HbmTensor<D, DX, DE>,
+    src: &HbmTensor<D, X, Pair<R, T>>,
+    offset: usize,
+) where
+    E: HbmDma,
+    D: MaterializableScalar,
+    X: M + 'static,
+    R: M + 'static,
+    T: M + 'static,
+    DX: M,
+    DE: M,
+{
+    type WinTop<R, const LEN: usize> =
+        Padding<Resize<R, Broadcast<LEN>>, Symbol<SizeOf<R>>, { PaddingKind::Top }>;
+    type WinBot<R, const LEN: usize> =
+        Padding<Resize<R, Broadcast<LEN>>, Symbol<SizeOf<R>>, { PaddingKind::Bottom }>;
+    let src_w = src
+        .view()
+        .tile::<R, LEN, m![{ WinTop<R, LEN> }, { T }]>(offset);
+    // SAFETY: N == X::SIZE == DX::SIZE and DE::SIZE == X::SIZE * R::SIZE * T::SIZE.
+    let dst_w = unsafe {
+        dst.view_mut()
+            .reshape::<Broadcast<N>, m![{ X }, { R }, { T }]>()
+    }
+    .tile::<R, LEN, m![{ X }, { WinBot<R, LEN> }, { T }]>(offset);
+    E::copy(device, src_w, dst_w);
+}
+
+fn window_gather<E, D, X, R, T, DX, DE, const LEN: usize>(
+    device: &mut Device,
+    dst: &mut HbmTensor<D, DX, DE>,
+    src: &HbmTensor<D, X, Pair<R, T>>,
+    offset: usize,
+) where
+    E: HbmDma,
+    D: MaterializableScalar,
+    X: M + 'static,
+    R: M + 'static,
+    T: M + 'static,
+    DX: M,
+    DE: M,
+{
+    const {
+        assert!(
+            matches!(X::SIZE, 2 | 4 | 8) && DX::SIZE == X::SIZE,
+            "AllGather requires 2, 4, or 8 chips with matching destination width"
+        );
+        assert!(
+            DE::SIZE == X::SIZE * Pair::<R, T>::SIZE,
+            "AllGather destination elements must equal chips * local elements"
+        );
+        assert!(
+            LEN > 0 && R::SIZE.is_multiple_of(LEN),
+            "AllGather TileWindow length must divide row capacity"
+        );
+    }
+    match const { X::SIZE } {
+        2 => window_gather_n::<2, E, _, _, _, _, _, _, LEN>(device, dst, src, offset),
+        4 => window_gather_n::<4, E, _, _, _, _, _, _, LEN>(device, dst, src, offset),
+        8 => window_gather_n::<8, E, _, _, _, _, _, _, LEN>(device, dst, src, offset),
         _ => panic!("AllGather supports 2, 4, or 8 chips"),
     }
 }

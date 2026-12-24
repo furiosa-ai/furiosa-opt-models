@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 pub use chunk::{TrfElemSplit, trf_chunk_valid};
 pub use collective::{
     AllGather, AllToAll, ChipPermutation, ChipSlice, ClusterSwap, Cross4, HbmMulticast, Peer,
-    ReduceScatter, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, valid_permutation,
+    ReduceScatter, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, TileWindow, valid_permutation,
 };
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};
@@ -575,11 +575,12 @@ where
     }
 }
 
-impl<D, Chips, SrcCluster, DstCluster, SrcSlice, DstSlice, SrcElem, DstElem>
-    Module<&DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>>
-    for Transfer<VrfTensor<D, Chips, DstCluster, DstSlice, DstElem>, Direct<Sub>>
+impl<SrcD, DstD, Chips, SrcCluster, DstCluster, SrcSlice, DstSlice, SrcElem, DstElem>
+    Module<&DmTensor<SrcD, Chips, SrcCluster, SrcSlice, SrcElem>>
+    for Transfer<VrfTensor<DstD, Chips, DstCluster, DstSlice, DstElem>, Direct<Sub>>
 where
-    D: MaterializableScalar + VeScalar,
+    SrcD: MaterializableScalar + FetchCast<DstD>,
+    DstD: VeScalar,
     Chips: M,
     SrcCluster: M,
     DstCluster: M,
@@ -588,12 +589,12 @@ where
     SrcElem: M,
     DstElem: M,
 {
-    type Output = VrfTensor<D, Chips, DstCluster, DstSlice, DstElem>;
+    type Output = VrfTensor<DstD, Chips, DstCluster, DstSlice, DstElem>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &DmTensor<D, Chips, SrcCluster, SrcSlice, SrcElem>,
+        input: &DmTensor<SrcD, Chips, SrcCluster, SrcSlice, SrcElem>,
     ) -> Self::Output {
         const {
             assert!(
@@ -603,7 +604,7 @@ where
                 "Direct Dm -> Vrf cluster, slice, and element counts must match"
             );
         }
-        check_vrf::<D, DstElem>();
+        check_vrf::<DstD, DstElem>();
         // SAFETY: equivalent physical cluster/slice/element counts; preserves per-slice elements.
         let view = unsafe {
             input
@@ -613,8 +614,9 @@ where
         device
             .sub
             .begin(view)
-            .fetch::<m![{ DstElem } / ({ Symbol<Packet<D>> })], m![{ DstElem } % ({ Symbol<Packet<D>> })]>()
-            .collect::<m![{ DstElem } / ({ Symbol<Packet<D>> })], m![{ DstElem } % ({ Symbol<Packet<D>> })]>()
+            .fetch::<m![{ DstElem } / ({ Symbol<Packet<DstD>> })], m![{ DstElem } % ({ Symbol<Packet<DstD>> })]>()
+            .fetch_cast::<DstD>()
+            .collect::<m![{ DstElem } / ({ Symbol<Packet<DstD>> })], m![{ DstElem } % ({ Symbol<Packet<DstD>> })]>()
             .to_vrf()
     }
 }

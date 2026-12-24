@@ -2,6 +2,7 @@
 //! position.
 
 use crate::Module;
+use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::pointwise::cast::Convert;
 use crate::ops::pointwise::{Flat, add::Term};
 use crate::tensor::map::{ConstMap, ConstMapping};
@@ -3417,8 +3418,101 @@ impl<
                 .view()
                 .reshape::<Chips, C, S, m![{ Rows<Elem, Head> }, Head]>()
         };
-        let out = rotate_vrf::<Head, Rotated, _, _, _, Rows<Elem, Head>, VrfE>(
+        let out = rotate_vrf::<{ Tu::Main }, Head, Rotated, _, _, _, Rows<Elem, Head>, VrfE>(
             &mut device.main,
+            view,
+            low,
+            high,
+        );
+        // SAFETY: inverse of the `[Rows, Head]` re-association above.
+        unsafe { out.reshape() }
+    }
+}
+
+impl<
+    'a,
+    'b,
+    'c,
+    Head: AxisName,
+    Rotated: AxisName,
+    Chips: M,
+    C: M,
+    S: M,
+    Elem: ConstMapping + 'static,
+    VrfE: ConstMapping + 'static,
+>
+    crate::Module<(
+        &'a DmTensor<bf16, Chips, C, S, Elem>,
+        &'b VrfTensor<f32, Chips, C, S, VrfE>,
+        &'c VrfTensor<f32, Chips, C, S, VrfE>,
+    )>
+    for Target<Rotary<Head, Rotated, bf16, Chips>, DmTensor<bf16, Chips, C, S, Elem>, Direct<Main>>
+{
+    type Output = DmTensor<bf16, Chips, C, S, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            &'a DmTensor<bf16, Chips, C, S, Elem>,
+            &'b VrfTensor<f32, Chips, C, S, VrfE>,
+            &'c VrfTensor<f32, Chips, C, S, VrfE>,
+        ),
+    ) -> Self::Output {
+        self.op.forward(device, args)
+    }
+}
+
+impl<
+    'a,
+    'b,
+    'c,
+    Head: AxisName,
+    Rotated: AxisName,
+    Chips: M,
+    C: M,
+    S: M,
+    Elem: ConstMapping + 'static,
+    VrfE: ConstMapping + 'static,
+>
+    crate::Module<(
+        &'a DmTensor<bf16, Chips, C, S, Elem>,
+        &'b VrfTensor<f32, Chips, C, S, VrfE>,
+        &'c VrfTensor<f32, Chips, C, S, VrfE>,
+    )>
+    for Target<Rotary<Head, Rotated, bf16, Chips>, DmTensor<bf16, Chips, C, S, Elem>, Direct<Sub>>
+{
+    type Output = DmTensor<bf16, Chips, C, S, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, low, high): (
+            &'a DmTensor<bf16, Chips, C, S, Elem>,
+            &'b VrfTensor<f32, Chips, C, S, VrfE>,
+            &'c VrfTensor<f32, Chips, C, S, VrfE>,
+        ),
+    ) -> Self::Output {
+        type Rows<E, H> = m![{ E } / H];
+        const {
+            let (rows, tail) = Elem::MAP.split_tail(Head::SIZE);
+            assert!(
+                tail.eq(ConstMap::symbol::<Head>()),
+                "VRF Rotary input must end with Head axis"
+            );
+            assert!(
+                Elem::MAP.eq(rows.concat(ConstMap::symbol::<Head>())),
+                "VRF Rotary input must factor cleanly into [Rows, Head]"
+            );
+        }
+        // SAFETY: re-associating `[Rows, Head]` preserves slice ownership and element order.
+        let view = unsafe {
+            input
+                .view()
+                .reshape::<Chips, C, S, m![{ Rows<Elem, Head> }, Head]>()
+        };
+        let out = rotate_vrf::<{ Tu::Sub }, Head, Rotated, _, _, _, Rows<Elem, Head>, VrfE>(
+            &mut device.sub,
             view,
             low,
             high,
@@ -3820,8 +3914,8 @@ fn check_vrf<Head: AxisName, Rotated: AxisName, RowElem: ConstMapping, VrfE: Con
     }
 }
 
-fn dup_half<Head: AxisName, Rotated: AxisName, Chips: M, C: M, S: M, RowElem: M>(
-    main: &mut TuContext<{ Tu::Main }>,
+fn dup_half<const T: Tu, Head: AxisName, Rotated: AxisName, Chips: M, C: M, S: M, RowElem: M>(
+    tu: &mut TuContext<T>,
     input: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
     src_base: usize,
 ) -> DmTensor<f32, Chips, C, S, m![{ RowElem }, Rotated]> {
@@ -3833,7 +3927,7 @@ fn dup_half<Head: AxisName, Rotated: AxisName, Chips: M, C: M, S: M, RowElem: M>
             .tile::<m![Head / 16], 1, m![{ RowElem }, Head / 16 = 1 # (Head / 16), Head % 16]>(
                 src_base + c,
             );
-        let chunk: DmTensor<f32, Chips, C, S, m![{ RowElem }, Head % 16]> = main
+        let chunk: DmTensor<f32, Chips, C, S, m![{ RowElem }, Head % 16]> = tu
             .begin(src)
             .fetch::<m![{ RowElem }, Head % 16 / 8], m![Head % 16 % 8]>()
             .fetch_cast::<f32>()
@@ -3853,7 +3947,7 @@ fn dup_half<Head: AxisName, Rotated: AxisName, Chips: M, C: M, S: M, RowElem: M>
                 1,
                 m![{ RowElem }, Rotated / 16 = 1 #{!} (Rotated / 16), Rotated % 16],
             >(dst_c);
-            main.begin(rot_chunk.clone())
+            tu.begin(rot_chunk.clone())
                 .fetch::<m![{ RowElem }, Rotated % 16 / 8], m![Rotated % 16 % 8]>()
                 .collect::<m![{ RowElem }, Rotated % 16 / 8], m![Rotated % 16 % 8]>()
                 .commit_trim::<m![Rotated % 16 % 8]>()
@@ -3864,6 +3958,7 @@ fn dup_half<Head: AxisName, Rotated: AxisName, Chips: M, C: M, S: M, RowElem: M>
 }
 
 fn rotate_vrf<
+    const T: Tu,
     Head: AxisName,
     Rotated: AxisName,
     Chips: M,
@@ -3872,16 +3967,16 @@ fn rotate_vrf<
     RowElem: ConstMapping + 'static,
     VrfE: ConstMapping + 'static,
 >(
-    main: &mut TuContext<{ Tu::Main }>,
+    tu: &mut TuContext<T>,
     input: DmTensorView<'_, bf16, Chips, C, S, m![{ RowElem }, Head]>,
     low: &VrfTensor<f32, Chips, C, S, VrfE>,
     high: &VrfTensor<f32, Chips, C, S, VrfE>,
 ) -> DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> {
     check_vrf::<Head, Rotated, RowElem, VrfE>();
     let half_chunks = const { Rotated::SIZE / 32 };
-    let x_low = dup_half::<Head, Rotated, _, _, _, _>(main, input.clone(), 0);
-    let x_high = dup_half::<Head, Rotated, _, _, _, _>(main, input.clone(), half_chunks);
-    let rot_bf16: DmTensor<bf16, Chips, C, S, m![{ RowElem }, Rotated]> = main
+    let x_low = dup_half::<T, Head, Rotated, _, _, _, _>(tu, input.clone(), 0);
+    let x_high = dup_half::<T, Head, Rotated, _, _, _, _>(tu, input.clone(), half_chunks);
+    let rot_bf16: DmTensor<bf16, Chips, C, S, m![{ RowElem }, Rotated]> = tu
         .begin_interleaved::<Term, _, _, _, _, _>(x_low.view(), x_high.view())
         .fetch::<m![{ RowElem }, Rotated / 8, Term], m![Rotated % 8]>()
         .collect::<m![{ RowElem }, Rotated / 8, Term], m![Rotated % 8]>()
@@ -3896,7 +3991,7 @@ fn rotate_vrf<
         .cast::<bf16, m![Rotated % 8 # 16]>()
         .commit_trim::<m![Rotated % 8]>()
         .commit();
-    let mut out: DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> = main
+    let mut out: DmTensor<bf16, Chips, C, S, m![{ RowElem }, Head]> = tu
         .begin(input)
         .fetch::<m![{ RowElem }, Head / 16], m![Head % 16]>()
         .collect::<m![{ RowElem }, Head / 16], m![Head % 16]>()
@@ -3908,7 +4003,7 @@ fn rotate_vrf<
             1,
             m![{ RowElem }, Rotated / 16 = 1 # (Rotated / 16), Rotated % 16],
         >(c);
-        let chunk: DmTensor<bf16, Chips, C, S, m![{ RowElem }, Rotated % 16]> = main
+        let chunk: DmTensor<bf16, Chips, C, S, m![{ RowElem }, Rotated % 16]> = tu
             .begin(src)
             .fetch::<m![{ RowElem }], m![Rotated % 16]>()
             .collect::<m![{ RowElem }], m![Rotated % 16]>()
@@ -3925,7 +4020,7 @@ fn rotate_vrf<
             .tile::<m![Head / 16], 1, m![{ RowElem }, Head / 16 = 1 #{!} (Head / 16), Head % 16]>(
                 c,
             );
-        main.begin(head_chunk)
+        tu.begin(head_chunk)
             .fetch::<m![{ RowElem }], m![Head % 16]>()
             .collect::<m![{ RowElem }], m![Head % 16]>()
             .commit_trim::<m![Head % 16]>()

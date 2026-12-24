@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
-use crate::ops::method::{Direct, Main};
+use crate::ops::method::{Direct, Main, Sub};
 
 /// Scalar types supported by intra-slice 2D transpose (`f32`, `i32`, `bf16`).
 pub trait TransposeScalar: MaterializableScalar {}
@@ -226,5 +226,95 @@ impl<'a, D: VeScalar, X: M, C: M, S: M, Rows: M + 'static> Module<&'a DmTensor<D
                 .commit_trim::<m![1 # 8]>()
                 .commit()
         }
+    }
+}
+
+impl<'a, X: M, C: M, S: M, KBlk: AxisName, Head: AxisName>
+    Module<&'a DmTensor<bf16, X, C, S, m![KBlk, Head]>>
+    for Transpose2d<DmTensor<bf16, X, C, S, m![Head, KBlk]>, Direct<Sub>>
+{
+    type Output = DmTensor<bf16, X, C, S, m![Head, KBlk]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'a DmTensor<bf16, X, C, S, m![KBlk, Head]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                Head::SIZE >= 16 && Head::SIZE.is_multiple_of(16),
+                "Sub Transpose2d requires Head divisible by 16"
+            );
+            assert!(
+                KBlk::SIZE >= 4 && KBlk::SIZE.is_multiple_of(4),
+                "Sub Transpose2d requires KBlk divisible by 4"
+            );
+        }
+        device
+            .sub
+            .begin(input.view())
+            .fetch::<m![Head / 16, KBlk], m![Head % 16]>()
+            .collect::<m![Head / 16, KBlk], m![Head % 16]>()
+            .transpose::<m![Head / 16, KBlk / 4, Head % 16], m![KBlk % 4 # 16]>()
+            .commit_trim::<m![KBlk % 4]>()
+            .commit()
+    }
+}
+
+impl<
+    'a,
+    'b,
+    X: M,
+    C: M,
+    S: M,
+    KBlk: AxisName,
+    Head: AxisName,
+    Pad: Count + 'static,
+    const KIND: PaddingKind,
+>
+    Module<(
+        &'a DmTensor<bf16, X, C, S, m![KBlk, Head]>,
+        DmTensorViewMut<'b, bf16, X, C, S, Pair<Padding<Symbol<Head>, Pad, KIND>, Symbol<KBlk>>>,
+    )>
+    for Transpose2d<
+        DmTensor<bf16, X, C, S, Pair<Padding<Symbol<Head>, Pad, KIND>, Symbol<KBlk>>>,
+        Direct<Sub>,
+    >
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, dst): (
+            &'a DmTensor<bf16, X, C, S, m![KBlk, Head]>,
+            DmTensorViewMut<
+                'b,
+                bf16,
+                X,
+                C,
+                S,
+                Pair<Padding<Symbol<Head>, Pad, KIND>, Symbol<KBlk>>,
+            >,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Head::SIZE >= 16 && Head::SIZE.is_multiple_of(16) && Pad::SIZE >= Head::SIZE,
+                "Sub Transpose2d into padded Channel requires Head % 16 == 0 and Pad >= Head"
+            );
+            assert!(
+                KBlk::SIZE >= 4 && KBlk::SIZE.is_multiple_of(4),
+                "Sub Transpose2d requires KBlk divisible by 4"
+            );
+        }
+        device
+            .sub
+            .begin(input.view())
+            .fetch::<m![Head / 16, KBlk], m![Head % 16]>()
+            .collect::<m![Head / 16, KBlk], m![Head % 16]>()
+            .transpose::<m![Head / 16, KBlk / 4, Head % 16], m![KBlk % 4 # 16]>()
+            .commit_trim::<m![KBlk % 4]>()
+            .commit_view(dst);
     }
 }
