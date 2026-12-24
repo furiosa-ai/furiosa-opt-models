@@ -16,7 +16,7 @@ use furiosa_opt_kernels::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use safetensors::tensor::TensorView;
 
-use super::super::{HostReader, HostTarget, ready_vec};
+use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp, lay_out,
 };
@@ -85,22 +85,20 @@ fn vocab_table<V: AxisName, H: AxisName>(
 
 impl<H: AxisName, V: AxisName, W, B, I> Load for Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>
 where
-    W: HostTarget<bf16, m![V, H]>,
-    B: HostTarget<f32, m![V]>,
+    W: Target<HostReader<bf16, m![V, H]>>,
+    B: Target<HostReader<f32, m![V]>>,
     Argmax<V, Chip, I>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("head", "", |l| {
-                l.field("weight", "weight", |l| {
-                    W::from_builder(l, vocab_table::<V, H>)
-                })
+                l.field("weight", "weight", |l| load_host(l, vocab_table::<V, H>))
             }))?;
             // Zero for live tokens and f32::MIN for padded rows so bias differences never form NaN.
             let bias = children.ask(l.field("head", "", |l| {
                 l.field("bias", "bias", |l| {
-                    B::from_const(l, |l| {
+                    load_host_const(l, |l| {
                         let tokens = vocab_tokens::<V>(l)?;
                         let values = (0..V::SIZE)
                             .map(|row| if row < tokens { 0.0 } else { f32::MIN })
@@ -287,8 +285,8 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
                 .enumerate()
                 .map(|(label, row)| {
                     l.field(&label.to_string(), "", |l| {
-                        Source::<f32, m![1], m![H]>::from_builder(l, |_| {
-                            Ok(ready_vec::<f32, m![H]>(row.clone()))
+                        load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
+                            Ok(ready_vec(row.clone()))
                         })
                     })
                 })
@@ -309,8 +307,8 @@ impl<H: AxisName> Load for Classifier<H, Storage> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                Source::<f32, m![1], m![4]>::from_builder(l, |_| {
-                                    Ok(ready_vec::<f32, m![4]>(row.clone()))
+                                load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
+                                    Ok(ready_vec(row.clone()))
                                 })
                             })
                         })
@@ -333,8 +331,8 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                Source::<f32, m![1], m![H]>::from_builder(l, |_| {
-                                    Ok(ready_vec::<f32, m![H]>(row.clone()))
+                                load_host::<f32, m![H], Source<f32, m![1], m![H]>>(l, |_| {
+                                    Ok(ready_vec(row.clone()))
                                 })
                                 .map(Some)
                             })
@@ -359,8 +357,8 @@ impl<H: AxisName> Load for Classifier<H, Delta> {
                         .enumerate()
                         .map(|(label, row)| {
                             l.field(&label.to_string(), "", |l| {
-                                Source::<f32, m![1], m![4]>::from_builder(l, |_| {
-                                    Ok(ready_vec::<f32, m![4]>(row.clone()))
+                                load_host::<f32, m![4], Source<f32, m![1], m![4]>>(l, |_| {
+                                    Ok(ready_vec(row.clone()))
                                 })
                                 .map(Some)
                             })
@@ -757,12 +755,12 @@ impl<T: Tree> Tree for GateUp<T> {
 
 impl<Experts: AxisName, Selected, C: M + 'static, Ranks> Load for TopK<Experts, Selected, C, Ranks>
 where
-    Ranks: HostTarget<i32, m![{ C }, { m![Experts] }]>,
+    Ranks: Target<HostReader<i32, m![{ C }, { m![Experts] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             l.field("ranks", "ranks", |l| {
-                Ranks::from_const(l, |_| {
+                load_host_const(l, |_| {
                     let ranks = (0..Experts::SIZE)
                         .map(|index| (Experts::SIZE - 1 - index) as i32)
                         .collect::<Vec<_>>()

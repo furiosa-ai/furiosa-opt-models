@@ -16,7 +16,7 @@ use furiosa_opt_kernels::ops::convolution::transpose::ConvolutionTranspose;
 use furiosa_opt_kernels::tensor::parallel::Parallelism as Placement;
 use furiosa_opt_std::prelude::{AxisName, M, bf16};
 
-use super::super::{RawPairTarget, RawReader};
+use super::super::{RawReader, Target, load_raw_pair};
 use crate::checkpoint::{
     Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
@@ -1110,13 +1110,13 @@ fn filter_bands<X: M>(
 
 impl<C: AxisName, X: M + 'static, U, D, I, F> Load for AntiAliased<C, X, U, D, I, F>
 where
-    (U, D): RawPairTarget<bf16, bf16>,
+    (U, D): Target<(RawReader<bf16>, RawReader<bf16>)>,
     Snake<C, X, I, F>: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let bands = children.ask(<(U, D)>::from_raw_pair(l, filter_bands::<X>))?;
+            let bands = children.ask(load_raw_pair(l, filter_bands::<X>))?;
             let snake = children.ask(l.field("snake", "act", Snake::<C, X, I, F>::load))?;
             let ((up, down), snake) = children.node(bands.zip(snake))?;
             Ok(Self {

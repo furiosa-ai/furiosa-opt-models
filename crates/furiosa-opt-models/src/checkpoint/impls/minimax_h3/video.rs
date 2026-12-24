@@ -26,7 +26,7 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use super::super::form::round_f32;
-use super::super::{HostReader, PairTarget, TripleTarget, ready_bytes, ready_vec};
+use super::super::{HostReader, Target, load_pair, load_triple, ready_bytes, ready_vec};
 use crate::checkpoint::tensor::convert;
 use crate::checkpoint::{
     Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
@@ -319,11 +319,14 @@ impl<Attention: Tree, FeedForward: Tree, Norm: Tree, Scale: Tree> Tree
 
 impl<C: M + 'static, T, B> Load for Folded<C, T, B>
 where
-    (T, B): PairTarget<bf16, m![{ C }, { InputLayout }], f32, m![{ C }, { InputBiasLayout }]>,
+    (T, B): Target<(
+        HostReader<bf16, m![{ C }, { InputLayout }]>,
+        HostReader<f32, m![{ C }, { InputBiasLayout }]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let (weight, bias) = <(T, B)>::from_pair(l, folded_readers::<C>)?;
+            let (weight, bias) = load_pair(l, folded_readers::<C>)?;
             Ok(Self {
                 weight,
                 bias,
@@ -764,17 +767,23 @@ impl<C: M, T: Tree, E: Tree> Tree for FinalNorm<C, T, E> {
 
 impl<C: M + 'static, T, B> Load for Fused<C, T, B>
 where
-    (T, T, T): TripleTarget<bf16, QkvWeightLayout, bf16, QkvWeightLayout, bf16, QkvWeightLayout>,
-    (B, B, B): TripleTarget<f32, QkvBiasLayout, f32, QkvBiasLayout, f32, QkvBiasLayout>,
+    (T, T, T): Target<(
+        HostReader<bf16, QkvWeightLayout>,
+        HostReader<bf16, QkvWeightLayout>,
+        HostReader<bf16, QkvWeightLayout>,
+    )>,
+    (B, B, B): Target<(
+        HostReader<f32, QkvBiasLayout>,
+        HostReader<f32, QkvBiasLayout>,
+        HostReader<f32, QkvBiasLayout>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weights = children.ask(l.field("weight", "weight", |l| {
-                <(T, T, T)>::from_triple(l, qkv_weights)
-            }))?;
-            let biases = children
-                .ask(l.field("bias", "bias", |l| <(B, B, B)>::from_triple(l, qkv_biases)))?;
+            let weights =
+                children.ask(l.field("weight", "weight", |l| load_triple(l, qkv_weights)))?;
+            let biases = children.ask(l.field("bias", "bias", |l| load_triple(l, qkv_biases)))?;
             let ((qw, kw, vw), (qb, kb, vb)) = children.node(weights.zip(biases))?;
             Ok(Self {
                 projection: attention::Projection {

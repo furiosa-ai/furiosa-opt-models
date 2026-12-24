@@ -22,7 +22,7 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::super::{HostReader, HostTarget, ready_vec};
+use super::super::{HostReader, Target, load_host, load_host_const, ready_vec};
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
@@ -83,13 +83,13 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Tree> Tree
 impl<Width: AxisName, const EPSILON: usize, Chips: M + 'static, T> Load
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
-    T: HostTarget<bf16, m![{ Chips }, { m![Width] }]>,
+    T: Target<HostReader<bf16, m![{ Chips }, { m![Width] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                Weight::<m![Width], Chips, T>::from_const(l, |_| {
-                    Ok(ready_vec(vec![
+                load_host_const(l, |_| {
+                    Ok(ready_vec::<bf16, m![{ Chips }, { m![Width] }]>(vec![
                         bf16::from_f32(1.0);
                         Chips::SIZE * Width::SIZE
                     ]))
@@ -155,7 +155,7 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, T: Tree> Tree
 
 impl<W: Load, Epsilon, const EPSILON: usize> Load for LayerNorm<W, Epsilon, EPSILON>
 where
-    Epsilon: HostTarget<f32, m![{ m![1] }, { m![1] }]>,
+    Epsilon: Target<HostReader<f32, m![{ m![1] }, { m![1] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -164,7 +164,11 @@ where
             let bias = children.ask(l.field("bias", "bias", W::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                Epsilon::from_const(l, |_| Ok(ready_vec(vec![f32::from_bits(EPSILON as u32)])))
+                load_host_const(l, |_| {
+                    Ok(ready_vec::<f32, m![{ m![1] }, { m![1] }]>(vec![
+                        f32::from_bits(EPSILON as u32),
+                    ]))
+                })
             })?;
             Ok(Self::new(weight, bias, epsilon))
         })
@@ -452,12 +456,12 @@ fn embedding_table<Vocabulary: AxisName, Hidden: AxisName>(
 impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter> Load
     for Embedding<Vocabulary, Hidden, Chips, Parameter>
 where
-    Parameter: HostTarget<bf16, m![Vocabulary, Hidden]>,
+    Parameter: Target<HostReader<bf16, m![Vocabulary, Hidden]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             l.field("weight", "weight", |l| {
-                Parameter::from_builder(l, embedding_table::<Vocabulary, Hidden>)
+                load_host(l, embedding_table::<Vocabulary, Hidden>)
             })
             .map(Self::new)
         })
@@ -866,19 +870,19 @@ fn replicate_gain<Head: AxisName, Chips: M>(
     HostTensor::from_vec(replicated)
 }
 
-impl<Head: AxisName, Chips: M + 'static, T> HostTarget<f32, m![{ Chips }, { m![Head] }]>
+impl<Head: AxisName, Chips: M + 'static, T> Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>
     for Weight<head::Replicated<Head>, Chips, T>
 where
-    T: HostTarget<bf16, m![{ Chips }, { head::Replicated<Head> }]>,
+    T: Target<HostReader<bf16, m![{ Chips }, { head::Replicated<Head> }]>>,
 {
-    fn from_builder(
+    fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(
             &mut Loader<'_>,
         )
             -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, LoadError>,
     ) -> Result<Self, LoadError> {
-        T::from_builder(loader, |l| {
+        load_host::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
                 Ok(replicate_gain::<Head, Chips>(reader()?))
@@ -887,13 +891,13 @@ where
         .map(Self::new)
     }
 
-    fn from_const(
+    fn load_const(
         loader: &mut Loader<'_>,
         build: impl FnOnce(
             &mut Loader<'_>,
         ) -> Result<HostReader<f32, m![{ Chips }, { m![Head] }]>, LoadError>,
     ) -> Result<Self, LoadError> {
-        T::from_const(loader, |l| {
+        load_host_const::<bf16, m![{ Chips }, { head::Replicated<Head> }], T>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
                 Ok(replicate_gain::<Head, Chips>(reader()?))
@@ -947,17 +951,20 @@ impl<
     Rotated: AxisName,
 > Load for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
 where
-    Parameter: HostTarget<f32, m![{ Chips }, { m![Head] }]>,
-    Epsilon: HostTarget<f32, m![{ Chips }, { m![1] }]>,
+    Parameter: Target<HostReader<f32, m![{ Chips }, { m![Head] }]>>,
+    Epsilon: Target<HostReader<f32, m![{ Chips }, { m![1] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let weight = l.field("weight", "weight", |l| {
-                Parameter::from_builder(l, head_gain::<Head, Rotated, Chips>)
+                load_host(l, head_gain::<Head, Rotated, Chips>)
             })?;
             let epsilon = l.field("epsilon", "epsilon", |l| {
-                Epsilon::from_const(l, |_| {
-                    Ok(ready_vec(vec![f32::from_bits(EPSILON as u32); Chips::SIZE]))
+                load_host_const(l, |_| {
+                    Ok(ready_vec::<f32, m![{ Chips }, { m![1] }]>(vec![
+                        f32::from_bits(EPSILON as u32);
+                        Chips::SIZE
+                    ]))
                 })
             })?;
             Ok(Self {
@@ -1121,15 +1128,12 @@ impl<
 > Load for Projection<Linear<In, Joint<W>, Chips, T>, Head, Rotated, SOURCE>
 where
     Linear<In, Joint<W>, Chips, T>:
-        HostTarget<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>,
+        Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Joint<W>> }, In] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             l.field("0", "weight", |l| {
-                Linear::<In, Joint<W>, Chips, T>::from_builder(
-                    l,
-                    joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>,
-                )
+                load_host(l, joint_qkv::<In, W, Chips, Head, Rotated, SOURCE>)
             })
             .map(Self::new)
         })
@@ -1442,12 +1446,11 @@ fn join_packed<KvHeads: AxisName, S: M + 'static, D: MaterializableScalar>(
 impl<KvHeads: AxisName, S: M + 'static, X: Memory, D: MaterializableScalar> Load
     for Packed<KvHeads, S, X, D>
 where
-    X::Tensor<D, m![1], S>: HostTarget<D, m![{ m![1] }, { S }]>,
+    X::Tensor<D, m![1], S>: Target<HostReader<D, m![{ m![1] }, { S }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            <X::Tensor<D, m![1], S>>::from_builder(l, join_packed::<KvHeads, S, D>)
-                .map(|tensor| Self(tensor, PhantomData))
+            load_host(l, join_packed::<KvHeads, S, D>).map(|tensor| Self(tensor, PhantomData))
         })
     }
 }

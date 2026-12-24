@@ -37,7 +37,7 @@ use furiosa_opt_kernels::tensor::memory::{Hbm, Memory};
 use furiosa_opt_std::prelude::*;
 
 use crate::checkpoint::impls::{
-    HostReader, RawPairTarget, RawReader, RawTarget, TripleTarget, ready_vec,
+    HostReader, RawReader, Target, load_raw, load_raw_const, load_raw_pair, load_triple, ready_vec,
 };
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
@@ -240,17 +240,14 @@ fn learned_registers<
 impl<In: AxisName, Out: AxisName, Tap: AxisName, X: M + 'static, T, B, const D: usize, P> Load
     for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, D, P>
 where
-    T: RawTarget<bf16>,
+    T: Target<RawReader<bf16>>,
     B: Load,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "", |l| {
-                Coefficients::<In, Out, Tap, X, T>::from_raw(
-                    l,
-                    dense_coefficients::<In, Out, Tap, X>,
-                )
+                load_raw(l, dense_coefficients::<In, Out, Tap, X>)
             }))?;
             let bias = children.ask(l.field("bias", "bias", B::load))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
@@ -263,12 +260,10 @@ where
     }
 }
 
-impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Convolution<Band<C, X, T>> {
+impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convolution<Band<C, X, T>> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let weight = l.field("weight", "", |l| {
-                Band::<C, X, T>::from_raw(l, band_values::<C, X>)
-            })?;
+            let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
                 weight,
                 bias: (),
@@ -336,15 +331,11 @@ impl<W: Tree, B: Tree, const STRIDE: usize, const DILATION: usize, P> Tree
 impl<In: AxisName, Out: AxisName, const STRIDE: usize, X: M + 'static, T, B, P> Load
     for ConvolutionTranspose<TransposeCoefficients<In, Out, STRIDE, X, T>, B, STRIDE, P>
 where
-    (T, B): RawPairTarget<bf16, f32>,
+    (T, B): Target<(RawReader<bf16>, RawReader<f32>)>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let (weight, bias) =
-                <(TransposeCoefficients<In, Out, STRIDE, X, T>, B)>::from_raw_pair(
-                    l,
-                    transpose_phases::<In, Out, STRIDE, X>,
-                )?;
+            let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, X>)?;
             Ok(Self {
                 weight,
                 bias,
@@ -409,18 +400,15 @@ impl<W: Tree, B: Tree, const STRIDE: usize, P> Tree for ConvolutionTranspose<W, 
 
 impl<C: AxisName, X: M + 'static, I, F> Load for Snake<C, X, I, F>
 where
-    (I, I, F): TripleTarget<
-            i32,
-            m![{ X }, { m![C] }],
-            i32,
-            m![{ X }, { m![C] }],
-            f32,
-            m![{ X }, { m![C] }],
-        >,
+    (I, I, F): Target<(
+        HostReader<i32, m![{ X }, { m![C] }]>,
+        HostReader<i32, m![{ X }, { m![C] }]>,
+        HostReader<f32, m![{ X }, { m![C] }]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let (periods, offset, weight) = <(I, I, F)>::from_triple(l, snake_forms::<C, X>)?;
+            let (periods, offset, weight) = load_triple(l, snake_forms::<C, X>)?;
             Ok(Self {
                 periods,
                 offset,
@@ -493,10 +481,10 @@ impl<C: AxisName, X: M, I: Tree, F: Tree> Tree for Snake<C, X, I, F> {
 
 // Waveform
 
-impl<C: AxisName, X: M + 'static, T: RawTarget<bf16>> Load for Waveform<C, X, T> {
+impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Waveform<C, X, T> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let band = l.field("band", "", |l| T::from_raw(l, band_values::<C, X>))?;
+            let band = l.field("band", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
                 band,
                 shape: PhantomData,
@@ -663,11 +651,11 @@ impl<P> Tree for ResidualMean<P> {
 
 // Argmax
 
-impl<V: AxisName, Chips: M, Indices: RawTarget<i32>> Load for Argmax<V, Chips, Indices> {
+impl<V: AxisName, Chips: M, Indices: Target<RawReader<i32>>> Load for Argmax<V, Chips, Indices> {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let indices = l.field("indices", "indices", |l| {
-                Indices::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     let ranks: Vec<i32> = (0..V::SIZE)
                         .map(|index| (V::SIZE - 1 - index) as i32)
                         .collect();
@@ -771,14 +759,14 @@ impl<
     const AT: usize,
     const N: usize,
     Chips: M + 'static,
-    T: RawTarget<f32>,
+    T: Target<RawReader<f32>>,
     const SHAPE: RegisterShape,
 > Load for Registers<W, AT, N, Chips, T, SHAPE>
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let rows = l.field("rows", "", |l| {
-                T::from_raw(l, learned_registers::<W, N, Chips, SHAPE>)
+                load_raw(l, learned_registers::<W, N, Chips, SHAPE>)
             })?;
             Ok(Self {
                 rows,
@@ -874,9 +862,9 @@ impl Tree for Gather {
 
 impl<Rows: AxisName, Chips: M + 'static, X: Memory> Load for Derive<Rows, Chips, X>
 where
-    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: RawTarget<i32>,
-    X::Tensor<i32, Chips, Grid<Rows>>: RawTarget<i32>,
-    X::Tensor<i32, Chips, Pairs<Rows>>: RawTarget<i32>,
+    X::Tensor<i32, Chips, m![Rows, 1 # 8]>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, Grid<Rows>>: Target<RawReader<i32>>,
+    X::Tensor<i32, Chips, Pairs<Rows>>: Target<RawReader<i32>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         let lanes = |count: usize, value: &dyn Fn(usize) -> Option<usize>| -> Vec<i32> {
@@ -886,21 +874,21 @@ where
         let row = Rows::SIZE;
         loader.strict(|l| {
             let iota = l.field("iota", "iota", |l| {
-                <X::Tensor<i32, Chips, m![Rows, 1 # 8]>>::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     Ok(ready_raw(lanes(row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8)
                     })))
                 })
             })?;
             let grid = l.field("grid", "grid", |l| {
-                <X::Tensor<i32, Chips, Grid<Rows>>>::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     Ok(ready_raw(lanes(row * row * 8, &|at| {
                         (at % 8 == 0).then_some(at / 8 / row)
                     })))
                 })
             })?;
             let pairs = l.field("pairs", "pairs", |l| {
-                <X::Tensor<i32, Chips, Pairs<Rows>>>::from_raw_const(l, |_| {
+                load_raw_const(l, |_| {
                     Ok(ready_raw(lanes(row * 8, &|at| {
                         (at % 8 < 4).then_some(at % 8)
                     })))

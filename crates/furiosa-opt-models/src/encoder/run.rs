@@ -1,5 +1,5 @@
 use super::plan::{PackedLaunch, launches, validate_positions};
-use super::{Clip, Image, LoadedHbm, LoadedHost, Served};
+use super::{Backend, Clip, Image};
 use crate::checkpoint::{self, Checkpoint, Load, LoadError, Tree};
 use crate::decoder::Rows;
 use crate::tensor::{Delta, Dtype, Host, Storage, Tensor, alias};
@@ -14,56 +14,136 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::pin::Pin;
 
-/// Modality capability of an HBM encoder `E` over inputs `I`.
-pub(crate) trait Embed<I>: encoder_model::Encoder + Send + Sync + 'static {
-    const INPUT_WIDTH: usize;
-
-    fn embed<'a>(
-        &'a self,
-        device: &'a mut Device,
-        inputs: &'a [I],
+type EmbedFn<E, I> =
+    for<'a> fn(
+        &'a E,
+        &'a mut Device,
+        &'a [I],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
-}
 
-/// Construct a stateless modality backend for canonical HBM encoder `E`.
-pub(crate) fn serve<E, I>() -> Box<dyn Served<I>>
+type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
+type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
+
+type VisionInput<'x, 's, E, R> = (
+    (
+        &'x LaunchTensor<R, <E as encoder_model::Vision>::Patch>,
+        &'x Offsets<R>,
+        &'x Offsets<R>,
+        &'x mut LaunchTensor<R, <E as encoder_model::Encoder>::Text>,
+    ),
+    &'s mut <E as encoder_model::Vision>::VisionState,
+);
+
+type AudioInput<'x, 's, E, R> = (
+    (
+        &'x LaunchTensor<R, <E as encoder_model::Audio>::Samples>,
+        &'x mut LaunchTensor<R, <E as encoder_model::Encoder>::Text>,
+    ),
+    &'s mut <E as encoder_model::Audio>::AudioState,
+);
+
+/// Construct a stateless vision backend for canonical HBM encoder `E`.
+pub(crate) fn serve_vision<E>() -> Box<dyn Backend<Image>>
 where
-    E: Embed<I> + Tree<In<Hbm> = E>,
+    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Send + Sync + 'static,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
-    I: 'static,
+    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Hbm>: Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::SmallRows>, Output = ()>
+        + Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::LargeRows>, Output = ()>,
 {
     const {
-        assert!(<E as Embed<I>>::INPUT_WIDTH > 0);
+        assert!(
+            <E as encoder_model::Vision>::Patch::SIZE > 0,
+            "vision patch width must be positive"
+        );
+        assert!(
+            <E as encoder_model::Vision>::SmallRows::SIZE > 0,
+            "vision small launch row count must be positive"
+        );
+        assert!(
+            <E as encoder_model::Vision>::SmallRows::SIZE
+                <= <E as encoder_model::Vision>::LargeRows::SIZE,
+            "vision small launch row count must not exceed large launch row count"
+        );
     }
-    Box::new(Stateless::<E, I>(PhantomData))
+    Box::new(TypedEncoder::<E, Image> {
+        state: EncoderState::Storage,
+        scope: "",
+        input_width: <E as encoder_model::Vision>::Patch::SIZE,
+        embed: embed_vision::<E>,
+    })
 }
 
-struct Stateless<E, I>(PhantomData<fn() -> (E, I)>);
-
-struct HostTree<E: Tree, I> {
-    encoder: E::In<Host>,
-    scope: &'static str,
-    _marker: PhantomData<fn() -> I>,
-}
-
-struct HbmTree<E, I> {
-    encoder: E,
-    scope: &'static str,
-    _marker: PhantomData<fn() -> I>,
-}
-
-impl<E, I> Served<I> for Stateless<E, I>
+/// Construct a stateless audio backend for canonical HBM encoder `E`.
+pub(crate) fn serve_audio<E>() -> Box<dyn Backend<Clip>>
 where
-    E: Embed<I> + Tree<In<Hbm> = E>,
+    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Send + Sync + 'static,
+    E::In<Storage>: Load,
+    E::In<Delta>: Load,
+    E::In<Host>: Send + Sync + 'static,
+    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Hbm>: Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::SmallRows>, Output = ()>
+        + Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::LargeRows>, Output = ()>,
+{
+    const {
+        assert!(
+            <E as encoder_model::Audio>::Samples::SIZE > 0,
+            "audio frame width must be positive"
+        );
+        assert!(
+            <E as encoder_model::Audio>::SmallRows::SIZE > 0,
+            "audio small launch row count must be positive"
+        );
+        assert!(
+            <E as encoder_model::Audio>::SmallRows::SIZE
+                <= <E as encoder_model::Audio>::LargeRows::SIZE,
+            "audio small launch row count must not exceed large launch row count"
+        );
+    }
+    Box::new(TypedEncoder::<E, Clip> {
+        state: EncoderState::Storage,
+        scope: "",
+        input_width: <E as encoder_model::Audio>::Samples::SIZE,
+        embed: embed_audio::<E>,
+    })
+}
+
+enum EncoderState<E: Tree> {
+    Storage,
+    Host(E::In<Host>),
+    Hbm(E),
+}
+
+struct TypedEncoder<E: Tree, I> {
+    state: EncoderState<E>,
+    scope: &'static str,
+    input_width: usize,
+    embed: EmbedFn<E, I>,
+}
+
+impl<E: Tree, I> TypedEncoder<E, I> {
+    fn with(&self, state: EncoderState<E>, scope: &'static str) -> Self {
+        Self {
+            state,
+            scope,
+            input_width: self.input_width,
+            embed: self.embed,
+        }
+    }
+}
+
+impl<E, I> Backend<I> for TypedEncoder<E, I>
+where
+    E: encoder_model::Encoder + Tree<In<Hbm> = E> + Send + Sync + 'static,
     E::In<Storage>: Load,
     E::In<Delta>: Load,
     E::In<Host>: Send + Sync + 'static,
     I: 'static,
 {
     fn input_width(&self) -> usize {
-        <E as Embed<I>>::INPUT_WIDTH
+        self.input_width
     }
 
     fn output_width(&self) -> usize {
@@ -74,14 +154,13 @@ where
         &self,
         checkpoint: &Checkpoint,
         scope: &'static str,
-    ) -> Result<Box<dyn LoadedHost<I>>, LoadError> {
+    ) -> Result<Box<dyn Backend<I>>, LoadError> {
+        let EncoderState::Storage = &self.state else {
+            unreachable!("storage memory holds no loaded weights");
+        };
         let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, scope)?;
         let encoder = checkpoint::to_host::<E>(&storage)?;
-        Ok(Box::new(HostTree::<E, I> {
-            encoder,
-            scope,
-            _marker: PhantomData,
-        }))
+        Ok(Box::new(self.with(EncoderState::Host(encoder), scope)))
     }
 
     fn load_hbm(
@@ -89,77 +168,59 @@ where
         device: &mut Device,
         checkpoint: &Checkpoint,
         scope: &'static str,
-    ) -> Result<Box<dyn LoadedHbm<I>>, LoadError> {
+    ) -> Result<Box<dyn Backend<I>>, LoadError> {
+        let EncoderState::Storage = &self.state else {
+            unreachable!("storage memory holds no loaded weights");
+        };
         let storage = checkpoint::load_at::<E::In<Storage>>(checkpoint, scope)?;
         let encoder = checkpoint::to_hbm::<E>(&storage, device)?;
-        Ok(Box::new(HbmTree::<E, I> {
-            encoder,
-            scope,
-            _marker: PhantomData,
-        }))
-    }
-}
-
-impl<E, I> LoadedHost<I> for HostTree<E, I>
-where
-    E: Embed<I> + Tree<In<Hbm> = E>,
-    E::In<Delta>: Load,
-    E::In<Host>: Send + Sync + 'static,
-    I: 'static,
-{
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn LoadedHbm<I>>, LoadError> {
-        let encoder = checkpoint::upload::<E>(&self.encoder, device)?;
-        Ok(Box::new(HbmTree::<E, I> {
-            encoder,
-            scope: self.scope,
-            _marker: PhantomData,
-        }))
+        Ok(Box::new(self.with(EncoderState::Hbm(encoder), scope)))
     }
 
-    fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost<I>>, LoadError> {
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError> {
+        let EncoderState::Host(encoder) = &self.state else {
+            unreachable!("host memory holds host weights");
+        };
+        let encoder = checkpoint::upload::<E>(encoder, device)?;
+        Ok(Box::new(self.with(EncoderState::Hbm(encoder), self.scope)))
+    }
+
+    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError> {
+        let EncoderState::Hbm(encoder) = &self.state else {
+            unreachable!("HBM memory holds device weights");
+        };
+        let encoder = checkpoint::download::<E>(encoder, device)?;
+        Ok(Box::new(self.with(EncoderState::Host(encoder), self.scope)))
+    }
+
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend<I>>, LoadError> {
+        let EncoderState::Host(encoder) = &self.state else {
+            unreachable!("host memory holds host weights");
+        };
         let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
-        let encoder = checkpoint::replace_host::<E>(&self.encoder, &patch)?;
-        Ok(Box::new(HostTree::<E, I> {
-            encoder,
-            scope: self.scope,
-            _marker: PhantomData,
-        }))
-    }
-}
-
-impl<E, I> LoadedHbm<I> for HbmTree<E, I>
-where
-    E: Embed<I> + Tree<In<Hbm> = E>,
-    E::In<Delta>: Load,
-    E::In<Host>: Send + Sync + 'static,
-    I: 'static,
-{
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost<I>>, LoadError> {
-        let encoder = checkpoint::download::<E>(&self.encoder, device)?;
-        Ok(Box::new(HostTree::<E, I> {
-            encoder,
-            scope: self.scope,
-            _marker: PhantomData,
-        }))
+        let encoder = checkpoint::replace_host::<E>(encoder, &patch)?;
+        Ok(Box::new(self.with(EncoderState::Host(encoder), self.scope)))
     }
 
-    fn replace(
+    fn replace_hbm(
         &self,
         device: &mut Device,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn LoadedHbm<I>>, LoadError> {
+    ) -> Result<Box<dyn Backend<I>>, LoadError> {
+        let EncoderState::Hbm(encoder) = &self.state else {
+            unreachable!("HBM memory holds device weights");
+        };
         let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
-        let encoder = checkpoint::replace::<E>(&self.encoder, &patch, device)?;
-        Ok(Box::new(HbmTree::<E, I> {
-            encoder,
-            scope: self.scope,
-            _marker: PhantomData,
-        }))
+        let encoder = checkpoint::replace::<E>(encoder, &patch, device)?;
+        Ok(Box::new(self.with(EncoderState::Hbm(encoder), self.scope)))
     }
 
     fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
+        let EncoderState::Hbm(encoder) = &mut self.state else {
+            unreachable!("HBM memory holds device weights");
+        };
         let patch = checkpoint::load_delta_at::<E::In<Delta>>(delta, self.scope)?;
-        checkpoint::overwrite::<E>(&mut self.encoder, &patch, device)
+        checkpoint::overwrite::<E>(encoder, &patch, device)
     }
 
     fn embed<'a>(
@@ -167,296 +228,109 @@ where
         device: &'a mut Device,
         inputs: &'a [I],
     ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>> {
-        self.encoder.embed(device, inputs)
+        let EncoderState::Hbm(encoder) = &self.state else {
+            unreachable!("HBM memory holds device weights");
+        };
+        (self.embed)(encoder, device, inputs)
     }
 }
 
-type LaunchTensor<R, W> = HbmTensor<bf16, Chip, m![R, W]>;
-type Offsets<R> = HbmTensor<i32, Chip, m![R]>;
-
-type Patches<'x, E, R> = (
-    &'x LaunchTensor<R, <E as encoder_model::Vision>::Patch>,
-    &'x Offsets<R>,
-    &'x Offsets<R>,
-    &'x mut LaunchTensor<R, <E as encoder_model::Encoder>::Text>,
-);
-
-type Frames<'x, E, R> = (
-    &'x LaunchTensor<R, <E as encoder_model::Audio>::Samples>,
-    &'x mut LaunchTensor<R, <E as encoder_model::Encoder>::Text>,
-);
-
-trait EmbedsVision<E, R>:
-    DeviceSend
-    + Send
-    + Sync
-    + for<'x, 's> Module<
-        (
-            Patches<'x, E, R>,
-            &'s mut <E as encoder_model::Vision>::VisionState,
-        ),
-        Output = (),
-    >
-where
-    E: encoder_model::Encoder + encoder_model::Vision,
-    R: AxisName,
-{
+fn launch_chunks<Input: M>(
+    inputs: &[Rows<bf16, Input>],
+    launch: &PackedLaunch,
+) -> io::Result<Vec<Rows<bf16, Input>>> {
+    launch
+        .items
+        .iter()
+        .map(|item| Rows::<bf16, Input>::new(inputs[item.item].buffer(), item.rows.clone()))
+        .collect()
 }
 
-impl<T, E, R> EmbedsVision<E, R> for T
-where
-    E: encoder_model::Encoder + encoder_model::Vision,
-    R: AxisName,
-    T: DeviceSend
-        + Send
-        + Sync
-        + for<'x, 's> Module<
-            (
-                Patches<'x, E, R>,
-                &'s mut <E as encoder_model::Vision>::VisionState,
-            ),
-            Output = (),
-        >,
-{
-}
-
-trait EmbedsAudio<E, R>:
-    DeviceSend
-    + Send
-    + Sync
-    + for<'x, 's> Module<
-        (
-            Frames<'x, E, R>,
-            &'s mut <E as encoder_model::Audio>::AudioState,
-        ),
-        Output = (),
-    >
-where
-    E: encoder_model::Encoder + encoder_model::Audio,
-    R: AxisName,
-{
-}
-
-impl<T, E, R> EmbedsAudio<E, R> for T
-where
-    E: encoder_model::Encoder + encoder_model::Audio,
-    R: AxisName,
-    T: DeviceSend
-        + Send
-        + Sync
-        + for<'x, 's> Module<
-            (
-                Frames<'x, E, R>,
-                &'s mut <E as encoder_model::Audio>::AudioState,
-            ),
-            Output = (),
-        >,
-{
-}
-
-impl<E> Embed<Image> for E
-where
-    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Send + Sync + 'static,
-    for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
-        + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
-{
-    const INPUT_WIDTH: usize = {
-        assert!(
-            <E as encoder_model::Vision>::SmallRows::SIZE > 0,
-            "vision small launch row count must be positive"
-        );
-        assert!(
-            <E as encoder_model::Vision>::SmallRows::SIZE
-                <= <E as encoder_model::Vision>::LargeRows::SIZE,
-            "vision small launch row count must not exceed large launch row count"
-        );
-        <E as encoder_model::Vision>::Patch::SIZE
-    };
-
-    fn embed<'a>(
-        &'a self,
-        device: &'a mut Device,
-        images: &'a [Image],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>> {
-        Box::pin(embed_vision(self, device, images))
-    }
-}
-
-impl<E> Embed<Clip> for E
-where
-    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Send + Sync + 'static,
-    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
-        + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
-{
-    const INPUT_WIDTH: usize = {
-        assert!(
-            <E as encoder_model::Audio>::SmallRows::SIZE > 0,
-            "audio small launch row count must be positive"
-        );
-        assert!(
-            <E as encoder_model::Audio>::SmallRows::SIZE
-                <= <E as encoder_model::Audio>::LargeRows::SIZE,
-            "audio small launch row count must not exceed large launch row count"
-        );
-        <E as encoder_model::Audio>::Samples::SIZE
-    };
-
-    fn embed<'a>(
-        &'a self,
-        device: &'a mut Device,
-        clips: &'a [Clip],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>> {
-        Box::pin(embed_audio(self, device, clips))
-    }
-}
-
-trait Modality: Sync {
-    type Input: M;
-    type Text: M;
-
-    const LARGE_ROWS: usize;
-
-    fn run(
-        &self,
-        device: &mut Device,
-        launch: &PackedLaunch,
-        chunks: &[Rows<bf16, Self::Input>],
-    ) -> impl Future<Output = io::Result<Vec<Rows<bf16, Self::Text>>>> + Send;
-}
-
-async fn embed_rows<T: Modality>(
-    modality: &T,
-    device: &mut Device,
-    inputs: &[Rows<bf16, T::Input>],
-) -> io::Result<Vec<Tensor<Hbm>>> {
-    let counts: Vec<_> = inputs.iter().map(Rows::len).collect();
-    let packed = launches(counts.iter().copied(), T::LARGE_ROWS);
-    let mut output = output_buffers::<T::Text>(device, &counts, &packed)?;
-    for launch in &packed {
-        let chunks: Vec<_> = launch
-            .items
-            .iter()
-            .map(|item| Rows::<bf16, T::Input>::new(inputs[item.item].buffer(), item.rows.clone()))
-            .collect::<io::Result<_>>()?;
-        let rows = modality.run(device, launch, &chunks).await?;
-        keep_rows(device, launch, rows, &mut output)?;
-    }
-    output_tensors::<T::Text>(output, &counts)
-}
-
-struct VisionCall<'a, E> {
+fn embed_vision<'a, E>(
     encoder: &'a E,
+    device: &'a mut Device,
     images: &'a [Image],
-}
-
-impl<E> Modality for VisionCall<'_, E>
+) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>
 where
-    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
-    for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
-        + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
+    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync + 'static,
+    for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
+    for<'b, 'x, 's> E::In<&'b Hbm>: Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::SmallRows>, Output = ()>
+        + Module<VisionInput<'x, 's, E, <E as encoder_model::Vision>::LargeRows>, Output = ()>,
 {
-    type Input = Symbol<<E as encoder_model::Vision>::Patch>;
-    type Text = Symbol<<E as encoder_model::Encoder>::Text>;
-
-    const LARGE_ROWS: usize = <E as encoder_model::Vision>::LargeRows::SIZE;
-
-    async fn run(
-        &self,
-        device: &mut Device,
-        launch: &PackedLaunch,
-        chunks: &[Rows<bf16, Self::Input>],
-    ) -> io::Result<Vec<Rows<bf16, Self::Text>>> {
-        let items: Vec<_> = launch
-            .items
-            .iter()
-            .zip(chunks)
-            .map(|(item, patches)| {
-                (
-                    patches,
-                    &self.images[item.item].positions[item.rows.clone()],
-                )
-            })
-            .collect();
-        if launch.rows <= <E as encoder_model::Vision>::SmallRows::SIZE {
-            embed_patches::<E, <E as encoder_model::Vision>::SmallRows>(
-                self.encoder,
-                device,
-                &items,
-            )
-            .await
-        } else {
-            embed_patches::<E, <E as encoder_model::Vision>::LargeRows>(
-                self.encoder,
-                device,
-                &items,
-            )
-            .await
+    Box::pin(async move {
+        validate_positions(
+            images.iter().flat_map(|image| image.positions.iter()),
+            <E as encoder_model::Vision>::Positions::SIZE,
+        )?;
+        let patches = (images.iter())
+            .map(Image::patches::<Symbol<<E as encoder_model::Vision>::Patch>>)
+            .collect::<io::Result<Vec<_>>>()?;
+        let counts: Vec<_> = patches.iter().map(Rows::len).collect();
+        let packed = launches(
+            counts.iter().copied(),
+            <E as encoder_model::Vision>::LargeRows::SIZE,
+        );
+        let mut output = output_buffers::<Symbol<<E as encoder_model::Encoder>::Text>>(
+            device, &counts, &packed,
+        )?;
+        for launch in &packed {
+            let chunks = launch_chunks(&patches, launch)?;
+            let items: Vec<_> = launch
+                .items
+                .iter()
+                .zip(&chunks)
+                .map(|(item, chunk)| (chunk, &images[item.item].positions[item.rows.clone()]))
+                .collect();
+            let rows = if launch.rows <= <E as encoder_model::Vision>::SmallRows::SIZE {
+                embed_patches::<E, <E as encoder_model::Vision>::SmallRows>(encoder, device, &items)
+                    .await?
+            } else {
+                embed_patches::<E, <E as encoder_model::Vision>::LargeRows>(encoder, device, &items)
+                    .await?
+            };
+            keep_rows(device, launch, rows, &mut output)?;
         }
-    }
+        output_tensors::<Symbol<<E as encoder_model::Encoder>::Text>>(output, &counts)
+    })
 }
 
-struct AudioCall<'a, E>(&'a E);
-
-impl<E> Modality for AudioCall<'_, E>
+fn embed_audio<'a, E>(
+    encoder: &'a E,
+    device: &'a mut Device,
+    clips: &'a [Clip],
+) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>
 where
-    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
-    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
-        + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
+    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync + 'static,
+    for<'b> E::In<&'b Hbm>: DeviceSend + Send + Sync,
+    for<'b, 'x, 's> E::In<&'b Hbm>: Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::SmallRows>, Output = ()>
+        + Module<AudioInput<'x, 's, E, <E as encoder_model::Audio>::LargeRows>, Output = ()>,
 {
-    type Input = Symbol<<E as encoder_model::Audio>::Samples>;
-    type Text = Symbol<<E as encoder_model::Encoder>::Text>;
-
-    const LARGE_ROWS: usize = <E as encoder_model::Audio>::LargeRows::SIZE;
-
-    async fn run(
-        &self,
-        device: &mut Device,
-        launch: &PackedLaunch,
-        chunks: &[Rows<bf16, Self::Input>],
-    ) -> io::Result<Vec<Rows<bf16, Self::Text>>> {
-        let items: Vec<_> = chunks.iter().collect();
-        if launch.rows <= <E as encoder_model::Audio>::SmallRows::SIZE {
-            embed_frames::<E, <E as encoder_model::Audio>::SmallRows>(self.0, device, &items).await
-        } else {
-            embed_frames::<E, <E as encoder_model::Audio>::LargeRows>(self.0, device, &items).await
+    Box::pin(async move {
+        let frames = (clips.iter())
+            .map(Clip::frames::<Symbol<<E as encoder_model::Audio>::Samples>>)
+            .collect::<io::Result<Vec<_>>>()?;
+        let counts: Vec<_> = frames.iter().map(Rows::len).collect();
+        let packed = launches(
+            counts.iter().copied(),
+            <E as encoder_model::Audio>::LargeRows::SIZE,
+        );
+        let mut output = output_buffers::<Symbol<<E as encoder_model::Encoder>::Text>>(
+            device, &counts, &packed,
+        )?;
+        for launch in &packed {
+            let chunks = launch_chunks(&frames, launch)?;
+            let items: Vec<_> = chunks.iter().collect();
+            let rows = if launch.rows <= <E as encoder_model::Audio>::SmallRows::SIZE {
+                embed_frames::<E, <E as encoder_model::Audio>::SmallRows>(encoder, device, &items)
+                    .await?
+            } else {
+                embed_frames::<E, <E as encoder_model::Audio>::LargeRows>(encoder, device, &items)
+                    .await?
+            };
+            keep_rows(device, launch, rows, &mut output)?;
         }
-    }
-}
-
-async fn embed_vision<E>(
-    encoder: &E,
-    device: &mut Device,
-    images: &[Image],
-) -> io::Result<Vec<Tensor<Hbm>>>
-where
-    E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
-    for<'a> E::In<&'a Hbm>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
-        + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
-{
-    validate_positions(
-        images.iter().flat_map(|image| image.positions.iter()),
-        <E as encoder_model::Vision>::Positions::SIZE,
-    )?;
-    let patches = (images.iter())
-        .map(Image::patches::<Symbol<<E as encoder_model::Vision>::Patch>>)
-        .collect::<io::Result<Vec<_>>>()?;
-    embed_rows(&VisionCall { encoder, images }, device, &patches).await
-}
-
-async fn embed_audio<E>(
-    encoder: &E,
-    device: &mut Device,
-    clips: &[Clip],
-) -> io::Result<Vec<Tensor<Hbm>>>
-where
-    E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
-    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
-        + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
-{
-    let frames = (clips.iter())
-        .map(Clip::frames::<Symbol<<E as encoder_model::Audio>::Samples>>)
-        .collect::<io::Result<Vec<_>>>()?;
-    embed_rows(&AudioCall(encoder), device, &frames).await
+        output_tensors::<Symbol<<E as encoder_model::Encoder>::Text>>(output, &counts)
+    })
 }
 
 async fn embed_patches<E, R>(
@@ -470,7 +344,8 @@ async fn embed_patches<E, R>(
 where
     E: encoder_model::Encoder + encoder_model::Vision + Tree<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
-    for<'a> E::In<&'a Hbm>: EmbedsVision<E, R>,
+    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Hbm>: Module<VisionInput<'x, 's, E, R>, Output = ()>,
 {
     let offsets = |coordinate: encoder_model::Coordinate| {
         let positions = items.iter().flat_map(|(_, positions)| positions.iter());
@@ -513,7 +388,8 @@ async fn embed_frames<E, R>(
 where
     E: encoder_model::Encoder + encoder_model::Audio + Tree<In<Hbm> = E> + Sync,
     R: AxisName + Send + Sync,
-    for<'a> E::In<&'a Hbm>: EmbedsAudio<E, R>,
+    for<'a> E::In<&'a Hbm>: DeviceSend + Send + Sync,
+    for<'a, 'x, 's> E::In<&'a Hbm>: Module<AudioInput<'x, 's, E, R>, Output = ()>,
 {
     let launch = Launch::new::<R, _>(device, items)?;
     let frames: LaunchTensor<R, <E as encoder_model::Audio>::Samples> = alias(&launch.input, ..)?;

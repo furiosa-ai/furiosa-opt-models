@@ -285,8 +285,7 @@ impl<D: Model> Instance<D> {
     }
 }
 
-/// Host-memory loaded decoder weights supporting HBM upload and checkpoint deltas.
-pub(crate) trait LoadedHost: Send + Sync {
+pub(crate) trait Backend: Send + Sync {
     fn limits(&self) -> Limits;
 
     fn output(&self) -> Output;
@@ -295,28 +294,32 @@ pub(crate) trait LoadedHost: Send + Sync {
 
     fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
 
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Loaded>, LoadError>;
+    fn load_host(
+        &self,
+        checkpoint: &Checkpoint,
+        scope: &'static str,
+        quantization: Option<Quantization>,
+    ) -> Result<Box<dyn Backend>, LoadError>;
 
-    fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost>, LoadError>;
-}
+    fn load_hbm(
+        &self,
+        device: &mut Device,
+        checkpoint: &Checkpoint,
+        scope: &'static str,
+        quantization: Option<Quantization>,
+    ) -> Result<Box<dyn Backend>, LoadError>;
 
-/// A decoder's loaded HBM weights with its execution contract and forward pass.
-pub(crate) trait Loaded: Send + Sync {
-    fn limits(&self) -> Limits;
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError>;
 
-    fn output(&self) -> Output;
+    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError>;
 
-    fn adapters(&self) -> Option<adapters::Loader>;
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend>, LoadError>;
 
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
-
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost>, LoadError>;
-
-    fn replace(
+    fn replace_hbm(
         &self,
         device: &mut Device,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Loaded>, LoadError>;
+    ) -> Result<Box<dyn Backend>, LoadError>;
 
     fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError>;
 
@@ -328,156 +331,171 @@ pub(crate) trait Loaded: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>>;
 }
 
-/// A stateless decoder executable as a framework serves it, one object whatever its model.
-pub(crate) trait Served: Send + Sync {
-    fn limits(&self) -> Limits;
+pub(crate) fn serve<D>(tiling: Tiling) -> Box<dyn Backend>
+where
+    D: Model + Tree<In<Hbm> = D> + 'static,
+    D::In<Storage>: Load,
+    D::In<Delta>: Load,
+    D::In<Host>: Send + Sync + 'static,
+{
+    Box::new(TypedDecoder::<D> {
+        state: DecoderState::Storage,
+        tiling,
+        scope: "",
+        quantization: None,
+    })
+}
 
-    /// What a call returns of each kept row.
-    fn output(&self) -> Output;
+enum DecoderState<D: Tree> {
+    Storage,
+    Host(D::In<Host>),
+    Hbm(D),
+}
 
-    /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
-    fn adapters(&self) -> Option<adapters::Loader>;
+struct TypedDecoder<D: Tree> {
+    state: DecoderState<D>,
+    tiling: Tiling,
+    scope: &'static str,
+    quantization: Option<Quantization>,
+}
 
-    /// Open `checkpoint` in `Storage` as a memory-typed adapter of this decoder.
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError>;
+impl<D> Backend for TypedDecoder<D>
+where
+    D: Model + Tree<In<Hbm> = D> + 'static,
+    D::In<Storage>: Load,
+    D::In<Delta>: Load,
+    D::In<Host>: Send + Sync + 'static,
+{
+    fn limits(&self) -> Limits {
+        D::limits(self.tiling)
+    }
 
-    /// Stage this decoder's weights strictly from `checkpoint` at `scope` into host memory.
+    fn output(&self) -> Output {
+        D::OUTPUT
+    }
+
+    fn adapters(&self) -> Option<adapters::Loader> {
+        (D::ADAPTERS > 0).then_some(D::load_adapter)
+    }
+
+    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
+        D::open_adapter(checkpoint)
+    }
+
     fn load_host(
         &self,
         checkpoint: &Checkpoint,
         scope: &'static str,
         quantization: Option<Quantization>,
-    ) -> Result<Box<dyn LoadedHost>, LoadError>;
+    ) -> Result<Box<dyn Backend>, LoadError> {
+        let DecoderState::Storage = &self.state else {
+            unreachable!("storage memory holds no loaded weights");
+        };
+        load::read_quantized(checkpoint, quantization, |source| {
+            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
+            let decoder = checkpoint::to_host::<D>(&storage)?;
+            Ok(Box::new(Self {
+                state: DecoderState::Host(decoder),
+                tiling: self.tiling,
+                scope,
+                quantization,
+            }) as Box<dyn Backend>)
+        })
+    }
 
-    /// Load this decoder's weights strictly from `checkpoint` at `scope` into HBM of `device`.
-    fn load(
+    fn load_hbm(
         &self,
         device: &mut Device,
         checkpoint: &Checkpoint,
         scope: &'static str,
         quantization: Option<Quantization>,
-    ) -> Result<Box<dyn Loaded>, LoadError>;
-}
-
-struct LoadedHostDecoder<D: Tree> {
-    decoder: D::In<Host>,
-    tiling: Tiling,
-    scope: &'static str,
-    quantization: Option<Quantization>,
-}
-
-struct LoadedDecoder<D> {
-    decoder: D,
-    tiling: Tiling,
-    scope: &'static str,
-    quantization: Option<Quantization>,
-}
-
-fn adapter_loader<D: Model>() -> Option<adapters::Loader> {
-    (D::ADAPTERS > 0).then_some(D::load_adapter)
-}
-
-impl<D> LoadedHost for LoadedHostDecoder<D>
-where
-    D: Model + Tree<In<Hbm> = D> + 'static,
-    D::In<Storage>: Load,
-    D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
-{
-    fn limits(&self) -> Limits {
-        D::limits(self.tiling)
+    ) -> Result<Box<dyn Backend>, LoadError> {
+        let DecoderState::Storage = &self.state else {
+            unreachable!("storage memory holds no loaded weights");
+        };
+        load::read_quantized(checkpoint, quantization, |source| {
+            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
+            let decoder = checkpoint::to_hbm::<D>(&storage, device)?;
+            Ok(Box::new(Self {
+                state: DecoderState::Hbm(decoder),
+                tiling: self.tiling,
+                scope,
+                quantization,
+            }) as Box<dyn Backend>)
+        })
     }
 
-    fn output(&self) -> Output {
-        D::OUTPUT
-    }
-
-    fn adapters(&self) -> Option<adapters::Loader> {
-        adapter_loader::<D>()
-    }
-
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        D::open_adapter(checkpoint)
-    }
-
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Loaded>, LoadError> {
-        let decoder = checkpoint::upload::<D>(&self.decoder, device)?;
-        Ok(Box::new(LoadedDecoder::<D> {
-            decoder,
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError> {
+        let DecoderState::Host(decoder) = &self.state else {
+            unreachable!("host memory holds host weights");
+        };
+        let decoder = checkpoint::upload::<D>(decoder, device)?;
+        Ok(Box::new(Self {
+            state: DecoderState::Hbm(decoder),
             tiling: self.tiling,
             scope: self.scope,
             quantization: self.quantization,
         }))
     }
 
-    fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost>, LoadError> {
+    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend>, LoadError> {
+        let DecoderState::Hbm(decoder) = &self.state else {
+            unreachable!("HBM memory holds loaded weights");
+        };
+        let decoder = checkpoint::download::<D>(decoder, device)?;
+        Ok(Box::new(Self {
+            state: DecoderState::Host(decoder),
+            tiling: self.tiling,
+            scope: self.scope,
+            quantization: self.quantization,
+        }))
+    }
+
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend>, LoadError> {
+        let DecoderState::Host(decoder) = &self.state else {
+            unreachable!("host memory holds host weights");
+        };
         load::read_quantized(delta, self.quantization, |source| {
             let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
-            let decoder = checkpoint::replace_host::<D>(&self.decoder, &patch)?;
-            Ok(Box::new(LoadedHostDecoder::<D> {
-                decoder,
+            let decoder = checkpoint::replace_host::<D>(decoder, &patch)?;
+            Ok(Box::new(Self {
+                state: DecoderState::Host(decoder),
                 tiling: self.tiling,
                 scope: self.scope,
                 quantization: self.quantization,
-            }) as Box<dyn LoadedHost>)
+            }) as Box<dyn Backend>)
         })
     }
-}
 
-impl<D> Loaded for LoadedDecoder<D>
-where
-    D: Model + Tree<In<Hbm> = D> + 'static,
-    D::In<Storage>: Load,
-    D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
-{
-    fn limits(&self) -> Limits {
-        D::limits(self.tiling)
-    }
-
-    fn output(&self) -> Output {
-        D::OUTPUT
-    }
-
-    fn adapters(&self) -> Option<adapters::Loader> {
-        adapter_loader::<D>()
-    }
-
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        D::open_adapter(checkpoint)
-    }
-
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost>, LoadError> {
-        let decoder = checkpoint::download::<D>(&self.decoder, device)?;
-        Ok(Box::new(LoadedHostDecoder::<D> {
-            decoder,
-            tiling: self.tiling,
-            scope: self.scope,
-            quantization: self.quantization,
-        }))
-    }
-
-    fn replace(
+    fn replace_hbm(
         &self,
         device: &mut Device,
         delta: &Checkpoint,
-    ) -> Result<Box<dyn Loaded>, LoadError> {
+    ) -> Result<Box<dyn Backend>, LoadError> {
+        let DecoderState::Hbm(decoder) = &self.state else {
+            unreachable!("HBM memory holds loaded weights");
+        };
         load::read_quantized(delta, self.quantization, |source| {
             let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
-            let decoder = checkpoint::replace::<D>(&self.decoder, &patch, device)?;
-            Ok(Box::new(LoadedDecoder::<D> {
-                decoder,
+            let decoder = checkpoint::replace::<D>(decoder, &patch, device)?;
+            Ok(Box::new(Self {
+                state: DecoderState::Hbm(decoder),
                 tiling: self.tiling,
                 scope: self.scope,
                 quantization: self.quantization,
-            }) as Box<dyn Loaded>)
+            }) as Box<dyn Backend>)
         })
     }
 
     fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError> {
-        load::read_quantized(delta, self.quantization, |source| {
-            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, self.scope)?;
-            checkpoint::overwrite::<D>(&mut self.decoder, &patch, device)
+        let DecoderState::Hbm(decoder) = &mut self.state else {
+            unreachable!("HBM memory holds loaded weights");
+        };
+        let scope = self.scope;
+        let quantization = self.quantization;
+        load::read_quantized(delta, quantization, |source| {
+            let patch = checkpoint::load_delta_at::<D::In<Delta>>(source, scope)?;
+            checkpoint::overwrite::<D>(decoder, &patch, device)
         })
     }
 
@@ -487,90 +505,16 @@ where
         cache: &'a Cache,
         batch: &'a Batch,
     ) -> Pin<Box<dyn Future<Output = io::Result<Tensor<Hbm>>> + Send + 'a>> {
+        let DecoderState::Hbm(decoder) = &self.state else {
+            unreachable!("HBM memory holds loaded weights");
+        };
+        let tiling = self.tiling;
         Box::pin(async move {
-            let limits = D::limits(self.tiling);
+            let limits = D::limits(tiling);
             let plan = Plan::new(device, batch, &limits, cache)?;
             let mut layers = cache.lend(D::layers)?;
-            let rows = self
-                .decoder
-                .call(device, &mut layers, plan, self.tiling)
-                .await?;
+            let rows = decoder.call(device, &mut layers, plan, tiling).await?;
             rows.try_into()
-        })
-    }
-}
-
-pub(crate) struct Stateless<D> {
-    tiling: Tiling,
-    _marker: PhantomData<fn() -> D>,
-}
-
-impl<D> Stateless<D> {
-    pub(crate) fn new(tiling: Tiling) -> Self {
-        Self {
-            tiling,
-            _marker: PhantomData,
-        }
-    }
-}
-
-impl<D> Served for Stateless<D>
-where
-    D: Model + Tree<In<Hbm> = D> + 'static,
-    D::In<Storage>: Load,
-    D::In<Delta>: Load,
-    D::In<Host>: Send + Sync + 'static,
-{
-    fn limits(&self) -> Limits {
-        D::limits(self.tiling)
-    }
-
-    fn output(&self) -> Output {
-        D::OUTPUT
-    }
-
-    fn adapters(&self) -> Option<adapters::Loader> {
-        adapter_loader::<D>()
-    }
-
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        D::open_adapter(checkpoint)
-    }
-
-    fn load_host(
-        &self,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-        quantization: Option<Quantization>,
-    ) -> Result<Box<dyn LoadedHost>, LoadError> {
-        load::read_quantized(checkpoint, quantization, |source| {
-            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
-            let decoder = checkpoint::to_host::<D>(&storage)?;
-            Ok(Box::new(LoadedHostDecoder::<D> {
-                decoder,
-                tiling: self.tiling,
-                scope,
-                quantization,
-            }) as Box<dyn LoadedHost>)
-        })
-    }
-
-    fn load(
-        &self,
-        device: &mut Device,
-        checkpoint: &Checkpoint,
-        scope: &'static str,
-        quantization: Option<Quantization>,
-    ) -> Result<Box<dyn Loaded>, LoadError> {
-        load::read_quantized(checkpoint, quantization, |source| {
-            let storage = checkpoint::load_at::<D::In<Storage>>(source, scope)?;
-            let decoder = checkpoint::to_hbm::<D>(&storage, device)?;
-            Ok(Box::new(LoadedDecoder::<D> {
-                decoder,
-                tiling: self.tiling,
-                scope,
-                quantization,
-            }) as Box<dyn Loaded>)
         })
     }
 }
@@ -652,71 +596,50 @@ impl Options {
 
 enum Backing {
     Storage {
-        served: Box<dyn Served>,
+        backend: Box<dyn Backend>,
         checkpoint: Checkpoint,
     },
-    Host(Box<dyn LoadedHost>),
-    Hbm(load::HbmWeights<Box<dyn Loaded>>),
+    Host(Box<dyn Backend>),
+    Hbm(load::HbmWeights<Box<dyn Backend>>),
 }
 
 impl Backing {
-    fn storage(&self) -> (&dyn Served, &Checkpoint) {
+    fn backend(&self) -> &dyn Backend {
         match self {
-            Self::Storage { served, checkpoint } => (served.as_ref(), checkpoint),
+            Self::Storage { backend, .. } => backend.as_ref(),
+            Self::Host(loaded) => loaded.as_ref(),
+            Self::Hbm(loaded) => loaded.get().as_ref(),
+        }
+    }
+
+    fn storage(&self) -> (&dyn Backend, &Checkpoint) {
+        match self {
+            Self::Storage {
+                backend,
+                checkpoint,
+            } => (backend.as_ref(), checkpoint),
             Self::Host(_) | Self::Hbm(_) => unreachable!("storage memory holds a checkpoint"),
         }
     }
 
-    fn host(&self) -> &dyn LoadedHost {
+    fn host(&self) -> &dyn Backend {
         match self {
             Self::Host(loaded) => loaded.as_ref(),
             Self::Storage { .. } | Self::Hbm(_) => unreachable!("host memory holds host weights"),
         }
     }
 
-    fn hbm(&self) -> &load::HbmWeights<Box<dyn Loaded>> {
+    fn hbm(&self) -> &load::HbmWeights<Box<dyn Backend>> {
         match self {
             Self::Hbm(loaded) => loaded,
             Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
         }
     }
 
-    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn Loaded>> {
+    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn Backend>> {
         match self {
             Self::Hbm(loaded) => loaded,
             Self::Storage { .. } | Self::Host(_) => unreachable!("HBM memory holds loaded weights"),
-        }
-    }
-
-    fn limits(&self) -> Limits {
-        match self {
-            Self::Storage { served, .. } => served.limits(),
-            Self::Host(loaded) => loaded.limits(),
-            Self::Hbm(loaded) => loaded.get().limits(),
-        }
-    }
-
-    fn output(&self) -> Output {
-        match self {
-            Self::Storage { served, .. } => served.output(),
-            Self::Host(loaded) => loaded.output(),
-            Self::Hbm(loaded) => loaded.get().output(),
-        }
-    }
-
-    fn adapters(&self) -> Option<adapters::Loader> {
-        match self {
-            Self::Storage { served, .. } => served.adapters(),
-            Self::Host(loaded) => loaded.adapters(),
-            Self::Hbm(loaded) => loaded.get().adapters(),
-        }
-    }
-
-    fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        match self {
-            Self::Storage { served, .. } => served.open_adapter(checkpoint),
-            Self::Host(loaded) => loaded.open_adapter(checkpoint),
-            Self::Hbm(loaded) => loaded.get().open_adapter(checkpoint),
         }
     }
 }
@@ -870,12 +793,12 @@ impl Decoder<Storage> {
                     ),
                 });
             }
-            let served = implementation.serve_decoder(options.tiling);
-            let num_labels = match served.output() {
+            let backend = implementation.serve_decoder(options.tiling);
+            let num_labels = match backend.output() {
                 Output::Scores => Some(score_labels(source, scope)?),
                 Output::Tokens | Output::Hidden => None,
             };
-            let limits = served.limits();
+            let limits = backend.limits();
             let config = Config {
                 chips,
                 context: limits.window,
@@ -900,7 +823,7 @@ impl Decoder<Storage> {
                 num_labels,
                 config,
                 backing: Backing::Storage {
-                    served,
+                    backend,
                     checkpoint: checkpoint.clone(),
                 },
                 _memory: PhantomData,
@@ -910,15 +833,15 @@ impl Decoder<Storage> {
 
     /// Stage this decoder's weights strictly from its checkpoint into host memory.
     pub fn to_host(&self) -> Result<Decoder<Host>, LoadError> {
-        let (served, checkpoint) = self.backing.storage();
-        let loaded = served.load_host(checkpoint, self.scope, self.quantization)?;
+        let (backend, checkpoint) = self.backing.storage();
+        let loaded = backend.load_host(checkpoint, self.scope, self.quantization)?;
         Ok(self.with_backing(Backing::Host(loaded)))
     }
 
     /// Load this decoder's weights strictly from its checkpoint into HBM of `device`.
     pub fn to_hbm(&self, device: &mut Device) -> Result<Decoder<Hbm>, LoadError> {
-        let (served, checkpoint) = self.backing.storage();
-        let loaded = served.load(device, checkpoint, self.scope, self.quantization)?;
+        let (backend, checkpoint) = self.backing.storage();
+        let loaded = backend.load_hbm(device, checkpoint, self.scope, self.quantization)?;
         Ok(self.with_backing(Backing::Hbm(load::HbmWeights::new(loaded))))
     }
 }
@@ -980,7 +903,7 @@ impl<M> Decoder<M> {
     }
 
     pub fn limits(&self) -> Limits {
-        self.backing.limits()
+        self.backing.backend().limits()
     }
 
     /// Capabilities and compiled limits of this decoder.
@@ -989,7 +912,7 @@ impl<M> Decoder<M> {
     }
 
     pub fn output(&self) -> Output {
-        self.backing.output()
+        self.backing.backend().output()
     }
 
     /// The score head's label count, or `None` when this decoder has no score head.
@@ -998,13 +921,13 @@ impl<M> Decoder<M> {
     }
 
     pub fn adapters(&self) -> Option<adapters::Loader> {
-        self.backing.adapters()
+        self.backing.backend().adapters()
     }
 
     /// Open `checkpoint` in `Storage` as a memory-typed LoRA adapter for this decoder without
     /// opening a device.
     pub fn open_adapter(&self, checkpoint: &Checkpoint) -> Result<Adapter<Storage>, LoadError> {
-        self.backing.open_adapter(checkpoint)
+        self.backing.backend().open_adapter(checkpoint)
     }
 }
 
@@ -1018,7 +941,7 @@ impl Decoder<Host> {
     /// Build a new host decoder replacing leaves present in `delta` and sharing untouched leaves
     /// zero-copy.
     pub fn replace(&self, delta: &Checkpoint) -> Result<Decoder<Host>, LoadError> {
-        let loaded = self.backing.host().replace(delta)?;
+        let loaded = self.backing.host().replace_host(delta)?;
         let mut next = self.with_backing(Backing::Host(loaded));
         next.num_labels = self.replaced_labels(delta)?;
         Ok(next)
@@ -1049,7 +972,7 @@ impl Decoder<Hbm> {
         let backing = self
             .backing
             .hbm()
-            .replace(|loaded| loaded.replace(device, delta))?;
+            .replace(|loaded| loaded.replace_hbm(device, delta))?;
         let mut next = self.with_backing(Backing::Hbm(backing));
         next.num_labels = self.replaced_labels(delta)?;
         Ok(next)

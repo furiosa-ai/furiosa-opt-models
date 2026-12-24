@@ -14,7 +14,7 @@
 mod plan;
 mod run;
 
-pub(crate) use run::{Embed, serve};
+pub(crate) use run::{serve_audio, serve_vision};
 
 use crate::checkpoint::{Checkpoint, LoadError};
 use crate::decoder::Rows;
@@ -259,12 +259,12 @@ impl Clip {
 
 enum Backing<I> {
     Storage {
-        served: Box<dyn Served<I>>,
+        backend: Box<dyn Backend<I>>,
         scope: &'static str,
         checkpoint: Checkpoint,
     },
-    Host(Box<dyn LoadedHost<I>>),
-    Hbm(load::HbmWeights<Box<dyn LoadedHbm<I>>>),
+    Host(Box<dyn Backend<I>>),
+    Hbm(load::HbmWeights<Box<dyn Backend<I>>>),
 }
 
 impl<I> Backing<I> {
@@ -272,7 +272,7 @@ impl<I> Backing<I> {
         checkpoint: &Checkpoint,
         options: Options,
         modality: &'static str,
-        serve: fn(&Implementation) -> Option<Box<dyn Served<I>>>,
+        serve: fn(&Implementation) -> Option<Box<dyn Backend<I>>>,
     ) -> Result<(Config, Self), LoadError> {
         let (architecture, implementations) =
             load::resolve_architecture(checkpoint, options.architecture)?;
@@ -285,52 +285,52 @@ impl<I> Backing<I> {
                 reason: "every implementation runs on one chip".into(),
             });
         }
-        let served = serve(implementation).ok_or_else(|| LoadError::Unsupported {
+        let backend = serve(implementation).ok_or_else(|| LoadError::Unsupported {
             name: modality.into(),
             reason: format!("this encoder has no {modality} path"),
         })?;
         let config = Config {
             chips,
-            input: served.input_width(),
-            output: served.output_width(),
+            input: backend.input_width(),
+            output: backend.output_width(),
         };
         Ok((
             config,
             Self::Storage {
-                served,
+                backend,
                 scope,
                 checkpoint: checkpoint.clone(),
             },
         ))
     }
 
-    fn storage(&self) -> (&dyn Served<I>, &'static str, &Checkpoint) {
+    fn storage(&self) -> (&dyn Backend<I>, &'static str, &Checkpoint) {
         let Self::Storage {
-            served,
+            backend,
             scope,
             checkpoint,
         } = self
         else {
             unreachable!("storage memory holds a checkpoint");
         };
-        (served.as_ref(), scope, checkpoint)
+        (backend.as_ref(), scope, checkpoint)
     }
 
-    fn host(&self) -> &dyn LoadedHost<I> {
+    fn host(&self) -> &dyn Backend<I> {
         let Self::Host(loaded) = self else {
             unreachable!("host memory holds host weights");
         };
         loaded.as_ref()
     }
 
-    fn hbm(&self) -> &load::HbmWeights<Box<dyn LoadedHbm<I>>> {
+    fn hbm(&self) -> &load::HbmWeights<Box<dyn Backend<I>>> {
         let Self::Hbm(loaded) = self else {
             unreachable!("HBM memory holds device weights");
         };
         loaded
     }
 
-    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn LoadedHbm<I>>> {
+    fn hbm_mut(&mut self) -> &mut load::HbmWeights<Box<dyn Backend<I>>> {
         let Self::Hbm(loaded) = self else {
             unreachable!("HBM memory holds device weights");
         };
@@ -338,13 +338,13 @@ impl<I> Backing<I> {
     }
 
     fn load_host(&self) -> Result<Self, LoadError> {
-        let (served, scope, checkpoint) = self.storage();
-        Ok(Self::Host(served.load_host(checkpoint, scope)?))
+        let (backend, scope, checkpoint) = self.storage();
+        Ok(Self::Host(backend.load_host(checkpoint, scope)?))
     }
 
     fn load_hbm(&self, device: &mut Device) -> Result<Self, LoadError> {
-        let (served, scope, checkpoint) = self.storage();
-        let loaded = served.load_hbm(device, checkpoint, scope)?;
+        let (backend, scope, checkpoint) = self.storage();
+        let loaded = backend.load_hbm(device, checkpoint, scope)?;
         Ok(Self::Hbm(load::HbmWeights::new(loaded)))
     }
 
@@ -354,7 +354,7 @@ impl<I> Backing<I> {
     }
 
     fn replace_host(&self, delta: &Checkpoint) -> Result<Self, LoadError> {
-        Ok(Self::Host(self.host().replace(delta)?))
+        Ok(Self::Host(self.host().replace_host(delta)?))
     }
 
     fn download(&self, device: &mut Device) -> Result<Self, LoadError> {
@@ -363,7 +363,9 @@ impl<I> Backing<I> {
     }
 
     fn replace_hbm(&self, device: &mut Device, delta: &Checkpoint) -> Result<Self, LoadError> {
-        let backing = self.hbm().replace(|loaded| loaded.replace(device, delta))?;
+        let backing = self
+            .hbm()
+            .replace(|loaded| loaded.replace_hbm(device, delta))?;
         Ok(Self::Hbm(backing))
     }
 
@@ -415,43 +417,34 @@ impl Options {
     }
 }
 
-/// Host-memory loaded encoder weights supporting HBM upload and checkpoint deltas.
-pub(crate) trait LoadedHost<I>: Send + Sync {
-    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn LoadedHbm<I>>, LoadError>;
-    fn replace(&self, delta: &Checkpoint) -> Result<Box<dyn LoadedHost<I>>, LoadError>;
-}
-
-/// HBM-memory loaded encoder weights supporting execution, host download, and checkpoint deltas.
-pub(crate) trait LoadedHbm<I>: Send + Sync {
-    fn to_host(&self, device: &mut Device) -> Result<Box<dyn LoadedHost<I>>, LoadError>;
-    fn replace(
-        &self,
-        device: &mut Device,
-        delta: &Checkpoint,
-    ) -> Result<Box<dyn LoadedHbm<I>>, LoadError>;
-    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError>;
-    fn embed<'a>(
-        &'a self,
-        device: &'a mut Device,
-        inputs: &'a [I],
-    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
-}
-
-/// Stateless modality backend stored in the storage memory of [`Vision`] or [`Audio`].
-pub(crate) trait Served<I>: Send + Sync {
+pub(crate) trait Backend<I>: Send + Sync {
     fn input_width(&self) -> usize;
     fn output_width(&self) -> usize;
     fn load_host(
         &self,
         checkpoint: &Checkpoint,
         scope: &'static str,
-    ) -> Result<Box<dyn LoadedHost<I>>, LoadError>;
+    ) -> Result<Box<dyn Backend<I>>, LoadError>;
     fn load_hbm(
         &self,
         device: &mut Device,
         checkpoint: &Checkpoint,
         scope: &'static str,
-    ) -> Result<Box<dyn LoadedHbm<I>>, LoadError>;
+    ) -> Result<Box<dyn Backend<I>>, LoadError>;
+    fn to_hbm(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError>;
+    fn to_host(&self, device: &mut Device) -> Result<Box<dyn Backend<I>>, LoadError>;
+    fn replace_host(&self, delta: &Checkpoint) -> Result<Box<dyn Backend<I>>, LoadError>;
+    fn replace_hbm(
+        &self,
+        device: &mut Device,
+        delta: &Checkpoint,
+    ) -> Result<Box<dyn Backend<I>>, LoadError>;
+    fn overwrite(&mut self, device: &mut Device, delta: &Checkpoint) -> Result<(), LoadError>;
+    fn embed<'a>(
+        &'a self,
+        device: &'a mut Device,
+        inputs: &'a [I],
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<Tensor<Hbm>>>> + Send + 'a>>;
 }
 
 /// The first `count` rows of `buffer`, refused unless the buffer holds exactly them.

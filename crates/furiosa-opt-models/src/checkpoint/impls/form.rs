@@ -16,10 +16,11 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::HostBuffer;
 use rayon::prelude::*;
 
-use super::{HostReader, HostTarget, PairTarget, TripleTarget, ready_bytes, ready_vec};
+use super::{
+    HostReader, Target, load_host, load_host_const, load_pair, load_triple, ready_bytes, ready_vec,
+};
 use crate::checkpoint::quantization::{
-    Finite, fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor,
-    nvfp4_scales,
+    fp8_channels, fp8_channels_bf16, fp8_folded, fp8_grid, nvfp4_codes, nvfp4_factor, nvfp4_scales,
 };
 use crate::checkpoint::{
     Checkpoint, Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
@@ -139,52 +140,15 @@ impl<In: AxisName, Out: AxisName, E: Scalar, S: Scalar, B: M, C: Tree, Chips: M,
     }
 }
 
-/// How an unquantized BF16 weight is read for online FP8 quantization of leaf `W`.
-pub(super) trait UnquantizedSource<In: AxisName, Out: AxisName, Chips: M + 'static>:
-    Sized
-{
-    fn read_finite(loader: &mut Loader<'_>) -> Result<Finite, LoadError>;
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static>
-    UnquantizedSource<In, Out, Chips> for Source<f8e4m3, Chips, S>
-{
-    fn read_finite(loader: &mut Loader<'_>) -> Result<Finite, LoadError> {
-        loader.source().unquantized::<In, Out>(loader)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static>
-    UnquantizedSource<In, Out, Chips> for Option<Source<f8e4m3, Chips, S>>
-{
-    fn read_finite(loader: &mut Loader<'_>) -> Result<Finite, LoadError> {
-        loader.source().unquantized::<In, Out>(loader)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
-    UnquantizedSource<In, Out, Chips> for [Source<f8e4m3, Chips, S>; N]
-{
-    fn read_finite(loader: &mut Loader<'_>) -> Result<Finite, LoadError> {
-        loader.source().unquantized::<In, Out>(loader)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
-    UnquantizedSource<In, Out, Chips> for [Option<Source<f8e4m3, Chips, S>>; N]
-{
-    fn read_finite(loader: &mut Loader<'_>) -> Result<Finite, LoadError> {
-        loader.source().unquantized::<In, Out>(loader)
-    }
-}
-
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, T> Load
     for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>
 where
-    W: Load + UnquantizedSource<In, Out, Chips>,
+    W: Load,
     T: Load,
-    (W, T):
-        PairTarget<f8e4m3, m![{ Chips }, { m![Out, In] }], f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
+    (W, T): Target<(
+        HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
+        HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| match l.source().quantization() {
@@ -202,8 +166,9 @@ where
                 })
             }
             Some(_) => {
-                let (weight, weight_scale) = <(W, T)>::from_pair(l, |l| {
-                    let finite = l.field("weight", "weight", W::read_finite)?;
+                let (weight, weight_scale) = load_pair(l, |l| {
+                    let finite =
+                        l.field("weight", "weight", |l| l.source().unquantized::<In, Out>(l))?;
                     let (codes, scales) = l.source().channel_scaled::<In, Out, Chips>(l, finite)?;
                     Ok((
                         ready_vec::<f8e4m3, m![{ Chips }, { m![Out, In] }]>(codes.into_vec()),
@@ -234,8 +199,10 @@ pub(super) fn load_joined_block_scaled<
     names: [&'static str; N],
 ) -> Result<BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>, LoadError>
 where
-    (W, T):
-        PairTarget<f8e4m3, m![{ Chips }, { m![Out, In] }], f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
+    (W, T): Target<(
+        HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
+        HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
+    )>,
 {
     fn joined<D: Copy>(parts: &[Vec<D>], chips: usize, share: usize) -> Vec<D> {
         (0..chips)
@@ -245,7 +212,7 @@ where
             .collect()
     }
 
-    let (weight, weight_scale) = <(W, T)>::from_pair(loader, |l| {
+    let (weight, weight_scale) = load_pair(loader, |l| {
         let mut children = Children::default();
         let parts = names
             .iter()
@@ -336,14 +303,14 @@ impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, T> Load
     for BlockScaled<In, Out, f8e4m3, f32, fp8::Scales<In, Out>, fp8::Block, Chips, W, T>
 where
     W: Load,
-    T: HostTarget<f32, m![{ Chips }, { fp8::Scales<In, Out> }]>,
+    T: Target<HostReader<f32, m![{ Chips }, { fp8::Scales<In, Out> }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", W::load))?;
             let weight_scale = children.ask(l.field("weight_scale", "", |l| {
-                T::from_builder(l, fp8_block_scales::<In, Out, Chips>)
+                load_host(l, fp8_block_scales::<In, Out, Chips>)
             }))?;
             let (weight, weight_scale) = children.node(weight.zip(weight_scale))?;
             Ok(Self {
@@ -370,14 +337,14 @@ fn load_nvfp4_block_scaled<In, Out, C, W, T>(
 where
     In: AxisName,
     Out: AxisName,
-    W: HostTarget<f4e2m1, m![{ Chip }, { m![Out, In] }]>,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
     T: Load,
     C: Load,
 {
     loader.strict(|l| {
         let mut children = Children::default();
         let weight = children.ask(l.field("weight", codes_name, |l| {
-            W::from_builder(l, nvfp4_code_reader::<Chip, In, Out>)
+            load_host(l, nvfp4_code_reader::<Chip, In, Out>)
         }))?;
         let weight_scale = children.ask(l.field("weight_scale", "weight_scale", T::load))?;
         let contract = children.ask(l.field("contract", "", C::load))?;
@@ -395,7 +362,7 @@ where
 impl<In: AxisName, Out: AxisName, A, X: Memory, W, T> Load
     for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Late<A, X>, Chip, W, T>
 where
-    W: HostTarget<f4e2m1, m![{ Chip }, { m![Out, In] }]>,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
     T: Load,
     Late<A, X>: Load,
 {
@@ -407,7 +374,7 @@ where
 impl<In: AxisName, Out: AxisName, A, X: Memory, W, T> Load
     for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Early<A, X>, Chip, W, T>
 where
-    W: HostTarget<f4e2m1, m![{ Chip }, { m![Out, In] }]>,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
     T: Load,
     Early<A, X>: Load,
 {
@@ -419,7 +386,7 @@ where
 impl<In: AxisName, Out: AxisName, A, X: Memory, W, T> Load
     for BlockScaled<In, Out, f4e2m1, f8e4m3, nvfp4::Scales<In, Out>, Summed<A, X>, Chip, W, T>
 where
-    W: HostTarget<f4e2m1, m![{ Chip }, { m![Out, In] }]>,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![Out, In] }]>>,
     T: Load,
     Summed<A, X>: Load,
 {
@@ -545,10 +512,6 @@ impl<In, Out, W: Tree, S: Tree, Format> Tree for fp8::Rows<In, Out, W, S, Format
     }
 }
 
-trait BlockRowsTarget<In: M + 'static, Out: M + 'static>: Sized {
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError>;
-}
-
 fn exact_folded_reader<In: M + 'static, Out: M + 'static>(
     loader: &mut Loader<'_>,
 ) -> Result<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>, LoadError> {
@@ -600,83 +563,81 @@ fn folded_pair_reader<In: M + 'static, Out: M + 'static>(
     ))
 }
 
-impl<In: M + 'static, Out: M + 'static, W> BlockRowsTarget<In, Out> for (W, ())
+impl<In: M + 'static, Out: M + 'static, W> Load for fp8::Rows<In, Out, W, (), fp8::Block>
 where
-    W: HostTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
-{
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let codes = W::from_builder(loader, exact_folded_reader::<In, Out>)?;
-        Ok((codes, ()))
-    }
-}
-
-impl<In: M + 'static, Heads: AxisName, Head: AxisName, W> BlockRowsTarget<In, m![Heads, Head]>
-    for (W, fp8::Cancelled)
-where
-    W: HostTarget<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>,
-{
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let codes = W::from_builder(loader, cancelled_folded_reader::<In, Heads, Head>)?;
-        Ok((codes, fp8::Cancelled))
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> BlockRowsTarget<In, Out>
-    for (W, Source<f32, Chip, L>)
-where
-    (W, Source<f32, Chip, L>):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, Source<f32, Chip, L>)>::from_pair(loader, folded_pair_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> BlockRowsTarget<In, Out>
-    for (W, Option<Source<f32, Chip, L>>)
-where
-    (W, Option<Source<f32, Chip, L>>):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, Option<Source<f32, Chip, L>>)>::from_pair(loader, folded_pair_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> BlockRowsTarget<In, Out>
-    for (W, [Source<f32, Chip, L>; N])
-where
-    (W, [Source<f32, Chip, L>; N]):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, [Source<f32, Chip, L>; N])>::from_pair(loader, folded_pair_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> BlockRowsTarget<In, Out>
-    for (W, [Option<Source<f32, Chip, L>>; N])
-where
-    (W, [Option<Source<f32, Chip, L>>; N]):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_rows(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, [Option<Source<f32, Chip, L>>; N])>::from_pair(loader, folded_pair_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, S> Load for fp8::Rows<In, Out, W, S, fp8::Block>
-where
-    (W, S): BlockRowsTarget<In, Out>,
+    W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let (codes, scales) = <(W, S)>::load_rows(loader)?;
+        let codes = load_host(loader, exact_folded_reader::<In, Out>)?;
+        Ok(Self::new(codes, ()))
+    }
+}
+
+impl<In: M + 'static, Heads: AxisName, Head: AxisName, W> Load
+    for fp8::Rows<In, m![Heads, Head], W, fp8::Cancelled, fp8::Block>
+where
+    W: Target<HostReader<f8e4m3, m![{ Chip }, { m![{ m![Heads, Head] }, { In }] }]>>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let codes = load_host(loader, cancelled_folded_reader::<In, Heads, Head>)?;
+        Ok(Self::new(codes, fp8::Cancelled))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
+    for fp8::Rows<In, Out, W, Source<f32, Chip, L>, fp8::Block>
+where
+    (W, Source<f32, Chip, L>): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
 
-trait ChannelRowsTarget<In: M + 'static, Out: M + 'static>: Sized {
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError>;
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
+    for fp8::Rows<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Block>
+where
+    (W, Option<Source<f32, Chip, L>>): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
+    for fp8::Rows<In, Out, W, [Source<f32, Chip, L>; N], fp8::Block>
+where
+    (W, [Source<f32, Chip, L>; N]): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
+    for fp8::Rows<In, Out, W, [Option<Source<f32, Chip, L>>; N], fp8::Block>
+where
+    (W, [Option<Source<f32, Chip, L>>; N]): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, folded_pair_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
 }
 
 fn channel_f32_reader<In: M + 'static, Out: M + 'static>(
@@ -711,100 +672,114 @@ fn channel_bf16_reader<In: M + 'static, Out: M + 'static>(
     ))
 }
 
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> ChannelRowsTarget<In, Out>
-    for (W, Source<f32, Chip, L>)
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
+    for fp8::Rows<In, Out, W, Source<f32, Chip, L>, fp8::Channel>
 where
-    (W, Source<f32, Chip, L>):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, Source<f32, Chip, L>)>::from_pair(loader, channel_f32_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> ChannelRowsTarget<In, Out>
-    for (W, Option<Source<f32, Chip, L>>)
-where
-    (W, Option<Source<f32, Chip, L>>):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, Option<Source<f32, Chip, L>>)>::from_pair(loader, channel_f32_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize>
-    ChannelRowsTarget<In, Out> for (W, [Source<f32, Chip, L>; N])
-where
-    (W, [Source<f32, Chip, L>; N]):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, [Source<f32, Chip, L>; N])>::from_pair(loader, channel_f32_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize>
-    ChannelRowsTarget<In, Out> for (W, [Option<Source<f32, Chip, L>>; N])
-where
-    (W, [Option<Source<f32, Chip, L>>; N]):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], f32, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, [Option<Source<f32, Chip, L>>; N])>::from_pair(loader, channel_f32_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> ChannelRowsTarget<In, Out>
-    for (W, Source<bf16, Chip, L>)
-where
-    (W, Source<bf16, Chip, L>):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], bf16, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, Source<bf16, Chip, L>)>::from_pair(loader, channel_bf16_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> ChannelRowsTarget<In, Out>
-    for (W, Option<Source<bf16, Chip, L>>)
-where
-    (W, Option<Source<bf16, Chip, L>>):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], bf16, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, Option<Source<bf16, Chip, L>>)>::from_pair(loader, channel_bf16_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize>
-    ChannelRowsTarget<In, Out> for (W, [Source<bf16, Chip, L>; N])
-where
-    (W, [Source<bf16, Chip, L>; N]):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], bf16, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, [Source<bf16, Chip, L>; N])>::from_pair(loader, channel_bf16_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize>
-    ChannelRowsTarget<In, Out> for (W, [Option<Source<bf16, Chip, L>>; N])
-where
-    (W, [Option<Source<bf16, Chip, L>>; N]):
-        PairTarget<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }], bf16, m![{ Chip }, { Out }]>,
-{
-    fn load_channels(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        <(W, [Option<Source<bf16, Chip, L>>; N])>::from_pair(loader, channel_bf16_reader::<In, Out>)
-    }
-}
-
-impl<In: M + 'static, Out: M + 'static, W, S> Load for fp8::Rows<In, Out, W, S, fp8::Channel>
-where
-    (W, S): ChannelRowsTarget<In, Out>,
+    (W, Source<f32, Chip, L>): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let (codes, scales) = <(W, S)>::load_channels(loader)?;
+        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
+    for fp8::Rows<In, Out, W, Option<Source<f32, Chip, L>>, fp8::Channel>
+where
+    (W, Option<Source<f32, Chip, L>>): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
+    for fp8::Rows<In, Out, W, [Source<f32, Chip, L>; N], fp8::Channel>
+where
+    (W, [Source<f32, Chip, L>; N]): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
+    for fp8::Rows<In, Out, W, [Option<Source<f32, Chip, L>>; N], fp8::Channel>
+where
+    (W, [Option<Source<f32, Chip, L>>; N]): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<f32, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_f32_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
+    for fp8::Rows<In, Out, W, Source<bf16, Chip, L>, fp8::Channel>
+where
+    (W, Source<bf16, Chip, L>): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<bf16, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static> Load
+    for fp8::Rows<In, Out, W, Option<Source<bf16, Chip, L>>, fp8::Channel>
+where
+    (W, Option<Source<bf16, Chip, L>>): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<bf16, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
+    for fp8::Rows<In, Out, W, [Source<bf16, Chip, L>; N], fp8::Channel>
+where
+    (W, [Source<bf16, Chip, L>; N]): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<bf16, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
+        Ok(Self::new(codes, scales))
+    }
+}
+
+impl<In: M + 'static, Out: M + 'static, W, L: M + 'static, const N: usize> Load
+    for fp8::Rows<In, Out, W, [Option<Source<bf16, Chip, L>>; N], fp8::Channel>
+where
+    (W, [Option<Source<bf16, Chip, L>>; N]): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![{ Out }, { In }] }]>,
+        HostReader<bf16, m![{ Chip }, { Out }]>,
+    )>,
+{
+    fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
+        let (codes, scales) = load_pair(loader, channel_bf16_reader::<In, Out>)?;
         Ok(Self::new(codes, scales))
     }
 }
@@ -1287,18 +1262,14 @@ fn late_w4a4_reader(
 
 impl<X: Memory> Load for Late<W4A4<X>, X>
 where
-    (Held<X>, Held<X>, Held<X>): TripleTarget<
-            f32,
-            m![{ Chip }, { m![1 # 8] }],
-            f32,
-            m![{ Chip }, { m![1 # 8] }],
-            f32,
-            m![{ Chip }, { m![1 # 8] }],
-        >,
+    (Held<X>, Held<X>, Held<X>): Target<(
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+        HostReader<f32, m![{ Chip }, { m![1 # 8] }]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let (output, global, restore) =
-            <(Held<X>, Held<X>, Held<X>)>::from_triple(loader, late_w4a4_reader)?;
+        let (output, global, restore) = load_triple(loader, late_w4a4_reader)?;
         Ok(Self {
             input: W4A4 { global, restore },
             output,
@@ -1478,18 +1449,18 @@ fn pack_host<In: AxisName, Out: AxisName, S: M, E: M>(
 }
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, T>
-    HostTarget<bf16, m![{ Chips }, { m![Out, In] }]> for Grouped<In, Out, Chips, T>
+    Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>> for Grouped<In, Out, Chips, T>
 where
-    T: HostTarget<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>,
+    T: Target<HostReader<bf16, m![{ Chips }, { grouped::Layout<In, Out> }]>>,
 {
-    fn from_builder(
+    fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(
             &mut Loader<'_>,
         )
             -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, LoadError>,
     ) -> Result<Self, LoadError> {
-        T::from_builder(loader, |l| {
+        load_host::<bf16, m![{ Chips }, { grouped::Layout<In, Out> }], T>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || {
                 Ok(pack_grouped::<In, Out, Chips>(reader()?))
@@ -1501,14 +1472,14 @@ where
         })
     }
 
-    fn from_const(
+    fn load_const(
         loader: &mut Loader<'_>,
         build: impl FnOnce(
             &mut Loader<'_>,
         )
             -> Result<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>, LoadError>,
     ) -> Result<Self, LoadError> {
-        T::from_const(loader, |l| {
+        load_host_const::<bf16, m![{ Chips }, { grouped::Layout<In, Out> }], T>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || {
                 Ok(pack_grouped::<In, Out, Chips>(reader()?))
@@ -1521,16 +1492,16 @@ where
     }
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, T> HostTarget<bf16, m![Out, In]>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, T> Target<HostReader<bf16, m![Out, In]>>
     for Grouped<In, Out, Chips, T>
 where
-    T: HostTarget<bf16, grouped::Layout<In, Out>>,
+    T: Target<HostReader<bf16, grouped::Layout<In, Out>>>,
 {
-    fn from_builder(
+    fn load_with(
         loader: &mut Loader<'_>,
         mut parse: impl FnMut(&mut Loader<'_>) -> Result<HostReader<bf16, m![Out, In]>, LoadError>,
     ) -> Result<Self, LoadError> {
-        T::from_builder(loader, |l| {
+        load_host::<bf16, grouped::Layout<In, Out>, T>(loader, |l| {
             let reader = parse(l)?;
             Ok(Arc::new(move || Ok(pack_replicated::<In, Out>(reader()?))))
         })
@@ -1540,11 +1511,11 @@ where
         })
     }
 
-    fn from_const(
+    fn load_const(
         loader: &mut Loader<'_>,
         build: impl FnOnce(&mut Loader<'_>) -> Result<HostReader<bf16, m![Out, In]>, LoadError>,
     ) -> Result<Self, LoadError> {
-        T::from_const(loader, |l| {
+        load_host_const::<bf16, grouped::Layout<In, Out>, T>(loader, |l| {
             let reader = build(l)?;
             Ok(Arc::new(move || Ok(pack_replicated::<In, Out>(reader()?))))
         })
@@ -1557,7 +1528,7 @@ where
 
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, T> Load for Grouped<In, Out, Chips, T>
 where
-    T: HostTarget<bf16, grouped::Layout<In, Out>>,
+    T: Target<HostReader<bf16, grouped::Layout<In, Out>>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -1567,7 +1538,7 @@ where
                     reason: "grouped checkpoint load cannot split Out or In across chips".into(),
                 });
             }
-            let weight = T::from_builder(l, |l| {
+            let weight = load_host::<bf16, grouped::Layout<In, Out>, T>(l, |l| {
                 l.compare()?;
                 let (name, (dtype, shape)) = l.header()?;
                 Checkpoint::admit::<bf16, m![Out, In], grouped::Layout<In, Out>>(
@@ -1643,11 +1614,11 @@ pub(super) fn round_host<L: M>(host: HostTensor<f32, L>) -> HostTensor<f32, L> {
 
 impl<C: M + 'static, A: AxisName, E: M + 'static, T> Load for Bf16Rounded<C, m![A], T, E>
 where
-    T: HostTarget<f32, m![{ C }, { E }]>,
+    T: Target<HostReader<f32, m![{ C }, { E }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let tensor = T::from_builder(l, |l| {
+            let tensor = load_host::<f32, m![{ C }, { E }], T>(l, |l| {
                 let (name, (dtype, shape)) = l.header()?;
                 let expected = [A::SIZE];
                 if shape != expected {
@@ -1710,7 +1681,7 @@ impl<C: M, S: M, E: M, T: Tree> Tree for Bf16Rounded<C, S, T, E> {
 impl<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M + 'static, T> Load
     for Sharded<In, Out, WI, WO, C, T>
 where
-    T: HostTarget<bf16, m![{ C }, { m![Out, In] }]>,
+    T: Target<HostReader<bf16, m![{ C }, { m![Out, In] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         const {
@@ -1721,7 +1692,7 @@ where
             );
         }
         loader.strict(|l| {
-            let tensor = T::from_builder(l, |l| {
+            let tensor = load_host::<bf16, m![{ C }, { m![Out, In] }], T>(l, |l| {
                 l.compare()?;
                 let (name, (dtype, shape)) = l.header()?;
                 if const { WI::SIZE == In::SIZE } {

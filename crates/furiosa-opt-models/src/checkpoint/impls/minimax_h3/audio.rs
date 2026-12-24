@@ -12,7 +12,7 @@ use furiosa_opt_kernels::ops::convolution::input::{Latent, Lifted};
 use furiosa_opt_kernels::tensor::memory::Memory;
 use furiosa_opt_std::prelude::*;
 
-use super::super::{HostReader, HostTarget, ready_vec};
+use super::super::{HostReader, Target, load_host, ready_vec};
 use crate::checkpoint::{
     Children, LeafOp, Load, LoadError, Loader, OverwriteOp, Path, Tree, ZipOp,
 };
@@ -241,17 +241,16 @@ impl<Activation: Tree, Waveform: Tree> Tree for WaveformHead<Activation, Wavefor
 
 impl<C: M + 'static, T, B> Load for Folded<C, T, B>
 where
-    T: HostTarget<bf16, m![{ C }, { Layout }]>,
-    B: HostTarget<f32, m![{ C }, { BiasLayout }]>,
+    T: Target<HostReader<bf16, m![{ C }, { Layout }]>>,
+    B: Target<HostReader<f32, m![{ C }, { BiasLayout }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
-            let weight = children.ask(l.field("weight", "", |l| {
-                Coefficients::<Lifted, C1024, K7, C, T>::from_builder(l, folded_coefficients::<C>)
-            }))?;
+            let weight =
+                children.ask(l.field("weight", "", |l| load_host(l, folded_coefficients::<C>)))?;
             let bias = children.ask(l.field("bias", "decoder.conv_pre.bias", |l| {
-                B::from_builder(l, folded_bias::<C>)
+                load_host(l, folded_bias::<C>)
             }))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self { weight, bias })

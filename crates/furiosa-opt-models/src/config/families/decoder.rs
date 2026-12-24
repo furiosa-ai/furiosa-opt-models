@@ -1,6 +1,6 @@
 //! Hugging Face configuration schemas and [`Family`] implementations for decoder model families.
 
-pub use crate::config::decoder::{Required, Requirement, admits};
+pub use crate::config::decoder::{Required, Requirement};
 
 pub mod qwen3 {
     use crate::config::{self, Family, scaling::Spectrum};
@@ -1362,7 +1362,7 @@ pub mod deepseek_v2 {
 }
 
 pub mod gemma4 {
-    use crate::config::decoder::{Language, Required, Requirement, RotationSpectrum};
+    use crate::config::decoder::{Language, Required, Requirement, bind_spectrum};
     use crate::config::{
         self, Constant, Disabled, Enabled, Family, Literal, Positive, Quantization, Scheme, Size,
         compiled, scaling::Spectra,
@@ -1373,6 +1373,7 @@ pub mod gemma4 {
     use furiosa_opt_kernels::models::decoder::{Attention, Shape};
     use furiosa_opt_kernels::modules::generic::Branch;
     use furiosa_opt_kernels::ops::attention::gqa::Cache;
+    use furiosa_opt_kernels::ops::rotary::PairFrequencies;
     use furiosa_opt_std::prelude::{AxisName, bf16};
     use serde::Deserialize;
     use std::{io, marker::PhantomData, num::NonZeroUsize};
@@ -1386,7 +1387,7 @@ pub mod gemma4 {
     type Full<G> = <G as Shape>::Second;
 
     /// The frequencies the rotation of group `A` binds.
-    type Bound<A> = <<A as Attention>::Rotated as RotationSpectrum>::Frequencies;
+    type Bound<A> = PairFrequencies<<A as Attention>::Rotated>;
 
     /// Supported context lengths, rotary frequencies and head constants for the two compiled
     /// attention groups of geometry `G`, projection forms `P` and layer order `O`.
@@ -1398,8 +1399,8 @@ pub mod gemma4 {
         const O: &'static [Branch] = ORDER,
     >
     where
-        <Sliding<G> as Attention>::Rotated: RotationSpectrum,
-        <Full<G> as Attention>::Rotated: RotationSpectrum,
+        <Sliding<G> as Attention>::Rotated: AxisName,
+        <Full<G> as Attention>::Rotated: AxisName,
     {
         /// Maximum token positions for full attention.
         pub positions: usize,
@@ -1420,8 +1421,8 @@ pub mod gemma4 {
     impl<G: Shape, P, const S: usize, const F: usize, const O: &'static [Branch]> Clone
         for Config<G, P, S, F, O>
     where
-        <Sliding<G> as Attention>::Rotated: RotationSpectrum,
-        <Full<G> as Attention>::Rotated: RotationSpectrum,
+        <Sliding<G> as Attention>::Rotated: AxisName,
+        <Full<G> as Attention>::Rotated: AxisName,
     {
         fn clone(&self) -> Self {
             Self {
@@ -1468,8 +1469,8 @@ pub mod gemma4 {
     impl<G: Shape, P: Required, const S: usize, const F: usize, const O: &'static [Branch]>
         TryFrom<Hf<G>> for Config<G, P, S, F, O>
     where
-        <Sliding<G> as Attention>::Rotated: RotationSpectrum,
-        <Full<G> as Attention>::Rotated: RotationSpectrum,
+        <Sliding<G> as Attention>::Rotated: AxisName,
+        <Full<G> as Attention>::Rotated: AxisName,
     {
         type Error = io::Error;
 
@@ -1560,16 +1561,18 @@ pub mod gemma4 {
                     io::Error::new(error.kind(), format!("rope_parameters.{layer}: {error}"))
                 }
             };
-            let rotary = (
-                <Sliding<G> as Attention>::Rotated::spectrum::<<Sliding<G> as Attention>::Head>(
-                    text.extra.spectra.of(sliding)?,
-                )
-                .map_err(within(sliding))?,
-                <Full<G> as Attention>::Rotated::spectrum::<<Full<G> as Attention>::Head>(
-                    text.extra.spectra.of(full)?,
-                )
-                .map_err(within(full))?,
-            );
+            let rotary =
+                (
+                    bind_spectrum::<
+                        <Sliding<G> as Attention>::Head,
+                        <Sliding<G> as Attention>::Rotated,
+                    >(text.extra.spectra.of(sliding)?)
+                    .map_err(within(sliding))?,
+                    bind_spectrum::<<Full<G> as Attention>::Head, <Full<G> as Attention>::Rotated>(
+                        text.extra.spectra.of(full)?,
+                    )
+                    .map_err(within(full))?,
+                );
             let unsupported = |message: &str| io::Error::new(io::ErrorKind::Unsupported, message);
             let quantization = match (P::REQUIREMENT, text.extra.quantization_config) {
                 (Requirement::Unquantized | Requirement::Undeclared, _) => None,
@@ -1613,8 +1616,8 @@ pub mod gemma4 {
     impl<G: Shape, P: Required, const S: usize, const F: usize, const O: &'static [Branch]> Family
         for Config<G, P, S, F, O>
     where
-        <Sliding<G> as Attention>::Rotated: RotationSpectrum,
-        <Full<G> as Attention>::Rotated: RotationSpectrum,
+        <Sliding<G> as Attention>::Rotated: AxisName,
+        <Full<G> as Attention>::Rotated: AxisName,
     {
         type Hf = Hf<G>;
 

@@ -24,7 +24,8 @@ use furiosa_opt_std::prelude::*;
 use rayon::prelude::*;
 
 use super::super::{
-    HostReader, HostTarget, PairTarget, TripleTarget, form, ready_bytes, ready_vec,
+    HostReader, Target, form, load_host, load_host_const, load_pair, load_triple, ready_bytes,
+    ready_vec,
 };
 use crate::checkpoint::quantization::{fp8_channels_bf16, fp8_folded, nvfp4_scales};
 use crate::checkpoint::{
@@ -383,13 +384,19 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
 impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load
     for Precise<In, Out, X, Matrix, Offset>
 where
-    (Matrix, Offset): PairTarget<bf16, m![{ Symbol<Stacked<Out>> }, In], f32, m![Out]>,
+    (Matrix, Offset): Target<(
+        HostReader<bf16, m![{ Symbol<Stacked<Out>> }, In]>,
+        HostReader<f32, m![Out]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let (weight, bias) = <(Matrix, Offset)>::from_pair(loader, |l| {
+        let (weight, bias) = load_pair(loader, |l| {
             let (weight, bias) = read_stored::<In, Out>(l)?;
             let (high, low) = split_parts(&weight);
-            Ok((ready_vec([high, low].concat()), ready_vec(bias)))
+            Ok((
+                ready_vec::<bf16, m![{ Symbol<Stacked<Out>> }, In]>([high, low].concat()),
+                ready_vec::<f32, m![Out]>(bias),
+            ))
         })?;
         Ok(Self {
             weight,
@@ -459,11 +466,13 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
 impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load
     for Embedding<In, Out, X, Matrix, Offset>
 where
-    (Matrix, Offset):
-        PairTarget<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }], f32, m![Out]>,
+    (Matrix, Offset): Target<(
+        HostReader<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        HostReader<f32, m![Out]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let (weight, bias) = <(Matrix, Offset)>::from_pair(loader, embedding_pair::<In, Out>)?;
+        let (weight, bias) = load_pair(loader, embedding_pair::<In, Out>)?;
         Ok(Self {
             weight,
             bias,
@@ -532,11 +541,13 @@ impl<In: AxisName, Out: AxisName, X: M, Matrix: Tree, Offset: Tree> Tree
 impl<In: AxisName, Out: AxisName, X: M + 'static, Matrix, Offset> Load
     for ResidentEmbedding<In, Out, X, Matrix, Offset>
 where
-    (Matrix, Offset):
-        PairTarget<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }], f32, m![Out]>,
+    (Matrix, Offset): Target<(
+        HostReader<bf16, m![{ Symbol<Stacked<Out>> }, { Symbol<Sides<In>> }]>,
+        HostReader<f32, m![Out]>,
+    )>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let (weight, bias) = <(Matrix, Offset)>::from_pair(loader, embedding_pair::<In, Out>)?;
+        let (weight, bias) = load_pair(loader, embedding_pair::<In, Out>)?;
         Ok(Self {
             weight,
             bias,
@@ -607,7 +618,7 @@ impl<Hidden: AxisName, Out: AxisName, X: M + 'static, First, Second, Frequencies
 where
     First: Load,
     Second: Load,
-    Frequencies: HostTarget<f32, m![Frequency]>,
+    Frequencies: Target<HostReader<f32, m![Frequency]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
@@ -616,11 +627,11 @@ where
             let second = children.ask(l.field("second", "", Second::load))?;
             let (first, second) = children.node(first.zip(second))?;
             let frequencies = l.field("frequencies", "frequencies", |l| {
-                Frequencies::from_const(l, |_| {
+                load_host_const(l, |_| {
                     let values: Vec<f32> = (0..Frequency::SIZE)
                         .map(|j| (-(10000f32.ln()) * j as f32 / Frequency::SIZE as f32).exp())
                         .collect();
-                    Ok(ready_vec(values))
+                    Ok(ready_vec::<f32, m![Frequency]>(values))
                 })
             })?;
             Ok(Self {
@@ -785,14 +796,14 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M + 'static, T, B>
     for HeadModulation<In, W, TIMESTEP, Chips, T, B>
 where
     T: Load,
-    B: HostTarget<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>,
+    B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<ShiftScale<W>> }, 1 # 8] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", T::load))?;
             let bias = children.ask(l.field("bias", "bias", |l| {
-                B::from_builder(l, widened_reader::<ShiftScale<W>, Chips>)
+                load_host(l, widened_reader::<ShiftScale<W>, Chips>)
             }))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
@@ -862,17 +873,17 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T: Tree, B: Tre
 impl<In: AxisName, W: AxisName, Chips: M + 'static, L: AxisName, T, B> Load
     for modulation::Projection<In, W, Chips, L, T, B>
 where
-    T: HostTarget<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>,
-    B: HostTarget<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>,
+    T: Target<HostReader<bf16, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, In] }]>>,
+    B: Target<HostReader<f32, m![{ Chips }, { m![{ Symbol<Modulations<L>> }, 1 # 8] }]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                T::from_builder(l, modulation_weight::<In, W, Chips, L>)
+                load_host(l, modulation_weight::<In, W, Chips, L>)
             }))?;
             let bias = children.ask(l.field("bias", "bias", |l| {
-                B::from_builder(l, modulation_bias::<W, Chips, L>)
+                load_host(l, modulation_bias::<W, Chips, L>)
             }))?;
             let (weight, bias) = children.node(weight.zip(bias))?;
             Ok(Self {
@@ -964,11 +975,10 @@ fn tiled_blocks_reader<I: AxisName, O: AxisName>(
 
 impl<I: AxisName, O: AxisName, B: M + 'static, X: Memory> Load for Blocks<I, O, B, X>
 where
-    X::Tensor<f8e4m3, Chip, B>: HostTarget<f8e4m3, m![O, I / 16]>,
+    X::Tensor<f8e4m3, Chip, B>: Target<HostReader<f8e4m3, m![O, I / 16]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
-        let tensor =
-            <X::Tensor<f8e4m3, Chip, B>>::from_builder(loader, tiled_blocks_reader::<I, O>)?;
+        let tensor = load_host(loader, tiled_blocks_reader::<I, O>)?;
         Ok(Self {
             tensor,
             shape: PhantomData,
@@ -1095,13 +1105,11 @@ fn tiled_scale_reader(loader: &mut Loader<'_>) -> Result<HostReader<f32, m![1 # 
 
 impl<X: Memory> Load for Scales<X>
 where
-    nvfp4::Held<X>: HostTarget<f32, m![1 # 8]>,
+    nvfp4::Held<X>: Target<HostReader<f32, m![1 # 8]>>,
 {
     fn load(loader: &mut Loader<'_>) -> Result<Self, LoadError> {
         loader.strict(|l| {
-            let output = l.field("output", "", |l| {
-                nvfp4::Held::<X>::from_builder(l, tiled_scale_reader)
-            })?;
+            let output = l.field("output", "", |l| load_host(l, tiled_scale_reader))?;
             Ok(Self { output })
         })
     }
@@ -1222,7 +1230,7 @@ impl<I: AxisName, O: AxisName, W, B: M + 'static, X: Memory> Load
         Blocks<I, O, B, X>,
     >
 where
-    W: HostTarget<f4e2m1, m![{ Chip }, { m![O, I] }]>,
+    W: Target<HostReader<f4e2m1, m![{ Chip }, { m![O, I] }]>>,
     Blocks<I, O, B, X>: Load,
     Scales<X>: Load,
 {
@@ -1230,7 +1238,7 @@ where
         loader.strict(|l| {
             let mut children = Children::default();
             let weight = children.ask(l.field("weight", "weight", |l| {
-                W::from_builder(l, form::nvfp4_code_reader::<Chip, I, O>)
+                load_host(l, form::nvfp4_code_reader::<Chip, I, O>)
             }))?;
             let weight_scale = children.ask(l.field(
                 "weight_scale",
@@ -1956,10 +1964,6 @@ trait LoadProjections<const N: usize>: Sized {
     ) -> Result<Self, LoadError>;
 }
 
-trait ProjectionWeight<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>: Sized {
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError>;
-}
-
 fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
     loader: &mut Loader<'_>,
     names: [&'static str; N],
@@ -1992,84 +1996,108 @@ fn joined_bf16<In: AxisName, Out: AxisName, Chips: M + 'static, const N: usize>(
     Ok(ready_vec(rows))
 }
 
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
-    ProjectionWeight<In, Out, Chips, N> for Source<bf16, Chips, S>
-{
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError> {
-        Self::from_builder(loader, |l| joined_bf16::<In, Out, Chips, N>(l, names))
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
-    ProjectionWeight<In, Out, Chips, N> for Option<Source<bf16, Chips, S>>
-{
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError> {
-        Self::from_builder(loader, |l| joined_bf16::<In, Out, Chips, N>(l, names))
-    }
-}
-
-impl<
+fn load_bf16_projections<In, Out, Chips, T, const N: usize>(
+    loader: &mut Loader<'_>,
+    names: [&'static str; N],
+) -> Result<Linear<In, Out, Chips, T>, LoadError>
+where
     In: AxisName,
     Out: AxisName,
     Chips: M + 'static,
-    S: M + 'static,
-    const L: usize,
-    const N: usize,
-> ProjectionWeight<In, Out, Chips, N> for [Source<bf16, Chips, S>; L]
+    T: Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
 {
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError> {
-        Self::from_builder(loader, |l| joined_bf16::<In, Out, Chips, N>(l, names))
-    }
+    load_host(loader, |l| joined_bf16::<In, Out, Chips, N>(l, names)).map(|weight| Linear {
+        affine: Affine::new(weight, ()),
+        shape: PhantomData,
+    })
 }
 
-impl<
-    In: AxisName,
-    Out: AxisName,
-    Chips: M + 'static,
-    S: M + 'static,
-    const L: usize,
-    const N: usize,
-> ProjectionWeight<In, Out, Chips, N> for [Option<Source<bf16, Chips, S>>; L]
-{
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError> {
-        Self::from_builder(loader, |l| joined_bf16::<In, Out, Chips, N>(l, names))
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M, T, const N: usize>
-    ProjectionWeight<In, Out, Chips, N> for Weight<S, Chips, T>
-where
-    T: ProjectionWeight<In, Out, Chips, N>,
-{
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError> {
-        T::load_weight(loader, names).map(Self::new)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize>
-    ProjectionWeight<In, Out, Chips, N>
-    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>
-where
-    (W, T):
-        PairTarget<f8e4m3, m![{ Chips }, { m![Out, In] }], f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
-{
-    fn load_weight(loader: &mut Loader<'_>, names: [&'static str; N]) -> Result<Self, LoadError> {
-        form::load_joined_block_scaled::<In, Out, Chips, W, T, N>(loader, names)
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Chips: M + 'static, T, const N: usize> LoadProjections<N>
-    for Linear<In, Out, Chips, T>
-where
-    T: ProjectionWeight<In, Out, Chips, N>,
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
+    LoadProjections<N> for Linear<In, Out, Chips, Source<bf16, Chips, S>>
 {
     fn load_projections(
         loader: &mut Loader<'_>,
         names: [&'static str; N],
     ) -> Result<Self, LoadError> {
-        T::load_weight(loader, names).map(|weight| Self {
-            affine: Affine::new(weight, ()),
-            shape: PhantomData,
+        load_bf16_projections(loader, names)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M + 'static, const N: usize>
+    LoadProjections<N> for Linear<In, Out, Chips, Option<Source<bf16, Chips, S>>>
+{
+    fn load_projections(
+        loader: &mut Loader<'_>,
+        names: [&'static str; N],
+    ) -> Result<Self, LoadError> {
+        load_bf16_projections(loader, names)
+    }
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    S: M + 'static,
+    const L: usize,
+    const N: usize,
+> LoadProjections<N> for Linear<In, Out, Chips, [Source<bf16, Chips, S>; L]>
+{
+    fn load_projections(
+        loader: &mut Loader<'_>,
+        names: [&'static str; N],
+    ) -> Result<Self, LoadError> {
+        load_bf16_projections(loader, names)
+    }
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    S: M + 'static,
+    const L: usize,
+    const N: usize,
+> LoadProjections<N> for Linear<In, Out, Chips, [Option<Source<bf16, Chips, S>>; L]>
+{
+    fn load_projections(
+        loader: &mut Loader<'_>,
+        names: [&'static str; N],
+    ) -> Result<Self, LoadError> {
+        load_bf16_projections(loader, names)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, S: M, T, const N: usize> LoadProjections<N>
+    for Linear<In, Out, Chips, Weight<S, Chips, T>>
+where
+    T: Target<HostReader<bf16, m![{ Chips }, { m![Out, In] }]>>,
+{
+    fn load_projections(
+        loader: &mut Loader<'_>,
+        names: [&'static str; N],
+    ) -> Result<Self, LoadError> {
+        load_bf16_projections(loader, names)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize> LoadProjections<N>
+    for Linear<In, Out, Chips, BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, W, T>>
+where
+    (W, T): Target<(
+        HostReader<f8e4m3, m![{ Chips }, { m![Out, In] }]>,
+        HostReader<f32, m![{ Chips }, { m![Out, 1 # 8] }]>,
+    )>,
+{
+    fn load_projections(
+        loader: &mut Loader<'_>,
+        names: [&'static str; N],
+    ) -> Result<Self, LoadError> {
+        form::load_joined_block_scaled::<In, Out, Chips, W, T, N>(loader, names).map(|weight| {
+            Self {
+                affine: Affine::new(weight, ()),
+                shape: PhantomData,
+            }
         })
     }
 }
@@ -2149,16 +2177,16 @@ where
     (
         X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
         X::Tensor<f32, Chip, m![Term, I]>,
-    ): PairTarget<f8e4m3, m![{ Chip }, { m![Term, I, H] }], f32, m![{ Chip }, { m![Term, I] }]>,
+    ): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
+        HostReader<f32, m![{ Chip }, { m![Term, I] }]>,
+    )>,
 {
     fn load_projections(
         loader: &mut Loader<'_>,
         names: [&'static str; 2],
     ) -> Result<Self, LoadError> {
-        let (codes, scales) = <(
-            X::Tensor<f8e4m3, Chip, spans::fp8::Blocked<H, I>>,
-            X::Tensor<f32, Chip, m![Term, I]>,
-        )>::from_pair(loader, |l| {
+        let (codes, scales) = load_pair(loader, |l| {
             let mut children = Children::default();
             let gate = children.ask(l.field(names[0], names[0], |l| {
                 l.field("weight", "weight", fp8_folded::<m![H], m![I]>)
@@ -2168,8 +2196,12 @@ where
             }))?;
             let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
             Ok((
-                ready_vec([gate, up].concat().repeat(Chip::SIZE)),
-                ready_vec([gates, ups].concat().repeat(Chip::SIZE)),
+                ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
+                    [gate, up].concat().repeat(Chip::SIZE),
+                ),
+                ready_vec::<f32, m![{ Chip }, { m![Term, I] }]>(
+                    [gates, ups].concat().repeat(Chip::SIZE),
+                ),
             ))
         })?;
         Ok(Self(codes, scales))
@@ -2319,22 +2351,22 @@ where
     (
         X::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
         X::Tensor<f32, Chip, m![H]>,
-    ): PairTarget<f8e4m3, m![{ Chip }, { m![H, I] }], f32, m![{ Chip }, { m![H] }]>,
+    ): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![H, I] }]>,
+        HostReader<f32, m![{ Chip }, { m![H] }]>,
+    )>,
 {
     fn load_projections(
         loader: &mut Loader<'_>,
         [name]: [&'static str; 1],
     ) -> Result<Self, LoadError> {
-        let (codes, scales) = <(
-            X::Tensor<f8e4m3, Chip, spans::fp8::Stored<H, I>>,
-            X::Tensor<f32, Chip, m![H]>,
-        )>::from_pair(loader, |l| {
+        let (codes, scales) = load_pair(loader, |l| {
             let (codes, scales) = l.field(name, name, |l| {
                 l.field("weight", "weight", fp8_folded::<m![I], m![H]>)
             })?;
             Ok((
-                ready_vec(codes.repeat(Chip::SIZE)),
-                ready_vec(scales.repeat(Chip::SIZE)),
+                ready_vec::<f8e4m3, m![{ Chip }, { m![H, I] }]>(codes.repeat(Chip::SIZE)),
+                ready_vec::<f32, m![{ Chip }, { m![H] }]>(scales.repeat(Chip::SIZE)),
             ))
         })?;
         Ok(Self(codes, scales))
@@ -2505,14 +2537,16 @@ fn packed_down<H: AxisName, I: AxisName, const B: usize, const N: usize>(
 impl<H: AxisName, I: AxisName, W, S> LoadProjections<2>
     for fp8::Rows<m![H], m![Term, I], W, S, fp8::Channel>
 where
-    (W, S):
-        PairTarget<f8e4m3, m![{ Chip }, { m![Term, I, H] }], bf16, m![{ Chip }, { m![Term, I] }]>,
+    (W, S): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>,
+        HostReader<bf16, m![{ Chip }, { m![Term, I] }]>,
+    )>,
 {
     fn load_projections(
         loader: &mut Loader<'_>,
         names: [&'static str; 2],
     ) -> Result<Self, LoadError> {
-        let (codes, scales) = <(W, S)>::from_pair(loader, |l| {
+        let (codes, scales) = load_pair(loader, |l| {
             let mut children = Children::default();
             let gate = children.ask(l.field(names[0], names[0], |l| {
                 l.field("weight", "weight", fp8_channels_bf16::<m![H], m![I]>)
@@ -2522,8 +2556,12 @@ where
             }))?;
             let ((gate, gates), (up, ups)) = children.node(gate.zip(up))?;
             Ok((
-                ready_vec([gate, up].concat().repeat(Chip::SIZE)),
-                ready_vec([gates, ups].concat().repeat(Chip::SIZE)),
+                ready_vec::<f8e4m3, m![{ Chip }, { m![Term, I, H] }]>(
+                    [gate, up].concat().repeat(Chip::SIZE),
+                ),
+                ready_vec::<bf16, m![{ Chip }, { m![Term, I] }]>(
+                    [gates, ups].concat().repeat(Chip::SIZE),
+                ),
             ))
         })?;
         Ok(Self::new(codes, scales))
@@ -2533,27 +2571,28 @@ where
 impl<H: AxisName, I: AxisName, W0, W1, S> LoadProjections<1>
     for fp8::Rows<m![I], m![H], (W0, W1), S, fp8::Channel>
 where
-    (W0, W1, S): TripleTarget<
-            f8e4m3,
-            m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }],
-            f8e4m3,
-            m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }],
-            bf16,
-            m![{ Chip }, H],
-        >,
+    (W0, W1, S): Target<(
+        HostReader<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>,
+        HostReader<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>,
+        HostReader<bf16, m![{ Chip }, H]>,
+    )>,
 {
     fn load_projections(
         loader: &mut Loader<'_>,
         [name]: [&'static str; 1],
     ) -> Result<Self, LoadError> {
-        let (full, tail, scales) = <(W0, W1, S)>::from_triple(loader, |l| {
+        let (full, tail, scales) = load_triple(loader, |l| {
             let (codes, scales) = l.field(name, name, |l| {
                 l.field("weight", "weight", fp8_channels_bf16::<m![I], m![H]>)
             })?;
             Ok((
-                ready_vec(packed_down::<H, I, 64, 3>(&codes, 0)),
-                ready_vec(packed_down::<H, I, 32, 1>(&codes, 192)),
-                ready_vec(scales.repeat(Chip::SIZE)),
+                ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 64, 3> }]>(
+                    packed_down::<H, I, 64, 3>(&codes, 0),
+                ),
+                ready_vec::<f8e4m3, m![{ Chip }, { spans::fp8::channel::Stored<H, 32, 1> }]>(
+                    packed_down::<H, I, 32, 1>(&codes, 192),
+                ),
+                ready_vec::<bf16, m![{ Chip }, H]>(scales.repeat(Chip::SIZE)),
             ))
         })?;
         Ok(Self::new((full, tail), scales))

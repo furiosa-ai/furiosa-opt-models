@@ -385,34 +385,25 @@ impl<
 }
 
 /// Admits `source` when its quantization declaration matches projection form `P`.
-pub fn admits<P: Required>(source: &Checkpoint) -> Result<(), LoadError> {
+pub(crate) fn admits<P: Required>(source: &Checkpoint) -> Result<(), LoadError> {
     P::REQUIREMENT.admits(source)
 }
 
-/// Binds a checkpoint rotary spectrum to a group's rotated coordinates.
-pub trait RotationSpectrum: 'static {
-    type Frequencies: Clone + Send;
-
-    /// The frequencies a `Head`-wide group binds where a checkpoint's `spectrum`, `None` for
-    /// layers that rotate nothing, turns them; a spectrum this rotation does not hold is refused.
-    fn spectrum<Head: AxisName>(spectrum: Option<Spectrum>) -> io::Result<Self::Frequencies>;
-}
-
-impl<R: AxisName> RotationSpectrum for R {
-    type Frequencies = PairFrequencies<R>;
-
-    fn spectrum<Head: AxisName>(spectrum: Option<Spectrum>) -> io::Result<PairFrequencies<R>> {
-        let spectrum = spectrum.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "found layers that rotate nothing, compiled {} rotated",
-                    R::SIZE
-                ),
-            )
-        })?;
-        spectrum.bind::<Head, R>()
-    }
+/// Binds a checkpoint rotary spectrum to a group's rotated coordinates, refusing layers that
+/// rotate nothing or a spectrum this rotation does not hold.
+pub(crate) fn bind_spectrum<Head: AxisName, R: AxisName>(
+    spectrum: Option<Spectrum>,
+) -> io::Result<PairFrequencies<R>> {
+    let spectrum = spectrum.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "found layers that rotate nothing, compiled {} rotated",
+                R::SIZE
+            ),
+        )
+    })?;
+    spectrum.bind::<Head, R>()
 }
 
 #[cfg(test)]

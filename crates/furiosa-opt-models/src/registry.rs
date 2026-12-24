@@ -518,8 +518,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma3nForConditionalGeneration", &[]),
     (
         "Gemma4UnifiedForConditionalGeneration",
-        &[Implementation::encoder::<gemma4_unified::Encoder<Hbm>>(
+        &[Implementation::encoder(
             implements::gemma4_encoder(),
+            Some(encoder::serve_vision::<gemma4_unified::Encoder<Hbm>>),
+            Some(encoder::serve_audio::<gemma4_unified::Encoder<Hbm>>),
         )],
     ),
     ("Glm4vForConditionalGeneration", &[]),
@@ -869,12 +871,12 @@ enum Entry {
     Decoder {
         kind: Kind,
         adapters: usize,
-        serve: fn(Tiling) -> Box<dyn decoder::Served>,
+        serve: fn(Tiling) -> Box<dyn decoder::Backend>,
     },
     Encoder {
         kind: Kind,
-        vision: Option<fn() -> Box<dyn encoder::Served<encoder::Image>>>,
-        audio: Option<fn() -> Box<dyn encoder::Served<encoder::Clip>>>,
+        vision: Option<fn() -> Box<dyn encoder::Backend<encoder::Image>>>,
+        audio: Option<fn() -> Box<dyn encoder::Backend<encoder::Clip>>>,
     },
     Pipeline {
         kind: Kind,
@@ -955,29 +957,27 @@ impl Implementation {
                 kind,
                 adapters: A::ADAPTERS,
                 serve: |tiling| match tiling {
-                    Tiling::Adaptive => Box::new(decoder::Stateless::<A>::new(tiling)),
-                    Tiling::Fixed => Box::new(decoder::Stateless::<F>::new(tiling)),
+                    Tiling::Adaptive => decoder::serve::<A>(tiling),
+                    Tiling::Fixed => decoder::serve::<F>(tiling),
                 },
             },
         }
     }
 
-    /// A media encoder implementation that embeds vision and audio rows.
-    const fn encoder<E>(descriptor: implements::Descriptor) -> Self
-    where
-        E: Tree<In<Hbm> = E> + encoder::Embed<encoder::Image> + encoder::Embed<encoder::Clip>,
-        E::In<Storage>: Load,
-        E::In<Delta>: Load,
-        E::In<Host>: Send + Sync + 'static,
-    {
+    /// A media encoder implementation for the modalities `vision` and `audio` provide.
+    const fn encoder(
+        descriptor: implements::Descriptor,
+        vision: Option<fn() -> Box<dyn encoder::Backend<encoder::Image>>>,
+        audio: Option<fn() -> Box<dyn encoder::Backend<encoder::Clip>>>,
+    ) -> Self {
         Self {
             size: descriptor.size,
             class: descriptor.class,
             scope: descriptor.scope,
             entry: Entry::Encoder {
                 kind: Kind::Vision,
-                vision: Some(encoder::serve::<E, encoder::Image>),
-                audio: Some(encoder::serve::<E, encoder::Clip>),
+                vision,
+                audio,
             },
         }
     }
@@ -1122,21 +1122,21 @@ impl Implementation {
         }
     }
 
-    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn decoder::Served> {
+    pub(crate) fn serve_decoder(&self, tiling: Tiling) -> Box<dyn decoder::Backend> {
         match self.entry {
             Entry::Decoder { serve, .. } => serve(tiling),
             _ => unreachable!("choose_decoder selects a decoder implementation"),
         }
     }
 
-    pub(crate) fn serve_vision(&self) -> Option<Box<dyn encoder::Served<encoder::Image>>> {
+    pub(crate) fn serve_vision(&self) -> Option<Box<dyn encoder::Backend<encoder::Image>>> {
         match self.entry {
             Entry::Encoder { vision, .. } => vision.map(|serve| serve()),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
         }
     }
 
-    pub(crate) fn serve_audio(&self) -> Option<Box<dyn encoder::Served<encoder::Clip>>> {
+    pub(crate) fn serve_audio(&self) -> Option<Box<dyn encoder::Backend<encoder::Clip>>> {
         match self.entry {
             Entry::Encoder { audio, .. } => audio.map(|serve| serve()),
             _ => unreachable!("choose_encoder selects an encoder implementation"),
