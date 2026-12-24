@@ -71,6 +71,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
                 axes=shape_axes(ca.computation_shape, ca.input_shape, args.output_shape),
                 inter_slice=bool(va and va.is_inter_slice()),
                 fetch=fused,
+                uses_ve=bool(va and (va.vau is not None or va.is_inter_slice())),
             ),
         )
         return dpe if fused is not None else (*sw, *dpe)
@@ -115,7 +116,7 @@ def lower_tu(op: RawTensorOp, origin: str) -> tuple[wk.Item, ...]:
             te = (
                 wk.Te(
                     origin, te_tot, 1, sc, slice_bytes=sl_b,
-                    axes=shape_axes(te_sh, args.output_shape),
+                    axes=shape_axes(te_sh, args.output_shape), unit=unit,
                 ),
             )  # fmt: skip
     else:

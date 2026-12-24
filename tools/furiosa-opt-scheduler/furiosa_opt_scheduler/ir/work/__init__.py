@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import ClassVar, Literal
 
-from ..mapping import Scalar
+from ..mapping import DpePrecision, Scalar
 from .enums import (
     Allocation,
     ComputeUnit,
@@ -63,10 +63,17 @@ class Dpe:
     axes: tuple[str, ...] = field(default=(), compare=False)
     inter_slice: bool = False
     fetch: Switch | None = None
+    uses_ve: bool | None = None
 
     @property
     def engine(self) -> Engine:
         return self.unit.engine
+
+    @property
+    def occupies_ve(self) -> bool:
+        if self.uses_ve is not None:
+            return self.uses_ve or self.inter_slice
+        return self.inter_slice or self.dtype.dpe_precision is DpePrecision.FP8
 
     def scale(self, factor: float) -> Dpe:
         if factor == 1:
@@ -107,7 +114,11 @@ class Te:
     dtype: Scalar
     slice_bytes: int | None = None
     axes: tuple[str, ...] = field(default=(), compare=False)
-    engine: ClassVar[Engine] = Engine.MAIN
+    unit: ComputeUnit = ComputeUnit.MAIN
+
+    @property
+    def engine(self) -> Engine:
+        return self.unit.engine
 
     def scale(self, factor: float) -> Te:
         b, r = scale_count(self.bytes_count, factor), scale_count(self.in_rows, factor)

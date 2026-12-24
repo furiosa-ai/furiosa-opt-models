@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ..cost.events import Shape, fold_trips
 from ..cost.transfer_synth import synth_op_items, synth_transfer_items
 from ..ir import mapping as mp
+from ..ir import work
 from ..ir.schedule import ir as sc
 from ..ir.schedule import rewrite as rw
 from ..ir.schedule.algebra import iter_folds
@@ -486,12 +487,20 @@ def reconstruct_selected_program(
                 for ov, pv in zip(op.outs, p_op.outs, strict=False)
                 if pv in pre_sched.values
             }
+        ow = visa.work_for(op.id, op.origin)
+        link_only_method = (
+            in_map == orig_in
+            and out_vt == orig_out
+            and isinstance(p_op.method, TdmaMethod | PdmaMethod)
+            and ow is not None
+            and any(isinstance(it, work.Link) for it in ow.items)
+        )
         changed = (
             op_touched
             and op.is_transfer
+            and not link_only_method
             and (in_map != orig_in or out_vt != orig_out or p_op.method != op.method)
         )
-        ow = visa.work_for(op.id, op.origin)
         ext0 = {**dict(shape0.axes), **(ow.axes if ow is not None else {})}
         syn_raw = (
             synth_op_items(op, in_map, out_vt, p_op.method, (ext0, machine)) if changed else ()

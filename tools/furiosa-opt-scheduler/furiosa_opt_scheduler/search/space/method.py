@@ -188,9 +188,15 @@ def legal_methods(
             order = (sub_u, main_u) if op.method.tu is sub_u else (main_u, sub_u)
             cands = [mt.SwitchMethod(tu=u, switch=sw) for u in order]
     elif isinstance(op.method, mt.DirectMethod):
+        pure_tu = (
+            isinstance(out_l, Dm | Vrf)
+            and bool(items)
+            and all(isinstance(i, work.Ve | work.Te | work.Sram) for i in items)
+        )
         if (
             dual
             or is_quantize
+            or pure_tu
             or (op.op in (OpName.ADD, OpName.SWIGLU, "Max") and isinstance(out_l, Dm))
         ) and not any(isinstance(i, work.Hbm | work.Link) for i in items):
             cands = [mt.DirectMethod(tu=main_u), mt.DirectMethod(tu=sub_u)]
@@ -204,6 +210,13 @@ def legal_methods(
             and not opd.is_hbm_vt(sv)
         ):
             cands.append(mt.ClusterSwapMethod())
+    elif (
+        op.is_transfer
+        and isinstance(op.method, mt.TdmaMethod | mt.PdmaMethod)
+        and mach.chips > 1
+        and any(isinstance(i, work.Link) for i in items)
+    ):
+        cands = [mt.TdmaMethod(), mt.PdmaMethod()]
     elif isinstance(op.method, mt.TdmaMethod) and sv is not None and n_idx == 0:
         sp, dp, sw_c = opd.dm_parts(sv), opd.dm_parts(out_l), None
         if sp is not None and dp is not None and type(sv) is type(out_l):
