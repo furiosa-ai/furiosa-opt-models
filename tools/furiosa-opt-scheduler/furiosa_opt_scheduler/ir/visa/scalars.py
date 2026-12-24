@@ -29,7 +29,7 @@ class RawOtherStmt(InputModel):
     tag: str = ""
 
 
-class RawScalarLoad(RawOtherStmt):
+class RawScalarLoad(InputModel):
     """Stages a scalar-shaped tensor's single logical value into a device scalar."""
 
     kind: Literal["ScalarLoad"] = "ScalarLoad"

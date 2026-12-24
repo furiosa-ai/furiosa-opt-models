@@ -86,7 +86,8 @@ def lower_op_strict(
                 wk.ComputeUnit.SUB if src.is_main_context is False
                 else wk.ComputeUnit.MAIN if src.is_main_context is True else None
             )  # fmt: skip
-            if not direct and (p := parse_broadcast(src.broadcast_kind)) is not None:
+            if not direct:
+                p = parse_broadcast(src.broadcast_kind)
                 return Ok((wk.Switch(
                     origin, tot, p.ring_size, p.label, p.slice0,
                     sl or None, fu, axes=ax, slice1=p.slice1,

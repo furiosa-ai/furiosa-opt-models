@@ -977,8 +977,8 @@ def test_visa_statement_kind_discriminated_union_variants() -> None:
         assert isinstance(stmt.kind, expected)
     alias_mut = vs.RawStatement.model_validate({"kind": {"AliasMut": {"var": 2, "src": 1}}})
     assert isinstance(alias_mut.kind, vs.RawAlias) and alias_mut.kind.kind == "AliasMut"
-    other = vs.RawStatement.model_validate({"kind": {"ScalarLoad": {"var": 9}}})
-    assert isinstance(other.kind, vs.RawOtherStmt) and other.kind.tag == "ScalarLoad"
+    load = vs.RawStatement.model_validate({"kind": {"ScalarLoad": {"var": 9}}})
+    assert isinstance(load.kind, vs.RawScalarLoad) and load.kind.var == 9
 
 
 def test_graph_rustworkx_deterministic_semantics() -> None:
