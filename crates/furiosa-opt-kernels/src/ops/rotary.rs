@@ -584,6 +584,145 @@ where
     }
 }
 
+/// Rotates each head's lower half against its upper half by the angle of its row:
+/// `lower * cos - upper * sin` above `lower * sin + upper * cos`, in FP32 rounded once.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct RotateHalves<Exec = Direct<Main>>(PhantomData<Exec>);
+
+impl<Exec> RotateHalves<Exec> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+type HalfAngle<Chips, C, S, Rows, Head> =
+    VrfTensor<f32, Chips, C, S, m![{ Rows }, Head % (Head / 2)]>;
+
+impl<'a, Head: AxisName, Rows: M, Chips: M, C: M, S: M>
+    crate::Module<(
+        &'a DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>,
+        (
+            &'a HalfAngle<Chips, C, S, Rows, Head>,
+            &'a HalfAngle<Chips, C, S, Rows, Head>,
+        ),
+    )> for RotateHalves<Direct<Main>>
+{
+    type Output = DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (cos, sin)): (
+            &'a DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>,
+            (
+                &'a HalfAngle<Chips, C, S, Rows, Head>,
+                &'a HalfAngle<Chips, C, S, Rows, Head>,
+            ),
+        ),
+    ) -> Self::Output {
+        let mut output = DmTensor::new();
+        rotate_half(
+            &mut device.main,
+            input,
+            (cos, sin),
+            FpBinaryOp::SubF,
+            0,
+            &mut output,
+        );
+        rotate_half(
+            &mut device.main,
+            input,
+            (sin, cos),
+            FpBinaryOp::AddF,
+            1,
+            &mut output,
+        );
+        output
+    }
+}
+
+impl<'a, Head: AxisName, Rows: M, Chips: M, C: M, S: M>
+    crate::Module<(
+        &'a DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>,
+        (
+            &'a HalfAngle<Chips, C, S, Rows, Head>,
+            &'a HalfAngle<Chips, C, S, Rows, Head>,
+        ),
+    )> for RotateHalves<Direct<Sub>>
+{
+    type Output = DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, (cos, sin)): (
+            &'a DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>,
+            (
+                &'a HalfAngle<Chips, C, S, Rows, Head>,
+                &'a HalfAngle<Chips, C, S, Rows, Head>,
+            ),
+        ),
+    ) -> Self::Output {
+        let mut output = DmTensor::new();
+        rotate_half(
+            &mut device.sub,
+            input,
+            (cos, sin),
+            FpBinaryOp::SubF,
+            0,
+            &mut output,
+        );
+        rotate_half(
+            &mut device.sub,
+            input,
+            (sin, cos),
+            FpBinaryOp::AddF,
+            1,
+            &mut output,
+        );
+        output
+    }
+}
+
+/// Writes `lower * by.0 (op) upper * by.1` to half `half` of the output heads.
+fn rotate_half<const T: Tu, Head: AxisName, Rows: M, Chips: M, C: M, S: M>(
+    tu: &mut TuContext<T>,
+    input: &DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>,
+    by: (
+        &HalfAngle<Chips, C, S, Rows, Head>,
+        &HalfAngle<Chips, C, S, Rows, Head>,
+    ),
+    op: FpBinaryOp,
+    half: usize,
+    output: &mut DmTensor<bf16, Chips, C, S, Pair<Rows, Symbol<Head>>>,
+) {
+    type Half<Rows, Head> = m![{ Rows }, Head / (Head / 2) = 1 # 2, Head % (Head / 2)];
+    let halves = input.view();
+    let lower = halves
+        .clone()
+        .tile::<m![Head / (Head / 2)], 1, Half<Rows, Head>>(0);
+    let upper = halves.tile::<m![Head / (Head / 2)], 1, Half<Rows, Head>>(1);
+    tu.begin_interleaved::<Term, _, _, _, _, _>(lower, upper)
+        .fetch::<m![{ Rows }, Head % (Head / 2) / 8, Term], m![Head % (Head / 2) % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ Rows }, Head % (Head / 2) / 8, Term], m![Head % (Head / 2) % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Term, m![{ Rows }, Head % (Head / 2) / 8]>()
+        .vector_narrow_split::<m![{ Rows }, Head % (Head / 2) / 4], m![Head % (Head / 2) % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), by.0, ())
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), by.1)
+        .vector_fp_zip(op)
+        .vector_widen_concat::<m![{ Rows }, Head % (Head / 2) / 8], m![Head % (Head / 2) % 8]>()
+        .vector_final()
+        .cast::<bf16, m![Head % (Head / 2) % 8 # 16]>()
+        .commit_trim::<m![Head % (Head / 2) % 8]>()
+        .commit_view(output.view_mut().tile::<m![Head / (Head / 2)], 1, m![
+            { Rows },
+            Head / (Head / 2) = 1 #{!} 2,
+            Head % (Head / 2)
+        ]>(half));
+}
+
 #[cfg(test)]
 mod tests {
     use furiosa_opt_std::prelude::*;

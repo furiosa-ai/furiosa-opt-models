@@ -20,6 +20,7 @@ mod fp8_block;
 mod fp8_channel;
 mod layout;
 mod native;
+pub mod rows;
 
 /// TRF ping-pong half-bank budget per slice (`32 KiB`).
 pub const TRF_HALF: usize = TRF / 2;

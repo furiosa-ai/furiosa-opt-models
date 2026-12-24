@@ -19,6 +19,8 @@ type PeerMarker<P, Dst, Method> = PhantomData<fn() -> (P, Dst, Method)>;
 type AxisMarker<A, B, C, D, E> = PhantomData<fn() -> (A, B, C, D, E)>;
 type PairMarker<A, B> = PhantomData<fn() -> (A, B)>;
 type TriMarker<A, B, C> = PhantomData<fn() -> (A, B, C)>;
+/// One copy on each of as many chips as `Chips` has.
+type EveryChip<Chips> = Resize<Broadcast<8>, Symbol<SizeOf<Chips>>>;
 
 mod sealed {
     pub trait Sealed {}
@@ -753,136 +755,63 @@ where
     }
 }
 
-impl<D, ChipAxis, LocalHeads, JoinedRows, Head, LocalRows, FullW, E>
-    Module<&HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>>
-    for Transfer<HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>, AllToAll<E>>
-where
-    D: MaterializableScalar,
-    ChipAxis: AxisName,
-    LocalHeads: AxisName,
-    JoinedRows: AxisName,
-    Head: AxisName,
-    LocalRows: AxisName,
-    FullW: AxisName,
-    E: HbmDma,
-    AllToAll<E>: TransferMethod,
-{
-    type Output = HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>,
-    ) -> Self::Output {
-        const {
-            assert!(
-                matches!(ChipAxis::SIZE, 2 | 4 | 8),
-                "AllToAll requires 2, 4, or 8 chips"
-            );
-            assert!(
-                JoinedRows::SIZE == ChipAxis::SIZE * LocalRows::SIZE,
-                "AllToAll JoinedRows must equal ChipAxis * LocalRows"
-            );
-            assert!(
-                FullW::SIZE == ChipAxis::SIZE * LocalHeads::SIZE * Head::SIZE,
-                "AllToAll FullW must equal ChipAxis * LocalHeads * Head"
-            );
-        }
-        let mut out = Self::Output::new();
-        // SAFETY: `JoinedRows == PeerAxis * LocalRows` in chip order.
-        let src = unsafe {
-            input.view().reshape::<
-                m![ChipAxis],
-                m![LocalHeads, { Symbol<PeerAxis<m![ChipAxis]>> }, LocalRows, Head],
-            >()
-        };
-        // SAFETY: each peer chip holds `[LocalRows, ChipAxis, LocalHeads, Head]` contiguously.
-        let dst = unsafe {
-            out.view_mut().reshape::<
-                m![{ Symbol<PeerAxis<m![ChipAxis]>> }],
-                m![LocalRows, ChipAxis, LocalHeads, Head],
-            >()
-        };
-        E::copy(device, src, dst);
-        out
-    }
-}
-
-impl<'a, D, ChipAxis, LocalHeads, JoinedRows, Head, LocalRows, FullW, E, const LEN: usize>
+impl<'a, D, SrcChips, DstChips, Rows, Tile, Inner, E, Gathered, const LEN: usize>
     Module<(
-        HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>,
-        &'a HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>,
+        &'a HbmTensor<D, SrcChips, Pair<Symbol<Rows>, Inner>>,
         TileWindow<LEN>,
-    )> for Transfer<HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>, AllToAll<E>>
+    )> for Transfer<HbmTensor<D, DstChips, Pair<Gathered, Pair<Symbol<Tile>, Inner>>>, AllGather<E>>
 where
     D: MaterializableScalar,
-    ChipAxis: AxisName,
-    LocalHeads: AxisName,
-    JoinedRows: AxisName,
-    Head: AxisName,
-    LocalRows: AxisName,
-    FullW: AxisName,
+    SrcChips: M + 'static,
+    DstChips: M,
+    Gathered: M,
+    Rows: AxisName,
+    Tile: AxisName,
+    Inner: M,
     E: HbmDma,
-    AllToAll<E>: TransferMethod,
+    AllGather<E>: TransferMethod,
 {
-    type Output = HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>;
+    type Output = HbmTensor<D, DstChips, Pair<Gathered, Pair<Symbol<Tile>, Inner>>>;
 
+    /// Gathers row tile `.0` of `LEN` rows from every chip.
     fn forward(
         &self,
         device: &mut Device,
-        (mut out, input, TileWindow(offset)): (
-            HbmTensor<D, m![ChipAxis], m![LocalRows, FullW]>,
-            &'a HbmTensor<D, m![ChipAxis], m![LocalHeads, JoinedRows, Head]>,
+        (src, TileWindow(tile)): (
+            &'a HbmTensor<D, SrcChips, Pair<Symbol<Rows>, Inner>>,
             TileWindow<LEN>,
         ),
     ) -> Self::Output {
-        type WinTop<R, const L: usize> =
-            Padding<Resize<R, Broadcast<L>>, Symbol<SizeOf<R>>, { PaddingKind::Top }>;
-        type WinBot<R, const L: usize> =
-            Padding<Resize<R, Broadcast<L>>, Symbol<SizeOf<R>>, { PaddingKind::Bottom }>;
         const {
             assert!(
-                matches!(ChipAxis::SIZE, 2 | 4 | 8),
-                "AllToAll requires 2, 4, or 8 chips"
+                SrcChips::SIZE >= 2
+                    && DstChips::SIZE == SrcChips::SIZE
+                    && Gathered::SIZE == SrcChips::SIZE,
+                "AllGather chip count must match destination width"
             );
             assert!(
-                JoinedRows::SIZE == ChipAxis::SIZE * LocalRows::SIZE,
-                "AllToAll JoinedRows must equal ChipAxis * LocalRows"
-            );
-            assert!(
-                FullW::SIZE == ChipAxis::SIZE * LocalHeads::SIZE * Head::SIZE,
-                "AllToAll FullW must equal ChipAxis * LocalHeads * Head"
-            );
-            assert!(
-                LEN > 0 && LocalRows::SIZE.is_multiple_of(LEN),
-                "AllToAll TileWindow length must divide LocalRows"
+                Tile::SIZE == LEN && Rows::SIZE.is_multiple_of(LEN),
+                "AllGather row tile must divide the source rows"
             );
         }
-        // SAFETY: `JoinedRows == PeerAxis * LocalRows` in chip order.
-        let src = unsafe {
-            input.view().reshape::<
-                m![ChipAxis],
-                m![LocalHeads, { Symbol<PeerAxis<m![ChipAxis]>> }, LocalRows, Head],
-            >()
+        let mut dst = Self::Output::new();
+        // SAFETY: Rows divides by Tile; preserves exact element count and row-major order.
+        let from = unsafe {
+            src.view()
+                .reshape::<SrcChips, m![Rows / Tile, Tile, { Inner }]>()
         }
-        .tile::<m![LocalRows], LEN, m![
-            LocalHeads,
-            { Symbol<PeerAxis<m![ChipAxis]>> },
-            { WinTop<m![LocalRows], LEN> },
-            Head
-        ]>(offset);
-        // SAFETY: each peer chip holds `[LocalRows, ChipAxis, LocalHeads, Head]` contiguously.
-        let dst = unsafe {
-            out.view_mut().reshape::<
-                m![{ Symbol<PeerAxis<m![ChipAxis]>> }],
-                m![LocalRows, ChipAxis, LocalHeads, Head],
-            >()
-        }
-        .tile::<m![LocalRows], LEN, m![{ WinBot<m![LocalRows], LEN> }, ChipAxis, LocalHeads, Head]>(
-            offset,
-        );
-        E::copy(device, src, dst);
-        out
+        .tile::<m![Rows / Tile], 1, m![
+            Rows / Tile = 1 # (Rows / Tile),
+            Tile,
+            { Inner }
+        ]>(tile);
+        // SAFETY: every destination chip receives all source chips' tiles.
+        let to = unsafe {
+            dst.view_mut()
+                .reshape::<EveryChip<SrcChips>, m![{ SrcChips }, Tile, { Inner }]>()
+        };
+        E::copy(device, from, to);
+        dst
     }
 }
 
@@ -890,7 +819,7 @@ impl<D, SrcChips, DstChips, Inner, E> Module<&HbmTensor<D, SrcChips, Pair<DstChi
     for Transfer<HbmTensor<D, DstChips, Pair<SrcChips, Inner>>, AllToAll<E>>
 where
     D: MaterializableScalar,
-    SrcChips: M,
+    SrcChips: M + 'static,
     DstChips: M,
     Inner: M,
     E: HbmDma,
@@ -1696,7 +1625,7 @@ fn chip_slice<
 }
 
 const fn resolve_join<
-    SrcChips: ConstMapping,
+    SrcChips: ConstMapping + 'static,
     C: ConstMapping,
     S: ConstMapping,
     E: ConstMapping,
@@ -1718,7 +1647,7 @@ fn gather_hbm<D, SrcChips, Cluster, Slice, Elem, DstChips, DstElem, ViewElem>(
     dst: &mut HbmTensor<D, DstChips, DstElem>,
 ) where
     D: MaterializableScalar,
-    SrcChips: M,
+    SrcChips: M + 'static,
     Cluster: M,
     Slice: M,
     Elem: M,
@@ -1726,27 +1655,12 @@ fn gather_hbm<D, SrcChips, Cluster, Slice, Elem, DstChips, DstElem, ViewElem>(
     DstElem: M,
     ViewElem: M,
 {
-    match const { SrcChips::SIZE } {
-        2 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 2; Broadcast<2> emits 2-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<2>, ViewElem>() };
-            input.view().to_hbm_view(&mut device.tdma, view);
-        }
-        4 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 4; Broadcast<4> emits 4-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<4>, ViewElem>() };
-            input.view().to_hbm_view(&mut device.tdma, view);
-        }
-        8 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 8; Broadcast<8> emits 8-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<8>, ViewElem>() };
-            input.view().to_hbm_view(&mut device.tdma, view);
-        }
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    // SAFETY: every destination chip receives all source chips' parts.
+    let view = unsafe { dst.view_mut().reshape::<EveryChip<SrcChips>, ViewElem>() };
+    input.view().to_hbm_view(&mut device.tdma, view);
 }
 
-fn gather_tile_n<const N: usize, D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
+fn gather_tile_n<D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
     device: &mut Device,
     dst: &mut HbmTensor<D, DstChips, Pair<Symbol<Cap>, Inner>>,
     tile: usize,
@@ -1777,10 +1691,10 @@ fn gather_tile_n<const N: usize, D, SrcChips, DstChips, Cap, Inner, Cluster, Sli
         { I }
     ];
 
-    // SAFETY: Cap divides by gathered tile rows; Broadcast<N> emits N-chip tiled AllGather.
+    // SAFETY: Cap divides by gathered tile rows; EveryChip<SrcChips> emits N-chip tiled AllGather.
     let view = unsafe {
         dst.view_mut()
-            .reshape::<Broadcast<N>, GatheredShape<Cap, SrcChips, Cluster, Slice, Elem, Inner>>()
+            .reshape::<EveryChip<SrcChips>, GatheredShape<Cap, SrcChips, Cluster, Slice, Elem, Inner>>()
     }
     .tile::<
         m![Cap / ({ FullRows<SrcChips, Cluster, Slice, Elem, Inner> })],
@@ -1818,12 +1732,7 @@ fn gather_tile<D, SrcChips, DstChips, Cap, Inner, Cluster, Slice, Elem>(
     }
     let tile =
         index % const { Cap::SIZE / GatherFullRows::<SrcChips, Cluster, Slice, Elem, Inner>::SIZE };
-    match const { SrcChips::SIZE } {
-        2 => gather_tile_n::<2, _, _, _, _, _, _, _, _>(device, dst, tile, src),
-        4 => gather_tile_n::<4, _, _, _, _, _, _, _, _>(device, dst, tile, src),
-        8 => gather_tile_n::<8, _, _, _, _, _, _, _, _>(device, dst, tile, src),
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    gather_tile_n::<_, _, _, _, _, _, _, _>(device, dst, tile, src)
 }
 
 const fn resolve_prefix<SrcChips: ConstMapping, HbmElem: ConstMapping>() -> (Ident, usize) {
@@ -1841,7 +1750,7 @@ fn gather_prefix<Row, D, SrcChips, Cluster, Slice, Elem, DstChips, DstElem, View
 ) where
     Row: M,
     D: MaterializableScalar,
-    SrcChips: M,
+    SrcChips: M + 'static,
     Cluster: M,
     Slice: M,
     Elem: M,
@@ -1849,30 +1758,11 @@ fn gather_prefix<Row, D, SrcChips, Cluster, Slice, Elem, DstChips, DstElem, View
     DstElem: M,
     ViewElem: M,
 {
-    match const { SrcChips::SIZE } {
-        2 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 2; Broadcast<2> emits 2-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<2>, ViewElem>() };
-            input
-                .view()
-                .to_hbm_prefix::<Row, _, _, _>(&mut device.tdma, view, prefix);
-        }
-        4 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 4; Broadcast<4> emits 4-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<4>, ViewElem>() };
-            input
-                .view()
-                .to_hbm_prefix::<Row, _, _, _>(&mut device.tdma, view, prefix);
-        }
-        8 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 8; Broadcast<8> emits 8-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<8>, ViewElem>() };
-            input
-                .view()
-                .to_hbm_prefix::<Row, _, _, _>(&mut device.tdma, view, prefix);
-        }
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    // SAFETY: every destination chip receives all source chips' parts.
+    let view = unsafe { dst.view_mut().reshape::<EveryChip<SrcChips>, ViewElem>() };
+    input
+        .view()
+        .to_hbm_prefix::<Row, _, _, _>(&mut device.tdma, view, prefix);
 }
 
 fn dm_gather_prefix<D, SrcChips, Cluster, Slice, Elem, DstChips, HbmElem>(
@@ -1941,33 +1831,18 @@ fn hbm_gather<E, D, SrcChips, SrcElem, DstChips, DstElem, ViewElem>(
 ) where
     E: HbmDma,
     D: MaterializableScalar,
-    SrcChips: M,
+    SrcChips: M + 'static,
     SrcElem: M,
     DstChips: M,
     DstElem: M,
     ViewElem: M,
 {
-    match const { SrcChips::SIZE } {
-        2 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 2; Broadcast<2> emits 2-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<2>, ViewElem>() };
-            E::copy(device, input.view(), view);
-        }
-        4 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 4; Broadcast<4> emits 4-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<4>, ViewElem>() };
-            E::copy(device, input.view(), view);
-        }
-        8 => {
-            // SAFETY: SrcChips::SIZE == DstChips::SIZE == 8; Broadcast<8> emits 8-chip AllGather.
-            let view = unsafe { dst.view_mut().reshape::<Broadcast<8>, ViewElem>() };
-            E::copy(device, input.view(), view);
-        }
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    // SAFETY: every destination chip receives all source chips' parts.
+    let view = unsafe { dst.view_mut().reshape::<EveryChip<SrcChips>, ViewElem>() };
+    E::copy(device, input.view(), view);
 }
 
-fn hbm_gather_rows<const N: usize, E, D, SrcChips, SrcElem, DstChips, HbmElem>(
+fn hbm_gather_rows<E, D, SrcChips, SrcElem, DstChips, HbmElem>(
     device: &mut Device,
     input: &HbmTensor<D, SrcChips, SrcElem>,
     dst: &mut HbmTensor<D, DstChips, HbmElem>,
@@ -2004,7 +1879,7 @@ fn hbm_gather_rows<const N: usize, E, D, SrcChips, SrcElem, DstChips, HbmElem>(
             // SAFETY: HbmElem::SIZE == N * Row * Tail and N == SrcChips::SIZE == DstChips::SIZE.
             let dst_r = unsafe {
                 dst.view_mut().reshape::<
-                    Broadcast<N>,
+                    EveryChip<SrcChips>,
                     m![{ SrcChips }, { Row<SrcChips, HbmElem> }, { Tail<SrcChips, SrcElem, HbmElem> }],
                 >()
             }
@@ -2032,7 +1907,7 @@ fn hbm_gather_rows<const N: usize, E, D, SrcChips, SrcElem, DstChips, HbmElem>(
             ]>(row);
             // SAFETY: HbmElem::SIZE == Row * Before * N * After and N == SrcChips::SIZE.
             let dst_r = unsafe {
-                dst.view_mut().reshape::<Broadcast<N>, m![
+                dst.view_mut().reshape::<EveryChip<SrcChips>, m![
                     { Row<SrcChips, HbmElem> },
                     { Before<SrcChips, SrcElem, HbmElem> },
                     { SrcChips },
@@ -2098,15 +1973,10 @@ fn all_gather_hbm<E, D, SrcChips, SrcElem, DstChips, HbmElem>(
         }
         return;
     }
-    match const { SrcChips::SIZE } {
-        2 => hbm_gather_rows::<2, E, _, _, _, _, _>(device, input, dst, prefix),
-        4 => hbm_gather_rows::<4, E, _, _, _, _, _>(device, input, dst, prefix),
-        8 => hbm_gather_rows::<8, E, _, _, _, _, _>(device, input, dst, prefix),
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    hbm_gather_rows::<E, _, _, _, _, _>(device, input, dst, prefix)
 }
 
-fn slice_gather_n<const N: usize, E, D, X, R, T, DX, DE, const OFF: usize, const LEN: usize>(
+fn slice_gather_n<E, D, X, R, T, DX, DE, const OFF: usize, const LEN: usize>(
     device: &mut Device,
     dst: &mut HbmTensor<D, DX, DE>,
     src: &HbmTensor<D, X, Pair<R, T>>,
@@ -2133,7 +2003,7 @@ fn slice_gather_n<const N: usize, E, D, X, R, T, DX, DE, const OFF: usize, const
         // SAFETY: N == X::SIZE == DX::SIZE and DE::SIZE == X::SIZE * R::SIZE * T::SIZE.
         let dst_w = unsafe {
             dst.view_mut()
-                .reshape::<Broadcast<N>, m![{ X }, { R }, { T }]>()
+                .reshape::<EveryChip<X>, m![{ X }, { R }, { T }]>()
         }
         .tile::<R, LEN, m![{ X }, { WinBot<R, LEN> }, { T }]>(OFF);
         E::copy(device, src_w, dst_w);
@@ -2143,7 +2013,7 @@ fn slice_gather_n<const N: usize, E, D, X, R, T, DX, DE, const OFF: usize, const
             // SAFETY: N == X::SIZE == DX::SIZE and DE::SIZE == X::SIZE * R::SIZE * T::SIZE.
             let dst_r = unsafe {
                 dst.view_mut()
-                    .reshape::<Broadcast<N>, m![{ X }, { R }, { T }]>()
+                    .reshape::<EveryChip<X>, m![{ X }, { R }, { T }]>()
             }
             .tile::<R, 1, m![{ X }, { RowBot<R> }, { T }]>(OFF + row);
             E::copy(device, src_r, dst_r);
@@ -2179,15 +2049,10 @@ fn slice_gather<E, D, X, R, T, DX, DE, const OFF: usize, const LEN: usize>(
             "AllGather slice exceeds row capacity"
         );
     }
-    match const { X::SIZE } {
-        2 => slice_gather_n::<2, E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix),
-        4 => slice_gather_n::<4, E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix),
-        8 => slice_gather_n::<8, E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix),
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    slice_gather_n::<E, _, _, _, _, _, _, OFF, LEN>(device, dst, src, prefix)
 }
 
-fn window_gather_n<const N: usize, E, D, X, R, T, DX, DE, const LEN: usize>(
+fn window_gather_n<E, D, X, R, T, DX, DE, const LEN: usize>(
     device: &mut Device,
     dst: &mut HbmTensor<D, DX, DE>,
     src: &HbmTensor<D, X, Pair<R, T>>,
@@ -2211,7 +2076,7 @@ fn window_gather_n<const N: usize, E, D, X, R, T, DX, DE, const LEN: usize>(
     // SAFETY: N == X::SIZE == DX::SIZE and DE::SIZE == X::SIZE * R::SIZE * T::SIZE.
     let dst_w = unsafe {
         dst.view_mut()
-            .reshape::<Broadcast<N>, m![{ X }, { R }, { T }]>()
+            .reshape::<EveryChip<X>, m![{ X }, { R }, { T }]>()
     }
     .tile::<R, LEN, m![{ X }, { WinBot<R, LEN> }, { T }]>(offset);
     E::copy(device, src_w, dst_w);
@@ -2245,12 +2110,7 @@ fn window_gather<E, D, X, R, T, DX, DE, const LEN: usize>(
             "AllGather TileWindow length must divide row capacity"
         );
     }
-    match const { X::SIZE } {
-        2 => window_gather_n::<2, E, _, _, _, _, _, _, LEN>(device, dst, src, offset),
-        4 => window_gather_n::<4, E, _, _, _, _, _, _, LEN>(device, dst, src, offset),
-        8 => window_gather_n::<8, E, _, _, _, _, _, _, LEN>(device, dst, src, offset),
-        _ => panic!("AllGather supports 2, 4, or 8 chips"),
-    }
+    window_gather_n::<E, _, _, _, _, _, _, LEN>(device, dst, src, offset)
 }
 
 const fn max_pow2_div(n: usize, cap: usize) -> usize {

@@ -12,7 +12,7 @@ use crate::tensor::{
 };
 use furiosa_opt_std::prelude::*;
 pub use mask::Causal;
-pub use softmax::{ClearEmpty, Decay, RaiseMax, ShiftExp};
+pub use softmax::{Accumulate, ClearEmpty, Decay, RaiseMax, ShiftExp};
 pub use split::{Packed, Split};
 use std::marker::PhantomData;
 
@@ -26,7 +26,7 @@ mod producer;
 pub mod single;
 /// The softmax pieces attention composes from its scores.
 pub mod softmax {
-    pub use weight::{ClearEmpty, Decay, RaiseMax, ShiftExp};
+    pub use weight::{Accumulate, ClearEmpty, Decay, RaiseMax, ShiftExp};
 
     pub(super) mod merge;
     pub mod weight;

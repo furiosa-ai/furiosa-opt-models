@@ -12,7 +12,8 @@ pub use collective::{
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};
 pub use tile::{
-    ChipShard, ClusterSlice, LeadingAxis, LocalFirst, NoInnerAxis, OptionalAxis, SubRange,
+    ChipShard, ClusterSlice, InnerTile, LeadingAxis, LocalFirst, NoInnerAxis, OptionalAxis,
+    SubRange,
 };
 
 use crate::Module;

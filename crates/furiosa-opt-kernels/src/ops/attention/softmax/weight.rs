@@ -1,4 +1,5 @@
-//! Atomic online-softmax leaves (`RaiseMax`, `ShiftExp`, `Decay`, `ClearEmpty`).
+//! Atomic online-softmax leaves (`RaiseMax`, `ShiftExp`, `Decay`, `Accumulate`,
+//! `ClearEmpty`).
 
 use core::marker::PhantomData;
 
@@ -25,7 +26,7 @@ impl<Dst, Exec, const SCALE: usize> ShiftExp<Dst, Exec, SCALE> {
     }
 }
 
-/// Running FP32 row maximum `max(m_prev, max_k(scores * scale))` across key slices.
+/// Running FP32 row maximum `max(prev, max_k(scores * scale))` in the slices that own the rows.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct RaiseMax<const SCALE: usize, Dst, Exec = Direct<Sub>>(PhantomData<fn() -> (Dst, Exec)>);
 
@@ -35,11 +36,21 @@ impl<const SCALE: usize, Dst, Exec> RaiseMax<SCALE, Dst, Exec> {
     }
 }
 
-/// Per-row FP32 exponential decay `exp(m_prev - m_next)` mapped onto query slices.
+/// FP32 decay `exp(prev - next)` of each row between two running maxima.
 #[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Decay<Dst, Exec = Direct<Main>>(PhantomData<fn() -> (Dst, Exec)>);
 
 impl<Dst, Exec> Decay<Dst, Exec> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Running FP32 value sums `sums * factor + product`, one factor a row.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct Accumulate<Dst, Exec = Direct<Main>>(PhantomData<fn() -> (Dst, Exec)>);
+
+impl<Dst, Exec> Accumulate<Dst, Exec> {
     pub const fn new() -> Self {
         Self(PhantomData)
     }
@@ -259,58 +270,52 @@ fn broadcast_valid<X: M, C: M, S: M, Lead: M, V: AxisName, Tail: M>(
 impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
     Module<(
         &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-    )> for RaiseMax<SCALE, DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>, Direct<Sub>>
+        &'b VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
+    )> for RaiseMax<SCALE, DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>, Direct<Sub>>
 where
     Chips: M,
     Cl: M,
     QSl: M,
     QSub: M,
-    KSl: M + 'static,
+    KSl: M,
     R: AxisName,
     KBlk: AxisName,
 {
-    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>;
+    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>;
 
+    /// The slices reduce first, eight scores a cycle, and spread the rows, so the four-lane float
+    /// stage scales and reduces one slice's share of them.
     fn forward(
         &self,
         device: &mut Device,
         (scores, prev): (
             &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+            &'b VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>,
         ),
     ) -> Self::Output {
-        let prev_vrf = stage_peak(device, prev);
-        raise_max::<{ Tu::Sub }, SCALE, _, _, _, _, _, _, _>(&mut device.sub, scores, &prev_vrf)
-    }
-}
-
-impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R, KBlk, const SCALE: usize>
-    Module<(
-        &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-    )> for RaiseMax<SCALE, DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>, Direct<Main>>
-where
-    Chips: M,
-    Cl: M,
-    QSl: M,
-    QSub: M,
-    KSl: M + 'static,
-    R: AxisName,
-    KBlk: AxisName,
-{
-    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (scores, prev): (
-            &'a DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-        ),
-    ) -> Self::Output {
-        let prev_vrf = stage_peak(device, prev);
-        raise_max::<{ Tu::Main }, SCALE, _, _, _, _, _, _, _>(&mut device.main, scores, &prev_vrf)
+        device
+            .sub
+            .begin(scores.view())
+            .fetch::<m![{ QSub }, R, KBlk / 16], m![KBlk % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Pair<QSl, QSub>, m![R, KBlk / 8]>(
+                InterSliceReduceOpF32::Max,
+            )
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, KBlk / 4], m![KBlk % 4]>()
+            .vector_fp_binary(
+                FpBinaryOp::MulF(FpMulAlu::Mul0),
+                const { f32::from_bits(SCALE as u32) },
+            )
+            .vector_intra_slice_reduce::<KBlk, m![R], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, prev)
+            .vector_final()
+            .transpose::<m![R / 2], m![R % 2 # 8]>()
+            .commit_trim::<m![R % 2]>()
+            .commit()
     }
 }
 
@@ -390,109 +395,73 @@ where
     }
 }
 
-impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R>
+impl<'a, 'b, Chips: M, Cl: M, S: M, R: AxisName>
     Module<(
-        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-    )> for Decay<DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>, Direct<Main>>
-where
-    Chips: M,
-    Cl: M,
-    QSl: M,
-    QSub: M,
-    KSl: M + 'static,
-    R: AxisName,
+        &'a VrfTensor<f32, Chips, Cl, S, m![R]>,
+        &'b DmTensor<f32, Chips, Cl, S, m![R]>,
+    )> for Decay<DmTensor<f32, Chips, Cl, S, m![R]>, Direct<Sub>>
 {
-    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>;
+    type Output = DmTensor<f32, Chips, Cl, S, m![R]>;
 
     fn forward(
         &self,
         device: &mut Device,
         (prev, next): (
-            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
+            &'a VrfTensor<f32, Chips, Cl, S, m![R]>,
+            &'b DmTensor<f32, Chips, Cl, S, m![R]>,
         ),
     ) -> Self::Output {
-        let next_vrf = stage_peak(device, next);
-        decay_dm(&mut device.main, prev, next_vrf)
-    }
-}
-
-impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R>
-    Module<(
-        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-    )> for Decay<DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>, Direct<Sub>>
-where
-    Chips: M,
-    Cl: M,
-    QSl: M,
-    QSub: M,
-    KSl: M + 'static,
-    R: AxisName,
-{
-    type Output = DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (prev, next): (
-            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-        ),
-    ) -> Self::Output {
-        let next_vrf = stage_peak(device, next);
-        decay_dm(&mut device.sub, prev, next_vrf)
-    }
-}
-
-impl<'a, 'b, Chips, Cl, QSl, QSub, KSl, R>
-    Module<(
-        &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-        &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-    )> for Decay<VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>, Direct<Main>>
-where
-    Chips: M,
-    Cl: M,
-    QSl: M,
-    QSub: M,
-    KSl: M + 'static,
-    R: AxisName,
-{
-    type Output = VrfTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (prev, next): (
-            &'a DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-            &'b DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-        ),
-    ) -> Self::Output {
-        type AgreedSl<QSl, KSl> = m![{ QSl }, { Symbol<SizeOf<KSl>> }];
-        let next_vrf = stage_peak(device, next);
-        // SAFETY: `prev` and `next` hold identical maxima across all `KSl` slices in each group.
-        let prev_agreed = unsafe {
-            prev.view()
-                .reshape::<Chips, Cl, AgreedSl<QSl, KSl>, m![{ QSub }, R]>()
-        };
-        // SAFETY: `next_vrf` holds identical maxima across all `KSl` slices in each group.
-        let next_agreed: VrfTensor<f32, Chips, Cl, AgreedSl<QSl, KSl>, m![{ QSub }, R]> =
-            unsafe { next_vrf.reshape() };
         device
-            .main
-            .begin(prev_agreed)
-            .fetch::<m![{ QSub }, R / 8], m![R % 8]>()
-            .collect::<m![{ QSub }, R / 8], m![R % 8]>()
+            .sub
+            .begin(next.view())
+            .fetch::<m![R / 8], m![R % 8]>()
+            .collect::<m![R / 8], m![R % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ QSub }, R / 4], m![R % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &next_agreed)
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![{ QSub }, R / 8], m![R % 8]>()
-            .vector_inter_slice_reduce::<Pair<QSl, QSub>, m![R / 8]>(InterSliceReduceOpF32::Max)
+            .vector_narrow_split::<m![R / 4], m![R % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, prev)
+            .vector_fp_unary(FpUnaryOp::NegExp)
+            .vector_widen_concat::<m![R / 8], m![R % 8]>()
             .vector_final()
-            .to_vrf(&mut device.sub)
+            .commit_trim::<m![R % 8]>()
+            .commit()
+    }
+}
+
+impl<'a, 'b, 'c, Chips: M, Cl: M, S: M, R: AxisName, Channel: AxisName>
+    Module<(
+        &'a DmTensor<f32, Chips, Cl, S, m![R, Channel]>,
+        &'b VrfTensor<f32, Chips, Cl, S, m![R]>,
+        &'c DmTensor<f32, Chips, Cl, S, m![R, Channel]>,
+    )> for Accumulate<DmTensor<f32, Chips, Cl, S, m![R, Channel]>, Direct<Main>>
+{
+    type Output = DmTensor<f32, Chips, Cl, S, m![R, Channel]>;
+
+    /// Reads eight packets of an operand at a time, so each operand's fetches stay in one bank.
+    fn forward(
+        &self,
+        device: &mut Device,
+        (sums, factor, product): (
+            &'a DmTensor<f32, Chips, Cl, S, m![R, Channel]>,
+            &'b VrfTensor<f32, Chips, Cl, S, m![R]>,
+            &'c DmTensor<f32, Chips, Cl, S, m![R, Channel]>,
+        ),
+    ) -> Self::Output {
+        device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(sums.view(), product.view())
+            .fetch::<m![R / 8, Channel / 8, Term, R % 8], m![Channel % 8]>()
+            .collect::<m![R / 8, Channel / 8, Term, R % 8], m![Channel % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, m![R / 8, Channel / 8, R % 8]>()
+            .vector_narrow_split::<m![R / 8, Channel / 8, R % 8, Channel % 8 / 4], m![Channel % 4]>(
+            )
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), factor, ())
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![R / 8, Channel / 8, R % 8], m![Channel % 8]>()
+            .vector_final()
+            .commit_trim::<m![Channel % 8]>()
+            .commit()
     }
 }
 
@@ -516,46 +485,6 @@ fn stage_peak<Chips: M, Cl: M, QSl: M, QSub: M, KSl: M, R: AxisName>(
         .fetch::<m![{ QSub }, R / 8], m![R % 8]>()
         .collect::<m![{ QSub }, R / 8], m![R % 8]>()
         .to_vrf()
-}
-
-fn raise_max<
-    const T: Tu,
-    const SCALE: usize,
-    Chips: M,
-    Cl: M,
-    QSl: M,
-    QSub: M,
-    KSl: M + 'static,
-    R: AxisName,
-    KBlk: AxisName,
->(
-    tu: &mut TuContext<T>,
-    scores: &DmTensor<bf16, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R, KBlk]>,
-    prev_vrf: &VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-) -> DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]> {
-    type AgreedSl<QSl, KSl> = m![{ QSl }, { Symbol<SizeOf<KSl>> }];
-    let scale = const { f32::from_bits(SCALE as u32) };
-    let raised: DmTensor<f32, Chips, Cl, AgreedSl<QSl, KSl>, m![{ QSub }, R]> = tu
-        .begin(scores.view())
-        .fetch::<m![{ QSub }, R, KBlk / 16], m![KBlk % 16]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ QSub }, R, KBlk / 8], m![KBlk % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ QSub }, R, KBlk / 4], m![KBlk % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-        .vector_intra_slice_reduce::<KBlk, m![{ QSub }, R], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_clip(ClipBinaryOpF32::Max, prev_vrf)
-        .vector_inter_slice_reduce::<AgreedSl<QSl, KSl>, m![{ QSub }, R]>(
-            InterSliceReduceOpF32::Max,
-        )
-        .vector_final()
-        .transpose::<m![{ QSub }, R / 2], m![R % 2 # 8]>()
-        .commit_trim::<m![R % 2]>()
-        .commit();
-    // SAFETY: every key slice in each `QSl` group holds the identical reduced maximum.
-    unsafe { raised.reshape() }
 }
 
 fn scaled_weights<
@@ -591,34 +520,5 @@ fn scaled_weights<
         .vector_final()
         .cast::<bf16, m![KBlk % 8 # 16]>()
         .commit_trim::<m![KBlk % 8]>()
-        .commit()
-}
-
-fn decay_dm<const T: Tu, Chips: M, Cl: M, QSl: M, QSub: M, KSl: M + 'static, R: AxisName>(
-    tu: &mut TuContext<T>,
-    prev: &DmTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-    next_vrf: VrfTensor<f32, Chips, Cl, Pair<QSl, KSl>, m![{ QSub }, R]>,
-) -> DmTensor<f32, Chips, Cl, Pair<QSl, QSub>, m![R]> {
-    type AgreedSl<QSl, KSl> = m![{ QSl }, { Symbol<SizeOf<KSl>> }];
-    // SAFETY: `prev` holds identical maxima across all `KSl` slices in each group.
-    let prev_agreed = unsafe {
-        prev.view()
-            .reshape::<Chips, Cl, AgreedSl<QSl, KSl>, m![{ QSub }, R]>()
-    };
-    // SAFETY: `next_vrf` holds identical maxima across all `KSl` slices in each group.
-    let next_agreed: VrfTensor<f32, Chips, Cl, AgreedSl<QSl, KSl>, m![{ QSub }, R]> =
-        unsafe { next_vrf.reshape() };
-    tu.begin(prev_agreed)
-        .fetch::<m![{ QSub }, R / 8], m![R % 8]>()
-        .collect::<m![{ QSub }, R / 8], m![R % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ QSub }, R / 4], m![R % 4]>()
-        .vector_fp_binary(FpBinaryOp::SubF, &next_agreed)
-        .vector_fp_unary(FpUnaryOp::Exp)
-        .vector_widen_concat::<m![{ QSub }, R / 8], m![R % 8]>()
-        .vector_inter_slice_reduce::<Pair<QSl, QSub>, m![R / 8]>(InterSliceReduceOpF32::Max)
-        .vector_final()
-        .commit_trim::<m![R % 8]>()
         .commit()
 }

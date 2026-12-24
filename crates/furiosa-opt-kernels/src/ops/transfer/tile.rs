@@ -32,6 +32,10 @@ pub struct ChipShard<T = usize>(pub T);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubRange<const COUNT: usize>(pub usize);
 
+/// Row tile `.0` of `COUNT` rows of the axis below the leading one, across all of that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InnerTile<const COUNT: usize>(pub usize);
+
 /// Extracts the leading named axis and optional trailing axis from a DM element mapping.
 pub trait LeadingAxis: M {
     type Axis: AxisName;
@@ -1010,6 +1014,127 @@ where
         >(r_idx);
         src.view().to_hbm_view(&mut device.tdma, view);
         dst
+    }
+}
+
+impl<'a, const COUNT: usize, D, Chips, Outer, Rows, Inner, Cluster, Slice, Elem>
+    Module<(
+        HbmTensor<D, Chips, Pair<Symbol<Outer>, Pair<Symbol<Rows>, Inner>>>,
+        InnerTile<COUNT>,
+        &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+    )> for Transfer<HbmTensor<D, Chips, Pair<Symbol<Outer>, Pair<Symbol<Rows>, Inner>>>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    Outer: AxisName,
+    Rows: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: LeadingAxis + ConstMapping + 'static,
+{
+    type Output = HbmTensor<D, Chips, Pair<Symbol<Outer>, Pair<Symbol<Rows>, Inner>>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (mut dst, InnerTile(row_tile), src): (
+            HbmTensor<D, Chips, Pair<Symbol<Outer>, Pair<Symbol<Rows>, Inner>>>,
+            InnerTile<COUNT>,
+            &'a DmTensor<D, Chips, Cluster, Slice, Elem>,
+        ),
+    ) -> Self::Output {
+        type Known<O, I> = Pair<Symbol<O>, I>;
+        type TileFac<R, C, S, E, O, I> = CapTileFactor<R, C, S, E, Known<O, I>>;
+        const {
+            assert!(
+                COUNT > 0 && Rows::SIZE.is_multiple_of(COUNT),
+                "row-tile store requires COUNT dividing Rows"
+            );
+            assert!(
+                CapTileRows::<Rows, Cluster, Slice, Elem, Known<Outer, Inner>>::SIZE == COUNT,
+                "row-tile store COUNT must match DM tile rows"
+            );
+        }
+        let r_idx = row_tile % const { Rows::SIZE / COUNT };
+        // SAFETY: Rows divides by COUNT; preserves exact element count and row-major order.
+        let view = unsafe {
+            dst.view_mut().reshape::<Chips, m![
+                Outer,
+                Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<Outer, Inner>>> }),
+                { TileFac<Rows, Cluster, Slice, Elem, Outer, Inner> },
+                { Inner }
+            ]>()
+        }
+        .tile::<
+            m![Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<Outer, Inner>>> })],
+            1,
+            m![
+                Outer,
+                Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<Outer, Inner>>> })
+                    = 1 #{!} (Rows / ({ Symbol<CapTileRows<Rows, Cluster, Slice, Elem, Known<Outer, Inner>>> })),
+                { TileFac<Rows, Cluster, Slice, Elem, Outer, Inner> },
+                { Inner }
+            ],
+        >(r_idx);
+        src.view().to_hbm_view(&mut device.tdma, view);
+        dst
+    }
+}
+
+impl<'a, const COUNT: usize, D, Chips, Outer, Rows, Inner, Cluster, Slice, Elem>
+    Module<(
+        &'a HbmTensor<D, Chips, Pair<Symbol<Outer>, Pair<Symbol<Rows>, Inner>>>,
+        InnerTile<COUNT>,
+    )> for Transfer<DmTensor<D, Chips, Cluster, Slice, Elem>, Tdma>
+where
+    D: MaterializableScalar,
+    Chips: M,
+    Outer: AxisName,
+    Rows: AxisName,
+    Inner: ConstMapping + 'static,
+    Cluster: ConstMapping + 'static,
+    Slice: ConstMapping + 'static,
+    Elem: LeadingAxis + ConstMapping + 'static,
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, Elem>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (src, InnerTile(row_tile)): (
+            &'a HbmTensor<D, Chips, Pair<Symbol<Outer>, Pair<Symbol<Rows>, Inner>>>,
+            InnerTile<COUNT>,
+        ),
+    ) -> Self::Output {
+        type TileRows<R, C, S, E, O, I> = Symbol<CapTileRows<R, C, S, E, Pair<O, I>>>;
+        check_dm_bounds::<Cluster, Slice>();
+        const {
+            assert!(
+                COUNT > 0
+                    && Rows::SIZE.is_multiple_of(COUNT)
+                    && CapTileRows::<Rows, Cluster, Slice, Elem, Pair<Symbol<Outer>, Inner>>::SIZE
+                        == COUNT,
+                "row-tile load COUNT must divide Rows and match the DM tile rows"
+            );
+        }
+        // SAFETY: Rows divides by COUNT; preserves exact element count and row-major order.
+        unsafe {
+            src.view().reshape::<Chips, m![
+                Outer,
+                Rows / ({ TileRows<Rows, Cluster, Slice, Elem, Symbol<Outer>, Inner> }),
+                { CapTileFactor<Rows, Cluster, Slice, Elem, Pair<Symbol<Outer>, Inner>> },
+                { Inner }
+            ]>()
+        }
+        .tile::<m![Rows / ({ TileRows<Rows, Cluster, Slice, Elem, Symbol<Outer>, Inner> })], 1, m![
+            Outer,
+            Rows / ({ TileRows<Rows, Cluster, Slice, Elem, Symbol<Outer>, Inner> })
+                = 1 # (Rows / ({ TileRows<Rows, Cluster, Slice, Elem, Symbol<Outer>, Inner> })),
+            { CapTileFactor<Rows, Cluster, Slice, Elem, Pair<Symbol<Outer>, Inner>> },
+            { Inner }
+        ]>(row_tile)
+        .to_dm(&mut device.tdma)
     }
 }
 

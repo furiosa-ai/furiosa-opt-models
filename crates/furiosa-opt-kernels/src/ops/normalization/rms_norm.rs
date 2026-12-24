@@ -5,6 +5,7 @@ use crate::Module;
 use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::pointwise::{Flat, add::Add};
 use crate::tensor::form::Weight;
+use crate::tensor::map::SizeOf;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
@@ -185,49 +186,48 @@ where
     }
 }
 
-/// Compile-time slice reduction metadata for an inter-slice `RmsNorm` over `Width` in `Part` chunks.
+/// The slices an inter-slice `RmsNorm` over `Width` in `Part` chunks reduces across.
 pub trait SliceReduce<Width: AxisName, Part: Count>: M {
-    const REDUCE_SLICES: usize;
+    /// `Self` with the feature slices replaced by copies of their reduced value.
+    type Reduced: M;
     const CROSS_CLUSTER: bool;
-    const FULL_CLUSTER: bool;
 }
 
-impl<Width: AxisName, Part: Count> SliceReduce<Width, Part> for Stride<Symbol<Width>, Part> {
-    const REDUCE_SLICES: usize = Width::SIZE / Part::SIZE;
+type Copies<S> = Resize<Broadcast<256>, Symbol<SizeOf<S>>>;
+
+impl<Width: AxisName, Part: Count + 'static> SliceReduce<Width, Part>
+    for Stride<Symbol<Width>, Part>
+{
+    type Reduced = Copies<Self>;
     const CROSS_CLUSTER: bool = false;
-    const FULL_CLUSTER: bool = true;
 }
 
 impl<Width: AxisName, Part: Count> SliceReduce<Width, Part>
     for Padding<Stride<Symbol<Width>, Part>, Broadcast<256>>
 {
-    const REDUCE_SLICES: usize = Width::SIZE / Part::SIZE;
+    type Reduced = Broadcast<256>;
     const CROSS_CLUSTER: bool = false;
-    const FULL_CLUSTER: bool = true;
 }
 
-impl<Width: AxisName, Half: Count, Part: Count> SliceReduce<Width, Part>
+impl<Width: AxisName, Half: Count + 'static, Part: Count + 'static> SliceReduce<Width, Part>
     for Stride<Modulo<Symbol<Width>, Half>, Part>
 {
-    const REDUCE_SLICES: usize = Half::SIZE / Part::SIZE;
+    type Reduced = Copies<Self>;
     const CROSS_CLUSTER: bool = Half::SIZE < Width::SIZE;
-    const FULL_CLUSTER: bool = true;
 }
 
 impl<Width: AxisName, Half: Count, Part: Count> SliceReduce<Width, Part>
     for Padding<Stride<Modulo<Symbol<Width>, Half>, Part>, Broadcast<256>>
 {
-    const REDUCE_SLICES: usize = Half::SIZE / Part::SIZE;
+    type Reduced = Broadcast<256>;
     const CROSS_CLUSTER: bool = Half::SIZE < Width::SIZE;
-    const FULL_CLUSTER: bool = true;
 }
 
 impl<Width: AxisName, Part: Count, Outer: M, Inner: SliceReduce<Width, Part>>
     SliceReduce<Width, Part> for Pair<Outer, Inner>
 {
-    const REDUCE_SLICES: usize = Inner::REDUCE_SLICES;
+    type Reduced = Pair<Outer, Inner::Reduced>;
     const CROSS_CLUSTER: bool = Inner::CROSS_CLUSTER;
-    const FULL_CLUSTER: bool = false;
 }
 
 #[derive(Clone, Debug)]
@@ -307,59 +307,25 @@ where
     ) -> Self::Output {
         const {
             assert!(
-                S::FULL_CLUSTER
-                    || (S::REDUCE_SLICES.is_power_of_two()
-                        && S::REDUCE_SLICES >= 2
-                        && S::REDUCE_SLICES <= 256),
-                "sub-cluster RmsNorm reduce slices must be a power of two in 2..=256"
-            );
-            assert!(
                 !S::CROSS_CLUSTER || C::SIZE == 2,
                 "cross-cluster RmsNorm requires 2 clusters"
             );
         }
-        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> = if const { S::FULL_CLUSTER }
-        {
-            let reduced: DmTensor<f32, Chips, C, Reduced, m![{ RowTile }, 1 # 8]> =
-                Squares::<
-                    PartLanes<Width, RowTile, Part>,
-                    Width,
-                    RowTile,
-                    m![Width / ({ Part })],
-                    EPSILON,
-                >::of(&mut device.main, input.view())
-                .vector_inter_slice_reduce::<Reduced, RowTile>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            // SAFETY: every slice holds the same reduced row variance.
-            unsafe { reduced.reshape() }
-        } else {
-            let partial: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
-                Squares::<
-                    PartLanes<Width, RowTile, Part>,
-                    Width,
-                    RowTile,
-                    m![Width / ({ Part })],
-                    EPSILON,
-                >::of(&mut device.main, input.view())
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            device
-                .main
-                .begin(partial.view())
-                .fetch::<RowTile, m![1 # 8]>()
-                .collect::<RowTile, m![1 # 8]>()
-                .vector_init()
-                .vector_inter_slice_reduce_span(
-                    InterSliceReduceOpF32::Add,
-                    const { S::REDUCE_SLICES.trailing_zeros() as usize },
-                )
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit()
-        };
+        let reduced: DmTensor<f32, Chips, C, S::Reduced, m![{ RowTile }, 1 # 8]> =
+            Squares::<
+                PartLanes<Width, RowTile, Part>,
+                Width,
+                RowTile,
+                m![Width / ({ Part })],
+                EPSILON,
+            >::of(&mut device.main, input.view())
+            .vector_inter_slice_reduce::<S::Reduced, RowTile>(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        // SAFETY: every slice of a group holds the same reduced row variance.
+        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+            unsafe { reduced.reshape() };
         let variance = if const { S::CROSS_CLUSTER } {
             let remote: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
                 variance.view().cluster_swap().to_dm(&mut device.tdma);
@@ -766,48 +732,21 @@ impl<
         }
         // SAFETY: equivalent physical cluster count; broadcast gain carries identical values per cluster.
         let gain = unsafe { gain.view().reshape::<Chips, C, S, m![Width % ({ Part })]>() };
-        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> = if const { S::FULL_CLUSTER }
-        {
-            let reduced: DmTensor<f32, Chips, C, Reduced, m![{ RowTile }, 1 # 8]> =
-                Squares::<
-                    PartLanes<Width, RowTile, Part>,
-                    Width,
-                    RowTile,
-                    m![Width / ({ Part })],
-                    EPSILON,
-                >::of(&mut device.sub, input.view())
-                .vector_inter_slice_reduce::<Reduced, RowTile>(InterSliceReduceOpF32::Add)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            // SAFETY: every slice holds the same reduced row variance.
-            unsafe { reduced.reshape() }
-        } else {
-            let partial: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
-                Squares::<
-                    PartLanes<Width, RowTile, Part>,
-                    Width,
-                    RowTile,
-                    m![Width / ({ Part })],
-                    EPSILON,
-                >::of(&mut device.sub, input.view())
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            device
-                .sub
-                .begin(partial.view())
-                .fetch::<RowTile, m![1 # 8]>()
-                .collect::<RowTile, m![1 # 8]>()
-                .vector_init()
-                .vector_inter_slice_reduce_span(
-                    InterSliceReduceOpF32::Add,
-                    const { S::REDUCE_SLICES.trailing_zeros() as usize },
-                )
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit()
-        };
+        let reduced: DmTensor<f32, Chips, C, S::Reduced, m![{ RowTile }, 1 # 8]> =
+            Squares::<
+                PartLanes<Width, RowTile, Part>,
+                Width,
+                RowTile,
+                m![Width / ({ Part })],
+                EPSILON,
+            >::of(&mut device.sub, input.view())
+            .vector_inter_slice_reduce::<S::Reduced, RowTile>(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        // SAFETY: every slice of a group holds the same reduced row variance.
+        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+            unsafe { reduced.reshape() };
         let variance = if const { S::CROSS_CLUSTER } {
             let remote: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
                 variance.view().cluster_swap().to_dm(&mut device.tdma);
