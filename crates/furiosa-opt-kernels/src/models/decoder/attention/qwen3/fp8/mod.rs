@@ -1,4 +1,4 @@
-//! Qwen3-8B FP8 (`W8A8`) catalog tree and pure atomic `<S: Sequencer>` schedule (`Eval == Quote`).
+//! Qwen3-8B FP8 (`W8A8`) catalog tree and its launch by the layer [`schedule`].
 
 pub mod schedule;
 
@@ -13,10 +13,9 @@ use crate::models::decoder::{
     launch,
 };
 use crate::modules::{
-    attention::{Attention, KeyValue, NormalizedQkv, Positioned, Projection},
+    attention::{NormalizedQkv, Projection},
     feedforward::glu::Glu,
     language::{self, Backbone, Normalized},
-    transformer::PreNorm,
 };
 use crate::ops::{
     attention::{
@@ -32,12 +31,11 @@ use crate::ops::{
         group::{InputHalf, OutputHalf},
     },
 };
-use crate::schedule::{Eval, Layer as LayerAxis, Quote, Range, Row, ScheduleIr};
 use crate::specialize::attention::Decode;
 use crate::tensor::{
     form::Weight,
     live::Live,
-    memory::{Hbm, Layered, Memory, Symbolic, SymbolicStacked},
+    memory::{Hbm, Layered, Memory},
     parallel::Chip,
     scalar::F32,
     scaled::{Fp8Channel, Scaled},
@@ -158,7 +156,7 @@ pub type Catalog<X = Hbm> = language::Decoder<
 
 pub type Body<X = Hbm> = Catalog<X>::Body;
 
-/// HF `Qwen3ForCausalLM` of a block-scaled E4M3 Qwen3-8B checkpoint scheduled with atomic ops.
+/// HF `Qwen3ForCausalLM` of a block-scaled E4M3 Qwen3-8B checkpoint.
 #[derive(DeviceSend)]
 pub struct ForCausalLM<X: Memory = Hbm> {
     pub model: attention::ForCausalLM<
@@ -167,104 +165,6 @@ pub struct ForCausalLM<X: Memory = Hbm> {
         LmHead<Size, X>,
         BlockScaled,
     >,
-}
-
-/// Runs `L` layers of the atomic `<S: Sequencer>` schedule on device via `Eval`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_layers<const L: usize>(
-    device: &mut Device,
-    stack: &Layer<Layered<L, Hbm>>,
-    live_rows: usize,
-    input: schedule::HiddenHbm,
-    rot_low: schedule::RotHbm,
-    rot_high: schedule::RotHbm,
-    cache: schedule::LayerCache<'_>,
-    work: schedule::LayerWork<'_>,
-) -> schedule::HiddenHbm {
-    let mut eval = Eval::new(device);
-    let rot_low = Eval::wrap(rot_low);
-    let rot_high = Eval::wrap(rot_high);
-    let work = Eval::wrap(work);
-    let out = schedule::run::<Eval<'_>, L>(
-        &mut eval,
-        Range::<LayerAxis>::new(L),
-        Range::<Row>::new(live_rows),
-        stack,
-        Eval::wrap(input),
-        &rot_low,
-        &rot_high,
-        Eval::wrap(cache),
-        &work,
-    );
-    Eval::unwrap(out)
-}
-
-/// Extracts canonical v1 `ScheduleIr` from the same `<S: Sequencer>` schedule via `Quote`.
-pub fn quote_layers<const L: usize>(family: impl Into<String>) -> ScheduleIr {
-    let stack = symbolic_layers::<L>();
-    let mut quote = Quote::new(family, 1);
-    let input = quote.input::<schedule::HiddenHbm>();
-    let rot_low = quote.input::<schedule::RotHbm>();
-    let rot_high = quote.input::<schedule::RotHbm>();
-    let cache = quote.input::<schedule::LayerCache<'static>>();
-    let work = quote.input::<schedule::LayerWork<'static>>();
-    let out = schedule::run::<Quote, L>(
-        &mut quote,
-        Range::<LayerAxis>::new(L),
-        Range::<Row>::symbolic(),
-        &stack,
-        input,
-        &rot_low,
-        &rot_high,
-        cache,
-        &work,
-    );
-    quote.finish(out)
-}
-
-fn sym_norm<W: AxisName, const L: usize>() -> Norm<W, Layered<L, Symbolic>> {
-    RmsNorm::new(Weight::new(SymbolicStacked::default()))
-}
-
-fn sym_scaled<CE: M + 'static, SE: M + 'static, const L: usize>()
--> Scaled<SymbolicStacked<f8e4m3, Chip, CE, L>, SymbolicStacked<f32, Chip, SE, L>, Fp8Channel> {
-    Scaled::new(SymbolicStacked::default(), SymbolicStacked::default())
-}
-
-fn symbolic_layers<const L: usize>() -> Layer<Layered<L, Symbolic>> {
-    PreNorm {
-        input_layernorm: sym_norm::<Hidden, L>(),
-        self_attn: Attention {
-            qkv: Positioned {
-                projection: NormalizedQkv {
-                    projection: Projection {
-                        query: Named(sym_scaled::<QCodes, m![KvHeads, Groups, Head], L>()),
-                        key: Named(sym_scaled::<KvCodes, m![KvHeads, Head], L>()),
-                        value: Named(sym_scaled::<KvCodes, m![KvHeads, Head], L>()),
-                    },
-                    query_norm: Named(sym_norm::<Head, L>()),
-                    key_norm: Named(sym_norm::<Head, L>()),
-                },
-                positions: Rotary::new(),
-            },
-            cache: KeyValue {
-                write: Scatter,
-                read: Gather,
-            },
-            attend: full::Attention::default(),
-            output: Named(sym_scaled::<OCodes, m![Hidden], L>()),
-        },
-        attention_add: Add,
-        post_attention_layernorm: sym_norm::<Hidden, L>(),
-        mlp: Glu {
-            gate_proj: sym_scaled::<MlpCodes, m![Intermediate], L>(),
-            activation: Silu,
-            up_proj: sym_scaled::<MlpCodes, m![Intermediate], L>(),
-            multiply: Multiply,
-            down_proj: sym_scaled::<DownCodes, m![Hidden], L>(),
-        },
-        mlp_add: Add,
-    }
 }
 
 fn split_rotary(
@@ -425,118 +325,17 @@ impl<'i, 'a, 's, 'b>
             rows: live,
             stride,
         };
-        let out = run_layers::<DEPTH>(
+        let out = schedule::run::<DEPTH>(
             &mut *device,
-            &body.layers,
             live.rows(),
+            &body.layers,
             hidden,
-            rot_low,
-            rot_high,
+            &rot_low,
+            &rot_high,
             cache,
-            work_ctx,
+            &work_ctx,
         );
         let head = normalize_to_blocked(&mut *device, norm, &out, live);
         self.model.lm_head.read(device, &head, selected, tokens);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-    use crate::schedule::Stmt;
-
-    fn collect_ops(
-        stmts: &[Stmt],
-        ops: &mut BTreeSet<String>,
-        folds: &mut usize,
-        branches: &mut usize,
-    ) {
-        for stmt in stmts {
-            match stmt {
-                Stmt::Op { op, .. } => {
-                    ops.insert(op.clone());
-                }
-                Stmt::Fold { body, .. } => {
-                    *folds += 1;
-                    collect_ops(body, ops, folds, branches);
-                }
-                Stmt::Branch {
-                    then_body,
-                    else_body,
-                    ..
-                }
-                | Stmt::BranchIdx {
-                    then_body,
-                    else_body,
-                    ..
-                } => {
-                    *branches += 1;
-                    collect_ops(then_body, ops, folds, branches);
-                    collect_ops(else_body, ops, folds, branches);
-                }
-                Stmt::Empty { .. } => {}
-            }
-        }
-    }
-
-    /// Quoting the atomic Qwen3-8B FP8 schedule produces valid roundtripping v1 `ScheduleIr`
-    /// composed exclusively of unified generic ops.
-    #[test]
-    fn quotes_atomic_schedule_v1_roundtrip() {
-        let ir = quote_layers::<DEPTH>("qwen3::8B::fp8");
-        assert_eq!(ir.schema_version, 1);
-        assert_eq!(ir.family, "qwen3::8B::fp8");
-        assert_eq!(ir.chips, 1);
-        assert!(!ir.inputs.is_empty());
-        assert_eq!(ir.outputs.len(), 1);
-        assert!(!ir.values.is_empty());
-
-        let mut ops = BTreeSet::new();
-        let (mut folds, mut branches) = (0, 0);
-        collect_ops(&ir.body, &mut ops, &mut folds, &mut branches);
-        assert!(
-            folds >= 7,
-            "expected layer + prefill tile folds, got {folds}"
-        );
-        assert!(
-            branches >= 5,
-            "expected row + prefetch branches, got {branches}"
-        );
-
-        let allowed: BTreeSet<&str> = [
-            "Transfer",
-            "Contract",
-            "Encode",
-            "Scale",
-            "Magnitude",
-            "RmsNorm",
-            "Rotary",
-            "SwiGlu",
-            "Add",
-            "Max",
-            "Sum",
-            "Scatter",
-            "PagedAttend",
-        ]
-        .into_iter()
-        .collect();
-        for op in &ops {
-            assert!(
-                allowed.contains(op.as_str()),
-                "unexpected non-atomic op: {op}"
-            );
-        }
-        for required in allowed {
-            assert!(
-                ops.contains(required),
-                "missing expected atomic op: {required}"
-            );
-        }
-
-        let json = serde_json::to_string(&ir).expect("serialize ScheduleIr");
-        let parsed: ScheduleIr = serde_json::from_str(&json).expect("deserialize ScheduleIr");
-        assert_eq!(parsed, ir);
     }
 }

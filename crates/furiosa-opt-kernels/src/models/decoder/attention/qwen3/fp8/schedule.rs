@@ -1,4 +1,10 @@
-//! Pure atomic generic-kernel `<S: Sequencer>` schedule for Qwen3-8B FP8 (`Eval == Quote`).
+//! Qwen3-8B FP8's layer schedule over generic ops, in three row regimes.
+//!
+//! - Up to 32 rows and up to 128 rows run as one row tile; more rows run in tiles of 128.
+//! - A tiled stage prepares its first two tiles, loops with the next tile's operand and the
+//!   one after it in flight, then drains the last two.
+//! - A layer loads the next layer's query, key and value weights behind its down projection's
+//!   inputs.
 
 use core::marker::PhantomData;
 
@@ -8,6 +14,7 @@ use super::{
     Capacity, ClDown, ClInter, ClO, ClQ, DownE, DownS, EPSILON, Groups, Hidden, Intermediate,
     KvHeads, MlpE, MlpS, OE, OS, QE, QS, QWidth, Reach, SCALE, Sequences, Waves, Windows,
 };
+use crate::Module;
 use crate::models::decoder::attention::Head;
 use crate::ops::{
     attention::{self, full::paged},
@@ -23,9 +30,8 @@ use crate::ops::{
     rotary::Rotary,
     transfer::Transfer,
 };
-use crate::schedule::{Condition, Handle, Index, Layer, Range, Row, Sequencer};
 use crate::tensor::{
-    memory::Layered,
+    memory::{Hbm, Layered, StackedTensor},
     parallel::Chip,
     scalar::F32,
     scaled::{Fp8Channel, Scaled},
@@ -435,844 +441,618 @@ type DActScVrf32I = VrfTensor<f32, Chip, ClInter, DownOutS32, m![RowTile32 % 8]>
 type DownPart32 = DmTensor<bf16, Chip, ClInter, DownOutS32, m![RowTile32 % 8, Hidden % 256]>;
 type DownFull32 = DmTensor<bf16, Chip, ClRep, DownOutS32, m![RowTile32 % 8, Hidden % 256]>;
 
-fn load_scaled<S, CE, SE, DstC, DstS, const L: usize>(
-    s: &mut S,
+fn load_scaled<CE, SE, DstC, DstS, const L: usize>(
+    device: &mut Device,
     weight: &Scaled<
-        <Layered<L, S::Mem> as crate::tensor::memory::Memory>::Tensor<f8e4m3, Chip, CE>,
-        <Layered<L, S::Mem> as crate::tensor::memory::Memory>::Tensor<f32, Chip, SE>,
+        StackedTensor<f8e4m3, Chip, CE, L>,
+        StackedTensor<f32, Chip, SE, L>,
         Fp8Channel,
     >,
-    layer: Index<Layer>,
-) -> Handle<S, Scaled<DstC, DstS, Fp8Channel>>
+    layer: usize,
+) -> Scaled<DstC, DstS, Fp8Channel>
 where
-    S: Sequencer,
-    CE: crate::tensor::map::ToMapping + 'static,
-    SE: crate::tensor::map::ToMapping + 'static,
-    DstC: crate::tensor::describe::UnscaledDesc,
-    DstS: crate::tensor::describe::UnscaledDesc,
-    Transfer<DstC, Tdma>: for<'a> crate::Module<&'a HbmTensor<f8e4m3, Chip, CE>, Output = DstC>,
-    Transfer<DstS, Tdma>: for<'a> crate::Module<&'a HbmTensor<f32, Chip, SE>, Output = DstS>,
+    CE: M + 'static,
+    SE: M + 'static,
+    Transfer<DstC, Tdma>: for<'a> Module<&'a HbmTensor<f8e4m3, Chip, CE>, Output = DstC>,
+    Transfer<DstS, Tdma>: for<'a> Module<&'a HbmTensor<f32, Chip, SE>, Output = DstS>,
 {
-    let codes = s.layer_param(&weight.codes, layer);
-    let scales = s.layer_param(&weight.scales, layer);
-    s.step(
-        &Transfer::<Scaled<DstC, DstS, Fp8Channel>, Tdma>::new(),
-        (&codes, &scales),
-    )
+    let (codes, scales) = (weight.codes.layer(layer), weight.scales.layer(layer));
+    Transfer::<Scaled<DstC, DstS, Fp8Channel>, Tdma>::new().forward(device, (&codes, &scales))
 }
 
-fn load_norm<S, W, Dst, const L: usize>(
-    s: &mut S,
-    norm: &super::Norm<W, Layered<L, S::Mem>>,
-    layer: Index<Layer>,
-) -> Handle<S, Dst>
+/// Weight storage the last layer leaves unwritten, as no layer follows it.
+fn unloaded<C: M, S: M, E: M, ScS: M, ScE: M>()
+-> Scaled<DmTensor<f8e4m3, Chip, C, S, E>, DmTensor<f32, Chip, C, ScS, ScE>, Fp8Channel> {
+    Scaled::new(DmTensor::new(), DmTensor::new())
+}
+
+fn load_norm<W, Dst, const L: usize>(
+    device: &mut Device,
+    norm: &super::Norm<W, Layered<L, Hbm>>,
+    layer: usize,
+) -> Dst
 where
-    S: Sequencer,
     W: AxisName,
-    Dst: crate::tensor::describe::SingleTensor,
-    Transfer<Dst, Tdma>: for<'a> crate::Module<&'a HbmTensor<bf16, Chip, m![W]>, Output = Dst>,
+    Transfer<Dst, Tdma>: for<'a> Module<&'a HbmTensor<bf16, Chip, m![W]>, Output = Dst>,
 {
-    let gain = s.layer_param(&norm.weight.tensor, layer);
-    s.step(&Transfer::<Dst, Tdma>::new(), &gain)
+    let gain = norm.weight.tensor.layer(layer);
+    Transfer::<Dst, Tdma>::new().forward(device, &gain)
 }
 
-fn swiglu_quant<S: Sequencer>(
-    s: &mut S,
-    g: &Handle<S, MlpOutDm>,
-    u: &Handle<S, MlpOutDm>,
-) -> (Handle<S, DCodesDm>, Handle<S, DScWriteDm>) {
-    let sw = s.step(&SwiGlu, (g, u));
-    let da_loc = s.step(&Magnitude::<Intermediate, DAmaxLocDm>::new(), &sw);
-    let da_tr = s.step(&Transfer::<DAmaxTrDm, Switch<Sub>>::new(), &da_loc);
-    let da_cl = s.step(&Max::<Intermediate, DAmaxClDm>::new(), &da_tr);
-    let da_peer = s.step(&Transfer::<DAmaxClDm, ClusterSwap>::new(), &da_cl);
-    let da = s.step(&Max::<Intermediate, DAmaxRepDm>::new(), (&da_cl, &da_peer));
-    let dsc_tr = s.step(&Scale::<Fp8Channel, DAmaxRepDm>::new(), &da);
-    let dsc_dm = s.step(&Transfer::<DScDm, Switch<Sub>>::new(), &dsc_tr);
-    let dsc_v = s.step(&Transfer::<DScEncVrf, Direct<Sub>>::new(), &dsc_dm);
-    let dc = s.step(&Encode::<Fp8Channel, DCodesDm>::new(), (&sw, &dsc_v));
-    let dsc_w = s.step(&Transfer::<DScWriteDm, Switch<Sub>>::new(), &dsc_tr);
+fn swiglu_quant(device: &mut Device, g: &MlpOutDm, u: &MlpOutDm) -> (DCodesDm, DScWriteDm) {
+    let sw = SwiGlu.forward(device, (g, u));
+    let da_loc = Magnitude::<Intermediate, DAmaxLocDm>::new().forward(device, &sw);
+    let da_tr = Transfer::<DAmaxTrDm, Switch<Sub>>::new().forward(device, &da_loc);
+    let da_cl = Max::<Intermediate, DAmaxClDm>::new().forward(device, &da_tr);
+    let da_peer = Transfer::<DAmaxClDm, ClusterSwap>::new().forward(device, &da_cl);
+    let da = Max::<Intermediate, DAmaxRepDm>::new().forward(device, (&da_cl, &da_peer));
+    let dsc_tr = Scale::<Fp8Channel, DAmaxRepDm>::new().forward(device, &da);
+    let dsc_dm = Transfer::<DScDm, Switch<Sub>>::new().forward(device, &dsc_tr);
+    let dsc_v = Transfer::<DScEncVrf, Direct<Sub>>::new().forward(device, &dsc_dm);
+    let dc = Encode::<Fp8Channel, DCodesDm>::new().forward(device, (&sw, &dsc_v));
+    let dsc_w = Transfer::<DScWriteDm, Switch<Sub>>::new().forward(device, &dsc_tr);
     (dc, dsc_w)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_small<'c, 'w, S: Sequencer, const L: usize>(
-    s: &mut S,
-    layers: Range<Layer>,
-    rows: Range<Row>,
-    stack: &super::Layer<Layered<L, S::Mem>>,
-    x_in: Handle<S, HiddenHbm>,
-    rot_low: &Handle<S, RotHbm>,
-    rot_high: &Handle<S, RotHbm>,
-    cache_in: Handle<S, LayerCache<'c>>,
-    work: &Handle<S, LayerWork<'w>>,
-) -> (Handle<S, HiddenHbm>, Handle<S, LayerCache<'c>>) {
+fn run_small<const L: usize>(
+    device: &mut Device,
+    stack: &super::Layer<Layered<L, Hbm>>,
+    mut x_hbm: HiddenHbm,
+    rot_low: &RotHbm,
+    rot_high: &RotHbm,
+    mut cache: LayerCache<'_>,
+    work: &LayerWork<'_>,
+) -> HiddenHbm {
     let qkv = &stack.self_attn.qkv.projection;
-    let t = rows.tiled::<32>().start;
-    let w_q0: Handle<S, QWeightDm> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.query.0, layers.start);
-    let w_k0: Handle<S, KvWeightDm> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.key.0, layers.start);
-    let w_v0: Handle<S, KvWeightDm> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.value.0, layers.start);
-    let ((x_out, c_out), _) = s.fold(
-        layers,
-        ((x_in, cache_in), (w_q0, w_k0, w_v0)),
-        |s, l, ((x_hbm, cache), (w_q, w_k, w_v))| {
-            let q_init = s.empty::<QRowsHbm>();
-            let k_init = s.empty::<KvRowsHbm>();
-            let v_init = s.empty::<KvRowsHbm>();
+    let t = 0;
+    let mut w_q: QWeightDm = load_scaled(device, &qkv.projection.query.0, 0);
+    let mut w_k: KvWeightDm = load_scaled(device, &qkv.projection.key.0, 0);
+    let mut w_v: KvWeightDm = load_scaled(device, &qkv.projection.value.0, 0);
+    for l in 0..L {
+        let q_init = QRowsHbm::new();
+        let k_init = KvRowsHbm::new();
+        let v_init = KvRowsHbm::new();
 
-            let x = s.step(&Transfer::<ActIn32, Tdma>::new(), (&x_hbm, t));
-            let res0 = s.step(&Transfer::<OutHidden32, Tdma>::new(), (&x_hbm, t));
-            let w_n = load_norm::<_, _, NormGain32, L>(s, &stack.input_layernorm, l);
-            let w_nq = load_norm::<_, _, QNorm32, L>(s, &qkv.query_norm.0, l);
-            let w_nk = load_norm::<_, _, KNorm32, L>(s, &qkv.key_norm.0, l);
-            let w_o: Handle<S, OWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.self_attn.output.0, l);
-            let w_nm = load_norm::<_, _, NormGain32, L>(s, &stack.post_attention_layernorm, l);
+        let x = Transfer::<ActIn32, Tdma>::new().forward(device, (&x_hbm, t));
+        let res0 = Transfer::<OutHidden32, Tdma>::new().forward(device, (&x_hbm, t));
+        let w_n: NormGain32 = load_norm(device, &stack.input_layernorm, l);
+        let w_nq: QNorm32 = load_norm(device, &qkv.query_norm.0, l);
+        let w_nk: KNorm32 = load_norm(device, &qkv.key_norm.0, l);
+        let w_o: OWeightDm = load_scaled(device, &stack.self_attn.output.0, l);
+        let w_nm: NormGain32 = load_norm(device, &stack.post_attention_layernorm, l);
 
-            let xn = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&x, &w_n));
-            let xsc = s.step(&Scale::<Fp8Channel, ActSc32>::new(), &xn);
-            let xsc_v = s.step(&Transfer::<ActScVrf32, Direct<Sub>>::new(), &xsc);
-            let xc = s.step(&Encode::<Fp8Channel, ActCodes32>::new(), (&xn, &xsc_v));
-            let xtrf = s.step(&Transfer::<ActTrf32, Switch<Sub>>::new(), &xc);
-            let q_asc_dm = s.step(&Transfer::<QActScDm32, Switch<Sub>>::new(), &xsc);
-            let q_asc = s.step(&Transfer::<QActScVrf32, Direct<Sub>>::new(), &q_asc_dm);
-            let q_wsc = s.step(&Transfer::<QWSc32, Direct<Sub>>::new(), &w_q);
-            let kv_asc = s.step(&Transfer::<KvActScVrf32, Direct<Sub>>::new(), &q_asc_dm);
-            let k_wsc = s.step(&Transfer::<KvWSc32, Direct<Sub>>::new(), &w_k);
-            let v_wsc = s.step(&Transfer::<KvWSc32, Direct<Sub>>::new(), &w_v);
-            let q = s.step(
-                &Contract::<QStore32, Direct<Main>>::new(),
-                (&xtrf, &q_asc, &w_q, &q_wsc),
-            );
-            let k = s.step(
-                &Contract::<KvStore32, Direct<Main>>::new(),
-                (&xtrf, &kv_asc, &w_k, &k_wsc),
-            );
-            let v = s.step(
-                &Contract::<KvStore32, Direct<Main>>::new(),
-                (&xtrf, &kv_asc, &w_v, &v_wsc),
-            );
-            let qn = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&q, &w_nq));
-            let qr = s.step(&Rotary::<Head, Head>::new(), (&qn, rot_low, rot_high, t));
-            let q_all = s.step(&Transfer::<QRowsHbm, Tdma>::new(), (q_init, t, &qr));
-            let kn = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&k, &w_nk));
-            let kr = s.step(&Rotary::<Head, Head>::new(), (&kn, rot_low, rot_high, t));
-            let k_all = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (k_init, t, &kr));
-            let v_all = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (v_init, t, &v));
+        let xn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &w_n));
+        let xsc = Scale::<Fp8Channel, ActSc32>::new().forward(device, &xn);
+        let xsc_v = Transfer::<ActScVrf32, Direct<Sub>>::new().forward(device, &xsc);
+        let xc = Encode::<Fp8Channel, ActCodes32>::new().forward(device, (&xn, &xsc_v));
+        let xtrf = Transfer::<ActTrf32, Switch<Sub>>::new().forward(device, &xc);
+        let q_asc_dm = Transfer::<QActScDm32, Switch<Sub>>::new().forward(device, &xsc);
+        let q_asc = Transfer::<QActScVrf32, Direct<Sub>>::new().forward(device, &q_asc_dm);
+        let q_wsc = Transfer::<QWSc32, Direct<Sub>>::new().forward(device, &w_q);
+        let kv_asc = Transfer::<KvActScVrf32, Direct<Sub>>::new().forward(device, &q_asc_dm);
+        let k_wsc = Transfer::<KvWSc32, Direct<Sub>>::new().forward(device, &w_k);
+        let v_wsc = Transfer::<KvWSc32, Direct<Sub>>::new().forward(device, &w_v);
+        let q = Contract::<QStore32, Direct<Main>>::new()
+            .forward(device, (&xtrf, &q_asc, &w_q, &q_wsc));
+        let k = Contract::<KvStore32, Direct<Main>>::new()
+            .forward(device, (&xtrf, &kv_asc, &w_k, &k_wsc));
+        let v = Contract::<KvStore32, Direct<Main>>::new()
+            .forward(device, (&xtrf, &kv_asc, &w_v, &v_wsc));
+        let qn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&q, &w_nq));
+        let qr = Rotary::<Head, Head>::new().forward(device, (&qn, rot_low, rot_high, t));
+        let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_init, t, &qr));
+        let kn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&k, &w_nk));
+        let kr = Rotary::<Head, Head>::new().forward(device, (&kn, rot_low, rot_high, t));
+        let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_init, t, &kr));
+        let v_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_init, t, &v));
 
-            let cache1 = s.step(&Scatter, (cache, (&k_all, &v_all), work, l));
-            let att = s.step(
-                &PagedAttn::default(),
-                (&cache1, (&q_all, &k_all, &v_all), work, l),
-            );
+        cache = Scatter.forward(device, (cache, (&k_all, &v_all), work, l));
+        let att = PagedAttn::default().forward(device, (&cache, (&q_all, &k_all, &v_all), work, l));
 
-            let a = s.step(&Transfer::<OIn32, Tdma>::new(), (&att, t));
-            let w_gate: Handle<S, MlpWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.gate_proj, l);
-            let osc = s.step(&Scale::<Fp8Channel, OSc32>::new(), &a);
-            let osc_v = s.step(&Transfer::<OScVrf32, Direct<Sub>>::new(), &osc);
-            let oc = s.step(&Encode::<Fp8Channel, OCodes32>::new(), (&a, &osc_v));
-            let otrf = s.step(&Transfer::<OTrf32, Switch<Sub>>::new(), &oc);
-            let o_asc_dm = s.step(&Transfer::<OActScDm32, Switch<Sub>>::new(), &osc);
-            let o_asc = s.step(&Transfer::<OActScVrf32, Direct<Sub>>::new(), &o_asc_dm);
-            let o_wsc = s.step(&Transfer::<OWSc32, Direct<Sub>>::new(), &w_o);
-            let o = s.step(
-                &Contract::<OutHidden32, Direct<Main>>::new(),
-                (&otrf, &o_asc, &w_o, &o_wsc),
-            );
-            let sum0 = s.step(
-                &Target::<Add, OutHidden32, Direct<Sub>>::default(),
-                (&res0, &o),
-            );
-            let m = s.step(&Transfer::<ActIn32, Tdma>::new(), &sum0);
-            let w_up: Handle<S, MlpWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.up_proj, l);
-            let w_down: Handle<S, DownWeightDmI> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.down_proj, l);
-            let mn = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&m, &w_nm));
-            let msc = s.step(&Scale::<Fp8Channel, ActSc32>::new(), &mn);
-            let msc_v = s.step(&Transfer::<ActScVrf32, Direct<Sub>>::new(), &msc);
-            let mc = s.step(&Encode::<Fp8Channel, ActCodes32>::new(), (&mn, &msc_v));
-            let mtrf = s.step(&Transfer::<ActTrf32, Switch<Sub>>::new(), &mc);
-            let g_asc_dm = s.step(&Transfer::<MlpActScDm32, Switch<Sub>>::new(), &msc);
-            let g_asc = s.step(&Transfer::<MlpActScVrf32, Direct<Sub>>::new(), &g_asc_dm);
-            let g_wsc = s.step(&Transfer::<MlpWSc32, Direct<Sub>>::new(), &w_gate);
-            let g = s.step(
-                &Contract::<MlpOut32, Direct<Main>>::new(),
-                (&mtrf, &g_asc, &w_gate, &g_wsc),
-            );
-            let u_wsc = s.step(&Transfer::<MlpWSc32, Direct<Sub>>::new(), &w_up);
-            let u = s.step(
-                &Contract::<MlpOut32, Direct<Main>>::new(),
-                (&mtrf, &g_asc, &w_up, &u_wsc),
-            );
-            let sw = s.step(&SwiGlu, (&g, &u));
+        let a = Transfer::<OIn32, Tdma>::new().forward(device, (&att, t));
+        let w_gate: MlpWeightDm = load_scaled(device, &stack.mlp.gate_proj, l);
+        let osc = Scale::<Fp8Channel, OSc32>::new().forward(device, &a);
+        let osc_v = Transfer::<OScVrf32, Direct<Sub>>::new().forward(device, &osc);
+        let oc = Encode::<Fp8Channel, OCodes32>::new().forward(device, (&a, &osc_v));
+        let otrf = Transfer::<OTrf32, Switch<Sub>>::new().forward(device, &oc);
+        let o_asc_dm = Transfer::<OActScDm32, Switch<Sub>>::new().forward(device, &osc);
+        let o_asc = Transfer::<OActScVrf32, Direct<Sub>>::new().forward(device, &o_asc_dm);
+        let o_wsc = Transfer::<OWSc32, Direct<Sub>>::new().forward(device, &w_o);
+        let o = Contract::<OutHidden32, Direct<Main>>::new()
+            .forward(device, (&otrf, &o_asc, &w_o, &o_wsc));
+        let sum0 = Target::<Add, OutHidden32, Direct<Sub>>::default().forward(device, (&res0, &o));
+        let m = Transfer::<ActIn32, Tdma>::new().forward(device, &sum0);
+        let w_up: MlpWeightDm = load_scaled(device, &stack.mlp.up_proj, l);
+        let w_down: DownWeightDmI = load_scaled(device, &stack.mlp.down_proj, l);
+        let mn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m, &w_nm));
+        let msc = Scale::<Fp8Channel, ActSc32>::new().forward(device, &mn);
+        let msc_v = Transfer::<ActScVrf32, Direct<Sub>>::new().forward(device, &msc);
+        let mc = Encode::<Fp8Channel, ActCodes32>::new().forward(device, (&mn, &msc_v));
+        let mtrf = Transfer::<ActTrf32, Switch<Sub>>::new().forward(device, &mc);
+        let g_asc_dm = Transfer::<MlpActScDm32, Switch<Sub>>::new().forward(device, &msc);
+        let g_asc = Transfer::<MlpActScVrf32, Direct<Sub>>::new().forward(device, &g_asc_dm);
+        let g_wsc = Transfer::<MlpWSc32, Direct<Sub>>::new().forward(device, &w_gate);
+        let g = Contract::<MlpOut32, Direct<Main>>::new()
+            .forward(device, (&mtrf, &g_asc, &w_gate, &g_wsc));
+        let u_wsc = Transfer::<MlpWSc32, Direct<Sub>>::new().forward(device, &w_up);
+        let u = Contract::<MlpOut32, Direct<Main>>::new()
+            .forward(device, (&mtrf, &g_asc, &w_up, &u_wsc));
+        let sw = SwiGlu.forward(device, (&g, &u));
 
-            let da_loc = s.step(&Magnitude::<Intermediate, DAmaxLoc32>::new(), &sw);
-            let da_tr = s.step(&Transfer::<DAmaxTr32, Switch<Sub>>::new(), &da_loc);
-            let da_cl = s.step(&Max::<Intermediate, DAmaxCl32>::new(), &da_tr);
-            let da_peer = s.step(&Transfer::<DAmaxCl32, ClusterSwap>::new(), &da_cl);
-            let da = s.step(&Max::<Intermediate, DAmaxRep32>::new(), (&da_cl, &da_peer));
-            let dsc_tr = s.step(&Scale::<Fp8Channel, DAmaxRep32>::new(), &da);
-            let dsc_dm = s.step(&Transfer::<DScDm32, Switch<Sub>>::new(), &dsc_tr);
-            let dsc_v = s.step(&Transfer::<DScEncVrf32, Direct<Sub>>::new(), &dsc_dm);
-            let dc = s.step(&Encode::<Fp8Channel, DCodes32>::new(), (&sw, &dsc_v));
-            let dr = s.step(&Transfer::<DRoute32I, Tdma>::new(), &dc);
-            let (w_q_n, w_k_n, w_v_n) = s.branch(
-                Condition::HasNext {
-                    index: l,
-                    range: layers,
-                },
-                (),
-                |s, ()| {
-                    let next = l + 1;
-                    let wqn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.query.0, next);
-                    let wkn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.key.0, next);
-                    let wvn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.value.0, next);
-                    (wqn, wkn, wvn)
-                },
-                |s, ()| (s.empty(), s.empty(), s.empty()),
-            );
-            let d_trf = s.step(&Transfer::<DTrf32I, Switch<Sub>>::new(), &dr);
-            let d_asc = s.step(&Transfer::<DActScVrf32I, Direct<Sub>>::new(), &dsc_dm);
-            let d_wsc = s.step(&Transfer::<DownWSc32I, Direct<Sub>>::new(), &w_down);
-            let d_part = s.step(
-                &Contract::<DownPart32, Direct<Main>>::new(),
-                (&d_trf, &d_asc, &w_down, &d_wsc),
-            );
-            let d_peer = s.step(&Transfer::<DownPart32, ClusterSwap>::new(), &d_part);
-            let d_full = s.step(
-                &Sum::<Intermediate, DownFull32, Direct<Main>>::new(),
-                (&d_part, &d_peer),
-            );
-            let d = s.step(&Transfer::<OutHidden32, Tdma>::new(), &d_full);
-            let sum1 = s.step(
-                &Target::<Add, OutHidden32, Direct<Sub>>::default(),
-                (&sum0, &d),
-            );
-            let x_next = s.step(&Transfer::<HiddenHbm, Tdma>::new(), (x_hbm, t, &sum1));
-            ((x_next, cache1), (w_q_n, w_k_n, w_v_n))
-        },
-    );
-    (x_out, c_out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_medium<'c, 'w, S: Sequencer, const L: usize>(
-    s: &mut S,
-    layers: Range<Layer>,
-    rows: Range<Row>,
-    stack: &super::Layer<Layered<L, S::Mem>>,
-    x_in: Handle<S, HiddenHbm>,
-    rot_low: &Handle<S, RotHbm>,
-    rot_high: &Handle<S, RotHbm>,
-    cache_in: Handle<S, LayerCache<'c>>,
-    work: &Handle<S, LayerWork<'w>>,
-) -> (Handle<S, HiddenHbm>, Handle<S, LayerCache<'c>>) {
-    let qkv = &stack.self_attn.qkv.projection;
-    let t = rows.tiled::<128>().start;
-    let w_q0: Handle<S, QWeightDm> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.query.0, layers.start);
-    let w_k0: Handle<S, KvWeightDm> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.key.0, layers.start);
-    let w_v0: Handle<S, KvWeightDm> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.value.0, layers.start);
-    let ((x_out, c_out), _) = s.fold(
-        layers,
-        ((x_in, cache_in), (w_q0, w_k0, w_v0)),
-        |s, l, ((x_hbm, cache), (w_q, w_k, w_v))| {
-            let q_init = s.empty::<QRowsHbm>();
-            let k_init = s.empty::<KvRowsHbm>();
-            let v_init = s.empty::<KvRowsHbm>();
-
-            let x = s.step(&Transfer::<ActInDm, Tdma>::new(), (&x_hbm, t));
-            let res0 = s.step(&Transfer::<OutHiddenDm, Tdma>::new(), (&x_hbm, t));
-            let w_n = load_norm::<_, _, NormGainDm, L>(s, &stack.input_layernorm, l);
-            let w_nq = load_norm::<_, _, QNormDm, L>(s, &qkv.query_norm.0, l);
-            let w_nk = load_norm::<_, _, KNormDm, L>(s, &qkv.key_norm.0, l);
-
-            let xn = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&x, &w_n));
-            let xsc = s.step(&Scale::<Fp8Channel, ActScDm>::new(), &xn);
-            let xsc_v = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &xsc);
-            let xc = s.step(&Encode::<Fp8Channel, ActCodesDm>::new(), (&xn, &xsc_v));
-            let xr = s.step(&Transfer::<ActRouteDm, Tdma>::new(), &xc);
-            let w_o: Handle<S, OWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.self_attn.output.0, l);
-            let w_nm = load_norm::<_, _, NormGainDm, L>(s, &stack.post_attention_layernorm, l);
-            let xtrf = s.step(&Transfer::<ActTrf, Switch<Sub>>::new(), &xr);
-            let q_asc_dm = s.step(&Transfer::<QActScDm, Switch<Sub>>::new(), &xsc);
-            let q_asc = s.step(&Transfer::<QActScVrf, Direct<Sub>>::new(), &q_asc_dm);
-            let q_wsc = s.step(&Transfer::<QWScVrf, Direct<Sub>>::new(), &w_q);
-            let kv_asc = s.step(&Transfer::<KvActScVrf, Direct<Sub>>::new(), &q_asc_dm);
-            let k_wsc = s.step(&Transfer::<KvWScVrf, Direct<Sub>>::new(), &w_k);
-            let v_wsc = s.step(&Transfer::<KvWScVrf, Direct<Sub>>::new(), &w_v);
-            let q = s.step(
-                &Contract::<QStoreDm, Direct<Main>>::new(),
-                (&xtrf, &q_asc, &w_q, &q_wsc),
-            );
-            let k = s.step(
-                &Contract::<KvStoreDm, Direct<Main>>::new(),
-                (&xtrf, &kv_asc, &w_k, &k_wsc),
-            );
-            let v = s.step(
-                &Contract::<KvStoreDm, Direct<Main>>::new(),
-                (&xtrf, &kv_asc, &w_v, &v_wsc),
-            );
-            let qn = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&q, &w_nq));
-            let qr = s.step(&Rotary::<Head, Head>::new(), (&qn, rot_low, rot_high, t));
-            let q_all = s.step(&Transfer::<QRowsHbm, Tdma>::new(), (q_init, t, &qr));
-            let kn = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&k, &w_nk));
-            let kr = s.step(&Rotary::<Head, Head>::new(), (&kn, rot_low, rot_high, t));
-            let k_all = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (k_init, t, &kr));
-            let v_all = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (v_init, t, &v));
-
-            let cache1 = s.step(&Scatter, (cache, (&k_all, &v_all), work, l));
-            let att = s.step(
-                &PagedAttn::default(),
-                (&cache1, (&q_all, &k_all, &v_all), work, l),
-            );
-
-            let a = s.step(&Transfer::<OInDm, Tdma>::new(), (&att, t));
-            let osc = s.step(&Scale::<Fp8Channel, OScDm>::new(), &a);
-            let osc_v = s.step(&Transfer::<OScVrf, Direct<Sub>>::new(), &osc);
-            let oc = s.step(&Encode::<Fp8Channel, OCodesDm>::new(), (&a, &osc_v));
-            let or = s.step(&Transfer::<ORouteDm, Tdma>::new(), &oc);
-            let w_gate: Handle<S, MlpWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.gate_proj, l);
-            let otrf = s.step(&Transfer::<OTrf, Switch<Sub>>::new(), &or);
-            let o_asc_dm = s.step(&Transfer::<OActScRepDm, Switch<Sub>>::new(), &osc);
-            let o_asc = s.step(&Transfer::<OActScVrf, Direct<Sub>>::new(), &o_asc_dm);
-            let o_wsc = s.step(&Transfer::<OWScVrf, Direct<Sub>>::new(), &w_o);
-            let o = s.step(
-                &Contract::<OutHiddenDm, Direct<Main>>::new(),
-                (&otrf, &o_asc, &w_o, &o_wsc),
-            );
-            let sum0 = s.step(
-                &Target::<Add, OutHiddenDm, Direct<Sub>>::default(),
-                (&res0, &o),
-            );
-            let m = s.step(&Transfer::<ActInDm, Tdma>::new(), &sum0);
-            let mn = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&m, &w_nm));
-            let msc = s.step(&Scale::<Fp8Channel, ActScDm>::new(), &mn);
-            let msc_v = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &msc);
-            let mc = s.step(&Encode::<Fp8Channel, ActCodesDm>::new(), (&mn, &msc_v));
-            let mr = s.step(&Transfer::<ActRouteDm, Tdma>::new(), &mc);
-            let w_up: Handle<S, MlpWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.up_proj, l);
-            let w_down: Handle<S, DownWeightDmI> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.down_proj, l);
-            let mtrf = s.step(&Transfer::<ActTrf, Switch<Sub>>::new(), &mr);
-            let g_asc_dm = s.step(&Transfer::<MlpActScDm, Switch<Sub>>::new(), &msc);
-            let g_asc = s.step(&Transfer::<MlpActScVrf, Direct<Sub>>::new(), &g_asc_dm);
-            let g_wsc = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_gate);
-            let g = s.step(
-                &Contract::<MlpOutDm, Direct<Main>>::new(),
-                (&mtrf, &g_asc, &w_gate, &g_wsc),
-            );
-            let u_wsc = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_up);
-            let u = s.step(
-                &Contract::<MlpOutDm, Direct<Main>>::new(),
-                (&mtrf, &g_asc, &w_up, &u_wsc),
-            );
-            let sw = s.step(&SwiGlu, (&g, &u));
-
-            let da_loc = s.step(&Magnitude::<Intermediate, DAmaxLocDm>::new(), &sw);
-            let da_tr = s.step(&Transfer::<DAmaxTrDm, Switch<Sub>>::new(), &da_loc);
-            let da_cl = s.step(&Max::<Intermediate, DAmaxClDm>::new(), &da_tr);
-            let da_peer = s.step(&Transfer::<DAmaxClDm, ClusterSwap>::new(), &da_cl);
-            let da = s.step(&Max::<Intermediate, DAmaxRepDm>::new(), (&da_cl, &da_peer));
-            let dsc_tr = s.step(&Scale::<Fp8Channel, DAmaxRepDm>::new(), &da);
-            let dsc_dm = s.step(&Transfer::<DScDm, Switch<Sub>>::new(), &dsc_tr);
-            let dsc_v = s.step(&Transfer::<DScEncVrf, Direct<Sub>>::new(), &dsc_dm);
-            let dc = s.step(&Encode::<Fp8Channel, DCodesDm>::new(), (&sw, &dsc_v));
-            let dr = s.step(&Transfer::<DRoute128I, Tdma>::new(), &dc);
-            let (w_q_n, w_k_n, w_v_n) = s.branch(
-                Condition::HasNext {
-                    index: l,
-                    range: layers,
-                },
-                (),
-                |s, ()| {
-                    let next = l + 1;
-                    let wqn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.query.0, next);
-                    let wkn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.key.0, next);
-                    let wvn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.value.0, next);
-                    (wqn, wkn, wvn)
-                },
-                |s, ()| (s.empty(), s.empty(), s.empty()),
-            );
-            let d_trf = s.step(&Transfer::<DTrf128I, Switch<Sub>>::new(), &dr);
-            let d_asc = s.step(&Transfer::<DActScVrf128I, Direct<Sub>>::new(), &dsc_dm);
-            let d_wsc = s.step(&Transfer::<DownWScVrfI, Direct<Sub>>::new(), &w_down);
-            let d_part = s.step(
-                &Contract::<DownPart128, Direct<Main>>::new(),
-                (&d_trf, &d_asc, &w_down, &d_wsc),
-            );
-            let d_peer = s.step(&Transfer::<DownPart128, ClusterSwap>::new(), &d_part);
-            let d_full = s.step(
-                &Sum::<Intermediate, DownFull128, Direct<Main>>::new(),
-                (&d_part, &d_peer),
-            );
-            let d = s.step(&Transfer::<OutHiddenDm, Tdma>::new(), &d_full);
-            let sum1 = s.step(
-                &Target::<Add, OutHiddenDm, Direct<Sub>>::default(),
-                (&sum0, &d),
-            );
-            let x_next = s.step(&Transfer::<HiddenHbm, Tdma>::new(), (x_hbm, t, &sum1));
-            ((x_next, cache1), (w_q_n, w_k_n, w_v_n))
-        },
-    );
-    (x_out, c_out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_prefill<'c, 'w, S: Sequencer, const L: usize>(
-    s: &mut S,
-    layers: Range<Layer>,
-    rows: Range<Row>,
-    stack: &super::Layer<Layered<L, S::Mem>>,
-    x_in: Handle<S, HiddenHbm>,
-    rot_low: &Handle<S, RotHbm>,
-    rot_high: &Handle<S, RotHbm>,
-    cache_in: Handle<S, LayerCache<'c>>,
-    work: &Handle<S, LayerWork<'w>>,
-) -> (Handle<S, HiddenHbm>, Handle<S, LayerCache<'c>>) {
-    let qkv = &stack.self_attn.qkv.projection;
-    let t128 = rows.tiled::<128>();
-    let w_q0: Handle<S, QWeightDmP> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.query.0, layers.start);
-    let w_k0: Handle<S, KvWeightDmP> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.key.0, layers.start);
-    let w_v0: Handle<S, KvWeightDmP> =
-        load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.value.0, layers.start);
-    let ((out_hbm, cache_out), _) = s.fold(
-        layers,
-        ((x_in, cache_in), (w_q0, w_k0, w_v0)),
-        |s, l, ((x_hbm, cache), (w_q, w_k, w_v))| {
-            let q_init = s.empty::<QRowsHbm>();
-            let k_init = s.empty::<KvRowsHbm>();
-            let v_init = s.empty::<KvRowsHbm>();
-            let mid_init = s.empty::<MidHbm>();
-            let sw_fp8_init = s.empty::<SwFp8Hbm>();
-            let sw_sc_init = s.empty::<RowScHbm>();
-
-            let w_n = load_norm::<_, _, NormGainDm, L>(s, &stack.input_layernorm, l);
-            let w_nq = load_norm::<_, _, QNormDmP, L>(s, &qkv.query_norm.0, l);
-            let w_nk = load_norm::<_, _, KNormDmP, L>(s, &qkv.key_norm.0, l);
-            let te = t128.end - 1;
-            let te_prev = te - 1;
-
-            let x0 = s.step(&Transfer::<ActInDm, Tdma>::new(), (&x_hbm, t128.start));
-            let xn0 = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&x0, &w_n));
-            let xsc0 = s.step(&Scale::<Fp8Channel, ActScDm>::new(), &xn0);
-            let xsc_v0 = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &xsc0);
-            let xc0 = s.step(&Encode::<Fp8Channel, ActCodesDm>::new(), (&xn0, &xsc_v0));
-            let xr0 = s.step(&Transfer::<ActRouteDmP, Tdma>::new(), &xc0);
-            let x1 = s.step(&Transfer::<ActInDm, Tdma>::new(), (&x_hbm, t128.start + 1));
-            let xn1 = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&x1, &w_n));
-            let xsc1 = s.step(&Scale::<Fp8Channel, ActScDm>::new(), &xn1);
-            let xsc_v1 = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &xsc1);
-            let xc1 = s.step(&Encode::<Fp8Channel, ActCodesDm>::new(), (&xn1, &xsc_v1));
-            let xr1 = s.step(&Transfer::<ActRouteDmP, Tdma>::new(), &xc1);
-            let xtrf0 = s.step(&Transfer::<ActTrfP, Switch<Sub>>::new(), &xr0);
-            let q_asc0 = s.step(&Transfer::<QActScDmP, Switch<Sub>>::new(), &xsc0);
-
-            let ((q_hbm, k_hbm, v_hbm), ((xtrf_p, q_asc_p), (xr_e, xsc_e))) = s.fold(
-                Range {
-                    start: t128.start,
-                    end: te_prev,
-                },
-                ((q_init, k_init, v_init), ((xtrf0, q_asc0), (xr1, xsc1))),
-                |s, t, ((qh, kh, vh), ((xtrf, q_asc_dm), (xr_next, xsc_next)))| {
-                    let q_asc = s.step(&Transfer::<QActScVrfP, Direct<Sub>>::new(), &q_asc_dm);
-                    let q_wsc = s.step(&Transfer::<QWScVrfP, Direct<Sub>>::new(), &w_q);
-                    let kv_asc = s.step(&Transfer::<KvActScVrfP, Direct<Sub>>::new(), &q_asc_dm);
-                    let k_wsc = s.step(&Transfer::<KvWScVrfP, Direct<Sub>>::new(), &w_k);
-                    let v_wsc = s.step(&Transfer::<KvWScVrfP, Direct<Sub>>::new(), &w_v);
-                    let x_n2 = s.step(&Transfer::<ActInDm, Tdma>::new(), (&x_hbm, t + 2));
-                    let r_lo = s.step(&Transfer::<RopeCoeffDmP, Tdma>::new(), (rot_low, t));
-                    let r_hi = s.step(&Transfer::<RopeCoeffDmP, Tdma>::new(), (rot_high, t));
-                    let q = s.step(
-                        &Contract::<QStoreDmP, Direct<Main>>::new(),
-                        (&xtrf, &q_asc, &w_q, &q_wsc),
-                    );
-                    let xtrf_n = s.step(&Transfer::<ActTrfP, Switch<Sub>>::new(), &xr_next);
-                    let k = s.step(
-                        &Contract::<KvStoreDmP, Direct<Main>>::new(),
-                        (&xtrf, &kv_asc, &w_k, &k_wsc),
-                    );
-                    let v = s.step(
-                        &Contract::<KvStoreDmP, Direct<Main>>::new(),
-                        (&xtrf, &kv_asc, &w_v, &v_wsc),
-                    );
-                    let vh1 = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (vh, t, &v));
-                    let q_asc_n = s.step(&Transfer::<QActScDmP, Switch<Sub>>::new(), &xsc_next);
-                    let xn_n2 = s.step(
-                        &RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()),
-                        (&x_n2, &w_n),
-                    );
-                    let xsc_n2 = s.step(&Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new(), &xn_n2);
-                    let xsc_vn2 = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &xsc_n2);
-                    let xc_n2 = s.step(
-                        &Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new(),
-                        (&xn_n2, &xsc_vn2),
-                    );
-                    let xr_n2 = s.step(&Transfer::<ActRouteDmP, Tdma>::new(), &xc_n2);
-                    let qn = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&q, &w_nq));
-                    let qr = s.step(&Rotary::<Head, Head>::new(), (&qn, &r_lo, &r_hi));
-                    let qh1 = s.step(&Transfer::<QRowsHbm, Tdma>::new(), (qh, t, &qr));
-                    let kn = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&k, &w_nk));
-                    let kr = s.step(&Rotary::<Head, Head>::new(), (&kn, &r_lo, &r_hi));
-                    let kh1 = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (kh, t, &kr));
-                    ((qh1, kh1, vh1), ((xtrf_n, q_asc_n), (xr_n2, xsc_n2)))
-                },
-            );
-            let q_asc_pv = s.step(&Transfer::<QActScVrfP, Direct<Sub>>::new(), &q_asc_p);
-            let q_wsc = s.step(&Transfer::<QWScVrfP, Direct<Sub>>::new(), &w_q);
-            let kv_asc_pv = s.step(&Transfer::<KvActScVrfP, Direct<Sub>>::new(), &q_asc_p);
-            let k_wsc = s.step(&Transfer::<KvWScVrfP, Direct<Sub>>::new(), &w_k);
-            let v_wsc = s.step(&Transfer::<KvWScVrfP, Direct<Sub>>::new(), &w_v);
-            let r_lo_p = s.step(&Transfer::<RopeCoeffDmP, Tdma>::new(), (rot_low, te_prev));
-            let r_hi_p = s.step(&Transfer::<RopeCoeffDmP, Tdma>::new(), (rot_high, te_prev));
-            let q_p = s.step(
-                &Contract::<QStoreDmP, Direct<Main>>::new(),
-                (&xtrf_p, &q_asc_pv, &w_q, &q_wsc),
-            );
-            let xtrf_e = s.step(&Transfer::<ActTrfP, Switch<Sub>>::new(), &xr_e);
-            let k_p = s.step(
-                &Contract::<KvStoreDmP, Direct<Main>>::new(),
-                (&xtrf_p, &kv_asc_pv, &w_k, &k_wsc),
-            );
-            let v_p = s.step(
-                &Contract::<KvStoreDmP, Direct<Main>>::new(),
-                (&xtrf_p, &kv_asc_pv, &w_v, &v_wsc),
-            );
-            let q_asc_e = s.step(&Transfer::<QActScDmP, Switch<Sub>>::new(), &xsc_e);
-            let v_hbm_p = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (v_hbm, te_prev, &v_p));
-            let r_lo_e = s.step(&Transfer::<RopeCoeffDmP, Tdma>::new(), (rot_low, te));
-            let r_hi_e = s.step(&Transfer::<RopeCoeffDmP, Tdma>::new(), (rot_high, te));
-            let qn_p = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&q_p, &w_nq));
-            let qr_p = s.step(&Rotary::<Head, Head>::new(), (&qn_p, &r_lo_p, &r_hi_p));
-            let q_hbm_p = s.step(&Transfer::<QRowsHbm, Tdma>::new(), (q_hbm, te_prev, &qr_p));
-            let kn_p = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&k_p, &w_nk));
-            let kr_p = s.step(&Rotary::<Head, Head>::new(), (&kn_p, &r_lo_p, &r_hi_p));
-            let k_hbm_p = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (k_hbm, te_prev, &kr_p));
-
-            let w_o: Handle<S, OWeightDmP> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.self_attn.output.0, l);
-            let w_nm = load_norm::<_, _, NormGainDm, L>(s, &stack.post_attention_layernorm, l);
-            let q_asc_ev = s.step(&Transfer::<QActScVrfP, Direct<Sub>>::new(), &q_asc_e);
-            let kv_asc_ev = s.step(&Transfer::<KvActScVrfP, Direct<Sub>>::new(), &q_asc_e);
-            let q_e = s.step(
-                &Contract::<QStoreDmP, Direct<Main>>::new(),
-                (&xtrf_e, &q_asc_ev, &w_q, &q_wsc),
-            );
-            let k_e = s.step(
-                &Contract::<KvStoreDmP, Direct<Main>>::new(),
-                (&xtrf_e, &kv_asc_ev, &w_k, &k_wsc),
-            );
-            let v_e = s.step(
-                &Contract::<KvStoreDmP, Direct<Main>>::new(),
-                (&xtrf_e, &kv_asc_ev, &w_v, &v_wsc),
-            );
-            let qn_e = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&q_e, &w_nq));
-            let qr_e = s.step(&Rotary::<Head, Head>::new(), (&qn_e, &r_lo_e, &r_hi_e));
-            let kn_e = s.step(&RmsNorm::<Head, EPSILON, Chip, ()>::new(()), (&k_e, &w_nk));
-            let kr_e = s.step(&Rotary::<Head, Head>::new(), (&kn_e, &r_lo_e, &r_hi_e));
-            let v_all = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (v_hbm_p, te, &v_e));
-            let q_all = s.step(&Transfer::<QRowsHbm, Tdma>::new(), (q_hbm_p, te, &qr_e));
-            let k_all = s.step(&Transfer::<KvRowsHbm, Tdma>::new(), (k_hbm_p, te, &kr_e));
-
-            let cache1 = s.step(&Scatter, (cache, (&k_all, &v_all), work, l));
-            let att = s.step(
-                &PagedAttn::default(),
-                (&cache1, (&q_all, &k_all, &v_all), work, l),
-            );
-
-            let a0 = s.step(&Transfer::<OInDm, Tdma>::new(), (&att, t128.start));
-            let osc0 = s.step(&Scale::<Fp8Channel, OScDm>::new(), &a0);
-            let osc_v0 = s.step(&Transfer::<OScVrf, Direct<Sub>>::new(), &osc0);
-            let oc0 = s.step(&Encode::<Fp8Channel, OCodesDm>::new(), (&a0, &osc_v0));
-            let or0 = s.step(&Transfer::<ORouteDmP, Tdma>::new(), &oc0);
-            let a1 = s.step(&Transfer::<OInDm, Tdma>::new(), (&att, t128.start + 1));
-            let osc1 = s.step(&Scale::<Fp8Channel, OScDm>::new(), &a1);
-            let osc_v1 = s.step(&Transfer::<OScVrf, Direct<Sub>>::new(), &osc1);
-            let oc1 = s.step(&Encode::<Fp8Channel, OCodesDm>::new(), (&a1, &osc_v1));
-            let or1 = s.step(&Transfer::<ORouteDmP, Tdma>::new(), &oc1);
-            let otrf0 = s.step(&Transfer::<OTrfP, Switch<Sub>>::new(), &or0);
-            let o_asc0 = s.step(&Transfer::<OActScRepDmP, Switch<Sub>>::new(), &osc0);
-
-            let ((mid_hbm, otrf_p, o_asc_p), (or_e, osc_e)) = s.fold(
-                Range {
-                    start: t128.start,
-                    end: te_prev,
-                },
-                ((mid_init, otrf0, o_asc0), (or1, osc1)),
-                |s, t, ((mh, otrf, o_asc_dm), (or_next, osc_next))| {
-                    let o_asc = s.step(&Transfer::<OActScVrfP, Direct<Sub>>::new(), &o_asc_dm);
-                    let o_wsc = s.step(&Transfer::<OWScVrfP, Direct<Sub>>::new(), &w_o);
-                    let res = s.step(&Transfer::<OutHiddenDmP, Tdma>::new(), (&x_hbm, t));
-                    let a_n2 = s.step(&Transfer::<OInDm, Tdma>::new(), (&att, t + 2));
-                    let otrf_n = s.step(&Transfer::<OTrfP, Switch<Sub>>::new(), &or_next);
-                    let o = s.step(
-                        &Contract::<OutHiddenDmP, Direct<Main>>::new(),
-                        (&otrf, &o_asc, &w_o, &o_wsc),
-                    );
-                    let o_asc_n = s.step(&Transfer::<OActScRepDmP, Switch<Sub>>::new(), &osc_next);
-                    let osc_n2 = s.step(&Scale::<Fp8Channel, OScDm>::new(), &a_n2);
-                    let osc_vn2 = s.step(&Transfer::<OScVrf, Direct<Sub>>::new(), &osc_n2);
-                    let oc_n2 = s.step(&Encode::<Fp8Channel, OCodesDm>::new(), (&a_n2, &osc_vn2));
-                    let or_n2 = s.step(&Transfer::<ORouteDmP, Tdma>::new(), &oc_n2);
-                    let sum = s.step(
-                        &Target::<Add, OutHiddenDmP, Direct<Main>>::default(),
-                        (&res, &o),
-                    );
-                    let mh1 = s.step(&Transfer::<MidHbm, Tdma>::new(), (mh, t, &sum));
-                    ((mh1, otrf_n, o_asc_n), (or_n2, osc_n2))
-                },
-            );
-            let m0 = s.step(&Transfer::<ActInDm, Tdma>::new(), (&mid_hbm, t128.start));
-            let m1 = s.step(
-                &Transfer::<ActInDm, Tdma>::new(),
-                (&mid_hbm, t128.start + 1),
-            );
-            let res_p = s.step(&Transfer::<OutHiddenDmP, Tdma>::new(), (&x_hbm, te_prev));
-            let res_e = s.step(&Transfer::<OutHiddenDmP, Tdma>::new(), (&x_hbm, te));
-            let mn0 = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&m0, &w_nm));
-            let msc0 = s.step(&Scale::<Fp8Channel, ActScDm>::new(), &mn0);
-            let msc_v0 = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &msc0);
-            let mc0 = s.step(&Encode::<Fp8Channel, ActCodesDm>::new(), (&mn0, &msc_v0));
-            let mr0 = s.step(&Transfer::<ActRouteDm, Tdma>::new(), &mc0);
-            let mn1 = s.step(&RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()), (&m1, &w_nm));
-            let msc1 = s.step(&Scale::<Fp8Channel, ActScDm>::new(), &mn1);
-            let msc_v1 = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &msc1);
-            let mc1 = s.step(&Encode::<Fp8Channel, ActCodesDm>::new(), (&mn1, &msc_v1));
-            let mr1 = s.step(&Transfer::<ActRouteDm, Tdma>::new(), &mc1);
-            let o_asc_pv = s.step(&Transfer::<OActScVrfP, Direct<Sub>>::new(), &o_asc_p);
-            let o_wsc = s.step(&Transfer::<OWScVrfP, Direct<Sub>>::new(), &w_o);
-            let w_gate: Handle<S, MlpWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.gate_proj, l);
-            let otrf_e = s.step(&Transfer::<OTrfP, Switch<Sub>>::new(), &or_e);
-            let o_p = s.step(
-                &Contract::<OutHiddenDmP, Direct<Main>>::new(),
-                (&otrf_p, &o_asc_pv, &w_o, &o_wsc),
-            );
-            let o_asc_e = s.step(&Transfer::<OActScRepDmP, Switch<Sub>>::new(), &osc_e);
-            let sum_p = s.step(
-                &Target::<Add, OutHiddenDmP, Direct<Main>>::default(),
-                (&res_p, &o_p),
-            );
-            let mid_hbm_p = s.step(&Transfer::<MidHbm, Tdma>::new(), (mid_hbm, te_prev, &sum_p));
-            let o_asc_ev = s.step(&Transfer::<OActScVrfP, Direct<Sub>>::new(), &o_asc_e);
-            let o_e = s.step(
-                &Contract::<OutHiddenDmP, Direct<Main>>::new(),
-                (&otrf_e, &o_asc_ev, &w_o, &o_wsc),
-            );
-            let mtrf0 = s.step(&Transfer::<ActTrf, Switch<Sub>>::new(), &mr0);
-            let g_asc0 = s.step(&Transfer::<MlpActScDm, Switch<Sub>>::new(), &msc0);
-            let sum_e = s.step(
-                &Target::<Add, OutHiddenDmP, Direct<Main>>::default(),
-                (&res_e, &o_e),
-            );
-            let mid_all = s.step(&Transfer::<MidHbm, Tdma>::new(), (mid_hbm_p, te, &sum_e));
-            let w_up: Handle<S, MlpWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.up_proj, l);
-
-            let ((ch_hbm, sh_hbm), ((mtrf_p, g_asc_p), (mr_e, msc_e))) = s.fold(
-                Range {
-                    start: t128.start,
-                    end: te_prev,
-                },
-                ((sw_fp8_init, sw_sc_init), ((mtrf0, g_asc0), (mr1, msc1))),
-                |s, t, ((ch, sh), ((mtrf, g_asc_dm), (mr_next, msc_next)))| {
-                    let g_asc = s.step(&Transfer::<MlpActScVrf, Direct<Sub>>::new(), &g_asc_dm);
-                    let g_wsc = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_gate);
-                    let m_n2 = s.step(&Transfer::<ActInDm, Tdma>::new(), (&mid_all, t + 2));
-                    let g = s.step(
-                        &Contract::<MlpOutDm, Direct<Main>>::new(),
-                        (&mtrf, &g_asc, &w_gate, &g_wsc),
-                    );
-                    let mtrf_n = s.step(&Transfer::<ActTrf, Switch<Sub>>::new(), &mr_next);
-                    let mn_n2 = s.step(
-                        &RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()),
-                        (&m_n2, &w_nm),
-                    );
-                    let u_wsc = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_up);
-                    let u = s.step(
-                        &Contract::<MlpOutDm, Direct<Main>>::new(),
-                        (&mtrf, &g_asc, &w_up, &u_wsc),
-                    );
-                    let g_asc_n = s.step(&Transfer::<MlpActScDm, Switch<Sub>>::new(), &msc_next);
-                    let msc_n2 = s.step(&Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new(), &mn_n2);
-                    let msc_vn2 = s.step(&Transfer::<ActScVrf, Direct<Sub>>::new(), &msc_n2);
-                    let mc_n2 = s.step(
-                        &Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new(),
-                        (&mn_n2, &msc_vn2),
-                    );
-                    let mr_n2 = s.step(&Transfer::<ActRouteDm, Tdma>::new(), &mc_n2);
-                    let sw = s.step(&SwiGlu, (&g, &u));
-                    let da_loc = s.step(&Magnitude::<Intermediate, DAmaxLocDm>::new(), &sw);
-                    let da_tr = s.step(&Transfer::<DAmaxTrDm, Switch<Sub>>::new(), &da_loc);
-                    let da_cl = s.step(&Max::<Intermediate, DAmaxClDm>::new(), &da_tr);
-                    let da_peer = s.step(&Transfer::<DAmaxClDm, ClusterSwap>::new(), &da_cl);
-                    let da = s.step(&Max::<Intermediate, DAmaxRepDm>::new(), (&da_cl, &da_peer));
-                    let dsc_tr = s.step(&Scale::<Fp8Channel, DAmaxRepDm>::new(), &da);
-                    let dsc_dm = s.step(&Transfer::<DScDm, Switch<Sub>>::new(), &dsc_tr);
-                    let dsc_v = s.step(&Transfer::<DScEncVrf, Direct<Sub>>::new(), &dsc_dm);
-                    let dc = s.step(&Encode::<Fp8Channel, DCodesDm>::new(), (&sw, &dsc_v));
-                    let dsc_w = s.step(&Transfer::<DScWriteDm, Switch<Sub>>::new(), &dsc_tr);
-                    let ch1 = s.step(&Transfer::<SwFp8Hbm, Tdma>::new(), (ch, t, &dc));
-                    let sh1 = s.step(&Transfer::<RowScHbm, Tdma>::new(), (sh, t, &dsc_w));
-                    ((ch1, sh1), ((mtrf_n, g_asc_n), (mr_n2, msc_n2)))
-                },
-            );
-            let w_down: Handle<S, DownWeightDm> =
-                load_scaled::<_, _, _, _, _, L>(s, &stack.mlp.down_proj, l);
-            let g_asc_pv = s.step(&Transfer::<MlpActScVrf, Direct<Sub>>::new(), &g_asc_p);
-            let g_wsc_p = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_gate);
-            let g_p = s.step(
-                &Contract::<MlpOutDm, Direct<Main>>::new(),
-                (&mtrf_p, &g_asc_pv, &w_gate, &g_wsc_p),
-            );
-            let mtrf_e = s.step(&Transfer::<ActTrf, Switch<Sub>>::new(), &mr_e);
-            let g_asc_e = s.step(&Transfer::<MlpActScDm, Switch<Sub>>::new(), &msc_e);
-            let u_wsc_p = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_up);
-            let u_p = s.step(
-                &Contract::<MlpOutDm, Direct<Main>>::new(),
-                (&mtrf_p, &g_asc_pv, &w_up, &u_wsc_p),
-            );
-            let (dc_p, dsc_p) = swiglu_quant(s, &g_p, &u_p);
-            let ch_p = s.step(&Transfer::<SwFp8Hbm, Tdma>::new(), (ch_hbm, te_prev, &dc_p));
-            let sh_p = s.step(
-                &Transfer::<RowScHbm, Tdma>::new(),
-                (sh_hbm, te_prev, &dsc_p),
-            );
-            let g_asc_ev = s.step(&Transfer::<MlpActScVrf, Direct<Sub>>::new(), &g_asc_e);
-            let g_wsc_e = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_gate);
-            let d_in0 = s.step(&Transfer::<DLoadCodesDm, Tdma>::new(), (&ch_p, t128.start));
-            let d_asc0 = s.step(&Transfer::<DActScDm, Tdma>::new(), (&sh_p, t128.start));
-            let d_in1 = s.step(
-                &Transfer::<DLoadCodesDm, Tdma>::new(),
-                (&ch_p, t128.start + 1),
-            );
-            let g_e = s.step(
-                &Contract::<MlpOutDm, Direct<Main>>::new(),
-                (&mtrf_e, &g_asc_ev, &w_gate, &g_wsc_e),
-            );
-            let u_wsc_e = s.step(&Transfer::<MlpWScVrf, Direct<Sub>>::new(), &w_up);
-            let u_e = s.step(
-                &Contract::<MlpOutDm, Direct<Main>>::new(),
-                (&mtrf_e, &g_asc_ev, &w_up, &u_wsc_e),
-            );
-            let (dc_e, dsc_e) = swiglu_quant(s, &g_e, &u_e);
-            let sw_fp8_all = s.step(&Transfer::<SwFp8Hbm, Tdma>::new(), (ch_p, te, &dc_e));
-            let sw_sc_all = s.step(&Transfer::<RowScHbm, Tdma>::new(), (sh_p, te, &dsc_e));
-            let d_trf0 = s.step(&Transfer::<DTrf, Direct<Sub>>::new(), &d_in0);
-            let (xh_m, d_trf_p, d_asc_p, d_in_e) = s.fold(
-                Range {
-                    start: t128.start,
-                    end: te_prev,
-                },
-                (x_hbm, d_trf0, d_asc0, d_in1),
-                |s, t, (xh, d_trf, d_asc_dm, d_in_next)| {
-                    let d_asc = s.step(&Transfer::<DActScVrf, Direct<Sub>>::new(), &d_asc_dm);
-                    let d_wsc = s.step(&Transfer::<DownWScVrf, Direct<Sub>>::new(), &w_down);
-                    let res = s.step(&Transfer::<OutHiddenDm, Tdma>::new(), (&mid_all, t));
-                    let d_asc_n = s.step(&Transfer::<DActScDm, Tdma>::new(), (&sw_sc_all, t + 1));
-                    let d = s.step(
-                        &Contract::<OutHiddenDm, Direct<Main>>::new(),
-                        (&d_trf, &d_asc, &w_down, &d_wsc),
-                    );
-                    let d_trf_n = s.step(&Transfer::<DTrf, Direct<Sub>>::new(), &d_in_next);
-                    let sum = s.step(
-                        &Target::<Add, OutHiddenDm, Direct<Main>>::default(),
-                        (&res, &d),
-                    );
-                    let xh1 = s.step(&Transfer::<HiddenHbm, Tdma>::new(), (xh, t, &sum));
-                    let d_in_n2 =
-                        s.step(&Transfer::<DLoadCodesDm, Tdma>::new(), (&sw_fp8_all, t + 2));
-                    (xh1, d_trf_n, d_asc_n, d_in_n2)
-                },
-            );
-            let d_asc_pv = s.step(&Transfer::<DActScVrf, Direct<Sub>>::new(), &d_asc_p);
-            let d_wsc = s.step(&Transfer::<DownWScVrf, Direct<Sub>>::new(), &w_down);
-            let res_p = s.step(&Transfer::<OutHiddenDm, Tdma>::new(), (&mid_all, te_prev));
-            let d_asc_e = s.step(&Transfer::<DActScDm, Tdma>::new(), (&sw_sc_all, te));
-            let res_e = s.step(&Transfer::<OutHiddenDm, Tdma>::new(), (&mid_all, te));
-            let (w_q_n, w_k_n, w_v_n) = s.branch(
-                Condition::HasNext {
-                    index: l,
-                    range: layers,
-                },
-                (),
-                |s, ()| {
-                    let next = l + 1;
-                    let wqn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.query.0, next);
-                    let wkn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.key.0, next);
-                    let wvn = load_scaled::<_, _, _, _, _, L>(s, &qkv.projection.value.0, next);
-                    (wqn, wkn, wvn)
-                },
-                |s, ()| (s.empty(), s.empty(), s.empty()),
-            );
-            let d_p = s.step(
-                &Contract::<OutHiddenDm, Direct<Main>>::new(),
-                (&d_trf_p, &d_asc_pv, &w_down, &d_wsc),
-            );
-            let d_trf_e = s.step(&Transfer::<DTrf, Direct<Sub>>::new(), &d_in_e);
-            let sum_p = s.step(
-                &Target::<Add, OutHiddenDm, Direct<Main>>::default(),
-                (&res_p, &d_p),
-            );
-            let xh_e = s.step(&Transfer::<HiddenHbm, Tdma>::new(), (xh_m, te_prev, &sum_p));
-            let d_asc_ev = s.step(&Transfer::<DActScVrf, Direct<Sub>>::new(), &d_asc_e);
-            let d_e = s.step(
-                &Contract::<OutHiddenDm, Direct<Main>>::new(),
-                (&d_trf_e, &d_asc_ev, &w_down, &d_wsc),
-            );
-            let sum_e = s.step(
-                &Target::<Add, OutHiddenDm, Direct<Main>>::default(),
-                (&res_e, &d_e),
-            );
-            let x_next = s.step(&Transfer::<HiddenHbm, Tdma>::new(), (xh_e, te, &sum_e));
-            ((x_next, cache1), (w_q_n, w_k_n, w_v_n))
-        },
-    );
-    (out_hbm, cache_out)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run<'c, 'w, S: Sequencer, const L: usize>(
-    s: &mut S,
-    layers: Range<Layer>,
-    rows: Range<Row>,
-    stack: &super::Layer<Layered<L, S::Mem>>,
-    input: Handle<S, HiddenHbm>,
-    rot_low: &Handle<S, RotHbm>,
-    rot_high: &Handle<S, RotHbm>,
-    cache: Handle<S, LayerCache<'c>>,
-    work: &Handle<S, LayerWork<'w>>,
-) -> Handle<S, HiddenHbm> {
-    let (out, _cache) = s.branch(
-        Condition::AtMost {
-            range: rows,
-            threshold: 32,
-        },
-        (input, cache),
-        |s, (x, c)| run_small(s, layers, rows, stack, x, rot_low, rot_high, c, work),
-        |s, (x, c)| {
-            s.branch(
-                Condition::AtMost {
-                    range: rows,
-                    threshold: 128,
-                },
-                (x, c),
-                |s, (x, c)| run_medium(s, layers, rows, stack, x, rot_low, rot_high, c, work),
-                |s, (x, c)| run_prefill(s, layers, rows, stack, x, rot_low, rot_high, c, work),
+        let da_loc = Magnitude::<Intermediate, DAmaxLoc32>::new().forward(device, &sw);
+        let da_tr = Transfer::<DAmaxTr32, Switch<Sub>>::new().forward(device, &da_loc);
+        let da_cl = Max::<Intermediate, DAmaxCl32>::new().forward(device, &da_tr);
+        let da_peer = Transfer::<DAmaxCl32, ClusterSwap>::new().forward(device, &da_cl);
+        let da = Max::<Intermediate, DAmaxRep32>::new().forward(device, (&da_cl, &da_peer));
+        let dsc_tr = Scale::<Fp8Channel, DAmaxRep32>::new().forward(device, &da);
+        let dsc_dm = Transfer::<DScDm32, Switch<Sub>>::new().forward(device, &dsc_tr);
+        let dsc_v = Transfer::<DScEncVrf32, Direct<Sub>>::new().forward(device, &dsc_dm);
+        let dc = Encode::<Fp8Channel, DCodes32>::new().forward(device, (&sw, &dsc_v));
+        let dr = Transfer::<DRoute32I, Tdma>::new().forward(device, &dc);
+        let (w_q_n, w_k_n, w_v_n) = if l + 1 < L {
+            let next = l + 1;
+            (
+                load_scaled(device, &qkv.projection.query.0, next),
+                load_scaled(device, &qkv.projection.key.0, next),
+                load_scaled(device, &qkv.projection.value.0, next),
             )
-        },
-    );
-    out
+        } else {
+            (unloaded(), unloaded(), unloaded())
+        };
+        let d_trf = Transfer::<DTrf32I, Switch<Sub>>::new().forward(device, &dr);
+        let d_asc = Transfer::<DActScVrf32I, Direct<Sub>>::new().forward(device, &dsc_dm);
+        let d_wsc = Transfer::<DownWSc32I, Direct<Sub>>::new().forward(device, &w_down);
+        let d_part = Contract::<DownPart32, Direct<Main>>::new()
+            .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
+        let d_peer = Transfer::<DownPart32, ClusterSwap>::new().forward(device, &d_part);
+        let d_full = Sum::<Intermediate, DownFull32, Direct<Main>>::new()
+            .forward(device, (&d_part, &d_peer));
+        let d = Transfer::<OutHidden32, Tdma>::new().forward(device, &d_full);
+        let sum1 = Target::<Add, OutHidden32, Direct<Sub>>::default().forward(device, (&sum0, &d));
+        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum1));
+        (w_q, w_k, w_v) = (w_q_n, w_k_n, w_v_n);
+    }
+    x_hbm
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_medium<const L: usize>(
+    device: &mut Device,
+    stack: &super::Layer<Layered<L, Hbm>>,
+    mut x_hbm: HiddenHbm,
+    rot_low: &RotHbm,
+    rot_high: &RotHbm,
+    mut cache: LayerCache<'_>,
+    work: &LayerWork<'_>,
+) -> HiddenHbm {
+    let qkv = &stack.self_attn.qkv.projection;
+    let t = 0;
+    let mut w_q: QWeightDm = load_scaled(device, &qkv.projection.query.0, 0);
+    let mut w_k: KvWeightDm = load_scaled(device, &qkv.projection.key.0, 0);
+    let mut w_v: KvWeightDm = load_scaled(device, &qkv.projection.value.0, 0);
+    for l in 0..L {
+        let q_init = QRowsHbm::new();
+        let k_init = KvRowsHbm::new();
+        let v_init = KvRowsHbm::new();
+
+        let x = Transfer::<ActInDm, Tdma>::new().forward(device, (&x_hbm, t));
+        let res0 = Transfer::<OutHiddenDm, Tdma>::new().forward(device, (&x_hbm, t));
+        let w_n: NormGainDm = load_norm(device, &stack.input_layernorm, l);
+        let w_nq: QNormDm = load_norm(device, &qkv.query_norm.0, l);
+        let w_nk: KNormDm = load_norm(device, &qkv.key_norm.0, l);
+
+        let xn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x, &w_n));
+        let xsc = Scale::<Fp8Channel, ActScDm>::new().forward(device, &xn);
+        let xsc_v = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &xsc);
+        let xc = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&xn, &xsc_v));
+        let xr = Transfer::<ActRouteDm, Tdma>::new().forward(device, &xc);
+        let w_o: OWeightDm = load_scaled(device, &stack.self_attn.output.0, l);
+        let w_nm: NormGainDm = load_norm(device, &stack.post_attention_layernorm, l);
+        let xtrf = Transfer::<ActTrf, Switch<Sub>>::new().forward(device, &xr);
+        let q_asc_dm = Transfer::<QActScDm, Switch<Sub>>::new().forward(device, &xsc);
+        let q_asc = Transfer::<QActScVrf, Direct<Sub>>::new().forward(device, &q_asc_dm);
+        let q_wsc = Transfer::<QWScVrf, Direct<Sub>>::new().forward(device, &w_q);
+        let kv_asc = Transfer::<KvActScVrf, Direct<Sub>>::new().forward(device, &q_asc_dm);
+        let k_wsc = Transfer::<KvWScVrf, Direct<Sub>>::new().forward(device, &w_k);
+        let v_wsc = Transfer::<KvWScVrf, Direct<Sub>>::new().forward(device, &w_v);
+        let q = Contract::<QStoreDm, Direct<Main>>::new()
+            .forward(device, (&xtrf, &q_asc, &w_q, &q_wsc));
+        let k = Contract::<KvStoreDm, Direct<Main>>::new()
+            .forward(device, (&xtrf, &kv_asc, &w_k, &k_wsc));
+        let v = Contract::<KvStoreDm, Direct<Main>>::new()
+            .forward(device, (&xtrf, &kv_asc, &w_v, &v_wsc));
+        let qn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&q, &w_nq));
+        let qr = Rotary::<Head, Head>::new().forward(device, (&qn, rot_low, rot_high, t));
+        let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_init, t, &qr));
+        let kn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&k, &w_nk));
+        let kr = Rotary::<Head, Head>::new().forward(device, (&kn, rot_low, rot_high, t));
+        let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_init, t, &kr));
+        let v_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_init, t, &v));
+
+        cache = Scatter.forward(device, (cache, (&k_all, &v_all), work, l));
+        let att = PagedAttn::default().forward(device, (&cache, (&q_all, &k_all, &v_all), work, l));
+
+        let a = Transfer::<OInDm, Tdma>::new().forward(device, (&att, t));
+        let osc = Scale::<Fp8Channel, OScDm>::new().forward(device, &a);
+        let osc_v = Transfer::<OScVrf, Direct<Sub>>::new().forward(device, &osc);
+        let oc = Encode::<Fp8Channel, OCodesDm>::new().forward(device, (&a, &osc_v));
+        let or = Transfer::<ORouteDm, Tdma>::new().forward(device, &oc);
+        let w_gate: MlpWeightDm = load_scaled(device, &stack.mlp.gate_proj, l);
+        let otrf = Transfer::<OTrf, Switch<Sub>>::new().forward(device, &or);
+        let o_asc_dm = Transfer::<OActScRepDm, Switch<Sub>>::new().forward(device, &osc);
+        let o_asc = Transfer::<OActScVrf, Direct<Sub>>::new().forward(device, &o_asc_dm);
+        let o_wsc = Transfer::<OWScVrf, Direct<Sub>>::new().forward(device, &w_o);
+        let o = Contract::<OutHiddenDm, Direct<Main>>::new()
+            .forward(device, (&otrf, &o_asc, &w_o, &o_wsc));
+        let sum0 = Target::<Add, OutHiddenDm, Direct<Sub>>::default().forward(device, (&res0, &o));
+        let m = Transfer::<ActInDm, Tdma>::new().forward(device, &sum0);
+        let mn = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m, &w_nm));
+        let msc = Scale::<Fp8Channel, ActScDm>::new().forward(device, &mn);
+        let msc_v = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &msc);
+        let mc = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&mn, &msc_v));
+        let mr = Transfer::<ActRouteDm, Tdma>::new().forward(device, &mc);
+        let w_up: MlpWeightDm = load_scaled(device, &stack.mlp.up_proj, l);
+        let w_down: DownWeightDmI = load_scaled(device, &stack.mlp.down_proj, l);
+        let mtrf = Transfer::<ActTrf, Switch<Sub>>::new().forward(device, &mr);
+        let g_asc_dm = Transfer::<MlpActScDm, Switch<Sub>>::new().forward(device, &msc);
+        let g_asc = Transfer::<MlpActScVrf, Direct<Sub>>::new().forward(device, &g_asc_dm);
+        let g_wsc = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_gate);
+        let g = Contract::<MlpOutDm, Direct<Main>>::new()
+            .forward(device, (&mtrf, &g_asc, &w_gate, &g_wsc));
+        let u_wsc = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_up);
+        let u = Contract::<MlpOutDm, Direct<Main>>::new()
+            .forward(device, (&mtrf, &g_asc, &w_up, &u_wsc));
+        let sw = SwiGlu.forward(device, (&g, &u));
+
+        let da_loc = Magnitude::<Intermediate, DAmaxLocDm>::new().forward(device, &sw);
+        let da_tr = Transfer::<DAmaxTrDm, Switch<Sub>>::new().forward(device, &da_loc);
+        let da_cl = Max::<Intermediate, DAmaxClDm>::new().forward(device, &da_tr);
+        let da_peer = Transfer::<DAmaxClDm, ClusterSwap>::new().forward(device, &da_cl);
+        let da = Max::<Intermediate, DAmaxRepDm>::new().forward(device, (&da_cl, &da_peer));
+        let dsc_tr = Scale::<Fp8Channel, DAmaxRepDm>::new().forward(device, &da);
+        let dsc_dm = Transfer::<DScDm, Switch<Sub>>::new().forward(device, &dsc_tr);
+        let dsc_v = Transfer::<DScEncVrf, Direct<Sub>>::new().forward(device, &dsc_dm);
+        let dc = Encode::<Fp8Channel, DCodesDm>::new().forward(device, (&sw, &dsc_v));
+        let dr = Transfer::<DRoute128I, Tdma>::new().forward(device, &dc);
+        let (w_q_n, w_k_n, w_v_n) = if l + 1 < L {
+            let next = l + 1;
+            (
+                load_scaled(device, &qkv.projection.query.0, next),
+                load_scaled(device, &qkv.projection.key.0, next),
+                load_scaled(device, &qkv.projection.value.0, next),
+            )
+        } else {
+            (unloaded(), unloaded(), unloaded())
+        };
+        let d_trf = Transfer::<DTrf128I, Switch<Sub>>::new().forward(device, &dr);
+        let d_asc = Transfer::<DActScVrf128I, Direct<Sub>>::new().forward(device, &dsc_dm);
+        let d_wsc = Transfer::<DownWScVrfI, Direct<Sub>>::new().forward(device, &w_down);
+        let d_part = Contract::<DownPart128, Direct<Main>>::new()
+            .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
+        let d_peer = Transfer::<DownPart128, ClusterSwap>::new().forward(device, &d_part);
+        let d_full = Sum::<Intermediate, DownFull128, Direct<Main>>::new()
+            .forward(device, (&d_part, &d_peer));
+        let d = Transfer::<OutHiddenDm, Tdma>::new().forward(device, &d_full);
+        let sum1 = Target::<Add, OutHiddenDm, Direct<Sub>>::default().forward(device, (&sum0, &d));
+        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum1));
+        (w_q, w_k, w_v) = (w_q_n, w_k_n, w_v_n);
+    }
+    x_hbm
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefill<const L: usize>(
+    device: &mut Device,
+    rows: usize,
+    stack: &super::Layer<Layered<L, Hbm>>,
+    mut x_hbm: HiddenHbm,
+    rot_low: &RotHbm,
+    rot_high: &RotHbm,
+    mut cache: LayerCache<'_>,
+    work: &LayerWork<'_>,
+) -> HiddenHbm {
+    let qkv = &stack.self_attn.qkv.projection;
+    let tiles = rows.div_ceil(RowTile128::SIZE);
+    let te = tiles - 1;
+    let te_prev = tiles - 2;
+    let mut w_q: QWeightDmP = load_scaled(device, &qkv.projection.query.0, 0);
+    let mut w_k: KvWeightDmP = load_scaled(device, &qkv.projection.key.0, 0);
+    let mut w_v: KvWeightDmP = load_scaled(device, &qkv.projection.value.0, 0);
+    for l in 0..L {
+        let mut q_hbm = QRowsHbm::new();
+        let mut k_hbm = KvRowsHbm::new();
+        let mut v_hbm = KvRowsHbm::new();
+        let mut mid_hbm = MidHbm::new();
+        let mut ch_hbm = SwFp8Hbm::new();
+        let mut sh_hbm = RowScHbm::new();
+
+        let w_n: NormGainDm = load_norm(device, &stack.input_layernorm, l);
+        let w_nq: QNormDmP = load_norm(device, &qkv.query_norm.0, l);
+        let w_nk: KNormDmP = load_norm(device, &qkv.key_norm.0, l);
+        let x0 = Transfer::<ActInDm, Tdma>::new().forward(device, (&x_hbm, 0));
+        let xn0 = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x0, &w_n));
+        let xsc0 = Scale::<Fp8Channel, ActScDm>::new().forward(device, &xn0);
+        let xsc_v0 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &xsc0);
+        let xc0 = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&xn0, &xsc_v0));
+        let xr0 = Transfer::<ActRouteDmP, Tdma>::new().forward(device, &xc0);
+        let x1 = Transfer::<ActInDm, Tdma>::new().forward(device, (&x_hbm, 1));
+        let xn1 = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x1, &w_n));
+        let mut xsc_next = Scale::<Fp8Channel, ActScDm>::new().forward(device, &xn1);
+        let xsc_v1 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &xsc_next);
+        let xc1 = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&xn1, &xsc_v1));
+        let mut xr_next = Transfer::<ActRouteDmP, Tdma>::new().forward(device, &xc1);
+        let mut xtrf = Transfer::<ActTrfP, Switch<Sub>>::new().forward(device, &xr0);
+        let mut q_asc_dm = Transfer::<QActScDmP, Switch<Sub>>::new().forward(device, &xsc0);
+
+        for t in 0..te_prev {
+            let q_asc = Transfer::<QActScVrfP, Direct<Sub>>::new().forward(device, &q_asc_dm);
+            let q_wsc = Transfer::<QWScVrfP, Direct<Sub>>::new().forward(device, &w_q);
+            let kv_asc = Transfer::<KvActScVrfP, Direct<Sub>>::new().forward(device, &q_asc_dm);
+            let k_wsc = Transfer::<KvWScVrfP, Direct<Sub>>::new().forward(device, &w_k);
+            let v_wsc = Transfer::<KvWScVrfP, Direct<Sub>>::new().forward(device, &w_v);
+            let x_n2 = Transfer::<ActInDm, Tdma>::new().forward(device, (&x_hbm, t + 2));
+            let r_lo = Transfer::<RopeCoeffDmP, Tdma>::new().forward(device, (rot_low, t));
+            let r_hi = Transfer::<RopeCoeffDmP, Tdma>::new().forward(device, (rot_high, t));
+            let q = Contract::<QStoreDmP, Direct<Main>>::new()
+                .forward(device, (&xtrf, &q_asc, &w_q, &q_wsc));
+            let xtrf_n = Transfer::<ActTrfP, Switch<Sub>>::new().forward(device, &xr_next);
+            let k = Contract::<KvStoreDmP, Direct<Main>>::new()
+                .forward(device, (&xtrf, &kv_asc, &w_k, &k_wsc));
+            let v = Contract::<KvStoreDmP, Direct<Main>>::new()
+                .forward(device, (&xtrf, &kv_asc, &w_v, &v_wsc));
+            v_hbm = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_hbm, t, &v));
+            let q_asc_n = Transfer::<QActScDmP, Switch<Sub>>::new().forward(device, &xsc_next);
+            let xn_n2 =
+                RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&x_n2, &w_n));
+            let xsc_n2 = Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new().forward(device, &xn_n2);
+            let xsc_vn2 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &xsc_n2);
+            let xc_n2 = Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new()
+                .forward(device, (&xn_n2, &xsc_vn2));
+            let xr_n2 = Transfer::<ActRouteDmP, Tdma>::new().forward(device, &xc_n2);
+            let qn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&q, &w_nq));
+            let qr = Rotary::<Head, Head>::new().forward(device, (&qn, &r_lo, &r_hi));
+            q_hbm = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_hbm, t, &qr));
+            let kn = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&k, &w_nk));
+            let kr = Rotary::<Head, Head>::new().forward(device, (&kn, &r_lo, &r_hi));
+            k_hbm = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_hbm, t, &kr));
+            (xtrf, q_asc_dm, xr_next, xsc_next) = (xtrf_n, q_asc_n, xr_n2, xsc_n2);
+        }
+        let q_asc_pv = Transfer::<QActScVrfP, Direct<Sub>>::new().forward(device, &q_asc_dm);
+        let q_wsc = Transfer::<QWScVrfP, Direct<Sub>>::new().forward(device, &w_q);
+        let kv_asc_pv = Transfer::<KvActScVrfP, Direct<Sub>>::new().forward(device, &q_asc_dm);
+        let k_wsc = Transfer::<KvWScVrfP, Direct<Sub>>::new().forward(device, &w_k);
+        let v_wsc = Transfer::<KvWScVrfP, Direct<Sub>>::new().forward(device, &w_v);
+        let r_lo_p = Transfer::<RopeCoeffDmP, Tdma>::new().forward(device, (rot_low, te_prev));
+        let r_hi_p = Transfer::<RopeCoeffDmP, Tdma>::new().forward(device, (rot_high, te_prev));
+        let q_p = Contract::<QStoreDmP, Direct<Main>>::new()
+            .forward(device, (&xtrf, &q_asc_pv, &w_q, &q_wsc));
+        let xtrf_e = Transfer::<ActTrfP, Switch<Sub>>::new().forward(device, &xr_next);
+        let k_p = Contract::<KvStoreDmP, Direct<Main>>::new()
+            .forward(device, (&xtrf, &kv_asc_pv, &w_k, &k_wsc));
+        let v_p = Contract::<KvStoreDmP, Direct<Main>>::new()
+            .forward(device, (&xtrf, &kv_asc_pv, &w_v, &v_wsc));
+        let q_asc_e = Transfer::<QActScDmP, Switch<Sub>>::new().forward(device, &xsc_next);
+        let v_hbm_p = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_hbm, te_prev, &v_p));
+        let r_lo_e = Transfer::<RopeCoeffDmP, Tdma>::new().forward(device, (rot_low, te));
+        let r_hi_e = Transfer::<RopeCoeffDmP, Tdma>::new().forward(device, (rot_high, te));
+        let qn_p = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&q_p, &w_nq));
+        let qr_p = Rotary::<Head, Head>::new().forward(device, (&qn_p, &r_lo_p, &r_hi_p));
+        let q_hbm_p = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_hbm, te_prev, &qr_p));
+        let kn_p = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&k_p, &w_nk));
+        let kr_p = Rotary::<Head, Head>::new().forward(device, (&kn_p, &r_lo_p, &r_hi_p));
+        let k_hbm_p = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_hbm, te_prev, &kr_p));
+
+        let w_o: OWeightDmP = load_scaled(device, &stack.self_attn.output.0, l);
+        let w_nm: NormGainDm = load_norm(device, &stack.post_attention_layernorm, l);
+        let q_asc_ev = Transfer::<QActScVrfP, Direct<Sub>>::new().forward(device, &q_asc_e);
+        let kv_asc_ev = Transfer::<KvActScVrfP, Direct<Sub>>::new().forward(device, &q_asc_e);
+        let q_e = Contract::<QStoreDmP, Direct<Main>>::new()
+            .forward(device, (&xtrf_e, &q_asc_ev, &w_q, &q_wsc));
+        let k_e = Contract::<KvStoreDmP, Direct<Main>>::new()
+            .forward(device, (&xtrf_e, &kv_asc_ev, &w_k, &k_wsc));
+        let v_e = Contract::<KvStoreDmP, Direct<Main>>::new()
+            .forward(device, (&xtrf_e, &kv_asc_ev, &w_v, &v_wsc));
+        let qn_e = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&q_e, &w_nq));
+        let qr_e = Rotary::<Head, Head>::new().forward(device, (&qn_e, &r_lo_e, &r_hi_e));
+        let kn_e = RmsNorm::<Head, EPSILON, Chip, ()>::new(()).forward(device, (&k_e, &w_nk));
+        let kr_e = Rotary::<Head, Head>::new().forward(device, (&kn_e, &r_lo_e, &r_hi_e));
+        let v_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (v_hbm_p, te, &v_e));
+        let q_all = Transfer::<QRowsHbm, Tdma>::new().forward(device, (q_hbm_p, te, &qr_e));
+        let k_all = Transfer::<KvRowsHbm, Tdma>::new().forward(device, (k_hbm_p, te, &kr_e));
+
+        cache = Scatter.forward(device, (cache, (&k_all, &v_all), work, l));
+        let att = PagedAttn::default().forward(device, (&cache, (&q_all, &k_all, &v_all), work, l));
+
+        let a0 = Transfer::<OInDm, Tdma>::new().forward(device, (&att, 0));
+        let osc0 = Scale::<Fp8Channel, OScDm>::new().forward(device, &a0);
+        let osc_v0 = Transfer::<OScVrf, Direct<Sub>>::new().forward(device, &osc0);
+        let oc0 = Encode::<Fp8Channel, OCodesDm>::new().forward(device, (&a0, &osc_v0));
+        let or0 = Transfer::<ORouteDmP, Tdma>::new().forward(device, &oc0);
+        let a1 = Transfer::<OInDm, Tdma>::new().forward(device, (&att, 1));
+        let mut osc_next = Scale::<Fp8Channel, OScDm>::new().forward(device, &a1);
+        let osc_v1 = Transfer::<OScVrf, Direct<Sub>>::new().forward(device, &osc_next);
+        let oc1 = Encode::<Fp8Channel, OCodesDm>::new().forward(device, (&a1, &osc_v1));
+        let mut or_next = Transfer::<ORouteDmP, Tdma>::new().forward(device, &oc1);
+        let mut otrf = Transfer::<OTrfP, Switch<Sub>>::new().forward(device, &or0);
+        let mut o_asc_dm = Transfer::<OActScRepDmP, Switch<Sub>>::new().forward(device, &osc0);
+
+        for t in 0..te_prev {
+            let o_asc = Transfer::<OActScVrfP, Direct<Sub>>::new().forward(device, &o_asc_dm);
+            let o_wsc = Transfer::<OWScVrfP, Direct<Sub>>::new().forward(device, &w_o);
+            let res = Transfer::<OutHiddenDmP, Tdma>::new().forward(device, (&x_hbm, t));
+            let a_n2 = Transfer::<OInDm, Tdma>::new().forward(device, (&att, t + 2));
+            let otrf_n = Transfer::<OTrfP, Switch<Sub>>::new().forward(device, &or_next);
+            let o = Contract::<OutHiddenDmP, Direct<Main>>::new()
+                .forward(device, (&otrf, &o_asc, &w_o, &o_wsc));
+            let o_asc_n = Transfer::<OActScRepDmP, Switch<Sub>>::new().forward(device, &osc_next);
+            let osc_n2 = Scale::<Fp8Channel, OScDm>::new().forward(device, &a_n2);
+            let osc_vn2 = Transfer::<OScVrf, Direct<Sub>>::new().forward(device, &osc_n2);
+            let oc_n2 = Encode::<Fp8Channel, OCodesDm>::new().forward(device, (&a_n2, &osc_vn2));
+            let or_n2 = Transfer::<ORouteDmP, Tdma>::new().forward(device, &oc_n2);
+            let sum =
+                Target::<Add, OutHiddenDmP, Direct<Main>>::default().forward(device, (&res, &o));
+            mid_hbm = Transfer::<MidHbm, Tdma>::new().forward(device, (mid_hbm, t, &sum));
+            (otrf, o_asc_dm, or_next, osc_next) = (otrf_n, o_asc_n, or_n2, osc_n2);
+        }
+        let m0 = Transfer::<ActInDm, Tdma>::new().forward(device, (&mid_hbm, 0));
+        let m1 = Transfer::<ActInDm, Tdma>::new().forward(device, (&mid_hbm, 1));
+        let res_p = Transfer::<OutHiddenDmP, Tdma>::new().forward(device, (&x_hbm, te_prev));
+        let res_e = Transfer::<OutHiddenDmP, Tdma>::new().forward(device, (&x_hbm, te));
+        let mn0 = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m0, &w_nm));
+        let msc0 = Scale::<Fp8Channel, ActScDm>::new().forward(device, &mn0);
+        let msc_v0 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &msc0);
+        let mc0 = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&mn0, &msc_v0));
+        let mr0 = Transfer::<ActRouteDm, Tdma>::new().forward(device, &mc0);
+        let mn1 = RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m1, &w_nm));
+        let mut msc_next = Scale::<Fp8Channel, ActScDm>::new().forward(device, &mn1);
+        let msc_v1 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &msc_next);
+        let mc1 = Encode::<Fp8Channel, ActCodesDm>::new().forward(device, (&mn1, &msc_v1));
+        let mut mr_next = Transfer::<ActRouteDm, Tdma>::new().forward(device, &mc1);
+        let o_asc_pv = Transfer::<OActScVrfP, Direct<Sub>>::new().forward(device, &o_asc_dm);
+        let o_wsc = Transfer::<OWScVrfP, Direct<Sub>>::new().forward(device, &w_o);
+        let w_gate: MlpWeightDm = load_scaled(device, &stack.mlp.gate_proj, l);
+        let otrf_e = Transfer::<OTrfP, Switch<Sub>>::new().forward(device, &or_next);
+        let o_p = Contract::<OutHiddenDmP, Direct<Main>>::new()
+            .forward(device, (&otrf, &o_asc_pv, &w_o, &o_wsc));
+        let o_asc_e = Transfer::<OActScRepDmP, Switch<Sub>>::new().forward(device, &osc_next);
+        let sum_p =
+            Target::<Add, OutHiddenDmP, Direct<Main>>::default().forward(device, (&res_p, &o_p));
+        let mid_hbm_p = Transfer::<MidHbm, Tdma>::new().forward(device, (mid_hbm, te_prev, &sum_p));
+        let o_asc_ev = Transfer::<OActScVrfP, Direct<Sub>>::new().forward(device, &o_asc_e);
+        let o_e = Contract::<OutHiddenDmP, Direct<Main>>::new()
+            .forward(device, (&otrf_e, &o_asc_ev, &w_o, &o_wsc));
+        let mut mtrf = Transfer::<ActTrf, Switch<Sub>>::new().forward(device, &mr0);
+        let mut g_asc_dm = Transfer::<MlpActScDm, Switch<Sub>>::new().forward(device, &msc0);
+        let sum_e =
+            Target::<Add, OutHiddenDmP, Direct<Main>>::default().forward(device, (&res_e, &o_e));
+        let mid_all = Transfer::<MidHbm, Tdma>::new().forward(device, (mid_hbm_p, te, &sum_e));
+        let w_up: MlpWeightDm = load_scaled(device, &stack.mlp.up_proj, l);
+
+        for t in 0..te_prev {
+            let g_asc = Transfer::<MlpActScVrf, Direct<Sub>>::new().forward(device, &g_asc_dm);
+            let g_wsc = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_gate);
+            let m_n2 = Transfer::<ActInDm, Tdma>::new().forward(device, (&mid_all, t + 2));
+            let g = Contract::<MlpOutDm, Direct<Main>>::new()
+                .forward(device, (&mtrf, &g_asc, &w_gate, &g_wsc));
+            let mtrf_n = Transfer::<ActTrf, Switch<Sub>>::new().forward(device, &mr_next);
+            let mn_n2 =
+                RmsNorm::<Hidden, EPSILON, Chip, ()>::new(()).forward(device, (&m_n2, &w_nm));
+            let u_wsc = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_up);
+            let u = Contract::<MlpOutDm, Direct<Main>>::new()
+                .forward(device, (&mtrf, &g_asc, &w_up, &u_wsc));
+            let g_asc_n = Transfer::<MlpActScDm, Switch<Sub>>::new().forward(device, &msc_next);
+            let msc_n2 = Scale::<Fp8Channel, ActScDm, Direct<Sub>>::new().forward(device, &mn_n2);
+            let msc_vn2 = Transfer::<ActScVrf, Direct<Sub>>::new().forward(device, &msc_n2);
+            let mc_n2 = Encode::<Fp8Channel, ActCodesDm, Direct<Sub>>::new()
+                .forward(device, (&mn_n2, &msc_vn2));
+            let mr_n2 = Transfer::<ActRouteDm, Tdma>::new().forward(device, &mc_n2);
+            let sw = SwiGlu.forward(device, (&g, &u));
+            let da_loc = Magnitude::<Intermediate, DAmaxLocDm>::new().forward(device, &sw);
+            let da_tr = Transfer::<DAmaxTrDm, Switch<Sub>>::new().forward(device, &da_loc);
+            let da_cl = Max::<Intermediate, DAmaxClDm>::new().forward(device, &da_tr);
+            let da_peer = Transfer::<DAmaxClDm, ClusterSwap>::new().forward(device, &da_cl);
+            let da = Max::<Intermediate, DAmaxRepDm>::new().forward(device, (&da_cl, &da_peer));
+            let dsc_tr = Scale::<Fp8Channel, DAmaxRepDm>::new().forward(device, &da);
+            let dsc_dm = Transfer::<DScDm, Switch<Sub>>::new().forward(device, &dsc_tr);
+            let dsc_v = Transfer::<DScEncVrf, Direct<Sub>>::new().forward(device, &dsc_dm);
+            let dc = Encode::<Fp8Channel, DCodesDm>::new().forward(device, (&sw, &dsc_v));
+            let dsc_w = Transfer::<DScWriteDm, Switch<Sub>>::new().forward(device, &dsc_tr);
+            ch_hbm = Transfer::<SwFp8Hbm, Tdma>::new().forward(device, (ch_hbm, t, &dc));
+            sh_hbm = Transfer::<RowScHbm, Tdma>::new().forward(device, (sh_hbm, t, &dsc_w));
+            (mtrf, g_asc_dm, mr_next, msc_next) = (mtrf_n, g_asc_n, mr_n2, msc_n2);
+        }
+        let w_down: DownWeightDm = load_scaled(device, &stack.mlp.down_proj, l);
+        let g_asc_pv = Transfer::<MlpActScVrf, Direct<Sub>>::new().forward(device, &g_asc_dm);
+        let g_wsc_p = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_gate);
+        let g_p = Contract::<MlpOutDm, Direct<Main>>::new()
+            .forward(device, (&mtrf, &g_asc_pv, &w_gate, &g_wsc_p));
+        let mtrf_e = Transfer::<ActTrf, Switch<Sub>>::new().forward(device, &mr_next);
+        let g_asc_e = Transfer::<MlpActScDm, Switch<Sub>>::new().forward(device, &msc_next);
+        let u_wsc_p = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_up);
+        let u_p = Contract::<MlpOutDm, Direct<Main>>::new()
+            .forward(device, (&mtrf, &g_asc_pv, &w_up, &u_wsc_p));
+        let (dc_p, dsc_p) = swiglu_quant(device, &g_p, &u_p);
+        let ch_p = Transfer::<SwFp8Hbm, Tdma>::new().forward(device, (ch_hbm, te_prev, &dc_p));
+        let sh_p = Transfer::<RowScHbm, Tdma>::new().forward(device, (sh_hbm, te_prev, &dsc_p));
+        let g_asc_ev = Transfer::<MlpActScVrf, Direct<Sub>>::new().forward(device, &g_asc_e);
+        let g_wsc_e = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_gate);
+        let d_in0 = Transfer::<DLoadCodesDm, Tdma>::new().forward(device, (&ch_p, 0));
+        let mut d_asc_dm = Transfer::<DActScDm, Tdma>::new().forward(device, (&sh_p, 0));
+        let mut d_in_next = Transfer::<DLoadCodesDm, Tdma>::new().forward(device, (&ch_p, 1));
+        let g_e = Contract::<MlpOutDm, Direct<Main>>::new()
+            .forward(device, (&mtrf_e, &g_asc_ev, &w_gate, &g_wsc_e));
+        let u_wsc_e = Transfer::<MlpWScVrf, Direct<Sub>>::new().forward(device, &w_up);
+        let u_e = Contract::<MlpOutDm, Direct<Main>>::new()
+            .forward(device, (&mtrf_e, &g_asc_ev, &w_up, &u_wsc_e));
+        let (dc_e, dsc_e) = swiglu_quant(device, &g_e, &u_e);
+        let sw_fp8_all = Transfer::<SwFp8Hbm, Tdma>::new().forward(device, (ch_p, te, &dc_e));
+        let sw_sc_all = Transfer::<RowScHbm, Tdma>::new().forward(device, (sh_p, te, &dsc_e));
+        let mut d_trf = Transfer::<DTrf, Direct<Sub>>::new().forward(device, &d_in0);
+        for t in 0..te_prev {
+            let d_asc = Transfer::<DActScVrf, Direct<Sub>>::new().forward(device, &d_asc_dm);
+            let d_wsc = Transfer::<DownWScVrf, Direct<Sub>>::new().forward(device, &w_down);
+            let res = Transfer::<OutHiddenDm, Tdma>::new().forward(device, (&mid_all, t));
+            let d_asc_n = Transfer::<DActScDm, Tdma>::new().forward(device, (&sw_sc_all, t + 1));
+            let d = Contract::<OutHiddenDm, Direct<Main>>::new()
+                .forward(device, (&d_trf, &d_asc, &w_down, &d_wsc));
+            let d_trf_n = Transfer::<DTrf, Direct<Sub>>::new().forward(device, &d_in_next);
+            let sum =
+                Target::<Add, OutHiddenDm, Direct<Main>>::default().forward(device, (&res, &d));
+            x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, t, &sum));
+            let d_in_n2 =
+                Transfer::<DLoadCodesDm, Tdma>::new().forward(device, (&sw_fp8_all, t + 2));
+            (d_trf, d_asc_dm, d_in_next) = (d_trf_n, d_asc_n, d_in_n2);
+        }
+        let d_asc_pv = Transfer::<DActScVrf, Direct<Sub>>::new().forward(device, &d_asc_dm);
+        let d_wsc = Transfer::<DownWScVrf, Direct<Sub>>::new().forward(device, &w_down);
+        let res_p = Transfer::<OutHiddenDm, Tdma>::new().forward(device, (&mid_all, te_prev));
+        let d_asc_e = Transfer::<DActScDm, Tdma>::new().forward(device, (&sw_sc_all, te));
+        let res_e = Transfer::<OutHiddenDm, Tdma>::new().forward(device, (&mid_all, te));
+        let (w_q_n, w_k_n, w_v_n) = if l + 1 < L {
+            let next = l + 1;
+            (
+                load_scaled(device, &qkv.projection.query.0, next),
+                load_scaled(device, &qkv.projection.key.0, next),
+                load_scaled(device, &qkv.projection.value.0, next),
+            )
+        } else {
+            (unloaded(), unloaded(), unloaded())
+        };
+        let d_p = Contract::<OutHiddenDm, Direct<Main>>::new()
+            .forward(device, (&d_trf, &d_asc_pv, &w_down, &d_wsc));
+        let d_trf_e = Transfer::<DTrf, Direct<Sub>>::new().forward(device, &d_in_next);
+        let sum_p =
+            Target::<Add, OutHiddenDm, Direct<Main>>::default().forward(device, (&res_p, &d_p));
+        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, te_prev, &sum_p));
+        let d_asc_ev = Transfer::<DActScVrf, Direct<Sub>>::new().forward(device, &d_asc_e);
+        let d_e = Contract::<OutHiddenDm, Direct<Main>>::new()
+            .forward(device, (&d_trf_e, &d_asc_ev, &w_down, &d_wsc));
+        let sum_e =
+            Target::<Add, OutHiddenDm, Direct<Main>>::default().forward(device, (&res_e, &d_e));
+        x_hbm = Transfer::<HiddenHbm, Tdma>::new().forward(device, (x_hbm, te, &sum_e));
+        (w_q, w_k, w_v) = (w_q_n, w_k_n, w_v_n);
+    }
+    x_hbm
+}
+
+/// Runs the stack's `L` layers over a launch's live `rows`; the last layer's rows.
+#[allow(clippy::too_many_arguments)]
+pub fn run<const L: usize>(
+    device: &mut Device,
+    rows: usize,
+    stack: &super::Layer<Layered<L, Hbm>>,
+    input: HiddenHbm,
+    rot_low: &RotHbm,
+    rot_high: &RotHbm,
+    cache: LayerCache<'_>,
+    work: &LayerWork<'_>,
+) -> HiddenHbm {
+    if rows <= RowTile32::SIZE {
+        run_small(device, stack, input, rot_low, rot_high, cache, work)
+    } else if rows <= RowTile128::SIZE {
+        run_medium(device, stack, input, rot_low, rot_high, cache, work)
+    } else {
+        run_prefill(device, rows, stack, input, rot_low, rot_high, cache, work)
+    }
 }
