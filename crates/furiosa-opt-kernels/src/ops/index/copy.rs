@@ -202,6 +202,36 @@ mod tests {
             .collect();
         assert_eq!(rows, expected);
     }
+
+    /// Decode usually appends one token for each request. Each token can be a separate
+    /// view of the previous call's output. Check the same gather order on all four chips.
+    #[tokio::test(flavor = "current_thread")]
+    async fn copies_noncontiguous_tokens_on_each_chip() -> Result<(), Box<dyn std::error::Error>> {
+        let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
+        for n in [4, 16, 128] {
+            let ids = (0..n * 4).map(|i| i as i32).collect::<Vec<_>>();
+            let bytes = i32::to_buf(&ids);
+            let source = HostBufferSlice::from(&bytes[..])
+                .to_hbm(&mut device.pdma)
+                .await?;
+            let target = HbmBuffer::alloc(&device, n * 4)?;
+            let words = |buffer: &HbmBuffer| {
+                (0..n)
+                    .map(|i| buffer.alias(i * 4..(i + 1) * 4))
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            let from = words(&source)?;
+            let mut to = words(&target)?;
+            copy_four(&mut device, from.iter().rev().zip(&mut to))?;
+            let got = target.to_host(&mut device.pdma).await?;
+            let expected: Vec<_> = ids
+                .chunks_exact(n)
+                .flat_map(|chunk| chunk.iter().rev().copied())
+                .collect();
+            assert_eq!(&got[..], &i32::to_buf(&expected));
+        }
+        Ok(())
+    }
 }
 
 /// Copies HBM slices into HBM slices in pair order, submitting without waiting; a later read of a

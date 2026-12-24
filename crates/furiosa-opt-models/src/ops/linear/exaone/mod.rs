@@ -14,10 +14,6 @@ use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use prefill::{check_compact, check_split, dispatch};
-
 mod balance;
 mod expert;
 mod octet;

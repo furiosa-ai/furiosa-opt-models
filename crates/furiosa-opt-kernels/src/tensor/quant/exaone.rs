@@ -297,6 +297,57 @@ mod tests {
         .unwrap();
         assert!(matches!(error, LoadError::Missing(names) if names.len() == 3 * Count::SIZE));
     }
+
+    #[test]
+    fn refuses_invalid_expert_tensors() {
+        let read = |source: &Checkpoint| {
+            Experts::<Small>::load(&mut Context::new(None), source)
+                .err()
+                .unwrap()
+        };
+        let missing = read(&Checkpoint::default());
+        assert!(matches!(missing, LoadError::Missing(names) if names.len() == 128 * 3 * 3));
+        for (leaf, dtype, shape, bytes, reason) in [
+            (
+                "weight_packed",
+                Dtype::I8,
+                &[2048, 8][..],
+                vec![0; 2048 * 8],
+                "expected U8 [2048, 8]",
+            ),
+            (
+                "weight_scale",
+                Dtype::F8_E4M3,
+                &[128, 16][..],
+                vec![0; 2048],
+                "expected F8_E4M3 [2048, 1]",
+            ),
+            (
+                "weight_global_scale",
+                Dtype::F32,
+                &[1][..],
+                0f32.to_le_bytes().to_vec(),
+                "finite and positive",
+            ),
+            (
+                "weight_global_scale",
+                Dtype::F32,
+                &[1][..],
+                f32::NAN.to_le_bytes().to_vec(),
+                "finite and positive",
+            ),
+        ] {
+            let mut source = Checkpoint::default();
+            let key = format!("0.gate_proj.{leaf}");
+            source.insert(&key, dtype, shape, bytes).unwrap();
+            let error = read(&source);
+            assert!(
+                matches!(&error, LoadError::InvalidData { name, reason: why }
+                if *name == key && why.contains(reason)),
+                "{error}"
+            );
+        }
+    }
 }
 
 /// Find two nonnegative factors whose scaled BF16 terms sum to exactly the

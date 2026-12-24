@@ -1,6 +1,6 @@
 //! Group the routed rows by expert. The rank of a slot within its expert is a scan over
 //! one-hot expert IDs, independently for each of 128 experts. No host reads the routes.
-#[cfg(feature = "test-support")]
+#[cfg(test)]
 use super::Indices;
 use super::balance::{self, Pairs, Transfers};
 use super::octet::{LongPairs, LongStorage, PackedPairs, Source, Storage};
@@ -9,8 +9,6 @@ use crate::tensor::form::exaone::Experts;
 use furiosa_opt_std::prelude::*;
 
 type Output<H, Group, A = Storage> = HbmTensor<bf16, Chips, m![A / 2, A % 2, Group, H]>;
-#[cfg(feature = "test-support")]
-type Blocks = HbmTensor<i32, Chips, m![E,1 # 2]>;
 type Offsets<R> = HbmTensor<i32, Chips, m![R, Eight]>;
 type ByExpert = m![E #256];
 type Hits<R> = DmTensor<i32, Chips, Cluster, ByExpert, m![R, Eight]>;
@@ -402,6 +400,417 @@ type IdBlocks<R> = DmTensor<i32, Chips, Cluster, m![1#2,R%E #128], m![R / E, Eig
 axes![Record = 64];
 type SourceOffsets<Unit> = HbmTensor<i32, Chips, m![LongStorage, Unit]>;
 
+#[cfg(test)]
+mod tests {
+    use super::{Chips, E, Eight};
+    use crate::tensor::axis::Rows as Width;
+    use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Hidden = 6144];
+    type TestRows = Width<128>;
+
+    async fn replicated<D: MaterializableScalar, V: M>(
+        device: &mut Device,
+        values: &[D],
+    ) -> HbmTensor<D, Chips, V> {
+        HostTensor::<D, m![{ Chips }, { V }]>::from_vec(values.repeat(4))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap()
+    }
+
+    #[device(chip = 4)]
+    fn place_compact<R: AxisName>(
+        device: &mut Device,
+        ids: &HbmTensor<i32, Chips, m![R,Eight,1 # 2]>,
+        ranks: &HbmTensor<i32, Chips, m![E]>,
+    ) -> (
+        HbmTensor<i32, Chips, m![R, Eight]>,
+        HbmTensor<i32, Chips, m![1]>,
+        HbmTensor<i32, Chips, m![E, Eight % 2]>,
+    ) {
+        super::check_compact::<R, Hidden>(device, ids, ranks)
+    }
+
+    /// Check every DMA offset against a serial prefix sum, including the first and last slots.
+    /// Expert zero receives all rows. Other experts cross the 16-row boundary and some are unused.
+    #[tokio::test(flavor = "current_thread")]
+    async fn grouped_dispatch_matches_serial_prefix() {
+        let mut device = crate::tests::open(place_compact.topology());
+        let ranks = replicated(&mut device, &(0..E::SIZE as i32).rev().collect::<Vec<_>>()).await;
+        let mut seen = [0; E::SIZE];
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for r in 0..TestRows::SIZE {
+            for (k, expert) in [0, 1, 7, 15, 24, 65, 122, 127].into_iter().enumerate() {
+                let e = if k == 0 || r % 3 == 0 {
+                    expert
+                } else {
+                    (k + r * 19) % 31 + 1
+                };
+                input.extend([e as i32, 0]); // HBM route slots are padded to two words.
+                expected.push(((e * TestRows::SIZE + seen[e]) * Hidden::SIZE * 2) as i32);
+                seen[e] += 1;
+            }
+        }
+        let ids = replicated(&mut device, &input).await;
+        let groups = seen.map(|n| n.div_ceil(16) as i32);
+        check_offsets::<TestRows>(&mut device, &ids, &ranks, &expected, &groups, 16).await;
+    }
+
+    /// Pin one expert to cover every row. Cycle through every possible
+    /// occupancy of the last step, including a full transfer table.
+    #[tokio::test(flavor = "current_thread")]
+    async fn decode_dispatch_matches_serial_prefix() {
+        use crate::tensor::axis::Rows;
+        let mut device = crate::tests::open(place_compact.topology());
+        let ranks = replicated(&mut device, &(0..E::SIZE as i32).rev().collect::<Vec<_>>()).await;
+        decode_offsets::<Rows<4>>(&mut device, &ranks, 4).await;
+        decode_offsets::<Rows<8>>(&mut device, &ranks, 8).await;
+        decode_offsets::<Rows<16>>(&mut device, &ranks, 8).await;
+        wide_offsets::<Rows<32>>(&mut device, &ranks).await;
+        wide_offsets::<Rows<64>>(&mut device, &ranks).await;
+    }
+
+    /// Exercise the fewest groups, all experts evenly occupied, and the
+    /// largest possible number of groups with only eight experts repeated.
+    async fn wide_offsets<R: AxisName>(device: &mut Device, ranks: &HbmTensor<i32, Chips, m![E]>) {
+        for distinct in [1, R::SIZE, 16] {
+            let mut seen = [0; E::SIZE];
+            let mut input = Vec::new();
+            let mut expected = Vec::new();
+            for r in 0..R::SIZE {
+                let bank = if r < distinct { r % 16 } else { 0 };
+                for k in 0..Eight::SIZE {
+                    let e = bank * Eight::SIZE + k;
+                    input.extend([e as i32, 0]);
+                    expected.push(((e * R::SIZE + seen[e]) * Hidden::SIZE * 2) as i32);
+                    seen[e] += 1;
+                }
+            }
+            let groups = seen.map(|n| n.div_ceil(8) as i32);
+            let ids = replicated(device, &input).await;
+            check_offsets::<R>(device, &ids, ranks, &expected, &groups, 8).await;
+        }
+    }
+
+    async fn decode_offsets<R: AxisName>(
+        device: &mut Device,
+        ranks: &HbmTensor<i32, Chips, m![E]>,
+        width: usize,
+    ) {
+        let slots = R::SIZE * Eight::SIZE;
+        let step = if width == 8 { 16 } else { 8 };
+        for (spread, pin) in [7, 13, 25, 127]
+            .into_iter()
+            .map(|n| (n, true))
+            .chain((slots + 1 - step..=slots).map(|n| (n, false)))
+        {
+            let mut seen = [0; E::SIZE];
+            let mut input = Vec::new();
+            let mut expected = Vec::new();
+            for r in 0..R::SIZE {
+                for k in 0..Eight::SIZE {
+                    let e = if !pin {
+                        (r * Eight::SIZE + k) % spread
+                    } else if k == 0 {
+                        0
+                    } else {
+                        1 + (r * 9 + k - 1) % spread
+                    };
+                    input.extend([e as i32, 0]);
+                    // At width four every expert evaluates all rows in place.
+                    let lane = if width == 4 { r } else { seen[e] };
+                    expected.push(((e * R::SIZE + lane) * Hidden::SIZE * 2) as i32);
+                    seen[e] += 1;
+                }
+            }
+            let groups = seen.map(|n| n.div_ceil(width) as i32);
+            if !pin {
+                assert_eq!(groups.iter().sum::<i32>() as usize, spread);
+            }
+            let ids = replicated(device, &input).await;
+            check_offsets::<R>(device, &ids, ranks, &expected, &groups, width).await;
+        }
+    }
+
+    /// Occupied slabs are packed by expert with one reciprocal offset per
+    /// group. Unused tail slots must not index outside the expert bank.
+    async fn check_offsets<R: AxisName>(
+        device: &mut Device,
+        ids: &HbmTensor<i32, Chips, m![R,Eight,1#2]>,
+        ranks: &HbmTensor<i32, Chips, m![E]>,
+        expected: &[i32],
+        groups: &[i32; E::SIZE],
+        width: usize,
+    ) {
+        let (compact, iterations, factors) = launch(place_compact, (&mut *device, ids, ranks))
+            .await
+            .unwrap();
+        let compact = compact
+            .to_host::<m![{ Chips }, R, Eight]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let iterations = iterations
+            .to_host::<m![{ Chips }, 1]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let factors = factors
+            .to_host::<m![{ Chips }, E, Eight % 2]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let mut starts = [0; E::SIZE];
+        let mut ordered = Vec::new();
+        for (e, n) in groups.iter().enumerate() {
+            starts[e] = ordered.len() * width;
+            ordered.extend(std::iter::repeat_n((e * 32) as i32, *n as usize));
+        }
+        for chip in 0..4 {
+            let step = if width == 16 { 16 } else { 8 };
+            assert_eq!(iterations[chip], ordered.len().div_ceil(step) as i32);
+            assert!(
+                factors[chip * 256 + ordered.len()..(chip + 1) * 256]
+                    .iter()
+                    .all(|offset| *offset == 0)
+            );
+            assert_eq!(&factors[chip * 256..chip * 256 + ordered.len()], &ordered);
+            for (slot, &offset) in expected.iter().enumerate() {
+                let row = offset as usize / (Hidden::SIZE * 2);
+                let packed = starts[row / R::SIZE] + row % R::SIZE;
+                assert_eq!(
+                    compact[chip * expected.len() + slot],
+                    (packed * Hidden::SIZE * 2) as i32,
+                    "chip {chip} slot {slot}"
+                );
+            }
+        }
+    }
+
+    #[device(chip = 4)]
+    fn place_split<R: AxisName>(
+        device: &mut Device,
+        ids: &HbmTensor<i32, Chips, m![R,Eight,1#2]>,
+        ranks: &HbmTensor<i32, Chips, m![E]>,
+    ) -> (
+        HbmTensor<i32, Chips, m![R, Eight]>,
+        HbmTensor<i32, Chips, m![1]>,
+        HbmTensor<i32, Chips, m![1]>,
+        HbmTensor<i32, Chips, m![E, Eight % 2]>,
+        HbmTensor<i32, Chips, m![E, Eight % 2]>,
+    ) {
+        super::check_split::<R, Hidden>(device, ids, ranks)
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn split_dispatch_matches_serial_prefix() {
+        let mut device = crate::tests::open(place_split.topology());
+        check_split::<TestRows>(&mut device).await;
+        check_split::<Width<256>>(&mut device).await;
+        check_split::<Width<512>>(&mut device).await;
+        check_split::<Width<1024>>(&mut device).await;
+    }
+
+    async fn check_split<R: AxisName>(device: &mut Device) {
+        let ranks = replicated(device, &(0..128).rev().collect::<Vec<i32>>()).await;
+        // Exercise step and padding limits, including split pairs at 1,024 rows.
+        let width = if R::SIZE == 1024 { 64 } else { 32 };
+        let max_pairs = match R::SIZE {
+            512 | 1024 => 192,
+            _ => 128,
+        };
+        let half = width / 2;
+        let blocks = |len: usize| (len + half - 1) / width;
+
+        let cases = match R::SIZE {
+            1024 => 18,
+            512 => 12,
+            _ => 10,
+        };
+        for seed in 0..cases {
+            let mut seen = [0usize; 128];
+            let mut input = Vec::new();
+            let mut expected = Vec::new();
+            for r in 0..R::SIZE {
+                for k in 0..8 {
+                    let slot = r * 8 + k;
+                    let e = match seed {
+                        // Eight choices per row, separated by 1,024 assignments.
+                        16 | 17 => match k * 1024 + r {
+                            x @ 0..3056 => x % 61,
+                            x @ 3056..6932 => 61 + (x - 3056) % 51,
+                            x @ 6932..7232 => 112 + (x - 6932) % 15,
+                            _ => 127,
+                        },
+                        15 if slot < 88 * 84 => slot % 88,
+                        15 => 88 + (slot - 88 * 84) % 40,
+                        14 if slot < 128 => slot,
+                        14 if slot < 128 + 102 * 32 => (slot - 128) % 102,
+                        14 => (slot - 128 - 102 * 32) % 75,
+                        12 if slot < 128 * 33 => slot % 128,
+                        12 => (slot - 128 * 33) % 62,
+                        13 if slot < 128 * 16 => slot % 128,
+                        13 => (slot - 128 * 16) % 96,
+                        10 if slot < 128 * 17 => slot % 128,
+                        10 => (slot - 128 * 17) % 60,
+                        11 if slot < 128 => slot,
+                        11 if slot < 128 + 106 * 16 => (slot - 128) % 106,
+                        11 => (slot - 128 - 106 * 16) % 71,
+                        9 if slot < 97 * 17 => slot % 97,
+                        9 if slot < 97 * 17 + 18 * 16 => (slot - 97 * 17) % 18,
+                        9 => 97 + (slot - 97 * 17 - 18 * 16) % 31,
+                        8 if slot < 113 * 17 => slot % 113,
+                        8 if k >= 4 => k - 4,
+                        8 => 113 + (4 * r + k) % 15,
+                        7 => slot % 127,
+                        6 if slot < 119 * 17 => slot % 119,
+                        6 => 119 + (slot - 119 * 17) % 9,
+                        5 if r < 255 => slot % 120,
+                        5 => 120 + k,
+                        0 => k,
+                        1 => (r * 37 + k * 3) % 128,
+                        2 if r <= R::SIZE / 2 => (r * 17 + k * 29) % 128,
+                        2 => k * 16,
+                        3 => (r * 19 + k * 17) % 113,
+                        _ if k == 0 => 127,
+                        _ => (r * 17 + k * 29) % 127,
+                    };
+                    // Seed 17 retains one wide group and spills 28 halves for expert 111.
+                    let e = match (seed, e) {
+                        (17, 111) => 127,
+                        (17, 127) => 111,
+                        _ => e,
+                    };
+                    input.extend([e as i32, 0]);
+                    expected.push((e, seen[e]));
+                    seen[e] += 1;
+                }
+            }
+            let ids: HbmTensor<i32, Chips, m![R,Eight,1#2]> = replicated(device, &input).await;
+            let (a, n, m, f, h) = launch(place_split, (&mut *device, &ids, &ranks))
+                .await
+                .unwrap();
+            let a = a
+                .to_host::<m![{ Chips }, R, Eight]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let n = n
+                .to_host::<m![{ Chips }, 1]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let m = m
+                .to_host::<m![{ Chips }, 1]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let f = f
+                .to_host::<m![{ Chips }, E, Eight % 2]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let h = h
+                .to_host::<m![{ Chips }, E, Eight % 2]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let mut start = [0; 128];
+            let mut tail = [0; 128];
+            let mut large = Vec::new();
+            let mut small = Vec::new();
+
+            let total: usize = seen.iter().map(|&len| blocks(len)).sum();
+            let tails = seen.iter().filter(|&&n| n > blocks(n) * width).count();
+            let groups = total + tails;
+            // Splitting the final partial packet of pairs saves one large
+            // step when every extra group fits in a vacant slot.
+            let capacity = if R::SIZE == 1024 && total % 16 <= groups.next_multiple_of(16) - groups
+            {
+                total / 16 * 16
+            } else {
+                total.next_multiple_of(16)
+            };
+            let mut spare = capacity.saturating_sub(total);
+            let mut limits = [0; 128];
+            for (e, len) in seen.iter().enumerate() {
+                start[e] = large.len() * width;
+                tail[e] = small.len() * half;
+                let orphan = usize::from(*len > blocks(*len) * width);
+                let extra = spare.min(orphan);
+                spare -= extra;
+                let wanted = blocks(*len) + extra;
+                let paired = wanted.min(capacity - large.len());
+                let split = wanted - paired;
+                limits[e] = width * paired;
+                large.extend(std::iter::repeat_n(e as i32 * 32, paired));
+                small.extend(std::iter::repeat_n(
+                    e as i32 * 32,
+                    orphan - extra + 2 * split,
+                ));
+            }
+            assert_eq!(large.len().div_ceil(16), capacity / 16);
+            assert_eq!(
+                large.len().div_ceil(16) + small.len().div_ceil(16),
+                groups.div_ceil(16)
+            );
+            if R::SIZE == 1024 {
+                assert_eq!(
+                    2 * large.len().div_ceil(16) + small.len().div_ceil(16),
+                    (2 * total + tails).div_ceil(16)
+                );
+            }
+            assert!(large.len() <= max_pairs);
+            let counts = (total, large.len(), small.len());
+            match (R::SIZE, seed) {
+                (1024, 12) => assert_eq!(counts, (190, 190, 0)),
+                (1024, 13) => assert_eq!(counts, (96, 96, 128)),
+                (1024, 14) => assert_eq!(counts, (177, 176, 28)),
+                (1024, 15) => assert_eq!(counts, (88, 80, 144)),
+                (1024, 16 | 17) => assert_eq!(counts, (127, 112, 96)),
+                (512, 10) => assert_eq!(counts, (188, 188, 0)),
+                (512, 11) => assert_eq!(counts, (177, 192, 7)),
+                (256, 5) => assert_eq!((large.len(), small.len()), (128, 0)),
+                (256, 9) => assert_eq!(counts, (97, 112, 34)),
+                _ => {}
+            }
+            for chip in 0..4 {
+                assert_eq!(n[chip], large.len().div_ceil(16) as i32);
+                assert_eq!(m[chip], small.len().div_ceil(16) as i32);
+                for (table, groups) in [(&f, &large), (&h, &small)] {
+                    let entries = &table[chip * 256..(chip + 1) * 256];
+                    assert_eq!(&entries[..groups.len()], groups);
+                    assert!(entries[groups.len()..].iter().all(|&x| x == 0));
+                }
+                assert!(
+                    (2 * n[chip] + m[chip]) * 16
+                        <= match R::SIZE {
+                            512 | 1024 => 400,
+                            _ => 288,
+                        }
+                );
+                for (i, &(e, x)) in expected.iter().enumerate() {
+                    let limit = limits[e];
+                    let packed = if x < limit {
+                        let r = start[e] + x;
+                        let step = width * 16;
+                        (max_pairs / 16 - r / step) * step + r % step
+                    } else {
+                        tail[e] + x - limit
+                    };
+                    assert_eq!(
+                        a[chip * expected.len() + i],
+                        (packed * 12288) as i32,
+                        "seed {seed} index {i} chip {chip} e {e} rank {x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Each active slice owns one expert. The eight choices in each input
 /// row form a packet, scanned across rows with one carry per choice.
 /// Top-k selects distinct IDs, so at most one lane matches this expert.
@@ -722,35 +1131,6 @@ fn blend<R: AxisName>(device: &mut Device, mask: &Hits<R>, shifted: &Running<R>)
     }
 }
 
-#[cfg(feature = "test-support")]
-/// Test the same scan with a full allocation of R rows per expert.
-pub fn dispatch<R: AxisName, H: AxisName>(
-    device: &mut Device,
-    ids: &Indices<R, Eight, Chips>,
-    ranks: &HbmTensor<i32, Chips, m![E]>,
-) -> (Offsets<R>, Blocks) {
-    let ids = ids.to_dm(&mut device.tdma);
-    let (mask, running) = row_counts::<R>(device, &ids, ranks);
-    let counts = groups::<R, 4>(device, &running);
-    let rank: Word = ranks.to_dm(&mut device.tdma);
-    let starts: Word = device
-        .main
-        .begin(rank.view())
-        .fetch::<m![1], m![1#2]>()
-        .collect::<m![1], m![1#8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_logic(LogicBinaryOpI32::BitXor, 127)
-        .vector_fxp(FxpBinaryOp::MulInt, R::SIZE as i32)
-        .vector_final()
-        .commit_trim::<m![1#2]>()
-        .commit();
-    (
-        offsets::<R, H>(device, &mask, &running, &starts),
-        counts.to_hbm(&mut device.tdma),
-    )
-}
-
 /// Four input rows fit in one group for every selected expert. Group
 /// occupancy is a single bit, and the output row is always the input
 /// position. No per-expert row prefix or input scatter is necessary.
@@ -1053,8 +1433,8 @@ pub(super) fn reduced<H: AxisName, C: M, S: M, W: M>(
 }
 
 /// Expose the compact dispatch without running projections in the device test.
-#[cfg(feature = "test-support")]
-pub fn check_compact<R: AxisName, H: AxisName>(
+#[cfg(test)]
+fn check_compact<R: AxisName, H: AxisName>(
     device: &mut Device,
     ids: &Indices<R, Eight, Chips>,
     ranks: &HbmTensor<i32, Chips, m![E]>,
@@ -1068,7 +1448,7 @@ pub fn check_compact<R: AxisName, H: AxisName>(
     (offsets, n, factor_table(device, &transfers))
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(test)]
 fn factor_table(
     device: &mut Device,
     transfers: &Transfers,
@@ -1084,8 +1464,8 @@ fn factor_table(
     packed.to_hbm(&mut device.tdma)
 }
 
-#[cfg(feature = "test-support")]
-pub fn check_split<R: AxisName, H: AxisName>(
+#[cfg(test)]
+fn check_split<R: AxisName, H: AxisName>(
     device: &mut Device,
     ids: &Indices<R, Eight, Chips>,
     ranks: &HbmTensor<i32, Chips, m![E]>,
