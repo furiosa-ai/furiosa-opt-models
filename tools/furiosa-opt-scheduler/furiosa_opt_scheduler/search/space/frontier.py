@@ -89,6 +89,7 @@ def dom_items(a: tuple[work.Item, ...], b: tuple[work.Item, ...]) -> bool:
                 ia.dtype is not ib.dtype
                 or ia.unit is not ib.unit
                 or ia.inter_slice != ib.inter_slice
+                or ia.occupies_ve != ib.occupies_ve
                 or ia.active_slices != ib.active_slices
                 or (ia.rows is None) != (ib.rows is None)
                 or (ia.fetch is None) != (ib.fetch is None)
@@ -119,6 +120,7 @@ def dom_items(a: tuple[work.Item, ...], b: tuple[work.Item, ...]) -> bool:
         if isinstance(ia, work.Te) and isinstance(ib, work.Te):
             if (
                 ia.dtype is not ib.dtype
+                or ia.unit is not ib.unit
                 or ia.in_rows != ib.in_rows
                 or (ia.slice_bytes is None) != (ib.slice_bytes is None)
             ):

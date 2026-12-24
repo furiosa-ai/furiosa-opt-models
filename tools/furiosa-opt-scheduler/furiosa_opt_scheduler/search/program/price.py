@@ -108,7 +108,9 @@ def item_engines(
     for it in items:
         match it:
             case work.Dpe():
-                engs.update((ResourceId.MAIN, ResourceId.DPE, ResourceId.VE, ResourceId.DM_PORT))
+                engs.update((ResourceId.MAIN, ResourceId.DPE, ResourceId.DM_PORT))
+                if it.occupies_ve:
+                    engs.add(ResourceId.VE)
                 if it.fetch is not None:
                     engs.add(ResourceId.SWITCH)
             case work.Ve():
@@ -117,7 +119,7 @@ def item_engines(
                 if it.inter_slice:
                     engs.add(ResourceId.SWITCH)
             case work.Te():
-                engs.add(ResourceId.SUB if tu is ComputeUnit.SUB else ResourceId.MAIN)
+                engs.add(ResourceId.SUB if (tu or it.unit) is ComputeUnit.SUB else ResourceId.MAIN)
             case work.Hbm():
                 if it.channel is Engine.PDMA:
                     engs.update((ResourceId.PDMA, ResourceId.HBM_BUS, ResourceId.DM_PORT))
@@ -147,12 +149,17 @@ def item_engines(
                 else:
                     engs.update((ResourceId.TDMA, ResourceId.DMA_FIFO))
             case work.Link():
-                engs.update(
-                    (
-                        ResourceId.PCIE,
-                        ResourceId.TDMA if it.channel is Engine.TDMA else ResourceId.PDMA,
-                    )
+                ch = (
+                    Engine.PDMA
+                    if isinstance(method, mt.PdmaMethod)
+                    else Engine.TDMA
+                    if isinstance(method, mt.TdmaMethod)
+                    else it.channel
                 )
+                if ch is Engine.TDMA:
+                    engs.update((ResourceId.PCIE, ResourceId.TDMA, ResourceId.MAIN))
+                else:
+                    engs.update((ResourceId.PCIE, ResourceId.PDMA))
     return frozenset(engs)
 
 
@@ -169,10 +176,14 @@ def price_items(
     for it in items:
         cur = it.scale(ratio) if ratio != 1.0 else it
         if tu is not None and (
-            isinstance(cur, work.Switch | work.Ve)
+            isinstance(cur, work.Switch | work.Ve | work.Te)
             or (isinstance(cur, work.Sram) and cur.slice_bytes is not None)
         ):
             cur = replace(cur, unit=tu)
+        if isinstance(cur, work.Link) and isinstance(method, mt.TdmaMethod | mt.PdmaMethod):
+            ch = Engine.PDMA if isinstance(method, mt.PdmaMethod) else Engine.TDMA
+            kd = work.LinkKind.PCIE if ch is Engine.PDMA else work.LinkKind.CHIP_SYNC
+            cur = replace(cur, channel=ch, kind=kd)
         dur = duration(cur, MemoryContention.UNCONTENDED, machine, compiler)
         by_eng[cur.engine] = by_eng.get(cur.engine, Interval.ZERO) + dur
     total = Interval.ZERO

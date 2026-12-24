@@ -257,12 +257,24 @@ def expand(
                                 max(1, a_dm.slice_size(eff_a)), st.method.tu, slice1=sw.slice1,
                             ),
                         )  # fmt: skip
-                if unit is not None and isinstance(s_it, work.Dpe | work.Ve | work.Switch):
+                if unit is not None and isinstance(
+                    s_it, work.Dpe | work.Ve | work.Te | work.Switch
+                ):
                     s_it = (
                         replace(s_it, unit=unit, fetch=replace(s_it.fetch, unit=unit))
                         if isinstance(s_it, work.Dpe) and s_it.fetch is not None
                         else replace(s_it, unit=unit)
                     )
+                if isinstance(s_it, work.Link) and isinstance(
+                    st.method, mt.TdmaMethod | mt.PdmaMethod
+                ):
+                    ch = (
+                        work.Engine.PDMA
+                        if isinstance(st.method, mt.PdmaMethod)
+                        else work.Engine.TDMA
+                    )
+                    kd = work.LinkKind.PCIE if ch is work.Engine.PDMA else work.LinkKind.CHIP_SYNC
+                    s_it = replace(s_it, channel=ch, kind=kd)
                 built.append(s_it)
             it_cache[ck] = cached = tuple(built)
         e0 = len(events)

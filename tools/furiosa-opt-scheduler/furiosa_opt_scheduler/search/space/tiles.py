@@ -160,6 +160,8 @@ def fold_tiles(
         for vid in sorted(info.val_ids)
         if not isinstance(vt := ir.values[vid], sc.Hbm | sc.Opaque) and sym in vt.axes()
     )
+    if not touched:
+        return pure_space(base)
     hbm_caps = {
         ht.element.left.size
         for op in fold_ops

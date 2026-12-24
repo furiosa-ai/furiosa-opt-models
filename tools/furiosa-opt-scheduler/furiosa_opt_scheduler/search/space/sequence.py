@@ -204,9 +204,17 @@ def shift_caps(ir: sc.ScheduleIr, visa: VisaIr, envelope: Envelope) -> dict[sc.O
 
     def blocked(op: sc.Op, *, allow_ct: bool = False, vrf_ok: bool = False) -> bool:
         ow = visa.ops.get(op.id)
+        hbm_out = any(isinstance(ir.values[v], sc.Hbm) for v in op.outs)
+        link_ok = (
+            op.is_transfer
+            and allow_ct
+            and isinstance(op.method, mt.PdmaMethod | mt.TdmaMethod)
+            and ow is not None
+            and any(isinstance(it, work.Link) for it in ow.items)
+        )
         return (
             bool(op.aliases)
-            or any(isinstance(ir.values[v], sc.Hbm) for v in op.outs)
+            or (hbm_out and not link_ok)
             or (not vrf_ok and any(isinstance(ir.values[v], sc.Vrf) for v in op.outs))
             or (
                 not allow_ct
@@ -318,9 +326,36 @@ def shift_caps(ir: sc.ScheduleIr, visa: VisaIr, envelope: Envelope) -> dict[sc.O
                             pre_ct.add(oid)
             for oid in prefix:
                 caps[oid] = max(caps[oid], 2 if oid in pre_ct else 1)
-        elif info.depth == 0:
+        else:
             min_ext = envelope.min_extent(info.axis, 1)
             if fold_trips(raw_f, {info.axis: min_ext}, {}, ir) < 2:
+                continue
+            bdefs = (
+                frozenset(v for o in info.direct_op_ids for v in ops_by[o].outs) | info.carry_params
+            )
+            fcons: dict[sc.ValId, list[sc.Op]] = {}
+            for oid in info.direct_op_ids:
+                for v in opd.op_vals(cop := ops_by[oid]):
+                    fcons.setdefault(v, []).append(cop)
+            for oid in info.direct_op_ids:
+                op, vargs = ops_by[oid], opd.op_vals(ops_by[oid])
+                cops = [c for v in op.outs for c in fcons.get(v, ())]
+                has_i = any(
+                    isinstance(a, sc.Idx)
+                    and isinstance(a.index, sc.Loop)
+                    and a.index.var == info.var
+                    for a in op.args
+                )
+                if (
+                    has_i
+                    and cops
+                    and not (bdefs & set(vargs))
+                    and not blocked(op, allow_ct=True)
+                    and not any(v in info.carry_results for v in op.outs)
+                    and not any(v in info.carry_params for v in vargs)
+                ):
+                    caps[oid] = max(caps[oid], 1)
+            if info.depth != 0:
                 continue
             big_dm_lim = leg.large_dm_scratch_limit()
             big_pos = next(

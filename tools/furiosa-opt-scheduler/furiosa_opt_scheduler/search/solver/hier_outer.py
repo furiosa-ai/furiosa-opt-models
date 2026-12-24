@@ -128,6 +128,8 @@ def solve_outer_layer(
         int(ResourceId.MAIN),
         int(ResourceId.SUB),
         int(ResourceId.TDMA),
+        int(ResourceId.PDMA),
+        int(ResourceId.PCIE),
         int(ResourceId.SWITCH),
     )
     all_excl = frozenset(excl_ids)
