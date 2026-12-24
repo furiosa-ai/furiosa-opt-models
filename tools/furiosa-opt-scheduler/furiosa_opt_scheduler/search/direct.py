@@ -9,15 +9,13 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Iterator
 from collections.abc import Mapping as PyMapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from itertools import product
 
 from pydantic import TypeAdapter
 
-from ..cost.fabric import simulate_fluid
-from ..cost.timeline import TimelineSpan
-from ..cost.visa_events import build_event_graph
-from ..ir.visa.program import VisaProgram
+from ..cost.visa_fold import price_resolved_stmts
+from ..ir.visa.program import VisaProgram, resolve_program
 from ..ir.work import Engine
 from ..machine import Compiler, Interval, Machine
 from ..result import Err, Ok, Result
@@ -73,16 +71,6 @@ class Score:
     total: Interval | None = None
     engines: tuple[tuple[Engine, float], ...] = ()
 
-    def finish(self, spans: tuple[TimelineSpan, ...], total: Interval) -> Score:
-        """Adds the makespan and each engine's occupied share of it."""
-        busy = dict.fromkeys(Engine, 0.0)
-        for span in spans:
-            busy[span.engine] += (span.end.midpoint - span.start.midpoint).microseconds
-        makespan = total.midpoint.microseconds or 1.0
-        return replace(
-            self, total=total, engines=tuple((e, us / makespan) for e, us in busy.items())
-        )
-
     @property
     def cost_us(self) -> float:
         return math.inf if self.total is None else self.total.midpoint.microseconds
@@ -115,16 +103,18 @@ class Pricer:
         if picks in self.seen:
             return Ok(self.seen[picks])
         named = dict(zip(self.prog.choices, picks, strict=True))
-        if isinstance(built := build_event_graph(self.prog, named, self.runtime), Err):
-            return built
-        dm = built.value.memory.dm
-        got = Score(picks, dm, max(0, dm - self.compiler.dm_limit(self.machine)))
-        if got.excess == 0:
-            sync = self.compiler.extra_sync.interval
-            run = simulate_fluid(built.value, self.machine, sync, self.compiler)
-            if isinstance(run, Err):
-                return Err(run.error.reason)
-            got = got.finish(*run.value[:2])
+        if isinstance(resolved := resolve_program(self.prog, named), Err):
+            return resolved
+        priced = price_resolved_stmts(resolved.value, self.machine, self.compiler, self.runtime)
+        if isinstance(priced, Err):
+            return priced
+        folded = priced.value
+        excess = max(0, folded.dm_bytes - self.compiler.dm_limit(self.machine))
+        got = (
+            Score(picks, folded.dm_bytes, 0, folded.total, folded.utilization())
+            if excess == 0
+            else Score(picks, folded.dm_bytes, excess)
+        )
         self.seen[picks] = got
         return Ok(got)
 
