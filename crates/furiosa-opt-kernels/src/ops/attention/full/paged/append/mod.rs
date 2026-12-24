@@ -832,12 +832,11 @@ where
                 ),
             );
         }
-        // A chunk holds at most two groups, so the block before any group or remainder tile is the
-        // last group's own fresh panels: their fill layouts carry over from it.
+        // A chunk holds two groups, or one and its remainder tiles, so the block before any of them
+        // is the first group's own fresh panels: each record keeps its fill layouts beside them.
         const _: () = assert!(Query::SIZE <= 2 * TileGroup::SIZE * Rows::SIZE);
-        let mut previous: Kept<KvHeads, Head, Half> = (DmTensor::new(), DmTensor::new());
+        let mut kept: Kept<KvHeads, Head> = (DmTensor::new(), DmTensor::new());
         for r in 0..runs.records::<TileGroup>() {
-            let mut own = (DmTensor::new(), DmTensor::new());
             Grouped::<TileGroup>(PhantomData).forward(
                 &mut *context,
                 (
@@ -846,13 +845,11 @@ where
                     committed,
                     epoch.record::<TileGroup>(r),
                     ((boundary, &mut *state), keeps),
-                    (&mut own, &previous),
+                    (&mut kept, r * TileGroup::SIZE),
                 ),
             );
-            previous = own;
         }
         for r in 0..runs.records::<SingleTile>() {
-            let mut own = (DmTensor::new(), DmTensor::new());
             Grouped::<SingleTile>(PhantomData).forward(
                 &mut *context,
                 (
@@ -861,7 +858,7 @@ where
                     committed,
                     epoch.record::<SingleTile>(r),
                     ((boundary, &mut *state), keeps),
-                    (&mut own, &previous),
+                    (&mut kept, TileGroup::SIZE + r),
                 ),
             );
         }
@@ -898,10 +895,7 @@ impl<
         Committed<'_, KvHeads, Head, W>,
         Record,
         ((&H, &mut S), usize),
-        (
-            &mut Kept<KvHeads, Head, T::Fresh>,
-            &Kept<KvHeads, Head, Half>,
-        ),
+        (&mut Kept<KvHeads, Head>, usize),
     )> for Grouped<T>
 where
     H: for<'s> Module<&'s mut S, Output = ()>,
@@ -911,7 +905,7 @@ where
     fn forward(
         &self,
         context: &mut Device,
-        (input, (pool, output), (runs, last), record, boundary, (own, previous)): (
+        (input, (pool, output), (runs, last), record, boundary, (kept, slot)): (
             &Input<'_, KvHeads, Groups, Head, All, W>,
             (
                 (&Gather, Layer<&Blocks<KvHeads, Head>>),
@@ -920,17 +914,15 @@ where
             Committed<'_, KvHeads, Head, W>,
             Record,
             ((&H, &mut S), usize),
-            (
-                &mut Kept<KvHeads, Head, T::Fresh>,
-                &Kept<KvHeads, Head, Half>,
-            ),
+            (&mut Kept<KvHeads, Head>, usize),
         ),
     ) {
         let first = record.first();
-        let mut source = Load {
+        let mut source = Load::<_, _, _, _, _, T::Fresh> {
             input,
             start: input.start + first * 128,
-            kept: own,
+            kept: (&mut *kept, slot),
+            block: PhantomData,
             record,
             tile: 0,
         };
@@ -958,7 +950,7 @@ where
                 &mut *context,
                 (
                     input.attention,
-                    &mut Reuse::<KvHeads, Head, _>(previous),
+                    &mut Reuse::<KvHeads, Head, _>(&*kept, 0, PhantomData),
                     &queries,
                     (&mut carry, &mut running),
                 ),
@@ -1410,21 +1402,21 @@ impl<
     }
 }
 
-/// A block's panels in the layouts their register-file fills read, kept for another group.
-type Kept<KvHeads, Head, P> = (
+/// A chunk's fresh panels in the layouts their register-file fills read, a slot a panel.
+type Kept<KvHeads, Head> = (
     DmTensor<
         bf16,
         Chip,
         Cluster<KvHeads>,
         fresh::Switched<KvHeads, Head>,
-        m![{ Panels<P> }, Cache % 8, Head % 32],
+        m![{ Panels<Wide> }, Cache % 8, Head % 32],
     >,
     DmTensor<
         bf16,
         Chip,
         Cluster<KvHeads>,
         fresh::ValueSlice<KvHeads, Head>,
-        m![{ Panels<P> }, Head % 16, Cache % 16],
+        m![{ Panels<Wide> }, Head % 16, Cache % 16],
     >,
 );
 type KeptPanel<P> = m![{ Symbol<<P as Panel>::Span> } = 1 # ({ Symbol<<P as Panel>::Span> })];
@@ -1436,8 +1428,8 @@ trait Source<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> {
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head>;
 }
 
-/// The fresh rows from `start`, loaded and relaid once, their fill layouts kept in `kept` for a
-/// later block to [`Reuse`]; panel `s` is tile `tile + s` of `record`.
+/// The fresh rows from `start`, loaded and relaid once, their fill layouts kept in `kept` from
+/// a slot on for a later block to [`Reuse`]; panel `s` is tile `tile + s` of `record`.
 struct Load<
     'a,
     'b,
@@ -1450,7 +1442,8 @@ struct Load<
 > {
     input: &'a Input<'b, KvHeads, Groups, Head, All, W>,
     start: usize,
-    kept: &'a mut Kept<KvHeads, Head, P>,
+    kept: (&'a mut Kept<KvHeads, Head>, usize),
+    block: PhantomData<P>,
     record: Record,
     tile: usize,
 }
@@ -1472,11 +1465,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
                 staged.view(),
                 self.kept
                     .0
+                    .0
                     .view_mut()
-                    .tile::<Panels<P>, 1, m![{ KeptSlot<P> }, Cache % 8, Head % 32]>(s),
+                    .tile::<Panels<Wide>, 1, m![{ KeptSlot<Wide> }, Cache % 8, Head % 32]>(
+                        self.kept.1 + s,
+                    ),
             ),
         );
-        Reuse::<KvHeads, Head, P>(&*self.kept).key(context, s)
+        Reuse::<KvHeads, Head, P>(&*self.kept.0, self.kept.1, PhantomData).key(context, s)
     }
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
         let values = Cache::rows(self.input.value, self.start + s * 128);
@@ -1504,17 +1500,24 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, All: AxisName, W: Axis
             (
                 staged.view(),
                 self.kept
+                    .0
                     .1
                     .view_mut()
-                    .tile::<Panels<P>, 1, m![{ KeptSlot<P> }, Head % 16, Cache % 16]>(s),
+                    .tile::<Panels<Wide>, 1, m![{ KeptSlot<Wide> }, Head % 16, Cache % 16]>(
+                        self.kept.1 + s,
+                    ),
             ),
         );
-        Reuse::<KvHeads, Head, P>(&*self.kept).value(context, s)
+        Reuse::<KvHeads, Head, P>(&*self.kept.0, self.kept.1, PhantomData).value(context, s)
     }
 }
 
-/// Panels another group's block already relaid, filled straight from their kept layouts.
-struct Reuse<'a, KvHeads: AxisName, Head: AxisName, P: Panel>(&'a Kept<KvHeads, Head, P>);
+/// A block's panels already relaid, filled straight from their kept layouts from a slot on.
+struct Reuse<'a, KvHeads: AxisName, Head: AxisName, P: Panel>(
+    &'a Kept<KvHeads, Head>,
+    usize,
+    PhantomData<P>,
+);
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHeads, Groups, Head, P>
     for Reuse<'_, KvHeads, Head, P>
 {
@@ -1525,7 +1528,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHea
             self.0
                 .0
                 .view()
-                .tile::<Panels<P>, 1, m![{ KeptPanel<P> }, Cache % 8, Head % 32]>(s),
+                .tile::<Panels<Wide>, 1, m![{ KeptPanel<Wide> }, Cache % 8, Head % 32]>(self.1 + s),
         )
     }
     fn value(&mut self, context: &mut Device, s: usize) -> fresh::Values<KvHeads, Groups, Head> {
@@ -1535,7 +1538,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, P: Panel> Source<KvHea
             self.0
                 .1
                 .view()
-                .tile::<Panels<P>, 1, m![{ KeptPanel<P> }, Head % 16, Cache % 16]>(s),
+                .tile::<Panels<Wide>, 1, m![{ KeptPanel<Wide> }, Head % 16, Cache % 16]>(
+                    self.1 + s,
+                ),
         )
     }
 }
