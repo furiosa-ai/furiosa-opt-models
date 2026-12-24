@@ -27,10 +27,10 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.registry import initialize_model
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
+from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 Array: TypeAlias = npt.NDArray[np.float32] | npt.NDArray[np.uint16]
 

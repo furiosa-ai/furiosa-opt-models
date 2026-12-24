@@ -30,13 +30,13 @@ from integrations.h3 import JIT_SCRIPT_DEPRECATION
 from integrations.h3 import checkpoint as resolve_checkpoint
 from torch import nn
 
-from furiosa_opt_engine.diffusion.minimax_h3 import prepare_transformer
+from furiosa_opt_models.diffusion.minimax_h3 import prepare_transformer
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.worker.utils import StepRequestState
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 pytestmark = [
     pytest.mark.local_checkpoint,
@@ -231,7 +231,7 @@ def h3_pipeline(local_checkpoint: Path, h3_distributed: None) -> Iterator[Loaded
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.vllm_config import create_base_diffusion_vllm_config
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.omni.components import Adapter, compose, construct
     from furiosa_opt_vllm.omni.pipeline import Runner, directory
 

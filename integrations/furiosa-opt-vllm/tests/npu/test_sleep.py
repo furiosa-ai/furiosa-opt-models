@@ -17,7 +17,7 @@ from safetensors.torch import load, save
 from typing_extensions import TypedDict
 from vllm import LLM, SamplingParams
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 if TYPE_CHECKING:
     from collections.abc import Generator

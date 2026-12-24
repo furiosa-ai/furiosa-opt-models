@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
-import furiosa_opt_engine as engine
-import furiosa_opt_engine.speculative as engine_speculative
+import furiosa_opt_models as engine
+import furiosa_opt_models.speculative as engine_speculative
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder

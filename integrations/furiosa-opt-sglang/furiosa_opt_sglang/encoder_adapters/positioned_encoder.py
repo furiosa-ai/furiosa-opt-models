@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import torch
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 POSITION_COMPONENTS = 2
 DEFAULT_VIDEO_FRAME_COUNT = 32

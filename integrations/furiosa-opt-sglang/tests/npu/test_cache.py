@@ -32,7 +32,7 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     import torch
     from transformers import AutoConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.cache import Cache, Pages
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 
@@ -70,7 +70,7 @@ def follow_layout(checkpoint: str, revision: str) -> None:
     import torch
     from transformers import AutoConfig, AutoTokenizer
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.cache import Cache, Pages
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 

@@ -155,6 +155,6 @@ Opening a `Decoder` returns one `Decoder<Storage>` handle whatever its model, so
 The engine runs a loaded tree directly with `launch(entry::one, (device, &module, args))` (or `entry::four` on four chips).
 Submitting that launch returns once the device accepts it, and its output stays a device tensor.
 A decoder's call is one launch of its root: Qwen3's causal model runs its base model's loops, then its greedy head on the rows its requests keep.
-[Architecture](../design/architecture.md#4-models-host-composition) states the engine's guarantees.
+[Architecture](../design/architecture.md#2-host-serving-furiosa-opt-models) states the engine's guarantees.
 
 To write an operation that has no kernel yet, see [Writing a kernel](kernel.md).

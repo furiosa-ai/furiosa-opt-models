@@ -15,12 +15,12 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 
-from furiosa_opt_engine.diffusion.minimax_h3 import COMPONENTS, REVISION
+from furiosa_opt_models.diffusion.minimax_h3 import COMPONENTS, REVISION
 
 from .components import Component, compose, construct
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
@@ -29,7 +29,7 @@ def build(*, od_config: OmniDiffusionConfig) -> nn.Module:
     One framework worker drives all four chips. The engine streams the text encoder beside
     resident denoiser/decoders; component views keep this same pipeline and context alive.
     """
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     assert od_config.model is not None
     if od_config.model_class_name == "MiniMaxH3Pipeline":
@@ -164,7 +164,7 @@ def fetch(od_config: OmniDiffusionConfig, path: Path) -> None:
 @contextmanager
 def configured(path: Path) -> Generator[engine.Checkpoint, None, None]:
     """The pipeline's JSON configuration, isolated from any cached weight files or indexes."""
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     with tempfile.TemporaryDirectory() as temporary:
         metadata = Path(temporary)

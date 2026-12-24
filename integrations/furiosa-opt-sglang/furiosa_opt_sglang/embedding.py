@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 import torch
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, pool_hidden_states
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Batch
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import Batch
 from furiosa_opt_sglang.generation import integers, sequence
 
 if TYPE_CHECKING:

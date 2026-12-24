@@ -10,8 +10,8 @@ from typing import cast
 
 import pytest
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.speculative import DraftSession
+import furiosa_opt_models as engine
+from furiosa_opt_models.speculative import DraftSession
 from furiosa_opt_vllm.admission import Draft
 from furiosa_opt_vllm.checkpoint import Location
 from furiosa_opt_vllm.decoder import Decoder

@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @final
@@ -51,7 +51,7 @@ class EncoderModel:
         checkpoint: engine.Checkpoint,
     ) -> tuple[engine.Vision[engine.Storage] | None, engine.Audio[engine.Storage] | None]:
         """Open the vision and audio encoders supported by `checkpoint` in `Storage`."""
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         vision: engine.Vision[engine.Storage] | None = None
         audio: engine.Audio[engine.Storage] | None = None
@@ -126,7 +126,7 @@ def load_encoder_model(
             device_config=device_config,
         )
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import checkout
     from furiosa_opt_sglang.decoder import PES, Location
 
@@ -189,7 +189,7 @@ async def preprocess_media(
 
 
 def _host_rows(rows: Sequence[engine.Tensor[engine.Hbm]], width: int) -> torch.Tensor:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     # Vision and Audio encoders guarantee BF16 [rows, output_width] tensors.
     parts = [(row.buffer, len(row.buffer), row.shape[0]) for row in rows]

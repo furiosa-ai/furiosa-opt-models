@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting

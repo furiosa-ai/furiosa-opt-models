@@ -298,7 +298,7 @@ jobs:
           uv build integrations/furiosa-opt-vllm --wheel --force-pep517 --out-dir products
           uv build integrations/furiosa-opt-sglang --wheel --force-pep517 --out-dir products
 
-          for pkg in furiosa_opt_engine furiosa_opt_vllm furiosa_opt_sglang; do
+          for pkg in furiosa_opt_models furiosa_opt_vllm furiosa_opt_sglang; do
             test -s products/"$pkg"-*.whl
           done
 
@@ -308,7 +308,7 @@ jobs:
           uv pip install -c "$RUNNER_TEMP/dev-constraints.txt" mypy numpy
           uv pip install --no-deps products/*.whl
 
-          python -m mypy.stubtest furiosa_opt_engine
+          python -m mypy.stubtest furiosa_opt_models
 
       - name: Save kernels
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}

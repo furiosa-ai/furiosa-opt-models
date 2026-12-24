@@ -20,7 +20,7 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from typing_extensions import override
 
-from furiosa_opt_engine.batch import Batch
+from furiosa_opt_models.batch import Batch
 from furiosa_opt_sglang.generation import Sampled, integers, sequence
 
 if TYPE_CHECKING:

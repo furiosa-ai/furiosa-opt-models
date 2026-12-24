@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Final
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 PE_COUNT: Final = 8
 

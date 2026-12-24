@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Batch, Call, Row, operand
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import Batch, Call, Row, operand
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation.model import Model
 

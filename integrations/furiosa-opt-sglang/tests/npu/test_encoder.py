@@ -25,7 +25,7 @@ def test_encoder_matches_transformers() -> None:
     """The adapter filters padding and returns live BF16 rows matching Transformers' embedders."""
     from transformers import AutoConfig
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = INVENTORY.snapshot(MODEL)
     config = AutoConfig.from_pretrained(directory)

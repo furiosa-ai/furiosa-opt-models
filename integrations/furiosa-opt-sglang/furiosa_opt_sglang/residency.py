@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, assert_never, cast
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.cache import Cache
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model

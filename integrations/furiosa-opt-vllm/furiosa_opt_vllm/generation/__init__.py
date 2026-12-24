@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
     from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,7 +11,7 @@ from sglang.srt.entrypoints.openai.protocol import RerankContent
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-from furiosa_opt_engine.batch import admit
+from furiosa_opt_models.batch import admit
 from furiosa_opt_sglang.load import is_sequence_classifier
 from furiosa_opt_sglang.platform import Served, Unset
 

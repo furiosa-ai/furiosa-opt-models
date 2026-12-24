@@ -438,7 +438,7 @@ def test_video_postprocessor_config() -> None:
 def test_placement_precedes_checkpoint_load(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     monkeypatch.setattr(h3_config.current_platform, "is_cpu", lambda: True)
 

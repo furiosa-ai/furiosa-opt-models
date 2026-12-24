@@ -12,7 +12,7 @@ from sglang.srt.runtime_context import get_memory, get_schedule
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
-from furiosa_opt_engine.speculative import cache_memory_budget
+from furiosa_opt_models.speculative import cache_memory_budget
 from furiosa_opt_sglang.cache import Allocator, Cache, Pages
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.generation.model import Model

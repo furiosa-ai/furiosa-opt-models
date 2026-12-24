@@ -115,7 +115,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     directory = snapshot_download(
         model, revision=revision, allow_patterns=["*.json", "*.safetensors"]

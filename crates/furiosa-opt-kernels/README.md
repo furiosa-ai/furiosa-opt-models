@@ -8,7 +8,7 @@ Parameters belong to a module, and each call supplies operands and writable stat
 - [Adding a model](https://developer.furiosa.ai/furiosa-opt-models/develop/add-model/)
 - [Model composition](https://developer.furiosa.ai/furiosa-opt-models/develop/compose/)
 - [Testing and benchmarking](https://developer.furiosa.ai/furiosa-opt-models/develop/testing/)
-- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#3-kernels-crate)
+- [Architecture](https://developer.furiosa.ai/furiosa-opt-models/design/architecture/#1-device-kernels-furiosa-opt-kernels)
 
 ## Repository layout
 

@@ -8,7 +8,7 @@ from typing import cast
 
 import pytest
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.decoder import Decoder, Location
 from furiosa_opt_sglang.paging import cache_blocks
 from furiosa_opt_sglang.platform import DRAFT_PLACEMENT_ENV, DraftPlacement, Refused, Standalone

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from vllm.platforms import current_platform
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint, lora, selection
 from furiosa_opt_vllm.admission import encoder_options
 from furiosa_opt_vllm.decoder import PES, Decoder

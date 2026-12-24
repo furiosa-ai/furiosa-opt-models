@@ -20,8 +20,8 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 from vllm.platforms import current_platform
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import PE_COUNT
+import furiosa_opt_models as engine
+from furiosa_opt_models.placement import PE_COUNT
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.admission import DecoderOptions, Refused, decoder_options
 

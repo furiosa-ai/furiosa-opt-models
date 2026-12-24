@@ -9,7 +9,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 __all__ = [
     "AudioOutput",

@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Final, assert_never
 import numpy as np
 import torch
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Call, Row
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import Call, Row
 from furiosa_opt_vllm import embedding, generation
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.generation import Sampled, Scored, paged

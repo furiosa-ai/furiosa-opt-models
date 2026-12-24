@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING, Protocol, cast, final
 import numpy as np
 from vllm import envs
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import draft_device
-from furiosa_opt_engine.speculative import (
+import furiosa_opt_models as engine
+from furiosa_opt_models.placement import draft_device
+from furiosa_opt_models.speculative import (
     DraftRequest,
     DraftSession,
     cache_blocks_for_memory,

@@ -7,9 +7,9 @@ from typing import NoReturn, cast
 
 import pytest
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine import placement
-from furiosa_opt_engine.placement import draft_device
+import furiosa_opt_models as engine
+from furiosa_opt_models import placement
+from furiosa_opt_models.placement import draft_device
 
 
 def target(chips: list[int]) -> engine.Device:

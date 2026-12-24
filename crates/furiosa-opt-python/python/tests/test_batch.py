@@ -6,7 +6,7 @@ from typing import cast
 
 import pytest
 
-import furiosa_opt_engine.batch as batch
+import furiosa_opt_models.batch as batch
 
 
 def test_call_preserves_chunks_and_kept_order() -> None:

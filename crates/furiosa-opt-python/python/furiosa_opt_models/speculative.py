@@ -10,8 +10,8 @@ from typing import Generic, Protocol, TypeAlias, TypeVar, cast, final
 import numpy as np
 from numpy.typing import NDArray
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Call, Row, operand
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import Call, Row, operand
 
 SequenceId = TypeVar("SequenceId", bound=Hashable)
 _Decoder: TypeAlias = (

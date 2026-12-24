@@ -9,10 +9,10 @@ import torch
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
+from furiosa_opt_models.diffusion.minimax_h3 import host_to_tensor, prepare_transformer
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 host_to_torch = partial(

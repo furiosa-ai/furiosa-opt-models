@@ -1,7 +1,7 @@
 //! The type stubs of the `engine` module, for the type checkers of frameworks.
 //!
 //! `src/bin/stub.rs` writes the `.pyi` files that tell a framework's type checker every class and
-//! method of the module, such as the `__init__.pyi` of the wheel's `furiosa_opt_engine` package.
+//! method of the module, such as the `__init__.pyi` of the wheel's `furiosa_opt_models` package.
 //! Each binding registers its stub information as an `inventory` item. Only the crate that submits
 //! the items can gather them, so this crate provides `stub_info`.
 

@@ -10,14 +10,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import operand
+import furiosa_opt_models as engine
+from furiosa_opt_models.batch import operand
 from furiosa_opt_vllm.decoder import RELEASED
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from furiosa_opt_engine.batch import Call
+    from furiosa_opt_models.batch import Call
     from furiosa_opt_vllm.decoder import Decoder
     from furiosa_opt_vllm.runner import Runner
 

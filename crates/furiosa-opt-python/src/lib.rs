@@ -1,5 +1,5 @@
-//! The engine's Python binding, the extension module `furiosa_opt_engine._native` that the
-//! `furiosa_opt_engine` wheel installs: devices, tensors and buffers across `Storage`, `Host`, and
+//! The engine's Python binding, the extension module `furiosa_opt_models._native` that the
+//! `furiosa_opt_models` wheel installs: devices, tensors and buffers across `Storage`, `Host`, and
 //! `Hbm`, checkpoints, model roots (`Decoder`, `CausalLM`, `Classifier`, `Diffusion`, `Vision`,
 //! `Audio`), and decoder batches and caches.
 //!

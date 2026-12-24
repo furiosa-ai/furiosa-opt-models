@@ -80,7 +80,7 @@ CARGO=cargo-furiosa-opt uv pip install --prerelease=allow --torch-backend cpu '.
 To check that the compiled engine loads, run this command; it imports the engine types without opening a device:
 
 ```bash
-python -c "import furiosa_opt_engine as engine; print(engine.Decoder, engine.Vision, engine.Audio)"
+python -c "import furiosa_opt_models as engine; print(engine.Decoder, engine.Vision, engine.Audio)"
 ```
 
 [Quickstart](quickstart.md) checks that a server runs on RNGD.

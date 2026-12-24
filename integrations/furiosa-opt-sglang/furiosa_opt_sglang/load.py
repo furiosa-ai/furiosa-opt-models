@@ -101,7 +101,7 @@ def verify_checkpoint(model_config: ModelConfig, loads: Options, option: str) ->
     """Refuse under `option` the checkpoint of `model_config` if the engine cannot construct its
     decoder with `loads`, or would load as BF16 what SGLang found quantized. The config alone
     decides, so a refused checkpoint downloads no weight."""
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import configured
 
     overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
@@ -150,7 +150,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_exec, get_model, get_parallel, get_spec
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import checkout, text
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
 

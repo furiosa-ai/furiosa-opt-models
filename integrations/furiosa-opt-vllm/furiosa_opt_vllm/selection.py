@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata
     from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.admission import Speculative
     from furiosa_opt_vllm.decoder import Decoder
     from furiosa_opt_vllm.replay import Replay

@@ -16,7 +16,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
 
-from furiosa_opt_engine.speculative import DraftRequest, DraftSession
+from furiosa_opt_models.speculative import DraftRequest, DraftSession
 from furiosa_opt_sglang.decoder import Decoder
 from furiosa_opt_sglang.speculative import Decoding, Speculative
 from furiosa_opt_sglang.speculative import Worker as SpeculativeWorker

@@ -18,7 +18,7 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     """The encoder loader uses the same checkpoint location contract as decoder loading."""
     from sglang.srt import runtime_context
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang import checkpoint, decoder, encoder
 
     model_dir = tmp_path / "model"
@@ -109,7 +109,7 @@ def test_encoder_load_uses_decoder_checkpoint_location(
 
 def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
     """The wrapper preserves one rowwise engine input per SGLang item, in order."""
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     class Transfer:
         def wait(self) -> None:

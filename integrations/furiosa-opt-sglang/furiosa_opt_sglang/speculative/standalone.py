@@ -14,9 +14,9 @@ from pydantic import BaseModel
 from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import draft_device
-from furiosa_opt_engine.speculative import (
+import furiosa_opt_models as engine
+from furiosa_opt_models.placement import draft_device
+from furiosa_opt_models.speculative import (
     DraftRequest,
     DraftSession,
     cache_memory_budget,

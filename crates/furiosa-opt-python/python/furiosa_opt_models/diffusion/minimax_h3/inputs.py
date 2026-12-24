@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 class DLPackObject(Protocol):
@@ -56,7 +56,7 @@ def transformer_inputs(
     rope_table: object | None = None,
 ) -> TransformerInputs:
     """Extract framework containers and hand H3 contract checks to opt-engine."""
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     video = _tensor(x, "float32", "x")
     audio = _tensor(audio_x, "float32", "audio_x")

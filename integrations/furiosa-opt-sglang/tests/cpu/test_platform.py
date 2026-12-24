@@ -9,7 +9,7 @@ from integrations.conftest import INVENTORY
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_sglang.platform import (
     DRAFT_PLACEMENT_ENV,
     DraftPlacement,

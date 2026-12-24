@@ -10,7 +10,7 @@ import pytest
 def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     data = {
@@ -66,7 +66,7 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
 def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
 
     data = {

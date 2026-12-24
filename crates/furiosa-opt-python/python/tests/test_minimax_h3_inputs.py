@@ -9,8 +9,8 @@ from typing import cast
 import numpy as np
 import pytest
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.diffusion.minimax_h3 import transformer_inputs
+import furiosa_opt_models as engine
+from furiosa_opt_models.diffusion.minimax_h3 import transformer_inputs
 
 _NATIVE_TENSOR = engine.Tensor
 

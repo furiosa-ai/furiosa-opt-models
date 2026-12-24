@@ -41,7 +41,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     import sglang  # noqa: F401
     from transformers import AutoConfig, AutoTokenizer
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_sglang.checkpoint import checkout
     from furiosa_opt_sglang.decoder import PES, Decoder, Location
     from furiosa_opt_sglang.platform import DraftPlacement

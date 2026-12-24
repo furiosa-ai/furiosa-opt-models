@@ -7,8 +7,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import furiosa_opt_engine as engine
-    from furiosa_opt_engine.batch import Identity
+    import furiosa_opt_models as engine
+    from furiosa_opt_models.batch import Identity
 
 
 def read(

@@ -17,9 +17,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-import furiosa_opt_engine as engine
-from furiosa_opt_engine.placement import PE_COUNT
-from furiosa_opt_engine.speculative import cache_blocks_for_memory
+import furiosa_opt_models as engine
+from furiosa_opt_models.placement import PE_COUNT
+from furiosa_opt_models.speculative import cache_blocks_for_memory
 
 if TYPE_CHECKING:
     from pydantic import JsonValue

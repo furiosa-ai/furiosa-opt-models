@@ -36,7 +36,7 @@ if TYPE_CHECKING:
         VllmConfig,
     )
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm.additional import Placement, Section
 
 # The engine's name of the quantization a load gives a BF16 checkpoint's projections.
@@ -578,7 +578,7 @@ class Draft:
         mask = None
         if settings.parallel_drafting:
             # The engine reads no token ID, so one past the vocabulary would read other memory.
-            from furiosa_opt_engine.speculative import resolve_mask_token
+            from furiosa_opt_models.speculative import resolve_mask_token
 
             vocabulary = settings.draft_model_config.get_vocab_size()
             try:
@@ -595,7 +595,7 @@ class Draft:
                     f"the draft vocabulary of {vocabulary} tokens: {reason}",
                 )
         # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         cache_dtype = CACHE_DTYPES[dtype]
         loads: DecoderOptions = {"chips": settings.draft_parallel_config.tensor_parallel_size}
@@ -699,7 +699,7 @@ def adapters(config: VllmConfig) -> None:
     if lora is None:
         return
     # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
     spec = engine.decoder.AdapterSpec
     if lora.max_lora_rank > spec.RANK:

@@ -21,7 +21,7 @@ from vllm.v1.outputs import make_empty_encoder_model_runner_output
 from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
 from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm.encoder_adapter import Adapter, AudioAdapter, VisionAdapter
 
 if TYPE_CHECKING:

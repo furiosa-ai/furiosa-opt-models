@@ -16,7 +16,7 @@
 //! - [`Vision`] and [`Audio`] turn images, video frames, and audio clips into rows of their
 //!   language model's width.
 //! - The package `furiosa-opt-python` binds this API to Python, as the extension module of the
-//!   `furiosa_opt_engine` wheel.
+//!   `furiosa_opt_models` wheel.
 //! - Scheduling, cache block assignment and sampling stay in the framework.
 
 #![feature(adt_const_params, register_tool, unsized_const_params)]

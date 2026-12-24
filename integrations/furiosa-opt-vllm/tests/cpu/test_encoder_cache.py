@@ -11,7 +11,7 @@ import pytest
 def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm import encoder as encoder_module
 
     events: list[tuple[str, int]] = []
@@ -164,7 +164,7 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
 ) -> None:
     import torch
 
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
     from furiosa_opt_vllm import encoder as encoder_module
 
     class Transfer:

@@ -10,7 +10,7 @@ from integrations.conftest import INVENTORY
 from vllm import tokenizers
 from vllm.engine.arg_utils import EngineArgs
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative

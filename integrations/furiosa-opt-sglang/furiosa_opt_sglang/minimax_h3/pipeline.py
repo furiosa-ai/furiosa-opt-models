@@ -16,7 +16,7 @@ from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from torch import nn
 from typing_extensions import override
 
-from furiosa_opt_engine.diffusion.minimax_h3 import CHIPS
+from furiosa_opt_models.diffusion.minimax_h3 import CHIPS
 
 from .config import FuriosaMiniMaxH3PipelineConfig, configure_vaes, normalize_and_validate_options
 from .modules import (
@@ -27,7 +27,7 @@ from .modules import (
 )
 
 if TYPE_CHECKING:
-    import furiosa_opt_engine as engine
+    import furiosa_opt_models as engine
 
 
 class _T2VAProfileStage(PipelineStage):
@@ -74,7 +74,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     _engine_pipeline: engine.Diffusion[engine.Hbm] | None = None
 
     def __init__(self, model_path: str, server_args: ServerArgs) -> None:
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         self._model_index = None
         self._engine_pipeline = None
@@ -114,7 +114,7 @@ class FuriosaMiniMaxH3Pipeline(MiniMaxH3Pipeline):
     def load_modules(
         self, server_args: ServerArgs, loaded_modules: dict[str, nn.Module] | None = None
     ) -> dict[str, Any]:
-        import furiosa_opt_engine as engine
+        import furiosa_opt_models as engine
 
         self._load_config()
         metadata = self.release_metadata

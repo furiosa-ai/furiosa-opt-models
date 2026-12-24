@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import is_comfyui
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
-from furiosa_opt_engine.diffusion.minimax_h3 import COMPONENTS, REVISION
+from furiosa_opt_models.diffusion.minimax_h3 import COMPONENTS, REVISION
 
 if TYPE_CHECKING:
     from .pipeline import FuriosaMiniMaxH3Pipeline

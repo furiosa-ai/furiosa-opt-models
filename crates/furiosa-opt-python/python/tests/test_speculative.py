@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-import furiosa_opt_engine as engine
-import furiosa_opt_engine.speculative as engine_speculative
-from furiosa_opt_engine.speculative import (
+import furiosa_opt_models as engine
+import furiosa_opt_models.speculative as engine_speculative
+from furiosa_opt_models.speculative import (
     DraftRequest,
     cache_blocks_for_memory,
     cache_memory_budget,

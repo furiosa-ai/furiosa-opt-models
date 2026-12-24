@@ -1,14 +1,14 @@
 # Using the engine
 
 This page loads a checkpoint onto one RNGD chip, runs a three-token prompt and then appends the next token in the same KV cache, without a serving framework.
-Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_engine` package, and the [Python reference](../reference/python.md) lists every signature.
+Install either plugin first ([Installation](../getting-started/installation.md)); both install the `furiosa_opt_models` package, and the [Python reference](../reference/python.md) lists every signature.
 
 ## Load a model
 
 ```python
 from huggingface_hub import snapshot_download
 
-import furiosa_opt_engine as engine
+import furiosa_opt_models as engine
 
 checkpoint = engine.Checkpoint(snapshot_download("Qwen/Qwen3-0.6B"))
 storage = engine.Decoder.open(checkpoint)  # (1)!
@@ -64,7 +64,7 @@ The engine cannot check what the block holds: `History.tokens` must count positi
 
 ## Plan framework batches
 
-`furiosa_opt_engine.batch` provides shared host-side helpers for adapters that turn framework rows into decoder calls:
+`furiosa_opt_models.batch` provides shared host-side helpers for adapters that turn framework rows into decoder calls:
 
 - `Batch.parse` snapshots a flat token buffer into per-sequence rows and cache positions.
 - `Call.plan` groups contiguous rows by sequence and reports which output rows to read.
@@ -74,7 +74,7 @@ The adapters use these helpers where their framework's request and cache represe
 
 ## Draft with another decoder
 
-`furiosa_opt_engine.speculative.DraftSession` runs a causal draft model over framework-owned token
+`furiosa_opt_models.speculative.DraftSession` runs a causal draft model over framework-owned token
 and block tables. An adapter passes the loaded `Hbm` draft `Decoder` to `propose` with each
 request's full known-token source, the prefix the target cache guarantees, one block table per
 draft-cache group and its requested draft count. A token source can read lazily from framework
