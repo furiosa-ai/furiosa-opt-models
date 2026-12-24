@@ -74,6 +74,16 @@ class Compiler:
             raise ValueError("code footprint parameters must be non-negative")
 
     @classmethod
+    def implicit_zero(cls) -> Compiler:
+        return cls(
+            rev="implicit-zero",
+            sram_reserve=0.125,
+            enforce_ppn=True,
+            main_transposed_bcast_scale=1.0,
+            max_code_ops=DEFAULT_MAX_CODE_OPS,
+        )
+
+    @classmethod
     def rngd(cls, *, sram_reserve: float = 0.125) -> Compiler:
         """Returns the real RNGD compiler profile enforcing 16-PPN SRAM page packing."""
         return cls(

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, TypeVar
+from typing import Annotated, Literal, TypeVar
 
 from cyclopts import Parameter
 from pydantic import JsonValue, ValidationError
@@ -19,6 +19,7 @@ from ..ir.visa.program import (
     VisaProgram,
     parse_visa_program,
 )
+from ..machine import Compiler
 from ..result import Err, Ok, Result
 from ..search.direct import (
     DirectDecision,
@@ -77,6 +78,7 @@ class DirectOpts:
     chips: int | None = None
     trip: Bindings = ()
     runtime: Bindings = ()
+    compiler: Literal["implicit-zero", "rngd", "ideal"] = "implicit-zero"
 
     def load(self, visa: Path) -> Result[tuple[VisaProgram, dict[int, bool]], CliError]:
         """Parses the dump, lowered for `chips` when given, and the runtime branch values."""
@@ -173,9 +175,14 @@ def optimize_visa(
     if isinstance(loaded := opts.load(visa), Err):
         return loaded
     prog, runtime = loaded.value
-    return parse_target(prog.chips, 0.0).bind(
+    compiler = {
+        "implicit-zero": Compiler.implicit_zero,
+        "rngd": Compiler.rngd,
+        "ideal": Compiler.ideal,
+    }[opts.compiler]()
+    return parse_target(prog.chips, compiler.sram_reserve).bind(
         lambda target: (
-            optimize_visa_program(prog, target.machine, target.compiler, runtime)
+            optimize_visa_program(prog, target.machine, compiler, runtime)
             .map_err(lambda e: CliError(ExitCode.INFEASIBLE, e))
             .bind(outputs.write)
         )

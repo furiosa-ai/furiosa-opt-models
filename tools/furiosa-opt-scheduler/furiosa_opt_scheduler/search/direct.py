@@ -190,7 +190,7 @@ def optimize_visa_program(
         if const in owners:
             return Err(f"choices {owners[const]!r} and {choice!r} share Rust constant {const}")
         owners[const] = choice
-    comp = compiler or Compiler()
+    comp = compiler or Compiler.implicit_zero()
     pricer = Pricer(prog, machine, comp, runtime or {})
     if isinstance(found := pricer.search(), Err):
         return found

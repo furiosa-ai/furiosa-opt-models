@@ -10,7 +10,7 @@ from itertools import product
 from pathlib import Path
 
 import pytest
-from test_visa_program import CAPTURE
+from test_visa_program import CAPTURE, parsed
 
 from furiosa_opt_scheduler.cli import ExitCode, run_cli
 from furiosa_opt_scheduler.cost.fabric import simulate_fluid
@@ -32,7 +32,7 @@ from furiosa_opt_scheduler.search.direct import (
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1 << 20
 MACHINE = Machine()
-LIMIT = Compiler().dm_limit(MACHINE)
+LIMIT = Compiler.rngd().dm_limit(MACHINE)
 DPE = wk.Dpe("dpe", 2_000_000_000, Scalar.BF16, ComputeUnit.MAIN, rows=64, uses_ve=False)
 
 
@@ -206,6 +206,37 @@ def test_choice_without_its_own_rust_constant_is_an_error(names: tuple[str, ...]
     got = optimize_visa_program(program(*body), MACHINE)
     assert isinstance(got, Err)
     assert "Rust constant" in got.error
+
+
+def test_implicit_zero() -> None:
+    """Zero implicit work retains page packing and the reserved SRAM budget."""
+    compiler = Compiler.implicit_zero()
+    assert compiler.enforce_ppn and compiler.sram_reserve == 0.125
+    assert compiler.ppn_limit(MACHINE) == Compiler.rngd().ppn_limit(MACHINE)
+    assert compiler.sub_ve_scale == compiler.sub_switch_scale == 1.0
+    assert compiler.main_transposed_bcast_scale == 1.0
+    assert not compiler.pdma_forward_barrier
+    prog = program(make(1, ve(ComputeUnit.SUB)))
+    assert optimize_visa_program(prog, MACHINE) == optimize_visa_program(prog, MACHINE, compiler)
+
+
+@pytest.mark.parametrize("profile", [None, "implicit-zero", "rngd", "ideal"])
+def test_cli_compiler(profile: str | None, tmp_path: Path) -> None:
+    """Only the ideal profile makes the reserved SRAM available to choices."""
+    visa, report = tmp_path / "k.visa.json", tmp_path / "decision.json"
+    visa.write_text(CAPTURE, encoding="utf-8")
+    args = ["optimize-visa", "--visa", str(visa), "--report-out", str(report)]
+    if profile is not None:
+        args.extend(["--compiler", profile])
+    assert run_cli(args) is ExitCode.OK
+    compiler = {"ideal": Compiler.ideal(), "rngd": Compiler.rngd()}.get(
+        profile or "implicit-zero", Compiler.implicit_zero()
+    )
+    expected = optimize_visa_program(parsed(CAPTURE), MACHINE, compiler)
+    assert isinstance(expected, Ok)
+    decision = json.loads(report.read_text(encoding="utf-8"))
+    assert decision["dm_limit"] == compiler.dm_limit(MACHINE)
+    assert decision["margins"][0]["false_us"] == expected.value.margins[0].false_us
 
 
 def test_cli_needs_only_a_visa_dump(tmp_path: Path) -> None:
