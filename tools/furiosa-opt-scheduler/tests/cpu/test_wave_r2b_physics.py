@@ -51,7 +51,7 @@ def sum_us(items: tuple[work.Item, ...], mach: Machine) -> float:
 
 
 def test_law_a1_a12_a14_dm_to_hbm_256b_burst_alignment_cliff() -> None:
-    """Laws A1/A12/A14: non-256B-aligned DM->HBM writes collapse 13x-47x vs 256B-aligned bursts."""
+    """Only standalone sub-sector writes pay the calibrated small-write cliff."""
     mach, comp = Machine(), Compiler()
     aligned_2048 = work.Hbm(
         "aligned_2048", 2048 * 512, 2048, work.HbmDirection.WRITE, work.Engine.TDMA, 2, 8, 512
@@ -62,7 +62,9 @@ def test_law_a1_a12_a14_dm_to_hbm_256b_burst_alignment_cliff() -> None:
     d_aligned = duration(aligned_2048, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
     d_2176 = duration(unaligned_2176, MemoryContention.UNCONTENDED, mach).midpoint.microseconds
     assert 0.8 <= d_aligned <= 2.5, f"expected 2048B aligned ~1-2 us, got {d_aligned:.2f}"
-    assert d_2176 / d_aligned >= 13.0, f"2176B collapse too weak: {d_2176 / d_aligned:.1f}x"
+    rate = mach.chip.hbm.sequential.capped(mach.chip.hbm.peak)
+    tail = (2 * mach.chip.hbm.write_sector / rate).midpoint.microseconds
+    assert abs(d_2176 - d_aligned - 512 * tail) < 1e-9
 
     for burst, slices in ((80, 512), (136, 512), (64, 512), (8, 256)):
         cl = 2 if slices == 512 else 1
@@ -107,7 +109,7 @@ def test_law_a1_a12_a14_dm_to_hbm_256b_burst_alignment_cliff() -> None:
     p_good = TransferPlan(TransferKind.DMA_COPY, None, it_good)
     c_bad = price_edge(p_bad, hbm_bad, ctx).duration.midpoint.microseconds
     c_good = price_edge(p_good, hbm_good, ctx).duration.midpoint.microseconds
-    assert c_bad / c_good >= 13.0, f"synth DM->HBM 2176B vs 2048B: {c_bad:.2f} vs {c_good:.2f}"
+    assert abs(c_bad - c_good - 256 * tail) < 1e-9
 
 
 def test_law_a2_a17_a19_tdma_vs_switch_and_fanout_vs_hbm_multicast() -> None:

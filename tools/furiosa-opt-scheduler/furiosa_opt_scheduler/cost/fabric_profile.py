@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from ..ir import work
-from ..ir.work import Engine, HbmCliff, HbmDirection
+from ..ir.work import Engine, HbmDirection
 from ..machine import Interval, Machine
+from . import hbm
 
 __all__ = ["Fabric", "FabricRates", "ItemProfile"]
 
@@ -60,15 +61,7 @@ class ItemProfile:
                 dm_b = 2.0 * raw
             case work.Hbm():
                 burst, r_sec = max(1, item.burst), max(1, chip.hbm.read_sector // 2)
-                sec = chip.hbm.write_sector if item.direction.is_write else r_sec
-                amp = (((burst + sec - 1) // sec) * sec) / burst
-                g_mult = (
-                    item.replicas
-                    if item.direction is HbmDirection.GATHER
-                    or item.cliff is HbmCliff.ORDER_MISMATCH
-                    else 1
-                )
-                hbm_b = item.bytes_count * g_mult * amp
+                hbm_b = hbm.traffic(item, machine)
                 is_rd, is_wr = item.direction is not HbmDirection.WRITE, item.direction.is_write
                 dm_b = float(item.bytes_count * item.replicas)
                 if item.channel is Engine.TDMA:
@@ -78,7 +71,7 @@ class ItemProfile:
                         reqs = (item.requests * item.replicas) / cls_n
                         hd_iv = hd_iv.max(dma.gather_base.interval + dma.gather_per_req * reqs)
                     if burst < r_sec:
-                        bursts = (item.bytes_count * g_mult + burst - 1) // burst
+                        bursts = (hbm.payload(item) + burst - 1) // burst
                         hd_iv = hd_iv.max(dma.launch.interval + dma.gather_per_req * bursts)
             case work.Sram():
                 s_fan = (

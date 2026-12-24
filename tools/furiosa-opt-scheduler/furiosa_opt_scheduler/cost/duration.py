@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from ..ir import work
 from ..ir.mapping import DpePrecision
 from ..machine import Compiler, Interval, Machine, MemoryContention, Rate
+from . import hbm
 
 __all__ = ["Pricing", "duration"]
 
@@ -23,25 +24,6 @@ class Pricing:
     @staticmethod
     def pad(size: int, quantum: int) -> float:
         return (((size + quantum - 1) // quantum) * quantum) / size
-
-    @staticmethod
-    def saturate(active: float, capacity: float, half: float) -> float:
-        return ((capacity + half) / capacity) * active / (active + half)
-
-    def occupancy(self, item: work.Hbm) -> float:
-        chip, pe = self.machine.chip, self.machine.chip.cluster.pe
-        clusters = min(chip.clusters, max(1, item.active_clusters or chip.clusters))
-        all_pes = chip.clusters * chip.cluster.pes
-        pes_per_cluster = min(chip.cluster.pes, max(1.0, (item.active_pes or all_pes) / clusters))
-        slices_per_pe = min(
-            pe.slices,
-            max(1.0, (item.active_slices or chip.slices) / (clusters * pes_per_cluster)),
-        )
-        return (
-            (clusters / chip.clusters)
-            * self.saturate(pes_per_cluster, chip.cluster.pes, chip.cluster.pes)
-            * self.saturate(slices_per_pe, pe.slices, pe.slices / 4)
-        )
 
     def stretch(self) -> float:
         if self.contention != MemoryContention.CONTENDED:
@@ -109,83 +91,13 @@ class Pricing:
         return item.bytes_count / Rate(peak, tol, peak) + lat
 
     def hbm(self, item: work.Hbm) -> Interval:
-        chip = self.machine.chip
-        pe, hbm, dma = chip.cluster.pe, chip.hbm, chip.dma
         if item.channel is work.Engine.PDMA:
-            link = self.machine.interconnect
+            dma, link = self.machine.chip.dma, self.machine.interconnect
             hops = dma.pdma_hop_overhead_us * max(0, self.machine.chips - 2)
             if item.bytes_count <= dma.pdma_small_swap_threshold:
                 return (item.bytes_count / dma.pdma_small_swap_bw).max(link.sync.interval) + hops
             return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval + hops
-        burst = max(1, item.burst)
-        read_quantum = max(1, hbm.read_sector // 2)
-        sector = hbm.write_sector if item.direction.is_write else read_quantum
-        amplification = self.pad(burst, sector)
-        unaligned_stride = item.stride is not None and item.stride % pe.sram.page != 0
-        unaligned_burst = burst % hbm.write_sector != 0
-        raw_rate = (
-            hbm.read_write
-            if self.contention == MemoryContention.CONTENDED
-            else hbm.gather
-            if (item.direction is work.HbmDirection.GATHER or unaligned_burst or unaligned_stride)
-            else hbm.sequential
-        )
-        cap_lim = hbm.peak if raw_rate is hbm.sequential else min(hbm.peak, hbm.sequential.nominal)
-        channel_rate = Rate(min(raw_rate.nominal, cap_lim), raw_rate.tolerance, hbm.peak)
-        occ = self.occupancy(item)
-        if (
-            not item.direction.is_write
-            and unaligned_burst
-            and read_quantum < burst < 2 * hbm.read_sector
-        ):
-            cap = min(channel_rate.nominal, hbm.sub256_read_rate.nominal)
-            channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
-        match item.cliff:
-            case work.HbmCliff.DOUBLE_PADDED:
-                cap = min(channel_rate.nominal, hbm.double_padded_read_rate.nominal)
-                channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
-            case work.HbmCliff.STRIDED_CHUNK:
-                cap = channel_rate.nominal / hbm.strided_chunk_penalty
-                channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
-            case work.HbmCliff.ORDER_MISMATCH | work.HbmCliff.NONE:
-                pass
-        gather_mult = (
-            item.replicas
-            if item.direction is work.HbmDirection.GATHER
-            or item.cliff is work.HbmCliff.ORDER_MISMATCH
-            else 1
-        )
-        eff_bytes = item.bytes_count * gather_mult
-        transfer = (eff_bytes * amplification) / (channel_rate * occ)
-        if item.cliff is work.HbmCliff.ORDER_MISMATCH:
-            transfer = transfer.max(eff_bytes / (hbm.order_mismatch_read_rate * occ))
-        if item.direction.is_write and unaligned_burst:
-            rmw = amplification**0.5 if item.replicas > 1 else 1.0
-            transfer = transfer.max((eff_bytes * rmw) / (hbm.sub256_write_rate * occ))
-        if item.replicas > 1 and gather_mult == 1:
-            write_bytes = item.bytes_count * item.replicas * self.pad(burst, hbm.write_sector)
-            transfer = transfer.max(write_bytes / (hbm.sequential * occ))
-        issue = dma.launch * (1.0 + math.log2(item.replicas) / chip.clusters)
-        base = transfer + issue
-        if item.direction is work.HbmDirection.GATHER and item.requests and item.requests > 0:
-            clusters = min(chip.clusters, max(1, item.active_clusters or chip.clusters))
-            reqs_per_cl = (item.requests * item.replicas) / clusters
-            gather_floor = dma.gather_base.interval + dma.gather_per_req * reqs_per_cl
-            base = base.max(gather_floor)
-        bursts, wave = (eff_bytes + burst - 1) // burst, chip.slices * dma.fifo_depth
-        beat = max(1, hbm.bus_width // 8)
-        if item.direction.is_write and unaligned_burst:
-            act_sl = max(1, item.active_slices or chip.slices)
-            rmw_floor = hbm.partial_burst_penalty * min(1.0, bursts / act_sl)
-            pen = hbm.partial_burst_penalty * ((bursts / wave) * (amplification**0.5))
-            if burst < beat:
-                return transfer.max(pen).max(rmw_floor) + issue
-            if burst < hbm.write_sector:
-                return transfer.max(rmw_floor) + issue
-            return (transfer.max(rmw_floor) + issue) + pen
-        if burst < read_quantum:
-            return base.max(dma.launch.interval + dma.gather_per_req * bursts)
-        return base
+        return hbm.duration(item, self.machine, self.contention)
 
     def sram(self, item: work.Sram) -> Interval:
         chip = self.machine.chip
