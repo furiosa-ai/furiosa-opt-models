@@ -332,6 +332,7 @@ def test_coordinate_algebra_laws_and_non_pow2_shapes() -> None:
 
     f5120 = Factor("DimA", 1, 5120, FactorKind.AXIS)
     sp5120 = split_factor(f5120, 128)
+    assert sp5120 is not None
     assert sp5120 == (
         Factor("DimA", 128, 40, FactorKind.AXIS),
         Factor("DimA", 1, 128, FactorKind.AXIS),
@@ -342,6 +343,7 @@ def test_coordinate_algebra_laws_and_non_pow2_shapes() -> None:
     sp_a = split_factor(f8704, 256)
     assert sp_a is not None
     sp_b = split_factor(sp_a[0], 17)
+    assert sp_b is not None
     assert sp_b == (
         Factor("DimB", 4352, 2, FactorKind.AXIS),
         Factor("DimB", 256, 17, FactorKind.AXIS),
@@ -643,6 +645,7 @@ def test_wire_abi_scalar_format_peer_and_transfer_scatter_unquote() -> None:
 def test_scale_pairs_rejects_wrong_idx_and_aliases() -> None:
     """Scale provenance rejects mismatched `Idx` projection, carry/merge crossings, and aliases."""
     sc_dm = make_scaled_dm(64, 512)
+    assert isinstance(sc_dm.data, sc.Dm) and isinstance(sc_dm.scale, sc.Dm)
     wt_dm = make_scaled_dm(64, 512)
     one, cl2 = mp.Broadcast(size=1), mp.Broadcast(size=2)
     trf_data = sc.Trf(

@@ -148,6 +148,7 @@ def test_cluster1_canonical_identity_remap_guarded_precedence_and_duals() -> Non
     mach = Machine()
     # 1a) P0.1 residual page: op 1 has only non-base layout at local index 0.
     sc_dm = scaled_dm_box(64, 512)
+    assert isinstance(sc_dm.data, sc.Dm) and isinstance(sc_dm.scale, sc.Dm)
     one, cl2 = mp.Broadcast(size=1), mp.Broadcast(size=2)
     trf_data = sc.Trf(
         scalar=mp.Scalar.F8E4M3,

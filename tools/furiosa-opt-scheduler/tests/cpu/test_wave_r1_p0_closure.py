@@ -143,6 +143,7 @@ def scaled_dm_pair(
 def test_p0_1_scale_owner_coupling_and_provenance() -> None:
     """P0.1: scale owner coupled to DM operand, provenance derived, prepended Val rejected."""
     sc_dm = scaled_dm_pair(64, 512)
+    assert isinstance(sc_dm.data, sc.Dm) and isinstance(sc_dm.scale, sc.Dm)
     one, cl2 = mp.Broadcast(size=1), mp.Broadcast(size=2)
     trf_data = sc.Trf(
         scalar=mp.Scalar.F8E4M3,
@@ -289,8 +290,8 @@ def test_p0_1_scale_owner_coupling_and_provenance() -> None:
     op2_rev = next(
         i
         for i, c in enumerate(prog.variables.tensor.layouts[sc.OpId(2)])
-        if isinstance(c.in_layouts.get(sc.ValId(1)), sc.Scaled)
-        and isinstance(c.in_layouts[sc.ValId(1)].data, sc.Dm)
+        if isinstance(layout := c.in_layouts.get(sc.ValId(1)), sc.Scaled)
+        and isinstance(layout.data, sc.Dm)
     )
 
     bad_prog = restrict_layouts(prog, {0: op0_elided, 1: op1_v2, 2: op2_rev})
@@ -447,6 +448,7 @@ def test_p0_4_coordinate_padding_alpha_invariance_and_native_bf16_role() -> None
     counts: dict[str, int] = {}
     for prefix in ("A", "Z"):
         base = scaled_dm_pair(64, 512, bcast=4)
+        assert isinstance(base.data, sc.Dm) and isinstance(base.scale, sc.Dm)
         p_sym = mp.Symbol(symbol=prefix, size=3)
         pref_vt = base.model_copy(
             update={
@@ -706,6 +708,7 @@ def test_p0_6_unified_transfer_support_and_scaled_copy_pricing() -> None:
 
     # 2) Scaled<Dm,Dm> -> Scaled<Trf,Vrf> must NEVER emit 1-op TDMA.
     sc_dm_8 = scaled_dm_pair(64, 512, bcast=1)
+    assert isinstance(sc_dm_8.scale, sc.Dm)
     trf_mismatched = sc.Scaled(
         data=sc.Trf(
             scalar=mp.Scalar.F8E4M3,
@@ -1039,6 +1042,7 @@ def test_p0_8_sound_count_semantics_and_contract_unquote() -> None:
     assert "CountRange<" in rs
 
     sc_dm = scaled_dm_pair(64, 512)
+    assert isinstance(sc_dm.data, sc.Dm)
     ct_fmt = sc.Op(
         id=sc.OpId(0),
         op="Contract",
@@ -1066,7 +1070,7 @@ def test_p0_9_realizable_250_op_controls_and_ppn_pressure() -> None:
     """P0.9: 250-op MoE & GDN fixtures use legal Rust-compatible op tuples and PPN pressure."""
     mach = Machine()
     for name, builder in (("moe", build_moe_control), ("gdn", build_gdn_control)):
-        ir, visa, env = builder(10, 2)
+        ir, _, _ = builder(10, 2)
         ops = collect_ops(ir.body)
         assert len(ops) == 250
         for op in ops:
@@ -1117,7 +1121,7 @@ def test_p0_10_strict_wire_boundary_and_unquote_fidelity() -> None:
 
     # 2) ScalarParam rejects non-Rust scalar kinds like i16.
     with pytest.raises(ValidationError):
-        ScalarParam(scalar=mp.Scalar.I16)
+        ScalarParam.model_validate({"scalar": mp.Scalar.I16})
     for ok_sc in (
         mp.Scalar.BF16,
         mp.Scalar.F32,

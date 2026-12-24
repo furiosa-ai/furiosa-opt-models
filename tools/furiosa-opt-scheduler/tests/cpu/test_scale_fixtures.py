@@ -239,7 +239,7 @@ def build_moe_control(blocks: int, trips: int) -> tuple[sc.ScheduleIr, VisaIr, E
     for b in range(blocks):
         k_sz = 512 if b % 2 == 0 else 1024
         o_sz = 512
-        _, _, dm_a, dm_o, wt_sc, act_trf, _, _ = make_block_tensors(b, tile_r, k_sz, o_sz)
+        _, _, dm_a, _, wt_sc, act_trf, _, _ = make_block_tensors(b, tile_r, k_sz, o_sz)
         hbm_sc_b = inp_hbm_512 if k_sz == 512 else inp_hbm_1024
         act_sc_b = sc.Scaled(
             data=sc.Dm(
