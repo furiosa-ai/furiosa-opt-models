@@ -265,16 +265,6 @@ def solve_outer_layer(
 
     reach_cache = {n: reach(n) for n in range(n_tot)}
 
-    def comp_cons(w_i: int) -> tuple[int, ...]:
-        direct = [v for u, v in edges if u == w_i]
-        out_c: set[int] = set()
-        for c in direct:
-            if c >= n_ops or not direct_ops[c].is_transfer:
-                out_c.add(c)
-            else:
-                out_c.update(v for u, v in edges if u == c)
-        return tuple(sorted(out_c))
-
     wt_cons = {i: tuple(v for u, v in edges if u == i) for i in wt_nodes}
     for i in wt_nodes:
         if i in shiftable or not wt_cons[i]:

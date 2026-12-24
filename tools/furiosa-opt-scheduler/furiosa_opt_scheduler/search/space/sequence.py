@@ -237,7 +237,7 @@ def shift_caps(ir: sc.ScheduleIr, visa: VisaIr, envelope: Envelope) -> dict[sc.O
             bdefs = (
                 frozenset(v for o in info.direct_op_ids for v in ops_by[o].outs) | info.carry_params
             )
-            fcons: dict[sc.ValId, list[sc.Op]] = {}
+            fcons = dict[sc.ValId, list[sc.Op]]()
             for oid in info.direct_op_ids:
                 for v in opd.op_vals(cop := ops_by[oid]):
                     fcons.setdefault(v, []).append(cop)
@@ -333,7 +333,7 @@ def shift_caps(ir: sc.ScheduleIr, visa: VisaIr, envelope: Envelope) -> dict[sc.O
             bdefs = (
                 frozenset(v for o in info.direct_op_ids for v in ops_by[o].outs) | info.carry_params
             )
-            fcons: dict[sc.ValId, list[sc.Op]] = {}
+            fcons = dict[sc.ValId, list[sc.Op]]()
             for oid in info.direct_op_ids:
                 for v in opd.op_vals(cop := ops_by[oid]):
                     fcons.setdefault(v, []).append(cop)
