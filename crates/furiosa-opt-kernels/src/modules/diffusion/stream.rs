@@ -17,14 +17,6 @@ impl<X, Extra> Module<(X, Extra)> for DropExtra {
     }
 }
 
-impl<X, Extra, Env> Module<((X, Extra), Env, &mut ())> for DropExtra {
-    type Output = X;
-
-    fn forward(&self, _: &mut Device, ((hidden, _), _, _): ((X, Extra), Env, &mut ())) -> X {
-        hidden
-    }
-}
-
 /// One stream's modulation, norms, feed-forward and gate in a dual-stream layer.
 #[derive(DeviceSend)]
 pub struct Stream<Modulation, Norm, FeedForward, Gate> {
@@ -40,6 +32,74 @@ pub struct Dual<Left, Right, Attention, Extra = DropExtra> {
     pub streams: (Left, Right),
     pub attention: Attention,
     pub extra: Extra,
+}
+
+impl<
+    'e,
+    X,
+    Y,
+    E,
+    S: Copy,
+    LM,
+    LG,
+    RM,
+    RG,
+    LeftModulation,
+    LeftNorm,
+    LeftFeedForward,
+    LeftGate,
+    RightModulation,
+    RightNorm,
+    RightFeedForward,
+    RightGate,
+    Attention,
+    Extra,
+    Env: Copy,
+> Module<((X, Y), (&'e E, (Env, S)))>
+    for Dual<
+        Stream<LeftModulation, LeftNorm, LeftFeedForward, LeftGate>,
+        Stream<RightModulation, RightNorm, RightFeedForward, RightGate>,
+        Attention,
+        Extra,
+    >
+where
+    LeftModulation: Module<&'e E, Output = ((LM, LG), (LM, LG))>,
+    LeftNorm: for<'x, 'm> Module<(&'x X, &'m LM), Output = X>,
+    LeftFeedForward: for<'x> Module<&'x X, Output = X>,
+    LeftGate: for<'a, 'b, 'g> Module<(&'a X, &'b X, &'g LG), Output = X>,
+    RightModulation: Module<&'e E, Output = ((RM, RG), (RM, RG))>,
+    RightNorm: for<'y, 'm> Module<(&'y Y, &'m RM), Output = Y>,
+    RightFeedForward: for<'y> Module<&'y Y, Output = Y>,
+    RightGate: for<'a, 'b, 'g> Module<(&'a Y, &'b Y, &'g RG), Output = Y>,
+    Attention: for<'a> Module<(&'a (X, Y), Env), Output = (X, Y)>,
+    Extra: for<'a, 'b> Module<(X, (&'a X, &'b E, S)), Output = X>,
+{
+    type Output = (X, Y);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((left, right), (condition, (env, extra))): ((X, Y), (&'e E, (Env, S))),
+    ) -> Self::Output {
+        let (image, text) = &self.streams;
+        let ((ln1, lg1), (ln2, lg2)) = image.modulation.forward(&mut *device, condition);
+        let ((rn1, rg1), (rn2, rg2)) = text.modulation.forward(&mut *device, condition);
+        let normalized = (
+            image.norms[0].forward(&mut *device, (&left, &ln1)),
+            text.norms[0].forward(&mut *device, (&right, &rn1)),
+        );
+        let (attention, context) = self.attention.forward(&mut *device, (&normalized, env));
+        let updated = image.gate.forward(&mut *device, (&left, &attention, &lg1));
+        let left = self
+            .extra
+            .forward(&mut *device, (updated, (&left, condition, extra)));
+        let right = text.gate.forward(&mut *device, (&right, &context, &rg1));
+        let left = Modulated(&image.norms[1], &image.feedforward, &image.gate)
+            .forward(&mut *device, (&left, (&ln2, &lg2)));
+        let right = Modulated(&text.norms[1], &text.feedforward, &text.gate)
+            .forward(device, (&right, (&rn2, &rg2)));
+        (left, right)
+    }
 }
 
 /// The env holds the condition, the joint attention's context and the extra stage's operand; the
@@ -145,6 +205,58 @@ pub struct JointFinal<
     pub feedforward: FeedForward,
     pub gate: Gate,
     pub extra: Extra,
+}
+
+impl<
+    'e,
+    X,
+    Y,
+    E,
+    S: Copy,
+    M,
+    G,
+    Modulation,
+    ImageNorm,
+    TextNorm,
+    Attention,
+    FeedForward,
+    Gate,
+    Extra,
+    Env: Copy,
+> Module<(&(X, Y), (&'e E, (Env, S)))>
+    for JointFinal<Modulation, ImageNorm, TextNorm, Attention, FeedForward, Gate, Extra>
+where
+    Modulation: Module<&'e E, Output = ((M, G), (M, G))>,
+    ImageNorm: for<'a, 'b> Module<(&'a X, &'b M), Output = X>,
+    TextNorm: for<'a, 'b> Module<(&'a Y, &'b E), Output = Y>,
+    Attention: for<'a> Module<(&'a (X, Y), Env), Output = X>,
+    FeedForward: for<'x> Module<&'x X, Output = X>,
+    Gate: for<'a, 'b, 'c> Module<(&'a X, &'b X, &'c G), Output = X>,
+    Extra: for<'a, 'b> Module<(X, (&'a X, &'b E, S)), Output = X>,
+{
+    type Output = X;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((image, text), (condition, (env, extra))): (&(X, Y), (&'e E, (Env, S))),
+    ) -> X {
+        let ((attention_norm, attention_gate), (mlp_norm, mlp_gate)) =
+            self.modulation.forward(&mut *device, condition);
+        let normalized = (
+            self.image_norms[0].forward(&mut *device, (image, &attention_norm)),
+            self.text_norm.forward(&mut *device, (text, condition)),
+        );
+        let attention = self.attention.forward(&mut *device, (&normalized, env));
+        let hidden = self
+            .gate
+            .forward(&mut *device, (image, &attention, &attention_gate));
+        let hidden = self
+            .extra
+            .forward(&mut *device, (hidden, (image, condition, extra)));
+        Modulated(&self.image_norms[1], &self.feedforward, &self.gate)
+            .forward(device, (&hidden, (&mlp_norm, &mlp_gate)))
+    }
 }
 
 /// The env holds the condition, the joint attention's context and the extra stage's operand; the
@@ -270,14 +382,10 @@ mod tests {
 
     struct Attention<'t>(&'t Trace);
 
-    impl Module<(&(i32, i32), (), &mut ())> for Attention<'_> {
+    impl Module<(&(i32, i32), ())> for Attention<'_> {
         type Output = (i32, i32);
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            ((left, right), (), _): (&(i32, i32), (), &mut ()),
-        ) -> Self::Output {
+        fn forward(&self, _: &mut Device, ((left, right), ()): (&(i32, i32), ())) -> Self::Output {
             self.0.borrow_mut().push("attention");
             (left + right, left - right)
         }
@@ -285,17 +393,13 @@ mod tests {
 
     struct Extra<'t>(&'t Trace);
 
-    impl Module<((i32, (&i32, &i32, i32)), (), &mut ())> for Extra<'_> {
+    impl Module<(i32, (&i32, &i32, i32))> for Extra<'_> {
         type Output = i32;
 
         fn forward(
             &self,
             _: &mut Device,
-            ((hidden, (original, condition, extra)), (), _): (
-                (i32, (&i32, &i32, i32)),
-                (),
-                &mut (),
-            ),
+            (hidden, (original, condition, extra)): (i32, (&i32, &i32, i32)),
         ) -> i32 {
             self.0.borrow_mut().push("extra");
             hidden + original + condition + extra
@@ -326,10 +430,7 @@ mod tests {
             attention: Attention(trace),
             extra: Extra(trace),
         };
-        assert_eq!(
-            model.forward(device, ((2, 3), (&1, ((), 4)), &mut ((), ()))),
-            (813, -970)
-        );
+        assert_eq!(model.forward(device, ((2, 3), (&1, ((), 4)))), (813, -970));
         assert_eq!(
             *trace.borrow(),
             [

@@ -16,10 +16,10 @@ use furiosa_opt_std::prelude::*;
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct PassCondition;
 
-impl<X, Env> Module<(X, Env, &mut ())> for PassCondition {
+impl<X> Module<X> for PassCondition {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, (input, _, _): (X, Env, &mut ())) -> X {
+    fn forward(&self, _: &mut Device, input: X) -> X {
         input
     }
 }
@@ -28,10 +28,10 @@ impl<X, Env> Module<(X, Env, &mut ())> for PassCondition {
 #[derive(Clone, Copy, Default, DeviceSend)]
 pub struct SelectNoise;
 
-impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for SelectNoise {
+impl<X, Y> Module<(X, Y)> for SelectNoise {
     type Output = X;
 
-    fn forward(&self, _: &mut Device, ((noise, _), _, _): ((X, Y), Env, &mut ())) -> X {
+    fn forward(&self, _: &mut Device, (noise, _): (X, Y)) -> X {
         noise
     }
 }
@@ -70,17 +70,6 @@ where
         let scaled = self.scale.forward(&mut *device, input);
         let decoded = self.decoder.forward(&mut *device, &scaled);
         self.denormalize.forward(device, &decoded)
-    }
-}
-
-impl<I, O, Env> Module<(I, Env, &mut ())> for Decode
-where
-    Self: Module<I, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, _, _): (I, Env, &mut ())) -> O {
-        self.forward(device, input)
     }
 }
 

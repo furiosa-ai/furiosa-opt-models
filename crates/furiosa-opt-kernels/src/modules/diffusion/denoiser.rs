@@ -20,62 +20,52 @@ pub struct Transformer<Embedding, Conditioning, Body, Head> {
     pub head: Head,
 }
 
-/// The input is the sample, the encoded text and the time; the env holds the body's reader and the
-/// head's. The body reads the condition in its env, the head beside the hidden values.
-impl<
-    's,
-    'x,
-    I,
-    C,
-    T,
-    X,
-    K,
-    Y,
-    O,
-    BodyEnv: Copy,
-    HeadEnv: Copy,
-    EmbeddingState,
-    ConditioningState,
-    BodyState,
-    HeadState,
-    Embedding,
-    Conditioning,
-    Body,
-    Head,
->
-    Module<(
-        (I, &'x C, T),
-        (BodyEnv, HeadEnv),
-        &'s mut (EmbeddingState, ConditioningState, BodyState, HeadState),
-    )> for Transformer<Embedding, Conditioning, Body, Head>
+/// The input is the sample, the encoded text and the time; the env holds the body's reader.
+impl<'x, I, C, T, X, K, Y, O, BodyEnv: Copy, Embedding, Conditioning, Body, Head>
+    Module<((I, &'x C, T), BodyEnv)> for Transformer<Embedding, Conditioning, Body, Head>
 where
-    Embedding: Module<((I, &'x C), (BodyEnv, HeadEnv), &'s mut EmbeddingState), Output = X>,
-    Conditioning: Module<((T, &'x C), (BodyEnv, HeadEnv), &'s mut ConditioningState), Output = K>,
-    Body: for<'k> Module<(X, (&'k K, BodyEnv), &'s mut BodyState), Output = Y>,
-    Head: for<'y, 'k> Module<((&'y Y, &'k K), HeadEnv, &'s mut HeadState), Output = O>,
+    Embedding: Module<(I, &'x C), Output = X>,
+    Conditioning: Module<(T, &'x C), Output = K>,
+    Body: for<'k> Module<(X, (&'k K, BodyEnv)), Output = Y>,
+    Head: for<'y, 'k> Module<(&'y Y, &'k K), Output = O>,
 {
     type Output = O;
 
     fn forward(
         &self,
         device: &mut Device,
-        ((input, encoded, time), env, (embedding, conditioning, body, head)): (
-            (I, &'x C, T),
-            (BodyEnv, HeadEnv),
-            &'s mut (EmbeddingState, ConditioningState, BodyState, HeadState),
-        ),
+        ((input, encoded, time), env): ((I, &'x C, T), BodyEnv),
     ) -> Self::Output {
-        let condition = self
-            .conditioning
-            .forward(&mut *device, ((time, encoded), env, conditioning));
-        let hidden = self
-            .embedding
-            .forward(&mut *device, ((input, encoded), env, embedding));
+        let condition = self.conditioning.forward(&mut *device, (time, encoded));
+        let hidden = self.embedding.forward(&mut *device, (input, encoded));
+        let hidden = self.body.forward(&mut *device, (hidden, (&condition, env)));
+        self.head.forward(device, (&hidden, &condition))
+    }
+}
+
+/// The input is the sample, the encoded text and the time; the state holds the body's slot.
+impl<'s, 'x, I, C, T, X, K, Y, O, BodyEnv: Copy, BodyState, Embedding, Conditioning, Body, Head>
+    Module<((I, &'x C, T), BodyEnv, &'s mut BodyState)>
+    for Transformer<Embedding, Conditioning, Body, Head>
+where
+    Embedding: Module<(I, &'x C), Output = X>,
+    Conditioning: Module<(T, &'x C), Output = K>,
+    Body: for<'k> Module<(X, (&'k K, BodyEnv), &'s mut BodyState), Output = Y>,
+    Head: for<'y, 'k> Module<(&'y Y, &'k K), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((input, encoded, time), env, body): ((I, &'x C, T), BodyEnv, &'s mut BodyState),
+    ) -> Self::Output {
+        let condition = self.conditioning.forward(&mut *device, (time, encoded));
+        let hidden = self.embedding.forward(&mut *device, (input, encoded));
         let hidden = self
             .body
-            .forward(&mut *device, (hidden, (&condition, env.0), body));
-        self.head
-            .forward(device, ((&hidden, &condition), env.1, head))
+            .forward(&mut *device, (hidden, (&condition, env), body));
+        self.head.forward(device, (&hidden, &condition))
     }
 }
 
@@ -289,6 +279,32 @@ pub struct DualStream<First, Join, Second, Select> {
     pub select: Select,
 }
 
+impl<'e, X, Y, Z, W, O, S, E, FirstEnv, SecondEnv, First, Join, Second, Select>
+    Module<((X, Y), (&'e E, (FirstEnv, SecondEnv)))> for DualStream<First, Join, Second, Select>
+where
+    First: Module<((X, Y), (&'e E, FirstEnv)), Output = (X, Y)>,
+    Join: for<'x> Module<&'x (X, Y), Output = (Z, S)>,
+    Second: Module<(Z, (&'e E, SecondEnv)), Output = W>,
+    Select: for<'x> Module<(&'x W, S), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, (condition, (first_env, second_env))): ((X, Y), (&'e E, (FirstEnv, SecondEnv))),
+    ) -> Self::Output {
+        let hidden = self
+            .first
+            .forward(&mut *device, (hidden, (condition, first_env)));
+        let (hidden, spans) = self.join.forward(&mut *device, &hidden);
+        let hidden = self
+            .second
+            .forward(&mut *device, (hidden, (condition, second_env)));
+        self.select.forward(device, (&hidden, spans))
+    }
+}
+
 /// The env holds the condition, then the first stage's reader and the second's; the state holds
 /// both stages' slots.
 impl<
@@ -475,22 +491,6 @@ where
     }
 }
 
-impl<X, E, O, Modulation, Norm, Projection, Env> Module<((&X, &E), Env, &mut ())>
-    for Head<Modulation, Norm, Projection>
-where
-    Self: for<'a, 'b> Module<(&'a X, &'b E), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((hidden, condition), _, _): ((&X, &E), Env, &mut ()),
-    ) -> O {
-        self.forward(device, (hidden, condition))
-    }
-}
-
 /// Applies independent video and audio heads using the same condition.
 #[derive(DeviceSend)]
 pub struct PairedHead<Video, Audio> {
@@ -513,21 +513,5 @@ where
         let video = self.video.forward(&mut *device, (video, condition));
         let audio = self.audio.forward(device, (audio, condition));
         (video, audio)
-    }
-}
-
-impl<X, Y, E, V, A, Video, Audio, Env> Module<((&(X, Y), &E), Env, &mut ())>
-    for PairedHead<Video, Audio>
-where
-    Self: for<'a, 'b> Module<(&'a (X, Y), &'b E), Output = (V, A)>,
-{
-    type Output = (V, A);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        ((input, condition), _, _): ((&(X, Y), &E), Env, &mut ()),
-    ) -> Self::Output {
-        self.forward(device, (input, condition))
     }
 }

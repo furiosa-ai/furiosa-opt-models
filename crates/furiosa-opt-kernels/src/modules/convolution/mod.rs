@@ -106,25 +106,6 @@ where
     }
 }
 
-/// The env holds the condition, which the time projection reads, beside the reader every block
-/// reads.
-impl<'x, 'e, X, E, O, First, Time, Merge, Second, Shortcut, Add, Env>
-    Module<(&'x X, (&'e E, Env), &mut ())>
-    for Conditioned<First, Time, Merge, Second, Shortcut, Add>
-where
-    Self: Module<(&'x X, &'e E), Output = O>,
-{
-    type Output = O;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, (condition, _), _): (&'x X, (&'e E, Env), &mut ()),
-    ) -> O {
-        self.forward(device, (input, condition))
-    }
-}
-
 /// Runs down and middle stages, then consumes the down-stage skips during the up stage.
 #[derive(DeviceSend)]
 pub struct UNet<Down, Middle, Up> {
@@ -223,18 +204,6 @@ where
         let hidden = self.norm.forward(&mut *device, &hidden);
         let hidden = self.feedforward.forward(&mut *device, &hidden);
         self.add.forward(device, (input, &hidden))
-    }
-}
-
-impl<X, O, Convolution, Norm, FeedForward, Add, Env> Module<(X, Env, &mut ())>
-    for ConvNext<Convolution, Norm, FeedForward, Add>
-where
-    Self: for<'x> Module<&'x X, Output = O>,
-{
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, _, _): (X, Env, &mut ())) -> O {
-        self.forward(device, &input)
     }
 }
 

@@ -119,7 +119,6 @@ pub type Totals = (
     crate::ops::pointwise::sum::Total<Chips>,
     crate::ops::pointwise::sum::Total<Chips>,
 );
-type Magnitudes = (Sum<AbsDiff>, Sum<Abs>);
 pub type Operands<'a, R> = (&'a Hidden<R>, &'a Hidden<R>);
 
 impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
@@ -137,8 +136,8 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
         // unread, and the BF16 Subtract -> Abs boundary stays inside the existing Sum child.
         let distance = call.prefix().with((left, right));
         let norm_rows = call.prefix().with(right);
-        let magnitudes: Magnitudes = (Sum(AbsDiff), Sum(Abs));
-        magnitudes.forward(device, (&distance, &norm_rows))
+        let distance = Sum(AbsDiff).forward(&mut *device, &distance);
+        (distance, Sum(Abs).forward(device, &norm_rows))
     }
 }
 

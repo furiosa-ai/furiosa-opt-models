@@ -103,7 +103,6 @@ where
 }
 
 impl<
-    's,
     'e,
     'p,
     R: AxisName,
@@ -112,7 +111,6 @@ impl<
     E,
     ModulationValues,
     GateValues,
-    AttentionState,
     Modulation,
     Attention,
     FeedForward,
@@ -126,7 +124,6 @@ impl<
     Module<(
         Hidden<R, W, C>,
         (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
-        &'s mut AttentionState,
     )> for WithSpans<Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>>
 where
     Modulation: Module<
@@ -161,7 +158,7 @@ where
             ),
             Output = Hidden<R, W, C>,
         >,
-    Attention: for<'x> Module<(&'x Hidden<R, W, C>, Env, &'s mut AttentionState), Output = Hidden<R, W, C>>,
+    Attention: for<'x> Module<(&'x Hidden<R, W, C>, Env), Output = Hidden<R, W, C>>,
     FeedForward: for<'x> Module<(&'x Hidden<R, W, C>, Env), Output = Hidden<R, W, C>>,
 {
     type Output = Hidden<R, W, C>;
@@ -169,10 +166,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (hidden, (condition, (plan, env)), state): (
+        (hidden, (condition, (plan, env))): (
             Hidden<R, W, C>,
             (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
-            &'s mut AttentionState,
         ),
     ) -> Self::Output {
         Adaptive {
@@ -195,7 +191,7 @@ where
                 plan,
             },
         }
-        .forward(device, (hidden, (condition, env), state))
+        .forward(device, (hidden, (condition, env)))
     }
 }
 
@@ -277,20 +273,6 @@ mod tests {
         }
     }
 
-    impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const WHICH: usize>
-        Module<(&Hidden<R, W, C>, BranchEnv<'_, R, W, C, EDGE>, &mut ())> for Branch<WHICH>
-    {
-        type Output = Hidden<R, W, C>;
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            (input, env, _): (&Hidden<R, W, C>, BranchEnv<'_, R, W, C, EDGE>, &mut ()),
-        ) -> Self::Output {
-            self.forward(device, (input, env))
-        }
-    }
-
     type Fixture<W, C = Chip> = WithSpans<
         Adaptive<
             Named<"adaln_proj.linear", Modulation>,
@@ -319,7 +301,6 @@ mod tests {
             (
                 plan.work().with(input),
                 (condition, (&plan, (&plan, &branch.0, &branch.1))),
-                &mut (),
             ),
         );
         output.into_value()

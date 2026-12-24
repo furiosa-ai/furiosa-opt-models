@@ -3085,10 +3085,9 @@ mod tests {
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
         let media = [(9, 1)];
         let mut caches = Default::default();
-        // Encoded media skip the image encoder and projector, so their slot is a unit.
         let logit = model.forward(
             &mut device,
-            ((&TOKEN, &media), ENV, &mut (), &mut state(&mut caches)),
+            ((&TOKEN, &media), ENV, &mut state(&mut caches)),
         );
         let merged = |embedded| {
             gated_reference(Gating {

@@ -30,6 +30,26 @@ where
     }
 }
 
+impl<'m, 'g, X, Y, Z, O, M, G, Norm, Branch, Gate, Env> Module<((&X, (&'m M, &'g G)), Env)>
+    for Modulated<Norm, Branch, Gate>
+where
+    Norm: for<'x> Module<(&'x X, &'m M), Output = Y>,
+    Branch: for<'y> Module<(&'y Y, Env), Output = Z>,
+    Gate: for<'x, 'z> Module<(&'x X, &'z Z, &'g G), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((hidden, (modulation, gate)), env): ((&X, (&'m M, &'g G)), Env),
+    ) -> O {
+        let normalized = self.0.forward(&mut *device, (hidden, modulation));
+        let branch = self.1.forward(&mut *device, (&normalized, env));
+        self.2.forward(device, (hidden, &branch, gate))
+    }
+}
+
 /// The branch's slot is the state; the norm reads the modulation, the gate its gate.
 impl<'m, 'g, X, Y, Z, O, M, G, S, Norm, Branch, Gate, Env> Module<((&X, (&'m M, &'g G)), Env, S)>
     for Modulated<Norm, Branch, Gate>

@@ -45,22 +45,20 @@ pub struct Model {
     >,
 }
 
-impl<T: Borrow<Scalar>, Env: Copy> Module<((&Sample, (&Label, T)), Env, &mut ())> for Model {
+impl<T: Borrow<Scalar>> Module<(&Sample, (&Label, T))> for Model {
     type Output = Prediction;
 
     fn forward(
         &self,
         device: &mut Device,
-        ((sample, (label, time)), _, _): ((&Sample, (&Label, T)), Env, &mut ()),
+        (sample, (label, time)): (&Sample, (&Label, T)),
     ) -> Prediction {
         let condition = ConditioningInput {
             time: time.borrow(),
             label,
         };
         let hidden = self.embedding.forward(&mut *device, (sample, sample));
-        let hidden = self
-            .layers
-            .forward(&mut *device, (hidden, (&condition, ()), &mut [(); LAYERS]));
+        let hidden = self.layers.forward(&mut *device, (hidden, &condition));
         let hidden = self.head.forward(&mut *device, (&hidden, &condition));
         self.unpatch.forward(device, &hidden)
     }
@@ -188,7 +186,7 @@ impl Module<&mut Context> for Model {
 
     fn forward(&self, device: &mut Device, context: &mut Context) -> Prediction {
         let (time, label) = &context.condition;
-        self.forward(device, ((&context.sample, (label, time)), (), &mut ()))
+        self.forward(device, (&context.sample, (label, time)))
     }
 }
 

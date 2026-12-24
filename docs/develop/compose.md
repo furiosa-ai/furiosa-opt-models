@@ -13,50 +13,45 @@ Every leaf and composite implements one trait, `Module<Args>`, and computes in o
 --8<-- "crates/furiosa-opt-kernels/src/module.rs:module"
 ```
 
-`self` holds weights and constants read from the checkpoint's config at load; `args` carries only what the call needs:
+`self` owns the weights and the constants read from the checkpoint's config at load.
+`args` carries only the operands the module uses:
 
-| Role in `args` | Holds | When present |
-| --- | --- | --- |
-| `input` | The data flowing through, and destinations the caller owns behind `&mut` | Every module |
-| `env` | Facts of the call that children read, such as positions, block tables and live rows | Composites that forward call context, as `(input, env)` or `(input, env, state)` |
-| `state` | What the call lends for writing, such as KV cache blocks or recurrent state | Stateful modules, as `(input, state)` or `(input, env, state)` |
+- A stateless op takes its single operand, as `Module<&X>` for a borrowed input, with no placeholder for context or state.
+- A module that reads call context takes it in a tuple beside its input, and a module that writes state takes a `&mut` state there. Only the modules that read context or write state name it, so no empty or unit placeholder is passed.
 
 - A module owns its weights, never its state, so one loaded tree serves any number of requests.
-- A stateless module takes only its input (`Module<Input>`), without empty env or unit state placeholders.
 - A composite's state is its children's states: `&mut (BodyState, HeadState)` for a pair of stateful children, `&mut [LayerState; N]` for `N` layers.
-- A composite that forwards call context passes `env` on as a generic `Env`, so only the module that reads a fact names its type.
 - The tree below one `#[device]` entry fuses into one kernel.
 
-## Four kinds of module
+## Kinds of module
 
 | Kind | Location | Examples |
 |---|---|---|
 | Leaf operation | `ops/` | `Add`, `RmsNorm`, `Linear` |
-| Generic combinator | `modules/generic/`, re-exported at the crate root | `Layers`, `Interleave`, `Repeat` |
-| Relation | `modules/` | `Attention`, `Residual` |
+| Structural module | `modules/` | `Attention`, `Residual`, `PreNorm`, `Layers`, `Interleave` |
 | Model definition | `models/` | `mistral::Model`, `qwen3::Catalog` |
 
 - Only leaves touch hardware.
 - A leaf implements `Module<Args>` over only the operands it uses.
-- Combinators and relations hold no model constants; they take their children as type parameters.
+- Structural modules hold no model constants; they take their children as type parameters. Layer stacks such as `Layers` and `Interleave` live in `modules/generic/`.
 - A model definition fixes the constants, such as axis sizes, the layer count and the norm's epsilon.
 
 A composite module gives each child its part of the input and threads the outputs forward; a mismatch fails to compile at that step.
-A relation is a composite whose children have named roles: [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs) computes `x + branch(norm(x))` from a norm, a branch and an add:
+A structural module with named child roles is a composite, such as [`Residual`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/modules/residual/mod.rs), which computes `x + branch(norm(x))` from a norm, a branch and an add:
 
 ```rust
-impl<X, Y, Z, O, Env, S, Norm, Branch, Add> Module<(X, Env, S)> for Residual<Norm, Branch, Add>
+impl<X, Y, Z, O, Norm, Branch, Add> Module<&X> for Residual<Norm, Branch, Add>
 where
     Norm: for<'x> Module<&'x X, Output = Y>,
-    Branch: for<'y> Module<(&'y Y, Env, S), Output = Z>,
+    Branch: for<'y> Module<&'y Y, Output = Z>,
     Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, env, state): (X, Env, S)) -> O {
-        let normalized = self.0.forward(&mut *device, &input);
-        let branch = self.1.forward(&mut *device, (&normalized, env, state));
-        self.2.forward(device, (&input, &branch))
+    fn forward(&self, device: &mut Device, input: &X) -> O {
+        let normalized = self.0.forward(&mut *device, input);
+        let branch = self.1.forward(&mut *device, &normalized);
+        self.2.forward(device, (input, &branch))
     }
 }
 ```

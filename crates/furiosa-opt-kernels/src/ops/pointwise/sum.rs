@@ -262,7 +262,8 @@ mod tests {
         distance: &Distance,
         (left, right): (&Part<R, F>, &Part<R, F>),
     ) -> (Total<Chips>, Total<Chips>) {
-        distance.forward(device, ((left, right), right))
+        let diff = distance.0.forward(&mut *device, (left, right));
+        (diff, distance.1.forward(device, right))
     }
 
     async fn matches<R: AxisName, F: AxisName>((left, right): (Vec<bf16>, Vec<bf16>)) {

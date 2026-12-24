@@ -63,8 +63,8 @@ impl<
 > Module<(X, (PEnv, QEnv), &'s mut ([PState; FIRST], [QState; SECOND]))>
     for Interleave<(P, Q), ORDER>
 where
-    P: Collection<X, PEnv, &'s mut PState, Output = X>,
-    Q: Collection<X, QEnv, &'s mut QState, Output = X>,
+    P: Collection<(X, PEnv, &'s mut PState), Output = X>,
+    Q: Collection<(X, QEnv, &'s mut QState), Output = X>,
 {
     type Output = X;
 
@@ -101,19 +101,19 @@ where
                     true => {
                         let slot = first.next().expect("one slot for each first layer");
                         let index = group * counts[0] + a;
-                        hidden = self
-                            .layers
-                            .0
-                            .apply(&mut *device, first_env, slot, hidden, index);
+                        hidden =
+                            self.layers
+                                .0
+                                .apply(&mut *device, (hidden, first_env, slot), index);
                         a += 1;
                     }
                     false => {
                         let slot = second.next().expect("one slot for each second layer");
                         let index = group * counts[1] + b;
-                        hidden = self
-                            .layers
-                            .1
-                            .apply(&mut *device, second_env, slot, hidden, index);
+                        hidden =
+                            self.layers
+                                .1
+                                .apply(&mut *device, (hidden, second_env, slot), index);
                         b += 1;
                     }
                 }
@@ -146,9 +146,9 @@ impl<
         &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD]),
     )> for Interleave<(P, Q, R), ORDER>
 where
-    P: Collection<X, PEnv, &'s mut PState, Output = X>,
-    Q: Collection<X, QEnv, &'s mut QState, Output = X>,
-    R: Collection<X, REnv, &'s mut RState, Output = X>,
+    P: Collection<(X, PEnv, &'s mut PState), Output = X>,
+    Q: Collection<(X, QEnv, &'s mut QState), Output = X>,
+    R: Collection<(X, REnv, &'s mut RState), Output = X>,
 {
     type Output = X;
 
@@ -187,7 +187,7 @@ where
                     hidden = self
                         .layers
                         .0
-                        .apply(&mut *device, env.0, slot, hidden, index);
+                        .apply(&mut *device, (hidden, env.0, slot), index);
                     a += 1;
                 } else if b < counts[1] && positions.1[b] == offset {
                     let slot = slots.1.next().expect("one slot for each second layer");
@@ -195,7 +195,7 @@ where
                     hidden = self
                         .layers
                         .1
-                        .apply(&mut *device, env.1, slot, hidden, index);
+                        .apply(&mut *device, (hidden, env.1, slot), index);
                     b += 1;
                 } else {
                     let slot = slots.2.next().expect("one slot for each third layer");
@@ -203,7 +203,7 @@ where
                     hidden = self
                         .layers
                         .2
-                        .apply(&mut *device, env.2, slot, hidden, index);
+                        .apply(&mut *device, (hidden, env.2, slot), index);
                     c += 1;
                 }
             }
@@ -222,28 +222,29 @@ mod tests {
     struct Second;
     struct Third;
 
-    impl<Env> Module<(i32, Env, &mut i32)> for First {
+    impl Module<(i32, (), &mut i32)> for First {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, (), state): (i32, (), &mut i32)) -> i32 {
             *state += hidden;
             *state
         }
     }
 
-    impl<Env> Module<(i32, Env, &mut i32)> for Second {
+    impl Module<(i32, (), &mut i32)> for Second {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, (hidden, _, state): (i32, Env, &mut i32)) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, (), state): (i32, (), &mut i32)) -> i32 {
             *state *= hidden;
             *state
         }
     }
 
-    impl Module<(i32, i32, &mut ())> for Third {
+    impl Module<(i32, i32, &mut i32)> for Third {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, (hidden, step, _): (i32, i32, &mut ())) -> i32 {
+        fn forward(&self, _: &mut Device, (hidden, step, count): (i32, i32, &mut i32)) -> i32 {
+            *count += 1;
             hidden - step
         }
     }
@@ -275,8 +276,8 @@ mod tests {
         let three = Interleave::<_, THREE> {
             layers: ([First, First], [Second], [Third]),
         };
-        let mut state = ([1, 10], [2], [()]);
+        let mut state = ([1, 10], [2], [0]);
         assert_eq!(three.forward(device, (3, ((), (), 1), &mut state)), 16);
-        assert_eq!(state, ([4, 16], [6], [()]));
+        assert_eq!(state, ([4, 16], [6], [1]));
     }
 }

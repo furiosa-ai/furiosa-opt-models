@@ -1,5 +1,5 @@
 //! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for diffusion,
-//! tensor-parallel, and convolution module combinators.
+//! tensor-parallel, and convolution modules.
 
 use furiosa_opt_kernels::tensor::memory::Memory;
 use std::marker::PhantomData;

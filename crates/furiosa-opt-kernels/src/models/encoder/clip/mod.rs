@@ -91,29 +91,14 @@ where
 pub type Body<Embedding, Layers, Norm> = transformer::Encoder<Embedding, Layers, Norm>;
 
 /// The layers' attention reads the operands' bias in its context.
-impl<
-    's,
-    'b,
-    Embedding,
-    Layer,
-    Norm,
-    LayerState,
-    Width: AxisName,
-    Count: AxisName,
-    const LAYERS: usize,
->
-    Module<(
-        &'b mut Operands<Width, Count, LAYERS>,
-        (),
-        &'s mut [LayerState; LAYERS],
-    )> for Body<Embedding, [Layer; LAYERS], Norm>
+impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
+    Module<&'b mut Operands<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm>
 where
     Embedding: for<'x> Module<(&'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
-    Layer: for<'t, 'c> Module<
+    Layer: for<'c> Module<
             (
                 Rows<Width, Count>,
                 &'c attention::Context<&'static (), (), &'b Bias<Count>>,
-                &'t mut LayerState,
             ),
             Output = Rows<Width, Count>,
         >,
@@ -124,11 +109,7 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (operands, (), state): (
-            &'b mut Operands<Width, Count, LAYERS>,
-            (),
-            &'s mut [LayerState; LAYERS],
-        ),
+        operands: &'b mut Operands<Width, Count, LAYERS>,
     ) -> Self::Output {
         let Operands {
             tokens,
@@ -147,32 +128,8 @@ where
             (
                 ((&*tokens, &*positions), &mut *features, &mut *last),
                 &context,
-                state,
             ),
         )
-    }
-}
-
-impl<'b, Embedding, Layer, Norm, Width: AxisName, Count: AxisName, const LAYERS: usize>
-    Module<&'b mut Operands<Width, Count, LAYERS>> for Body<Embedding, [Layer; LAYERS], Norm>
-where
-    Self: for<'s> Module<
-            (
-                &'b mut Operands<Width, Count, LAYERS>,
-                (),
-                &'s mut [(); LAYERS],
-            ),
-            Output = Rows<Width, Count>,
-        >,
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        operands: &'b mut Operands<Width, Count, LAYERS>,
-    ) -> Self::Output {
-        self.forward(device, (operands, (), &mut [(); LAYERS]))
     }
 }
 

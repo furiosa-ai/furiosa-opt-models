@@ -41,8 +41,7 @@ pub type Model<I, T, G> = diffusion::Transformer<
     >,
 >;
 
-/// The context holds every operand: both stages' attention position by its phases, and every
-/// part's slots are units.
+/// The context holds every operand: both stages' attention position by its phases.
 impl<I: AxisName, T: AxisName, G: Guidance> Module<&Context<I, T, G>> for Model<I, T, G> {
     type Output = Sample<I>;
 
@@ -60,8 +59,7 @@ impl<I: AxisName, T: AxisName, G: Guidance> Module<&Context<I, T, G>> for Model<
                     &context.encoded,
                     (&context.time, &context.guidance),
                 ),
-                (((&attention, ()), &attention), ()),
-                &mut ((), (), ([((), ()); LAYERS], [(); SINGLE_LAYERS]), ()),
+                ((&attention, ()), &attention),
             ),
         )
     }
@@ -76,15 +74,13 @@ pub struct Embedding {
     pub text: Linear<Joint, Width<3072>>,
 }
 
-impl<I: AxisName, T: AxisName, Env: Copy> Module<((&Sample<I>, &Encoded<T>), Env, &mut ())>
-    for Embedding
-{
+impl<I: AxisName, T: AxisName> Module<(&Sample<I>, &Encoded<T>)> for Embedding {
     type Output = (Hidden<T>, Hidden<I>);
 
     fn forward(
         &self,
         device: &mut Device,
-        ((image, text), _, _): ((&Sample<I>, &Encoded<T>), Env, &mut ()),
+        (image, text): (&Sample<I>, &Encoded<T>),
     ) -> Self::Output {
         let text = self.text.forward(&mut *device, &text.tokens);
         let image = self.image.forward(device, image);
@@ -105,15 +101,13 @@ pub struct Conditioning<G> {
     pub text: Mlp<Pooled, Width<3072>, Silu>,
 }
 
-impl<T: AxisName, G: Guidance, Env: Copy>
-    Module<(((&Scalar, &G::Input), &Encoded<T>), Env, &mut ())> for Conditioning<G>
-{
+impl<T: AxisName, G: Guidance> Module<((&Scalar, &G::Input), &Encoded<T>)> for Conditioning<G> {
     type Output = Vector;
 
     fn forward(
         &self,
         device: &mut Device,
-        (((time, guidance), text), _, _): (((&Scalar, &G::Input), &Encoded<T>), Env, &mut ()),
+        ((time, guidance), text): ((&Scalar, &G::Input), &Encoded<T>),
     ) -> Vector {
         let time = self.time.forward(&mut *device, time);
         let time = self.guidance.add(&mut *device, (time, guidance));
@@ -517,6 +511,17 @@ pub type Flux2Transformer2DModel<
 /// Encodes each conditioning branch independently using the shared encoder.
 #[derive(Clone, DeviceSend)]
 pub struct ConditionBatch<Encoder>(pub Encoder);
+
+impl<I, O, Encoder, const N: usize> Module<[I; N]> for ConditionBatch<Encoder>
+where
+    Encoder: Module<I, Output = O>,
+{
+    type Output = [O; N];
+
+    fn forward(&self, device: &mut Device, inputs: [I; N]) -> [O; N] {
+        inputs.map(|input| self.0.forward(&mut *device, input))
+    }
+}
 
 impl<'s, I, O, Encoder, EncoderState, const N: usize, Env: Copy>
     Module<([I; N], Env, &'s mut [EncoderState; N])> for ConditionBatch<Encoder>

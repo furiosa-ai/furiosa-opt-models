@@ -57,7 +57,6 @@ impl Module<&mut Input> for Model {
                     (&CAPTURES, &mut input.captures),
                 ),
                 &attention,
-                &mut [(); 32],
             ),
         );
         let hidden: vision::Features<bf16, Tiles, Padded, VisionWidth> =
@@ -66,9 +65,7 @@ impl Module<&mut Input> for Model {
             .position
             .forward(&mut *device, (&hidden, &input.aspect));
         let hidden: Features = unsafe { hidden.reshape() };
-        let hidden = self
-            .global
-            .forward(&mut *device, (hidden, &attention, &mut [(); 8]));
+        let hidden = self.global.forward(&mut *device, (hidden, &attention));
         let hidden = self.merge.forward(&mut *device, (&hidden, &input.captures));
         self.projector.forward(device, &hidden)
     }

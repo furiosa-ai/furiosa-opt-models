@@ -15,6 +15,31 @@ pub struct Sampler<Predict, Update> {
     pub update: Update,
 }
 
+impl<'c, X, Y, C, P, U, J, Predict, Update> Module<(X, (&'c C, J))> for Sampler<Predict, Update>
+where
+    J: IntoIterator<Item = (P, U)>,
+    Predict: for<'x> Module<(&'x X, (&'c C, P)), Output = Y>,
+    Update: Module<(X, Y, U), Output = X>,
+{
+    type Output = X;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (latent, (condition, steps)): (X, (&'c C, J)),
+    ) -> Self::Output {
+        steps
+            .into_iter()
+            .fold(latent, |latent, (predict, operands)| {
+                let predicted = self
+                    .predict
+                    .forward(&mut *device, (&latent, (condition, predict)));
+                self.update
+                    .forward(&mut *device, (latent, predicted, operands))
+            })
+    }
+}
+
 /// The state holds the prediction's slot; every step takes it again, so it holds no borrowed state.
 impl<'c, X, Y, C, P, U, J, PredictState, Predict, Update, Env: Copy>
     Module<((X, (&'c C, J)), Env, &mut PredictState)> for Sampler<Predict, Update>
@@ -48,6 +73,33 @@ where
 pub struct Guider<Predict, Combine> {
     pub predict: Predict,
     pub combine: Combine,
+}
+
+impl<'c, X, Y, O, C, B, G, Predict, Combine, const N: usize> Module<(&X, (&'c [C; N], ([B; N], G)))>
+    for Guider<Predict, Combine>
+where
+    Predict: for<'x> Module<(&'x X, (&'c C, B)), Output = Y>,
+    Combine: Module<([Y; N], G), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (latent, (conditions, (branches, guidance))): (&X, (&'c [C; N], ([B; N], G))),
+    ) -> O {
+        const {
+            assert!(N > 0, "guidance requires a prediction");
+        }
+        let mut index = 0;
+        let predictions = branches.map(|branch| {
+            let condition = &conditions[index];
+            index += 1;
+            self.predict
+                .forward(&mut *device, (latent, (condition, branch)))
+        });
+        self.combine.forward(device, (predictions, guidance))
+    }
 }
 
 /// The state is one prediction slot a branch.

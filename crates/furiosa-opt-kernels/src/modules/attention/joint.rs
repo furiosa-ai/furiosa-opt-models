@@ -68,35 +68,3 @@ where
         (left, right)
     }
 }
-
-impl<
-    'x,
-    'e,
-    X,
-    Y,
-    C: Copy,
-    L,
-    R,
-    LeftQkv,
-    RightQkv,
-    Join,
-    Position,
-    Attend,
-    Split,
-    LeftOutput,
-    RightOutput,
-> Module<(&'x (X, Y), &'e Context<C, (), ()>, &mut ())>
-    for Joint<LeftQkv, RightQkv, Join, Position, Attend, Split, LeftOutput, RightOutput>
-where
-    Self: Module<(&'x (X, Y), &'e Context<C, (), ()>), Output = (L, R)>,
-{
-    type Output = (L, R);
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, _): (&'x (X, Y), &'e Context<C, (), ()>, &mut ()),
-    ) -> Self::Output {
-        self.forward(device, (input, env))
-    }
-}

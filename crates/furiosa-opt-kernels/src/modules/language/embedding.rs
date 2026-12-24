@@ -35,7 +35,7 @@ where
 }
 
 /// Adds a separately embedded condition to the input embedding; its children read under their own
-/// names, as a combinator's do.
+/// names.
 #[derive(DeviceSend)]
 pub struct ConditionedEmbedding<Embedding, Condition, Add> {
     pub embedding: Embedding,

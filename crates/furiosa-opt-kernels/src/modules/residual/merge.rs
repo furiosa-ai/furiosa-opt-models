@@ -71,7 +71,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::residual::Residual;
     use crate::tests::DEVICE;
     use furiosa_opt_std::prelude::Topology;
     use std::cell::RefCell;
@@ -116,17 +115,15 @@ mod tests {
         let _lease = DEVICE.blocking_lock();
         let device = &mut crate::tests::open(Topology { chips: 1, pes: 8 });
         let trace = &RefCell::new(Vec::new());
-        let graph = Residual(
-            Scale(2, trace),
-            Scale(3, trace),
-            Gated {
-                gate: 1,
-                activation: Scale(2, trace),
-                mask: Mask(trace),
-                add: Add(trace),
-            },
-        );
-        let output = graph.forward(device, (&7, &3));
+        let normalized = Scale(2, trace).forward(&mut *device, &7);
+        let branch = Scale(3, trace).forward(&mut *device, &normalized);
+        let merge = Gated {
+            gate: 1,
+            activation: Scale(2, trace),
+            mask: Mask(trace),
+            add: Add(trace),
+        };
+        let output = merge.forward(device, (&7, &branch, &3));
         assert_eq!(output, 259);
         assert_eq!(*trace.borrow(), [2, 3, 10, 2, 20]);
     }

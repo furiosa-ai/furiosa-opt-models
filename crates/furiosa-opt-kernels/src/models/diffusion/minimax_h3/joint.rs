@@ -29,11 +29,10 @@ use exchange::ExchangedPrefix;
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Qkv, Storage>
+impl<'i, 'p, 'e, 'c, 'a, R, K, W, A, Qkv, Storage>
     Module<(
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        &'s mut (),
     )>
     for Full<
         Qkv,
@@ -64,10 +63,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        (input, (prefix, context), _): (
+        (input, (prefix, context)): (
             &'i Live<Local<R, W>, R>,
             (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-            &'s mut (),
         ),
     ) -> Self::Output {
         const {

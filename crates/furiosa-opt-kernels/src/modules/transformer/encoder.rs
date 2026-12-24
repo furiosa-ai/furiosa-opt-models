@@ -14,34 +14,16 @@ pub struct Encoder<Embedding, Layers, Norm> {
     pub norm: Norm,
 }
 
-/// The state holds one slot per layer; each slot is lent by index.
-impl<
-    's,
-    I,
-    Embedding,
-    Layer,
-    Norm,
-    LayerState,
-    D: MaterializableScalar,
-    S: M,
-    const COUNT: usize,
-    Env: Copy,
->
+/// Applies each context-free layer in order, copying every layer's input out as features.
+impl<I, Embedding, Layer, Norm, D: MaterializableScalar, S: M, const COUNT: usize>
     Module<(
-        (
-            I,
-            &mut [HbmTensor<D, m![1], S>; COUNT],
-            &mut HbmTensor<D, m![1], S>,
-        ),
-        Env,
-        &'s mut [LayerState; COUNT],
+        I,
+        &mut [HbmTensor<D, m![1], S>; COUNT],
+        &mut HbmTensor<D, m![1], S>,
     )> for Encoder<Embedding, [Layer; COUNT], Norm>
 where
     Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
-    Layer: for<'t> Module<
-            (HbmTensor<D, m![1], S>, Env, &'t mut LayerState),
-            Output = HbmTensor<D, m![1], S>,
-        >,
+    Layer: for<'x> Module<&'x HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
     Norm: Module<HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
 {
     type Output = HbmTensor<D, m![1], S>;
@@ -49,19 +31,49 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        ((input, features, last), env, layers): (
-            (I, &mut [Self::Output; COUNT], &mut Self::Output),
-            Env,
-            &'s mut [LayerState; COUNT],
-        ),
+        (input, features, last): (I, &mut [Self::Output; COUNT], &mut Self::Output),
     ) -> Self::Output {
         let mut hidden = self.embedding.forward(&mut *device, input);
         if COUNT > 0 {
             #[unroll]
             for index in 0..COUNT {
                 Store.forward(&mut *device, (&hidden, &mut features[index]));
-                hidden =
-                    self.layers[index].forward(&mut *device, (hidden, env, &mut layers[index]));
+                hidden = self.layers[index].forward(&mut *device, &hidden);
+            }
+        }
+        Store.forward(&mut *device, (&hidden, last));
+        self.norm.forward(device, hidden)
+    }
+}
+
+/// Applies each layer in order with the call's context, copying every layer's input out as features.
+impl<I, Embedding, Layer, Norm, D: MaterializableScalar, S: M, const COUNT: usize, Ctx: Copy>
+    Module<(
+        (
+            I,
+            &mut [HbmTensor<D, m![1], S>; COUNT],
+            &mut HbmTensor<D, m![1], S>,
+        ),
+        Ctx,
+    )> for Encoder<Embedding, [Layer; COUNT], Norm>
+where
+    Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
+    Layer: Module<(HbmTensor<D, m![1], S>, Ctx), Output = HbmTensor<D, m![1], S>>,
+    Norm: Module<HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
+{
+    type Output = HbmTensor<D, m![1], S>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((input, features, last), ctx): ((I, &mut [Self::Output; COUNT], &mut Self::Output), Ctx),
+    ) -> Self::Output {
+        let mut hidden = self.embedding.forward(&mut *device, input);
+        if COUNT > 0 {
+            #[unroll]
+            for index in 0..COUNT {
+                Store.forward(&mut *device, (&hidden, &mut features[index]));
+                hidden = self.layers[index].forward(&mut *device, (hidden, ctx));
             }
         }
         Store.forward(&mut *device, (&hidden, last));
@@ -71,29 +83,23 @@ where
 
 /// Capture selected layer inputs without allocating every intermediate activation.
 impl<
-    's,
     I,
     Embedding,
     Layer,
     Norm,
-    LayerState,
     D: MaterializableScalar,
     S: M,
     const DEPTH: usize,
     const COUNT: usize,
-    Env: Copy,
+    Ctx: Copy,
 >
     Module<(
         (I, (&[usize; COUNT], &mut [HbmTensor<D, m![1], S>; COUNT])),
-        Env,
-        &'s mut [LayerState; DEPTH],
+        Ctx,
     )> for Encoder<Embedding, [Layer; DEPTH], Norm>
 where
     Embedding: Module<I, Output = HbmTensor<D, m![1], S>>,
-    Layer: for<'t> Module<
-            (HbmTensor<D, m![1], S>, Env, &'t mut LayerState),
-            Output = HbmTensor<D, m![1], S>,
-        >,
+    Layer: Module<(HbmTensor<D, m![1], S>, Ctx), Output = HbmTensor<D, m![1], S>>,
     Norm: Module<HbmTensor<D, m![1], S>, Output = HbmTensor<D, m![1], S>>,
 {
     type Output = HbmTensor<D, m![1], S>;
@@ -101,10 +107,9 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        ((input, (indices, features)), env, layers): (
+        ((input, (indices, features)), ctx): (
             (I, (&[usize; COUNT], &mut [Self::Output; COUNT])),
-            Env,
-            &'s mut [LayerState; DEPTH],
+            Ctx,
         ),
     ) -> Self::Output {
         let mut hidden = self.embedding.forward(&mut *device, input);
@@ -123,8 +128,7 @@ where
                         }
                     }
                 }
-                hidden =
-                    self.layers[index].forward(&mut *device, (hidden, env, &mut layers[index]));
+                hidden = self.layers[index].forward(&mut *device, (hidden, ctx));
             }
         }
         if COUNT > 0 {

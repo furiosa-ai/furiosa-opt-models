@@ -103,43 +103,20 @@ where
 
 type Body<E, L, N> = transformer::Encoder<E, L, N>;
 
-/// Unmasked layers: the env is empty, the state the encoder's layer slots.
-impl<'s, I, Embedding, Layer, Norm, LayerState, D: AxisName, R: AxisName, const N: usize>
-    Module<(&mut Context<I, D, R, N>, (), &'s mut [LayerState; N])>
-    for Body<Embedding, [Layer; N], Norm>
+impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
+    Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
 where
     Embedding: for<'x> Module<&'x I, Output = Rows<D, R>>,
-    Layer: for<'t> Module<(Rows<D, R>, (), &'t mut LayerState), Output = Rows<D, R>>,
+    Layer: for<'x> Module<&'x Rows<D, R>, Output = Rows<D, R>>,
     Norm: Module<Rows<D, R>, Output = Rows<D, R>>,
 {
     type Output = Rows<D, R>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (context, env, state): (&mut Context<I, D, R, N>, (), &'s mut [LayerState; N]),
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, context: &mut Context<I, D, R, N>) -> Self::Output {
         self.forward(
             device,
-            (
-                (&context.input, &mut context.features, &mut context.last),
-                env,
-                state,
-            ),
+            (&context.input, &mut context.features, &mut context.last),
         )
-    }
-}
-
-impl<I, Embedding, Layer, Norm, D: AxisName, R: AxisName, const N: usize>
-    Module<&mut Context<I, D, R, N>> for Body<Embedding, [Layer; N], Norm>
-where
-    Self:
-        for<'c, 's> Module<(&'c mut Context<I, D, R, N>, (), &'s mut [(); N]), Output = Rows<D, R>>,
-{
-    type Output = Rows<D, R>;
-
-    fn forward(&self, device: &mut Device, context: &mut Context<I, D, R, N>) -> Self::Output {
-        self.forward(device, (context, (), &mut [(); N]))
     }
 }
 

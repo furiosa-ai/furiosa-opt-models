@@ -14,13 +14,12 @@ Parameters belong to a module, and each call supplies operands and writable stat
 
 ```text
 src/
-  lib.rs          Crate root; the Module traits and generic combinators are imported from it
-  module.rs       Module trait and its device-call aliases
+  lib.rs          Crate root; exports Module and Named
+  module.rs       Module<Args> trait and Named wrapper
   ops/            Numerical operations and tensor layouts
   modules/        Reusable function structures
-    generic/      General composition and layer containers
+    generic/      Layer stacks and choice wrappers
   models/         Model definitions, weight trees, and device entries
-    parameters/   Shared parameter construction and validation
 ```
 
 Add numerical behavior to an operation and connect it through a module composition.

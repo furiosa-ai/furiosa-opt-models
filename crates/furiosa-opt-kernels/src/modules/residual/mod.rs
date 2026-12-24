@@ -25,18 +25,18 @@ where
     }
 }
 
-impl<X, Y, Z, O, AddEnv, Norm, Branch, Add> Module<(&X, AddEnv)> for Residual<Norm, Branch, Add>
+impl<X, Y, Z, O, Ctx, Norm, Branch, Add> Module<(X, Ctx)> for Residual<Norm, Branch, Add>
 where
     Norm: for<'x> Module<&'x X, Output = Y>,
-    Branch: for<'y> Module<&'y Y, Output = Z>,
-    Add: for<'x, 'z> Module<(&'x X, &'z Z, AddEnv), Output = O>,
+    Branch: for<'y> Module<(&'y Y, Ctx), Output = Z>,
+    Add: for<'x, 'z> Module<(&'x X, &'z Z), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, add_env): (&X, AddEnv)) -> O {
-        let normalized = self.0.forward(&mut *device, input);
-        let branch = self.1.forward(&mut *device, &normalized);
-        self.2.forward(device, (input, &branch, add_env))
+    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+        let normalized = self.0.forward(&mut *device, &input);
+        let branch = self.1.forward(&mut *device, (&normalized, ctx));
+        self.2.forward(device, (&input, &branch))
     }
 }
 
@@ -72,6 +72,19 @@ where
     }
 }
 
+impl<X, Y, O, Ctx, Branch, Add> Module<(X, Ctx)> for Unnormed<Branch, Add>
+where
+    Branch: for<'x> Module<(&'x X, Ctx), Output = Y>,
+    Add: for<'x, 'y> Module<(&'x X, &'y Y), Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, ctx): (X, Ctx)) -> O {
+        let branch = self.0.forward(&mut *device, (&input, ctx));
+        self.1.forward(device, (&input, &branch))
+    }
+}
+
 impl<X, Y, O, Env, S, Branch, Add> Module<(X, Env, S)> for Unnormed<Branch, Add>
 where
     Branch: for<'x> Module<(&'x X, Env, S), Output = Y>,
@@ -89,31 +102,43 @@ where
 #[derive(Clone, DeviceSend)]
 pub struct Sum<Parts, Merge>(pub Parts, pub Merge);
 
-impl<A, B, Y, Z, O, Parts, Merge> Module<(A, B)> for Sum<Parts, Merge>
+impl<X, Y, U, V, O, First, Second, Merge> Module<(X, Y)> for Sum<(First, Second), Merge>
 where
-    Parts: Module<(A, B), Output = (Y, Z)>,
-    Merge: for<'y> Module<(&'y Y, &'y Z), Output = O>,
+    First: Module<X, Output = U>,
+    Second: Module<Y, Output = V>,
+    Merge: for<'y> Module<(&'y U, &'y V), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, input: (A, B)) -> O {
-        let outputs = self.0.forward(&mut *device, input);
-        self.1.forward(device, (&outputs.0, &outputs.1))
+    fn forward(&self, device: &mut Device, (first, second): (X, Y)) -> O {
+        let first = self.0.0.forward(&mut *device, first);
+        let second = self.0.1.forward(&mut *device, second);
+        self.1.forward(device, (&first, &second))
     }
 }
 
-/// The state holds the parts' slot.
-impl<'s, X, Y, Z, O, PartsState, Parts, Merge, Env> Module<(X, Env, &'s mut PartsState)>
-    for Sum<Parts, Merge>
+/// The state holds the parts' slots.
+impl<'s, X, Y, U, V, O, FirstState, SecondState, First, Second, Merge, Env: Copy>
+    Module<((X, Y), Env, &'s mut (FirstState, SecondState))> for Sum<(First, Second), Merge>
 where
-    Parts: Module<(X, Env, &'s mut PartsState), Output = (Y, Z)>,
-    Merge: for<'y> Module<(&'y Y, &'y Z), Output = O>,
+    First: Module<(X, Env, &'s mut FirstState), Output = U>,
+    Second: Module<(Y, Env, &'s mut SecondState), Output = V>,
+    Merge: for<'y> Module<(&'y U, &'y V), Output = O>,
 {
     type Output = O;
 
-    fn forward(&self, device: &mut Device, (input, env, parts): (X, Env, &'s mut PartsState)) -> O {
-        let outputs = self.0.forward(&mut *device, (input, env, parts));
-        self.1.forward(device, (&outputs.0, &outputs.1))
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((first, second), env, (first_state, second_state)): (
+            (X, Y),
+            Env,
+            &'s mut (FirstState, SecondState),
+        ),
+    ) -> O {
+        let first = self.0.0.forward(&mut *device, (first, env, first_state));
+        let second = self.0.1.forward(&mut *device, (second, env, second_state));
+        self.1.forward(device, (&first, &second))
     }
 }
 

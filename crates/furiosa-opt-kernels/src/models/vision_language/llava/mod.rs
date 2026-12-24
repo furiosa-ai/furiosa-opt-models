@@ -53,7 +53,6 @@ impl<const N: usize> Module<&mut Context<'_, [(vision::Context, Offset); N]>> fo
             (
                 (&context.token, &mut context.images),
                 &*attention,
-                &mut [(); vision::SELECTED],
                 &mut layers,
             ),
         )
@@ -72,12 +71,7 @@ impl<const N: usize> Module<&mut Context<'_, [(vision::Rows, Offset); N]>> for M
         let mut layers = caches.each_mut();
         self.forward(
             device,
-            (
-                (&context.token, &context.images),
-                &*attention,
-                &mut (),
-                &mut layers,
-            ),
+            ((&context.token, &context.images), &*attention, &mut layers),
         )
     }
 }

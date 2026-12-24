@@ -1,5 +1,5 @@
 //! Stage-1 [`Load`] and Stage-2 [`Tree`] implementations for core transformer,
-//! residual, generic layer, and language module combinators.
+//! residual, generic layer, and language modules.
 
 use furiosa_opt_kernels::modules::{generic, language, residual, transformer};
 use furiosa_opt_kernels::tensor::memory::Memory;

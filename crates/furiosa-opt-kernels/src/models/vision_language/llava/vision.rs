@@ -19,19 +19,15 @@ pub struct Encoder {
     pub select: SelectRow<Gather, Offsets>,
 }
 
-impl<'s, I, HiddenOut, Out, BodyState, Env> Module<(I, Env, &'s mut BodyState)> for Encoder
+impl<I, HiddenOut, Out> Module<I> for Encoder
 where
-    Body: Module<(I, Env, &'s mut BodyState), Output = HiddenOut>,
+    Body: Module<I, Output = HiddenOut>,
     SelectRow<Gather, Offsets>: for<'x> Module<&'x HiddenOut, Output = Out>,
 {
     type Output = Out;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, state): (I, Env, &'s mut BodyState),
-    ) -> Out {
-        let hidden = self.body.forward(&mut *device, (input, env, state));
+    fn forward(&self, device: &mut Device, input: I) -> Out {
+        let hidden = self.body.forward(&mut *device, input);
         self.select.forward(device, &hidden)
     }
 }

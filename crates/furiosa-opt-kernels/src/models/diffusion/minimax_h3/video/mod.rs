@@ -43,25 +43,36 @@ pub struct VideoDecoder<Embedding, Layers, Norm, Head> {
     pub head: Head,
 }
 
-impl<'s, I, E, L, N, O, LayersState, Embedding, Layers, Norm, Head, Env>
-    Module<(I, Env, &'s mut LayersState)> for VideoDecoder<Embedding, Layers, Norm, Head>
+impl<I, E, L, N, O, Embedding, Layers, Norm, Head, Env> Module<(I, Env)>
+    for VideoDecoder<Embedding, Layers, Norm, Head>
 where
     Embedding: Module<I, Output = E>,
-    Layers: Module<(E, Env, &'s mut LayersState), Output = L>,
+    Layers: Module<(E, Env), Output = L>,
     Norm: for<'l> Module<&'l L, Output = N>,
     Head: for<'n> Module<&'n N, Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, layers): (I, Env, &'s mut LayersState),
-    ) -> O {
+    fn forward(&self, device: &mut Device, (input, env): (I, Env)) -> O {
         let hidden = self.embedding.forward(&mut *device, input);
-        let hidden = self.layers.forward(&mut *device, (hidden, env, layers));
+        let hidden = self.layers.forward(&mut *device, (hidden, env));
         let hidden = self.norm.forward(&mut *device, &hidden);
         self.head.forward(device, &hidden)
+    }
+}
+
+impl<'s, I, E, L, N, O, LayersState, Embedding, Layers, Norm, Head, Env>
+    Module<(I, Env, &'s mut LayersState)> for VideoDecoder<Embedding, Layers, Norm, Head>
+where
+    Embedding: Module<I, Output = E>,
+    Layers: Module<(E, Env), Output = L>,
+    Norm: for<'l> Module<&'l L, Output = N>,
+    Head: for<'n> Module<&'n N, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, env, _): (I, Env, &'s mut LayersState)) -> O {
+        self.forward(device, (input, env))
     }
 }
 
@@ -96,26 +107,20 @@ pub struct VideoLayer<Attention, FeedForward, Norm, Scale> {
     pub scale2: Scale,
 }
 
-impl<'s, X, N1, A, H, N2, F, O, AttentionState, Attention, FeedForward, Norm, Scale, Env>
-    Module<(X, Env, &'s mut AttentionState)> for VideoLayer<Attention, FeedForward, Norm, Scale>
+impl<X, N1, A, H, N2, F, O, Attention, FeedForward, Norm, Scale, Env> Module<(X, Env)>
+    for VideoLayer<Attention, FeedForward, Norm, Scale>
 where
     Norm: for<'x> Module<&'x X, Output = N1> + for<'h> Module<&'h H, Output = N2>,
-    Attention: for<'y> Module<(&'y N1, Env, &'s mut AttentionState), Output = A>,
+    Attention: for<'y> Module<(&'y N1, Env), Output = A>,
     FeedForward: for<'y> Module<&'y N2, Output = F>,
     Scale: for<'x, 'a> Module<(&'x X, &'a A), Output = H>
         + for<'h, 'f> Module<(&'h H, &'f F), Output = O>,
 {
     type Output = O;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, env, attention): (X, Env, &'s mut AttentionState),
-    ) -> O {
+    fn forward(&self, device: &mut Device, (input, env): (X, Env)) -> O {
         let normalized = self.norm1.forward(&mut *device, &input);
-        let branch = self
-            .attn
-            .forward(&mut *device, (&normalized, env, attention));
+        let branch = self.attn.forward(&mut *device, (&normalized, env));
         let hidden = self.scale1.forward(&mut *device, (&input, &branch));
         let normalized = self.norm2.forward(&mut *device, &hidden);
         let branch = self.ff.forward(&mut *device, &normalized);

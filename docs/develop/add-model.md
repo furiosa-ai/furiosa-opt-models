@@ -7,7 +7,8 @@ The composition example is Mistral NeMo, and the later steps follow the Qwen3 fi
 |---|---|
 | Define the composition | `crates/furiosa-opt-kernels/src/models/<family>/<model type>.rs` |
 | Schedule it | [`schedule/decoder/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/schedule/decoder/mod.rs) |
-| Load its weights | the same file |
+| Validate its config | [`config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/config/families/mod.rs) |
+| Load its weights | [`checkpoint/impls/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/checkpoint/impls/mod.rs) |
 | Serve it from the engine | `crates/furiosa-opt-models/src/decoder/mod.rs` |
 | Add it to the registry | [`registry.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs) |
 | List the checkpoint | `docs/models/inventory.json` |
@@ -22,7 +23,7 @@ Create the model type's file in its family's directory of `models/`, declare it 
 --8<-- "crates/furiosa-opt-kernels/src/models/decoder/attention/mistral.rs:composition"
 ```
 
-The same file holds the config, which checks `config.json` against the compiled dimensions.
+The config lives apart from the composition, in [`config/families/`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/config/families/mod.rs) of `furiosa-opt-models`, and checks `config.json` against the compiled dimensions.
 A model type that the engine serves also declares each published size, as [`qwen3.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/models/decoder/attention/qwen3/mod.rs) does:
 
 - Its classes are aliases over a size, the form of its projections, a placement, a KV cache form and a memory, such as `ForCausalLM<Size<"0.6B">, form::Affine, Parallel<1>, cache::Bf16, X>`.
@@ -62,7 +63,7 @@ A framework calls a model through the engine's `Decoder` (or `Vision` / `Audio`)
 
 ## Add it to the registry
 
-In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs), add an `Implementation::of::<Hbm, Host>(...)` entry with its scope matcher for each concrete type, one per size, to the row of each upstream architecture name the model serves.
+In [the registry](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-models/src/registry.rs), add an `Implementation::of::<Model>(...)` entry with its scope matcher for each concrete type, one per size, to the row of each upstream architecture name the model serves.
 A type is listed once the registry has its size, checkpoint scope matcher, and `decoder::Model` impl; a name without one stays refused, `&[]`.
 [The model registry](compose.md#the-model-registry) states how a load chooses among them.
 

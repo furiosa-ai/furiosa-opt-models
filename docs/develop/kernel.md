@@ -7,20 +7,20 @@ Kernels are written in the Virtual ISA (VISA) of the [furiosa-opt SDK](https://g
 ## Define the operation
 
 Leaf operations live in `crates/furiosa-opt-kernels/src/ops/`.
-They are the only modules that touch hardware ([Four kinds of module](compose.md#four-kinds-of-module)).
+They are the only modules that touch hardware ([Kinds of module](compose.md#kinds-of-module)).
 [`ops/mod.rs`](https://github.com/furiosa-ai/furiosa-opt-models/blob/{{ git.commit }}/crates/furiosa-opt-kernels/src/ops/mod.rs) declares the modules in groups, such as elementwise functions, or attention and sequence mixing.
 Declare a new file in its group with `pub mod <name>;`.
 
 An operation computes one mathematical function, such as a linear, a softmax or an add.
-It is a struct with one `Op` impl per operand type it accepts:
+It is a struct with one `Module<Args>` impl per operand type it accepts ([The `Module` contract](compose.md#the-module-contract)):
 
 - The struct holds the operation's parameters, such as `RmsNorm`'s weight, and derives `DeviceSend`, so a `#[device]` entry can take it as an argument.
-- Each impl takes the device and the operands, and names its result type `Output`. The blanket impl makes the operation a module of any env ([The `Module` contract](compose.md#the-module-contract)); an operation that reads the call's env or has a module child implements `Module` instead.
+- Each impl's `forward(&self, device: &mut Device, args: Args) -> Self::Output` takes the device and the operands in `args`, and names its result type `Output`.
 - The operand types fix each tensor's memory, element type and mapping, so an operand in another layout fails to compile.
   An `HbmTensor` lives in HBM, the device's DRAM, and a `DmTensor` in DM, its on-chip SRAM.
 - Axis sizes are type parameters, such as `Add`'s `Hidden` and `Rows`, and the model definition fixes them.
 - The doc comment states the mathematics and its precision, and the test checks the kernel against it.
-- To load as part of a model, the struct derives `Load`, so each weight loads from the checkpoint tensor its field names; an operation without weights derives it too and reads nothing ([Weights and loading](compose.md#weights-and-loading)).
+- To load as part of a model, the struct's fields take a `checkpoint::Load` and `checkpoint::Tree` impl in `furiosa-opt-models`, which read each field's checkpoint tensor by name. An operation without weights needs no impl ([Weights and loading](compose.md#weights-and-loading)).
 
 Give one computation one operation: what varies between its callers is a type or a value the operation takes ([Variant selection](compose.md#variant-selection)).
 

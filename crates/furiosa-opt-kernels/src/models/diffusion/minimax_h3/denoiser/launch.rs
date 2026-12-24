@@ -3,11 +3,11 @@
 use super::super::request;
 use crate::Module;
 use crate::models::diffusion::minimax_h3::{
-    denoiser::{self, BlockState},
+    denoiser,
     embeddings::{self, Chips, Condition as Encoded, Latent, Patch, Width},
     joint, transformer,
 };
-use crate::modules::{attention, diffusion::PackedEmbedding, language::Pooler};
+use crate::modules::{attention, language::Pooler};
 use crate::ops::{
     attention::flash,
     index::{
@@ -78,7 +78,7 @@ impl<'e, const N: usize, K: AxisName>
             write: (),
             read: (mask, bound),
         };
-        self.model.forward(device, (input, &context, &mut ()))
+        self.model.forward(device, (input, &context))
     }
 }
 
@@ -121,37 +121,17 @@ impl<'i, 'e, R: AxisName, K: AxisName, T: AxisName, A: AxisName, V: AxisName>
     fn forward(
         &self,
         device: &mut Device,
-        (input, inputs): (StepInput<'i, T, A, V>, &'e request::Inputs<R, K, T, A, V>),
+        ((times, (video, audio), text), inputs): (
+            StepInput<'i, T, A, V>,
+            &'e request::Inputs<R, K, T, A, V>,
+        ),
     ) -> Self::Output {
-        PackedEmbedding {
-            time: &self.model.time,
-            trim: Trim,
-            media: Stateless((&self.model.video, &self.model.audio)),
-            spans: PassSpans,
-            join: JoinLiveRows(&inputs.rows),
-        }
-        .forward(device, (input, (), &mut ((), ())))
-    }
-}
-
-struct Stateless<M>(M);
-
-impl<I, O, Env, M: Module<I, Output = O>> Module<(I, Env, &mut ())> for Stateless<M> {
-    type Output = O;
-
-    fn forward(&self, device: &mut Device, (input, _, _): (I, Env, &mut ())) -> O {
-        self.0.forward(device, input)
-    }
-}
-
-/// Leaves projected media spans unchanged before packing them with text rows.
-struct PassSpans;
-
-impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for PassSpans {
-    type Output = (X, Y);
-
-    fn forward(&self, _: &mut Device, (input, _, _): ((X, Y), Env, &mut ())) -> (X, Y) {
-        input
+        let embedded = self.model.time.forward(&mut *device, times);
+        let time = Trim.forward(&mut *device, &embedded);
+        let video = self.model.video.forward(&mut *device, video);
+        let audio = self.model.audio.forward(&mut *device, audio);
+        let hidden = JoinLiveRows(&inputs.rows).forward(device, (&(&video, &audio), text));
+        (hidden, time)
     }
 }
 
@@ -199,14 +179,12 @@ impl<'i, 'e, R: AxisName, K: AxisName, T, A, V>
     ) -> Self::Output {
         let call = inputs.blocks.read();
         let context = joint::Context::new(&call, &inputs.rotation, &inputs.visible);
-        let mut state: BlockState = Default::default();
         self.model
             .forward(
                 device,
                 (
                     call.prefix().interval().with(hidden),
                     (time, (call.spans(), context.environment())),
-                    &mut state,
                 ),
             )
             .into_value()

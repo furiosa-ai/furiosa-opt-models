@@ -67,37 +67,22 @@ pub struct Encoder<Embedding, Layers> {
     pub layers: Layers,
 }
 
-/// The layers' attention reads the operands' bias in its context; the state holds one slot a layer.
-impl<
-    's,
-    'x,
-    Embedding,
-    Layer,
-    LayerState,
-    Tokens,
-    Width: AxisName,
-    Count: AxisName,
-    const LAYERS: usize,
-> Module<(&'x Operands<Tokens, Count>, &'s mut [LayerState; LAYERS])>
-    for Encoder<Embedding, [Layer; LAYERS]>
+/// The layers' attention reads the operands' bias in its context.
+impl<'x, Embedding, Layer, Tokens, Width: AxisName, Count: AxisName, const LAYERS: usize>
+    Module<&'x Operands<Tokens, Count>> for Encoder<Embedding, [Layer; LAYERS]>
 where
     Embedding: Module<(&'x Tokens, &'x Ids<Count>, &'x Ids<Count>), Output = Rows<Width, Count>>,
     Layer: for<'c> Module<
             (
                 Rows<Width, Count>,
                 &'c attention::Context<&'static (), (), &'x Bias<Count>>,
-                &'s mut LayerState,
             ),
             Output = Rows<Width, Count>,
         >,
 {
     type Output = Rows<Width, Count>;
 
-    fn forward(
-        &self,
-        device: &mut Device,
-        (input, layers): (&'x Operands<Tokens, Count>, &'s mut [LayerState; LAYERS]),
-    ) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &'x Operands<Tokens, Count>) -> Self::Output {
         let hidden = self.embedding.forward(
             &mut *device,
             (&input.tokens, &input.positions, &input.segments),
@@ -107,22 +92,7 @@ where
             write: (),
             read: &input.bias,
         };
-        self.layers.forward(device, (hidden, &context, layers))
-    }
-}
-
-impl<'x, Embedding, Layer, Tokens, Width: AxisName, Count: AxisName, const LAYERS: usize>
-    Module<&'x Operands<Tokens, Count>> for Encoder<Embedding, [Layer; LAYERS]>
-where
-    Self: for<'s> Module<
-            (&'x Operands<Tokens, Count>, &'s mut [(); LAYERS]),
-            Output = Rows<Width, Count>,
-        >,
-{
-    type Output = Rows<Width, Count>;
-
-    fn forward(&self, device: &mut Device, input: &'x Operands<Tokens, Count>) -> Self::Output {
-        self.forward(device, (input, &mut [(); LAYERS]))
+        self.layers.forward(device, (hidden, &context))
     }
 }
 

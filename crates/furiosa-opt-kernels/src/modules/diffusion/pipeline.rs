@@ -12,8 +12,27 @@ pub struct Pipeline<Encode, Prepare, Denoise, Decode> {
     pub decode: Decode,
 }
 
-/// The state holds the encoder's, the preparation's, the trajectory's and the decoder's slots; the
-/// decoder reads the denoised latent.
+impl<I, N, C, X, Y, O, J, Encode, Prepare, Denoise, Decode> Module<(I, (N, J))>
+    for Pipeline<Encode, Prepare, Denoise, Decode>
+where
+    Encode: Module<I, Output = C>,
+    Prepare: for<'c> Module<(N, &'c C), Output = X>,
+    Denoise: for<'c> Module<(X, (&'c C, J)), Output = Y>,
+    Decode: for<'y> Module<&'y Y, Output = O>,
+{
+    type Output = O;
+
+    fn forward(&self, device: &mut Device, (input, (noise, steps)): (I, (N, J))) -> Self::Output {
+        let condition = self.encode.forward(&mut *device, input);
+        let latent = self.prepare.forward(&mut *device, (noise, &condition));
+        let latent = self
+            .denoise
+            .forward(&mut *device, (latent, (&condition, steps)));
+        self.decode.forward(device, &latent)
+    }
+}
+
+/// The state holds the trajectory's and the decoder's slots; the decoder reads the denoised latent.
 impl<
     's,
     I,
@@ -23,8 +42,6 @@ impl<
     Y,
     O,
     J,
-    EncodeState,
-    PrepareState,
     DenoiseState,
     DecodeState,
     Encode,
@@ -32,15 +49,11 @@ impl<
     Denoise,
     Decode,
     Env: Copy,
->
-    Module<(
-        (I, (N, J)),
-        Env,
-        &'s mut (EncodeState, PrepareState, DenoiseState, DecodeState),
-    )> for Pipeline<Encode, Prepare, Denoise, Decode>
+> Module<((I, (N, J)), Env, &'s mut (DenoiseState, DecodeState))>
+    for Pipeline<Encode, Prepare, Denoise, Decode>
 where
-    Encode: Module<(I, Env, &'s mut EncodeState), Output = C>,
-    Prepare: for<'c> Module<((N, &'c C), Env, &'s mut PrepareState), Output = X>,
+    Encode: Module<I, Output = C>,
+    Prepare: for<'c> Module<(N, &'c C), Output = X>,
     Denoise: for<'c> Module<((X, (&'c C, J)), Env, &'s mut DenoiseState), Output = Y>,
     Decode: for<'y> Module<(&'y Y, Env, &'s mut DecodeState), Output = O>,
 {
@@ -49,16 +62,14 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        ((input, (noise, steps)), env, (encode, prepare, denoise, decode)): (
+        ((input, (noise, steps)), env, (denoise, decode)): (
             (I, (N, J)),
             Env,
-            &'s mut (EncodeState, PrepareState, DenoiseState, DecodeState),
+            &'s mut (DenoiseState, DecodeState),
         ),
     ) -> Self::Output {
-        let condition = self.encode.forward(&mut *device, (input, env, encode));
-        let latent = self
-            .prepare
-            .forward(&mut *device, ((noise, &condition), env, prepare));
+        let condition = self.encode.forward(&mut *device, input);
+        let latent = self.prepare.forward(&mut *device, (noise, &condition));
         let latent = self
             .denoise
             .forward(&mut *device, ((latent, (&condition, steps)), env, denoise));
@@ -73,6 +84,34 @@ pub struct Chunked<Condition, Prepare, Denoise, Commit> {
     pub prepare: Prepare,
     pub denoise: Denoise,
     pub commit: Commit,
+}
+
+impl<H, C, N, J, K, E, X, Y, Condition, Prepare, Denoise, Commit, const COUNT: usize>
+    Module<([(C, N, J, K); COUNT], &mut H)> for Chunked<Condition, Prepare, Denoise, Commit>
+where
+    Condition: for<'h> Module<(&'h H, C), Output = E>,
+    Prepare: for<'e> Module<(N, &'e E), Output = X>,
+    Denoise: for<'e> Module<(X, (&'e E, J)), Output = Y>,
+    Commit: for<'h, 'y> Module<(&'h mut H, &'y Y, K), Output = ()>,
+{
+    type Output = [Y; COUNT];
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (chunks, history): ([(C, N, J, K); COUNT], &mut H),
+    ) -> Self::Output {
+        chunks.map(|(context, noise, steps, commit)| {
+            let encoded = self.condition.forward(&mut *device, (&*history, context));
+            let latent = self.prepare.forward(&mut *device, (noise, &encoded));
+            let output = self
+                .denoise
+                .forward(&mut *device, (latent, (&encoded, steps)));
+            self.commit
+                .forward(&mut *device, (&mut *history, &output, commit));
+            output
+        })
+    }
 }
 
 /// The state holds the committed history, then the condition's, the preparation's and the
@@ -146,20 +185,20 @@ mod tests {
 
     struct Encode;
 
-    impl<Env> Module<([f64; 2], Env, &mut ())> for Encode {
+    impl Module<[f64; 2]> for Encode {
         type Output = [f64; 2];
 
-        fn forward(&self, _: &mut Device, (input, _, _): ([f64; 2], Env, &mut ())) -> [f64; 2] {
+        fn forward(&self, _: &mut Device, input: [f64; 2]) -> [f64; 2] {
             input
         }
     }
 
     struct Prepare;
 
-    impl<X, Y, Env> Module<((X, Y), Env, &mut ())> for Prepare {
+    impl<X, Y> Module<(X, Y)> for Prepare {
         type Output = X;
 
-        fn forward(&self, _: &mut Device, ((noise, _), _, _): ((X, Y), Env, &mut ())) -> X {
+        fn forward(&self, _: &mut Device, (noise, _): (X, Y)) -> X {
             noise
         }
     }
@@ -171,24 +210,20 @@ mod tests {
 
     struct Embed;
 
-    impl<Env> Module<((&Latent, &f64), Env, &mut ())> for Embed {
+    impl Module<(&Latent, &f64)> for Embed {
         type Output = [f64; 2];
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            ((latent, condition), _, _): ((&Latent, &f64), Env, &mut ()),
-        ) -> Self::Output {
+        fn forward(&self, _: &mut Device, (latent, condition): (&Latent, &f64)) -> Self::Output {
             [latent.value, *condition]
         }
     }
 
     struct Time;
 
-    impl<Env> Module<((f64, &f64), Env, &mut ())> for Time {
+    impl Module<(f64, &f64)> for Time {
         type Output = f64;
 
-        fn forward(&self, _: &mut Device, ((time, _), _, _): ((f64, &f64), Env, &mut ())) -> f64 {
+        fn forward(&self, _: &mut Device, (time, _): (f64, &f64)) -> f64 {
             time
         }
     }
@@ -210,14 +245,10 @@ mod tests {
 
     struct Head;
 
-    impl<Env> Module<((&[f64; 2], &f64), Env, &mut ())> for Head {
+    impl Module<(&[f64; 2], &f64)> for Head {
         type Output = f64;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            ((hidden, _), _, _): ((&[f64; 2], &f64), Env, &mut ()),
-        ) -> f64 {
+        fn forward(&self, _: &mut Device, (hidden, _): (&[f64; 2], &f64)) -> f64 {
             hidden[0]
         }
     }
@@ -226,22 +257,22 @@ mod tests {
     /// the branch's slot is the denoiser's, each layer's prefix in its own slot.
     struct Prediction(Denoiser<Embed, Time, [Layer; 1], Head>);
 
-    type Slot = ((), (), [f64; 1], ());
+    type Slot = [f64; 1];
 
-    impl<Env> Module<((&Latent, (&f64, (f64, ()))), Env, &mut Slot)> for Prediction {
+    impl Module<((&Latent, (&f64, (f64, ()))), (), &mut Slot)> for Prediction {
         type Output = f64;
 
         fn forward(
             &self,
             device: &mut Device,
-            ((latent, (condition, (time, ()))), _, state): (
+            ((latent, (condition, (time, ()))), (), state): (
                 (&Latent, (&f64, (f64, ()))),
-                Env,
+                (),
                 &mut Slot,
             ),
         ) -> f64 {
             self.0
-                .forward(device, ((latent, condition, time), ((), ()), state))
+                .forward(device, ((latent, condition, time), (), state))
         }
     }
 
@@ -278,13 +309,13 @@ mod tests {
     struct Decode;
 
     /// The decoder's history is its slot.
-    impl<Env> Module<(&Latent, Env, &mut f64)> for Decode {
+    impl Module<(&Latent, (), &mut f64)> for Decode {
         type Output = ([f64; 2], Option<f64>);
 
         fn forward(
             &self,
             _: &mut Device,
-            (latent, _, tail): (&Latent, Env, &mut f64),
+            (latent, (), tail): (&Latent, (), &mut f64),
         ) -> Self::Output {
             let waveform = [*tail, latent.value];
             *tail = latent.value;
@@ -294,24 +325,20 @@ mod tests {
 
     struct Condition;
 
-    impl<Env> Module<((&i32, ()), Env, &mut ())> for Condition {
+    impl Module<(&i32, ())> for Condition {
         type Output = i32;
 
-        fn forward(&self, _: &mut Device, ((prefix, _), _, _): ((&i32, ()), Env, &mut ())) -> i32 {
+        fn forward(&self, _: &mut Device, (prefix, ()): (&i32, ())) -> i32 {
             *prefix
         }
     }
 
     struct Predict;
 
-    impl<Env> Module<((&i32, (&i32, ())), Env, &mut ())> for Predict {
+    impl Module<(&i32, (&i32, ()))> for Predict {
         type Output = i32;
 
-        fn forward(
-            &self,
-            _: &mut Device,
-            ((latent, (prefix, _)), _, _): ((&i32, (&i32, ())), Env, &mut ()),
-        ) -> Self::Output {
+        fn forward(&self, _: &mut Device, (latent, (prefix, ())): (&i32, (&i32, ()))) -> i32 {
             latent + prefix
         }
     }
@@ -361,9 +388,9 @@ mod tests {
             },
             decode: Decode,
         };
-        let branches = [((), (), [2.0], ()), ((), (), [5.0], ())];
+        let branches = [[2.0], [5.0]];
         for tail in [0.0, 100.0] {
-            let mut state = ((), (), branches, tail);
+            let mut state = (branches, tail);
             let steps = (0..2).map(|time| {
                 let time = f64::from(time);
                 (([(time, ()), (time, ())], 2.0), 0.1)
@@ -385,7 +412,7 @@ mod tests {
                     &mut state,
                 ),
             );
-            let ((), (), slots, last) = state;
+            let (slots, last) = state;
             assert_eq!(slots, branches);
             assert_eq!(waveform[0], tail);
             assert!((waveform[1] - 5.595_f64).abs() <= 1e-9);
@@ -409,8 +436,8 @@ mod tests {
             commit: Append,
         };
         let chunks = [1, 1].map(|noise| ((), noise, [((), ()), ((), ())], ()));
-        let mut state = (2, (), (), ());
-        let outputs = model.forward(device, (chunks, (), &mut state));
-        assert_eq!((state.0, outputs), (22, [5, 15]));
+        let mut history = 2;
+        let outputs = model.forward(device, (chunks, &mut history));
+        assert_eq!((history, outputs), (22, [5, 15]));
     }
 }

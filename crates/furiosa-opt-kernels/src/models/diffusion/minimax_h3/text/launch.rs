@@ -89,7 +89,7 @@ impl Module<(HiddenChunk, &Tokens)> for Layer<'_, '_> {
         };
         let work = Work::read(&tokens.blocks);
         self.layer
-            .forward(device, (work.with(input), &context, &mut ()))
+            .forward(device, (work.with(input), &context))
             .into_value()
     }
 }
