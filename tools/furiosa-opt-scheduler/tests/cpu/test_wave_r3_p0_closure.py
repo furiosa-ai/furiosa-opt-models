@@ -26,7 +26,7 @@ from furiosa_opt_scheduler.optimization.csp import benders_sub as sub_mod
 from furiosa_opt_scheduler.optimization.csp import modulo as modulo_mod
 from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search import Bounded, Optimal, Target, certify, solve
-from furiosa_opt_scheduler.search.certificate import Unknown
+from furiosa_opt_scheduler.search.certificate import RegionOutcome, Unknown
 from furiosa_opt_scheduler.search.check import check_solution
 from furiosa_opt_scheduler.search.program import (
     Capacity,
@@ -50,6 +50,7 @@ from furiosa_opt_scheduler.search.program import (
     Variables,
 )
 from furiosa_opt_scheduler.search.solver import cegis as cegis_mod
+from furiosa_opt_scheduler.search.solver.nest import NestQuery
 from furiosa_opt_scheduler.search.space.method import legal_methods
 from furiosa_opt_scheduler.search.space.operand import LayoutChoice
 from furiosa_opt_scheduler.search.space.proof import AxisRange, Envelope
@@ -460,7 +461,7 @@ def test_partition_caps_root_budget_share_for_multi_regime_splitting(
     recorded_budgets_s: list[float] = []
     orig_solve_nests = part_mod.solve_nests
 
-    def spy_solve_nests(src, v, query):
+    def spy_solve_nests(src: sc.ScheduleIr, v: VisaIr, query: NestQuery) -> RegionOutcome:
         recorded_budgets_s.append(query.budget.microseconds * 1e-6)
         return orig_solve_nests(src, v, query)
 
@@ -891,7 +892,9 @@ def test_p0_4_timed_out_tie_returns_bounded_never_false_optimal(
 
     orig_sft = benders_mod.solve_fixed_timing
 
-    def inject_timeout_l0(p, choice, budget=5.0, *, deadline=None):
+    def inject_timeout_l0(
+        p: Program, choice: csp.MasterChoice, budget: float = 5.0, *, deadline: float | None = None
+    ):
         if choice.layouts[0] == 0:
             return sub_mod.Stage2Unknown(0)
         return orig_sft(p, choice, budget, deadline=deadline)
@@ -992,7 +995,9 @@ def test_p0_5_reopen_bound_inversion_rejected_as_model_invalid(
 
     calls = 0
 
-    def fake_sft(p, choice, budget=5.0, *, deadline=None):
+    def fake_sft(
+        p: Program, choice: csp.MasterChoice, budget: float = 5.0, *, deadline: float | None = None
+    ):
         nonlocal calls
         calls += 1
         if calls == 1:

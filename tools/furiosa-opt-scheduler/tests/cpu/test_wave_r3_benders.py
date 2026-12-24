@@ -603,7 +603,11 @@ def test_bound_inversion_rejected_never_clamped(monkeypatch: pytest.MonkeyPatch)
         primal_upper=out.certificate.primal_upper,
         optimal=False,
     )
-    monkeypatch.setattr(solver_pkg, "partition", lambda *_a, **_k: bad_ps)
+
+    def inverted(*args: object, **kwargs: object) -> PartitionSolved:
+        return bad_ps
+
+    monkeypatch.setattr(solver_pkg, "partition", inverted)
     res_inv = solve(ir, visa, env, mach, Duration(2_000_000))
     assert isinstance(res_inv, ModelInvalid), f"expected ModelInvalid on L > U, got {res_inv!r}"
 

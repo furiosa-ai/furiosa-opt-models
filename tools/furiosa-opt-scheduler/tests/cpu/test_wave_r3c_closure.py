@@ -235,10 +235,10 @@ def test_p0_4_losing_tied_unproved_primary_node_returns_bounded(
     orig_sft = benders_mod.solve_fixed_timing
 
     def losing_tie_sft(
-        program: Program, choice: object, budget: float, *, deadline: float | None = None
+        program: Program, choice: csp.MasterChoice, budget: float, *, deadline: float | None = None
     ) -> object:
         res = orig_sft(program, choice, budget, deadline=deadline)
-        if getattr(choice, "layouts", {}).get(0) == 0 and isinstance(res, Stage2Optimal):
+        if choice.layouts.get(0) == 0 and isinstance(res, Stage2Optimal):
             return Stage2Optimal(res.solution, res.z_val, ties_optimal=False, tie_key=(0, 99))
         return res
 
