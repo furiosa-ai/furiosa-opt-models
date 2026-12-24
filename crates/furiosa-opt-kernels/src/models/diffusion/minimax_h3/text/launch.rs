@@ -121,7 +121,7 @@ pub fn rotation_table(theta: f32) -> [HostRotation; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::{form::Weight, memory::alias};
+    use crate::tensor::{Weight, memory::alias};
     use furiosa_opt_std::runtime::launch;
     use text::{Hidden as Width, request::Prepared};
 

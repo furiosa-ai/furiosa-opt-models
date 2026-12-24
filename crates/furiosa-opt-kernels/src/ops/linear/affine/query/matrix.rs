@@ -31,6 +31,7 @@ pub type Dense<Hidden, Heads, Head> = HbmTensor<bf16, Chip, m![Heads, Head, Hidd
 
 /// A dense weight as the contraction reads it, its heads' rows one output axis.
 type Flat<Hidden, Heads, Head> = HbmTensor<bf16, Chip, m![{ Symbol<Width<Heads, Head>> }, Hidden]>;
+type Coded<Hidden, Heads, Head> = fp8::ChannelScaled<Hidden, Width<Heads, Head>>;
 
 /// A projection's channel-scaled weight: `Heads` heads of `Head` rows over `Hidden` inputs, the
 /// E4M3 codes and the FP32 scale of each row in memory `X`.

@@ -21,7 +21,7 @@ use crate::ops::{
     pointwise::{activation::Silu, add::Add},
 };
 use crate::tensor::{
-    form::Weight,
+    Weight,
     mapping::Reshape,
     memory::{Hbm, Memory},
     parallel::{Parallel, Parallelism},

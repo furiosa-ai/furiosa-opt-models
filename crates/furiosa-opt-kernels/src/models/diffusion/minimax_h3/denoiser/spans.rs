@@ -202,7 +202,7 @@ mod tests {
     use crate::ops::index::packed::{Group, Table};
     use crate::ops::normalization::adaptive::AdaptiveRms;
     use crate::ops::pointwise::gated;
-    use crate::tensor::{axis, form::Weight, parallel::Chip};
+    use crate::tensor::{Weight, axis, parallel::Chip};
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
