@@ -2,7 +2,8 @@
 //!
 //! - A tree is generic over its memory `X: Memory`; its leaves are `X::Tensor<D, C, S>` (scalar
 //!   `D`, chip mapping `C`, element mapping `S`).
-//! - [`Hbm`] keeps every leaf in device memory; `&X` borrows the leaves of a tree in `X`;
+//! - [`Hbm`] keeps every leaf in device memory; [`Symbolic`] holds host-only non-ZST leaves with
+//!   unique field addresses and zero HBM allocation; `&X` borrows the leaves of a tree in `X`;
 //!   [`Layered`] stacks `N` layers along [`Depth`] so `Hbm` leaves become [`StackedTensor`]s.
 
 use std::fmt;
@@ -30,6 +31,105 @@ impl Memory for Hbm {
     type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = HbmTensor<D, C, S>;
     type Layered<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static> =
         StackedTensor<D, C, S, N>;
+}
+
+/// Host-only symbolic memory whose non-ZST leaves give every tree field a unique address without
+/// allocating device storage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Symbolic;
+
+impl Memory for Symbolic {
+    type Tensor<D: MaterializableScalar, C: M + 'static, S: M + 'static> = SymbolicTensor<D, C, S>;
+    type Layered<const N: usize, D: MaterializableScalar, C: M + 'static, S: M + 'static> =
+        SymbolicStacked<D, C, S, N>;
+}
+
+type Marker<D, C, S> = PhantomData<fn() -> (D, C, S)>;
+
+/// Non-ZST symbolic leaf representing an `HbmTensor<D, C, S>` on the host without device storage.
+pub struct SymbolicTensor<D: MaterializableScalar, C: M + 'static, S: M + 'static>(
+    u8,
+    Marker<D, C, S>,
+);
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Default for SymbolicTensor<D, C, S> {
+    fn default() -> Self {
+        Self(0, PhantomData)
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Clone for SymbolicTensor<D, C, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Copy for SymbolicTensor<D, C, S> {}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> PartialEq
+    for SymbolicTensor<D, C, S>
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> Eq for SymbolicTensor<D, C, S> {}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static> fmt::Debug
+    for SymbolicTensor<D, C, S>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SymbolicTensor")
+    }
+}
+
+/// Non-ZST symbolic leaf representing a [`StackedTensor<D, C, S, N>`] on the host.
+pub struct SymbolicStacked<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize>(
+    u8,
+    Marker<D, C, S>,
+);
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Default
+    for SymbolicStacked<D, C, S, N>
+{
+    fn default() -> Self {
+        Self(0, PhantomData)
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Clone
+    for SymbolicStacked<D, C, S, N>
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Copy
+    for SymbolicStacked<D, C, S, N>
+{
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> PartialEq
+    for SymbolicStacked<D, C, S, N>
+{
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> Eq
+    for SymbolicStacked<D, C, S, N>
+{
+}
+
+impl<D: MaterializableScalar, C: M + 'static, S: M + 'static, const N: usize> fmt::Debug
+    for SymbolicStacked<D, C, S, N>
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SymbolicStacked")
+    }
 }
 
 impl<'a, X: Memory> Memory for &'a X {

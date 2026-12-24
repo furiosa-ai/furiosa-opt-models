@@ -1,10 +1,13 @@
 //! Activation functions: each one function of one element.
 
-use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
+use super::{Flat, Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
 use crate::ops::index::packed::Timestep;
+use crate::ops::method::{Direct, Main, Sub, Target};
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Silu as _;
+use crate::tensor::describe::TensorDesc;
 use crate::tensor::live::Live;
 use furiosa_opt_std::prelude::*;
 
@@ -23,8 +26,8 @@ pub enum Activation {
     QuickGelu,
 }
 
-/// max(x, 0) on a single-chip tensor.
-#[derive(Default, Clone, Copy, DeviceSend)]
+/// max(x, 0) on a single-chip tensor or arbitrary DM layout.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Relu;
 
 impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Relu {
@@ -32,6 +35,52 @@ impl<D: Scalar, S: M, Chips: M + 'static> Module<&HbmTensor<D, Chips, S>> for Re
 
     fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
         todo!("NPU rectified linear unit")
+    }
+}
+
+impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>> for Relu {
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
+        relu_fp(&mut device.main, input)
+    }
+}
+
+impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
+    for Target<Relu, DmTensor<Out, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<Out, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
+        relu_fp(&mut device.main, input)
+    }
+}
+
+impl<'a, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
+    for Target<Relu, DmTensor<Out, X, C, S, E>, Direct<Sub>>
+{
+    type Output = DmTensor<Out, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
+        relu_fp(&mut device.sub, input)
+    }
+}
+
+impl<A> Describe<A> for Relu {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Relu",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Relu, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Relu", Vec::new())
     }
 }
 
@@ -197,7 +246,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// x * sigmoid(x), preserving any input chip mapping.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Silu;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Silu {
@@ -220,7 +269,7 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sil
 }
 
 /// 1 / (1 + exp(-x)), preserving any input chip mapping.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Sigmoid;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sigmoid {
@@ -238,6 +287,115 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sig
                 .commit_trim::<m![{ Width<S> } % 8]>()
                 .commit()
         })
+    }
+}
+
+/// Elementwise `exp(x)` in FP32 over any common DM layout.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct Exp;
+
+impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
+    for Target<Silu, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
+        const {
+            assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
+        }
+        type FlatE<E> = m![{ Symbol<Flat<E>> }];
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let out: DmTensor<f32, X, C, S, FlatE<E>> = device
+            .main
+            .begin(flat)
+            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
+            .vector_silu()
+            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ FlatE<E> } % 8]>()
+            .commit();
+        // SAFETY: inverse of the local flattening above.
+        unsafe { out.reshape() }
+    }
+}
+
+impl<'a, D: Float, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<D, X, C, S, E>>
+    for Target<Sigmoid, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<D, X, C, S, E>) -> Self::Output {
+        unary_fp(&mut device.main, input, FpUnaryOp::Sigmoid)
+    }
+}
+
+impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
+    for Target<Exp, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
+        unary_fp(&mut device.main, input, FpUnaryOp::Exp)
+    }
+}
+
+impl<A> Describe<A> for Silu {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Silu",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Silu, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Silu", Vec::new())
+    }
+}
+
+impl<A> Describe<A> for Sigmoid {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Sigmoid",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Sigmoid, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Sigmoid", Vec::new())
+    }
+}
+
+impl<A> Describe<A> for Exp {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Exp",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Exp, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Exp", Vec::new())
     }
 }
 
@@ -320,6 +478,72 @@ impl<In: AxisName, Chips: M> Module<HbmTensorView<'_, f32, Chips, m![Timestep, I
             .commit_trim::<m![In % 8]>()
             .commit()
     }
+}
+
+fn relu_fp<const T: Tu, D: Float, Out: Float, X: M, C: M, S: M, E: M + 'static>(
+    tu: &mut TuContext<T>,
+    input: &DmTensor<D, X, C, S, E>,
+) -> DmTensor<Out, X, C, S, E> {
+    const {
+        assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
+    }
+    type FlatE<E> = m![{ Symbol<Flat<E>> }];
+    // SAFETY: flattening preserves slice ownership and contiguous element order.
+    let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+    let out: DmTensor<Out, X, C, S, FlatE<E>> = if const { D::BITS == 16 && E::SIZE.is_multiple_of(16) }
+    {
+        Out::commit(
+            tu.begin(flat)
+                .fetch::<m![{ FlatE<E> } / 16], m![{ FlatE<E> } % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Max, 0.0_f32)
+                .vector_final(),
+        )
+    } else {
+        Out::commit(
+            tu.begin(flat)
+                .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Max, 0.0_f32)
+                .vector_final(),
+        )
+    };
+    // SAFETY: inverse of the local flattening above.
+    unsafe { out.reshape() }
+}
+
+pub(super) fn unary_fp<D: Float, X: M, C: M, S: M, E: M + 'static>(
+    main: &mut TuContext<{ Tu::Main }>,
+    input: &DmTensor<D, X, C, S, E>,
+    op: FpUnaryOp,
+) -> DmTensor<f32, X, C, S, E> {
+    const {
+        assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
+    }
+    type FlatE<E> = m![{ Symbol<Flat<E>> }];
+    // SAFETY: flattening preserves slice ownership and contiguous element order.
+    let flat = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+    let out: DmTensor<f32, X, C, S, FlatE<E>> = main
+        .begin(flat)
+        .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
+        .vector_fp_unary(op)
+        .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+        .vector_final()
+        .commit_trim::<m![{ FlatE<E> } % 8]>()
+        .commit();
+    // SAFETY: inverse of the local flattening above.
+    unsafe { out.reshape() }
 }
 
 #[cfg(test)]

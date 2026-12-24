@@ -1,14 +1,24 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
-use super::{Float, Registers, Rows, Segment, Width, Window};
+use super::activation::unary_fp;
+use super::add::Term;
+use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
+use crate::ops::method::{Direct, Main, Target};
+use crate::ops::vector::Zip;
+use crate::tensor::describe::TensorDesc;
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
 const THRESHOLD: f32 = 20.0;
+const BIT0_ONE: TagGuard =
+    TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+const BIT0_ZERO: TagGuard =
+    TagGuard::matches([BitReq::Zero, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
 
 /// `log(1 + exp(x))` for `x <= 20` and `x` above, preserving any input chip mapping.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Softplus;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Softplus {
@@ -59,6 +69,145 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&HbmTensor<D, Chips, S>> for Sof
                 .commit()
         })
     }
+}
+
+impl<'a, X: M, C: M, S: M, E: M + 'static> Module<&'a DmTensor<f32, X, C, S, E>>
+    for Target<Softplus, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(&self, device: &mut Device, input: &'a DmTensor<f32, X, C, S, E>) -> Self::Output {
+        const {
+            assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8));
+        }
+        type FlatE<E> = m![{ Symbol<Flat<E>> }];
+        // SAFETY: flattening preserves slice ownership and contiguous element order.
+        let x = unsafe { input.view().reshape::<X, C, S, FlatE<E>>() };
+        let main = &mut device.main;
+        let bounded: DmTensor<f32, X, C, S, FlatE<E>> = main
+            .begin(x.clone())
+            .fetch::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .collect::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Min, THRESHOLD)
+            .vector_final()
+            .commit_trim::<m![{ FlatE<E> } % 8]>()
+            .commit();
+        let exp_b = unary_fp(main, &bounded, FpUnaryOp::Exp);
+        let sum = fp_scalar(main, exp_b.view(), FpBinaryOp::AddF, 1.0f32);
+        let sum_m1 = fp_scalar(main, sum.view(), FpBinaryOp::SubF, 1.0f32);
+        let err = fp_zip(main, sum_m1.view(), exp_b.view(), FpBinaryOp::SubF);
+        let corr = fp_zip(main, err.view(), sum.view(), FpBinaryOp::DivF);
+        let sp_b: DmTensor<f32, X, C, S, FlatE<E>> = main
+            .begin_interleaved::<Term, _, _, _, _, _>(sum.view(), corr.view())
+            .fetch::<m![{ FlatE<E> } / 8, Term], m![{ FlatE<E> } % 8]>()
+            .collect::<m![{ FlatE<E> } / 8, Term], m![{ FlatE<E> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, m![{ FlatE<E> } / 8]>()
+            .vector_narrow_split::<m![{ FlatE<E> } / 4], m![{ FlatE<E> } % 4]>()
+            .vector_fp_unary(FpUnaryOp::Log, true, false)
+            .vector_fp_zip(FpBinaryOp::SubF)
+            .vector_widen_concat::<m![{ FlatE<E> } / 8], m![{ FlatE<E> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ FlatE<E> } % 8]>()
+            .commit();
+        let above = gt_mask(main, x.clone(), BIT0_ONE);
+        let below = gt_mask(main, x.clone(), BIT0_ZERO);
+        let hi = bit_zip(main, x, above.view(), LogicBinaryOpF32::BitAnd);
+        let lo = bit_zip(main, sp_b.view(), below.view(), LogicBinaryOpF32::BitAnd);
+        let out = bit_zip(main, hi.view(), lo.view(), LogicBinaryOpF32::BitOr);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { out.reshape() }
+    }
+}
+
+impl<A> Describe<A> for Softplus {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Softplus",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Softplus, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Softplus", Vec::new())
+    }
+}
+
+fn fp_scalar<X: M, C: M, S: M, E: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    src: DmTensorView<'_, f32, X, C, S, E>,
+    op: FpBinaryOp,
+    imm: f32,
+) -> DmTensor<f32, X, C, S, E> {
+    main.begin(src)
+        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
+        .collect::<m![{ E } / 8], m![{ E } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ E } / 4], m![{ E } % 4]>()
+        .vector_fp_binary(op, imm)
+        .vector_widen_concat::<m![{ E } / 8], m![{ E } % 8]>()
+        .vector_final()
+        .commit_trim::<m![{ E } % 8]>()
+        .commit()
+}
+
+fn fp_zip<X: M, C: M, S: M, E: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    a: DmTensorView<'_, f32, X, C, S, E>,
+    b: DmTensorView<'_, f32, X, C, S, E>,
+    op: FpBinaryOp,
+) -> DmTensor<f32, X, C, S, E> {
+    main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
+        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
+        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
+        .vector_init()
+        .vector_zip::<Term, m![{ E } / 8], m![{ E } / 4], m![{ E } % 4]>(op)
+        .vector_final()
+        .commit_trim::<m![{ E } % 8]>()
+        .commit()
+}
+
+fn bit_zip<X: M, C: M, S: M, E: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    a: DmTensorView<'_, f32, X, C, S, E>,
+    b: DmTensorView<'_, f32, X, C, S, E>,
+    op: LogicBinaryOpF32,
+) -> DmTensor<f32, X, C, S, E> {
+    main.begin_interleaved::<Term, _, _, _, _, _>(a, b)
+        .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
+        .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Term, m![{ E } / 8]>()
+        .vector_logic_zip(op)
+        .vector_final()
+        .commit_trim::<m![{ E } % 8]>()
+        .commit()
+}
+
+fn gt_mask<X: M, C: M, S: M, E: M>(
+    main: &mut TuContext<{ Tu::Main }>,
+    src: DmTensorView<'_, f32, X, C, S, E>,
+    guard: TagGuard,
+) -> DmTensor<f32, X, C, S, E> {
+    let ones = f32::from_bits(0xffff_ffff);
+    main.begin(src)
+        .fetch::<m![{ E } / 8], m![{ E } % 8]>()
+        .collect::<m![{ E } / 8], m![{ E } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(THRESHOLD); 4]))
+        .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0))
+        .vector_logic(LogicBinaryOpF32::BitOr, Branched::imm(guard, ones))
+        .vector_final()
+        .commit_trim::<m![{ E } % 8]>()
+        .commit()
 }
 
 #[cfg(test)]

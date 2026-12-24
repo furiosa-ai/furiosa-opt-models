@@ -2,6 +2,10 @@
 
 use super::{Chunk, Cluster, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows};
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param, UnitTag};
+use crate::ops::method::{Direct, Main, Sub, Target};
+use crate::ops::pointwise::{Flat, add::Add};
+use crate::tensor::describe::TensorDesc;
 use crate::tensor::form::Weight;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use core::borrow::Borrow;
@@ -56,6 +60,14 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Clone> Clone
     }
 }
 
+impl<Width: AxisName, const EPSILON: usize, Chips: M> Default
+    for RmsNorm<Width, EPSILON, Chips, ()>
+{
+    fn default() -> Self {
+        Self::new(())
+    }
+}
+
 /// Rows `u` whose true values are `c s u`, `c` a positive factor of each row and `s` of each head,
 /// which only a head norm takes: its norm of `u` is the true rows' with epsilon `epsilon (c s)²`.
 pub struct Scaled<X>(X);
@@ -72,36 +84,173 @@ impl<X> Scaled<X> {
 }
 
 /// A norm's learned per-feature scale, in a form the norm reads into each feature slice.
-pub trait Learned<Width: AxisName, Chips: M> {
-    fn lanes(&self, device: &mut Device) -> Features<Width, Chips>;
+pub trait Learned<
+    Width: AxisName,
+    Chips: M,
+    C: M = Cluster,
+    S: M = FeatureSlices<Width>,
+    Part: Count = Symbol<Chunk<Width>>,
+>
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]>;
 }
 
 /// A norm gain written in the feature slices of the rows it scales.
 pub type InDm<Width, Chips = m![1]> =
     DmTensor<bf16, Chips, Cluster, FeatureSlices<Width>, m![Width % ({ Symbol<Chunk<Width>> })]>;
 
-impl<Width: AxisName, Chips: M> Learned<Width, Chips> for InDm<Width, Chips> {
-    fn lanes(&self, device: &mut Device) -> Features<Width, Chips> {
+impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count> Learned<Width, Chips, C, S, Part>
+    for DmTensor<bf16, Chips, C, S, m![Width % ({ Part })]>
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
         device
             .sub
             .begin(self.view())
-            .fetch::<m![Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
+            .fetch::<m![Width % ({ Part }) / 8], m![Width % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![Width % ({ Symbol<Chunk<Width>> }) / 8], m![Width % 8]>()
+            .collect::<m![Width % ({ Part }) / 8], m![Width % 8]>()
             .to_vrf()
     }
 }
 
+impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count> Learned<Width, Chips, C, S, Part>
+    for DmTensorView<'_, bf16, Chips, C, S, m![Width % ({ Part })]>
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
+        device
+            .sub
+            .begin(self.clone())
+            .fetch::<m![Width % ({ Part }) / 8], m![Width % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Width % ({ Part }) / 8], m![Width % 8]>()
+            .to_vrf()
+    }
+}
+
+impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count, G> Learned<Width, Chips, C, S, Part> for &G
+where
+    G: Learned<Width, Chips, C, S, Part>,
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
+        (*self).lanes(device)
+    }
+}
+
 /// The retained HBM gain, owned or borrowed, is written in the slices each time a norm reads it.
-impl<Width: AxisName, Chips: M, T> Learned<Width, Chips> for Weight<m![Width], Chips, T>
+impl<Width: AxisName, Chips: M, C: M, S: M, Part: Count, T> Learned<Width, Chips, C, S, Part>
+    for Weight<m![Width], Chips, T>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
 {
-    fn lanes(&self, device: &mut Device) -> Features<Width, Chips> {
-        let in_dm: InDm<Width, Chips> = self.tensor().to_dm(&mut device.tdma);
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width % ({ Part })]> {
+        let in_dm: DmTensor<bf16, Chips, C, S, m![Width % ({ Part })]> =
+            self.tensor().to_dm(&mut device.tdma);
         in_dm.lanes(device)
     }
 }
+
+/// A full-width per-feature scale read into VRF for an intra-slice norm.
+pub trait IntraGain<Width: AxisName, Chips: M, C: M, S: M> {
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width]>;
+}
+
+impl<Width: AxisName, Chips: M, C: M, S: M> IntraGain<Width, Chips, C, S>
+    for DmTensor<bf16, Chips, C, S, m![Width]>
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width]> {
+        device
+            .sub
+            .begin(self.view())
+            .fetch::<m![Width / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Width / 8], m![Width % 8]>()
+            .to_vrf()
+    }
+}
+
+impl<Width: AxisName, Chips: M, C: M, S: M, G: IntraGain<Width, Chips, C, S>>
+    IntraGain<Width, Chips, C, S> for &G
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width]> {
+        (*self).lanes(device)
+    }
+}
+
+impl<Width: AxisName, Chips: M, C: M, S: M, T> IntraGain<Width, Chips, C, S>
+    for Weight<m![Width], Chips, T>
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    fn lanes(&self, device: &mut Device) -> VrfTensor<f32, Chips, C, S, m![Width]> {
+        let in_dm: DmTensor<bf16, Chips, C, S, m![Width]> = self.tensor().to_dm(&mut device.tdma);
+        in_dm.lanes(device)
+    }
+}
+
+/// Compile-time slice reduction metadata for an inter-slice `RmsNorm` over `Width` in `Part` chunks.
+pub trait SliceReduce<Width: AxisName, Part: Count>: M {
+    const REDUCE_SLICES: usize;
+    const CROSS_CLUSTER: bool;
+    const FULL_CLUSTER: bool;
+}
+
+impl<Width: AxisName, Part: Count> SliceReduce<Width, Part> for Stride<Symbol<Width>, Part> {
+    const REDUCE_SLICES: usize = Width::SIZE / Part::SIZE;
+    const CROSS_CLUSTER: bool = false;
+    const FULL_CLUSTER: bool = true;
+}
+
+impl<Width: AxisName, Part: Count> SliceReduce<Width, Part>
+    for Padding<Stride<Symbol<Width>, Part>, Broadcast<256>>
+{
+    const REDUCE_SLICES: usize = Width::SIZE / Part::SIZE;
+    const CROSS_CLUSTER: bool = false;
+    const FULL_CLUSTER: bool = true;
+}
+
+impl<Width: AxisName, Half: Count, Part: Count> SliceReduce<Width, Part>
+    for Stride<Modulo<Symbol<Width>, Half>, Part>
+{
+    const REDUCE_SLICES: usize = Half::SIZE / Part::SIZE;
+    const CROSS_CLUSTER: bool = Half::SIZE < Width::SIZE;
+    const FULL_CLUSTER: bool = true;
+}
+
+impl<Width: AxisName, Half: Count, Part: Count> SliceReduce<Width, Part>
+    for Padding<Stride<Modulo<Symbol<Width>, Half>, Part>, Broadcast<256>>
+{
+    const REDUCE_SLICES: usize = Half::SIZE / Part::SIZE;
+    const CROSS_CLUSTER: bool = Half::SIZE < Width::SIZE;
+    const FULL_CLUSTER: bool = true;
+}
+
+impl<Width: AxisName, Part: Count, Outer: M, Inner: SliceReduce<Width, Part>>
+    SliceReduce<Width, Part> for Pair<Outer, Inner>
+{
+    const REDUCE_SLICES: usize = Inner::REDUCE_SLICES;
+    const CROSS_CLUSTER: bool = Inner::CROSS_CLUSTER;
+    const FULL_CLUSTER: bool = false;
+}
+
+#[derive(Clone, Debug)]
+struct VrfRows<RowTile, Part>(PhantomData<(RowTile, Part)>);
+
+impl<RowTile: M + 'static, Part: M + 'static> AxisName for VrfRows<RowTile, Part> {
+    const NAME: Ident = Ident::new("VrfRows");
+    const SIZE: usize = {
+        let mut step = RowTile::SIZE;
+        while step * 32 + Part::SIZE * 4 + 1024 > 8192 || !RowTile::SIZE.is_multiple_of(step) {
+            step /= 2;
+            assert!(step > 0, "single row inverse and gain exceed VRF");
+        }
+        step
+    };
+}
+
+type PartTime<Width, Rows, Part> = m![{ Rows }, Width % ({ Part }) / 8];
+type PartNarrow<Width, Rows, Part> = m![{ Rows }, Width % ({ Part }) / 8, Width % 8 / 4 % 2];
+type PartLanes<Width, Rows, Part> =
+    Lanes<PartTime<Width, Rows, Part>, m![Width % 8], PartNarrow<Width, Rows, Part>, m![Width % 4]>;
 
 /// An [`RmsNorm`] of unit gain, whose checkpoint stores no weight: it multiplies by a vector of
 /// ones a load places, held as `T`, so it runs the learned norm's kernel.
@@ -136,16 +285,171 @@ where
     }
 }
 
-impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Module<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+impl<
+    'x,
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    C: M,
+    S: SliceReduce<Width, Part>,
+    RowTile: M + 'static,
+    Part: Count + 'static,
+    Parameter,
+> Module<&'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
-    Parameter: Learned<Width, Chips>,
+    Parameter: Learned<Width, Chips, C, S, Part>,
 {
-    type Output = Spread<Width, Rows, Chips>;
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>;
 
-    fn forward(&self, device: &mut Device, input: &'x Spread<Width, Rows, Chips>) -> Self::Output {
-        self.normalized::<m![Rows], _>(device, input.view())
-            .commit()
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                S::FULL_CLUSTER
+                    || (S::REDUCE_SLICES.is_power_of_two()
+                        && S::REDUCE_SLICES >= 2
+                        && S::REDUCE_SLICES <= 256),
+                "sub-cluster RmsNorm reduce slices must be a power of two in 2..=256"
+            );
+            assert!(
+                !S::CROSS_CLUSTER || C::SIZE == 2,
+                "cross-cluster RmsNorm requires 2 clusters"
+            );
+        }
+        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> = if const { S::FULL_CLUSTER }
+        {
+            let reduced: DmTensor<f32, Chips, C, Reduced, m![{ RowTile }, 1 # 8]> =
+                Squares::<
+                    PartLanes<Width, RowTile, Part>,
+                    Width,
+                    RowTile,
+                    m![Width / ({ Part })],
+                    EPSILON,
+                >::of(&mut device.main, input.view())
+                .vector_inter_slice_reduce::<Reduced, RowTile>(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            // SAFETY: every slice holds the same reduced row variance.
+            unsafe { reduced.reshape() }
+        } else {
+            let partial: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                Squares::<
+                    PartLanes<Width, RowTile, Part>,
+                    Width,
+                    RowTile,
+                    m![Width / ({ Part })],
+                    EPSILON,
+                >::of(&mut device.main, input.view())
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            device
+                .main
+                .begin(partial.view())
+                .fetch::<RowTile, m![1 # 8]>()
+                .collect::<RowTile, m![1 # 8]>()
+                .vector_init()
+                .vector_inter_slice_reduce_span(
+                    InterSliceReduceOpF32::Add,
+                    const { S::REDUCE_SLICES.trailing_zeros() as usize },
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+        };
+        let variance = if const { S::CROSS_CLUSTER } {
+            let remote: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                variance.view().cluster_swap().to_dm(&mut device.tdma);
+            Add.forward(&mut *device, (variance.view(), remote.view()))
+        } else {
+            variance
+        };
+        if const { RowTile::SIZE == VrfRows::<RowTile, Part>::SIZE } {
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                Root::<RowTile, m![1 # 8]>::of(&mut device.sub, variance.view(), |square| square)
+                    .to_vrf();
+            let scale = self.weight.lanes(device);
+            return Scale::<PartLanes<Width, RowTile, Part>>::of(
+                &mut device.main,
+                input.view(),
+                &inverse,
+                &scale,
+            )
+            .commit();
+        }
+        let scale = self.weight.lanes(device);
+        type FlatRows<RowTile> = Symbol<Flat<RowTile>>;
+        type Step<RowTile, Part> = Symbol<VrfRows<RowTile, Part>>;
+        type Tiles<RowTile, Part> = m![{ FlatRows<RowTile> } / ({ Step<RowTile, Part> })];
+        type ChunkRows<RowTile, Part> = m![{ FlatRows<RowTile> } % ({ Step<RowTile, Part> })];
+        // SAFETY: flattening preserves contiguous row order across equal-sized VRF tiles.
+        let variance_flat = unsafe {
+            variance.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Part> }, { ChunkRows<RowTile, Part> }, 1 # 8],
+            >()
+        };
+        let input_flat = unsafe {
+            input.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Part> }, { ChunkRows<RowTile, Part> }, Width % ({ Part })],
+            >()
+        };
+        let mut output: DmTensor<
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowTile, Part> }, { ChunkRows<RowTile, Part> }, Width % ({ Part })],
+        > = DmTensor::new();
+        #[unroll]
+        for tile in 0..const { RowTile::SIZE / VrfRows::<RowTile, Part>::SIZE } {
+            let var_tile = variance_flat
+                .clone()
+                .tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                    { ChunkRows<RowTile, Part> },
+                    1 # 8
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Part> }, 1 # 8]>();
+            let in_tile = input_flat
+                .clone()
+                .tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                    { ChunkRows<RowTile, Part> },
+                    Width % ({ Part })
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Part> }, Width % ({ Part })]>();
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ ChunkRows<RowTile, Part> }, 1 # 8]> =
+                Root::<ChunkRows<RowTile, Part>, m![1 # 8]>::of(
+                    &mut device.sub,
+                    var_tile,
+                    |square| square,
+                )
+                .to_vrf();
+            Scale::<PartLanes<Width, ChunkRows<RowTile, Part>, Part>>::of(
+                &mut device.main,
+                in_tile,
+                &inverse,
+                &scale,
+            )
+            .commit_view(output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
+                { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
+                { ChunkRows<RowTile, Part> },
+                Width % ({ Part })
+            ]>(tile));
+        }
+        // SAFETY: inverse of the row flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -184,49 +488,553 @@ where
     }
 }
 
-/// `input * weight / sqrt(mean(input^2) + epsilon)` over each of the `P` head rows of every slice,
-/// the squares summed in one pass and scaled in another; `EPSILON` holds epsilon's FP32 bits.
-impl<'x, S: M, P: M, Head: AxisName, R: AxisName, const EPSILON: usize, T, Chips: M + 'static>
-    Module<&'x Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>>
-    for RmsNorm<Head, EPSILON, Chips, Weight<m![Head], Chips, T>>
+impl<
+    'x,
+    C: M,
+    S: M,
+    RowTile: M + 'static,
+    Width: AxisName,
+    const EPSILON: usize,
+    Parameter,
+    Chips: M,
+> Module<&'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
-    T: Borrow<HbmTensor<bf16, Chips, m![Head]>>,
+    Parameter: IntraGain<Width, Chips, C, S>,
 {
-    type Output = Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>;
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x Live<DmTensor<bf16, Chips, m![1 # 2], S, m![{ P }, Head]>, R>,
+        input: &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
     ) -> Self::Output {
-        let mean: DmTensor<f32, Chips, m![1 # 2], S, m![{ P }, 1 # 8]> =
-            Squares::<HeadLanes<P, Head>, Head, m![{ P }], m![1], EPSILON>::of(
+        let mean: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+            Squares::<HeadLanes<RowTile, Width>, Width, RowTile, m![1], EPSILON>::of(
                 &mut device.main,
-                input.value().view(),
+                input.view(),
             )
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        let inverse: VrfTensor<f32, Chips, m![1 # 2], S, m![{ P }, 1 # 8]> =
-            Root::<m![{ P }], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
-                .to_vrf();
-        let weight: DmTensor<bf16, Chips, m![1 # 2], S, m![Head]> =
-            self.weight.tensor().to_dm(&mut device.tdma);
-        let weight: VrfTensor<f32, Chips, m![1 # 2], S, m![Head]> = device
-            .sub
-            .begin(weight.view())
-            .fetch::<m![Head / 16], m![Head % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Head / 8], m![Head % 8]>()
-            .to_vrf();
-        input.with(
-            Scale::<HeadLanes<P, Head>>::of(
+        if const { RowTile::SIZE == VrfRows::<RowTile, m![Width]>::SIZE } {
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                Root::<RowTile, m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                    .to_vrf();
+            let weight = self.weight.lanes(device);
+            return Scale::<HeadLanes<RowTile, Width>>::of(
                 &mut device.main,
-                input.value().view(),
+                input.view(),
                 &inverse,
                 &weight,
             )
-            .commit(),
+            .commit();
+        }
+        let weight = self.weight.lanes(device);
+        type FlatRows<RowTile> = Symbol<Flat<RowTile>>;
+        type Step<RowTile, Width> = Symbol<VrfRows<RowTile, m![Width]>>;
+        type Tiles<RowTile, Width> = m![{ FlatRows<RowTile> } / ({ Step<RowTile, Width> })];
+        type ChunkRows<RowTile, Width> = m![{ FlatRows<RowTile> } % ({ Step<RowTile, Width> })];
+        // SAFETY: flattening preserves contiguous row order across equal-sized VRF tiles.
+        let mean_flat = unsafe {
+            mean.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Width> }, { ChunkRows<RowTile, Width> }, 1 # 8],
+            >()
+        };
+        let input_flat = unsafe {
+            input.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Width> }, { ChunkRows<RowTile, Width> }, Width],
+            >()
+        };
+        let mut output: DmTensor<
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowTile, Width> }, { ChunkRows<RowTile, Width> }, Width],
+        > = DmTensor::new();
+        #[unroll]
+        for tile in 0..const { RowTile::SIZE / VrfRows::<RowTile, m![Width]>::SIZE } {
+            let var_tile = mean_flat
+                .clone()
+                .tile::<Tiles<RowTile, Width>, 1, m![
+                    { Tiles<RowTile, Width> } = 1 # ({ Tiles<RowTile, Width> }),
+                    { ChunkRows<RowTile, Width> },
+                    1 # 8
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Width> }, 1 # 8]>();
+            let in_tile = input_flat
+                .clone()
+                .tile::<Tiles<RowTile, Width>, 1, m![
+                    { Tiles<RowTile, Width> } = 1 # ({ Tiles<RowTile, Width> }),
+                    { ChunkRows<RowTile, Width> },
+                    Width
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Width> }, Width]>();
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ ChunkRows<RowTile, Width> }, 1 # 8]> =
+                Root::<ChunkRows<RowTile, Width>, m![1 # 8]>::of(
+                    &mut device.sub,
+                    var_tile,
+                    |square| square,
+                )
+                .to_vrf();
+            Scale::<HeadLanes<ChunkRows<RowTile, Width>, Width>>::of(
+                &mut device.main,
+                in_tile,
+                &inverse,
+                &weight,
+            )
+            .commit_view(output.view_mut().tile::<Tiles<RowTile, Width>, 1, m![
+                { Tiles<RowTile, Width> } = 1 #{!} ({ Tiles<RowTile, Width> }),
+                { ChunkRows<RowTile, Width> },
+                Width
+            ]>(tile));
+        }
+        // SAFETY: inverse of the row flattening above.
+        unsafe { output.reshape() }
+    }
+}
+
+/// `input * weight / sqrt(mean(input^2) + epsilon)` over each of the `P` head rows of every slice,
+/// the squares summed in one pass and scaled in another; `EPSILON` holds epsilon's FP32 bits.
+impl<
+    'x,
+    C: M,
+    S: M,
+    P: M + 'static,
+    Head: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    Parameter,
+    Chips: M,
+> Module<&'x Live<DmTensor<bf16, Chips, C, S, m![{ P }, Head]>, R>>
+    for RmsNorm<Head, EPSILON, Chips, Parameter>
+where
+    Parameter: IntraGain<Head, Chips, C, S>,
+{
+    type Output = Live<DmTensor<bf16, Chips, C, S, m![{ P }, Head]>, R>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Live<DmTensor<bf16, Chips, C, S, m![{ P }, Head]>, R>,
+    ) -> Self::Output {
+        input.with(self.forward(device, input.value()))
+    }
+}
+
+impl<
+    'x,
+    'w,
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    C: M,
+    GC: M,
+    S: SliceReduce<Width, Part>,
+    RowTile: M + 'static,
+    Part: Count + 'static,
+>
+    Module<(
+        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
+    )> for RmsNorm<Width, EPSILON, Chips, ()>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, gain): (
+            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+            &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                C::SIZE == GC::SIZE,
+                "RmsNorm gain cluster count must match input"
+            );
+        }
+        // SAFETY: equivalent physical cluster count; broadcast gain carries identical values per cluster.
+        let gain = unsafe { gain.view().reshape::<Chips, C, S, m![Width % ({ Part })]>() };
+        RmsNorm::<Width, EPSILON, Chips, _>::new(gain).forward(device, input)
+    }
+}
+
+impl<'x, 'w, C: M, S: M, RowTile: M + 'static, Width: AxisName, const EPSILON: usize, Chips: M>
+    Module<(
+        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+        &'w DmTensor<bf16, Chips, C, S, m![Width]>,
+    )> for RmsNorm<Width, EPSILON, Chips, ()>
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, gain): (
+            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+            &'w DmTensor<bf16, Chips, C, S, m![Width]>,
+        ),
+    ) -> Self::Output {
+        RmsNorm::<Width, EPSILON, Chips, _>::new(gain).forward(device, input)
+    }
+}
+
+impl<
+    'x,
+    'w,
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    C: M,
+    GC: M,
+    S: SliceReduce<Width, Part>,
+    RowTile: M + 'static,
+    Part: Count + 'static,
+>
+    Module<(
+        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
+    )>
+    for Target<
+        RmsNorm<Width, EPSILON, Chips, ()>,
+        DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        Direct<Main>,
+    >
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+            &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
+        ),
+    ) -> Self::Output {
+        self.op.forward(device, args)
+    }
+}
+
+impl<
+    'x,
+    'w,
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    C: M,
+    GC: M,
+    S: SliceReduce<Width, Part>,
+    RowTile: M + 'static,
+    Part: Count + 'static,
+>
+    Module<(
+        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
+    )>
+    for Target<
+        RmsNorm<Width, EPSILON, Chips, ()>,
+        DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+        Direct<Sub>,
+    >
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, gain): (
+            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width % ({ Part })]>,
+            &'w DmTensor<bf16, Chips, GC, S, m![Width % ({ Part })]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                C::SIZE == GC::SIZE,
+                "RmsNorm gain cluster count must match input"
+            );
+            assert!(
+                S::FULL_CLUSTER,
+                "Direct<Sub> inter-slice RmsNorm requires full-cluster reduction"
+            );
+            assert!(
+                !S::CROSS_CLUSTER || C::SIZE == 2,
+                "cross-cluster RmsNorm requires 2 clusters"
+            );
+        }
+        // SAFETY: equivalent physical cluster count; broadcast gain carries identical values per cluster.
+        let gain = unsafe { gain.view().reshape::<Chips, C, S, m![Width % ({ Part })]>() };
+        let reduced: DmTensor<f32, Chips, C, Reduced, m![{ RowTile }, 1 # 8]> =
+            Squares::<
+                PartLanes<Width, RowTile, Part>,
+                Width,
+                RowTile,
+                m![Width / ({ Part })],
+                EPSILON,
+            >::of(&mut device.sub, input.view())
+            .vector_inter_slice_reduce::<Reduced, RowTile>(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        // SAFETY: every slice holds the same reduced row variance.
+        let variance: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+            unsafe { reduced.reshape() };
+        let variance = if const { S::CROSS_CLUSTER } {
+            let remote: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                variance.view().cluster_swap().to_dm(&mut device.tdma);
+            Target::<Add, DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]>, Direct<Sub>>::default(
+            )
+            .forward(&mut *device, (variance.view(), remote.view()))
+        } else {
+            variance
+        };
+        let scale = gain.lanes(device);
+        if const { RowTile::SIZE == VrfRows::<RowTile, Part>::SIZE } {
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                Root::<RowTile, m![1 # 8]>::of(&mut device.sub, variance.view(), |square| square)
+                    .to_vrf();
+            return Scale::<PartLanes<Width, RowTile, Part>>::of(
+                &mut device.sub,
+                input.view(),
+                &inverse,
+                &scale,
+            )
+            .commit();
+        }
+        type FlatRows<RowTile> = Symbol<Flat<RowTile>>;
+        type Step<RowTile, Part> = Symbol<VrfRows<RowTile, Part>>;
+        type Tiles<RowTile, Part> = m![{ FlatRows<RowTile> } / ({ Step<RowTile, Part> })];
+        type ChunkRows<RowTile, Part> = m![{ FlatRows<RowTile> } % ({ Step<RowTile, Part> })];
+        // SAFETY: flattening preserves contiguous row order across equal-sized VRF tiles.
+        let variance_flat = unsafe {
+            variance.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Part> }, { ChunkRows<RowTile, Part> }, 1 # 8],
+            >()
+        };
+        let input_flat = unsafe {
+            input.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Part> }, { ChunkRows<RowTile, Part> }, Width % ({ Part })],
+            >()
+        };
+        let mut output: DmTensor<
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowTile, Part> }, { ChunkRows<RowTile, Part> }, Width % ({ Part })],
+        > = DmTensor::new();
+        #[unroll]
+        for tile in 0..const { RowTile::SIZE / VrfRows::<RowTile, Part>::SIZE } {
+            let var_tile = variance_flat
+                .clone()
+                .tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                    { ChunkRows<RowTile, Part> },
+                    1 # 8
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Part> }, 1 # 8]>();
+            let in_tile = input_flat
+                .clone()
+                .tile::<Tiles<RowTile, Part>, 1, m![
+                    { Tiles<RowTile, Part> } = 1 # ({ Tiles<RowTile, Part> }),
+                    { ChunkRows<RowTile, Part> },
+                    Width % ({ Part })
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Part> }, Width % ({ Part })]>();
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ ChunkRows<RowTile, Part> }, 1 # 8]> =
+                Root::<ChunkRows<RowTile, Part>, m![1 # 8]>::of(
+                    &mut device.sub,
+                    var_tile,
+                    |square| square,
+                )
+                .to_vrf();
+            Scale::<PartLanes<Width, ChunkRows<RowTile, Part>, Part>>::of(
+                &mut device.sub,
+                in_tile,
+                &inverse,
+                &scale,
+            )
+            .commit_view(output.view_mut().tile::<Tiles<RowTile, Part>, 1, m![
+                { Tiles<RowTile, Part> } = 1 #{!} ({ Tiles<RowTile, Part> }),
+                { ChunkRows<RowTile, Part> },
+                Width % ({ Part })
+            ]>(tile));
+        }
+        // SAFETY: inverse of the row flattening above.
+        unsafe { output.reshape() }
+    }
+}
+
+impl<'x, 'w, C: M, S: M, RowTile: M + 'static, Width: AxisName, const EPSILON: usize, Chips: M>
+    Module<(
+        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+        &'w DmTensor<bf16, Chips, C, S, m![Width]>,
+    )>
+    for Target<
+        RmsNorm<Width, EPSILON, Chips, ()>,
+        DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+        Direct<Main>,
+    >
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        args: (
+            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+            &'w DmTensor<bf16, Chips, C, S, m![Width]>,
+        ),
+    ) -> Self::Output {
+        self.op.forward(device, args)
+    }
+}
+
+impl<'x, 'w, C: M, S: M, RowTile: M + 'static, Width: AxisName, const EPSILON: usize, Chips: M>
+    Module<(
+        &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+        &'w DmTensor<bf16, Chips, C, S, m![Width]>,
+    )>
+    for Target<
+        RmsNorm<Width, EPSILON, Chips, ()>,
+        DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+        Direct<Sub>,
+    >
+{
+    type Output = DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, gain): (
+            &'x DmTensor<bf16, Chips, C, S, m![{ RowTile }, Width]>,
+            &'w DmTensor<bf16, Chips, C, S, m![Width]>,
+        ),
+    ) -> Self::Output {
+        let mean: DmTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+            Squares::<HeadLanes<RowTile, Width>, Width, RowTile, m![1], EPSILON>::of(
+                &mut device.sub,
+                input.view(),
+            )
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let weight = gain.lanes(device);
+        if const { RowTile::SIZE == VrfRows::<RowTile, m![Width]>::SIZE } {
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ RowTile }, 1 # 8]> =
+                Root::<RowTile, m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                    .to_vrf();
+            return Scale::<HeadLanes<RowTile, Width>>::of(
+                &mut device.sub,
+                input.view(),
+                &inverse,
+                &weight,
+            )
+            .commit();
+        }
+        type FlatRows<RowTile> = Symbol<Flat<RowTile>>;
+        type Step<RowTile, Width> = Symbol<VrfRows<RowTile, m![Width]>>;
+        type Tiles<RowTile, Width> = m![{ FlatRows<RowTile> } / ({ Step<RowTile, Width> })];
+        type ChunkRows<RowTile, Width> = m![{ FlatRows<RowTile> } % ({ Step<RowTile, Width> })];
+        // SAFETY: flattening preserves contiguous row order across equal-sized VRF tiles.
+        let mean_flat = unsafe {
+            mean.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Width> }, { ChunkRows<RowTile, Width> }, 1 # 8],
+            >()
+        };
+        let input_flat = unsafe {
+            input.view().reshape::<
+                Chips,
+                C,
+                S,
+                m![{ Tiles<RowTile, Width> }, { ChunkRows<RowTile, Width> }, Width],
+            >()
+        };
+        let mut output: DmTensor<
+            bf16,
+            Chips,
+            C,
+            S,
+            m![{ Tiles<RowTile, Width> }, { ChunkRows<RowTile, Width> }, Width],
+        > = DmTensor::new();
+        #[unroll]
+        for tile in 0..const { RowTile::SIZE / VrfRows::<RowTile, m![Width]>::SIZE } {
+            let var_tile = mean_flat
+                .clone()
+                .tile::<Tiles<RowTile, Width>, 1, m![
+                    { Tiles<RowTile, Width> } = 1 # ({ Tiles<RowTile, Width> }),
+                    { ChunkRows<RowTile, Width> },
+                    1 # 8
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Width> }, 1 # 8]>();
+            let in_tile = input_flat
+                .clone()
+                .tile::<Tiles<RowTile, Width>, 1, m![
+                    { Tiles<RowTile, Width> } = 1 # ({ Tiles<RowTile, Width> }),
+                    { ChunkRows<RowTile, Width> },
+                    Width
+                ]>(tile)
+                .unpad::<m![{ ChunkRows<RowTile, Width> }, Width]>();
+            let inverse: VrfTensor<f32, Chips, C, S, m![{ ChunkRows<RowTile, Width> }, 1 # 8]> =
+                Root::<ChunkRows<RowTile, Width>, m![1 # 8]>::of(
+                    &mut device.sub,
+                    var_tile,
+                    |square| square,
+                )
+                .to_vrf();
+            Scale::<HeadLanes<ChunkRows<RowTile, Width>, Width>>::of(
+                &mut device.sub,
+                in_tile,
+                &inverse,
+                &weight,
+            )
+            .commit_view(output.view_mut().tile::<Tiles<RowTile, Width>, 1, m![
+                { Tiles<RowTile, Width> } = 1 #{!} ({ Tiles<RowTile, Width> }),
+                { ChunkRows<RowTile, Width> },
+                Width
+            ]>(tile));
+        }
+        // SAFETY: inverse of the row flattening above.
+        unsafe { output.reshape() }
+    }
+}
+
+impl<W: AxisName, const EPS: usize, X: M, P, A> Describe<A> for RmsNorm<W, EPS, X, P> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "RmsNorm",
+            params: vec![Param::axis::<W>(), Param::Int { value: EPS }],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<W: AxisName, const EPS: usize, X: M, P, Dst: TensorDesc, U: UnitTag, A> Describe<A>
+    for Target<RmsNorm<W, EPS, X, P>, Dst, Direct<U>>
+{
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>(
+            "RmsNorm",
+            vec![Param::axis::<W>(), Param::Int { value: EPS }],
         )
     }
 }
@@ -454,12 +1262,19 @@ impl<
     >
 {
     /// The mean squares of `input`'s rows, as the stream a caller reduces over slices and commits.
-    pub(crate) fn of<'l, D: MaterializableScalar + FetchCast<f32>, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
+    pub(crate) fn of<
+        'l,
+        const T: Tu,
+        D: MaterializableScalar + FetchCast<f32>,
+        X: M,
+        C: M,
+        S: M,
+        E: M,
+    >(
+        tu: &'l mut TuContext<T>,
         input: DmTensorView<'l, D, X, C, S, E>,
-    ) -> VectorClipTensor<'l, { Tu::Main }, f32, X, C, S, Rows, m![1 # 8], Spent, { IntraFirst }>
-    {
-        let rows = main
+    ) -> VectorClipTensor<'l, T, f32, X, C, S, Rows, m![1 # 8], Spent, { IntraFirst }> {
+        let rows = tu
             .begin(input)
             .fetch::<FetchTime, FetchPacket>()
             .fetch_cast::<f32>()
@@ -581,19 +1396,19 @@ impl<Time: M, Packet: M, Narrow: M, Half: M, FetchTime: M, FetchPacket: M, Store
     Scale<Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored>>
 {
     /// Each row of `input` times its `inverse` and the `gain`, as the stream its caller commits.
-    pub(crate) fn of<'l, D, X: M, C: M, S: M, E: M, R: M, G>(
-        main: &'l mut TuContext<{ Tu::Main }>,
+    pub(crate) fn of<'l, const T: Tu, D, X: M, C: M, S: M, E: M, R: M, G>(
+        tu: &'l mut TuContext<T>,
         input: DmTensorView<'l, D, X, C, S, E>,
         inverse: &VrfTensor<f32, X, C, S, R>,
         gain: G,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, X, C, S, Time, Stored>
+    ) -> CommitTrimTensor<'l, T, bf16, X, C, S, Time, Stored>
     where
         D: MaterializableScalar + FetchCast<f32>,
         G: IntoBranchedOperand<f32, VeTensorShape<X, C, S, Time, Half>>
             + IntoBranchedOperand<f32, VeTensorShape<X, C, S, Narrow, Half>>
             + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>,
     {
-        let rows = main
+        let rows = tu
             .begin(input)
             .fetch::<FetchTime, FetchPacket>()
             .fetch_cast::<f32>()

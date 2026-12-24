@@ -1,5 +1,6 @@
 //! Row grouping and explicit copies between device tensor mappings.
 
+use core::fmt;
 use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
@@ -81,9 +82,59 @@ impl<D: Scalar, Chip: M, InputCluster: M, InputSlices: M, InputElements: M, Chip
 #[derive(DeviceSend)]
 pub struct Reshape<Output>(pub PhantomData<Output>);
 
+impl<Output> Reshape<Output> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<Output> Clone for Reshape<Output> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Output> Copy for Reshape<Output> {}
+
+impl<Output> fmt::Debug for Reshape<Output> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Reshape")
+    }
+}
+
 impl<Output> Default for Reshape<Output> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self::new()
+    }
+}
+
+impl<D, SX, SC, SS, SE, DX, DC, DS, DE> Module<DmTensor<D, SX, SC, SS, SE>>
+    for Reshape<DmTensor<D, DX, DC, DS, DE>>
+where
+    D: Scalar,
+    SX: M,
+    SC: M,
+    SS: M,
+    SE: M,
+    DX: M,
+    DC: M,
+    DS: M,
+    DE: M,
+{
+    type Output = DmTensor<D, DX, DC, DS, DE>;
+
+    fn forward(&self, _: &mut Device, input: DmTensor<D, SX, SC, SS, SE>) -> Self::Output {
+        const {
+            assert!(
+                SX::SIZE == DX::SIZE
+                    && SC::SIZE == DC::SIZE
+                    && SS::SIZE == DS::SIZE
+                    && SE::SIZE == DE::SIZE,
+                "DM Reshape must preserve chip, cluster, slice, and element counts"
+            );
+        }
+        // SAFETY: chip, cluster, slice, and element sizes match; storage layout is unchanged.
+        unsafe { input.reshape() }
     }
 }
 

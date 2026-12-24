@@ -1,6 +1,7 @@
 //! Rows times transposed projection weights, with an optional per-output bias.
 
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc};
 use crate::ops::index::gather;
 use crate::ops::normalization;
 use crate::ops::normalization::{Cluster, FeatureSlices};
@@ -23,6 +24,18 @@ impl<Matrix, Offset> Affine<Matrix, Offset> {
     /// Retain the weight and bias representations for the selected projection form.
     pub fn new(weight: Matrix, bias: Offset) -> Self {
         Self { weight, bias }
+    }
+}
+
+impl<Matrix, Offset, A> Describe<A> for Affine<Matrix, Offset> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Affine",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
     }
 }
 

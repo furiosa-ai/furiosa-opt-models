@@ -5,9 +5,12 @@
 
 pub mod axis;
 pub mod cache;
+pub mod describe;
 pub mod form;
 pub mod live;
+pub mod map;
 pub mod mapping;
 pub mod memory;
 pub mod parallel;
 pub mod scalar;
+pub mod scaled;

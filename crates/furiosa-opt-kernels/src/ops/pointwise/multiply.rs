@@ -1,11 +1,15 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
 
+use super::arithmetic::{fp_dm, fp_vrf, widen};
 use super::{
     Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
 };
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
+use crate::ops::method::{Direct, Main, Target};
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Zip;
+use crate::tensor::describe::TensorDesc;
 use crate::tensor::{axis::Single, live::Live, scalar};
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
@@ -23,7 +27,7 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Module<&HbmTensor<D, Chips, S
 }
 
 /// Elementwise product of tensors with identical chip and element mappings.
-#[derive(Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Multiply;
 
 impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
@@ -37,6 +41,106 @@ impl<D: Float, S: M + 'static, Chips: M> Module<(&HbmTensor<D, Chips, S>, &HbmTe
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
         Window::<S>::combine::<_, true, Chips>(device, left, right)
+    }
+}
+
+impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static>
+    Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
+    for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
+    ) -> Self::Output {
+        fp_dm(&mut device.main, lhs, rhs, FpBinaryOp::MulF(FpMulAlu::Mul0))
+    }
+}
+
+impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
+    Module<(
+        &'a DmTensor<bf16, X, C, S, E>,
+        &'b DmTensor<f32, X, C, S, E>,
+    )> for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (
+            &'a DmTensor<bf16, X, C, S, E>,
+            &'b DmTensor<f32, X, C, S, E>,
+        ),
+    ) -> Self::Output {
+        let wide = widen(&mut device.main, lhs);
+        fp_dm(
+            &mut device.main,
+            &wide,
+            rhs,
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+        )
+    }
+}
+
+impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
+    Module<(
+        &'a DmTensor<f32, X, C, S, E>,
+        &'b DmTensor<bf16, X, C, S, E>,
+    )> for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (
+            &'a DmTensor<f32, X, C, S, E>,
+            &'b DmTensor<bf16, X, C, S, E>,
+        ),
+    ) -> Self::Output {
+        let wide = widen(&mut device.main, rhs);
+        fp_dm(
+            &mut device.main,
+            lhs,
+            &wide,
+            FpBinaryOp::MulF(FpMulAlu::Mul0),
+        )
+    }
+}
+
+impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
+    Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
+    for Target<Multiply, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
+    ) -> Self::Output {
+        fp_vrf(&mut device.main, lhs, rhs, FpBinaryOp::MulF(FpMulAlu::Mul0))
+    }
+}
+
+impl<A> Describe<A> for Multiply {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Multiply",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Multiply, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Multiply", Vec::new())
     }
 }
 

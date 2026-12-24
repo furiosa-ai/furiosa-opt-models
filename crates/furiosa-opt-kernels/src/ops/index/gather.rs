@@ -1,9 +1,13 @@
 //! Rows gathered by byte offset or by position.
 
 use crate::Module;
+use crate::ops::describe::{Describe, MethodSpec, OpDesc, Param};
 use crate::ops::index::table::{self, Access, Offsets};
+use crate::ops::method::{Target, Tdma};
 use crate::tensor::cache::Blocks;
 use crate::tensor::cache::{Block, KeyValue, Layer};
+use crate::tensor::describe::TensorDesc;
+use crate::tensor::map::SizeOf;
 use crate::tensor::{
     axis::Tile, live::Live, mapping::Rows as Layout, parallel::Chip, scalar::Value,
 };
@@ -15,7 +19,7 @@ pub type RowStorage<Width, D = f32, Chips = Chip> = Slice<HbmTensor<D, Chips, m!
 
 /// Rows selected by index: rows of a row list, a dense tensor or key and value storage at aligned
 /// byte offsets, one lane group of at most eight rows a transfer, and the rows of a paged history.
-#[derive(Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Gather;
 
 type Selected<Chips, W, R, D> =
@@ -323,7 +327,7 @@ impl<W: AxisName, Q: AxisName, D: MaterializableScalar, Chips: M + 'static>
     }
 }
 
-pub(crate) struct Read<
+pub struct Read<
     'a,
     Heads: AxisName,
     Head: AxisName,
@@ -340,7 +344,16 @@ pub(crate) struct Read<
 
 /// `read` limited to each batch's first `lengths` sparse positions past `offset`; a batch may read
 /// up to the longest prefix, so its cells past its own are unspecified.
-pub(crate) struct Prefix<Read, Sparse: M, Lengths> {
+pub struct Prefix<Read, Sparse: M, Lengths> {
+    pub read: Read,
+    pub lengths: Lengths,
+    pub offset: i32,
+    pub sparse: PhantomData<Sparse>,
+}
+
+/// `read` limited to each batch's first `lengths` sparse positions past `offset`; destination
+/// cells past the transferred prefix are zero-initialized.
+pub struct PrefixZeroed<Read, Sparse: M, Lengths> {
     pub read: Read,
     pub lengths: Lengths,
     pub offset: i32,
@@ -403,6 +416,429 @@ impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, C
                 .to_dm(&mut context.tdma)
         }
     }
+}
+
+impl<
+    Heads: AxisName,
+    Head: AxisName,
+    C: M,
+    S: M,
+    E: M,
+    I: M,
+    Sparse: M,
+    IdxC: M,
+    IdxPe: M,
+    L: M,
+    Chips: M + 'static,
+>
+    Module<
+        Prefix<
+            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Sparse,
+            &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
+        >,
+    > for Gather
+{
+    type Output = DmTensor<bf16, Chips, C, S, E>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        Prefix {
+            read: Read { pool, indices, .. },
+            lengths,
+            offset,
+            ..
+        }: Prefix<
+            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Sparse,
+            &SpmTensor<i32, Chips, IdxC, IdxPe, L>,
+        >,
+    ) -> Self::Output {
+        // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
+        unsafe {
+            pool.blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, Heads, Head]>()
+                .by_byte_offsets(indices)
+                .prefix_spm::<Sparse, _, _, _>(lengths, offset)
+                .overfetch()
+                .entry(pool.entry)
+                .unchecked()
+                .to_dm(&mut context.tdma)
+        }
+    }
+}
+
+impl<Heads: AxisName, Head: AxisName, C: M, S: M, E: M, I: M, Sparse: M, L: M, Chips: M + 'static>
+    Module<
+        PrefixZeroed<Read<'_, Heads, Head, C, S, E, I, Chips>, Sparse, &HbmTensor<i32, Chips, L>>,
+    > for Gather
+{
+    type Output = DmTensor<bf16, Chips, C, S, E>;
+
+    fn forward(
+        &self,
+        context: &mut Device,
+        PrefixZeroed {
+            read: Read { pool, indices, .. },
+            lengths,
+            offset,
+            ..
+        }: PrefixZeroed<
+            Read<'_, Heads, Head, C, S, E, I, Chips>,
+            Sparse,
+            &HbmTensor<i32, Chips, L>,
+        >,
+    ) -> Self::Output {
+        let mut output: DmTensor<bf16, Chips, C, S, E> = DmTensor::new();
+        output
+            .view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut context.sub);
+        // SAFETY: the caller bounds every index up to the longest prefix by this layer's blocks.
+        unsafe {
+            pool.blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, Heads, Head]>()
+                .by_byte_offsets(indices)
+                .prefix::<Sparse, _>(lengths, offset)
+                .overfetch()
+                .entry(pool.entry)
+                .unchecked()
+                .to_dm_view(&mut context.tdma, output.view_mut());
+        }
+        output
+    }
+}
+
+/// Derives the gather/scatter domain from an SPM index's `(cluster, pe, element)` placement.
+pub trait PosDomain<Elem: M>: M {
+    type Domain: M;
+}
+
+impl<const N: usize, Elem: M> PosDomain<Elem> for Broadcast<N> {
+    type Domain = Elem;
+}
+
+impl<A: AxisName, Elem: M> PosDomain<Elem> for Symbol<A> {
+    type Domain = Pair<Symbol<A>, Elem>;
+}
+
+impl<L: M, R: M, Elem: M> PosDomain<Elem> for Pair<L, R> {
+    type Domain = Pair<Pair<L, R>, Elem>;
+}
+
+impl<L: PosDomain<Elem>, F: Count + 'static, const KIND: PaddingKind, Elem: M> PosDomain<Elem>
+    for Padding<L, F, KIND>
+{
+    type Domain = L::Domain;
+}
+
+impl<'a, 'b, D, X, N, Payload, IdxX, L, C, S, E>
+    Module<(
+        &'a HbmTensor<D, X, Pair<N, Payload>>,
+        &'b HbmTensor<i32, IdxX, L>,
+        usize,
+    )> for Target<Gather, DmTensor<D, X, C, S, E>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    IdxX: M,
+    L: M,
+    C: M,
+    S: M,
+    E: M,
+{
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (table, offsets, prefix): (
+            &'a HbmTensor<D, X, Pair<N, Payload>>,
+            &'b HbmTensor<i32, IdxX, L>,
+            usize,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, IdxX, L, false>() };
+        check_dm::<C, S>();
+        assert!(
+            prefix <= L::SIZE,
+            "Gather sparse prefix {prefix} exceeds index domain {}",
+            L::SIZE
+        );
+        table
+            .gather::<N, Payload>()
+            .by_byte_offsets::<L>(offsets)
+            .sparse_prefix(prefix as i32)
+            .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, IdxX, L, C, S, E>
+    Module<(
+        &'a HbmTensor<D, X, Pair<N, Payload>>,
+        &'b HbmTensor<i32, IdxX, L>,
+    )> for Target<Gather, DmTensor<D, X, C, S, E>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    IdxX: M,
+    L: M,
+    C: M,
+    S: M,
+    E: M,
+{
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (table, offsets): (
+            &'a HbmTensor<D, X, Pair<N, Payload>>,
+            &'b HbmTensor<i32, IdxX, L>,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, IdxX, L, false>() };
+        check_dm::<C, S>();
+        table
+            .gather::<N, Payload>()
+            .by_byte_offsets::<L>(offsets)
+            .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, 'b, 'c, D, X, N, Payload, IdxX, L, C, S, E>
+    Module<(
+        &'a HbmTensor<D, X, Pair<N, Payload>>,
+        &'b HbmTensor<i32, IdxX, L>,
+        &'c HbmTensor<i32, X, m![1]>,
+    )> for Target<Gather, DmTensor<D, X, C, S, E>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    IdxX: M,
+    L: M,
+    C: M,
+    S: M,
+    E: M,
+{
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (table, offsets, lengths): (
+            &'a HbmTensor<D, X, Pair<N, Payload>>,
+            &'b HbmTensor<i32, IdxX, L>,
+            &'c HbmTensor<i32, X, m![1]>,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, IdxX, L, false>() };
+        check_dm::<C, S>();
+        table
+            .gather::<N, Payload>()
+            .by_byte_offsets::<L>(offsets)
+            .prefix::<L, m![1]>(lengths, 0)
+            .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, 'b, D, X, N, Payload, IdxX, IdxC, IdxPe, IdxE, C, S, E>
+    Module<(
+        &'a HbmTensor<D, X, Pair<N, Payload>>,
+        &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
+    )> for Target<Gather, DmTensor<D, X, C, S, E>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    IdxX: M,
+    IdxPe: PosDomain<IdxE>,
+    IdxC: PosDomain<IdxPe::Domain>,
+    IdxE: M,
+    C: M,
+    S: M,
+    E: M,
+{
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (table, positions): (
+            &'a HbmTensor<D, X, Pair<N, Payload>>,
+            &'b SpmTensor<i32, IdxX, IdxC, IdxPe, IdxE>,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, IdxX, IdxC::Domain, false>() };
+        check_dm::<C, S>();
+        table
+            .gather::<N, Payload>()
+            .by_positions::<IdxC::Domain>(positions)
+            .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, 'b, 'c, D, X, N, Payload, IdxC, IdxPe, IdxE, Batch, Sparse, C, S, E>
+    Module<(
+        &'a HbmTensor<D, X, Pair<N, Payload>>,
+        &'b SpmTensor<i32, X, IdxC, IdxPe, IdxE>,
+        &'c HbmTensor<i32, X, Batch>,
+    )> for Target<Gather, DmTensor<D, X, C, S, E>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    IdxPe: PosDomain<IdxE>,
+    IdxC: PosDomain<IdxPe::Domain, Domain = Pair<Batch, Sparse>>,
+    IdxE: M,
+    Batch: M,
+    Sparse: M,
+    C: M,
+    S: M,
+    E: M,
+{
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (table, positions, lengths): (
+            &'a HbmTensor<D, X, Pair<N, Payload>>,
+            &'b SpmTensor<i32, X, IdxC, IdxPe, IdxE>,
+            &'c HbmTensor<i32, X, Batch>,
+        ),
+    ) -> Self::Output {
+        const { check_indexed::<D, X, N, Payload, X, Pair<Batch, Sparse>, false>() };
+        check_dm::<C, S>();
+        table
+            .gather::<N, Payload>()
+            .by_positions::<Pair<Batch, Sparse>>(positions)
+            .prefix::<Sparse, _>(lengths, 0)
+            .overfetch()
+            .to_dm(&mut device.tdma)
+    }
+}
+
+impl<'a, 'b, 'c, D, X, N, Payload, IdxC, IdxPe, IdxE, Outer, Batch, Sparse, C, S, E>
+    Module<(
+        &'a HbmTensor<D, X, Pair<N, Payload>>,
+        &'b SpmTensor<i32, X, IdxC, IdxPe, IdxE>,
+        &'c HbmTensor<i32, X, Pair<Outer, Batch>>,
+        usize,
+    )> for Target<Gather, DmTensor<D, X, C, S, E>, Tdma>
+where
+    D: MaterializableScalar,
+    X: M,
+    N: M,
+    Payload: M,
+    IdxPe: PosDomain<IdxE>,
+    IdxC: PosDomain<IdxPe::Domain, Domain = Pair<Batch, Sparse>>,
+    IdxE: M,
+    Outer: M + 'static,
+    Batch: M,
+    Sparse: M,
+    C: M,
+    S: M,
+    E: M,
+{
+    type Output = DmTensor<D, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (table, positions, lengths, index): (
+            &'a HbmTensor<D, X, Pair<N, Payload>>,
+            &'b SpmTensor<i32, X, IdxC, IdxPe, IdxE>,
+            &'c HbmTensor<i32, X, Pair<Outer, Batch>>,
+            usize,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                Outer::SIZE > 0,
+                "Gather length bank outer axis must be non-zero"
+            );
+            check_indexed::<D, X, N, Payload, X, Pair<Batch, Sparse>, false>();
+        };
+        check_dm::<C, S>();
+        // SAFETY: aliasing a read-only tile view preserves lifetime within this call.
+        let row_lengths: HbmTensor<i32, X, Batch> = unsafe {
+            lengths
+                .view()
+                .tile::<Outer, 1, m![{ Outer } = 1 # ({ Symbol<SizeOf<Outer>> }), { Batch }]>(
+                    index % Outer::SIZE,
+                )
+                .alias()
+        };
+        table
+            .gather::<N, Payload>()
+            .by_positions::<Pair<Batch, Sparse>>(positions)
+            .prefix::<Sparse, _>(&row_lengths, 0)
+            .overfetch()
+            .to_dm(&mut device.tdma)
+    }
+}
+
+impl<A> Describe<A> for Gather {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Gather",
+            params: Vec::new(),
+            method: MethodSpec::Tdma,
+        }
+    }
+}
+
+impl<Dst: TensorDesc, A> Describe<A> for Target<Gather, Dst, Tdma> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Gather",
+            params: vec![Param::Tensor {
+                tensor: Dst::describe(),
+            }],
+            method: MethodSpec::Tdma,
+        }
+    }
+}
+
+pub(super) fn check_dm<Cluster: M, Slice: M>() {
+    const {
+        assert!(
+            Cluster::SIZE <= 2 && Slice::SIZE <= 256,
+            "DM destination exceeds cluster/slice hardware bounds"
+        );
+    }
+}
+
+pub(super) const fn check_indexed<D, X: M, N: M, Payload: M, IdxX: M, L: M, const SCATTER: bool>() {
+    assert!(N::SIZE > 0 && Payload::SIZE > 0 && L::SIZE > 0);
+    assert!(
+        IdxX::SIZE == X::SIZE,
+        "indexed transfer index chip count must match table chips"
+    );
+    assert!(
+        !SCATTER || L::SIZE <= N::SIZE,
+        "Scatter live width exceeds destination slot capacity"
+    );
+    let stride = Payload::SIZE * core::mem::size_of::<D>();
+    assert!(
+        stride > 0 && stride.is_multiple_of(4),
+        "indexed payload stride must be 4-byte aligned"
+    );
+    assert!(
+        matches!(N::SIZE.checked_mul(stride), Some(bytes) if bytes <= i32::MAX as usize),
+        "indexed table byte extent exceeds signed 32-bit offset range"
+    );
 }
 
 #[cfg(test)]

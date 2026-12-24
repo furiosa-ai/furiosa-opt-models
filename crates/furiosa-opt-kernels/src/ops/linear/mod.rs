@@ -13,6 +13,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, Param};
 use crate::ops::normalization::Spread;
 use crate::tensor::form::Weight;
 use crate::tensor::form::{BlockScaled, Part};
@@ -20,6 +21,7 @@ use crate::tensor::mapping;
 use crate::tensor::{axis::Lanes, live::Live};
 
 pub mod affine;
+pub mod contract;
 mod decode;
 pub(crate) mod experts;
 pub mod fp8;
@@ -30,6 +32,7 @@ pub mod nvfp4;
 mod projection;
 mod quantize;
 pub(crate) mod rows;
+pub mod scale;
 pub mod split;
 pub(crate) mod stream;
 
@@ -52,6 +55,18 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
         Self {
             affine: Affine::new(weight.into_tensor(), ()),
             shape: PhantomData,
+        }
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Chips: M, T, A> Describe<A> for Linear<In, Out, Chips, T> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Linear",
+            params: vec![Param::axis::<In>(), Param::axis::<Out>()],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
         }
     }
 }

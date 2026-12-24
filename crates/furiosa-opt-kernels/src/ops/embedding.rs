@@ -1,6 +1,7 @@
 //! Token features gathered from an embedding table: the table row of each token id.
 
 use crate::Module;
+use crate::ops::describe::{Describe, MethodSpec, OpDesc};
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::{ByteOffset, Offset};
 use crate::ops::linear::Groups;
@@ -441,6 +442,16 @@ impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M 
 #[derive(DeviceSend)]
 pub struct Factorized<Table> {
     pub table: Table,
+}
+
+impl<Table, A> Describe<A> for Factorized<Table> {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Factorized",
+            params: Vec::new(),
+            method: MethodSpec::Tdma,
+        }
+    }
 }
 
 /// Each item's position row: the sum of its coordinates' table rows, read at the rows' byte

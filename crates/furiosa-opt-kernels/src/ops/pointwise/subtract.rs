@@ -1,12 +1,17 @@
 //! Elementwise differences, computed in FP32 and rounded once to the source element type.
 
+use super::add::Term;
+use super::arithmetic::{fp_dm, fp_vrf, widen};
 use super::sum::Windowed;
 use super::{Float, Registers, Rows, Segment, Width};
 use crate::Module;
+use crate::ops::describe::{ComputeUnit, Describe, MethodSpec, OpDesc, UnitTag};
+use crate::ops::method::{Direct, Main, Target};
+use crate::tensor::describe::TensorDesc;
 use furiosa_opt_std::prelude::*;
 
 /// `left - right` in the operands' common layout and precision.
-#[derive(Clone, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct Subtract;
 
 /// Each difference is narrowed before it reaches HBM or another pointwise operation.
@@ -58,6 +63,153 @@ impl<D: Float, S: M + 'static, Chips: M> Module<&(Rows<D, S, Chips>, Rows<D, S, 
             .commit_trim::<m![{ Width<S> } % 8]>()
             .commit();
         D::narrow(device, difference)
+    }
+}
+
+impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static>
+    Module<(&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>)>
+    for Target<Subtract, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b DmTensor<D, X, C, S, E>),
+    ) -> Self::Output {
+        fp_dm(&mut device.main, lhs, rhs, FpBinaryOp::SubF)
+    }
+}
+
+impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
+    Module<(
+        &'a DmTensor<bf16, X, C, S, E>,
+        &'b DmTensor<f32, X, C, S, E>,
+    )> for Target<Subtract, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (
+            &'a DmTensor<bf16, X, C, S, E>,
+            &'b DmTensor<f32, X, C, S, E>,
+        ),
+    ) -> Self::Output {
+        let wide = widen(&mut device.main, lhs);
+        fp_dm(&mut device.main, &wide, rhs, FpBinaryOp::SubF)
+    }
+}
+
+impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
+    Module<(
+        &'a DmTensor<f32, X, C, S, E>,
+        &'b DmTensor<bf16, X, C, S, E>,
+    )> for Target<Subtract, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (
+            &'a DmTensor<f32, X, C, S, E>,
+            &'b DmTensor<bf16, X, C, S, E>,
+        ),
+    ) -> Self::Output {
+        let wide = widen(&mut device.main, rhs);
+        fp_dm(&mut device.main, lhs, &wide, FpBinaryOp::SubF)
+    }
+}
+
+impl<'a, 'b, D: Float, X: M, C: M, S: M, E: M + 'static, Y: M>
+    Module<(&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>)>
+    for Target<Subtract, DmTensor<f32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<f32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (&'a DmTensor<D, X, C, S, E>, &'b VrfTensor<f32, X, C, S, Y>),
+    ) -> Self::Output {
+        fp_vrf(&mut device.main, lhs, rhs, FpBinaryOp::SubF)
+    }
+}
+
+impl<'a, 'b, X: M, C: M, S: M, E: M + 'static>
+    Module<(&'a DmTensor<i32, X, C, S, E>, &'b DmTensor<i32, X, C, S, E>)>
+    for Target<Subtract, DmTensor<i32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<i32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (&'a DmTensor<i32, X, C, S, E>, &'b DmTensor<i32, X, C, S, E>),
+    ) -> Self::Output {
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(lhs.view(), rhs.view())
+            .fetch::<m![{ E } / 8, Term], m![{ E } % 8]>()
+            .collect::<m![{ E } / 8, Term], m![{ E } % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Term, m![{ E } / 8]>()
+            .vector_fxp_zip(FxpBinaryOp::SubFxp)
+            .vector_final()
+            .commit_trim::<m![{ E } % 8]>()
+            .commit()
+    }
+}
+
+impl<'a, 'b, X: M, C: M, S: M, E: M + 'static, Y: M>
+    Module<(
+        &'a DmTensor<i32, X, C, S, E>,
+        &'b VrfTensor<i32, X, C, S, Y>,
+    )> for Target<Subtract, DmTensor<i32, X, C, S, E>, Direct<Main>>
+{
+    type Output = DmTensor<i32, X, C, S, E>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (lhs, rhs): (
+            &'a DmTensor<i32, X, C, S, E>,
+            &'b VrfTensor<i32, X, C, S, Y>,
+        ),
+    ) -> Self::Output {
+        const { assert!(E::SIZE > 0 && E::SIZE.is_multiple_of(8)) };
+        device
+            .main
+            .begin(lhs.view())
+            .fetch::<m![{ E } / 8], m![{ E } % 8]>()
+            .collect::<m![{ E } / 8], m![{ E } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxp, rhs)
+            .vector_final()
+            .commit_trim::<m![{ E } % 8]>()
+            .commit()
+    }
+}
+
+impl<A> Describe<A> for Subtract {
+    fn describe(&self) -> OpDesc {
+        OpDesc {
+            op: "Subtract",
+            params: Vec::new(),
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<Dst: TensorDesc, U: UnitTag, A> Describe<A> for Target<Subtract, Dst, Direct<U>> {
+    fn describe(&self) -> OpDesc {
+        OpDesc::direct::<Dst, U>("Subtract", Vec::new())
     }
 }
 

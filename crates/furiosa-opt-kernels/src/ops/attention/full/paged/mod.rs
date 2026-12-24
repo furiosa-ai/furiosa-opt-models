@@ -399,6 +399,51 @@ impl<
     }
 }
 
+impl<A> crate::ops::describe::Describe<A> for append::Attend {
+    fn describe(&self) -> crate::ops::describe::OpDesc {
+        crate::ops::describe::OpDesc {
+            op: "PagedAttend",
+            params: Vec::new(),
+            method: crate::ops::describe::MethodSpec::Direct {
+                tu: crate::ops::describe::ComputeUnit::Main,
+            },
+        }
+    }
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+    const STRATEGY: crate::specialize::attention::Strategy,
+    const FLASH: crate::specialize::attention::Flash,
+    A,
+> crate::ops::describe::Describe<A>
+    for attention::Attention<
+        PhantomData<(Heads, Groups, Head)>,
+        crate::tensor::scalar::F32<SCALE>,
+        STRATEGY,
+        FLASH,
+    >
+{
+    fn describe(&self) -> crate::ops::describe::OpDesc {
+        use crate::ops::describe::{ComputeUnit, MethodSpec, OpDesc, Param};
+        OpDesc {
+            op: "PagedAttend",
+            params: vec![
+                Param::axis::<Heads>(),
+                Param::axis::<Groups>(),
+                Param::axis::<Head>(),
+                Param::Int { value: SCALE },
+            ],
+            method: MethodSpec::Direct {
+                tu: ComputeUnit::Main,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

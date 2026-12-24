@@ -6,10 +6,19 @@ use crate::specialize::pointwise;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+pub use activation::{Exp, Relu, Sigmoid, Silu};
+pub use add::{Add, Zero};
+pub use arithmetic::{Divide, ScaleAdd};
+pub use cast::Convert;
+pub use multiply::Multiply;
+pub use softplus::Softplus;
+pub use subtract::Subtract;
+pub use transpose::Transpose2d;
+
 pub mod abs;
 pub mod activation;
 pub mod add;
-mod arithmetic;
+pub mod arithmetic;
 pub mod cast;
 pub mod clamp;
 pub mod gated;
@@ -20,9 +29,10 @@ pub mod rescale;
 pub mod softplus;
 pub mod subtract;
 pub mod sum;
+pub mod transpose;
 
 /// `silu(gate) * up` of rows packed as their gate features followed by their up features.
-#[derive(Clone, Copy, Default, DeviceSend)]
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
 pub struct SwiGlu;
 
 /// Flattened logical element count, independent of the input's named axes.
@@ -79,22 +89,70 @@ type Registers<S, Chips = m![1]> = VrfTensor<f32, Chips, m![1 # 2], Slices<S>, E
 
 /// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
 pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
+    const ZERO: Self;
+
     fn narrow<S: M + 'static, Chips: M>(
         device: &mut Device,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips>;
+
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output>;
+
+    fn commit_view<
+        'l,
+        'o,
+        const T: Tu,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Output: M,
+    >(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
+    );
 }
 
 impl Float for f32 {
+    const ZERO: Self = 0.0;
+
     fn narrow<S: M + 'static, Chips: M>(
         _: &mut Device,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips> {
         input
     }
+
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
+        stream.commit_trim::<Packet>().commit()
+    }
+
+    fn commit_view<
+        'l,
+        'o,
+        const T: Tu,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Output: M,
+    >(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
+    ) {
+        stream.commit_trim::<Packet>().commit_view(dst);
+    }
 }
 
 impl Float for bf16 {
+    const ZERO: Self = bf16::from_bits(0);
+
     fn narrow<S: M + 'static, Chips: M>(
         device: &mut Device,
         input: Rows<f32, S, Chips>,
@@ -107,6 +165,35 @@ impl Float for bf16 {
             .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
             .commit_trim::<m![{ Width<S> } % 8]>()
             .commit()
+    }
+
+    fn commit<'l, const T: Tu, Chips: M, Cluster: M, Slice: M, Time: M, Packet: M, Output: M>(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, Output> {
+        stream
+            .cast::<bf16, m![{ Packet } # 16]>()
+            .commit_trim::<Packet>()
+            .commit()
+    }
+
+    fn commit_view<
+        'l,
+        'o,
+        const T: Tu,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        Time: M,
+        Packet: M,
+        Output: M,
+    >(
+        stream: VectorFinalTensor<'l, T, f32, Chips, Cluster, Slice, Time, Packet>,
+        dst: DmTensorViewMut<'o, Self, Chips, Cluster, Slice, Output>,
+    ) {
+        stream
+            .cast::<bf16, m![{ Packet } # 16]>()
+            .commit_trim::<Packet>()
+            .commit_view(dst);
     }
 }
 
