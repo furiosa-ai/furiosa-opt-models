@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter
+from pydantic import BeforeValidator, Field, JsonValue, RootModel
 
 from ...result import Err, Ok, Result
 from ..scalar import Scalar
@@ -300,12 +300,9 @@ class ScheduleIr(StrictModel):
         return cls.model_validate_json(migrate_legacy_schedule_json(raw))
 
 
-JSON_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-
-
 def migrate_legacy_schedule_json(raw: str | bytes) -> str:
     """Injects legacy default `Fp8Block` format on pre-v1 `Scaled` objects missing `format`."""
-    payload = JSON_ADAPTER.validate_json(raw)
+    payload = RootModel[JsonValue].model_validate_json(raw).root
 
     def patch(node: JsonValue) -> None:
         if isinstance(node, dict):
