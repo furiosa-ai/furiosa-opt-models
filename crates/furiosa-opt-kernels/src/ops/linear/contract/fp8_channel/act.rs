@@ -357,7 +357,7 @@ where
     }
 }
 
-pub(in super::super) fn act_direct<
+fn act_direct<
     DstD,
     Chips,
     Cluster,

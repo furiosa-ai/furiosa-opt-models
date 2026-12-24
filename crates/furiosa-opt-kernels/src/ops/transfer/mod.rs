@@ -6,7 +6,8 @@ use furiosa_opt_std::prelude::*;
 
 pub use chunk::{TrfElemSplit, trf_chunk_valid};
 pub use collective::{
-    ChipPermutation, Cross4, Peer, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, valid_permutation,
+    AllGather, AllToAll, ChipPermutation, ChipSlice, ClusterSwap, Cross4, HbmMulticast, Peer,
+    ReduceScatter, RevRing4, Ring4, SlicePrefix, Swap2, Swap4, valid_permutation,
 };
 pub use quantize::QuantCodes;
 pub use route::{AlignSlice, Route, route, switch_config};

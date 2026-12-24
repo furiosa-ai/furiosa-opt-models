@@ -23,12 +23,12 @@ use crate::ops::{
         contract::Contract,
         scale::{Encode, Magnitude, Scale},
     },
-    method::{ClusterSwap, Direct, Main, Sub, Switch, Target, Tdma},
+    method::{Direct, Main, Sub, Switch, Target, Tdma},
     normalization::RmsNorm,
     pointwise::{SwiGlu, add::Add},
     reduction::{Max, Sum},
     rotary::Rotary,
-    transfer::Transfer,
+    transfer::{ClusterSwap, Transfer},
 };
 use crate::tensor::{
     memory::{Hbm, Layered, StackedTensor},

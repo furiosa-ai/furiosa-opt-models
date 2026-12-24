@@ -6,8 +6,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub use batched::{
-    SplitActWt, layout_valid as batched_layout_valid,
-    layout_valid_packed as batched_layout_valid_packed, scales_valid as batched_scales_valid,
+    layout_valid as batched_layout_valid, layout_valid_packed as batched_layout_valid_packed,
 };
 pub use layout::Packet;
 pub use native::{INTER_SLICE_VRF_MAX, vrf_reduce_fits};

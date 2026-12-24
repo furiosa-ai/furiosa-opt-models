@@ -10,14 +10,6 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Quantization format tag identifying `F` in [`Scaled<Codes, Scales, F>`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FormatKind {
-    Fp8Block,
-    Fp8Channel,
-    NvFp4,
-}
-
 /// Sealed quantization format pinning code scalar, scale scalar, and group size.
 pub trait ScaleFormat: sealed::Sealed + Copy + Default + 'static {
     /// Element scalar type of the quantized codes tensor.
@@ -26,8 +18,6 @@ pub trait ScaleFormat: sealed::Sealed + Copy + Default + 'static {
     type Scale: MaterializableScalar;
     /// Elements per scale group (`0` denotes per-channel scaling across the full reduction axis).
     const GROUP: usize;
-    /// Value-level tag for exhaustive matches over the sealed formats.
-    const KIND: FormatKind;
 }
 
 /// FP8 E4M3 codes with FP32 scales per 128-element block.
@@ -50,21 +40,18 @@ impl ScaleFormat for Fp8Block {
     type Code = f8e4m3;
     type Scale = f32;
     const GROUP: usize = 128;
-    const KIND: FormatKind = FormatKind::Fp8Block;
 }
 
 impl ScaleFormat for Fp8Channel {
     type Code = f8e4m3;
     type Scale = f32;
     const GROUP: usize = 0;
-    const KIND: FormatKind = FormatKind::Fp8Channel;
 }
 
 impl ScaleFormat for NvFp4 {
     type Code = f4e2m1;
     type Scale = f8e4m3;
     const GROUP: usize = 16;
-    const KIND: FormatKind = FormatKind::NvFp4;
 }
 
 /// Quantized tensor pairing `codes` and `scales` under a sealed [`ScaleFormat`].

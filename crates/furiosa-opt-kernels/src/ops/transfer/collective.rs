@@ -9,10 +9,7 @@ use furiosa_opt_std::prelude::*;
 use super::tile::{DisjointTileAxis, DisjointTileRows};
 use super::{Transfer, check_dm_bounds};
 use crate::Module;
-use crate::ops::method::{
-    AllGather, AllToAll, ChipSlice, ClusterSwap, HbmMulticast, Pdma, ReduceScatter, Tdma,
-    TransferMethod,
-};
+use crate::ops::method::{self, Pdma, Tdma, TransferMethod};
 use crate::ops::pointwise::{Flat, Float, add::Term};
 use crate::tensor::map::{ConstMapping, SizeOf};
 
@@ -26,6 +23,68 @@ type TriMarker<A, B, C> = PhantomData<fn() -> (A, B, C)>;
 mod sealed {
     pub trait Sealed {}
 }
+
+/// Compact HBM write followed by multicast TDMA read across clusters and slices.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct HbmMulticast;
+
+/// Pure cross-cluster SRAM exchange (`cluster_swap`); compose with `Add` to reduce.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct ClusterSwap;
+
+/// Per-chip axis-slice SRAM redistribution (`chip_slice`, or fused `chip_shuffle + chip_slice`).
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct ChipSlice;
+
+/// Cross-chip `DM -> Broadcast<N> HBM` all-gather via `Transport` (`Tdma` or `Pdma`).
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct AllGather<Transport = Tdma>(PhantomData<Transport>);
+
+impl<Transport> AllGather<Transport> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Cross-chip all-to-all exchange via `Transport` (`Tdma` or `Pdma`).
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct AllToAll<Transport = Tdma>(PhantomData<Transport>);
+
+impl<Transport> AllToAll<Transport> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// Cross-chip reduce-scatter via `Transport` (`Tdma` or `Pdma`).
+#[derive(Clone, Copy, Debug, Default, DeviceSend, PartialEq, Eq)]
+pub struct ReduceScatter<Transport = Tdma>(PhantomData<Transport>);
+
+impl<Transport> ReduceScatter<Transport> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl method::sealed::Sealed for HbmMulticast {}
+impl method::sealed::Sealed for ClusterSwap {}
+impl method::sealed::Sealed for ChipSlice {}
+impl method::sealed::Sealed for AllGather<Tdma> {}
+impl method::sealed::Sealed for AllGather<Pdma> {}
+impl method::sealed::Sealed for AllToAll<Tdma> {}
+impl method::sealed::Sealed for AllToAll<Pdma> {}
+impl method::sealed::Sealed for ReduceScatter<Tdma> {}
+impl method::sealed::Sealed for ReduceScatter<Pdma> {}
+
+impl TransferMethod for HbmMulticast {}
+impl TransferMethod for ClusterSwap {}
+impl TransferMethod for ChipSlice {}
+impl TransferMethod for AllGather<Tdma> {}
+impl TransferMethod for AllGather<Pdma> {}
+impl TransferMethod for AllToAll<Tdma> {}
+impl TransferMethod for AllToAll<Pdma> {}
+impl TransferMethod for ReduceScatter<Tdma> {}
+impl TransferMethod for ReduceScatter<Pdma> {}
 
 /// Compile-time validated static chip permutation (`order[dst_chip] = src_chip`).
 pub trait ChipPermutation: sealed::Sealed + Copy + Default + 'static {

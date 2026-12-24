@@ -3,8 +3,6 @@
 
 use furiosa_opt_std::prelude::*;
 
-pub(super) use act::act_direct;
-
 use super::layout::Layout;
 use super::{Contract, ContractScalar};
 use crate::Module;
