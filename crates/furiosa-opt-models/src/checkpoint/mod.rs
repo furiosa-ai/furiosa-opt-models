@@ -20,7 +20,7 @@ pub(crate) use leaf::{
 };
 pub(crate) use loader::Loader;
 
-use crate::tensor::{Delta, Host, Source, Storage};
+use crate::tensor::{Delta, Host, Storage};
 
 mod checkpoint;
 mod error;

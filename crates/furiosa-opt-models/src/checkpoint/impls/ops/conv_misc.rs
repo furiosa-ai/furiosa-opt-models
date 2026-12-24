@@ -265,8 +265,8 @@ impl<C: AxisName, X: M + 'static, T: Target<RawReader<bf16>>> Load for Convoluti
         loader.strict(|l| {
             let weight = l.field("weight", "", |l| load_raw(l, band_values::<C, X>))?;
             Ok(Self {
-                weight: TransposeCoefficients::new(weight),
-                bias,
+                weight,
+                bias: (),
                 pads: PhantomData,
             })
         })
@@ -318,7 +318,7 @@ where
         loader.strict(|l| {
             let (weight, bias) = load_raw_pair(l, transpose_phases::<In, Out, STRIDE, X>)?;
             Ok(Self {
-                weight,
+                weight: TransposeCoefficients::new(weight),
                 bias,
                 pads: PhantomData,
             })
