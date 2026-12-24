@@ -1,15 +1,16 @@
 //! End-to-end greedy generation on four RNGD chips. The input JSON holds an array
 //! of {batch, prompt, prompt_ids, output_tokens}. Timing includes all transfers.
-use furiosa_opt_engine::decoder::{Cache, Instance, Keep, Request, Rows, Served};
-use furiosa_opt_engine::{Checkpoint, Tiling};
-use furiosa_opt_models::models::decoder::attention::exaone_moe::ForCausalLM;
+use furiosa_opt_models::decoder::{
+    Batch, Cache, History, Input, Keep, Mask, Options, Position, Sequence, cache,
+};
+use furiosa_opt_models::{Checkpoint, Decoder, Dtype, Hbm, Tensor};
 use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, Topology};
 use serde_json::{Value, json};
 use std::{env, fs, path::PathBuf, time::Instant};
 
 async fn prefill(
     device: &mut Device,
-    model: &dyn Served,
+    model: &Decoder,
     cache: &Cache,
     blocks: &[Vec<u32>],
     cached: usize,
@@ -20,11 +21,9 @@ async fn prefill(
     assert_eq!(ids.len(), width * blocks.len());
     let spans: Vec<_> = blocks
         .iter()
-        .enumerate()
-        .map(|(i, pages)| Span {
+        .map(|pages| Span {
             pages,
             cached,
-            start: i * width,
             len: width,
         })
         .collect();
@@ -35,7 +34,6 @@ async fn prefill(
 struct Span<'a> {
     pages: &'a Vec<u32>,
     cached: usize,
-    start: usize,
     len: usize,
 }
 
@@ -49,30 +47,38 @@ async fn upload(device: &mut Device, ids: &[i32]) -> HbmBuffer {
 
 async fn submit(
     device: &mut Device,
-    model: &dyn Served,
+    model: &Decoder,
     cache: &Cache,
     spans: &[Span<'_>],
     tokens: &HbmBuffer,
     keep: Keep,
 ) -> HbmBuffer {
-    let requests: Vec<_> = spans
-        .iter()
-        .map(|span| Request {
-            rows: vec![span.pages.clone()],
-            cached: span.cached,
-            tokens: Rows::new(tokens, span.start..span.start + span.len).unwrap(),
-            keep,
-            adapter: None,
-            positions: None,
-            mask: None,
-            overrides: Vec::new(),
-        })
-        .collect();
+    let batch = Batch {
+        input: Input::Ids(Tensor::<Hbm>::new(
+            tokens.alias(..).unwrap(),
+            vec![spans.iter().map(|s| s.len).sum()],
+            Dtype::I32,
+        )),
+        position: Position::Sequential,
+        sequences: spans
+            .iter()
+            .map(|span| Sequence {
+                len: span.len,
+                history: History {
+                    tokens: span.cached,
+                    groups: vec![cache::Slot::Paged(span.pages.clone())],
+                },
+                mask: Mask::Causal,
+                keep,
+                adapter: None,
+            })
+            .collect(),
+    };
     model
-        .forward(device, cache, &requests, &[])
+        .forward(device, cache, &batch)
         .await
         .unwrap()
-        .buffer
+        .into_buffer()
 }
 
 async fn read_ids(device: &mut Device, output: &HbmBuffer, output_rows: usize) -> Vec<i32> {
@@ -96,7 +102,7 @@ async fn read_ids(device: &mut Device, output: &HbmBuffer, output_rows: usize) -
 
 async fn generate(
     device: &mut Device,
-    model: &dyn Served,
+    model: &Decoder,
     prompts: &[Vec<i32>],
     count: usize,
     chunk: usize,
@@ -217,11 +223,10 @@ async fn generate(
         };
         let mut spans: Vec<_> = blocks
             .iter()
-            .enumerate()
-            .map(|(start, pages)| Span {
+            .map(|pages| Span {
                 pages,
                 cached: length,
-                start,
+
                 len: 1,
             })
             .collect();
@@ -276,13 +281,11 @@ fn main() {
     });
     let mut device = Device::new(Topology { chips: 4, pes: 8 }).unwrap();
     let start = Instant::now();
-    let model = Instance::new(
-        Checkpoint::new(PathBuf::from(path), None)
-            .unwrap()
-            .load::<ForCausalLM>(&mut device)
-            .unwrap(),
-        Tiling::Adaptive,
-    );
+    let checkpoint = Checkpoint::new(PathBuf::from(path), None).unwrap();
+    let decoder = Decoder::open(&checkpoint, Options::new().chips(4).unwrap()).unwrap();
+    let model = &decoder.to_hbm(&mut device).unwrap();
+    drop(checkpoint);
+
     println!("Checkpoint loaded in {:.2}s", start.elapsed().as_secs_f64());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -312,7 +315,7 @@ fn main() {
         let repetitions = if trace_guard.is_some() { 1 } else { 4 };
         for j in 0..repetitions {
             let mut run =
-                runtime.block_on(generate(&mut device, &model, &prompts, count, chunk, pair));
+                runtime.block_on(generate(&mut device, model, &prompts, count, chunk, pair));
             run["warmup"] = json!(j == 0 && trace_guard.is_none());
             println!(
                 "{}x{}+{count} run {j}: {} tok/s, first token {}",

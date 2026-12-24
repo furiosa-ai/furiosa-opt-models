@@ -1,17 +1,15 @@
 //! Build the replicated rotary rows, page tables and visibility masks for a validated batch.
 
-use furiosa_opt_models::models::decoder::attention::exaone_moe::{
+use crate::tensor::alias;
+use furiosa_opt_kernels::models::decoder::exaone_moe::{
     Chips, Head, Hidden, LocalKvHeads, Sliding, THETA, WINDOW, Windows,
 };
-use furiosa_opt_models::ops::{
+use furiosa_opt_kernels::ops::{
     attention::gqa::{Cache as Span, DIRECT_ROWS, Stream},
     index::table::{BlockIndex, FIELDS},
     rotary::Rotation,
 };
-use furiosa_opt_models::tensor::{
-    cache::{Block, Blocks},
-    memory::alias,
-};
+use furiosa_opt_kernels::tensor::cache::{Block, Blocks};
 use furiosa_opt_std::prelude::*;
 use std::io;
 
@@ -253,7 +251,7 @@ fn history<W: AxisName>((segments, blocks): Plan<'_>, limit: usize) -> [Vec<i32>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use furiosa_opt_models::tensor::axis::Rows;
+    use furiosa_opt_kernels::tensor::axis::Rows;
 
     // Requests draw from different, interleaved physical pages and use disjoint table
     // regions. Consecutive logical pages of a request are in descending physical order.

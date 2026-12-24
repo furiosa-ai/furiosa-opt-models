@@ -26,6 +26,7 @@
 //!   its last history is in flight. A form whose leaves land nothing ahead takes the same steps,
 //!   doing nothing in them.
 
+mod exaone_moe;
 use crate::Begin;
 use crate::Module;
 use crate::models::decoder::catalog::{
@@ -61,7 +62,6 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 mod channel;
-pub mod exaone_moe;
 pub(crate) mod nvfp4;
 mod rows;
 

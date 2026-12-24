@@ -2,7 +2,7 @@
 //! window for each row, sharing a query over the sixteen 32-token shards of its head.
 
 use super::{Cache, Pages, Windowed, partition::Geometry, shard};
-use crate::Op;
+use crate::Module;
 use crate::ops::attention::softmax::merge;
 use crate::ops::index::table::BlockIndex;
 use crate::tensor::{
@@ -389,7 +389,7 @@ impl<
     P: PageSource<R, X>,
     X: M,
     const SCALE: usize,
-> Op<(&Rows<R, H, G, D, X>, &Blocks<H, D, bf16, X>, &P, usize)> for Windowed<H, G, D, SCALE>
+> Module<(&Rows<R, H, G, D, X>, &Blocks<H, D, bf16, X>, &P, usize)> for Windowed<H, G, D, SCALE>
 {
     type Output = Rows<R, H, G, D, X>;
 
@@ -994,12 +994,12 @@ mod tests {
     use std::marker::PhantomData;
 
     use super::{Cache, Stream};
-    use crate::Op;
+    use crate::Module;
+    use crate::ops::attention::Strategy;
     use crate::ops::{
         attention::{Attention, geometry, gqa::DIRECT_ROWS},
         index::table::BlockIndex,
     };
-    use crate::specialize::attention::Strategy;
     use crate::tensor::parallel::Shard;
     use crate::tensor::{
         axis::Rows,

@@ -1,117 +1,99 @@
 //! K-EXAONE NVFP4A16. Four chips split query and KV heads and all feed-forward
 //! intermediate dimensions. Wide prefill also partitions residual rows.
 
-use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::models::{Class, Family, Implements};
+use crate::ops::linear::sharded::Sharded;
 use crate::ops::{
     attention::gqa::{Pages, Stream},
     linear::Affine,
     normalization::RmsNorm,
     rotary::Rotation,
 };
+use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::{
     axis::{Rows, Single},
     cache::Blocks,
-    form::sharded::Sharded,
     parallel::{Parallel, Parallelism},
 };
 use furiosa_opt_std::prelude::*;
 
-pub use config::Size;
-mod config;
 pub mod head;
 
 /// Source: https://github.com/huggingface/transformers/blob/f324707307757d9c0b8dac1c4462eceff911fa2f/src/transformers/models/exaone_moe/modeling_exaone_moe.py
 /// Causal generation uses only the main stack. The multi-token prediction sidecar
 /// has separate embeddings, parameters and training objectives.
-#[derive(DeviceSend, Load)]
-#[load(ignore = "mtp")]
-pub struct ForCausalLM<E = crate::modules::feedforward::exaone::Routed<Hidden>, H = head::Head> {
-    pub model: Model<E>,
+#[derive(DeviceSend)]
+pub struct ForCausalLM<
+    E = crate::modules::feedforward::exaone::Routed<Hidden>,
+    H = head::Head,
+    X: Memory = Hbm,
+> {
+    pub model: Model<E, X>,
     pub lm_head: H,
 }
 
 /// One contiguous quarter of each BF16 embedding row lives on each chip.
 /// Gather the selected rows before exchanging the four parts.
-#[derive(DeviceSend, Load)]
-pub struct Embeddings<V: AxisName = Vocabulary> {
-    pub weight:
-        Sharded<LocalHidden, V, Hidden, V, Chips, HbmTensor<bf16, Chips, m![V, LocalHidden]>>,
+#[derive(DeviceSend)]
+pub struct Embeddings<V: AxisName = Vocabulary, X: Memory = Hbm> {
+    pub weight: Sharded<LocalHidden, V, Hidden, V, Chips, X>,
 }
 
 /// The dense first layer and the remaining sparse layers have different weight trees.
-#[derive(DeviceSend, Load)]
-pub struct Model<E> {
-    pub embed_tokens: Embeddings,
-    pub layers: Layers<E>,
-    pub norm: Norm<Hidden>,
+#[derive(DeviceSend)]
+pub struct Model<E, X: Memory = Hbm> {
+    pub embed_tokens: Embeddings<Vocabulary, X>,
+    pub layers: Layers<E, X>,
+    pub norm: Norm<Hidden, X>,
 }
 
-#[derive(DeviceSend, Load)]
-#[load(tree)]
-pub struct Layers<E> {
-    pub dense: Layer<Mlp<Dense, DenseLocal>>,
-    pub sparse: [Layer<Moe<E>>; DEPTH - 1],
+#[derive(DeviceSend)]
+pub struct Layers<E, X: Memory = Hbm> {
+    pub dense: Layer<Mlp<Dense, DenseLocal, X>, X>,
+    pub sparse: [Layer<Moe<E, X>, X>; DEPTH - 1],
 }
 
-impl<'a, E: Load<&'a Checkpoint>> Load<&'a Checkpoint> for Layers<E> {
-    fn load(cx: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
-        cx.checkpoint(from, |cx| {
-            let dense = cx.field("dense", "0", |cx| Layer::load(cx, from))?;
-            let sparse = (1..DEPTH)
-                .map(|i| {
-                    cx.field(&format!("sparse.{}", i - 1), &i.to_string(), |cx| {
-                        Layer::load(cx, from)
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Self {
-                dense,
-                sparse: sparse.try_into().ok().expect("one sparse layer per index"),
-            })
-        })
-    }
-}
-
-#[derive(DeviceSend, Load)]
-pub struct Layer<F> {
-    pub input_layernorm: Norm<Hidden>,
-    pub self_attn: Attention,
-    pub post_attention_layernorm: Norm<Hidden>,
+#[derive(DeviceSend)]
+pub struct Layer<F, X: Memory = Hbm> {
+    pub input_layernorm: Norm<Hidden, X>,
+    pub self_attn: Attention<X>,
+    pub post_attention_layernorm: Norm<Hidden, X>,
     pub mlp: F,
 }
 
 /// Local attention rotates normalized queries and keys. Global attention uses no
 /// positional rotation. Both paths store the normalized keys and raw values.
-#[derive(DeviceSend, Load)]
-pub struct Attention {
-    pub q_proj: Column<Query, LocalQuery>,
-    pub k_proj: Column<Kv, LocalKv>,
-    pub v_proj: Column<Kv, LocalKv>,
-    pub q_norm: Norm<Head>,
-    pub k_norm: Norm<Head>,
-    pub o_proj: Row<Query, LocalQuery>,
+#[derive(DeviceSend)]
+pub struct Attention<X: Memory = Hbm> {
+    pub q_proj: Column<Query, LocalQuery, X>,
+    pub k_proj: Column<Kv, LocalKv, X>,
+    pub v_proj: Column<Kv, LocalKv, X>,
+    pub q_norm: Norm<Head, X>,
+    pub k_norm: Norm<Head, X>,
+    pub o_proj: Row<Query, LocalQuery, X>,
 }
 
-#[derive(DeviceSend, Load)]
-pub struct Moe<E> {
-    #[load(rename = "")]
+#[derive(DeviceSend)]
+pub struct Moe<E, X: Memory = Hbm> {
     pub routed: E,
-    pub shared_experts: Mlp<Shared, LocalShared>,
+    pub shared_experts: Mlp<Shared, LocalShared, X>,
 }
 
-#[derive(DeviceSend, Load)]
-pub struct Mlp<W: AxisName, L: AxisName> {
-    pub gate_proj: Column<W, L>,
-    pub up_proj: Column<W, L>,
-    pub down_proj: Row<W, L>,
+#[derive(DeviceSend)]
+pub struct Mlp<W: AxisName, L: AxisName, X: Memory = Hbm> {
+    pub gate_proj: Column<W, L, X>,
+    pub up_proj: Column<W, L, X>,
+    pub down_proj: Row<W, L, X>,
 }
 
-pub type Column<W, L> = Projection<Hidden, L, Hidden, W>;
-pub type Row<W, L> = Projection<L, Hidden, W, Hidden>;
-pub type Projection<I, O, WI, WO> =
-    Affine<Sharded<I, O, WI, WO, Chips, HbmTensor<bf16, Chips, m![O, I]>>, ()>;
-pub type Norm<W> = RmsNorm<W, EPSILON, Chips>;
+pub type Column<W, L, X = Hbm> = Projection<Hidden, L, Hidden, W, X>;
+pub type Row<W, L, X = Hbm> = Projection<L, Hidden, W, Hidden, X>;
+pub type Projection<I, O, WI, WO, X = Hbm> = Affine<Sharded<I, O, WI, WO, Chips, X>, ()>;
+pub type Norm<W, X = Hbm> = RmsNorm<
+    W,
+    EPSILON,
+    Chips,
+    crate::tensor::Weight<m![W], Chips, <X as Memory>::Tensor<bf16, Chips, m![W]>>,
+>;
 
 /// One launch. IDs are token indices. Slots, history tables and selected hidden
 /// rows use byte offsets in the corresponding tensors on each chip.
@@ -172,23 +154,3 @@ axes![
     Windows = 512, // 262,144 keys in partitions of 512
     Sliding = 1
 ];
-
-impl<E, H> Implements for ForCausalLM<E, H> {
-    const SIZE: &'static str = "236B-A23B";
-    const CLASS: Class = Class {
-        family: "exaone_moe",
-        name: "ForCausalLM",
-    };
-
-    fn scope(source: &Checkpoint) -> Result<&'static str, LoadError> {
-        Size::parse(source.config()).map_err(|error| {
-            let name = "config.json".into();
-            let reason = error.to_string();
-            match error.kind() {
-                std::io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
-                _ => LoadError::InvalidData { name, reason },
-            }
-        })?;
-        Ok("")
-    }
-}

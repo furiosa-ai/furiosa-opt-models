@@ -3,7 +3,7 @@
 
 use super::{AllReduce, ChipMap, OutputScalar};
 use crate::ops::pointwise::add::{Add, Term};
-use crate::{Op, specialize::collective, tensor::parallel::Parallel};
+use crate::{Module, ops::collective, tensor::parallel::Parallel};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -176,7 +176,9 @@ impl<R: AxisName, W: AxisName> Partial<R, W> for (&Rows<R, W>, &Rows<R, W>) {
 
 /// Add the BF16-rounded chip sum to a replicated BF16 residual.
 /// All transfers preserve BF16 bits. Every addition uses FP32.
-impl<R: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<R, W>, P)> for AllReduce<Parallel<4>> {
+impl<R: AxisName, W: AxisName, P: Partial<R, W>> Module<(&Rows<R, W>, P)>
+    for AllReduce<Parallel<4>>
+{
     type Output = Rows<R, W>;
 
     fn forward(&self, device: &mut Device, (residual, input): (&Rows<R, W>, P)) -> Self::Output {
@@ -221,7 +223,7 @@ impl AllReduce<Parallel<4>> {
 /// The following normalization then sees complete rows.
 pub(crate) struct ReduceScatter<R>(pub PhantomData<R>);
 
-impl<R: AxisName, Q: AxisName, W: AxisName, P: Partial<R, W>> Op<(&Rows<Q, W>, P)>
+impl<R: AxisName, Q: AxisName, W: AxisName, P: Partial<R, W>> Module<(&Rows<Q, W>, P)>
     for ReduceScatter<R>
 {
     type Output = Rows<Q, W>;
@@ -341,7 +343,7 @@ impl AllReduce<Parallel<4>> {
 #[cfg(test)]
 mod tests {
     use super::{AllReduce, Chips, Parallel};
-    use crate::Op;
+    use crate::Module;
     use crate::tensor::axis::Rows;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
@@ -574,7 +576,7 @@ const fn stripes(rows: usize, width: usize) -> usize {
     // contiguous for at least one 256-byte DMA transfer.
     if rows == 8 && width.is_multiple_of(128) {
         width / 128
-    } else if rows >= 128 && rows.is_multiple_of(4) && width <= 32 * crate::specialize::SLICES {
+    } else if rows >= 128 && rows.is_multiple_of(4) && width <= 32 * crate::ops::SLICES {
         width / 32
     } else {
         width / 64

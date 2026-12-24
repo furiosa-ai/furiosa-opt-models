@@ -3,6 +3,7 @@
 use crate::Module;
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
+pub mod exaone;
 pub mod glu;
 pub mod moe;
 

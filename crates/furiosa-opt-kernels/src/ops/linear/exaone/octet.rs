@@ -6,8 +6,8 @@ use super::{Chips, E};
 use crate::ops::linear::kernel::{Contraction, Rounded as Round};
 use crate::ops::vector::Silu as _;
 use crate::tensor::axis::{Eight, Single};
-use crate::tensor::form::exaone::{Experts, Local as L, Projection};
 use crate::tensor::mapping::Rows as Layout;
+use crate::tensor::quant::exaone::{Experts, Local as L, Projection};
 use furiosa_opt_std::prelude::*;
 
 // In 16-row units, active rows plus padding occupy at most 288
@@ -1466,7 +1466,7 @@ fn from_templates<Q: AxisName, I: AxisName, S: M, const K: usize, B: M>(
         .contract_lane::<m![{ B }, I % { K } / 16, I % 16 / 8], m![I % 8]>(LaneMode::Sequential);
     values
         .vector_init()
-        .vector_scale(crate::tensor::form::exaone::ROUND_UP)
+        .vector_scale(crate::tensor::quant::exaone::ROUND_UP)
         .vector_final()
         .cast::<bf16, m![I % 8 # 16]>()
         .commit_trim::<m![I % 8]>()

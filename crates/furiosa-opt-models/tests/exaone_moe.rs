@@ -2,8 +2,9 @@
 
 mod common;
 
-use furiosa_opt_engine::{Checkpoint, LoadError, LoadOptions, Tiling};
-use safetensors::Dtype;
+use furiosa_opt_models::Dtype;
+use furiosa_opt_models::decoder::Options;
+use furiosa_opt_models::{Checkpoint, Decoder, LoadError, Tiling};
 use std::path::PathBuf;
 
 const CHECKPOINT: common::Published = common::Published::new(
@@ -23,8 +24,8 @@ fn source() -> Checkpoint {
 #[test]
 fn selects_four_chips_with_packed_experts_and_bf16_cache() {
     let source = source();
-    for options in [LoadOptions::new(), LoadOptions::new().chips(4).unwrap()] {
-        let selected = options.parse(&source).unwrap();
+    for options in [Options::new(), Options::new().chips(4).unwrap()] {
+        let selected = Decoder::open(&source, options).unwrap();
         assert_eq!(
             (selected.architecture(), selected.size()),
             ("ExaoneMoEForCausalLM", "236B-A23B")
@@ -41,37 +42,39 @@ fn refuses_uncompiled_placements_cache_and_tiling() {
     let source = source();
     for (options, field, reason) in [
         (
-            LoadOptions::new().chips(1).unwrap(),
+            Options::new().chips(1).unwrap(),
             "chips",
             "this implementation requires 4 chips",
         ),
         (
-            LoadOptions::new().chips(2).unwrap(),
+            Options::new().chips(2).unwrap(),
             "chips",
             "this implementation requires 4 chips",
         ),
         (
-            LoadOptions::new().chips(8).unwrap(),
+            Options::new().chips(8).unwrap(),
             "chips",
             "this implementation requires 4 chips",
         ),
         (
-            LoadOptions::new().kv_cache(Dtype::F8_E4M3),
+            Options::new().kv_cache(Dtype::F8_E4M3),
             "kv_cache",
             "every implementation caches keys and values in BF16",
         ),
         (
-            LoadOptions::new().batch_invariant(),
+            Options::new().batch_invariant(),
             "batch_invariant",
             "this implementation only serves adaptive tiling",
         ),
         (
-            LoadOptions::new().adapters(),
+            Options::new().adapters(),
             "adapters",
             "the ExaoneMoEForCausalLM 236B-A23B implementation takes no adapter",
         ),
     ] {
-        let error = options.parse(&source).unwrap_err();
+        let error = Decoder::open(&source, options)
+            .err()
+            .expect("unsupported option");
         assert!(
             matches!(&error, LoadError::Unsupported { name, reason: why }
             if name == field && why == reason),

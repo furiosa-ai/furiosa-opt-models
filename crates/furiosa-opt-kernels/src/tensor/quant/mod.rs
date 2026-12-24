@@ -9,6 +9,7 @@ use furiosa_opt_std::prelude::*;
 use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 
+pub mod exaone;
 pub mod fp8;
 pub mod nvfp4;
 pub mod rounded;

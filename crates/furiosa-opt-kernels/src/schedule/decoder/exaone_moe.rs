@@ -2,9 +2,10 @@
 //! adds its four output shards just once. Wide prefill keeps one residual
 //! band per chip and replicates normalized rows for the next projection.
 
-use crate::Op;
-use crate::models::decoder::attention::exaone_moe::{Chips, *};
+use crate::Module;
+use crate::models::decoder::exaone_moe::{Chips, *};
 use crate::modules::feedforward::exaone::Routed;
+use crate::ops::attention::Strategy;
 use crate::ops::{
     attention::{self, gqa::PageSource},
     collective::AllReduce,
@@ -18,7 +19,6 @@ use crate::ops::{
     pointwise::{activation::Silu, multiply::Multiply},
     rotary::RotaryEmbedding,
 };
-use crate::specialize::attention::Strategy;
 use crate::tensor::{
     axis::Single,
     cache::{Blocks, KeyValue},
@@ -59,25 +59,23 @@ impl<H> ForCausalLM<Routed<Hidden>, H> {
         cache: &mut Cache,
     ) -> Tokens<K>
     where
-        H: for<'a> Op<&'a Rows<K>, Output = Tokens<K>>,
+        H: for<'a> Module<&'a Rows<K>, Output = Tokens<K>>,
     {
         let selected = self.model.forward(device, input, cache);
         self.lm_head.forward(device, &selected)
     }
 }
 
-impl<H, R: AxisName, K: AxisName> crate::Module<&Input<R, K>, (), &mut Cache>
+impl<H, R: AxisName, K: AxisName> crate::Module<(&Input<R, K>, &mut Cache)>
     for ForCausalLM<Routed<Hidden>, H>
 where
-    H: for<'a> Op<&'a Rows<K>, Output = Tokens<K>>,
+    H: for<'a> Module<&'a Rows<K>, Output = Tokens<K>>,
 {
     type Output = Tokens<K>;
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        cache: &mut Cache,
-        input: &Input<R, K>,
+        (input, cache): (&Input<R, K>, &mut Cache),
     ) -> Tokens<K> {
         self.forward(device, input, cache)
     }
@@ -242,7 +240,7 @@ impl<F> Layer<F> {
         rest: usize,
     ) -> Rows<R>
     where
-        F: for<'a> Op<(&'a Rows<R>, &'a Norm<Hidden>), Output = Rows<R>>,
+        F: for<'a> Module<(&'a Rows<R>, &'a Norm<Hidden>), Output = Rows<R>>,
     {
         let residual = self.attend(device, input, cache, rows, sliding, rest, None);
         self.mlp
@@ -270,56 +268,6 @@ impl<F> Layer<F> {
             rest,
         );
         add_shards(device, &rows, attended)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::load::Checkpoint;
-    use crate::models::decoder::attention::exaone_moe::{Chips, Embeddings, Hidden, Tokens};
-    use furiosa_opt_std::prelude::*;
-
-    axes![Entries = 17, Samples = 4];
-
-    #[device(chip = 4)]
-    fn embed(
-        device: &mut Device,
-        embeddings: &Embeddings<Entries>,
-        tokens: &Tokens<Samples>,
-    ) -> HbmTensor<bf16, Chips, m![Samples, Hidden]> {
-        embeddings.forward(device, tokens)
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn embedding_reassembles_checkpoint_columns() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::tensor::memory::Dtype;
-        let values = (0..Entries::SIZE * Hidden::SIZE)
-            .map(|at| bf16::from_f32((at % 251) as f32))
-            .collect::<Vec<_>>();
-        let mut source = Checkpoint::default();
-        source.insert(
-            "weight",
-            Dtype::BF16,
-            &[Entries::SIZE, Hidden::SIZE],
-            bf16::to_buf(&values),
-        )?;
-        let mut device = crate::tests::open(embed.topology());
-        let embeddings = source.load::<Embeddings<Entries>>(&mut device)?;
-        let ids = [16, 0, 11, 0];
-        let tokens: Tokens<Samples> =
-            HostTensor::<i32, m![{ Chips }, Samples]>::from_vec(ids.repeat(Chips::SIZE))
-                .to_hbm(&mut device.pdma)
-                .await?;
-        let output = launch(embed, (&mut device, &embeddings, &tokens))
-            .await?
-            .to_host::<m![{ Chips }, Samples, Hidden]>(&mut device.pdma)
-            .await?
-            .into_vec();
-        for (at, row) in output.chunks_exact(Hidden::SIZE).enumerate() {
-            let start = ids[at % Samples::SIZE] as usize * Hidden::SIZE;
-            assert_eq!(row, &values[start..start + Hidden::SIZE]);
-        }
-        Ok(())
     }
 }
 
@@ -796,7 +744,7 @@ fn attend<R: AxisName>(
     unsafe { result.reshape() }
 }
 
-impl<W: AxisName, L: AxisName, R: AxisName> Op<&Rows<R>> for Mlp<W, L> {
+impl<W: AxisName, L: AxisName, R: AxisName> Module<&Rows<R>> for Mlp<W, L> {
     type Output = Rows<R>;
     fn forward(&self, device: &mut Device, rows: &Rows<R>) -> Rows<R> {
         let weight = self.gate_proj.weight.tensor();
@@ -838,7 +786,7 @@ impl<W: AxisName, L: AxisName, R: AxisName> Op<&Rows<R>> for Mlp<W, L> {
     }
 }
 
-impl<W: AxisName, L: AxisName, R: AxisName> Op<(&Rows<R>, &Norm<Hidden>)> for Mlp<W, L> {
+impl<W: AxisName, L: AxisName, R: AxisName> Module<(&Rows<R>, &Norm<Hidden>)> for Mlp<W, L> {
     type Output = Rows<R>;
     fn forward(&self, device: &mut Device, (residual, norm): (&Rows<R>, &Norm<Hidden>)) -> Rows<R> {
         let normalized = normalize(device, norm, residual);
@@ -867,7 +815,7 @@ fn shared_decode<L: AxisName, R: AxisName>(
     output::write_switched::<L, Hidden, R, Chips, 384>(device, &result)
 }
 
-impl<R: AxisName> Op<(&Rows<R>, &Norm<Hidden>)> for Moe<Routed<Hidden>> {
+impl<R: AxisName> Module<(&Rows<R>, &Norm<Hidden>)> for Moe<Routed<Hidden>> {
     type Output = Rows<R>;
     fn forward(&self, device: &mut Device, (residual, norm): (&Rows<R>, &Norm<Hidden>)) -> Rows<R> {
         self.with_prefetch(device, residual, norm, |_| ()).0

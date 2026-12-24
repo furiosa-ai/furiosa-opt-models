@@ -1,7 +1,7 @@
 //! Check the served geometry, attention pattern and the compressed-tensors encoding.
 
-use super::{DEPTH, EPSILON, THETA, WINDOW};
-use crate::models::{Family, config::compiled};
+use crate::config::{Family, compiled};
+use furiosa_opt_kernels::models::decoder::exaone_moe::{DEPTH, EPSILON, THETA, WINDOW};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
@@ -11,6 +11,9 @@ pub struct Size;
 
 impl Family for Size {
     type Hf = Config;
+    fn narrow(config: Config) -> io::Result<Self> {
+        Self::try_from(config)
+    }
 }
 
 #[derive(Deserialize)]

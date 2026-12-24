@@ -1,6 +1,6 @@
 //! Projection of selected rows with early NVFP4 dequantization on each chip.
 use super::{Chips, Eight, Tokens};
-use crate::tensor::form::exaone::{Experts, Local};
+use crate::tensor::quant::exaone::{Experts, Local};
 use furiosa_opt_std::prelude::*;
 
 type Table<N> = HbmTensor<i32, Chips, m![N]>;

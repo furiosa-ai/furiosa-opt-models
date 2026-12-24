@@ -2,7 +2,6 @@
 //! launches of fixed-length pieces rather than one copy a word.
 
 use crate::Module;
-use crate::specialize::index::copy::LENGTHS;
 use crate::tensor::{
     memory::alias,
     parallel::{Chip, Parallel, Parallelism},
@@ -10,6 +9,9 @@ use crate::tensor::{
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use std::io;
+
+/// Words of a piece, longest first, since a launch's operand shapes are static.
+const LENGTHS: [usize; 5] = [1024, 64, 16, 4, 1];
 
 /// Pieces of each length one launch copies.
 const PIECES: usize = 64;
@@ -59,18 +61,12 @@ type Targets = (
 #[derive(DeviceSend)]
 struct Copies<const N: usize>;
 
-impl<'a, L: M, C: M, const N: usize, Env>
-    Module<(&'a Pieces<L, C>, &'a mut Pieces<L, C>), Env, &mut ()> for Copies<N>
+impl<'a, L: M, C: M, const N: usize> Module<(&'a Pieces<L, C>, &'a mut Pieces<L, C>)>
+    for Copies<N>
 {
     type Output = ();
 
-    fn forward(
-        &self,
-        context: &mut Device,
-        _: Env,
-        _: &mut (),
-        (from, to): (&'a Pieces<L, C>, &'a mut Pieces<L, C>),
-    ) {
+    fn forward(&self, context: &mut Device, (from, to): (&'a Pieces<L, C>, &'a mut Pieces<L, C>)) {
         // A read of the length waits until every copy issued before it ends, so it is read once.
         let len = from.len();
         #[unroll]
@@ -85,16 +81,12 @@ impl<'a, L: M, C: M, const N: usize, Env>
 }
 
 /// The single words, each into a destination of its own.
-impl<'a, Env> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES]), Env, &mut ()>
-    for Copies<PIECES>
-{
+impl<'a> Module<(&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES])> for Copies<PIECES> {
     type Output = ();
 
     fn forward(
         &self,
         context: &mut Device,
-        _: Env,
-        _: &mut (),
         (from, to): (&'a Pieces<m![1]>, &'a mut [Piece<m![1]>; PIECES]),
     ) {
         let len = from.len();
@@ -341,11 +333,11 @@ fn place<const N: usize>(
     from: &Sources,
     to: &mut Targets,
 ) {
-    copies.forward(&mut *context, (), &mut (), (&from.0, &mut to.0));
-    copies.forward(&mut *context, (), &mut (), (&from.1, &mut to.1));
-    copies.forward(&mut *context, (), &mut (), (&from.2, &mut to.2));
-    copies.forward(&mut *context, (), &mut (), (&from.3, &mut to.3));
-    Copies::<PIECES>.forward(context, (), &mut (), (&from.4, &mut to.4));
+    copies.forward(&mut *context, (&from.0, &mut to.0));
+    copies.forward(&mut *context, (&from.1, &mut to.1));
+    copies.forward(&mut *context, (&from.2, &mut to.2));
+    copies.forward(&mut *context, (&from.3, &mut to.3));
+    Copies::<PIECES>.forward(context, (&from.4, &mut to.4));
 }
 
 /// Assemble replicated token IDs on four chips. A word is copied only on its local chip.
@@ -385,5 +377,5 @@ pub fn copy_four<'a>(
 
 #[device(chip = 4)]
 fn place_four(device: &mut Device, from: &Pieces<m![1], Four>, to: &mut Pieces<m![1], Four>) {
-    Copies::<PIECES>.forward(device, (), &mut (), (from, to));
+    Copies::<PIECES>.forward(device, (from, to));
 }

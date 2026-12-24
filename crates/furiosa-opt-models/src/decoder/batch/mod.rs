@@ -120,7 +120,7 @@ impl<'a, A> Plan<'a, A> {
             .map(|group| match group {
                 Group {
                     pool,
-                    kind: Kind::Paged,
+                    kind: Kind::Paged | Kind::LayerPaged,
                     ..
                 } => Ok(limits.cache.pools[*pool].block),
                 _ => Err(unsupported("a call plans paged cache groups")),
@@ -227,8 +227,8 @@ impl<'a, A> Plan<'a, A> {
         if has_row_overrides {
             return Err(unsupported("row overrides are not served"));
         }
-        if !id_overrides.is_empty() && device.topology().chips != 1 {
-            return Err(unsupported("token ID overrides run on one chip"));
+        if !id_overrides.is_empty() && !matches!(device.topology().chips, 1 | 4) {
+            return Err(unsupported("token ID overrides run on one or four chips"));
         }
 
         if let Position::Explicit(positions) = &batch.position {
@@ -419,44 +419,73 @@ impl<'a, A> Plan<'a, A> {
         });
         let (compact, appended) = groups.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
 
-        let ids_buffer = if id_overrides.is_empty() {
-            ids.buffer().alias(..).map_err(io::Error::other)?
-        } else {
-            let mut buffer = HbmBuffer::alloc(device, ids_bytes).map_err(io::Error::other)?;
-            copy(device, [(ids.buffer(), &mut buffer)])?;
-            let word = size_of::<i32>();
-            let overlaps = id_overrides.iter().enumerate().any(|(i, (a, _))| {
-                id_overrides[i + 1..]
-                    .iter()
-                    .any(|(b, _)| a.start < b.end && b.start < a.end)
-            });
-            if overlaps {
-                for (range, source) in &id_overrides {
-                    let mut target = buffer
-                        .alias(range.start * word..range.end * word)
-                        .map_err(io::Error::other)?;
-                    copy(device, [(*source, &mut target)])?;
+        // Four-chip staging already gathers token runs. Resolve overrides there
+        // without first copying a second flat batch. Later overrides win.
+        let tokens = if device.topology().chips == 4 && !id_overrides.is_empty() {
+            let mut sources = vec![None; total];
+            for (range, source) in id_overrides {
+                for (offset, slot) in sources[range].iter_mut().enumerate() {
+                    *slot = Some((source, offset));
                 }
-            } else {
-                let mut targets = id_overrides
-                    .iter()
-                    .map(|(range, _)| {
-                        buffer
-                            .alias(range.start * word..range.end * word)
-                            .map_err(io::Error::other)
-                    })
-                    .collect::<io::Result<Vec<_>>>()?;
-                let sources = id_overrides.iter().map(|(_, source)| *source);
-                copy(device, sources.zip(&mut targets))?;
             }
-            buffer
+            let mut tokens = Vec::new();
+            for (input, call) in input_spans.into_iter().zip(spans) {
+                let mut at = input.start;
+                while at < input.end {
+                    let start = call.start + (at - input.start);
+                    let (rows, n) = if let Some((buffer, index)) = sources[at] {
+                        (Rows::new(buffer, index..index + 1)?, 1)
+                    } else {
+                        let len = sources[at..input.end]
+                            .iter()
+                            .take_while(|s| s.is_none())
+                            .count();
+                        (Rows::new(ids.buffer(), at..at + len)?, len)
+                    };
+                    tokens.push((rows, start..start + n));
+                    at += n;
+                }
+            }
+            tokens
+        } else {
+            let ids_buffer = if id_overrides.is_empty() {
+                ids.buffer().alias(..).map_err(io::Error::other)?
+            } else {
+                let mut buffer = HbmBuffer::alloc(device, ids_bytes).map_err(io::Error::other)?;
+                copy(device, [(ids.buffer(), &mut buffer)])?;
+                let word = size_of::<i32>();
+                let overlaps = id_overrides.iter().enumerate().any(|(i, (a, _))| {
+                    id_overrides[i + 1..]
+                        .iter()
+                        .any(|(b, _)| a.start < b.end && b.start < a.end)
+                });
+                if overlaps {
+                    for (range, source) in &id_overrides {
+                        let mut target = buffer
+                            .alias(range.start * word..range.end * word)
+                            .map_err(io::Error::other)?;
+                        copy(device, [(*source, &mut target)])?;
+                    }
+                } else {
+                    let mut targets = id_overrides
+                        .iter()
+                        .map(|(range, _)| {
+                            buffer
+                                .alias(range.start * word..range.end * word)
+                                .map_err(io::Error::other)
+                        })
+                        .collect::<io::Result<Vec<_>>>()?;
+                    let sources = id_overrides.iter().map(|(_, source)| *source);
+                    copy(device, sources.zip(&mut targets))?;
+                }
+                buffer
+            };
+            input_spans
+                .into_iter()
+                .zip(spans)
+                .map(|(input_span, call_span)| Ok((Rows::new(&ids_buffer, input_span)?, call_span)))
+                .collect::<io::Result<Vec<_>>>()?
         };
-        let tokens = input_spans
-            .into_iter()
-            .zip(spans)
-            .map(|(input_span, call_span)| Ok((Rows::new(&ids_buffer, input_span)?, call_span)))
-            .collect::<io::Result<Vec<_>>>()?;
-
         Ok(Self {
             compact,
             appended,

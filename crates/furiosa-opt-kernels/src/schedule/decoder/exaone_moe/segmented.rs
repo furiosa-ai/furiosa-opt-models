@@ -364,17 +364,15 @@ impl Model<Routed<Hidden>> {
 }
 
 impl<H, K: AxisName, const N: usize, Chunk: AxisName>
-    crate::Module<&Segmented<K, N, Chunk>, (), &mut Cache> for ForCausalLM<Routed<Hidden>, H>
+    crate::Module<(&Segmented<K, N, Chunk>, &mut Cache)> for ForCausalLM<Routed<Hidden>, H>
 where
-    H: for<'a> Op<&'a Rows<K>, Output = Tokens<K>>,
+    H: for<'a> Module<&'a Rows<K>, Output = Tokens<K>>,
 {
     type Output = Tokens<K>;
     fn forward(
         &self,
         device: &mut Device,
-        _: (),
-        cache: &mut Cache,
-        input: &Segmented<K, N, Chunk>,
+        (input, cache): (&Segmented<K, N, Chunk>, &mut Cache),
     ) -> Tokens<K> {
         const {
             assert!((matches!(N, 2 | 4) && Chunk::SIZE == 256) || (N == 8 && Chunk::SIZE == 128));

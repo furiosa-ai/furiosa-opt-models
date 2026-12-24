@@ -1,23 +1,21 @@
 //! K-EXAONE routes every replicated input to the same eight experts on all four chips.
 
-use crate::Op;
-use crate::load::Load;
+use crate::Module;
 use crate::ops::linear::exaone::{Logits, Router, Tokens};
 use crate::tensor::axis::{Eight, Sixteen};
-use crate::tensor::form::exaone::Experts;
 use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::quant::exaone::Experts;
 use furiosa_opt_std::prelude::*;
 
 /// Every chip's weighted sum of its eight routed down-projection partials, rounded to BF16.
 /// Add the shared expert's local output before reducing the combined sum across chips.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Routed<H: AxisName, X: Memory = Hbm> {
-    #[load(rename = "")]
     pub router: Router<H, X>,
     pub experts: Experts<H, X>,
 }
 
-impl<H: AxisName, R: AxisName> Op<&Tokens<R, H>> for Routed<H> {
+impl<H: AxisName, R: AxisName> Module<&Tokens<R, H>> for Routed<H> {
     type Output = Tokens<R, H>;
     fn forward(&self, device: &mut Device, input: &Tokens<R, H>) -> Self::Output {
         if const { R::SIZE == 512 } {
@@ -119,18 +117,18 @@ impl<H: AxisName> Routed<H> {
 
 #[cfg(test)]
 mod tests {
-    use crate::Op;
+    use crate::Module;
     use crate::modules::feedforward::moe::TopK;
     use crate::ops::linear::Linear;
     use crate::ops::linear::exaone::{Router, Routes, Tokens};
+    use crate::tensor::Weight;
     use crate::tensor::axis::{Eight, Rows as Width, Single};
-    use crate::tensor::form::Weight;
-    use crate::tensor::form::exaone::{Chips, Count as E};
+    use crate::tensor::quant::exaone::{Chips, Count as E};
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;
 
     use super::Routed;
-    use crate::tensor::form::exaone::{Experts, Groups, Local, Projection, Stripe};
+    use crate::tensor::quant::exaone::{Experts, Groups, Local, Projection, Stripe};
     use furiosa_opt_std::runtime::HostBuffer;
 
     axes![Hidden = 6144, Rows = 4];

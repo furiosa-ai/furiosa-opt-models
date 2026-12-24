@@ -2,19 +2,21 @@
 //! physical cache addresses for the full history and another for the sliding window.
 //! Both attend through the current token, even in the middle of a prompt chunk.
 
-use super::{Batch, CacheSpec, Decoder, Group, Kind, Limits, Output, Pool, Rows};
-use crate::{Tiling, forward_four};
-use furiosa_opt_models::Module;
-use furiosa_opt_models::models::decoder::attention::exaone_moe::{
+use super::{Group, Kind, Limits, Model, Output, Plan as Batch, Pool, Rows, Spec as CacheSpec};
+use crate::{Tiling, entry::four as forward_four};
+pub(crate) mod config;
+use furiosa_opt_kernels::Module;
+use furiosa_opt_kernels::models::decoder::exaone_moe::{
     Cache, Chips, DEPTH, ForCausalLM, Hidden, Input, Segmented, Tokens, Windows,
 };
-use furiosa_opt_models::ops::attention::gqa::{Cache as Span, Pages};
-use furiosa_opt_models::ops::index::copy_four;
-use furiosa_opt_models::ops::rotary::Rotation;
-use furiosa_opt_models::tensor::{axis::Rows as Count, cache::Block, memory::alias};
+use furiosa_opt_kernels::ops::attention::gqa::{Cache as Span, Pages};
+use furiosa_opt_kernels::ops::index::copy_four;
+use furiosa_opt_kernels::ops::rotary::Rotation;
+use furiosa_opt_kernels::tensor::{axis::Rows as Count, cache::Block};
 use furiosa_opt_std::prelude::*;
 use std::{convert::Infallible, io, ops::Range};
 
+use crate::tensor::alias;
 mod dispatch;
 mod plan;
 
@@ -23,23 +25,23 @@ use plan::{Layer, Plan, reads};
 
 /// The engine dispatches the prompt and decode widths compiled for the four-chip tree.
 /// A prompt normally keeps only its final row. Earlier chunks may return no rows.
-impl<E, H> Decoder for ForCausalLM<E, H>
+impl<E, H> Model for ForCausalLM<E, H>
 where
     Self: DeviceSend + Send + Sync,
-    for<'a, 'b> Self: Module<&'a Input<Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>
-        + Module<&'a Input<Count<2>>, (), &'b mut Cache, Output = Tokens<Count<2>>>
-        + Module<&'a Input<Count<4>>, (), &'b mut Cache, Output = Tokens<Count<4>>>
-        + Module<&'a Input<Count<8>>, (), &'b mut Cache, Output = Tokens<Count<8>>>
-        + Module<&'a Input<Count<16>>, (), &'b mut Cache, Output = Tokens<Count<16>>>
-        + Module<&'a Input<Count<32>>, (), &'b mut Cache, Output = Tokens<Count<32>>>
-        + Module<&'a Input<Count<64>>, (), &'b mut Cache, Output = Tokens<Count<64>>>
-        + Module<&'a Input<Count<256>, Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>
-        + Module<&'a Input<Count<256>, Count<64>>, (), &'b mut Cache, Output = Tokens<Count<64>>>
-        + Module<&'a Input<Count<128>>, (), &'b mut Cache, Output = Tokens<Count<128>>>
-        + Module<&'a Segmented<Count<64>, 4>, (), &'b mut Cache, Output = Tokens<Count<64>>>
-        + Module<&'a Segmented<Count<1>, 4>, (), &'b mut Cache, Output = Tokens<Count<1>>>
-        + Module<&'a Segmented<Count<64>>, (), &'b mut Cache, Output = Tokens<Count<64>>>
-        + Module<&'a Input<Count<128>, Count<1>>, (), &'b mut Cache, Output = Tokens<Count<1>>>,
+    for<'a, 'b> Self: Module<(&'a Input<Count<1>>, &'b mut Cache), Output = Tokens<Count<1>>>
+        + Module<(&'a Input<Count<2>>, &'b mut Cache), Output = Tokens<Count<2>>>
+        + Module<(&'a Input<Count<4>>, &'b mut Cache), Output = Tokens<Count<4>>>
+        + Module<(&'a Input<Count<8>>, &'b mut Cache), Output = Tokens<Count<8>>>
+        + Module<(&'a Input<Count<16>>, &'b mut Cache), Output = Tokens<Count<16>>>
+        + Module<(&'a Input<Count<32>>, &'b mut Cache), Output = Tokens<Count<32>>>
+        + Module<(&'a Input<Count<64>>, &'b mut Cache), Output = Tokens<Count<64>>>
+        + Module<(&'a Input<Count<256>, Count<1>>, &'b mut Cache), Output = Tokens<Count<1>>>
+        + Module<(&'a Input<Count<256>, Count<64>>, &'b mut Cache), Output = Tokens<Count<64>>>
+        + Module<(&'a Input<Count<128>>, &'b mut Cache), Output = Tokens<Count<128>>>
+        + Module<(&'a Segmented<Count<64>, 4>, &'b mut Cache), Output = Tokens<Count<64>>>
+        + Module<(&'a Segmented<Count<1>, 4>, &'b mut Cache), Output = Tokens<Count<1>>>
+        + Module<(&'a Segmented<Count<64>>, &'b mut Cache), Output = Tokens<Count<64>>>
+        + Module<(&'a Input<Count<128>, Count<1>>, &'b mut Cache), Output = Tokens<Count<1>>>,
 {
     const CHIPS: usize = Chips::SIZE;
     const BATCH_INVARIANT: bool = false;
@@ -48,12 +50,13 @@ where
     type Layers = Cache;
     type Adapter = Infallible;
 
-    fn limits(&self, _: Tiling) -> Limits {
+    fn limits(_: Tiling) -> Limits {
         Limits {
             window: Windows::SIZE * Span::SIZE,
             rows: 1024,
             prompt_slots: None,
             cache: CacheSpec {
+                distribution: super::cache::Distribution::Shared,
                 pools: vec![Pool {
                     block: Block::SIZE,
                     bytes: Layer::BLOCK_STRIDE as usize,
@@ -64,7 +67,7 @@ where
                     // Each layer has its own KV base, so a full context can
                     // span more than one contiguous HBM allocation.
                     kind: Kind::LayerPaged,
-                    window: None,
+                    window: super::cache::Window::Full,
                 }],
             },
             adapters: 0,
@@ -250,11 +253,11 @@ fn call<const R: usize, const K: usize, M>(
 where
     M: DeviceSend + Sync,
     for<'a, 'b> M:
-        Module<&'a Input<Count<R>, Count<K>>, (), &'b mut Cache, Output = Tokens<Count<K>>>,
+        Module<(&'a Input<Count<R>, Count<K>>, &'b mut Cache), Output = Tokens<Count<K>>>,
 {
     let input = operands::<Count<R>, Count<K>>(alias(ids, ..)?, views)?;
     let mut output = alias(storage, ..)?;
-    launch(forward_four, (device, model, (), cache, &input))
+    launch(forward_four, (device, model, (&input, cache)))
         .output(&mut output)
         .submit()
         .accepted()
@@ -299,7 +302,7 @@ fn combined<const K: usize, const N: usize, M>(
 ) -> io::Result<()>
 where
     M: DeviceSend + Sync,
-    for<'a, 'b> M: Module<&'a Segmented<Count<K>, N>, (), &'b mut Cache, Output = Tokens<Count<K>>>,
+    for<'a, 'b> M: Module<(&'a Segmented<Count<K>, N>, &'b mut Cache), Output = Tokens<Count<K>>>,
 {
     let split = 256 * size_of::<i32>();
     let chunks = (0..N)
@@ -310,7 +313,7 @@ where
         keep: alias(&views.next().expect("one selection array"), ..)?,
     };
     let mut output = alias(storage, ..)?;
-    launch(forward_four, (device, model, (), cache, &input))
+    launch(forward_four, (device, model, (&input, cache)))
         .output(&mut output)
         .submit()
         .accepted()

@@ -5,7 +5,7 @@ use super::Indices;
 use super::balance::{self, Pairs, Transfers};
 use super::octet::{LongPairs, LongStorage, PackedPairs, Source, Storage};
 use super::{Chips, Cluster, E, Eight, NO, Tokens, YES};
-use crate::tensor::form::exaone::Experts;
+use crate::tensor::quant::exaone::Experts;
 use furiosa_opt_std::prelude::*;
 
 type Output<H, Group, A = Storage> = HbmTensor<bf16, Chips, m![A / 2, A % 2, Group, H]>;

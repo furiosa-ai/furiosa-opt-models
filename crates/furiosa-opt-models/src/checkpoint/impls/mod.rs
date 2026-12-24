@@ -20,6 +20,7 @@ use crate::tensor::Source;
 
 mod decoder;
 mod encoder;
+mod exaone;
 mod minimax_h3;
 mod modules;
 mod ops;

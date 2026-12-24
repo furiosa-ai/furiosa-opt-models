@@ -1,6 +1,5 @@
 //! K-EXAONE's sigmoid router and its tensor-parallel NVFP4 expert projections.
-use crate::Op;
-use crate::load::Load;
+use crate::Module;
 use crate::modules::feedforward::moe::{Probabilities, TopK};
 use crate::ops::linear::experts::Indices;
 use crate::ops::linear::{
@@ -8,9 +7,9 @@ use crate::ops::linear::{
     kernel::{Contraction, InputBatch, Resident},
 };
 use crate::tensor::axis::Eight;
-use crate::tensor::form::exaone::{Chips, Count as E};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::{Hbm, Memory};
+use crate::tensor::quant::exaone::{Chips, Count as E};
 use crate::tensor::scalar;
 use furiosa_opt_std::prelude::*;
 
@@ -28,15 +27,14 @@ pub type Routes<R> = (Indices<R, Eight, Chips>, Probabilities<R, Eight, Chips>);
 /// The FP32 sigmoid of each dot product, plus a correction used only to select eight experts.
 /// A tie selects lower IDs first. The weight of a selected expert is its unbiased sigmoid
 /// (high 16 bits), normalized across the eight, scaled by 2.5 and rounded to BF16.
-#[derive(DeviceSend, Load)]
+#[derive(DeviceSend)]
 pub struct Router<H: AxisName, X: Memory = Hbm> {
     pub gate: Linear<H, E, Chips, X::Tensor<bf16, Chips, m![E, H]>>,
     pub e_score_correction_bias: X::Tensor<f32, Chips, m![E]>,
-    #[load(rename = "")]
     pub order: TopK<E, Eight, Chips, X::Tensor<i32, Chips, m![E]>>,
 }
 
-impl<H: AxisName, R: AxisName> Op<&Tokens<R, H>> for Router<H> {
+impl<H: AxisName, R: AxisName> Module<&Tokens<R, H>> for Router<H> {
     type Output = Routes<R>;
     fn forward(&self, device: &mut Device, input: &Tokens<R, H>) -> Self::Output {
         let (ids, weights, ()) = self.route(device, input, None, |_| ());
