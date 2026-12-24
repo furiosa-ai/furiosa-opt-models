@@ -187,7 +187,7 @@ def test_act_scatter_fills_pad_in_contract_dst_slice() -> None:
         ops={
             sc.OpId(0): OpWork(
                 items=(
-                    work.Dpe("op:0", 3221225472, None, mp.Scalar.F8E4M3),
+                    work.Dpe("op:0", 3221225472, mp.Scalar.F8E4M3, work.ComputeUnit.MAIN),
                     work.Te("op:0", 1572864, 1, mp.Scalar.BF16, slice_bytes=768),
                 )
             )
@@ -356,7 +356,11 @@ def test_weight_bcast_role_shards_padded_weight_across_rows() -> None:
     visa = VisaIr(
         function="kv_rowsplit",
         chips=1,
-        ops={sc.OpId(2): OpWork(items=(work.Dpe("op:2", 536870912, None, mp.Scalar.F8E4M3),))},
+        ops={
+            sc.OpId(2): OpWork(
+                (work.Dpe("op:2", 536870912, mp.Scalar.F8E4M3, work.ComputeUnit.MAIN),)
+            )
+        },
     )
     eff = {"RowTile": 128, "Hidden": 4096, "KvWidth": 1024, "Heads": 8, "Head": 128, "OutGroups": 8}
     choices = tensor_choices(op_ct, ir, visa, Shape((("Row", 1024),)), mach).items

@@ -199,8 +199,10 @@ def make_spill_schedule() -> tuple[sc.ScheduleIr, VisaIr]:
         function="spill_test",
         chips=1,
         ops={
-            sc.OpId(2): OpWork(items=(work.Dpe("op:2", 1024 * 64, 64, mp.Scalar.F8E4M3),)),
-            sc.OpId(4): OpWork(items=(work.Dpe("op:4", 1024 * 64, 64, mp.Scalar.F8E4M3),)),
+            sc.OpId(i): OpWork(
+                (work.Dpe(f"op:{i}", 1024 * 64, mp.Scalar.F8E4M3, main_dir.tu, rows=64),)
+            )
+            for i in (2, 4)
         },
     )
     return ir, visa
